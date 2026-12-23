@@ -12,13 +12,12 @@
 //! The places are what the last tick left. The importer makes them after the tick and swaps them
 //! whole, so a reader never waits for a tick and a tick never for a reader. They are found by the
 //! home and the harness ([`of`]) from the start of the importer until it goes, and are shared by
-//! every reader of the process. Before the first whole tick of an importer, and once it went, each
-//! transcript is [`Finding::NotLooked`]. A tick is whole for the places where it read the list of
-//! folders, walked each folder and kept what it marked. Where its reads then end early, as the store
-//! stops them or the system has no more open files, what it bound before holds: a session that is
-//! bound to no file yet, and of which it found one that it did not get to, is not looked at, and one
-//! whose bound file is gone stays gone, though another file of it lies there, until a tick binds
-//! that. A tick that does not read the list of folders, or whose walks end early for want of open
+//! every reader of the process. Once it went, each transcript is [`Finding::NotLooked`]. A tick is
+//! whole for the places where it read the list of folders, walked each folder and kept what it
+//! marked. Where its reads then end early, as the store stops them or the system has no more open
+//! files, what it bound before holds: a session that is bound to no file yet, and of which it found
+//! one that it did not get to, is not looked at, and one whose bound file is gone stays gone, though
+//! another file of it lies there, until a tick binds that. A tick that does not read the list of folders, or whose walks end early for want of open
 //! files, leaves what the tick before found of each transcript. It says of no other that none is
 //! listed: the importer is not sure of it where this tick refused a folder or the tick before was
 //! not sure, and has not looked at it otherwise.
@@ -26,6 +25,27 @@
 //! A mark does not wait for the end of its tick. The importer refuses each marked session here as it
 //! writes the mark, before it reads any transcript and also where the tick ends early, so a right
 //! that is gone again when the tick ends is not missed by the readers either.
+//!
+//! # Before the first whole tick
+//!
+//! An importer that starts reads from the whole log how far it read each transcript, and that takes
+//! the longer the more the log holds. The readers do not wait for it: the memory in the home names
+//! the file that each session was bound to, and until the first whole tick a transcript is that
+//! file, where
+//!
+//! - no mark stands on the file, on its session or on a folder over it, and none that an older build
+//!   set and that is doubted still;
+//! - the file bore a name of its session where a tick last found it, under a folder that is on the
+//!   list now;
+//! - and that very file lies there at the moment when a reader asks, under the very folders under
+//!   which that tick found it, each by its identity, so that no folder with a mark came over it.
+//!
+//! Every other transcript is [`Finding::NotLooked`] until then, one that was moved, removed or
+//! replaced since the last tick among them, as the tick finds what became of it. What another
+//! account may do now, the read sees as at any other time (The read), and what it did while no
+//! importer ran, no tick sees either. A mark that a tick sets before one was whole takes the place
+//! away. A file with a line that names another session is known to a tick alone, so it is given
+//! until the first one.
 //!
 //! What a [`Finding`] says of a transcript:
 //!
@@ -84,8 +104,9 @@ use std::time::SystemTime;
 use hive_core::id::ExternalId;
 use tokio::sync::watch;
 
-use super::folders::Looks;
+use super::folders::{self, Looks};
 use super::handle::{Handle, Identity, Opened, held, wanting};
+use super::memory::Memory;
 use super::walk::{self, Down, Judge, What};
 
 /// The places of the importers that run in this process, by their home and their harness: one for
@@ -118,11 +139,13 @@ pub struct Places {
     ticked: watch::Sender<u64>,
 }
 
-/// What a tick left.
+/// What a tick left, or before the first whole one what the memory in the home names.
 #[derive(Default)]
 struct Left {
     /// Whether a whole tick was made, by an importer that runs.
     looked: bool,
+    /// Until one was, the file of each transcript that the memory names, by its key.
+    remembered: BTreeMap<String, Remembered>,
     /// What it says of a transcript of which it found nothing: none listed, not sure, as it refused
     /// a folder or could not read one, or not looked at, as it ended before it was through them or
     /// another program held one.
@@ -131,13 +154,24 @@ struct Left {
     of: BTreeMap<String, Finding>,
 }
 
+/// Where the memory in the home says that the file of a transcript lay.
+#[derive(Clone)]
+struct Remembered {
+    /// The place.
+    place: Place,
+    /// The identities of the folders above the file, from the listed folder to the one that holds it.
+    above: Vec<Identity>,
+}
+
 /// What the importer says of a transcript.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub enum Finding {
     /// The file that it is bound to.
     At(Place),
-    /// No whole tick was made yet, the last one did not get to it, as another program holds its
-    /// file or a folder where it lies or may lie, or as the tick ended early, or the importer went.
+    /// No whole tick was made yet and the memory in the home does not name a file of it that is
+    /// there (the module doc, Before the first whole tick), the last tick did not get to it, as
+    /// another program holds its file or a folder where it lies or may lie, or as the tick ended
+    /// early, or the importer went.
     #[default]
     NotLooked,
     /// The importer took no file under a listed folder for it: none bears its name, or none that
@@ -209,27 +243,34 @@ pub enum Unopened {
 
 impl Places {
     /// What the last tick of the importer left of the transcript of `key`, which
-    /// `hive_claude::transcript::file::Of::key` gives.
+    /// `hive_claude::transcript::file::Of::key` gives. Before the first whole tick it looks whether
+    /// the file that the memory names lies there.
     pub fn find(&self, key: &str) -> Finding {
         let left = self.left();
         if !left.looked {
-            return Finding::NotLooked;
+            let remembered = left.remembered.get(key);
+            return remembered
+                .filter(|remembered| remembered.lies_there())
+                .map_or(Finding::NotLooked, |remembered| {
+                    Finding::At(remembered.place.clone())
+                });
         }
         left.of.get(key).unwrap_or(&left.rest).clone()
     }
 
     /// The harness's ids of the workers of the session `session`, the harness's id of it, that have
     /// a transcript, in their order: each of whom the importer knows a file by its name, one that is
-    /// gone or refused as well, so that a reader learns which of the two it is.
+    /// gone or refused as well, so that a reader learns which of the two it is. Before the first whole
+    /// tick they are those whose files the memory in the home names.
     pub fn workers(&self, session: &str) -> Vec<ExternalId> {
         let left = self.left();
-        if !left.looked {
-            return Vec::new();
-        }
         let start = format!("{session}.");
-        left.of
-            .range(start.clone()..)
-            .map_while(|(key, _)| key.strip_prefix(&start))
+        let found = left.of.range(start.clone()..).map(|(key, _)| key);
+        let remembered = left.remembered.range(start.clone()..).map(|(key, _)| key);
+        // One of the two holds nothing: the first until a tick was whole, and the second from then on.
+        found
+            .chain(remembered)
+            .map_while(|key| key.strip_prefix(&start))
             .filter_map(|worker| ExternalId::from_reported(worker).ok())
             .collect()
     }
@@ -271,11 +312,15 @@ impl fmt::Debug for Places {
 pub(super) struct Hold(Arc<Places>);
 
 impl Hold {
-    /// The places of an importer of `harness` in `home` that starts, with no tick yet. They take
-    /// the place of those of an importer before it that did not go yet.
-    pub(super) fn new(home: &Path, harness: &'static str) -> Self {
+    /// The places of an importer of `harness` in `home` that starts with the memory `memory`, with
+    /// no tick yet. They take the place of those of an importer before it that did not go yet.
+    pub(super) fn new(home: &Path, harness: &'static str, memory: &Memory) -> Self {
+        let left = Left {
+            remembered: remembered(home, harness, memory),
+            ..Left::default()
+        };
         let places = Arc::new(Places {
-            left: Mutex::default(),
+            left: Mutex::new(Arc::new(left)),
             ticked: watch::Sender::new(0),
         });
         let mut running = lock(&RUNNING);
@@ -289,20 +334,42 @@ impl Hold {
     }
 
     /// A tick ended: it was whole where `whole` says so, `of` holds the finding of each transcript of
-    /// which it found something, by its key, and `rest` is what it says of any other.
+    /// which it found something, by its key, and `rest` is what it says of any other. Until one is
+    /// whole, what the memory of the home names stays.
     pub(super) fn leave(&self, whole: bool, rest: Finding, of: BTreeMap<String, Finding>) {
-        let looked = whole || self.0.left().looked;
-        self.0.swap(Left { looked, rest, of });
+        if !whole && !self.0.left().looked {
+            self.0.moved();
+            return;
+        }
+        self.0.swap(Left {
+            looked: true,
+            rest,
+            of,
+            ..Left::default()
+        });
     }
 
-    /// The sessions of the keys `marked` are marked: each is refused from now on, and every other
-    /// transcript stays as the last tick left it.
+    /// The sessions of the keys `marked` are marked: each is refused from now on, or not looked at
+    /// where no tick was whole yet, and every other transcript stays as the last tick left it.
     pub(super) fn refuse<'a>(&self, marked: impl Iterator<Item = &'a String>) {
         let left = self.0.left();
+        if !left.looked {
+            let mut remembered = left.remembered.clone();
+            for key in marked {
+                remembered.remove(key);
+            }
+            if remembered.len() < left.remembered.len() {
+                self.0.swap(Left {
+                    remembered,
+                    ..Left::default()
+                });
+            }
+            return;
+        }
         let new: Vec<&String> = marked
             .filter(|key| left.of.get(*key) != Some(&Finding::Refused))
             .collect();
-        if !left.looked || new.is_empty() {
+        if new.is_empty() {
             return;
         }
         let mut of = left.of.clone();
@@ -311,6 +378,7 @@ impl Hold {
             looked: true,
             rest: left.rest.clone(),
             of,
+            ..Left::default()
         });
     }
 
@@ -332,6 +400,7 @@ impl Hold {
             looked: true,
             rest,
             of: left.of.clone(),
+            ..Left::default()
         });
     }
 }
@@ -343,6 +412,79 @@ impl Drop for Hold {
         lock(&RUNNING).retain(|running| !Arc::ptr_eq(&running.places, &self.0));
         self.0.swap(Left::default());
     }
+}
+
+impl Remembered {
+    /// Whether the file lies there now, under the folders of that time, each by its identity. It
+    /// judges nothing, as the read does.
+    fn lies_there(&self) -> bool {
+        self.found().unwrap_or(false)
+    }
+
+    /// Goes down from the listed folder to the file, each entry opened relative to the one above it.
+    fn found(&self) -> io::Result<bool> {
+        let mut handle = Handle::listed(&self.place.listed)?;
+        let mut names = self.place.under.iter();
+        for (n, folder) in self.above.iter().enumerate() {
+            if n > 0 {
+                let Some(name) = names.next() else {
+                    return Ok(false);
+                };
+                let Opened::Folder(next) = handle.open(name)? else {
+                    return Ok(false);
+                };
+                handle = next;
+            }
+            if handle.identity()? != *folder {
+                return Ok(false);
+            }
+        }
+        let (Some(name), None) = (names.next(), names.next()) else {
+            return Ok(false);
+        };
+        let Opened::File(file) = handle.open(name)? else {
+            return Ok(false);
+        };
+        Ok(file.identity()? == self.place.identity)
+    }
+}
+
+/// The place of each transcript that the memory `memory` in `home` binds to a file, by its key, where
+/// the module doc says that a reader may have it before the first tick (Before the first whole
+/// tick), but whether the file lies there, which is asked when a reader asks. No file of a transcript
+/// is opened for it. A list of folders that does not read gives none.
+fn remembered(home: &Path, harness: &str, memory: &Memory) -> BTreeMap<String, Remembered> {
+    // The files of such a memory are doubted once the log is read.
+    if memory.older {
+        return BTreeMap::new();
+    }
+    let Ok(listed) = folders::listed(home, harness) else {
+        return BTreeMap::new();
+    };
+    let listed: Vec<Arc<Path>> = listed.into_iter().map(Arc::from).collect();
+    let marked = |of: &Identity| memory.marked.contains(of) || memory.doubted.contains(of);
+    let named = |key: &String, path: &Path| {
+        let of = walk::transcript_of(path.file_name()?, path.parent()?)?;
+        (of.key() == *key).then_some(())
+    };
+    let bound = memory.bindings.iter().filter_map(|(key, binding)| {
+        if binding.marked || marked(&binding.identity) || binding.above.iter().any(marked) {
+            return None;
+        }
+        named(key, &binding.hint)?;
+        let (listed, under) = listed
+            .iter()
+            .find_map(|listed| Some((listed, binding.hint.strip_prefix(listed).ok()?)))?;
+        let place = Place {
+            listed: Arc::clone(listed),
+            under: Arc::from(under),
+            identity: binding.identity,
+            from: binding.from,
+        };
+        let above = binding.above.clone();
+        Some((key.clone(), Remembered { place, above }))
+    });
+    bound.collect()
 }
 
 impl Place {
@@ -502,15 +644,24 @@ mod tests {
     const WORD: &str = "a-planted-word";
 
     /// A keeper that takes every part while `stops` does not say that the store refuses it, and
-    /// gives every progress back to a start.
+    /// gives every progress back to a start. While it reads the log for a start it asks as a reader
+    /// does for the two sessions of the tests, in the home `home`, and keeps what it was told.
     #[derive(Default)]
     struct Kept {
         bodies: Vec<Value>,
         stops: bool,
+        home: PathBuf,
+        told: Option<[Finding; 2]>,
+        lost: bool,
     }
 
     impl Keep for Kept {
         fn stored(&mut self, _: &str) -> io::Result<Vec<Value>> {
+            self.told =
+                of(&self.home, HARNESS).map(|places| [KEY, OTHER].map(|key| places.find(key)));
+            if self.lost {
+                return Err(io::Error::other("the log does not read"));
+            }
             Ok(self.bodies.clone())
         }
 
@@ -608,10 +759,14 @@ mod tests {
             let projects = home.folder().join("up").join("projects");
             fs::create_dir_all(&projects).unwrap();
             assert!(folders::add(home.folder(), HARNESS, &projects).unwrap());
+            let kept = Kept {
+                home: home.folder().to_owned(),
+                ..Kept::default()
+            };
             let mut world = Self {
                 home,
                 projects,
-                kept: Kept::default(),
+                kept,
                 clock: SimulatedClock::new(Timestamp::from_unix_millis(1_000_000_000).unwrap()),
                 importer: None,
             };
@@ -647,11 +802,15 @@ mod tests {
             );
         }
 
-        /// A stop of the importer and a start from the home and the log.
-        fn restart(&mut self) {
+        fn stop(&mut self) {
             if let Some(mut importer) = self.importer.take() {
                 importer.stop(&mut self.kept);
             }
+        }
+
+        /// A stop of the importer and a start from the home and the log.
+        fn restart(&mut self) {
+            self.stop();
             self.start();
         }
 
@@ -985,8 +1144,16 @@ mod tests {
                 "{no_session}"
             );
         }
+        // Before the first tick after a start, those whom the memory names and no mark holds back.
         world.restart();
-        assert_eq!(ids(&world, KEY), Vec::<String>::new(), "no tick looked yet");
+        assert_eq!(ids(&world, KEY), [one, two]);
+        assert_eq!(world.find(&format!("{KEY}.{one}")), Finding::NotLooked);
+        assert!(matches!(
+            world.find(&format!("{KEY}.{two}")),
+            Finding::At(_)
+        ));
+        world.tick();
+        assert_eq!(ids(&world, KEY), [one, two, three]);
     }
 
     /// A place whose file, whose folder, whose listed folder or the folder above that another
@@ -1460,7 +1627,7 @@ mod tests {
         let text = read(&place).unwrap();
         assert_eq!(text.get(from..), Some(line(KEY, 3).as_str()));
         world.restart();
-        assert_eq!(world.find(KEY), Finding::NotLooked);
+        world.place(&session, from);
         world.ticked(&session, from);
         append(&session, &line(KEY, 4));
         world.ticked(&session, from);
@@ -1699,7 +1866,8 @@ mod tests {
     }
 
     /// A tick that cannot keep what it marked is not whole: after a start nothing is looked at
-    /// until one is. A tick that the store stops is: a session that was bound before is found, and
+    /// until one is, and what it marked is given no more, though the memory of the home names it. A
+    /// tick that the store stops is whole: a session that was bound before is found, and
     /// one whose file the tick did not get to is not looked at yet, while one with no file is none
     /// listed.
     #[test]
@@ -1735,16 +1903,230 @@ mod tests {
         write(&memory.join("in"), "");
         others_may_write(&session, true);
         append(&session, &line(KEY, 2));
+        world.place(&session, 0);
+        let its = format!("{KEY}.{worker}");
+        assert!(matches!(world.find(&its), Finding::At(_)));
+        let mut ticked = world.places().ticked();
         let said = world.tick();
         assert!(!said.is_empty());
+        assert!(ticked.has_changed().unwrap());
+        ticked.mark_unchanged();
         assert_eq!(world.find(KEY), Finding::NotLooked);
         assert_eq!(world.find(none), Finding::NotLooked);
-        assert_eq!(world.places().workers(KEY).len(), 0);
+        // What no mark stands on is given still.
+        assert!(matches!(world.find(&its), Finding::At(_)));
+        assert!(matches!(world.find(OTHER), Finding::At(_)));
+        world.tick();
+        assert!(ticked.has_changed().unwrap(), "though nothing changed");
+        assert_eq!(world.find(KEY), Finding::NotLooked);
         fs::remove_dir_all(&memory).unwrap();
         fs::write(&memory, kept).unwrap();
         world.tick();
         assert_eq!(world.find(KEY), Finding::Refused);
         assert_eq!(world.find(none), Finding::NoneListed);
+    }
+
+    /// After a start the readers have the file of a session and of its worker from the memory of the
+    /// home before the log is read, with the byte from which each may be shown, and what the harness
+    /// appended meanwhile. The start hands on nothing and writes nothing, a tick that ends early for
+    /// want of open files leaves the places, and one that is whole finds the same ones.
+    #[test]
+    fn a_start_gives_the_files_of_its_memory_before_it_reads_the_log() {
+        let (mut world, session) = World::read_once("import-find-start");
+        let worker = "a0000000000000001";
+        let its = session
+            .with_extension("")
+            .join("subagents")
+            .join(format!("agent-{worker}.jsonl"));
+        write(&its, &line(KEY, 1));
+        world.tick();
+        world.stop();
+        append(&session, &line(KEY, 2));
+        let new = world.path("p-two", OTHER);
+        write(&new, &line(OTHER, 1));
+        let memory = memory::file(world.home.folder(), HARNESS);
+        let (kept, bodies) = (fs::read(&memory).unwrap(), world.kept.bodies.clone());
+        assert!(world.kept.told.take().is_some());
+        world.start();
+
+        let told = world.kept.told.take().expect("the places stand by then");
+        let Finding::At(place) = &told[0] else {
+            panic!("the file is known while the log is read: {told:?}");
+        };
+        assert_eq!(read(place), Ok(lines(KEY, &[1, 2])));
+        assert_eq!(told[1], Finding::NotLooked);
+        assert_eq!(world.places().workers(KEY).len(), 1);
+        let key = format!("{KEY}.{worker}");
+        assert!(matches!(world.find(&key), Finding::At(place) if read(&place) == Ok(line(KEY, 1))));
+        assert_eq!(world.kept.bodies, bodies);
+        assert_eq!(fs::read(&memory).unwrap(), kept);
+
+        let before = world.place(&session, 0);
+        assert!(!open::but_one(0, || world.tick()).is_empty());
+        assert_eq!(world.place(&session, 0), before);
+        assert_eq!(world.find(OTHER), Finding::NotLooked);
+        assert_eq!(world.ticked(&session, 0), before);
+        assert!(matches!(world.find(OTHER), Finding::At(_)));
+
+        // A start that does not read the log leaves no places.
+        world.stop();
+        world.kept.lost = true;
+        let failed = Importer::start(world.home.folder(), HARNESS, no_resume, &mut world.kept);
+        assert!(failed.is_err());
+        assert!(matches!(&world.kept.told, Some([Finding::At(_), _])));
+        assert!(of(world.home.folder(), HARNESS).is_none());
+    }
+
+    /// What became of a file while no importer ran is not known before a tick: a file that was
+    /// moved, removed or replaced, that bears the name of another session, that lies at its path in
+    /// another folder, or whose folder is off the list is not looked at, and the tick says what it
+    /// finds of it.
+    #[test]
+    fn a_start_gives_no_file_that_does_not_lie_where_the_memory_names_it() {
+        type Change = fn(&World, &Path);
+        type Found = fn(&World, &Finding) -> bool;
+        let changes: [(&str, Change, Found); 6] = [
+            (
+                "moved",
+                |world, session| rename(session, &world.path("p-two", KEY)),
+                |_, found| matches!(found, Finding::At(place) if read(place) == Ok(line(KEY, 1))),
+            ),
+            (
+                "removed",
+                |world, session| rename(session, &world.aside("one")),
+                |_, found| *found == Finding::Gone,
+            ),
+            (
+                "replaced",
+                |world, session| {
+                    rename(session, &world.aside("one"));
+                    write(session, &lines(KEY, &[7, 8]));
+                },
+                |_, found| matches!(found, Finding::At(place) if read(place) == Ok(lines(KEY, &[7, 8]))),
+            ),
+            (
+                "renamed",
+                |world, session| rename(session, &world.path("p-one", OTHER)),
+                |_, found| *found == Finding::Gone,
+            ),
+            (
+                "in-another-folder",
+                |world, session| {
+                    let folder = session.parent().unwrap();
+                    rename(folder, &world.aside("p-one"));
+                    fs::create_dir(folder).unwrap();
+                    let name = session.file_name().unwrap();
+                    rename(&world.aside("p-one").join(name), session);
+                },
+                |_, found| matches!(found, Finding::At(place) if read(place) == Ok(line(KEY, 1))),
+            ),
+            (
+                "off-the-list",
+                |world, _| fs::write(folders::list_file(world.home.folder(), HARNESS), "").unwrap(),
+                |_, found| *found == Finding::Gone,
+            ),
+        ];
+        for (name, change, expected) in changes {
+            let (mut world, session) = World::read_once(&format!("find-{name}"));
+            world.stop();
+            change(&world, &session);
+            world.start();
+            assert_eq!(world.find(KEY), Finding::NotLooked, "{name}");
+            // The file of a session that bears another's name is bound under it still.
+            if name == "renamed" {
+                world.tick();
+                world.restart();
+                assert_eq!(world.find(KEY), Finding::NotLooked, "{name}");
+                assert_eq!(world.find(OTHER), Finding::NotLooked, "{name}");
+            }
+            world.tick();
+            let found = world.find(KEY);
+            assert!(expected(&world, &found), "{name}: {found:?}");
+        }
+    }
+
+    /// A file on which a mark stands, on it, on its session or on a folder over it, is given by no
+    /// start, though the right is gone, until a tick read on from its end; nor is one of a memory of
+    /// an older build, whose marks are doubted.
+    #[test]
+    fn a_start_gives_no_file_on_which_a_mark_stands() {
+        for whose in ["file", "folder"] {
+            let (mut world, session) = World::read_once(&format!("find-start-by-{whose}"));
+            let open = if whose == "file" {
+                session.clone()
+            } else {
+                session.parent().unwrap().to_owned()
+            };
+            others_may_write(&open, true);
+            append(&session, &line(KEY, 2));
+            world.tick();
+            assert_eq!(world.find(KEY), Finding::Refused, "{whose}");
+            world.stop();
+            others_may_write(&open, false);
+            world.start();
+            assert_eq!(world.find(KEY), Finding::NotLooked, "{whose}");
+            world.ticked(&session, lines(KEY, &[1, 2]).len());
+        }
+
+        let (mut world, session) = World::read_once("find-start-marks");
+        world.stop();
+        let folder = world.home.folder().to_owned();
+        let kept = memory::Memory::read(&folder, HARNESS).unwrap();
+        let binding = &kept.bindings[KEY];
+        let (file, over) = (binding.identity, binding.above[0]);
+        type Mark = fn(&mut memory::Memory, Identity, Identity);
+        let marks: [(&str, Mark); 5] = [
+            ("the session", |memory, _, _| {
+                memory.bindings.get_mut(KEY).unwrap().marked = true;
+            }),
+            ("the file", |memory, file, _| {
+                memory.marked.insert(file);
+            }),
+            ("a folder", |memory, _, over| {
+                memory.marked.insert(over);
+            }),
+            ("a doubt", |memory, file, _| {
+                memory.doubted.insert(file);
+            }),
+            ("an older build", |memory, _, _| memory.older = true),
+        ];
+        let given = |memory: &memory::Memory| {
+            let hold = Hold::new(&folder, HARNESS, memory);
+            let found = hold.0.find(KEY);
+            matches!(found, Finding::At(place) if place.identity == file)
+        };
+        assert!(given(&kept));
+        for (name, mark) in marks {
+            let mut marked = kept.clone();
+            mark(&mut marked, file, over);
+            assert!(!given(&marked), "{name}");
+        }
+        world.start();
+        world.place(&session, 0);
+    }
+
+    /// A right that another account got while no importer ran, on the file or on a folder over it, is
+    /// refused at the read before any tick, and the first tick marks the session.
+    #[test]
+    fn a_right_got_while_no_importer_ran_is_refused_before_the_first_tick() {
+        for whose in ["file", "folder"] {
+            let (mut world, session) = World::read_once(&format!("find-start-got-{whose}"));
+            let open = if whose == "file" {
+                session.clone()
+            } else {
+                session.parent().unwrap().to_owned()
+            };
+            world.stop();
+            others_may_write(&open, true);
+            append(&session, &line(KEY, 2));
+            world.start();
+            let place = world.place(&session, 0);
+            assert_eq!(read(&place), Err(Unopened::Refused), "{whose}");
+            world.tick();
+            assert_eq!(world.find(KEY), Finding::Refused, "{whose}");
+            others_may_write(&open, false);
+            world.ticked(&session, lines(KEY, &[1, 2]).len());
+        }
     }
 
     /// A tick that is not whole after one that was, as it could not keep what it marked, leaves what

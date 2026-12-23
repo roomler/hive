@@ -734,6 +734,22 @@ impl Play {
         })
     }
 
+    /// The file that a start gives the readers of the session `n` before its first tick, by its path,
+    /// and the byte from which its lines may be shown: the file that a tick bound, where nothing marks
+    /// it, its session or a folder over it, and where it lies in the tree under the name of its
+    /// session at the path where a tick last found it, in the folders of that time.
+    pub(super) fn kept(&self, n: u32) -> Option<(String, usize)> {
+        let kept = self.model.kept(&session(n))?;
+        let mut at = kept.hint.as_str();
+        for id in std::iter::once(&kept.bound).chain(kept.above.iter().rev()) {
+            if self.at.get(at) != Some(id) {
+                return None;
+            }
+            at = parent(at);
+        }
+        (key_of(last_name(&kept.hint)) == Some(n)).then(|| (kept.hint.clone(), kept.from))
+    }
+
     /// Holds each line of the other account that a reader may show of a session, after the tick that
     /// saw `sight`, whose identities in the tree `ids` gives, to an excuse on the first such tick:
     /// from then on it is excused, until a tick leaves the session refused.

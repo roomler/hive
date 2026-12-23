@@ -437,6 +437,8 @@ impl Importer {
         keep: &mut dyn Keep,
     ) -> io::Result<Self> {
         let mut memory = Memory::read(home, harness)?;
+        // The readers have the files that the memory names while the log is read.
+        let places = Hold::new(home, harness, &memory);
         let bodies = keep.stored(KIND)?;
         let progressed = Progressed::read(harness, &bodies);
         // The memory of an older build is written anew at the first tick, as it differs from this.
@@ -486,7 +488,7 @@ impl Importer {
             refused: BTreeMap::new(),
             clock: Arc::new(SystemClock),
             holdings: BTreeMap::new(),
-            places: Hold::new(home, harness),
+            places,
         })
     }
 
