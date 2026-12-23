@@ -76,6 +76,9 @@ pub enum Resource {
     /// The budgets that the person sets by a command (phase 2): built, and served behind the switch of
     /// phase 2.
     Budgets,
+    /// The titles of the sessions, read from the same transcripts (phase 2): built, and served by a
+    /// server that reads them.
+    Titles,
     /// A resource that this build does not know, from a later revision. It has no path, and a
     /// server never names it.
     #[serde(other)]
@@ -85,7 +88,7 @@ pub enum Resource {
 impl Resource {
     /// Every resource that this build knows, served and reserved. [`Resource::Other`] is none of
     /// them.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::Installation,
         Self::Actor,
         Self::Projects,
@@ -109,6 +112,7 @@ impl Resource {
         Self::Search,
         Self::Transcripts,
         Self::Budgets,
+        Self::Titles,
     ];
 
     /// The name of the resource in the path, which is also its name on the wire.
@@ -137,6 +141,7 @@ impl Resource {
             Self::Search => "search",
             Self::Transcripts => "transcripts",
             Self::Budgets => "budgets",
+            Self::Titles => "titles",
             Self::Other => "other",
         }
     }
@@ -144,9 +149,12 @@ impl Resource {
     /// The phase that serves the resource first, or `None` for one this build does not know.
     pub fn phase(self) -> Option<u8> {
         match self {
-            Self::Inbox | Self::Proposals | Self::Secrets | Self::Transcripts | Self::Budgets => {
-                Some(2)
-            }
+            Self::Inbox
+            | Self::Proposals
+            | Self::Secrets
+            | Self::Transcripts
+            | Self::Budgets
+            | Self::Titles => Some(2),
             Self::Schedules => Some(3),
             Self::Search => Some(5),
             Self::Other => None,
@@ -155,12 +163,12 @@ impl Resource {
     }
 
     /// Whether this build holds the routes of the resource: every resource of phase 1, and those of
-    /// later phases that are built, `inbox`, `secrets`, `transcripts` and `budgets` of phase 2.
+    /// later phases that are built, `inbox`, `secrets`, `transcripts`, `budgets` and `titles` of phase 2.
     pub fn built(self) -> bool {
         self.phase() == Some(1)
             || matches!(
                 self,
-                Self::Inbox | Self::Secrets | Self::Transcripts | Self::Budgets
+                Self::Inbox | Self::Secrets | Self::Transcripts | Self::Budgets | Self::Titles
             )
     }
 
@@ -209,7 +217,8 @@ mod tests {
             | Resource::Secrets
             | Resource::Search
             | Resource::Transcripts
-            | Resource::Budgets => true,
+            | Resource::Budgets
+            | Resource::Titles => true,
             Resource::Other => false,
         }
     }
@@ -275,7 +284,7 @@ mod tests {
             .collect();
         assert_eq!(
             later_and_built,
-            ["inbox", "secrets", "transcripts", "budgets"]
+            ["inbox", "secrets", "transcripts", "budgets", "titles"]
         );
         assert!(
             !Resource::Other.built(),

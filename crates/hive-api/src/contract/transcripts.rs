@@ -12,6 +12,9 @@
 //! ([`TranscriptUnread`]). `404 not_found` is the answer for a session that the server does not
 //! hold, and for an `agent` that is no in-session worker of the session, its own agent among them.
 //!
+//! `GET /v1/titles` gives the titles of sessions, each read from the end of the same file
+//! ([`TitlePage`]).
+//!
 //! # Who may read
 //!
 //! The person. A server refuses with `403 origin_refused` a request of which it can tell that a
@@ -171,7 +174,12 @@ impl Shown {
     /// What is given of `text`, in which `masked` values were replaced before: all of it, or what
     /// stands before the last whole character within [`TEXT_MOST`] bytes.
     pub fn of(text: &str, masked: u32) -> Self {
-        let within = text.floor_char_boundary(TEXT_MOST);
+        Self::within(text, masked, TEXT_MOST)
+    }
+
+    /// [`Shown::of`] with the bound `most` in the place of [`TEXT_MOST`], as for a title.
+    pub fn within(text: &str, masked: u32, most: usize) -> Self {
+        let within = text.floor_char_boundary(most.min(TEXT_MOST));
         Self {
             text: text[..within].to_owned(),
             bytes: count(text.len()),
@@ -179,6 +187,49 @@ impl Shown {
             masked,
         }
     }
+}
+
+/// The most of a title that is given, in bytes of UTF-8. The rest of a longer one is cut.
+pub const TITLE_MOST: usize = 1024;
+
+/// Who gave a session its title. Serialised as its name.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TitledBy {
+    /// It is a name that the session was given: by the person, or by who started it.
+    Given,
+    /// The harness made it of the words of the session.
+    Harness,
+    /// A source that this build does not know, from a later revision.
+    #[serde(other)]
+    Other,
+}
+
+/// The title of a session, as its harness keeps it in the transcript.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SessionTitle {
+    /// The session.
+    pub session: SessionId,
+    /// The title, of [`TITLE_MOST`] bytes at most. It is words of the session: a client draws it as
+    /// text, on one line, and marks it as such beside what Hive says.
+    pub title: Shown,
+    /// Who gave it.
+    pub by: TitledBy,
+}
+
+/// The titles of sessions: `GET /v1/titles`.
+///
+/// The server reads each from the end of the transcript when it is asked, and keeps none. Of several
+/// the last of the names that the session was given counts, and without one the last title that the
+/// harness made. A session has no entry where it has no title, where the end of its file holds none,
+/// where its file cannot be read, and where the server does not hold the session: a client names it
+/// then as it does without this route, by its run and its agent.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct TitlePage {
+    /// The time of the answer.
+    pub at: Timestamp,
+    /// The titles, in the order in which their sessions were asked for.
+    pub items: Vec<SessionTitle>,
 }
 
 impl fmt::Debug for Shown {
