@@ -276,6 +276,8 @@ impl Layout {
             harness: HarnessDone::Claude { profiles },
             harness_asked: Some(true),
             looked_at: Vec::new(),
+            import_asked: None,
+            listed: Vec::new(),
         };
         record::write(&home, &record).expect("the record of setup");
         Self {

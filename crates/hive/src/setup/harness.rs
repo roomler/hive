@@ -993,6 +993,7 @@ impl Again {
             (options.no_path, "--no-path"),
             (options.no_logon, "--no-logon"),
             (options.no_harness, NO_HARNESS),
+            (options.no_import, "--no-import"),
             (options.remove_home, "--remove-home"),
         ];
         let full = |folders: &[PathBuf]| -> Vec<PathBuf> {
@@ -1085,6 +1086,11 @@ impl Call {
         prefix.into_iter().chain(home).collect()
     }
 
+    /// The line that runs `words` on `path`, which stands behind them without a word of its own.
+    pub fn on(&self, words: &str, path: &Path) -> String {
+        self.over(words, &[("", path)], false)
+    }
+
     /// The line of `words` and `paths`, which name the home where `takes_home` is set.
     fn over(&self, words: &str, paths: &[(&str, &Path)], takes_home: bool) -> String {
         let (text, powershell, whole) = with_paths(words, paths);
@@ -1105,15 +1111,20 @@ fn with_paths(words: &str, paths: &[(&str, &Path)]) -> (String, bool, bool) {
     let mut text = words.to_owned();
     let (mut powershell, mut whole) = (false, true);
     for (word, path) in paths {
+        let word = if word.is_empty() {
+            String::new()
+        } else {
+            format!(" {word}")
+        };
         match shell::quoted(path) {
             Some(quoted) => {
                 powershell |= quoted.powershell;
-                text.push_str(&format!(" {word} {}", quoted.word));
+                text.push_str(&format!("{word} {}", quoted.word));
             }
             None => {
                 whole = false;
                 powershell |= cfg!(windows);
-                text.push_str(&format!(" {word} {}", in_place_of("folder", path)));
+                text.push_str(&format!("{word} {}", in_place_of("folder", path)));
             }
         }
     }

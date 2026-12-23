@@ -13,12 +13,14 @@ use std::process::{Command, Output, Stdio};
 
 use hive::daemon::ids;
 use hive::daemon::install::{Entry, Installed as Entered, installed};
+use hive::import::folders as import;
 use hive::setup::alone::{Alone, alone};
 use hive::setup::binary::same_file;
 use hive::setup::layout::Layout;
 use hive::setup::record::{self, LogonDone};
 use hive::setup::serving::{Serving, serving};
 use hive::setup::steps::{Outcome, State};
+use hive_claude::adapter::HARNESS;
 use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
 use hive_core::place::System;
 use hive_core::time::Timestamp;
@@ -183,6 +185,56 @@ fn setup_then_undo_with_remove_home_leaves_the_files_as_they_were() {
         before,
         "undo with --remove-home leaves every file as it was before setup"
     );
+}
+
+/// Setup lists the past sessions of the profile and says so; undo takes that entry off the list and
+/// leaves the one of the person. A setup with `--no-import` lists nothing, and neither does the next.
+#[test]
+fn setup_lists_the_past_sessions_and_undo_takes_its_own_entry_off() {
+    let folders = Folders::new("setup-prefix-past");
+    let projects = folders.profile.join("projects");
+    let project = projects.join("-work-one");
+    fs::create_dir_all(&project).expect("a project");
+    let transcript = project.join("10000000-0000-4000-8000-000000000001.jsonl");
+    fs::write(&transcript, "{}\n").expect("a transcript");
+    let home = folders.prefix_home();
+    let on_the_list = || import::listed(&home, HARNESS).expect("the list reads");
+    let of_import = |outcome: &Outcome| -> Vec<(State, String)> {
+        let steps = outcome.steps.iter().filter(|ran| ran.step == "import");
+        steps.map(|ran| (ran.state, ran.says.clone())).collect()
+    };
+    let mut words = vec!["--no-logon"];
+    words.extend(folders.config_dir());
+    let with = |more: &[&'static str]| [words.as_slice(), more].concat();
+
+    let set_up = outcome(&folders.setup(this_build(), &words), 0);
+    let said = of_import(&set_up);
+    assert!(
+        matches!(&said[..], [(State::Done, says)] if says.contains("the 1 conversation in it (3 bytes)")),
+        "{said:?}"
+    );
+    assert_eq!(on_the_list(), std::slice::from_ref(&projects));
+    let record = set_up.record.expect("a record");
+    assert_eq!(record.listed, std::slice::from_ref(&projects));
+    let again = outcome(&folders.setup(this_build(), &words), 0);
+    assert_eq!(of_import(&again)[0].0, State::Skipped);
+    assert_eq!(again.record.expect("a record").listed, record.listed);
+
+    let theirs = folders.test.folder().join("theirs");
+    import::add(&home, HARNESS, &theirs).expect("the person lists a folder");
+    outcome(&folders.setup(this_build(), &with(&["--undo"])), 0);
+    assert_eq!(on_the_list(), std::slice::from_ref(&theirs));
+
+    for more in [&["--no-import"][..], &[]] {
+        let left_out = outcome(&folders.setup(this_build(), &with(more)), 0);
+        assert_eq!(of_import(&left_out)[0].0, State::Skipped);
+        assert_eq!(on_the_list(), std::slice::from_ref(&theirs));
+    }
+    outcome(
+        &folders.setup(this_build(), &with(&["--undo", "--remove-home"])),
+        0,
+    );
+    assert_eq!(fs::read(&transcript).expect("it stays"), b"{}\n");
 }
 
 #[test]
@@ -449,8 +501,8 @@ fn setup_twice_changes_nothing_the_second_time() {
         .collect();
     assert_eq!(
         skipped,
-        ["place_binary", "add_path", "harness"],
-        "the binary is the installed one, the path is left, and the profile is set: {again:?}"
+        ["place_binary", "add_path", "harness", "import"],
+        "the binary is the installed one, the path is left, the profile is set, and its past sessions are listed: {again:?}"
     );
     assert_eq!(
         fs::read(record::file(&folders.prefix_home())).expect("the record reads"),

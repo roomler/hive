@@ -33,6 +33,7 @@ use super::binary;
 use super::harness::{self, Again, Call};
 use super::joins::{claude_options, setup_claude};
 use super::layout::{Layout, NoLayout};
+use super::past;
 use super::path;
 use super::record::{self, PathDone};
 use super::serving::{self, Serving};
@@ -42,13 +43,14 @@ use super::steps::{self, Found, Options, Outcome, Real, State, carry_out, planne
 /// The words that setup and undo take. Undo takes the same words as setup, so a program that set
 /// up with some words undoes with them; where the home holds a record, the record decides what is
 /// taken back, and a word that differs from it is said and passed over.
-pub const WORDS: [&str; 11] = [
+pub const WORDS: [&str; 12] = [
     "--prefix",
     "--home",
     "--config-dir",
     "--no-path",
     "--no-logon",
     "--no-harness",
+    "--no-import",
     "--json",
     "--dry-run",
     "--undo",
@@ -60,7 +62,7 @@ pub const WORDS: [&str; 11] = [
 pub const NAME: &str = "setup";
 
 /// What the command prints where its words are wrong.
-pub const USAGE: &str = "usage: hive setup [--prefix <folder>] [--home <folder>] [--config-dir <folder>]... [--no-path] [--no-logon] [--no-harness] [--json] [--dry-run]\n       hive setup --undo [the same words] [--gone <folder>]... [--remove-home]\n       hive setup claude [--config-dir <folder>]... [--dry-run] [--undo]\n";
+pub const USAGE: &str = "usage: hive setup [--prefix <folder>] [--home <folder>] [--config-dir <folder>]... [--no-path] [--no-logon] [--no-harness] [--no-import] [--json] [--dry-run]\n       hive setup --undo [the same words] [--gone <folder>]... [--remove-home]\n       hive setup claude [--config-dir <folder>]... [--dry-run] [--undo]\n";
 
 /// The about of `hive setup`, in the table of the command line and in its row of the commands of
 /// `docs/architecture.md`, section 7.
@@ -118,6 +120,13 @@ pub const COMMAND: Command = Command {
             many: false,
             required: false,
             about: "Sets up no profile of a harness.",
+        },
+        Word {
+            name: "--no-import",
+            value: Value::Flag,
+            many: false,
+            required: false,
+            about: "Leaves the past sessions of the profiles out, now and at every later setup.",
         },
         Word {
             name: "--json",
@@ -279,6 +288,7 @@ pub fn read(words: &[&str]) -> Result<Asked, Wrong> {
             "--no-path" => &mut options.no_path,
             "--no-logon" => &mut options.no_logon,
             "--no-harness" => &mut options.no_harness,
+            "--no-import" => &mut options.no_import,
             "--json" => &mut options.json,
             "--dry-run" => &mut options.dry_run,
             "--undo" => &mut options.undo,
@@ -816,6 +826,16 @@ fn found(
     let noted = record
         .as_ref()
         .is_none_or(|record| record.logon == Some(record::LogonDone::Installed));
+    let left_out =
+        options.no_import || record.as_ref().and_then(|record| record.import_asked) == Some(false);
+    let past = profiles
+        .iter()
+        .filter(|(_, state)| !options.undo && !left_out && *state != harness::Profile::NoFolder)
+        .map(|(profile, _)| {
+            let looked = past::looked(&layout.home, &past::projects(profile));
+            (profile.clone(), looked)
+        })
+        .collect();
     let entry = (options.undo && !options.no_logon && logon && !noted)
         .then(|| steps::entry_of(&this, &layout.home))
         .flatten();
@@ -862,6 +882,7 @@ fn found(
             .into_iter()
             .map(|(profile, _, line)| (profile, line))
             .collect(),
+        past,
         looked,
         default_home: user.map(|user| user.join(".hive")),
         path,
@@ -1407,6 +1428,7 @@ mod tests {
             "--no-path",
             "--no-logon",
             "--no-harness",
+            "--no-import",
             "--json",
             "--dry-run",
             "--undo",
@@ -1425,6 +1447,7 @@ mod tests {
                 no_logon: true,
                 no_harness: true,
                 gone: vec![PathBuf::from("three")],
+                no_import: true,
                 remove_home: true,
                 dry_run: true,
                 json: true,

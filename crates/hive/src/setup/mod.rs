@@ -82,6 +82,7 @@ pub mod harness;
 pub mod joins;
 pub mod layout;
 pub mod made;
+pub mod past;
 pub mod path;
 pub mod record;
 #[cfg(windows)]
