@@ -19,7 +19,7 @@ use hive_api::contract::transcripts::TranscriptResetReason;
 use hive_api::contract::views::{One, SessionState, SessionView};
 use hive_tui::transcript::hand::{Handed, Number, Places, Talk};
 use hive_tui::transcript::pages::{Piece, Whose};
-use hive_tui::transcript::running::{KINDS, Running};
+use hive_tui::transcript::running::Running;
 use hive_tui::transcript::view::{Came, PIECE, State};
 
 use super::super::code::Code;
@@ -255,22 +255,19 @@ fn answers(home: &Path, whose: Whose, asked: &Receiver<Talk>, to: &To) {
     }
 }
 
-/// What the event log knows of the session of `whose` now. `running` keeps the calls read before.
+/// What the event log knows of the session of `whose` now. `running` keeps the calls read before,
+/// and its module says why the events are asked for by the session alone.
 fn state(look: &Look<'_>, whose: Whose, running: &mut Running) -> Result<State, Fault> {
     loop {
         let mut params = vec![
             ("session", whose.session.to_string()),
-            ("kind", KINDS.to_owned()),
             ("limit", EVENTS.to_string()),
         ];
-        if let Some(agent) = whose.agent {
-            params.push(("agent", agent.to_string()));
-        }
         if let Some(after) = running.after() {
             params.push(("after", after.as_str().to_owned()));
         }
         let page: EventPage = look.get("events.list", "/v1/events", &params)?.typed;
-        if !running.take(&page) {
+        if !running.take(&page, whose.agent) {
             break;
         }
     }
@@ -295,10 +292,14 @@ fn state(look: &Look<'_>, whose: Whose, running: &mut Running) -> Result<State, 
 #[cfg(test)]
 mod tests {
     use hive_api::contract::transcripts::VIEWERS_MOST;
+    use hive_core::event::Data;
+    use hive_core::strategy::examples;
     use hive_testkit::mock_api::MockApi;
     use hive_testkit::runner::home::Home;
+    use serde_json::json;
 
     use super::super::super::client::Client;
+    use super::super::super::look::fake::{self, Fake};
     use super::super::tests::{mock, session};
     use super::*;
 
@@ -464,6 +465,38 @@ mod tests {
         };
         cockpit.wire.does(Talk::Open(Number(1), whose));
         assert!(matches!(cockpit.next(Number(1)), Came::Unread(says) if says == EARLIER));
+    }
+
+    #[test]
+    fn the_events_are_asked_for_by_the_session_alone_and_a_worker_s_calls_are_picked_here() {
+        let agent = |n: u8| format!("019af463-8f9b-7{n:03}-8203-040506070809");
+        let mut called = serde_json::to_value(
+            (examples().into_iter())
+                .find(|event| matches!(event.data, Data::ToolCalled(_)))
+                .expect("an example of a call"),
+        )
+        .expect("an event is written");
+        called["agent"] = json!(agent(1));
+        let items = json!([{
+            "state": "read", "cursor": "store.1", "again": false, "event": called,
+            "stored_version": 1,
+        }]);
+        let session = "019af463-8f9b-7001-8203-040506070809";
+        for (worker, runs) in [(1, true), (2, false)] {
+            let whose = Whose {
+                session: session.parse().expect("an id"),
+                agent: Some(agent(worker).parse().expect("an id")),
+            };
+            let fake = Fake::new().with("/v1/events", fake::page(items.clone()));
+            let look = Look::open(&fake, None).expect("the installation reads");
+            let state = state(&look, whose, &mut Running::default()).expect("a state");
+            assert_eq!(state.tool.is_some(), runs, "of the worker {worker}");
+            // For a list that is narrowed further the daemon reads its whole log.
+            assert_eq!(
+                fake.asked()[1..],
+                [format!("/v1/events?session={session}&limit=1000")]
+            );
+        }
     }
 
     #[test]
