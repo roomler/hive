@@ -435,6 +435,10 @@ kinds! {
     BudgetReached(budget::Reached),
     /// `budget.refused`
     BudgetRefused(budget::Refused),
+    /// `needs_you.rules_confirmed`
+    NeedsYouRulesConfirmed(needs::RulesConfirmed),
+    /// `needs_you.rules_lapsed`
+    NeedsYouRulesLapsed(needs::RulesLapsed),
     ; tests:
     /// `probe.made`, in its second version, which the tests read from its first by its upcast.
     Probe(tests::Probe),

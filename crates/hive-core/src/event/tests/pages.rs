@@ -670,6 +670,21 @@ const LISTS: &[List] = &[
         values: values::<crate::needs::FailureCause>,
     },
     List {
+        page: "docs/concepts/event.md",
+        place: "the row needs_you.* of the table of families",
+        form: Form::Text(
+            "why, as `because`: `taken_out` of their file, `changed` in it, `project_left` where a project in which they were confirmed left its place in the tree, or `asking_rule_went` where",
+        ),
+        words: &[
+            ("`taken_out`", "taken_out"),
+            ("`changed`", "changed"),
+            ("`project_left`", "project_left"),
+            ("`asking_rule_went`", "asking_rule_went"),
+        ],
+        of: "LapseCause",
+        values: values::<crate::needs::LapseCause>,
+    },
+    List {
         page: "docs/concepts/planner.md",
         place: "the rule Code decides what is open",
         form: Form::Text("a question is about a heading of the brief or about an input"),

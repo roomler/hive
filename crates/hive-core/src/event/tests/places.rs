@@ -487,6 +487,13 @@ pub(in crate::event) const NAMED: &[(&str, &str, What)] = &[
     ("needs_you.raised", "/options/#/then", Label),
     ("needs_you.raised", "/question", Label),
     ("needs_you.answered", "/text", Label),
+    ("needs_you.rules_confirmed", "/rules", Label),
+    (
+        "needs_you.rules_lapsed",
+        "/because(asking_rule_went)/rule",
+        RULE,
+    ),
+    ("needs_you.rules_lapsed", "/rules/#", RULE),
     ("task.created", "/checklist/#/by(script)/command", Label),
     ("task.created", "/checklist/#/by(verifier)/role", ROLE),
     ("task.created", "/checklist/#/text", Label),

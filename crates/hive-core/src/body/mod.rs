@@ -12,6 +12,11 @@
 //! So a record can be shown, summed and forwarded between nodes without anyone's words in it, and
 //! a body that retention removed leaves the record whole. The hash is computed by the store when
 //! it writes the body, and not here.
+//!
+//! One kind of event asks more of the scheme than [`BodyRef`] says: a writer makes no
+//! `needs_you.rules_confirmed` with another one than `sha256`, since the person confirms the rules
+//! by the hash of their text (`event::needs::RulesConfirmed`). It stands here and not in the doc of
+//! the type, which is a part of the document of the API.
 
 use core::fmt;
 
