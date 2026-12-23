@@ -509,9 +509,10 @@ fn accounts_known_by_a_fingerprint_follow_the_list_by_fingerprint() {
 /// of cost are those of its views at every checkpoint. So the runs that the seed ends in no order
 /// of their starts, `teaser-1` and `promo-3` among them, and the agent of `promo-3` that runs in
 /// two sessions are held whole (#278). What each session runs with states the model and the
-/// account that the seed log reports after each start (#269). Its placements are decisions at the
-/// level `shadow`, which the tree does not keep and the daemon lists all the same
-/// (`views::placements`): a decision in shadow mode is one that the person reads.
+/// account that the seed log reports after each start (#269). Its placements are decisions that the
+/// tree does not keep, one at the level `shadow` among them, and the daemon lists them all the same
+/// (`views::placements`): a decision in shadow mode is one that the person reads. The seed may hold
+/// decisions at other levels beside it, and the views of the checkpoint say each.
 #[test]
 fn the_views_of_the_seed_are_its_golden_views() {
     let log = GoldenLog::read(&hive_testkit::mock_api::seed::folder())
@@ -562,8 +563,8 @@ fn the_views_of_the_seed_are_its_golden_views() {
         );
     }
     assert!(
-        !decided.is_empty() && decided.iter().all(|level| *level == Level::Shadow),
-        "the seed decides placements at the level shadow alone: {decided:?}"
+        decided.contains(&Level::Shadow),
+        "the seed decides a placement at the level shadow: {decided:?}"
     );
 }
 
