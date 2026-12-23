@@ -964,11 +964,7 @@ pub fn events() -> Vec<String> {
             next(58),
             58,
             hive.clone().by(person.clone()),
-            needs::Answered {
-                item: limit_item,
-                choice: Some(0),
-                text: None,
-            },
+            needs::Answered::new(limit_item, Some(0), None),
         ),
         made(
             next(58),
