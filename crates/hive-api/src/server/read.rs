@@ -585,9 +585,11 @@ impl Made for Unmade {
     }
 }
 
-/// The views lent for one judgement: called with what judges by them, which it calls once, so that
+/// The views lent for one judgement: called with what judges by them, which it calls, so that
 /// a daemon lends its views under the lock of its hub for that judgement alone and reads its log
-/// outside it (`events::read_lent`, `Stream::next_lent`).
+/// outside it (`events::read_lent`, `Stream::next_lent`). What judges may be called again with the
+/// views as they stand later, where the first held less than it asked for, and its last call alone
+/// stands: it keeps nothing of those before.
 pub type Lend<'l> = dyn Fn(&mut dyn FnMut(&dyn Views)) + 'l;
 
 /// What the files of the person say, which no event says: the project tree with its moves, the

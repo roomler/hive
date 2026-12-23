@@ -101,7 +101,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinHandle;
 
 use super::diagnostics::Diagnostics;
-use super::hub::{Hub, with_the_turn};
+use super::hub::{Hub, lend};
 use super::served::{self, Aside, Beside, Frames};
 use super::sources::Deadline;
 
@@ -385,13 +385,7 @@ where
 {
     fn next(&self, stream: &mut Stream, newest: Option<&Position>) -> Result<Next, StoreError> {
         let hub = &self.hub;
-        stream.next_lent(
-            &self.reader,
-            &|judge| {
-                with_the_turn(hub, |_| true, |hub| hub.with_views(|views| judge(views)));
-            },
-            newest,
-        )
+        stream.next_lent(&self.reader, &|judge| lend(hub, judge), newest)
     }
 }
 
