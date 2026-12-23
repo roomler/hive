@@ -5,6 +5,10 @@
 //! contract alone. What the harness names, the tool of a call and the type of a line, is a part of
 //! [`Said::text`], which a surface sets behind its mark. So no text can say of itself who said it.
 //!
+//! A tab stands as blanks and an end of a line as one, however it was written, since most of a
+//! conversation is code and what a tool printed ([`laid`]). Every other character that moves a terminal
+//! or is not seen is for the surface to write as its escape.
+//!
 //! What an item does not show is said: a text that the daemon cut, with its true length, the values
 //! of the vault that stand as handles, an image, a line that is not known.
 //!
@@ -20,6 +24,9 @@ use hive_api::contract::transcripts::{
     TranscriptResetReason,
 };
 
+use crate::draw::layout::width_of;
+use crate::page::needs::plain;
+
 /// The most lines of a text that is folded.
 pub const FOLDED_LINES: usize = 8;
 
@@ -31,7 +38,7 @@ pub const FOLDED_CHARACTERS: usize = 640;
 pub struct Said {
     /// Who said it and what it is, in Hive's words.
     pub lead: String,
-    /// Its text, which a surface sets behind its mark, or `None` where it has none.
+    /// Its text ([`laid`]), which a surface sets behind its mark, or `None` where it has none.
     pub text: Option<String>,
     /// How long the whole text is in bytes, as far as the item says it.
     pub bytes: u64,
@@ -143,6 +150,42 @@ pub fn reset(reason: TranscriptResetReason) -> &'static str {
     }
 }
 
+/// A tab leads to the next column that is a multiple of this.
+pub const TAB: usize = 4;
+
+/// `text` with blanks in the place of each tab, up to the next multiple of [`TAB`] columns in its
+/// line, and with no carriage return before a line feed. So code and what a tool printed read as they
+/// do elsewhere. The blanks are in the text before it is folded and wrapped, so they count there.
+fn laid(text: &str) -> String {
+    if !text.contains(['\t', '\r']) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut lines = text.split('\n').peekable();
+    while let Some(line) = lines.next() {
+        let goes_on = lines.peek().is_some();
+        let line = if goes_on {
+            line.strip_suffix('\r').unwrap_or(line)
+        } else {
+            line
+        };
+        let mut column = 0;
+        for (at, part) in line.split('\t').enumerate() {
+            if at > 0 {
+                let blanks = TAB - column % TAB;
+                out.extend(std::iter::repeat_n(' ', blanks));
+                column += blanks;
+            }
+            out.push_str(part);
+            column += usize::from(width_of(&plain(part)));
+        }
+        if goes_on {
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// The start of `text` that stands where it is folded, or `None` where the whole of it is that short.
 pub fn folded(text: &str) -> Option<&str> {
     let lines = text
@@ -189,7 +232,7 @@ pub fn said(item: &TranscriptItem, calls: &mut Calls) -> Said {
         notes: Vec::new(),
     };
     let set = |said: &mut Said, text: &Shown| {
-        said.text = Some(text.text.clone());
+        said.text = Some(laid(&text.text));
         said.bytes = text.bytes.get();
         notes_of(text, &mut said.notes);
     };
@@ -209,7 +252,7 @@ pub fn said(item: &TranscriptItem, calls: &mut Calls) -> Said {
             );
             // The name of a tool is one line, whatever it holds.
             let name = tool.text.replace('\n', "\\u{a}");
-            said.text = Some(format!("{name} {}", input.text));
+            said.text = Some(laid(&format!("{name} {}", input.text)));
             said.bytes = tool.bytes.get().saturating_add(input.bytes.get());
             said.folds = true;
             notes_of(tool, &mut said.notes);
@@ -470,6 +513,33 @@ mod tests {
             Some("1 record of the harness's own is not shown.")
         );
         assert!(unfinished(120).is_some_and(|said| said.contains("120 bytes")));
+    }
+
+    #[test]
+    fn a_tab_stands_as_blanks_up_to_the_next_of_every_four_columns() {
+        for (text, want) in [
+            ("\tif x {\n\t\ty\n", "    if x {\n        y\n"),
+            ("a\tb\tc", "a   b   c"),
+            ("abcd\te", "abcd    e"),
+            // A wide letter takes two columns, and an escape as many as it has characters.
+            ("\u{4f1a}\tb", "\u{4f1a}  b"),
+            ("\u{1b}\tb", "\u{1b}  b"),
+            ("one\r\ntwo\r\n", "one\ntwo\n"),
+            // One of two is an end of the line, and no end of a line follows the last ones.
+            ("one\r\r\ntwo", "one\r\ntwo"),
+            ("one\rtwo\r", "one\rtwo\r"),
+        ] {
+            assert_eq!(laid(text), want, "{text:?}");
+        }
+        // Tabs alone fold as the blanks that they are.
+        let mut calls = Calls::default();
+        let tabs = ItemContent::Words {
+            text: Shown::of(&"\t".repeat(FOLDED_CHARACTERS), 0),
+        };
+        let said = said(&item(SaidBy::Harness, tabs), &mut calls);
+        let text = said.text.expect("a text");
+        assert_eq!(folded(&text).map(str::len), Some(FOLDED_CHARACTERS));
+        assert_eq!(said.bytes, 640, "its length is the one in the file");
     }
 
     #[test]

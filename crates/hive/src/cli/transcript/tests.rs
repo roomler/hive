@@ -180,7 +180,7 @@ fn the_end_of_a_conversation_says_who_said_what() {
 (1 value of the vault stands as its handle.)
 2026-12-06T09:00:49Z  tool, the result of call 2, which failed
 | report: no such command
-| \u{{9}}at line 1
+|     at line 1
 2026-12-06T09:00:56Z  person, an image that is not shown: PNG of 48213 bytes
 2026-12-06T09:00:56Z  somebody that the line does not name
 | This is what the shop shows.
