@@ -535,7 +535,7 @@ for (const [name, last] of STANDS) {
     const { commandsOf } = await renderer.module<typeof import("../../src/tabs/cockpit/actions/commands.ts")>("/src/tabs/cockpit/actions/commands.ts");
     const api = {};
     if (last !== undefined) commandsOf({ api, live: {}, clock: new HandClock() } as unknown as Parameters<typeof commandsOf>[0]).held.value = new Map([[ITEM, { ...last, who: WHO, panel: "needs" }]]);
-    t.assert.snapshot(lines(await under(renderer, "/src/tabs/cockpit/actions/Answers.vue", { ...ROW }, api)), { serializers: [(value: unknown) => String(value)] });
+    t.assert.snapshot(lines(await under(renderer, "/src/tabs/cockpit/actions/Answers.vue", { ...ROW, state: "open" }, api)), { serializers: [(value: unknown) => String(value)] });
   });
 }
 
@@ -625,14 +625,22 @@ test("neither markup nor a control character in the words of an option is acted 
 test("a row draws the answer where it has an item and stop and pause where it has a session, under one element", async () => {
   const { part } = await renderer.module<typeof import("../../src/tabs/cockpit/actions/part.ts")>("/src/tabs/cockpit/actions/part.ts");
   assert.deepEqual((part as { name: string }[]).map((one) => one.name), ["actions/needs", "actions/needs-became", "actions/runs", "actions/runs-became"]);
-  const row = async (id: string | null, of: string | null): Promise<string[]> => {
-    const html = await under(renderer, "/src/tabs/cockpit/actions/Needs.vue", { id, item: of, name: "reviewer", run: "shop/export-214", node: null });
+  const row = async (id: string | null, of: string | null, state: string | null = of === null ? null : "open"): Promise<string[]> => {
+    const html = await under(renderer, "/src/tabs/cockpit/actions/Needs.vue", { id, item: of, state, name: "reviewer", run: "shop/export-214", node: null });
     assert.match(html, /^<div class="actions"/);
-    return [...html.matchAll(/<button[^>]*>([^<]*)</g)].map((found) => found[1]!);
+    const buttons = [...html.matchAll(/<button([^>]*)>([^<]*)</g)].map((found) => ({ gone: found[1]!.includes(`class="gone" disabled`), words: found[2]! }));
+    // The room of the two buttons of an item stays where the item takes no answer.
+    const stand = buttons.filter((one) => !one.gone).map((one) => one.words);
+    assert.deepEqual(buttons.filter((one) => one.gone).map((one) => one.words), of !== null && !stand.includes("Answer") ? ["Answer", "Put aside"] : []);
+    return stand;
   };
   const session = "019af232-b200-7301-8000-000000000000";
   assert.deepEqual(await row(session, ITEM), ["Answer", "Put aside", "Stop", "Pause"]);
   assert.deepEqual(await row(null, ITEM), ["Answer", "Put aside"]);
   assert.deepEqual(await row(session, null), ["Stop", "Pause"]);
   assert.deepEqual(await row(null, null), []);
+  // What a rule took the person may still overturn. An item that waits no more, and one in a state that
+  // the page does not know, takes no answer, while its session is steered as before.
+  assert.deepEqual(await row(session, ITEM, "taken"), ["Answer", "Put aside", "Stop", "Pause"]);
+  for (const state of ["answered", "expired", "withdrawn", "other", "on_hold", null]) assert.deepEqual(await row(session, ITEM, state), ["Stop", "Pause"], String(state));
 });

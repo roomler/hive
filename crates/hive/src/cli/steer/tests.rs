@@ -430,3 +430,48 @@ fn the_session_is_a_required_word_of_both_actions() {
         "a pause asks nothing, so it takes no --yes"
     );
 }
+
+/// `hive inbox` over one item of the test in the state `state`, answered where it says so.
+fn listed(state: &str) -> String {
+    use crate::cli::look::fake::{after, id, page, ran};
+
+    let event: hive_core::event::EventId = id(2);
+    let person: hive_core::id::PersonId = id(3);
+    let answer = (state == "answered").then(|| {
+        json!({
+            "event": event, "by": {"kind": "person", "person": person}, "at": after(-1),
+            "choice": 0,
+        })
+    });
+    let item = json!({
+        "item": id::<hive_core::needs::NeedsYouId>(1), "number": 1,
+        "kind": {"kind": "question"}, "question": format!("sha256:{}", "a".repeat(64)),
+        "options": [], "recommended": null, "deadline": after(30), "raised_at": after(-4),
+        "project": null, "run": null, "agent": null, "session": null, "state": state,
+        "answer": answer, "aside_until": null, "blocked": 3, "cold_at": null,
+        "late_costs": null, "unpriced": false, "way": {"kind": "session"}, "rule_takes": null,
+    });
+    let (code, text, errors) = ran(
+        &Fake::new().with("/v1/inbox", page(json!([item]))),
+        &["inbox"],
+    );
+    assert_eq!((code, errors.as_str()), (Code::Done, ""));
+    text
+}
+
+/// The API may keep an item in the list that was answered, while its answer did not reach the
+/// session. The person reads there that it asks nothing any more.
+#[test]
+fn hive_inbox_says_what_became_of_an_item_that_waits_no_more_and_asks_for_no_answer_to_it() {
+    let asks = "Do not answer before";
+    let waits = listed("open");
+    assert!(
+        waits.contains(asks) && waits.ends_with("    expires in 30m, 3 blocked\n"),
+        "{waits}"
+    );
+    for state in ["answered", "expired", "withdrawn"] {
+        let text = listed(state);
+        assert!(text.ends_with(&format!("\n    {state}\n")), "{text}");
+        assert!(!text.contains(asks) && !text.contains("blocked"), "{text}");
+    }
+}

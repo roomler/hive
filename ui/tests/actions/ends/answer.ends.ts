@@ -69,12 +69,14 @@ async function reads(tab: Tab, short = false): Promise<number> {
 }
 
 /** The item that waits. `leaves` takes it from every later read of the inbox and lets the log go on, so that
- * the page reads again, and `now` gives the daemon's time. */
+ * the page reads again. `turns` lets the log go on by a few events, and has the item in every later read of
+ * the inbox in another state. `now` gives the daemon's time. */
 interface Waits {
   id: string;
   number: number;
   options: number;
   leaves: () => Promise<void>;
+  turns: (state: string) => Promise<void>;
   now: () => Promise<number>;
 }
 
@@ -86,8 +88,10 @@ async function onItem(words: string, then: (tab: Tab, item: Waits) => Promise<vo
     let found: InboxItemViewPage["items"][number] | undefined;
     const later = checkpoints();
     const read = async (): Promise<InboxItemViewPage> => (await running.ask("/v1/inbox")) as InboxItemViewPage;
+    let after = 0;
     while (later.length > 0) {
-      await running.release?.(later.shift()!);
+      after = later.shift()!;
+      await running.release?.(after);
       const inbox = await read();
       found = inbox.items.find((item) => item.options.length > 1 && item.way.kind !== "attach");
       if (found !== undefined) break;
@@ -109,19 +113,27 @@ async function onItem(words: string, then: (tab: Tab, item: Waits) => Promise<vo
       if (words !== "") {
         await tab.run(`{
           const json = Response.prototype.json, text = Response.prototype.text;
-          const other = (body) => { if (Array.isArray(body?.items)) body.items = body.items.filter((one) => one.item !== globalThis.left); const item = body?.item; if (item?.said) { ${words} } return body; };
-          Response.prototype.json = async function () { return other(await json.call(this)); };
-          Response.prototype.text = async function () { const body = await text.call(this); try { return JSON.stringify(other(JSON.parse(body))); } catch { return body; } };
+          const other = (body, url) => { if (Array.isArray(body?.items)) body.items = body.items.filter((one) => one.item !== globalThis.left); if (globalThis.turned && new URL(url).pathname === "/v1/inbox") body.items.unshift(globalThis.turned); const item = body?.item; if (item?.said) { ${words} } return body; };
+          Response.prototype.json = async function () { return other(await json.call(this), this.url); };
+          Response.prototype.text = async function () { const body = await text.call(this); try { return JSON.stringify(other(JSON.parse(body), this.url)); } catch { return body; } };
           null
         }`);
       }
       const { item } = found;
       const leaves = async (): Promise<void> => {
-        await tab.run(`globalThis.left = ${JSON.stringify(item)}`);
+        await tab.run(`globalThis.left = ${JSON.stringify(item)}; null`);
         assert.ok(later.length > 0, "the log goes on after the item was raised");
         for (const after of later.splice(0)) await running.release?.(after);
       };
-      await then(tab, { id: item, number: found.number, options: found.options.length, leaves, now: async () => Date.parse((await read()).at) });
+      const turned = found;
+      const turns = async (state: string): Promise<void> => {
+        await tab.run(`globalThis.turned = ${JSON.stringify({ ...turned, state, answer: state === "taken" ? BY_RULE : null })}; null`);
+        await tab.run(`globalThis.left = ${JSON.stringify(item)}; null`);
+        after += 7;
+        assert.ok(after < later[0]!, "the log goes on after the item was raised");
+        await running.release?.(after);
+      };
+      await then(tab, { id: item, number: found.number, options: found.options.length, leaves, turns, now: async () => Date.parse((await read()).at) });
       assert.deepEqual(tab.refused(), [], "the page asked another origin");
       assert.deepEqual(tab.errors(), [], "a script of the page failed");
       assert.deepEqual(tab.violations(), [], "the page broke its policy");
@@ -133,6 +145,9 @@ async function onItem(words: string, then: (tab: Tab, item: Waits) => Promise<vo
     await running.stop();
   }
 }
+
+/** The answer of a standing rule, which the person may overturn. */
+const BY_RULE = { event: "019af463-8f9b-7961-8203-040506070899", by: { kind: "rule", rule: "take-recommended" }, at: "2026-01-01T00:00:00Z", choice: 0 };
 
 const rowOf = (item: string): string => `.cockpit .panel.needs li[data-id="${item}"] .answer`;
 const says = (tab: Tab, text: string): Promise<unknown> => tab.waitFor((want) => [...document.querySelectorAll(".cockpit .panel.needs .answer > .became")].some((one) => one.textContent === want), text);
@@ -340,6 +355,74 @@ test("what is open stands where its row moves in the list, a permission whose wo
     await tab.wait(`.cockpit .panel.needs:not(:has(li[data-id="${item.id}"]))`);
     const focus = await tab.focused();
     assert.match(`${focus.role} ${focus.name}`, /^heading Needs you /);
+  });
+});
+
+test("an item that was answered loses its buttons where it stands, says so, and the focus in them goes to the heading of the panel", async () => {
+  await onItem("item.answer = null;", async (tab, item) => {
+    const row = rowOf(item.id);
+    const place = `.cockpit .panel.needs li[data-id="${item.id}"]`;
+    const names = `${row} > button`;
+    assert.deepEqual(await tab.texts(names), ["Answer", "Put aside"]);
+    await tab.run(`(() => { document.querySelector(${JSON.stringify(names)}).focus(); return null; })()`);
+    assert.match((await tab.focused()).name, /^Answer the item of /);
+    await item.turns("answered");
+    await tab.wait(`${place}:has(.answer > .gone)`);
+    assert.deepEqual(await tab.texts(`${names}:not(.gone)`), []);
+    assert.ok((await tab.texts(`${place} > .note`)).includes("answered"), "the row stands and says so");
+    const focus = await tab.focused();
+    assert.match(`${focus.role} ${focus.name}`, /^heading Needs you /);
+    assert.deepEqual(commands(tab), []);
+  });
+});
+
+for (const [width, height] of [[1280, 1000], [360, 1200]] as const) {
+  test(`no button of the session comes to where the answer to an item and putting it aside stood, at ${width} pixels`, async () => {
+    await onItem("item.answer = null;", async (tab, item) => {
+      await tab.size(width, height);
+      const place = `.cockpit .panel.needs li[data-id="${item.id}"]`;
+      /** Where the button with these words stands, in the page. */
+      const box = (words: string): Promise<{ x: number; y: number }> =>
+        tab.run(`(() => { const { x, y } = [...document.querySelectorAll(${JSON.stringify(`${place} .steer > button`)})].find((one) => one.textContent === ${JSON.stringify(words)}).getBoundingClientRect(); return { x: x + scrollX, y: y + scrollY }; })()`);
+      const places = async (): Promise<{ x: number; y: number }[]> => [await box("Answer"), await box("Put aside"), await box("Stop"), await box("Pause")];
+      /** The places as seen from the first of them: a line that the row says above them moves all alike. */
+      const from = (all: { x: number; y: number }[]): number[][] => all.map(({ x, y }) => [Math.round(x - all[0]!.x), Math.round(y - all[0]!.y)]);
+      const open = await places();
+      assert.ok(open[2]!.y > open[1]!.y, "the buttons of the session stand under those of its item");
+      for (const state of ["answered", "open", "expired", "taken", "withdrawn"]) {
+        await item.turns(state);
+        const takes = state === "open" || state === "taken";
+        await tab.wait(`${place}:has(.answer > ${takes ? "button:not(.gone)" : ".gone"})`);
+        const now = await places();
+        assert.deepEqual(from(now), from(open), state);
+        for (const at of [2, 3]) assert.ok(now[at]!.y >= open[at]!.y - 1, `${state}: no button of the session moves up`);
+        assert.equal((await tab.texts(`${place} .answer > button:not(.gone)`)).length, takes ? 2 : 0, state);
+      }
+      assert.deepEqual(commands(tab), []);
+    });
+  });
+}
+
+test("what became of an answer is put away once its item takes no other, and the focus goes to the heading of the panel", async () => {
+  await onItem("null;", async (tab, item) => {
+    const row = rowOf(item.id);
+    const place = `.cockpit .panel.needs li[data-id="${item.id}"]`;
+    await tab.click(`${row} > button:nth-of-type(1)`);
+    await tab.wait(`${OPEN} .options li`);
+    await reads(tab);
+    await meant(tab, option(1), () => tab.click(option(1)));
+    await says(tab, "The answer is recorded.");
+    await item.turns("answered");
+    await tab.wait(`${place}:has(.answer > .gone)`);
+    const put = `${row} > button:not(.gone)`;
+    assert.deepEqual(await tab.texts(put), ["Put away"]);
+    await tab.focus(put);
+    await tab.press("Enter");
+    await tab.wait(`${place}:not(:has(.answer > .became))`);
+    await tab.waitFor((heading) => document.activeElement === document.querySelector(heading), ".cockpit .panel.needs h2");
+    const focus = await tab.focused();
+    assert.match(`${focus.role} ${focus.name}`, /^heading Needs you /);
+    assert.equal(commands(tab).length, 1, "nothing but the answer was sent");
   });
 });
 
