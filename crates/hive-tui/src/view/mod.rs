@@ -193,6 +193,8 @@ pub struct View {
     pub folds: BTreeMap<Selected, bool>,
     /// What is open over the page.
     pub overlay: Option<Overlay>,
+    /// The mark of the inbox from which the open panel of an extension was opened, to which it closes.
+    from: Option<Marked>,
     /// Where each scrolled list starts on the screen.
     pub scroll: Scroll,
     /// The projects that the person chose, none for all, from which the picker opens. The cockpit
@@ -246,7 +248,8 @@ impl View {
         rows
     }
 
-    /// Keeps the mark on the same item after a new page, on the page and in the inbox. Where the
+    /// Keeps the mark on the same item after a new page, on the page and in the inbox, also in the one
+    /// that stands behind a panel. Where the
     /// item left, nothing is marked, and the place where it stood is kept for the next move.
     pub fn keep(&mut self, before: &Page, page: &Page) {
         if let Some(selected) = self.selected
@@ -260,8 +263,11 @@ impl View {
         let runs: BTreeSet<RunId> = page.runs.iter().map(|block| block.run).collect();
         self.folds
             .retain(|row, _| row.run().is_none_or(|run| runs.contains(&run)));
-        if let Some(Overlay::Inbox(mark) | Overlay::Conversation(_, Some(mark))) = &mut self.overlay
-        {
+        let shown = match &mut self.overlay {
+            Some(Overlay::Inbox(mark) | Overlay::Conversation(_, Some(mark))) => Some(mark),
+            _ => self.from.as_mut(),
+        };
+        if let Some(mark) = shown {
             let at = inbox(page).position(|item| Some(item) == mark.item);
             if at.is_none() {
                 mark.item = None;
@@ -554,7 +560,11 @@ impl View {
             }
             None => {
                 self.overlay = Some(Overlay::Inbox(mark));
-                self.extend(key, mark.item, page, extensions)
+                let step = self.extend(key, mark.item, page, extensions);
+                if matches!(self.overlay, Some(Overlay::Panel(_))) {
+                    self.from = Some(mark);
+                }
+                step
             }
         }
     }
@@ -625,9 +635,10 @@ impl View {
     }
 
     /// A key in a panel of an extension: Esc closes it, Ctrl+C quits, and the panel takes the
-    /// rest.
+    /// rest. A panel that was opened from the inbox closes to it, with its item marked, so that the
+    /// next key acts on no other one.
     fn on_panel(&mut self, mut panel: Box<dyn Panel>, key: Key) -> Step {
-        match key {
+        let step = match key {
             Key::Esc => Step::Redraw,
             Key::Ctrl('c') => Step::Quit,
             _ => match panel.on_key(key) {
@@ -646,7 +657,11 @@ impl View {
                     Step::Send(ask)
                 }
             },
+        };
+        if self.overlay.is_none() {
+            self.overlay = self.from.take().map(Overlay::Inbox);
         }
+        step
     }
 
     /// A key that the view does not bind: the first extension that takes it decides.

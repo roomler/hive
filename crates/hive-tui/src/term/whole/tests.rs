@@ -299,6 +299,28 @@ proptest! {
     }
 }
 
+#[test]
+fn a_row_is_given_where_it_changed_or_the_window_did_and_not_once_its_letters_are_gone() {
+    let mut whole = Whole::default();
+    let mut given = |height: u16, clears: bool| {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 12, height));
+        let mut pen = Pen::new(&mut buffer, Depth::Plain);
+        pen.text(0, 1, 12, "\u{436}\u{443}\u{43a}", Ink::Text);
+        if clears {
+            pen.clear(0, 0, 12, height);
+        }
+        let rows = whole.take(&mut buffer);
+        rows.into_iter().map(|(y, _)| y).collect::<Vec<_>>()
+    };
+    assert_eq!(given(2, false), [1]);
+    assert!(given(2, false).is_empty());
+    // A window of another size begins empty.
+    assert_eq!(given(3, false), [1]);
+    // What is written over such a text takes its marks away, and the row is that of ratatui again.
+    assert!(given(3, true).is_empty());
+    assert_eq!(given(3, false), [1]);
+}
+
 /// [`Letters`] writes what the backend of the cockpit writes, but for the styles.
 #[cfg(unix)]
 #[test]

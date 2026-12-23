@@ -11,7 +11,7 @@ use proptest::prelude::*;
 
 use super::keys::{Binding, Key};
 use super::{Marked, Overlay, Selected, Step, View};
-use crate::extend::{Extension, Reply};
+use crate::extend::{Ask, Extension, Panel, PanelStep, Reply};
 use crate::load::Stale;
 use crate::page::zone::Zone;
 use crate::page::{CardRow, Need, NeedsRow, Number, Page, RunBlock, RunState};
@@ -606,6 +606,88 @@ fn the_mark_of_the_inbox_under_a_conversation_stays_with_its_item() {
     assert_eq!(closed(&of(&[3, 2, 1])), moved);
     // The item left: nothing is marked by itself.
     assert_eq!(closed(&of(&[3, 1])), Marked { item: None, at: 0 });
+}
+
+/// An extension that opens a panel at `y`, which closes at `n`, asks at Enter and takes every other
+/// key.
+struct Opens;
+
+struct Opened;
+
+impl Panel for Opened {
+    fn title(&self) -> String {
+        "a question".to_owned()
+    }
+
+    fn lines(&self, _: u16) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn on_key(&mut self, key: Key) -> PanelStep {
+        match key {
+            Key::Char('n') => PanelStep::Close,
+            Key::Enter => PanelStep::Ask(Ask {
+                what: "a call".to_owned(),
+                method: "POST",
+                target: "/v1/inbox".to_owned(),
+                body: Vec::new(),
+            }),
+            _ => PanelStep::Stay,
+        }
+    }
+}
+
+impl Extension for Opens {
+    fn bindings(&self) -> &'static [Binding] {
+        &[]
+    }
+
+    fn on_key(&self, key: Key, _: Option<&Selected>, _: &Page) -> Option<Reply> {
+        (key == Key::Char('y')).then(|| Reply::Open(Box::new(Opened)))
+    }
+}
+
+#[test]
+fn a_panel_that_was_opened_from_the_inbox_closes_to_it_with_its_item_marked() {
+    let of = |items: &[u8]| {
+        let items = items.iter().map(|n| needs(*n, 1, Some(0))).collect();
+        page(items, vec![block(1, true, cards(1, &[0]))])
+    };
+    let key = |view: &mut View, page: &Page, key| view.on_key(key, page, &[], &[&Opens]);
+    let marked = |view: &View| match &view.overlay {
+        Some(Overlay::Inbox(mark)) => Some(mark.item),
+        _ => None,
+    };
+    let first = of(&[3, 2, 1]);
+    for closes in [Key::Esc, Key::Char('n'), Key::Enter] {
+        let mut view = View::new();
+        press(&mut view, &first, &[Key::Char('i'), Key::Char('j')]);
+        key(&mut view, &first, Key::Char('y'));
+        key(&mut view, &first, Key::Char('x'));
+        assert!(
+            matches!(view.overlay, Some(Overlay::Panel(_))),
+            "{closes:?}"
+        );
+        // The list changes behind the panel, and the mark stays with its item.
+        let newer = of(&[4, 3, 2, 1]);
+        view.keep(&first, &newer);
+        key(&mut view, &newer, closes);
+        assert_eq!(marked(&view), Some(Some(item(2))), "{closes:?}");
+        // The next panel closes to where the list stands then, and Esc leaves the list.
+        press(&mut view, &newer, &[Key::Char('j')]);
+        key(&mut view, &newer, Key::Char('y'));
+        // Its item leaves: nothing is marked, so no key acts on another one.
+        let left = of(&[4, 3, 2]);
+        view.keep(&newer, &left);
+        key(&mut view, &left, closes);
+        assert_eq!(marked(&view), Some(None), "{closes:?}");
+        key(&mut view, &left, Key::Esc);
+        assert!(view.overlay.is_none(), "{closes:?}");
+        // One that was opened on the page closes to the page.
+        key(&mut view, &left, Key::Char('y'));
+        key(&mut view, &left, closes);
+        assert!(view.overlay.is_none(), "{closes:?}");
+    }
 }
 
 /// A run of a world: whether it is live, and the depths of its cards.
