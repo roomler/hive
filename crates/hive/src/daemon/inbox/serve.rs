@@ -210,7 +210,7 @@ fn answered(
 }
 
 /// The query of a route, by the reader of the route in the table and then as `Q`.
-fn read<Q: FromPairs>(route: &Route, query: &str) -> Result<Q, Problem> {
+pub(crate) fn read<Q: FromPairs>(route: &Route, query: &str) -> Result<Q, Problem> {
     let pairs = split(query).map_err(|bad| bad.problem())?;
     let pairs: Vec<(&str, &str)> = pairs
         .iter()
@@ -605,7 +605,7 @@ enum Asks {
 }
 
 /// The clock of one command: the time of its request.
-struct At(Timestamp);
+pub(crate) struct At(pub(crate) Timestamp);
 
 impl Clock for At {
     fn now(&self) -> Timestamp {

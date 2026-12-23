@@ -872,10 +872,10 @@ fn a_launched_session_is_known_while_the_file_is_refused() {
     let clock = SimulatedClock::new(minute(0));
     let (mut watched, _lines) = start_on(&home, Arc::clone(&told) as _, Some(BOOT), &clock);
     watched.watch(&[session], 41, minute(1));
-    watched.ask_the_keepers(session, home.folder());
+    watched.ask_the_keepers(&[session], home.folder());
     assert!(!watched.knows(session), "by a hook alone");
     write_record(home.folder(), session, &record_of(41, Some(7)));
-    watched.ask_the_keepers(session, home.folder());
+    watched.ask_the_keepers(&[session], home.folder());
     assert!(watched.knows(session), "Watched::ask_the_keepers");
 }
 

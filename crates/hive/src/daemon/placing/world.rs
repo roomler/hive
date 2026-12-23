@@ -440,6 +440,13 @@ impl World {
         tree
     }
 
+    /// What the log tells of the budgets and of the starts of the runs.
+    pub fn told(&self) -> Told {
+        let mut told = Told::default();
+        rebuild(&mut told, &self.log(&self.lost).reader()).expect("the store in memory reads");
+        told
+    }
+
     /// The facts of a spawn of the session 31 at `at`. They are read twice, by the lines of cost and by the
     /// sums that are kept of them, and say the same.
     pub fn facts(&self, at: Timestamp) -> Result<Facts, NoFacts> {

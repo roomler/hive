@@ -69,7 +69,7 @@ fn the_record_of_a_keeper_names_the_process_of_its_session_where_that_process_ru
         write_record(home.folder(), session, &tree);
         let mut watched = Watched::new(Arc::clone(&told) as _);
         assert!(!watched.knows(session), "{case}: nothing was asked yet");
-        watched.ask_the_keepers(session, home.folder());
+        watched.ask_the_keepers(&[session], home.folder());
         assert_eq!(watched.knows(session), known, "{case}");
         let under = Held::Under(Process { id: 41, made: 7 });
         let harnesses = if known {
@@ -81,7 +81,7 @@ fn the_record_of_a_keeper_names_the_process_of_its_session_where_that_process_ru
         assert!(!watched.knows(draw_session(2)), "{case}: another session");
     }
     let mut watched = Watched::new(told);
-    watched.ask_the_keepers(session, home().folder());
+    watched.ask_the_keepers(&[session], home().folder());
     assert!(!watched.knows(session), "a home that launched nothing");
 }
 
@@ -103,7 +103,7 @@ fn a_record_that_names_no_harness_counts_for_nothing() {
         (Role::Harness, true, 0),
     ] {
         told.plays(41, role);
-        watched.ask_the_keepers(session, home.folder());
+        watched.ask_the_keepers(&[session], home.folder());
         assert_eq!(watched.knows(session), known, "{role:?}");
         assert_eq!(watched.harnesses().len(), usize::from(known), "{role:?}");
         assert_eq!(lines.taken().lines().count(), count, "{role:?}");
@@ -122,7 +122,7 @@ fn a_record_tells_a_session_with_more_rights_than_the_daemon() {
     let mut watched = Watched::new(Arc::clone(&told) as _);
     assert_eq!(watched.closed(), None, "nothing was asked yet");
     for asked in [vec![41], vec![]] {
-        watched.ask_the_keepers(session, home.folder());
+        watched.ask_the_keepers(&[session], home.folder());
         assert_eq!(watched.closed(), Some((session, 41)));
         assert_eq!(told.asked_shown(), asked);
     }
@@ -139,14 +139,14 @@ fn the_records_are_read_at_each_question() {
     write_record(home.folder(), one, &record_of(41, Some(7)));
     write_record(home.folder(), two, &record_of(42, Some(7)));
     let mut watched = Watched::new(Arc::clone(&told) as _);
-    watched.ask_the_keepers(one, home.folder());
+    watched.ask_the_keepers(&[one], home.folder());
     assert_eq!([one, two].map(|of| watched.knows(of)), [true, true]);
     told.ended(41);
-    watched.ask_the_keepers(one, home.folder());
+    watched.ask_the_keepers(&[one], home.folder());
     assert_eq!([one, two].map(|of| watched.knows(of)), [false, true]);
     let folder = home.folder().join(SESSIONS).join(two.to_string());
     fs::remove_file(folder.join(TREE)).expect("the record goes");
-    watched.ask_the_keepers(two, home.folder());
+    watched.ask_the_keepers(&[two], home.folder());
     assert_eq!([one, two].map(|of| watched.knows(of)), [false, false]);
 }
 
@@ -162,7 +162,7 @@ fn a_record_is_asked_only_where_no_hook_named_the_process() {
     let mut watched = Watched::new(Arc::clone(&told) as _);
     watched.watch(&[session], 41, minute(0));
     write_record(home.folder(), session, &record_of(42, Some(7)));
-    watched.ask_the_keepers(session, home.folder());
+    watched.ask_the_keepers(&[session], home.folder());
     assert_eq!(watched.harnesses().len(), 1, "the record is not read");
     assert!(watched.knows(session));
 
@@ -176,7 +176,7 @@ fn a_record_is_asked_only_where_no_hook_named_the_process() {
     let mut again = start();
     assert!(again.by_the_file_alone(session));
     assert!(!again.knows(session));
-    again.ask_the_keepers(session, home.folder());
+    again.ask_the_keepers(&[session], home.folder());
     assert!(again.knows(session), "by the record of its keeper");
     assert_eq!(again.harnesses().len(), 2, "what the file named counts too");
 }

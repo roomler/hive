@@ -58,6 +58,14 @@
 //! (`Hub::is_the_persons`), so no other read is asked about. The person who types the command in the
 //! shell of a session sends it from a process of that session, so the refusal says where to type it.
 //!
+//! # A budget
+//!
+//! The command that sets a budget is the person's as well, with the setting steer and without it: an agent
+//! never raises the cap that holds it. It is judged as an answer is. No session asks for a budget, so in the
+//! place of the one that asked stands each live session that the budget holds or may hold
+//! (`placing/setting.rs`), of which the watch has to know the process. No page sets a budget yet, so a
+//! refusal names a way in a terminal alone.
+//!
 //! # The person is not locked out
 //!
 //! A process whose climb broke off and whose environment leads to no session (`Whose::Unplaced`) is
@@ -83,6 +91,7 @@
 //! processes of one user. The page of the design names the ways past it (`docs/concepts/needs-you.md`,
 //! Whose an answer is).
 
+use hive_api::contract::budgets::BudgetOf;
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_core::id::SessionId;
 use hive_core::needs::NeedsYouId;
@@ -103,6 +112,8 @@ pub enum Persons {
     Page,
     /// The reading of the conversation of a session.
     Conversation,
+    /// The command that sets a budget, with its place, or `None` where its body does not read.
+    Budget(Option<BudgetOf>),
 }
 
 /// Why a request for what only the person does is not taken as the person's.
@@ -136,6 +147,16 @@ pub enum NotThePersons {
     /// It is a prompt, and may come from the processes of a session whose harness runs as the process
     /// of this id with more rights than the daemon.
     PromptMayBeOfASession(SessionId, u32),
+    /// It sets a budget, and comes from the processes of this session, as an answer does.
+    BudgetOfASession(SessionId, u32),
+    /// It sets a budget, and the system names no process that sent it.
+    BudgetUntold,
+    /// It sets a budget, and the watch knows no process of this live session, whose work that budget
+    /// holds or may hold.
+    HeldUnheld(SessionId),
+    /// It sets a budget, and may come from the processes of a session whose harness runs as the process
+    /// of this id with more rights than the daemon.
+    BudgetMayBeOfASession(SessionId, u32),
 }
 
 impl NotThePersons {
@@ -210,6 +231,28 @@ impl NotThePersons {
                     "The system does not say what started the program that sent the prompt. It may be the session {session}, which runs as the process {process} with more rights than the daemon. Type the same command by itself in a terminal that no session started and that was not opened as administrator, with no other program around it, or send it in the web UI, which hive open opens there."
                 ),
             ),
+            Self::BudgetOfASession(session, process) => (
+                ErrorCode::CommandRefused,
+                format!(
+                    "The command that sets a budget comes from a process of a session, and only the person sets one: it belongs to the process {process}, which runs the session {session}. Send it in a terminal that no session started, or end that session."
+                ),
+            ),
+            Self::BudgetUntold => (
+                ErrorCode::CommandRefused,
+                "The system names no process that sent the command that sets a budget, so it may be a session's: send it from this machine, in a terminal that no session started.".to_owned(),
+            ),
+            Self::HeldUnheld(session) => (
+                ErrorCode::CommandRefused,
+                format!(
+                    "The daemon does not know which process runs the session {session}, whose work that budget holds or may hold, so the command may be its own. Its next hook names that process: send the command again once the session went on, or end that session."
+                ),
+            ),
+            Self::BudgetMayBeOfASession(session, process) => (
+                ErrorCode::CommandRefused,
+                format!(
+                    "The system does not say what started the program that sent the command that sets a budget. It may be the session {session}, which runs as the process {process} with more rights than the daemon. Type the same command by itself in a terminal that no session started and that was not opened as administrator, with no other program around it, or end that session."
+                ),
+            ),
         };
         Problem::new(code, says)
     }
@@ -259,6 +302,15 @@ pub fn not_the_persons(
         .or_else(|| {
             closed.map(|(session, process)| NotThePersons::PromptMayBeOfASession(session, process))
         }),
+        (Persons::Budget(_), Whose::Session(session, process)) => {
+            Some(NotThePersons::BudgetOfASession(session, process))
+        }
+        (Persons::Budget(_), Whose::Untold(_)) => Some(NotThePersons::BudgetUntold),
+        (Persons::Budget(_), Whose::NoSession | Whose::Unplaced(..)) => (unheld
+            .map(NotThePersons::HeldUnheld))
+        .or_else(|| {
+            closed.map(|(session, process)| NotThePersons::BudgetMayBeOfASession(session, process))
+        }),
     }
 }
 
@@ -272,6 +324,7 @@ pub fn not_placed(whose: Whose, asked: Persons) -> Option<String> {
     let what = match asked {
         Persons::Item(item) => format!("a command on the item {item}"),
         Persons::Prompt(session) => format!("a prompt into the session {session}"),
+        Persons::Budget(_) => "a command that sets a budget".to_owned(),
         Persons::Code | Persons::Page | Persons::Conversation => return None,
     };
     let why = match why {
@@ -416,6 +469,46 @@ mod tests {
                 None,
             ),
             (
+                NotThePersons::BudgetOfASession(session(1), 41),
+                ErrorCode::CommandRefused,
+                &[
+                    "sets a budget",
+                    "a terminal that no session started",
+                    "or end that session",
+                    "the process 41, which runs the session ",
+                    session(1).to_string().as_str(),
+                ],
+                Some("web UI"),
+            ),
+            (
+                NotThePersons::BudgetUntold,
+                ErrorCode::CommandRefused,
+                &["sets a budget", "a terminal that no session started"],
+                Some("web UI"),
+            ),
+            (
+                NotThePersons::HeldUnheld(session(1)),
+                ErrorCode::CommandRefused,
+                &[
+                    "that budget holds or may hold",
+                    "once the session went on, or end that session",
+                    session(1).to_string().as_str(),
+                ],
+                Some("web UI"),
+            ),
+            (
+                NotThePersons::BudgetMayBeOfASession(session(1), 41),
+                ErrorCode::CommandRefused,
+                &[
+                    "Type the same command by itself in a terminal that no session started",
+                    "was not opened as administrator",
+                    "or end that session",
+                    "the process 41 with more rights than the daemon",
+                    session(1).to_string().as_str(),
+                ],
+                Some("web UI"),
+            ),
+            (
                 NotThePersons::PromptUntold,
                 ErrorCode::CommandRefused,
                 &["the prompt", "in the web UI, which hive open opens"],
@@ -470,6 +563,12 @@ mod tests {
                 NotThePersons::PromptUntold,
                 NotThePersons::PromptedUnheld(session(2)),
             ),
+            (
+                Persons::Budget(None),
+                NotThePersons::BudgetOfASession(session(1), 41),
+                NotThePersons::BudgetUntold,
+                NotThePersons::HeldUnheld(session(2)),
+            ),
         ] {
             let judged = |whose, unheld| not_the_persons(whose, asked, unheld, None);
             let of_no_session = [Whose::NoSession]
@@ -512,6 +611,10 @@ mod tests {
                 NotThePersons::PromptMayBeOfASession(session(1), 41),
             ),
             (
+                Persons::Budget(None),
+                NotThePersons::BudgetMayBeOfASession(session(1), 41),
+            ),
+            (
                 Persons::Code,
                 NotThePersons::PageMayBeOfASession(session(1), 41),
             ),
@@ -546,6 +649,7 @@ mod tests {
                 Persons::Prompt(session(2)),
                 NotThePersons::PromptedUnheld(session(2)),
             ),
+            (Persons::Budget(None), NotThePersons::HeldUnheld(session(2))),
         ] {
             assert_eq!(
                 not_the_persons(unplaced, asked, unheld, closed),

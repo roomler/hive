@@ -200,6 +200,7 @@ use hive_adapter::{
     Adapter, Cx, EndedTurn, Input, Known, ObserveError, Observed, OpenCall, Skipped, Standing,
     Tested, Tree as SessionTree,
 };
+use hive_api::contract::budgets::BudgetBody;
 use hive_api::contract::command::{Accepted, COMMAND, command_id};
 use hive_api::contract::cursor::{AnyUuid, Cursor};
 use hive_api::contract::door::{
@@ -282,7 +283,8 @@ use super::placing::files::Grounds;
 use super::placing::kept::Moved;
 use super::placing::laid::{self, Laid};
 use super::placing::learning::Learning;
-use super::placing::{budgets, step};
+use super::placing::runs::Runs;
+use super::placing::{budgets, setting, step};
 use super::quiet::{Due, Look, Quiet, Spent};
 use super::router::{Asks, NoPolicies, Policies, Routed, Routing, Writing, decisions};
 use super::ruled::late::Late;
@@ -3224,6 +3226,11 @@ where
                         sanitizer: &self.sanitizer,
                         entropy: &self.entropy,
                     },
+                    budgets: setting::Shown {
+                        told: one_of(&followers),
+                        placed: (self.placing.as_ref())
+                            .map(|placing| (placing.grounds.as_ref(), placing.held.as_ref())),
+                    },
                 },
             );
             let asks = looking.map(RowsOfCall::missed).unwrap_or_default();
@@ -3607,9 +3614,11 @@ where
     /// that does not wait to be used, which its route refuses. The socket asks the system outside the
     /// lock of the hub, and hands what it said to [`Hub::not_the_persons`].
     pub fn asks_whose(&self, asked: &Asked<'_>, body: &[u8]) -> Option<Vec<(SessionId, Held)>> {
-        let persons = self.persons(asked)?;
+        let persons = self.persons(asked, body)?;
         match persons {
-            Persons::Item(_) | Persons::Prompt(_) => self.token_of_api_json(asked.headers).ok()?,
+            Persons::Item(_) | Persons::Prompt(_) | Persons::Budget(_) => {
+                self.token_of_api_json(asked.headers).ok()?;
+            }
             Persons::Code => {}
             Persons::Page => {
                 // Read as its route reads it, so no body is a code there and none here.
@@ -3622,8 +3631,8 @@ where
         }
         let about = self.about(persons);
         let mut watch = lock(&self.watch);
-        if let (Some(session), Some(home)) = (about, &self.home) {
-            watch.ask_the_keepers(session, home);
+        if let Some(home) = &self.home {
+            watch.ask_the_keepers(&about, home);
         }
         Some(watch.harnesses())
     }
@@ -3632,12 +3641,13 @@ where
     /// `whose` the system said that its connection is, or `None` where it is the person's, which its
     /// route then answers. Whose it is comes first, so a session is refused on an item that the view
     /// does not hold as well.
-    pub fn not_the_persons(&self, asked: &Asked<'_>, whose: Whose) -> Option<Answer> {
-        let persons = self.persons(asked)?;
+    pub fn not_the_persons(&self, asked: &Asked<'_>, body: &[u8], whose: Whose) -> Option<Answer> {
+        let persons = self.persons(asked, body)?;
         let about = self.about(persons);
         let (unheld, closed) = {
             let watch = lock(&self.watch);
-            (about.filter(|about| !watch.knows(*about)), watch.closed())
+            let unheld = about.into_iter().find(|about| !watch.knows(*about));
+            (unheld, watch.closed())
         };
         let not = sender::not_the_persons(whose, persons, unheld, closed);
         if not.is_none()
@@ -3648,24 +3658,50 @@ where
         not.map(|not| server::problem(&not.refuses(), &[]))
     }
 
-    /// The live session that `persons` is about: the one that asked the item, where the view holds
-    /// the item and one asked it, and the one that a prompt goes to.
-    fn about(&self, persons: Persons) -> Option<SessionId> {
+    /// The live sessions that `persons` is about: the one that asked the item, where the view holds
+    /// the item and one asked it, the one that a prompt goes to, and each whose work the budget holds or
+    /// may hold (`placing/setting.rs`).
+    fn about(&self, persons: Persons) -> Vec<SessionId> {
         let followers = self.projections();
-        let session = match persons {
-            Persons::Item(item) => one_of::<Inbox>(&followers).entry(item)?.session?,
-            Persons::Prompt(session) => session,
-            Persons::Code | Persons::Page | Persons::Conversation => return None,
+        let tree = tree_of(&followers);
+        let mut about = match persons {
+            Persons::Item(item) => {
+                let entry = one_of::<Inbox>(&followers).entry(item);
+                Vec::from_iter(entry.and_then(|entry| entry.session))
+            }
+            Persons::Prompt(session) => vec![session],
+            Persons::Budget(Some(place)) => {
+                let runs = Runs {
+                    tree,
+                    told: one_of(&followers),
+                };
+                let held = self.placing.as_ref().map(|placing| lock(&placing.held));
+                let mut sessions = one_of::<Unended>(&followers).between(None, NonZeroU64::MAX);
+                sessions.retain(|session| {
+                    let accounts = &self.world.accounts;
+                    setting::may_hold(place, *session, runs, held.as_deref(), accounts)
+                });
+                sessions
+            }
+            Persons::Code | Persons::Page | Persons::Conversation | Persons::Budget(None) => {
+                return Vec::new();
+            }
         };
-        (!done(tree_of(&followers), session)).then_some(session)
+        about.retain(|session| !done(tree, *session));
+        about
     }
 
     /// What of that which only the person does a request asks, where the door passes it, or `None`
-    /// for any other request. While the setting steer is off, the reading of a conversation alone.
-    fn persons(&self, asked: &Asked<'_>) -> Option<Persons> {
+    /// for any other request. While the setting steer is off, the reading of a conversation and the
+    /// command that sets a budget alone.
+    fn persons(&self, asked: &Asked<'_>, body: &[u8]) -> Option<Persons> {
         let reached = admit(&self.door, asked).ok()?.reach();
         if self.is_the_persons(&reached) {
             return Some(Persons::Conversation);
+        }
+        if matches!(&reached, Reached::Credential { route, .. } if route.id == "budgets.set") {
+            let place = read_body::<BudgetBody>(body).ok().map(|body| body.place);
+            return Some(Persons::Budget(place));
         }
         if !self.door.steer {
             return None;
@@ -5479,6 +5515,14 @@ where
                         cursor: self.cursor_at(Some(&at)),
                     },
                 ),
+                Decided::Said { event, at, says } => {
+                    let accepted = Accepted {
+                        command: id,
+                        event,
+                        cursor: self.cursor_at(Some(&at)),
+                    };
+                    server::json(202, &Saying { accepted, says })
+                }
                 Decided::Refused(answer) => answer,
             },
             Took::Read(..) => refused(ErrorCode::Internal, "A step of a read answers no request."),
@@ -5866,6 +5910,16 @@ fn one_of<P: std::any::Any>(followers: &Followers) -> &P {
             std::any::type_name::<P>()
         )
     })
+}
+
+/// The answer to a command whose route says more than the command, its event and the cursor
+/// ([`Decided::Said`]).
+#[derive(serde::Serialize)]
+struct Saying {
+    #[serde(flatten)]
+    accepted: Accepted,
+    #[serde(flatten)]
+    says: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Whether the watch of the harnesses lets go of a session: the tree holds no start of it, which

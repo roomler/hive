@@ -1460,7 +1460,7 @@ fn a_sender_that_does_not_read_is_refused_while_a_session_with_more_rights_runs(
             if !runs && status == 422 {
                 continue;
             }
-            let Some(answer) = hubbed.hub.not_the_persons(&asked, whose) else {
+            let Some(answer) = hubbed.hub.not_the_persons(&asked, b"", whose) else {
                 assert!(!refused, "{case}");
                 continue;
             };
@@ -1613,7 +1613,7 @@ fn a_session_taken_up_again_by_a_process_that_no_hook_knows_answers_nothing_as_t
                     path,
                     headers: &headers,
                 };
-                let refused = hubbed.hub.not_the_persons(&asked, Whose::NoSession);
+                let refused = hubbed.hub.not_the_persons(&asked, b"", Whose::NoSession);
                 let words =
                     refused.map(|answer| String::from_utf8_lossy(&answer.body).into_owned());
                 let named = format!("does not know which process runs the session {session}");
@@ -1669,7 +1669,7 @@ fn a_session_taken_up_again_by_a_process_that_no_hook_knows_answers_nothing_as_t
                 path,
                 headers: &headers,
             };
-            let refused = hubbed.hub.not_the_persons(&asked, Whose::NoSession);
+            let refused = hubbed.hub.not_the_persons(&asked, b"", Whose::NoSession);
             assert!(refused.is_none(), "{path}, {case}: the person is asked");
         }
     }
@@ -1724,7 +1724,7 @@ fn a_command_of_a_sender_that_was_not_placed_is_taken_and_said() {
         (Whose::NoSession, None, ""),
         (Whose::Untold(Untold::Gone), Some(422), ""),
     ] {
-        let refused = hubbed.hub.not_the_persons(&asked, whose);
+        let refused = hubbed.hub.not_the_persons(&asked, b"", whose);
         assert_eq!(refused.map(|answer| answer.status), status, "{whose:?}");
         let said = said.taken();
         assert!(said.contains(line), "{whose:?}: {said}");
@@ -1734,7 +1734,7 @@ fn a_command_of_a_sender_that_was_not_placed_is_taken_and_said() {
     let (asker, _) = hubbed.hub.watched().harnesses()[0];
     hubbed.hub.watched().let_go(asker);
     let refused =
-        (hubbed.hub).not_the_persons(&asked, Whose::Unplaced(Untold::Gone, Around::Silent));
+        (hubbed.hub).not_the_persons(&asked, b"", Whose::Unplaced(Untold::Gone, Around::Silent));
     assert_eq!(refused.map(|answer| answer.status), Some(422));
     assert_eq!(
         said.taken(),

@@ -63,10 +63,10 @@ fn recorded(home: &Path) -> Vec<(SessionId, Process)> {
 
 impl Watched {
     /// Takes from the records of the keepers of `home` which processes run the sessions that Hive
-    /// launched (the module doc), where the process of `session` is one that no hook and no record
-    /// of the harness named. After it [`Watched::knows`] says whether it is known by either.
-    pub fn ask_the_keepers(&mut self, session: SessionId, home: &Path) {
-        if self.told_of(session) {
+    /// launched (the module doc), where the process of one of `sessions` is one that no hook and no
+    /// record of the harness named. After it [`Watched::knows`] says whether each is known by either.
+    pub fn ask_the_keepers(&mut self, sessions: &[SessionId], home: &Path) {
+        if sessions.iter().all(|session| self.told_of(*session)) {
             return;
         }
         self.by_a_keeper.clear();

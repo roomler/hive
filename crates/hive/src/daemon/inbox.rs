@@ -777,7 +777,7 @@ fn made(around: &Around<'_>) -> Result<hive_core::clock::Draw, Unwritten> {
 }
 
 /// An event of Hive at a time and a place of the tree, with a made id, by `actor` where one acts.
-fn event(
+pub(super) fn event(
     around: &Around<'_>,
     at: Timestamp,
     (run, agent, session, turn): (

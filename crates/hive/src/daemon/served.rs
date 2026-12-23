@@ -11,7 +11,8 @@
 //! writer's own copy of each projection that it is checked against ([`Own`]). The hub hands the job
 //! to the keeper beside the jobs of the hooks (`keep.rs`), and answers `202` with
 //! [`Accepted`](hive_api::contract::command::Accepted) once what it wrote is kept and the
-//! projections reflect it: the command, its event, and the cursor of that event. A job that
+//! projections reflect it: the command, its event, and the cursor of that event, with what the route
+//! says beside them ([`Decided::Said`]). A job that
 //! refuses the command writes nothing, and its answer is the route's own (`422 command_refused` of
 //! the contract). A job whose write the store does not keep is answered as a hook whose write is
 //! not kept is.
@@ -129,11 +130,13 @@ use hive_orch::inbox::record::Inbox;
 use hive_store::contract::{
     Blobs, Position, Projection, Reader, Store, StoreError, Writer, catch_up,
 };
+use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 
 use super::hub::{Hub, NotWritten, with_the_turn};
 use super::inbox::serve::Shown;
+use super::placing::setting;
 use super::quiet::Look;
 use super::sources::Deadline;
 
@@ -148,6 +151,8 @@ pub struct Serving<'a> {
     pub actor: Option<&'a Actor>,
     /// What the routes of the inbox read beside that state (`inbox/serve.rs`).
     pub inbox: Shown<'a>,
+    /// What the command that sets a budget reads beside it (`placing/setting.rs`).
+    pub budgets: setting::Shown<'a>,
 }
 
 /// What a served resource answers a request with.
@@ -344,6 +349,16 @@ pub enum Decided {
         event: EventId,
         /// Its position in the log.
         at: Position,
+    },
+    /// As [`Decided::Recorded`], for a route whose answer says more than that. It is kept with the
+    /// command, so the same id again is answered as the first was, whatever holds by then.
+    Said {
+        /// The event.
+        event: EventId,
+        /// Its position in the log.
+        at: Position,
+        /// The members that stand in the answer beside those of every command.
+        says: Map<String, Value>,
     },
     /// A check refused the command before any write: it is answered with this answer, the route's
     /// own `422 command_refused`.

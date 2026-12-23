@@ -4007,7 +4007,7 @@ where
         Some(accepted) => asked_of_the_system(move || holder::whose(&accepted, harnesses)).await,
         None => holder::Whose::Untold(holder::Untold::Unanswered),
     };
-    let judging = Arc::clone(owned);
+    let (judging, given) = (Arc::clone(owned), body.to_vec());
     on_the_hub(hub, move |hub| {
         hub.not_the_persons(
             &Asked {
@@ -4015,6 +4015,7 @@ where
                 path: &judging.path,
                 headers: &judging.headers(),
             },
+            &given,
             whose,
         )
     })

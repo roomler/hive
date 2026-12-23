@@ -826,7 +826,7 @@ fn a_conversation_is_refused_to_a_session_whatever_the_setting_says() {
             assert_eq!(asks, route.id == "findings.list", "{}, {case}", route.id);
         }
         let refused = |whose| {
-            let answer = hub.not_the_persons(&token, whose)?;
+            let answer = hub.not_the_persons(&token, b"", whose)?;
             assert_eq!(answer.status, 403, "{whose:?}, {case}");
             assert_eq!(code(&answer), Some(ErrorCode::OriginRefused));
             Some(String::from_utf8_lossy(&answer.body).into_owned())

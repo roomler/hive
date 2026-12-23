@@ -4,12 +4,18 @@
 //! ([`Told::run`]). A session that continues another one takes the run that Hive opened around it into the
 //! run of that one, by the joins of the tree. So each run is taken as the one that it counts as, for what
 //! it spent and for what stands above it: a row of cost that was written before the join names the run of
-//! then.
+//! then. The budget that the person set for a run that was taken into another one holds that one as well: a
+//! join, which a session says of itself, takes no cap off.
+//!
+//! No event says a join, so nobody knows one after the fold. Where the run that started one was taken into
+//! another run, and both folded while the one that it started goes on, that other run stands above it no
+//! longer, nor does its budget.
 
 use std::collections::BTreeSet;
 
+use hive_core::account::Account;
 use hive_core::id::RunId;
-use hive_router::budget::Above;
+use hive_router::budget::{Above, Budget, Place};
 use hive_store::projections::tree::Tree;
 
 use super::budgets::{Run, Told};
@@ -42,6 +48,20 @@ impl Runs<'_> {
     /// The runs that count as a run, without that one.
     pub fn absorbed(&self, run: RunId) -> BTreeSet<RunId> {
         self.tree.runs_absorbed_into(run)
+    }
+
+    /// The budgets that commands set, of the places that `holds` takes. The one of a run that was taken
+    /// into another one is given at that one, where its work counts.
+    pub fn budgets(&self, accounts: &[Account], holds: impl Fn(&Place) -> bool) -> Vec<Budget> {
+        let counts = |place: Place| match place {
+            Place::Run(run) => Place::Run(self.counts_as(run)),
+            Place::Project(_) | Place::Account(_) => place,
+        };
+        let mut budgets = (self.told).budgets(accounts, |place| holds(&counts(*place)));
+        for budget in &mut budgets {
+            budget.place = counts(budget.place);
+        }
+        budgets
     }
 
     /// What stands right above a run.

@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
 use hive_claude::adapter::HARNESS;
+use hive_core::actor::Actor;
 use hive_core::clock::SimulatedClock;
 use hive_core::cost::Money;
 use hive_core::event::ReadEvent;
@@ -444,6 +445,35 @@ impl Played {
         body
     }
 
+    /// Sends the command that gives the budget of `place` the cap `cap` under the id `n`, and gives its
+    /// status and its answer.
+    fn sets(&mut self, n: u8, place: &Value, cap: Option<u64>) -> (u16, Value) {
+        let body = sets(place, cap);
+        let id = format!("019af463-8f9b-7000-8000-0000000000{n:02x}");
+        let token = self.hubbed.token.clone();
+        let host = format!("127.0.0.1:{PORT}");
+        let headers = [
+            ("Host", host.as_str()),
+            ("Authorization", token.as_str()),
+            ("Hive-Command", id.as_str()),
+        ];
+        let request = Request {
+            method: "POST",
+            path: "/v1/budgets",
+            query: "",
+            headers: &headers,
+            body: body.as_bytes(),
+        };
+        let hub = &mut self.hubbed.hub;
+        let answer = match hub.serve(&request) {
+            Served::Waits(waiting) => hub.answer_kept(waiting.kept_now()),
+            Served::Whole(answer) => answer,
+            _ => panic!("a command is answered whole"),
+        };
+        let body = serde_json::from_slice(&answer.body).expect("an answer is JSON");
+        (answer.status, body)
+    }
+
     /// The session calls a reviewer by the call `call`: what the harness is told to do with it.
     fn spawns(&mut self, call: &str) -> Value {
         self.posts(reviewer(call))["hookSpecificOutput"].take()
@@ -517,6 +547,16 @@ impl Played {
         };
         self.events().iter().filter_map(name).collect()
     }
+}
+
+/// The body of the command that gives the budget of `place` the cap `cap`.
+fn sets(place: &Value, cap: Option<u64>) -> String {
+    json!({ "place": place, "cap": cap, "unit": "money" }).to_string()
+}
+
+/// The place of a budget of the project `n`.
+fn of_project(n: u8) -> Value {
+    json!({ "kind": "project", "project": project_id(n) })
 }
 
 /// The hook before the call `call` of a reviewer.
@@ -2339,6 +2379,180 @@ fn no_act_of_a_session_makes_a_run_above_a_worker_unknown() {
         assert!(
             events.iter().filter_map(|event| event.run).all(starts),
             "{case}"
+        );
+    }
+}
+
+/// The person sets a budget by a command, for which the setting steer is not needed, and the next worker is
+/// held by it. A cap that is raised frees nothing that another one still holds, and the answer names that
+/// one.
+#[test]
+fn a_budget_that_the_person_sets_holds_the_next_worker_until_no_cap_does() {
+    let home = Homely::new("hub-set");
+    let price = home.price("opus");
+    let mut played = played(home, Some(Level::Enforce));
+    let (shop, web) = (of_project(1), of_project(2));
+    let (status, answer) = played.sets(1, &shop, Some(1));
+    assert_eq!(status, 202, "{RULES}: {answer}");
+    assert_eq!(answer["binds"], json!([]), "{RULES}");
+    assert_eq!(answer["unweighed"], json!([]), "{RULES}");
+    let told = played.spawns("toolu_1");
+    assert_eq!(told["permissionDecision"], "deny", "{RULES}: {told}");
+    let (status, answer) = played.sets(2, &web, Some(price + 1));
+    assert_eq!(status, 202, "{RULES}: {answer}");
+    let above = json!([{
+        "place": shop,
+        "cap": 1,
+        "unit": "money",
+        "per": "day",
+        "stands": { "kind": "command" },
+    }]);
+    assert_eq!(answer["binds"], above, "{RULES}");
+    let told = played.spawns("toolu_2");
+    assert_eq!(told["permissionDecision"], "deny", "{RULES}: {told}");
+    let taken = played.sets(3, &shop, None);
+    assert_eq!(taken.0, 202, "{RULES}: {}", taken.1);
+    assert_eq!(played.sets(3, &shop, None), taken, "the same id: {RULES}");
+    let told = played.spawns("toolu_3");
+    assert_eq!(told["updatedInput"]["model"], "opus", "{RULES}: {told}");
+    assert_eq!(played.sets(3, &shop, Some(1)).0, 409, "{RULES}");
+    assert_eq!(played.sets(4, &of_project(9), Some(1)).0, 404, "{RULES}");
+    let events = played.events();
+    let set: Vec<_> = (events.iter())
+        .filter_map(|event| match &event.data {
+            Data::BudgetSet(set) => Some((set.cap.map(Money::micros), event.actor.as_ref()?)),
+            _ => None,
+        })
+        .collect();
+    let caps: Vec<_> = set.iter().map(|(cap, _)| *cap).collect();
+    assert_eq!(caps, [Some(1), Some(price + 1), None], "{RULES}");
+    let is_a_person = |actor: &Actor| matches!(actor, Actor::Person { .. });
+    assert!(set.iter().all(|(_, by)| is_a_person(by)), "{RULES}");
+}
+
+/// Only the person sets a budget, whatever the setting steer says. A session that the budget holds and
+/// whose process nobody knows may be the one that sends the command.
+#[test]
+fn a_command_that_sets_a_budget_is_taken_from_the_person_alone() {
+    use crate::daemon::holder::{Untold, Whose};
+    use hive_api::contract::door::Asked;
+
+    for steer in [false, true] {
+        let home = Homely::new("hub-set-whose");
+        let mut played = played_in(VERSION, home, Some(Level::Enforce), steer);
+        // The daemon learns by the ask what stands above the project of the session.
+        played.spawns("toolu_1");
+        let events = played.events();
+        let session = events.iter().find_map(|event| match &event.data {
+            Data::SessionStarted(_) => event.session,
+            _ => None,
+        });
+        let session = session.expect("the session of the test started");
+        let host = format!("127.0.0.1:{PORT}");
+        let token = played.hubbed.token.clone();
+        let headers = [
+            ("Host", host.as_str()),
+            ("Authorization", token.as_str()),
+            ("Hive-Command", "019af463-8f9b-7000-8000-0000000000a1"),
+        ];
+        let asked = Asked {
+            method: "POST",
+            path: "/v1/budgets",
+            headers: &headers,
+        };
+        let (shop, till) = (sets(&of_project(1), None), sets(&of_project(3), None));
+        let refused = |played: &Played, body: &str, whose| {
+            let hub = &played.hubbed.hub;
+            assert!(hub.asks_whose(&asked, body.as_bytes()).is_some(), "{RULES}");
+            let answer = hub.not_the_persons(&asked, body.as_bytes(), whose)?;
+            let words = String::from_utf8_lossy(&answer.body).into_owned();
+            Some((answer.status, words))
+        };
+        let unheld = format!("does not know which process runs the session {session}, whose work");
+        for (body, whose, says) in [
+            (
+                &shop,
+                Whose::Session(session, 41),
+                "comes from a process of a session",
+            ),
+            (
+                &till,
+                Whose::Session(session, 41),
+                "comes from a process of a session",
+            ),
+            (
+                &shop,
+                Whose::Untold(Untold::Gone),
+                "names no process that sent",
+            ),
+            (&shop, Whose::NoSession, unheld.as_str()),
+        ] {
+            let answer = refused(&played, body, whose);
+            let (status, words) = answer.unwrap_or_else(|| panic!("{whose:?}: {RULES}"));
+            assert_eq!(status, 422, "{whose:?}: {words}");
+            assert!(words.contains(says), "{whose:?}: {words}");
+        }
+        // The project 3 holds no work of the session, and a body that does not read is refused by its
+        // route.
+        for body in [till.as_str(), "{}"] {
+            assert_eq!(refused(&played, body, Whose::NoSession), None, "{RULES}");
+        }
+        let ends = json!({ "hook_event_name": "SessionEnd", "reason": "other" });
+        played.posts(ends);
+        let after = refused(&played, &shop, Whose::NoSession);
+        assert_eq!(after, None, "no session runs: {RULES}");
+    }
+}
+
+/// What the item of a reached budget says is no longer so once the person gives that budget another cap.
+/// A cap of a project file goes on, and so does its item.
+#[test]
+fn the_item_of_a_reached_budget_goes_with_the_command_that_gives_it_another_cap() {
+    for by_command in [true, false] {
+        let home = if by_command {
+            Homely::new("hub-item-goes")
+        } else {
+            for_one("hub-item-stays")
+        };
+        let cap = home.price("opus") + 1;
+        let mut played = played_in(VERSION, home, Some(Level::Enforce), true);
+        let (shop, web) = (of_project(1), of_project(2));
+        if by_command {
+            assert_eq!(played.sets(1, &shop, Some(cap)).0, 202, "{RULES}");
+        }
+        played.spawns("toolu_1");
+        played.requested("a1");
+        played.posts(result("toolu_1", "a1", model("opus").as_str()));
+        played.spawns("toolu_2");
+        let raised = |played: &Played| {
+            let events = played.events();
+            let raised = events.iter().find_map(|event| match &event.data {
+                Data::NeedsYouRaised(item) => Some(item.id),
+                _ => None,
+            });
+            let withdrawn: Vec<_> = (events.iter())
+                .filter_map(|event| match &event.data {
+                    Data::NeedsYouWithdrawn(one) => Some((one.item, json!(one.cause))),
+                    _ => None,
+                })
+                .collect();
+            (raised, withdrawn)
+        };
+        let (item, _) = raised(&played);
+        let item = item.unwrap_or_else(|| panic!("the budget raises an item: {RULES}"));
+        // A cap of another place, and the same cap again, change nothing of it.
+        assert_eq!(played.sets(2, &web, Some(cap * 100)).0, 202, "{RULES}");
+        if by_command {
+            assert_eq!(played.sets(3, &shop, Some(cap)).0, 202, "{RULES}");
+        }
+        assert_eq!(raised(&played).1, Vec::new(), "{RULES}");
+        let (status, answer) = played.sets(4, &shop, Some(cap * 100));
+        assert_eq!(status, 202, "{RULES}: {answer}");
+        let goes = Vec::from_iter(by_command.then(|| (item, answer["event"].clone())));
+        assert_eq!(
+            raised(&played).1,
+            goes,
+            "by a command: {by_command}: {RULES}"
         );
     }
 }
