@@ -16,11 +16,16 @@
 //! neither the rest of a paste nor a key pressed too often answers its question. What became of a
 //! call stands on the screen under the words that name it ([`Ask::what`]), until the next key.
 //!
+//! A panel that shows more than the page holds names a route ([`Panel::reads`]), which the cockpit asks
+//! with `GET` alone, and it is handed the answer ([`Panel::read`]). A panel that has to hear how its call
+//! ended stays open while the call is under way ([`PanelStep::Send`]).
+//!
 //! What a question says is on the screen whole before the panel takes a key. A panel that moves its
 //! lines ([`Panel::moves`]) gives that up, and has to hold back its answers itself until each line
 //! was in sight ([`Panel::drawn`]): one that forgets it takes an answer to words that were on no
 //! frame, and nothing of the cockpit stops it.
 
+use crate::load::Asked;
 use crate::page::Page;
 use crate::view::Selected;
 use crate::view::keys::{Binding, Key};
@@ -83,6 +88,29 @@ pub trait Panel: Send {
         false
     }
 
+    /// The route that the panel wants to read now, a path with its query, or `None` for none. The
+    /// cockpit asks for it with `GET`, so it is one that changes nothing. It calls this after the panel
+    /// opened, after each [`Panel::hears`], and after a conflict ([`Panel::conflicts`]), so a panel names
+    /// its route once for each time that it wants it read.
+    fn reads(&mut self) -> Option<String> {
+        None
+    }
+
+    /// Takes the body of the answer to the last read, or why there is none. An answer to a read before it
+    /// is dropped. Gives whether what the panel asks changed with it: it then takes no key until the keys
+    /// rest, as after it opened. It is drawn again either way.
+    fn read(&mut self, answer: Result<Vec<u8>, Asked>) -> bool {
+        let _ = answer;
+        false
+    }
+
+    /// Hears that the call of [`PanelStep::Send`] did nothing, since something changed under it, with
+    /// what the daemon says of it. Nothing is sent again by itself. The panel takes no key until the keys
+    /// rest.
+    fn conflicts(&mut self, why: &str) {
+        let _ = why;
+    }
+
     /// What a key does. Esc closes every panel before it reaches this.
     fn on_key(&mut self, key: Key) -> PanelStep;
 
@@ -127,6 +155,11 @@ pub enum PanelStep {
     Close,
     /// The panel closes, and the cockpit calls the API.
     Ask(Ask),
+    /// The cockpit calls the API, and the panel stays until the call ends. Until then it takes no key but
+    /// Esc and Ctrl+C. After a conflict it stays and hears of it ([`Panel::conflicts`]). After every other
+    /// end it closes, and what became of the call is said as of every call. Where the person closed it
+    /// before, a conflict is said so as well.
+    Send(Ask),
 }
 
 /// A call of the API that an extension asks for: what it does, its method, its target, and its

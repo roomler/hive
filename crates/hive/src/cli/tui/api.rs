@@ -115,6 +115,7 @@ impl Asker {
                 Asked::Broken(why) => Undone::NotKnown(why),
                 // A daemon that started again after it read the call refuses the token of before, and
                 // one that failed may have taken the call before it did.
+                Asked::Refused { status: 409, title } => Undone::Conflict(title),
                 Asked::Refused { status, title } if status != 401 && status < 500 => {
                     Undone::Refused(title)
                 }
@@ -497,11 +498,13 @@ mod tests {
             ],
         );
         let mut asker = Asker::new(home.folder());
-        for (status, title) in [(409, "No"), (422, "No"), (404, "an answer of 404")] {
-            assert_eq!(
-                asker.call(&an_ask("POST")),
-                Err(Undone::Refused(title.to_owned()))
-            );
+        let no = || "No".to_owned();
+        for (status, undone) in [
+            (409, Undone::Conflict(no())),
+            (422, Undone::Refused(no())),
+            (404, Undone::Refused("an answer of 404".to_owned())),
+        ] {
+            assert_eq!(asker.call(&an_ask("POST")), Err(undone));
             assert!(asker.client.is_some(), "{status} keeps the client");
         }
         // A daemon that failed may have taken the call before it did.

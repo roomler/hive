@@ -137,6 +137,8 @@ pub enum Step {
     Older(TranscriptCursor),
     /// An extension asks the API ([`crate::extend::Ask`]).
     Ask(Ask),
+    /// The open panel asks the API and stays until the call ends.
+    Send(Ask),
     /// Draw the screen again, and pass the keys over until they rest: the open panel asks another
     /// question.
     Settle,
@@ -639,6 +641,10 @@ impl View {
                 }
                 PanelStep::Close => Step::Redraw,
                 PanelStep::Ask(ask) => Step::Ask(ask),
+                PanelStep::Send(ask) => {
+                    self.overlay = Some(Overlay::Panel(panel));
+                    Step::Send(ask)
+                }
             },
         }
     }

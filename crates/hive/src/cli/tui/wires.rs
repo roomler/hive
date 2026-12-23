@@ -24,7 +24,7 @@ use hive_api::contract::query::ProjectSet;
 use hive_api::contract::views::{Page, ProjectView};
 use hive_core::clock::Clock;
 use hive_tui::cockpit::inputs::{Inputs, Post};
-use hive_tui::cockpit::{self, Cockpit, Doer, Effect, Ended, Input};
+use hive_tui::cockpit::{self, Cockpit, Doer, Effect, Ended, Input, Reading};
 use hive_tui::draw::Screen;
 use hive_tui::extend::{Ask, Extension};
 use hive_tui::live;
@@ -180,12 +180,21 @@ pub struct Job {
     pub narrowing: ProjectSet,
 }
 
+/// A job of the caller's thread.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Request {
+    /// A call that an extension asked for.
+    Call(Ask),
+    /// A read of a route for a panel, with its number.
+    Read(Reading, String),
+}
+
 /// What the binary does for the cockpit: it sends loads to the loader and calls to the caller, holds
 /// the stream's connection, and remembers the narrowing.
 pub struct Wires {
     home: PathBuf,
     jobs: Sender<Job>,
-    calls: Sender<Ask>,
+    calls: Sender<Request>,
     /// Set once the cockpit is left: a call that waits is then never made.
     left: Arc<AtomicBool>,
     inputs: Post,
@@ -199,7 +208,7 @@ impl Wires {
     pub fn new(
         home: &Path,
         jobs: Sender<Job>,
-        (calls, left): (Sender<Ask>, Arc<AtomicBool>),
+        (calls, left): (Sender<Request>, Arc<AtomicBool>),
         inputs: Post,
     ) -> Self {
         let to = inputs.clone();
@@ -224,7 +233,10 @@ impl Doer for Wires {
                 let _ = self.jobs.send(Job { stale, narrowing });
             }
             Effect::Ask(ask) => {
-                let _ = self.calls.send(ask);
+                let _ = self.calls.send(Request::Call(ask));
+            }
+            Effect::Read(number, target) => {
+                let _ = self.calls.send(Request::Read(number, target));
             }
             Effect::Talk(talk) => self.conversation.does(talk),
             Effect::Stream {
@@ -291,13 +303,33 @@ pub fn loader(
     }
 }
 
-/// The caller's thread: one call of an extension at a time, in the order in which the person asked,
-/// until the cockpit is gone. It says of each that it goes to the daemon before it makes it. A call
-/// that waits as the cockpit is left is not made.
-pub fn caller(mut asker: api::Asker, asks: &Receiver<Ask>, inputs: &Post, left: &AtomicBool) {
-    for ask in asks {
+/// The caller's thread: one call of an extension or one read of a panel at a time, in the order in which
+/// they were asked for, until the cockpit is gone. It says of each call that it goes to the daemon before
+/// it makes it. What waits as the cockpit is left is not asked.
+pub fn caller(
+    mut asker: api::Asker,
+    requests: &Receiver<Request>,
+    inputs: &Post,
+    left: &AtomicBool,
+) {
+    for request in requests {
+        if left.load(Ordering::SeqCst) {
+            return;
+        }
+        let ask = match request {
+            Request::Call(ask) => ask,
+            Request::Read(number, target) => {
+                if inputs
+                    .send(Input::Read(number, asker.get(&target)))
+                    .is_err()
+                {
+                    return;
+                }
+                continue;
+            }
+        };
         let what = ask.what.clone();
-        if left.load(Ordering::SeqCst) || inputs.send(Input::Going { what }).is_err() {
+        if inputs.send(Input::Going { what }).is_err() {
             return;
         }
         let answer = asker.call(&ask);
@@ -342,7 +374,7 @@ mod tests {
         write_api_file(home.folder(), &file).expect("api.json is written");
         let (calls, asks) = mpsc::channel();
         let (post, inputs) = cockpit::inputs::channel();
-        calls.send(stop()).expect("taken");
+        calls.send(Request::Call(stop())).expect("taken");
         let asker = api::Asker::new(home.folder());
         // Nobody takes what is said, as the cockpit is gone: then nothing of the call goes out.
         drop(inputs);
@@ -419,6 +451,39 @@ mod tests {
         assert_eq!(handed.unseen, ["stop of reviewer: Refused. No."]);
     }
 
+    #[test]
+    fn a_read_of_a_panel_brings_the_body_of_the_route() {
+        let home = Home::new("tui-wires-read").expect("a home");
+        let mut options = mock_api::Options::new(
+            mock_api::logs().join("seed"),
+            home.folder().to_path_buf(),
+            mock_api::draw(),
+        );
+        options.request = WAIT;
+        let _server = MockApi::start(options).expect("the mock server starts");
+        let (requests, asks) = mpsc::channel();
+        let (post, inputs) = cockpit::inputs::channel();
+        for (number, target) in [(1, "/v1/inbox/rules/declared"), (2, "/v1/invented")] {
+            let read = Request::Read(Reading(number), target.to_owned());
+            requests.send(read).expect("taken");
+        }
+        drop(requests);
+        let asker = api::Asker::new(home.folder());
+        caller(asker, &asks, &post, &AtomicBool::new(false));
+        let Ok(Input::Read(Reading(1), Ok(body))) = inputs.recv_timeout(WAIT) else {
+            panic!("the route is read")
+        };
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+        assert!(body["item"]["rules"].is_array(), "{body}");
+        assert!(matches!(
+            inputs.recv_timeout(WAIT),
+            Ok(Input::Read(
+                Reading(2),
+                Err(Asked::Refused { status: 404, .. })
+            ))
+        ));
+    }
+
     fn stop() -> Ask {
         Ask {
             what: "stop of reviewer".to_owned(),
@@ -462,11 +527,18 @@ mod tests {
                 })
             ));
         }
+        wires.act(Effect::Read(Reading(7), "/v1/invented".to_owned()));
+        assert!(matches!(
+            inputs.recv_timeout(WAIT),
+            Ok(Input::Read(Reading(7), Err(Asked::NoDaemon)))
+        ));
         assert!(loads.try_recv().is_ok(), "the load still waits");
 
         let calls = wires.calls.clone();
         drop(wires);
-        calls.send(stop()).expect("the caller still listens");
+        calls
+            .send(Request::Call(stop()))
+            .expect("the caller still listens");
         // The end of the calls ends a caller that made this one, so that the test fails and does not hang.
         drop(calls);
         made.join().expect("the caller ends");
