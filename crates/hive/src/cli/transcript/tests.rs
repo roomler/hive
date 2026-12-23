@@ -181,13 +181,16 @@ fn the_end_of_a_conversation_says_who_said_what() {
 2026-12-06T09:00:28Z  agent
 | I look at the folder of the invoices of {shop}.
 2026-12-06T09:00:28Z  agent, call 1 of a tool
-| Bash {{"command":"ls invoices","description":"List the invoices"}}
+| Bash
+| description: List the invoices
+| command: ls invoices
 2026-12-06T09:00:35Z  tool, the result of call 1
 | invoice-001.txt
 | invoice-002.txt
 | invoice-003.txt
 2026-12-06T09:00:42Z  agent, call 2 of a tool
-| Bash {{"command":"report --password vault:client/reports-db"}}
+| Bash
+| command: report --password vault:client/reports-db
 (1 value of the vault stands as its handle.)
 2026-12-06T09:00:49Z  tool, the result of call 2, which failed
 | report: no such command

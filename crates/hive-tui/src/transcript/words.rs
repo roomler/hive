@@ -9,6 +9,9 @@
 //! conversation is code and what a tool printed ([`laid`]). Every other character that moves a terminal
 //! or is not seen is for the surface to write as its escape.
 //!
+//! What a tool was given stands as its fields below the name of the tool ([`super::fields`]), and as it
+//! is written where it has none.
+//!
 //! What an item does not show is said: a text that the daemon cut, with its true length, the values
 //! of the vault that stand as handles, an image, a line that is not known.
 //!
@@ -24,6 +27,7 @@ use hive_api::contract::transcripts::{
     TranscriptResetReason,
 };
 
+use super::fields::{Fields, Start};
 use crate::draw::layout::width_of;
 use crate::page::needs::plain;
 
@@ -44,9 +48,41 @@ pub struct Said {
     pub bytes: u64,
     /// Whether a surface shows only the start of a long text ([`folded`]): what a tool took and gave
     /// back, and what the harness wrote. The words of a person and of an agent stand whole.
-    pub folds: bool,
+    folds: bool,
+    /// The start of a long call that stands as its fields.
+    start: Option<Start>,
     /// What Hive says after the text, one sentence each.
     pub notes: Vec<String>,
+}
+
+impl Said {
+    /// The start of its text that stands where the surface folds it, or `None` where all of it stands.
+    pub fn start(&self) -> Option<&str> {
+        match &self.start {
+            Some(start) => Some(&start.text),
+            None => self.text.as_deref().filter(|_| self.folds).and_then(folded),
+        }
+    }
+
+    /// What Hive says below that start, up to the way to more, which each surface has of its own.
+    pub fn start_says(&self) -> String {
+        let mut says = format!("Only the start is shown, of {} bytes", self.bytes);
+        let Some(start) = &self.start else {
+            return says;
+        };
+        let more =
+            |count: u64, one: &str, many: &str| (count > 0).then(|| counted(count, one, many));
+        let parts: Vec<_> = [
+            more(start.go_on, "field goes on", "fields go on"),
+            more(start.left_out, "field is left out", "fields are left out"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        says.push_str(", where ");
+        says.push_str(&parts.join(" and "));
+        says
+    }
 }
 
 /// The numbers that the surface gave to the calls: by the item of each, so that a call that comes again
@@ -229,6 +265,7 @@ pub fn said(item: &TranscriptItem, calls: &mut Calls) -> Said {
         text: None,
         bytes: 0,
         folds: item.by == SaidBy::Harness,
+        start: None,
         notes: Vec::new(),
     };
     let set = |said: &mut Said, text: &Shown| {
@@ -252,11 +289,25 @@ pub fn said(item: &TranscriptItem, calls: &mut Calls) -> Said {
             );
             // The name of a tool is one line, whatever it holds.
             let name = tool.text.replace('\n', "\\u{a}");
-            said.text = Some(laid(&format!("{name} {}", input.text)));
+            let fields =
+                Fields::of(&input.text, input.cut, laid).filter(|_| folded(&name).is_none());
+            let whole = |fields: &str| format!("{}\n{fields}", laid(&name));
+            said.text = Some(match &fields {
+                Some(fields) => whole(&fields.whole()),
+                None => laid(&format!("{name} {}", input.text)),
+            });
             said.bytes = tool.bytes.get().saturating_add(input.bytes.get());
-            said.folds = true;
+            said.folds = fields.is_none();
+            said.start = fields.as_ref().and_then(Fields::start).map(|mut start| {
+                start.text = whole(&start.text);
+                start
+            });
             notes_of(tool, &mut said.notes);
             notes_of(input, &mut said.notes);
+            if fields.is_some_and(|fields| fields.unsaid()) {
+                said.notes
+                    .push("The text ends before the value of its last field.".to_owned());
+            }
         }
         ItemContent::Result {
             call,
@@ -531,14 +582,20 @@ mod tests {
         ] {
             assert_eq!(laid(text), want, "{text:?}");
         }
-        // The input of a call and its name are laid as the text of anybody, in one line together.
-        let call = ItemContent::Call {
-            call: None,
-            tool: Shown::of("a\tb", 0),
-            input: Shown::of("{\r\n\t\"path\": 1}", 0),
-        };
-        let called = said(&item(SaidBy::Agent, call), &mut Calls::default());
-        assert_eq!(called.text.as_deref(), Some("a   b {\n    \"path\": 1}"));
+        // A call is laid as the text of anybody: its name with the value of each field, or with an
+        // input that does not read as fields, in one line together.
+        for (input, want) in [
+            ("{\r\n\t\"path\": \"x\\ty\"}", "a   b\npath: x   y"),
+            ("{\r\n\t\"path\" 1}", "a   b {\n    \"path\" 1}"),
+        ] {
+            let call = ItemContent::Call {
+                call: None,
+                tool: Shown::of("a\tb", 0),
+                input: Shown::of(input, 0),
+            };
+            let called = said(&item(SaidBy::Agent, call), &mut Calls::default());
+            assert_eq!(called.text.as_deref(), Some(want), "{input:?}");
+        }
         // Tabs alone fold as the blanks that they are.
         let mut calls = Calls::default();
         let tabs = ItemContent::Words {
@@ -548,6 +605,62 @@ mod tests {
         let text = said.text.expect("a text");
         assert_eq!(folded(&text).map(str::len), Some(FOLDED_CHARACTERS));
         assert_eq!(said.bytes, 640, "its length is the one in the file");
+    }
+
+    /// A call of a tool with `input`, of which the daemon gives all, or its start.
+    fn given(tool: &str, input: &str, cut: bool) -> Said {
+        let mut input = Shown::of(input, 0);
+        input.cut = cut;
+        let content = ItemContent::Call {
+            call: None,
+            tool: Shown::of(tool, 0),
+            input,
+        };
+        said(&item(SaidBy::Agent, content), &mut Calls::default())
+    }
+
+    #[test]
+    fn what_a_tool_was_given_stands_as_its_fields_below_the_name_of_the_tool() {
+        let short = given("Bash", r#"{"command":"cd shop\n\tls","timeout":5}"#, false);
+        assert_eq!(
+            short.text.as_deref(),
+            Some("Bash\ncommand:\n  cd shop\n      ls\ntimeout: 5")
+        );
+        assert_eq!((short.start(), short.notes.len()), (None, 0));
+        let lines = "ls\\n".repeat(30);
+        let long = given(
+            "Bash",
+            &format!(r#"{{"command":"{lines}","timeout":5}}"#),
+            false,
+        );
+        assert_eq!(
+            long.start(),
+            Some("Bash\ncommand:\n  ls\n  ls\n  ls\n  ls\n  ls\ntimeout: 5")
+        );
+        assert_eq!(
+            long.start_says(),
+            "Only the start is shown, of 150 bytes, where 1 field goes on"
+        );
+        let many: Vec<_> = (0..9).map(|n| format!(r#""f{n}":"a\nb""#)).collect();
+        assert!(
+            given("Edit", &format!("{{{}}}", many.join(",")), false)
+                .start_says()
+                .ends_with(", where 7 fields go on and 2 fields are left out")
+        );
+        // What has no fields stands as it is written, and folds as any other text.
+        let plain = given("Bash", &"ls ".repeat(400), false);
+        assert_eq!(plain.start().map(str::len), Some(FOLDED_CHARACTERS));
+        assert_eq!(plain.start_says(), "Only the start is shown, of 1204 bytes");
+        assert!(
+            given(&"b".repeat(700), r#"{"a":1}"#, false)
+                .start()
+                .is_some()
+        );
+        // The end of a text that the daemon cut is told from an empty value.
+        let ends = |text: &str| given("Bash", text, true).notes.last().cloned();
+        let says = "The text ends before the value of its last field.";
+        assert_eq!(ends(r#"{"command":"#).as_deref(), Some(says));
+        assert_ne!(ends(r#"{"command":"ls"#).as_deref(), Some(says));
     }
 
     #[test]

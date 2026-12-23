@@ -5,10 +5,12 @@
 //! - [`stream`]: the frames of the live stream of a conversation, for the reader of a connection.
 //! - [`view`]: the view of `hive tui`, and [`hand`]: what goes between it and the threads that read
 //!   for it.
+//! - [`fields`]: what a tool was given, as its fields.
 //! - [`running`]: the tool that runs in a session, from the event log.
 //! - [`words`]: what Hive says of an item, in words that hold nothing of the conversation, and the
 //!   text of the item apart from them.
 
+pub mod fields;
 pub mod hand;
 pub mod pages;
 pub mod running;

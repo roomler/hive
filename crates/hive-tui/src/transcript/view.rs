@@ -135,8 +135,7 @@ impl Entry {
 
     /// The start of its text that stands while it is folded, or `None` where it stands whole.
     fn folds(&self) -> Option<&str> {
-        let text = self.said.text.as_deref().filter(|_| self.said.folds)?;
-        words::folded(text)
+        self.said.start()
     }
 
     /// Its rows at `width` columns: a line of Hive's that says when and who, the text behind the
@@ -171,10 +170,7 @@ impl Entry {
             rows.extend(lines.into_iter().map(|line| vec![(line, ink)]));
         }
         if start.is_some() {
-            let said = format!(
-                "(Only the start is shown, of {} bytes: enter opens it.)",
-                self.said.bytes
-            );
+            let said = format!("({}: enter opens it.)", self.said.start_says());
             rows.extend(hive(&said, Ink::Dim, width));
         }
         for note in &self.said.notes {
