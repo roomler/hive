@@ -3426,39 +3426,39 @@ where
                 .map(|twin| twin.stamp)
                 .or(stamp.filter(|_| held))
                 .and_then(|first| lock(&answers).of(&first));
-            let due = since
-                .zip(ask.as_ref())
-                .map(|(since, ask)| ruled::Due::of(since, &harness, ask.point));
+            let due = since.zip(ask.as_ref()).map(|(since, ask)| {
+                let is_closed = (rules.as_ref())
+                    .is_some_and(|(rules, _)| ruled::closes(rules.asker(), ask.point, ask.can));
+                ruled::Due::of(since, &harness, ask.point, is_closed)
+            });
             let mut not_reached = None;
             let mut too_late = false;
-            let decided = rules.filter(|_| known.is_none()).zip(ask.clone()).and_then(
-                |((rules, since), ask)| {
-                    let point = ask.point;
-                    let due = ruled::Due::of(since, &harness, point);
-                    let now = hub_clock.now();
-                    let decided = if due.is_late(now) {
-                        None
-                    } else if due.left(now).is_zero() {
-                        let decided = ruled::unasked(rules.asker(), ask, now);
-                        not_reached = NotReached::of(&decided, None);
-                        Some(decided)
-                    } else {
-                        let cache = ruled::reads_the_cache(&ask)
-                            .then(|| ruled::cache_now(&lock(&followers), &ask))
-                            .flatten();
-                        let within = due.left(hub_clock.now()).min(asks_within);
-                        let decided = rules.decide(ask, cache, within, hub_clock.as_ref());
-                        not_reached = NotReached::of(&decided, rules.asker().last_asked());
-                        // The shim gave up while the list was asked.
-                        (!due.is_over(hub_clock.now())).then_some(decided)
-                    };
-                    if decided.is_none() {
-                        too_late = true;
-                        not_reached = Some(NotReached::too_late(point));
-                    }
-                    decided
-                },
-            );
+            let asks = rules.filter(|_| known.is_none()).zip(due).zip(ask.clone());
+            let decided = asks.and_then(|(((rules, _), due), ask)| {
+                let point = ask.point;
+                let now = hub_clock.now();
+                let decided = if due.is_late(now) {
+                    None
+                } else if due.left(now).is_zero() {
+                    let decided = ruled::unasked(rules.asker(), ask, now);
+                    not_reached = NotReached::of(&decided, None);
+                    Some(decided)
+                } else {
+                    let cache = ruled::reads_the_cache(&ask)
+                        .then(|| ruled::cache_now(&lock(&followers), &ask))
+                        .flatten();
+                    let within = due.asks_within(hub_clock.now(), asks_within);
+                    let decided = rules.decide(ask, cache, within, hub_clock.as_ref());
+                    not_reached = NotReached::of(&decided, rules.asker().last_asked());
+                    // The shim gave up while the list was asked.
+                    (!due.is_over(hub_clock.now())).then_some(decided)
+                };
+                if decided.is_none() {
+                    too_late = true;
+                    not_reached = Some(NotReached::too_late(point));
+                }
+                decided
+            });
             // The decisions stand after the events of the input, in its batch. An input whose stamp
             // the hub took and whose answer it knows no more is asked again, and decides nothing:
             // its first take wrote what was decided then.
