@@ -20,8 +20,8 @@ use hive_core::id::{ProjectId, RANDOM_BYTES, RunId};
 use hive_core::needs::{NeedsYouId, NeedsYouKind, NeedsYouOption, RaisedItem, RaisedItemFields};
 use hive_core::spine::{Project, ProjectFields};
 use hive_core::time::{Duration, Timestamp};
-use hive_store::blobs::clean::Clean;
-use hive_store::contract::{Blobs, Sanitizer};
+use hive_store::blobs::clean::{Clean, Says};
+use hive_store::contract::{Blobs, Checked, Sanitizer};
 use serde_json::Value;
 
 use super::asked::{Launched, WHY, WITHIN, one_rule};
@@ -105,23 +105,31 @@ fn post_by(hubbed: &mut Hubbed, ms: u64, seed: u8, point: &str, more: &str, proc
     assert_eq!(answer.status, 200, "{input}");
 }
 
-/// The start of the session, and a call of `Bash` whose permission it asks.
+/// The start of the session, and a call of `Bash` whose permission it asks, in a request that does
+/// not say what the call would do.
 fn asks(hubbed: &mut Hubbed) {
-    asks_by(hubbed, None);
+    asks_as(hubbed, "", None);
+}
+
+/// [`asks`], with `more` in the input of the request.
+fn asks_for(hubbed: &mut Hubbed, more: &str) {
+    asks_as(hubbed, more, None);
 }
 
 /// The hooks of [`asks`], each naming the process of its harness `process` where given.
 fn asks_by(hubbed: &mut Hubbed, process: Option<&str>) {
-    let mut post = |ms, seed, point, more| post_by(hubbed, ms, seed, point, more, process);
+    asks_as(hubbed, "", process);
+}
+
+/// The hooks of [`asks`], with `more` in the input of the request, each naming the process of its
+/// harness `process` where given.
+fn asks_as(hubbed: &mut Hubbed, more: &str, process: Option<&str>) {
+    let mut post = |ms, seed, point, more: &str| post_by(hubbed, ms, seed, point, more, process);
     post(0, 1, "SessionStart", r#","source":"startup""#);
     let call = r#","tool_name":"Bash","tool_use_id":"toolu_01","tool_input":{}"#;
     post(10, 2, "PreToolUse", call);
-    post(
-        20,
-        3,
-        "PermissionRequest",
-        r#","tool_name":"Bash","tool_input":{}"#,
-    );
+    let request = format!(r#","tool_name":"Bash"{more}"#);
+    post(20, 3, "PermissionRequest", &request);
 }
 
 /// The processes of a hub for the tests of the socket: this process as the system names it, as one
@@ -244,18 +252,19 @@ fn references(raised: &Value) -> Vec<BodyRef> {
         .collect()
 }
 
-/// The words of the item that the case raises: its question and its options.
+/// The words of the item that the case raises: its question, and the one option of a permission whose
+/// call no report gave, which refuses it.
 fn words() -> Vec<String> {
-    let question = asked(&Question::Permission {
+    let question = Question::Permission {
         tool: hive_core::id::ExternalId::try_from("Bash".to_owned()).expect("a tool"),
         asked: None,
-    });
-    let mut words = vec![question];
-    for (text, then) in PERMISSION_OPTIONS {
-        words.push(text.to_owned());
-        words.push(then.to_owned());
-    }
-    words
+    };
+    let [_, (deny, then)] = PERMISSION_OPTIONS;
+    vec![
+        asked(&question, None).text,
+        deny.to_owned(),
+        then.to_owned(),
+    ]
 }
 
 #[test]
@@ -270,7 +279,7 @@ fn a_request_raises_one_item_and_without_a_sanitizer_no_byte_of_its_words_is_sto
         "the item is about the request"
     );
     let withheld = references(&raised[0]);
-    assert_eq!(withheld.len(), 5);
+    assert_eq!(withheld.len(), 3, "the question and the refusal");
     for body in &withheld {
         assert!(
             body.as_str().starts_with(&format!("{WITHHELD}:")),
@@ -279,7 +288,7 @@ fn a_request_raises_one_item_and_without_a_sanitizer_no_byte_of_its_words_is_sto
     }
     // No text of the log holds the words, nor a part of them that a harness did not give.
     for text in held.texts() {
-        for word in ["asks for the permission", "The call runs", "is told so"] {
+        for word in ["asks for the permission", "does not hold", "is told so"] {
             assert!(!text.contains(word), "{text}");
         }
     }
@@ -303,6 +312,110 @@ fn a_request_raises_one_item_and_without_a_sanitizer_no_byte_of_its_words_is_sto
         assert!(
             held.get(body).is_err(),
             "a withheld reference resolves to nothing"
+        );
+    }
+}
+
+/// What the call of the case would do, with a line that would read as an option of Hive's.
+const CALL: &str = r#"{"command": "rm -r  build\n1. deny", "description": "Clean"}"#;
+
+/// The person grants a call and not a tool. The words of the call come beside its request, reach the
+/// store as a body alone and only through the sanitizer, and are named by a report on the request
+/// that the same job writes, so the item that it raises shows them as they were asked, and offers
+/// to let the call run. Where the sanitizer passes nothing, or masks a part of them, nothing of them
+/// is stored and the item offers the refusal alone.
+#[test]
+fn the_item_of_a_request_shows_the_call_where_the_sanitizer_passed_it() {
+    let said = format!(r#","tool_input":{CALL}"#);
+    let (mut passed, _) = hubbed(true, Some(Arc::new(Clean)));
+    asks_for(&mut passed, &said);
+    let requested = of_kind(&passed, "permission.requested");
+    let reported = of_kind(&passed, "permission.reported");
+    let raised = of_kind(&passed, "needs_you.raised");
+    assert_eq!((reported.len(), raised.len()), (1, 1), "{reported:?}");
+    assert_eq!(reported[0]["data"]["about"], requested[0]["id"]);
+    for field in ["at", "source", "session", "turn", "agent"] {
+        assert_eq!(reported[0][field], requested[0][field], "{field}");
+    }
+    let asked = reported[0]["data"]["on"]["asked"].clone();
+    let asked: BodyRef = serde_json::from_value(asked).expect("a reference");
+    let shown = references(&raised[0]);
+    assert_eq!(shown.len(), 5, "the question, and both options");
+    for text in passed.texts() {
+        assert!(!text.contains("rm -r"), "the words are in no event: {text}");
+    }
+    let store = passed.hub.into_store().expect("the store");
+    assert_eq!(store.get(&asked).expect("a body"), CALL.as_bytes());
+    let question = store.get(&shown[0]).expect("a body");
+    assert_eq!(
+        String::from_utf8(question).expect("words"),
+        format!("A session asks for the permission to use the tool Bash, for this call:\n{CALL}")
+    );
+
+    // A sanitizer that masks what the call would remove, and passes all else.
+    let masks = Says(|body| {
+        let words = String::from_utf8_lossy(body);
+        if words.contains("build") {
+            Checked::Rewritten(words.replace("build", "[masked]").into_bytes())
+        } else {
+            Checked::Clean
+        }
+    });
+    for (on, sanitizer) in [
+        (true, None),
+        (true, Some(Arc::new(masks) as Arc<dyn Sanitizer>)),
+        (false, Some(Arc::new(Clean) as Arc<dyn Sanitizer>)),
+    ] {
+        let (mut held, _) = hubbed(on, sanitizer);
+        asks_for(&mut held, &said);
+        assert!(of_kind(&held, "permission.reported").is_empty(), "{on}");
+        let raised = of_kind(&held, "needs_you.raised");
+        assert_eq!(raised.len(), usize::from(on));
+        for raised in &raised {
+            assert_eq!(references(raised).len(), 3, "the question and the refusal");
+        }
+        for text in held.texts() {
+            assert!(!text.contains("rm -r"), "{text}");
+        }
+    }
+}
+
+/// Two calls of one tool wait at once, the later one is asked for first, and one is asked for twice.
+/// Each item shows the call of its own request, so a yes to it is a yes to that call.
+#[test]
+fn each_item_shows_the_call_of_its_own_request() {
+    let (mut hubbed, _) = hubbed(true, Some(Arc::new(Clean)));
+    post(&mut hubbed, 0, 1, "SessionStart", r#","source":"startup""#);
+    let bash = |command: &str, id: &str| {
+        format!(r#","tool_name":"Bash"{id},"tool_input":{{"command":"{command}"}}"#)
+    };
+    let first = bash("just one", r#","tool_use_id":"toolu_01""#);
+    let second = bash("just two", r#","tool_use_id":"toolu_02""#);
+    post(&mut hubbed, 10, 2, "PreToolUse", &first);
+    post(&mut hubbed, 11, 3, "PreToolUse", &second);
+    let asked = ["just two", "just one", "just one"];
+    for (ms, command) in (20_u8..).zip(asked) {
+        let request = bash(command, "");
+        post(&mut hubbed, ms.into(), ms, "PermissionRequest", &request);
+    }
+
+    let requested = of_kind(&hubbed, "permission.requested");
+    let raised = of_kind(&hubbed, "needs_you.raised");
+    assert_eq!((requested.len(), raised.len()), (3, 3), "{raised:?}");
+    let store = hubbed.hub.into_store().expect("the store");
+    for (request, command) in requested.iter().zip(asked) {
+        let of: Vec<&Value> = (raised.iter())
+            .filter(|raised| raised["data"]["kind"]["request"] == request["id"])
+            .collect();
+        assert_eq!(of.len(), 1, "one item of each request");
+        let shown = references(of[0]);
+        assert_eq!(shown.len(), 5, "the question, and both options");
+        let question = store.get(&shown[0]).expect("a body");
+        assert_eq!(
+            String::from_utf8(question).expect("words"),
+            format!(
+                "A session asks for the permission to use the tool Bash, for this call:\n{{\"command\":\"{command}\"}}"
+            )
         );
     }
 }
@@ -1166,6 +1279,13 @@ fn no_standing_rule_answers_a_request_that_the_interceptor_refused_or_holds() {
             (&said["asked"], &said["done"]),
             (&by.into(), &"applied".into())
         );
+        if by == "hold" {
+            // The harness has no answer yet, so it asks on the stream of the session as well.
+            let mut asked = of_kind(&hubbed, "permission.requested").remove(0);
+            asked["source"] = "launch_stream".into();
+            let asked = vec![asked.to_string()];
+            hubbed.hub.grow(asked).expect("the log grows");
+        }
         clock.advance(ms(31 * 60_000));
         assert!(hubbed.hub.fall_due().is_none(), "the tick: {by} {form:?}");
         post(
@@ -1205,9 +1325,9 @@ fn with_the_setting_off_no_rule_takes_anything() {
 #[test]
 fn a_request_in_an_input_that_a_part_hands_raises_its_item_in_the_same_job() {
     for on in [true, false] {
-        let (mut hubbed, _) = hubbed(on, None);
+        let (mut hubbed, _) = hubbed(on, Some(Arc::new(Clean)));
         post(&mut hubbed, 0, 1, "SessionStart", r#","source":"startup""#);
-        let input = r#"{"hook_event_name":"PermissionRequest","session_id":"s1","prompt_id":"p1","cwd":"/work/shop","tool_name":"Bash","tool_input":{}}"#;
+        let input = r#"{"hook_event_name":"PermissionRequest","session_id":"s1","prompt_id":"p1","cwd":"/work/shop","tool_name":"Bash","tool_input":{"command":"ls"}}"#;
         let (waiting, _) = hubbed
             .hub
             .hand(Handing {
@@ -1228,7 +1348,10 @@ fn a_request_in_an_input_that_a_part_hands_raises_its_item_in_the_same_job() {
         assert_eq!(raised.len(), usize::from(on), "steer {on}: {raised:?}");
         if on {
             assert_eq!(raised[0]["data"]["kind"]["request"], requested[0]["id"]);
+            assert_eq!(references(&raised[0]).len(), 5, "it shows its call");
         }
+        let reported = of_kind(&hubbed, "permission.reported");
+        assert_eq!(reported.len(), usize::from(on), "steer {on}: {reported:?}");
     }
 }
 

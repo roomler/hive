@@ -1306,6 +1306,23 @@ struct Switched {
     clock: Arc<dyn Clock>,
 }
 
+/// Adds to the events of an observation the reports of what its requests for a permission would do,
+/// where the setting of the inbox is on (`inbox.rs`, A call that is not shown). With it off, no
+/// words of a call reach the store.
+fn reported<S: Store>(
+    switched: Option<&Switched>,
+    events: &mut Vec<Event>,
+    asked: Vec<hive_adapter::Asked>,
+    writer: &mut S,
+) -> Result<(), StoreError> {
+    if let Some(Switched { sanitizer, .. }) = switched {
+        let reports =
+            items::reports(events, asked, writer, sanitizer.as_ref()).map_err(StoreError::new)?;
+        events.extend(reports);
+    }
+    Ok(())
+}
+
 /// What the inbox writes after the events of a job, where its setting is on (`inbox.rs`): the
 /// items that the writer's own copy of the inbox raises now, at the time of `around`, then the
 /// withdrawal of those about the requests of `refusal`, which the shim of the input refused, then
@@ -2996,6 +3013,7 @@ where
             };
             let (clock, entropy) = taking.sources();
             let mut events = observed.events.clone();
+            reported(inbox.as_ref(), &mut events, observed.asked.clone(), writer)?;
             for data in adding(&observed)? {
                 let id = draw(clock, entropy)
                     .map_err(StoreError::new)?
@@ -3561,6 +3579,7 @@ where
                 tested,
                 skipped,
                 seen,
+                asked: calls,
                 ..
             } = observed;
             // The list in force answers before the batch is kept, and an input that it answered
@@ -3733,6 +3752,7 @@ where
             };
             let around = taking.around(declarations.as_ref());
             let ended = stamp.map(|stamp| ends_of(&events, stamp, &harness, &body));
+            reported(inbox.as_ref(), &mut events, calls, writer)?;
             // The harness of the adapter that read the input, which a session that the batch opens
             // and does not start is met under (`session.met`).
             let named = &adapter.declaration().harness;
