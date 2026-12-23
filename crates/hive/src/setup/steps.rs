@@ -1914,7 +1914,8 @@ impl Doer for Real {
             Step::Guard => match guard::judge(&self.home) {
                 Guarded::Pass
                     if !std::fs::metadata(self.home.join(hive_store::sqlite::FILE))
-                        .is_ok_and(|file| file.is_file() && file.len() > 0) =>
+                        .is_ok_and(|file| file.is_file())
+                        || guard::holds_nothing(&self.home.join(hive_store::sqlite::FILE)) =>
                 {
                     Ok(Done::NoDatabase)
                 }
@@ -3641,6 +3642,10 @@ mod tests {
         };
         ids::kept(home, made).expect("the ids");
         point();
+        for moment in guard::moments::all() {
+            guard::moments::put(home, &moment);
+            point();
+        }
     }
 
     /// A doer that writes into the home what the steps write there, and ends the run at one of the
@@ -3671,6 +3676,10 @@ mod tests {
             self.point();
             let home = self.home.clone();
             let done = match step {
+                Step::Guard => {
+                    assert_eq!(guard::judge(&home), Guarded::Pass);
+                    Done::Nothing
+                }
                 Step::PlaceBinary { .. } => Done::Placed(Placed::Written { made: Vec::new() }),
                 Step::Child { words, .. } if starts(words) => {
                     first_start(&home, &mut || self.point());
@@ -3760,7 +3769,7 @@ mod tests {
                 ends += 1;
             }
         }
-        assert!(ends >= 15, "{ends} ends");
+        assert!(ends >= 39, "{ends} ends");
     }
 
     /// The record goes last, with the home: where the removal of the home fails, the next undo has
