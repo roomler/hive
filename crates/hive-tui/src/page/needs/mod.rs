@@ -349,16 +349,25 @@ fn standing(
     aside_until: Option<Timestamp>,
     now: Timestamp,
 ) -> (Option<&'static str>, bool) {
-    if aside_until.is_some_and(|until| until > now) {
+    if over(state).is_none() && aside_until.is_some_and(|until| until > now) {
         return (Some("aside"), false);
     }
     match state {
         ItemState::Open => (None, true),
         ItemState::Taken => (Some("by a rule"), false),
-        ItemState::Answered => (Some("answered"), false),
-        ItemState::Expired => (Some("expired"), false),
-        ItemState::Withdrawn => (Some("withdrawn"), false),
         ItemState::Other => (Some("state not known"), true),
+        ItemState::Answered | ItemState::Expired | ItemState::Withdrawn => (over(state), false),
+    }
+}
+
+/// What became of an item in this state, which waits for the person no more, or `None` where it waits,
+/// may wait, or may still be overturned.
+fn over(state: ItemState) -> Option<&'static str> {
+    match state {
+        ItemState::Answered => Some("answered"),
+        ItemState::Expired => Some("expired"),
+        ItemState::Withdrawn => Some("withdrawn"),
+        ItemState::Open | ItemState::Taken | ItemState::Other => None,
     }
 }
 
@@ -416,14 +425,17 @@ pub fn unread_notes(item: &UnreadItem, zone: &Zone, now: Timestamp) -> Vec<Strin
     notes
 }
 
-/// Where an item in this state stands, where it is put aside or in a state that this build does not
-/// know.
+/// Where an item in this state stands: what became of one that waits no more, and else where it is put
+/// aside or in a state that this build does not know.
 fn stands(
     state: ItemState,
     aside_until: Option<Timestamp>,
     zone: &Zone,
     now: Timestamp,
 ) -> Vec<String> {
+    if let Some(over) = over(state) {
+        return vec![over.to_owned()];
+    }
     let mut notes = Vec::new();
     if let Some(until) = aside_until.filter(|until| *until > now) {
         // The day stands before the time where it is another one.
@@ -459,9 +471,13 @@ pub fn kind(kind: &NeedsYouKind) -> &'static str {
 }
 
 /// Where an item stands at `now`: put aside, taken by a rule, about to be taken, its deadline,
-/// what waits on it, what a late answer costs, and whether only its terminal answers it.
+/// what waits on it, what a late answer costs, and whether only its terminal answers it. Of an item
+/// that waits no more it is what became of it alone.
 pub fn notes(item: &InboxItemView, zone: &Zone, now: Timestamp) -> Vec<String> {
     let mut notes = stands(item.state, item.aside_until, zone, now);
+    if over(item.state).is_some() {
+        return notes;
+    }
     if item.state == ItemState::Taken
         && let Some(answer) = &item.answer
         && let Decider::Rule { rule, .. } = &answer.by
@@ -508,8 +524,12 @@ pub fn notes(item: &InboxItemView, zone: &Zone, now: Timestamp) -> Vec<String> {
 }
 
 /// The command that attaches to the terminal that alone answers `item`, where it is known, as lines
-/// of `room` columns. It stands whole and behind [`MARK`], as it comes from the harness.
+/// of `room` columns. It stands whole and behind [`MARK`], as it comes from the harness. An item that
+/// waits no more takes no answer there either, so it has none.
 pub fn attach(item: &InboxItemView, room: u16) -> Vec<String> {
+    if over(item.state).is_some() {
+        return Vec::new();
+    }
     let WayView::Attach {
         command: Some(command),
         ..
@@ -542,7 +562,8 @@ pub fn said(item: &InboxItemView, room: u16) -> Vec<String> {
     unseen
 }
 
-/// What [`Unseen`] says of the words of an item, and the words, at most `most` rows of each text.
+/// What [`Unseen`] says of the words of an item, and the words, at most `most` rows of each text. It
+/// says what to read before an answer, so it says nothing of an item that waits no more.
 fn said_in_parts(item: &InboxItemView, room: u16, most: usize) -> (Vec<String>, Vec<String>) {
     let mut lines = Vec::new();
     let mut unseen = Unseen::of(most);
@@ -584,7 +605,7 @@ fn said_in_parts(item: &InboxItemView, room: u16, most: usize) -> (Vec<String>, 
     }
     let mut note = Vec::new();
     let notes = unseen.notes(item.session.is_some());
-    if !notes.is_empty() {
+    if !notes.is_empty() && over(item.state).is_none() {
         wrap(&mut note, "", "", &notes.join(" "), room);
     }
     if let Some(answer) = said.and_then(|said| said.answer.as_ref()) {
