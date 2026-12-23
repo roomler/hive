@@ -2067,6 +2067,42 @@ fn a_worker_on_an_account_that_its_project_may_not_use_is_refused() {
 }
 
 #[test]
+fn a_reached_budget_refuses_a_worker_whatever_account_it_runs_on() {
+    let desk = |place: Place, left: u64| {
+        let line = vec![step(1, true, Some(tagged("client")))];
+        Desk::new().line(line).left(place, left)
+    };
+    for (place, named) in [
+        (Place::Run(run()), "the run"),
+        (of_project(), "the project"),
+        (of_account(2), "own"),
+    ] {
+        assert_eq!(
+            desk(place, 0).worker(seeded(2)),
+            format!("refused Deep by the budget of {named}")
+        );
+        // One that leaves too little for each tier is not reached, and the list says it first.
+        assert_eq!(
+            desk(place, 1).worker(seeded(2)),
+            "refused: the parent's is own",
+            "{named}"
+        );
+    }
+    // The budget of another account holds no worker of this one.
+    assert_eq!(
+        desk(of_account(1), 0).worker(seeded(2)),
+        "refused: the parent's is own"
+    );
+    // Nor is it told that no tier takes the work, where the budget stands before that too.
+    let mut no_tier = desk(of_project(), 0);
+    no_tier.policy.dials.retain(|dial| dial.tier != Tier::Deep);
+    assert_eq!(
+        no_tier.worker(seeded(2)),
+        "refused Deep by the budget of the project; NoHarness { needs: [], tier: Deep }"
+    );
+}
+
+#[test]
 fn the_days_of_the_budgets_are_those_of_the_persons_zone() {
     // 23:30 in UTC is already the next day in Vienna, an hour ahead in winter.
     let vienna = || Zone::named("Europe/Vienna").unwrap_or_else(|error| panic!("{error}"));
@@ -2848,14 +2884,31 @@ fn checked(mut world: draw::World, drawn: &Drawn) -> Result<String, TestCaseErro
                 );
                 now = answer(&budgets, false);
             }
-            prop_assert!(said || now.is_ok(), "{:?} and then {:?}", got, now);
+            // A worker on an account that its project may not use stands before the list then, and only
+            // a reached budget is said before it.
+            let listed = matches!(&now, Err(Refused::NoAccount { parent: Some(_) }));
+            prop_assert!(
+                said || now.is_ok() || (worker && listed),
+                "{:?} and then {:?}",
+                got,
+                now
+            );
+            prop_assert!(!listed || bound.standing.reached(), "{:?}", got);
         }
         Err(Refused::Unread { problems }) => {
             prop_assert!(asked.unread && !worker);
             prop_assert_eq!(problems, &vec![problem()]);
         }
-        // With no budget it is refused all the same.
+        // With no budget it is refused all the same, and no reached budget is hidden by it.
         Err(refused) => {
+            if let Refused::NoAccount { parent: Some(_) } = refused {
+                let mut reached = false;
+                asks(&budgets, &|_| true, &mut |work, limits| {
+                    let holding = of_worker(work, limits, before.as_ref());
+                    reached = holding.standing.iter().any(Standing::reached);
+                });
+                prop_assert!(!reached, "{:?}", got);
+            }
             let free = answer(&[], true);
             prop_assert!(free.is_err(), "{:?} is no budget's: {:?}", refused, free);
             // Work that the rules give no tier is told of no budget only where none that holds it

@@ -1,0 +1,765 @@
+//! What becomes of a worker that a session is about to spawn: the router's decision, held to the
+//! limits that no route overrides (`hive_router::enforce`), as an answer to the spawn and as what
+//! the log records of it.
+//!
+//! The answer and the record are made together, so that the log never says one thing and the
+//! coordinator another. Nothing here reads a clock, a file or a store: the daemon hands in what it
+//! knows ([`Known`]) and writes the record in the batch of the hook that asked.
+//!
+//! - **At `enforce`** the worker gets the routed tier. Where Hive wrote the definition of its type
+//!   with the model and the effort of that tier, the call names neither and the definition's stand.
+//!   Else the call names both as the harness takes them there: the model by a short name
+//!   ([`NAMES`]) and the effort by its own ([`EFFORTS`]). Which model a short name gives is a fact of
+//!   the harness, its version and the model of the agent that spawns ([`Known::gives`]), so a call names
+//!   the model of the tier only by a name that gives that one. A dial that a call cannot name is
+//!   advised, and recorded so: the record says `enforce` only of what the call gives. The coordinator
+//!   reads why it is not applied.
+//! - **At `advise`** the coordinator reads the placement and its reason, and applies it or not. A
+//!   reached budget refuses the worker all the same, whatever else holds, since it is a cap of the
+//!   person and no choice of the router, and the log records it with the tier of the work. Where the
+//!   budget is not reached and the routed tier alone does not fit what is left, the coordinator reads
+//!   that and the worker starts, for the tier is not applied.
+//! - **In shadow** nothing becomes of a spawn, and so in a session that the person started by hand.
+//! - **A refusal** says which budget refused the work, what was spent of it and what is held of it
+//!   for other work, and the pin where a pin held the tier. What was spent is said as "at least" so
+//!   much where the cost of a request is not known. The log gets the event of the reached budget
+//!   where none stands yet for it, then the refused work, which names that event. Where the model of
+//!   the tier has no price no cap lets the work through, so the words ask for the price, and the
+//!   refused work names a reached budget only where its cap is spent as well.
+//! - **Money held for work that was placed and has not spent yet** refuses the worker at `enforce`
+//!   where the tier would fit without it. The coordinator reads that it may ask again, and the log
+//!   gets no event of a budget, since none is reached.
+//! - **An account that the project may not use.** A worker runs on the account of the session that
+//!   spawns it. Where a list or a seal of the project rules that account out, the worker is refused
+//!   at `enforce`. At `advise` the coordinator reads that and the worker starts, for the list says
+//!   where work is placed, and nothing is placed there. The log has no kind for such a refusal. A
+//!   reached budget is said before the list, at both, so that no list hides one.
+//! - **A worker that starts as it was asked for** runs on a model that no rule chose: at `advise`, and
+//!   at `enforce` where a call cannot name the dial of its tier. A **fork** is such a worker at each
+//!   level, since it goes on with the conversation of its agent on the model of that agent, whatever
+//!   its call names: its placement is advised and never applied. So is the one of a call whose **type
+//!   does not read**: nobody can say which worker that call starts, and the coordinator reads it. At
+//!   `enforce` the model that such a worker starts on is weighed as the one of a tier is, and refuses
+//!   the worker where a budget leaves too little for it, holds too much for other work, or lets no
+//!   model of unknown price through. A short name is weighed as the model that it gives. Where nobody
+//!   can say which that is, as for a name of the family of an agent that is known by a short name
+//!   alone, it is weighed at a price of its family, and the words say so. What the worker then spends
+//!   is counted by the model that its requests name. So a missing price refuses a worker only where
+//!   nobody knows even the family, or no model of it has a price. The log has no kind yet for such a
+//!   refusal: what it says of a price is of the model of the tier, and this one is not. The coordinator
+//!   reads the model and what lets the worker through.
+//! - **In a version of the harness that Hive was not tested with** nothing is asked at all today: the
+//!   adapter observes such a session and steers nothing in it (`hive_claude::hooks`). So no rule and
+//!   no budget holds a worker there, a reached one no more than another.
+//! - **Where the router finds no tier for the work**, as where no harness has a dial of it, the worker
+//!   starts as it was asked for, and the coordinator reads why. The log has no kind for that: the
+//!   record says it to the caller ([`Record::NotPlaced`]). A reached budget refuses such a worker all
+//!   the same.
+//! - **Where the routes of the project do not read** nobody can say which tier the work gets, and the
+//!   worker starts as it was asked for in the same way ([`Record::NoRoutes`]). Each budget holds it all
+//!   the same, and so do the lists and the seals of the accounts, which stand in another file: no file
+//!   of routes that does not read is a way past a cap or a list. The log records no refusal of such a
+//!   worker, since a refusal names the tier of the work.
+//! - **What is held for the worker** goes with the answer ([`Outcome::hold`]): the caller takes it in
+//!   the step that asked, in each budget that holds the work ([`Outcome::holding`]).
+//! - **Which worker a decision is of** is known once the call of the spawn has its result, which names
+//!   the call and the worker, and the model that ran. The start of a worker names the session and the
+//!   type alone, and workers of one type start side by side, so the caller keeps the record by the id
+//!   of the call and pairs no start with it.
+
+use hive_adapter::Declaration;
+use hive_api::contract::views::CostSum;
+use hive_claude::versions::worker::NAMES;
+use hive_core::cost::Money;
+use hive_core::event::budget::BudgetWork;
+use hive_core::event::placement::{Chosen, Decided, Level};
+use hive_core::placement::{AccountRef, DialSetting, Tier, TierSource};
+use hive_core::time::Timestamp;
+use hive_router::budget::{Holding, Place, Standing, Work};
+use hive_router::contract::{For, NoPlacement, Request, State};
+use hive_router::enforce::files::{Limited, of_cap, of_list};
+use hive_router::enforce::{
+    Bound, Cure, LeftOut, Limits, OfLists, Placed, Refused, account_of, of_worker, over, place,
+    tier_of,
+};
+use hive_router::rules::Rules;
+use hive_router::tiers::UNPRICED;
+use hive_tui::page::words;
+
+use super::record::Refusal;
+use super::{Becomes, WorkerType};
+
+/// The efforts that Claude Code takes where a call names a worker's effort.
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// The model and the effort that Hive wrote in the definition of a worker's type.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Defined<'a> {
+    /// The model.
+    pub model: &'a DialSetting,
+    /// The effort, or `None` where the definition sets none.
+    pub effort: Option<&'a DialSetting>,
+}
+
+/// What the daemon knows of a spawn.
+pub struct Known<'a> {
+    /// The level that the person switched the router on to.
+    pub level: Level,
+    /// Whether Hive launched the session that spawns the worker.
+    pub launched: bool,
+    /// The time of the spawn.
+    pub at: Timestamp,
+    /// The request of the worker: `For::Worker`, with the parent's placement and the worker's role.
+    pub request: &'a Request,
+    /// The router of the project's policy, or `None` where a file of routes in reach of the project
+    /// never read, so that nobody knows its routes.
+    pub router: Option<&'a Rules>,
+    /// The model that a short name of [`NAMES`] gives in this call, by its id, as
+    /// `hive_claude::versions::worker::given` says it for the model of the agent that spawns and the
+    /// version of its session. `None` where nobody can say it, as for a name of the family of an agent
+    /// whose model says no version, or in a version that Hive was not tested with.
+    pub gives: &'a dyn Fn(&str) -> Option<DialSetting>,
+    /// What each harness declares.
+    pub harnesses: &'a [Declaration],
+    /// What the work counts against.
+    pub work: &'a Work<'a>,
+    /// What the placement is held to.
+    pub limits: &'a Limits<'a>,
+    /// What the project files say, of which `limits` has the steps and the caps
+    /// (`hive_router::enforce::files`), so that a refusal names the file that refuses.
+    pub files: &'a [Limited],
+    /// What the definition of the worker's type holds, or `None` where the type is none of Hive's.
+    pub defined: Option<Defined<'a>>,
+    /// The type of the worker, as its call names it.
+    pub of: &'a WorkerType,
+    /// The model that the worker starts on where the call stays as it is: the one that the call
+    /// names, or else the one of its definition or of its parent, and of a fork always the one of its
+    /// parent. Of a type that does not read it is the one that the call names, where it names one. A
+    /// short name stands as it is written, and is taken for the model that it gives ([`Self::gives`]).
+    /// `None` where nobody knows it.
+    pub asked: Option<&'a DialSetting>,
+}
+
+impl Known<'_> {
+    /// Why the placement of the worker is advised at each level and never applied, in words that follow
+    /// the advice, or `None` where the call can be the one of its tier.
+    fn only_advised(&self) -> Option<&'static str> {
+        match self.of {
+            WorkerType::Unread => Some(
+                " The type that its call names does not read, so nobody can say which worker it starts, and the call stays as it is.",
+            ),
+            of if of.is_fork() => {
+                Some(" A fork runs on the model of its session, whatever its call names.")
+            }
+            WorkerType::Plain | WorkerType::Named(_) => None,
+        }
+    }
+}
+
+/// What became of a spawn, for the coordinator and for the log.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Outcome {
+    /// The answer to the spawn.
+    pub becomes: Becomes,
+    /// What the log records, or `None` where the outcome is no decision and no refusal, and where the
+    /// log has no kind for the refusal (the module doc says of which).
+    pub record: Option<Record>,
+    /// What each budget that holds the work holds for the worker until it spends: the price of the
+    /// model that it starts on, or `None` where it does not start, or where that price is not known.
+    pub hold: Option<Money>,
+    /// The budgets that hold the worker, each as it stood. The person is told where one of an account
+    /// or of a run above could not be weighed ([`Holding::account`], [`Holding::runs`]).
+    pub holding: Holding,
+    /// Since when the money is held that alone refuses the worker, so that the person can be told of
+    /// one that waits long. `None` where no such money refuses it.
+    pub since: Option<Timestamp>,
+    /// Whether the account of the worker could be held to the lists and the seals of its project.
+    /// Where it could not, the person is told ([`OfLists`]).
+    pub lists: OfLists,
+}
+
+/// What the log records of a spawn.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Record {
+    /// The decision, for the worker that the call started, once the result of the call names it:
+    /// `placement.decided`.
+    Decided(Box<Decided>),
+    /// The refusal: `budget.reached` where one is reached and no event stands for it yet, then
+    /// `budget.refused`.
+    Refused(Box<Refusal>),
+    /// The router has no tier for the worker, for this reason. The log has no kind for it, and holds
+    /// the decision of the rule on the call: the caller says the reason in the log of the daemon.
+    NotPlaced(NoPlacement),
+    /// Nobody knows the routes of the project ([`Known::router`]). The caller says so as it says why the
+    /// router has no tier.
+    NoRoutes,
+}
+
+/// What becomes of a spawn, or `None` where Hive leaves it as it is.
+pub fn outcome(known: &Known<'_>) -> Option<Outcome> {
+    if !known.launched || known.level == Level::Shadow {
+        return None;
+    }
+    let For::Worker { placement, .. } = &known.request.for_ else {
+        return None;
+    };
+    let parent = account_of(placement);
+    let asked = Asks {
+        known,
+        starts: Starts::of(known),
+        holding: of_worker(known.work, known.limits, parent),
+        lists: known.limits.lists(parent),
+    };
+    let Some(router) = known.router else {
+        return Some(asked.no_routes(parent));
+    };
+    // A worker takes its parent's account and node, so the state holds neither.
+    let state = State::new(known.at, known.harnesses, &[], &[]);
+    match place(router, known.request, &state, known.work, known.limits) {
+        Ok(placed) => asked.placed(&placed),
+        Err(Refused::Budget {
+            bound,
+            tier,
+            left_out,
+            ..
+        }) => Some(asked.over_budget(&bound, tier, &left_out)),
+        Err(Refused::Held { bound, tier, .. }) => Some(asked.waits(&bound, tier)),
+        Err(Refused::NoAccount {
+            parent: Some(parent),
+        }) => Some(asked.not_allowed(&parent, None)),
+        Err(Refused::NotPlaced { why, .. }) => Some(asked.not_placed(why)),
+        // A worker is refused by no file that does not read, and names the account of its parent
+        // where one is known.
+        Err(Refused::NoAccount { parent: None } | Refused::Unread { .. } | Refused::ByHand) => None,
+    }
+}
+
+/// A worker whose spawn asks, with what holds it.
+struct Asks<'a> {
+    known: &'a Known<'a>,
+    starts: Starts,
+    holding: Holding,
+    lists: OfLists,
+}
+
+/// The model that a worker starts on where its call stays as it is ([`Known::asked`]).
+enum Starts {
+    /// This one, by its id where the call names it by a short name that gives one.
+    On(DialSetting),
+    /// The one that this short name gives, and nobody can say which that is.
+    Named(DialSetting),
+    /// Nobody knows it.
+    Unknown,
+}
+
+impl Starts {
+    fn of(known: &Known<'_>) -> Self {
+        let Some(asked) = known.asked else {
+            return Self::Unknown;
+        };
+        if !NAMES.contains(&asked.as_str()) {
+            return Self::On(asked.clone());
+        }
+        (known.gives)(asked.as_str()).map_or_else(|| Self::Named(asked.clone()), Self::On)
+    }
+}
+
+impl Outcome {
+    /// The same outcome with one sentence more in the words that the coordinator reads.
+    fn saying(mut self, more: &str) -> Self {
+        if let Becomes::Advised(text) | Becomes::Refused(text) = &mut self.becomes {
+            text.push_str(more);
+        }
+        self
+    }
+}
+
+impl Asks<'_> {
+    fn becomes(&self, becomes: Becomes, record: Option<Record>, hold: Option<Money>) -> Outcome {
+        Outcome {
+            becomes,
+            record,
+            hold,
+            holding: self.holding.clone(),
+            since: None,
+            lists: self.lists,
+        }
+    }
+
+    /// The worker does not start.
+    fn stops(&self, reason: String, record: Option<Record>) -> Outcome {
+        self.becomes(Becomes::Refused(reason), record, None)
+    }
+
+    /// The worker starts as it was asked for, and the coordinator reads what the router says. At
+    /// `enforce` the model that it starts on has to fit in each budget. `tier` is the one that the
+    /// rules gave it, where they gave one, and `refused` is why a budget refuses that tier, where one
+    /// does and the placement is only advised, so that the worker goes on all the same.
+    fn goes_on(
+        &self,
+        text: String,
+        record: Option<Record>,
+        tier: Option<Tier>,
+        refused: Option<&str>,
+    ) -> Outcome {
+        let known = self.known;
+        let price = match &self.starts {
+            Starts::On(model) | Starts::Named(model) => (known.limits.price)(model),
+            Starts::Unknown => UNPRICED,
+        };
+        let over = over(&self.holding.standing, price).filter(|_| known.level == Level::Enforce);
+        let outcome = match over {
+            None => {
+                let hold = Money::from_micros(price).ok();
+                self.becomes(Becomes::Advised(text), record, hold)
+            }
+            Some(bound) => match bound.cure {
+                Cure::Wait => self.stops_for_now(&bound),
+                Cure::Price => return self.has_no_price(&bound.standing, tier.zip(refused)),
+                Cure::Cap => self.refuses(&bound, tier, &[]),
+            },
+        };
+        match &self.starts {
+            Starts::Named(name) if price < UNPRICED && !self.holding.standing.is_empty() => {
+                let name = name.as_str();
+                outcome.saying(&format!(
+                    " Nobody can say which model {name} gives here, so it is weighed at the price of a model of that family."
+                ))
+            }
+            _ => outcome,
+        }
+    }
+
+    /// The outcome of a worker that the router placed.
+    fn placed(&self, placed: &Placed) -> Option<Outcome> {
+        let known = self.known;
+        let chosen = placed.decision.chosen();
+        let mut text = advice(chosen, &placed.lowered);
+        match self.named(chosen) {
+            Ok(becomes) if known.level == Level::Enforce => {
+                let record = decided(placed, Level::Enforce)?;
+                return Some(self.becomes(becomes, Some(record), placed.hold));
+            }
+            Err(why) if known.level == Level::Enforce || known.only_advised().is_some() => {
+                text.push_str(&why);
+            }
+            Ok(_) | Err(_) => {}
+        }
+        let record = decided(placed, Level::Advise)?;
+        let tier = chosen.reason.downgraded_from.unwrap_or(chosen.tier);
+        Some(self.goes_on(text, Some(record), Some(tier), None))
+    }
+
+    /// What the call becomes so that the worker runs at a placement, or why no call says it.
+    fn named(&self, chosen: &Chosen) -> Result<Becomes, String> {
+        if let Some(why) = self.known.only_advised() {
+            return Err(why.to_owned());
+        }
+        let of_tier = Defined {
+            model: &chosen.model,
+            effort: chosen.effort.as_ref(),
+        };
+        let why = |no: &str| format!(" {no}, so the worker starts as it was asked for.");
+        // An effort that the harness does not know sets none, in a definition as little as in a call. A
+        // definition may also say it as a whole number, which no call can name: that is advised on as
+        // well, on purpose, since the tiers and what the harness declares know an effort by its name.
+        let effort = match &chosen.effort {
+            Some(effort) => {
+                let effort = effort.as_str();
+                let named = EFFORTS.iter().find(|one| **one == effort);
+                let named = named
+                    .ok_or_else(|| why(&format!("The harness has no effort of the name {effort}")));
+                Some((*named?).to_owned())
+            }
+            None => None,
+        };
+        // A definition by a short name says no more than a call by it does.
+        let model = chosen.model.as_str();
+        let says = !NAMES.contains(&model) || (self.known.gives)(model).is_some();
+        if self.known.defined == Some(of_tier) && says {
+            return Ok(Becomes::Defined);
+        }
+        let name = self.short_name(&chosen.model);
+        let model = name
+            .ok_or_else(|| why("No name that a call can give is sure to start that model here"));
+        Ok(Becomes::Dial {
+            model: model?.to_owned(),
+            effort,
+        })
+    }
+
+    /// The short name by which the call names a model: the one that gives that model here, or the
+    /// model itself where the tier has it by a short name. A name of which nobody can say what it gives
+    /// names none, also where the tier has it: nobody knows then what the call sets.
+    fn short_name(&self, model: &DialSetting) -> Option<&'static str> {
+        NAMES.into_iter().find(|name| {
+            let gives = (self.known.gives)(name);
+            gives.is_some_and(|given| given == *model || model.as_str() == *name)
+        })
+    }
+
+    /// The outcome of a worker whose tier a budget refused (the module doc says how the levels
+    /// differ). Work that goes on is no refusal, so the log records none.
+    fn over_budget(&self, bound: &Bound, tier: Tier, left_out: &[LeftOut]) -> Outcome {
+        let applies = self.known.level == Level::Enforce && self.known.only_advised().is_none();
+        if applies || bound.standing.reached() {
+            return self.refuses(bound, Some(tier), left_out);
+        }
+        let why = why(self.known, bound, Some(tier));
+        let text = format!("The router would start no worker here: {why}");
+        self.goes_on(text, None, Some(tier), Some(&why))
+    }
+
+    /// The worker is refused by a budget for good. `tier` is the one that the rules gave it, where they
+    /// gave one, and the log names it, so without one there is no record.
+    fn refuses(&self, bound: &Bound, tier: Option<Tier>, left_out: &[LeftOut]) -> Outcome {
+        let zone = self.known.limits.zone;
+        let refusal =
+            tier.map(|tier| Refusal::new(BudgetWork::Worker, tier, bound, left_out, zone));
+        self.stops(
+            format!(
+                "Hive starts no worker here: {}",
+                why(self.known, bound, tier)
+            ),
+            refusal.map(|refusal| Record::Refused(Box::new(refusal))),
+        )
+    }
+
+    /// The price at which a call by a short name is weighed here.
+    fn price_of(&self, name: &str) -> u64 {
+        let model =
+            (self.known.gives)(name).or_else(|| DialSetting::try_from(name.to_owned()).ok());
+        model.map_or(UNPRICED, |model| (self.known.limits.price)(&model))
+    }
+
+    /// The worker is refused since nobody knows a price of the model that it starts on as it was asked
+    /// for, and a budget holds it. The person gives a price to that model, or to one of the family of a
+    /// short name. A call by another name helps where the price of that one fits in each budget, and is
+    /// named where it does. `refused` is the tier that the rules gave the worker, with why a budget refuses
+    /// it, where one does.
+    fn has_no_price(&self, standing: &Standing, refused: Option<(Tier, &str)>) -> Outcome {
+        let (leaves, price) = match &self.starts {
+            Starts::On(model) => (
+                format!(
+                    "the model {} that it would start on has no price",
+                    model.as_str()
+                ),
+                Some("The person gives that model a price"),
+            ),
+            Starts::Named(name) => (
+                format!(
+                    "nobody can say which model {} gives here, and none of that family has a price",
+                    name.as_str()
+                ),
+                Some("The person gives a model of that family a price"),
+            ),
+            Starts::Unknown => (
+                "nobody knows the model that it would start on".to_owned(),
+                None,
+            ),
+        };
+        let cure = match (price, self.other(refused)) {
+            (Some(price), Ok(other)) => format!("{price}, or a {other}."),
+            (Some(price), Err(_)) => format!("{price}."),
+            (None, Ok(other)) => format!("A {other}."),
+            (None, Err(why)) => why,
+        };
+        let (of, spent) = (of(standing), spent(standing));
+        let text = format!(
+            "Hive starts no worker here: {leaves}, so {of} does not let it through, {spent}. {cure}"
+        );
+        self.stops(text, None)
+    }
+
+    /// The worker that starts here in the place of one whose model has no price, by the names of which
+    /// its call has to have one. Else why none does.
+    fn other(&self, refused: Option<(Tier, &str)>) -> Result<String, String> {
+        if let Some((tier, why)) = refused {
+            let tier = tier_name(tier);
+            return Err(format!(
+                "A worker of the tier {tier} does not start here either: {why}"
+            ));
+        }
+        let over = |name: &str| over(&self.holding.standing, self.price_of(name));
+        // Where the cheapest does not fit, none does.
+        let cheapest = NAMES.into_iter().min_by_key(|name| self.price_of(name));
+        let Some(bound) = cheapest.and_then(over) else {
+            let fits = NAMES.into_iter().filter(|name| over(name).is_none());
+            let names = one_of(&fits.collect::<Vec<_>>());
+            let is = match self.known.of {
+                WorkerType::Unread => " of a type that reads",
+                of if of.is_fork() => " that is no fork",
+                WorkerType::Plain | WorkerType::Named(_) => "",
+            };
+            return Ok(format!("worker{is} starts where its call names {names}"));
+        };
+        let why = match bound.cure {
+            Cure::Price => return Err("The person gives the models a price.".to_owned()),
+            Cure::Wait => why_it_waits(&bound),
+            Cure::Cap => why(self.known, &bound, None),
+        };
+        Err(format!(
+            "No model that its call can name fits either: {why}"
+        ))
+    }
+
+    /// The outcome of a worker whose tier only the money held for other work refuses.
+    fn waits(&self, bound: &Bound, tier: Tier) -> Outcome {
+        if self.known.level == Level::Enforce && self.known.only_advised().is_none() {
+            return self.stops_for_now(bound);
+        }
+        let why = why_it_waits(bound);
+        let text = format!("The router would start no worker here yet: {why}");
+        self.goes_on(text, None, Some(tier), Some(&why))
+    }
+
+    /// The worker is refused for as long as the money is held. It is no refusal of the budget, so the
+    /// log records none.
+    fn stops_for_now(&self, bound: &Bound) -> Outcome {
+        let reason = format!(
+            "Hive starts no worker here yet: {} That money is free again as that work spends it or ends, so ask again when a worker has finished and not at once, or the person changes the budget.",
+            why_it_waits(bound)
+        );
+        Outcome {
+            since: bound.standing.held.map(|held| held.since),
+            ..self.stops(reason, None)
+        }
+    }
+
+    /// The outcome of a worker whose session runs on an account that the project may not use. `record`
+    /// is what the caller hears where the worker goes on.
+    fn not_allowed(&self, parent: &AccountRef, record: Option<Record>) -> Outcome {
+        let known = self.known;
+        let of = of_list(known.files, known.limits.listed(parent));
+        let why = format!(
+            "this session runs on an account that its project does not allow, and a worker runs on the account of its session. The person changes the accounts of the project, or the work goes on in a session on another account.{}",
+            stands("The accounts of the project stand in", &of)
+        );
+        if known.level == Level::Enforce {
+            self.stops(format!("Hive starts no worker here: {why}"), None)
+        } else {
+            let text = format!("The router would start no worker here: {why}");
+            self.goes_on(text, record, None, None)
+        }
+    }
+
+    /// The outcome of a worker of whose project nobody knows the routes. It is held to what the router
+    /// would have held it to: a reached budget first, then the lists and the seals of the accounts. No
+    /// tier is known then, so no record says that a budget refused it.
+    fn no_routes(&self, parent: Option<&AccountRef>) -> Outcome {
+        let reached = self.holding.standing.iter().find(|one| one.reached());
+        if let Some(standing) = reached {
+            let bound = Bound {
+                standing: *standing,
+                pin: None,
+                cure: Cure::Cap,
+            };
+            return self.refuses(&bound, None, &[]);
+        }
+        if let Some(parent) = parent
+            && self.known.limits.rules_out(Some(parent))
+        {
+            return self.not_allowed(parent, Some(Record::NoRoutes));
+        }
+        let text = "The router places this worker nowhere, so it starts as it was asked for: a file of routes that its project is placed by does not read.";
+        self.goes_on(text.to_owned(), Some(Record::NoRoutes), None, None)
+    }
+
+    /// The outcome of a worker that the router has no tier for.
+    fn not_placed(&self, why: NoPlacement) -> Outcome {
+        let text = format!(
+            "The router places this worker nowhere, so it starts as it was asked for: {}.",
+            nowhere(&why)
+        );
+        let tier = tier_of(self.known.request, &why);
+        self.goes_on(text, Some(Record::NotPlaced(why)), tier, None)
+    }
+}
+
+/// The record of a decision at a level.
+fn decided(placed: &Placed, level: Level) -> Option<Record> {
+    let decided = placed.decision.clone().record(level).ok()?;
+    Some(Record::Decided(Box::new(decided)))
+}
+
+/// Why the router has no tier for a worker, for the coordinator.
+fn nowhere(why: &NoPlacement) -> String {
+    match why {
+        NoPlacement::NoHarness { needs, tier } => {
+            let needs = if needs.is_empty() {
+                ""
+            } else {
+                "what it needs and "
+            };
+            format!(
+                "its harness does not have {needs}a model of the tier {}",
+                tier_name(*tier)
+            )
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Why a worker waits for money that is held for other work, for the coordinator.
+fn why_it_waits(bound: &Bound) -> String {
+    let standing = &bound.standing;
+    format!(
+        "{} holds {} for work that has started and has not spent yet, and leaves too little for it, {} of {} spent.",
+        of(standing),
+        said(held(standing)),
+        said(standing.spent.money),
+        said(standing.budget.cap),
+    )
+}
+
+/// The sentence that names the files of a limit, or nothing where none is known.
+fn stands(what: &str, files: &[&str]) -> String {
+    if files.is_empty() {
+        String::new()
+    } else {
+        format!(" {what} {}.", files.join(" and "))
+    }
+}
+
+/// Some names, of which one is to be taken.
+fn one_of(names: &[&str]) -> String {
+    match names {
+        [first @ .., last] if !first.is_empty() => format!("{} or {last}", first.join(", ")),
+        _ => names.concat(),
+    }
+}
+
+/// The word of a tier.
+fn tier_name(tier: Tier) -> &'static str {
+    match tier {
+        Tier::Deep => "deep",
+        Tier::Standard => "standard",
+        Tier::Fast => "fast",
+        Tier::Bulk => "bulk",
+        Tier::Max => "max",
+    }
+}
+
+/// The advice for a placement: the tier with its model, what gave it, and what lowered it.
+fn advice(chosen: &Chosen, lowered: &[Bound]) -> String {
+    let source = match &chosen.reason.tier {
+        TierSource::Rule { rule, .. } => format!("the rule {}", rule.as_str()),
+        TierSource::Escalation { rule, .. } => format!("the ladder of the rule {}", rule.as_str()),
+        _ => "the default of the routes".to_owned(),
+    };
+    let lowered = match chosen.reason.downgraded_from {
+        Some(from) => {
+            let each = lowered.iter().map(lowers);
+            let each = each.collect::<Vec<_>>().join(", and ");
+            format!(", which gives {}. That is lowered: {each}", tier_name(from))
+        }
+        None => String::new(),
+    };
+    format!(
+        "The router places this worker at the tier {}, the model {}, by {source}{lowered}.",
+        tier_name(chosen.tier),
+        chosen.model.as_str(),
+    )
+}
+
+/// How a budget lowers a tier.
+fn lowers(bound: &Bound) -> String {
+    let standing = &bound.standing;
+    let of = of(standing);
+    match bound.cure {
+        Cure::Cap => format!("{of} leaves too little for it"),
+        Cure::Price => format!("its model has no price, and {of} lets no such model through"),
+        Cure::Wait => format!(
+            "{of} holds {} for work that has started and has not spent yet",
+            said(held(standing))
+        ),
+    }
+}
+
+/// What a budget holds for other work.
+fn held(standing: &Standing) -> Money {
+    standing.held.map_or(Money::ZERO, |held| held.money)
+}
+
+/// The budget that a sentence is about.
+fn of(standing: &Standing) -> &'static str {
+    match standing.budget.place {
+        Place::Run(_) => "the budget of the run",
+        Place::Project(_) => "the budget of the project's day",
+        Place::Account(_) => "the budget of the account's day",
+    }
+}
+
+/// A cent, in micro-dollars.
+const CENT: u64 = 10_000;
+
+/// An amount as every page of Hive says it, which cuts it to the cent. What is less than a cent and not
+/// nothing is said as that, so that nobody reads of a small budget that it is nothing.
+fn said(money: Money) -> String {
+    if (1..CENT).contains(&money.micros()) {
+        return "less than $0.01".to_owned();
+    }
+    words::money(&CostSum {
+        money,
+        ..CostSum::default()
+    })
+}
+
+/// What of a budget is spent, and what is held of it for other work where any is.
+fn spent(standing: &Standing) -> String {
+    let (spent, cap) = (said(standing.spent.money), said(standing.budget.cap));
+    let least = if standing.spent.is_whole() {
+        String::new()
+    } else {
+        format!(
+            "at least, with {} requests of unknown cost, ",
+            standing.spent.unpriced.get()
+        )
+    };
+    let other = match held(standing) {
+        Money::ZERO => String::new(),
+        money => format!(", and {} held for other work", said(money)),
+    };
+    format!("{least}{spent} of {cap} spent{other}")
+}
+
+/// Why a budget refuses a worker, for the coordinator. `tier` is the one that the rules gave it, where
+/// they gave one, and only the model of a tier is refused here for its price.
+fn why(known: &Known<'_>, bound: &Bound, tier: Option<Tier>) -> String {
+    let standing = &bound.standing;
+    let of_price = tier.filter(|_| bound.cure == Cure::Price);
+    let changes = if of_price.is_some() {
+        "gives that model a price"
+    } else {
+        "changes the budget"
+    };
+    // A budget of a day begins again with the next one.
+    let next_day = if standing.day.is_some() && of_price.is_none() {
+        ", or the work waits for the next day"
+    } else {
+        ""
+    };
+    let person = match (&bound.pin, tier) {
+        (Some(pin), Some(tier)) => format!(
+            "The pin {} holds the tier {}: the person changes the pin or {changes}{next_day}.",
+            pin.rule.as_str(),
+            tier_name(tier)
+        ),
+        _ => format!("The person {changes}{next_day}."),
+    };
+    let (of, spent) = (of(standing), spent(standing));
+    if let Some(tier) = of_price {
+        let tier = tier_name(tier);
+        return format!(
+            "the model of the tier {tier} has no price, so {of} does not let it through, {spent}. {person}"
+        );
+    }
+    let file = stands(
+        "The budget stands in",
+        &of_cap(known.files, &standing.budget),
+    );
+    format!("{of} leaves too little for it, {spent}. {person}{file}")
+}
+
+#[cfg(test)]
+mod tests;

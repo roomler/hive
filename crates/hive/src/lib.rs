@@ -6,6 +6,7 @@
 pub mod cli;
 pub mod daemon;
 pub mod doctor;
+pub mod enforce;
 pub mod import;
 pub mod node;
 pub mod rules;
