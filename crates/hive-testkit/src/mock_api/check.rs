@@ -162,7 +162,7 @@
 //!
 //! # The connections of a run
 //!
-//! A run asks 10,988 requests and streams of the mock, which names no conversations, and 11,001 of
+//! A run asks 11,067 requests and streams of the mock, which names no conversations, and 11,082 of
 //! a server that names them. It asks its requests over a connection that it keeps while the server
 //! keeps it (the module doc of `client.rs`, The connection that a check keeps), and opens a
 //! connection of its own for each stream, for each request whose case frames its body itself, for
@@ -183,14 +183,14 @@
 //! takes. The test of the mock holds what a run sends to it ([`Asked::sent`]) to this bound, as it
 //! holds what a run opens to the next. Against a server that keeps a connection wherever a request
 //! lets it, as the mock does, it opens at most [`KEPT_RUN_CONNECTIONS_MOST`], and one more for each
-//! stream that it asks again. Against the mock it opens 2,154, and 2,156 against a server that names
+//! stream that it asks again. Against the mock it opens 2,154, and 2,157 against a server that names
 //! the conversations.
 //!
 //! Each bound stands a route above the count of a server that names the conversations. The first,
-//! 11,127, stands 126 above 11,001: a list that pages and narrows asks about as many as the route
+//! 11,208, stands 126 above 11,082: a list that pages and narrows asks about as many as the route
 //! of the router, which asks 126 by a count of the requests of a run on its path and on the paths
-//! near it, 21 of them pages of the walks of its narrowed lists. The second, 2,282, stands the same
-//! 126 above 2,156: a route opens at most one connection for each request that it asks, where each
+//! near it, 21 of them pages of the walks of its narrowed lists. The second, 2,283, stands the same
+//! 126 above 2,157: a route opens at most one connection for each request that it asks, where each
 //! of its answers ends its connection, though the route of the router opens 1 against the mock. The
 //! route of the findings asks 111 and opens 1, and the route of the tasks asks 149 and opens 1, by
 //! what each adds to the counts of a run, on a seed log that holds no finding and no task, so that
@@ -203,7 +203,8 @@
 //! by 163 and 2, what a run asks and opens of a server that names them. Of one that does not, as
 //! the mock without them, it asks 150. The decision of a launch at the level advise, with the budget
 //! and the lists that held it, raised the two counts by 123 and 40. The command that sets a budget,
-//! of which the mock serves nothing, raised the first by 75.
+//! of which the mock serves nothing, raised the first by 75. The route of the titles raised the two
+//! bounds by 81 and 1, to a route above what a run then asked and opened.
 //!
 //! # The place of an ended stream
 //!
@@ -276,7 +277,7 @@ use hive_api::contract::router::{RouterSessionPage, RouterSessionView};
 use hive_api::contract::routes::{Method, ROUTES, Route};
 use hive_api::contract::secrets::{SecretOne, SecretPage};
 use hive_api::contract::tasks::{TaskPage, TaskView};
-use hive_api::contract::transcripts::{TranscriptFrame, TranscriptPage};
+use hive_api::contract::transcripts::{TitlePage, TranscriptFrame, TranscriptPage};
 use hive_api::contract::views::{
     AccountPage, ActorView, AgentPage, AgentView, Installation, NodePage, One, PlacementPage,
     ProjectPage, RunPage, RunTree, RunView, SessionPage, SessionView, Uses,
@@ -298,14 +299,14 @@ const UNKNOWN_CURSOR: &str = "check-unknown.0";
 /// connections of a run"): one for each request and stream, which a server that keeps no
 /// connection takes. It stands a route above what a run asks of the mock, and each route that the
 /// check gains raises it by what that route asks.
-pub const RUN_CONNECTIONS_MOST: u64 = 11_127;
+pub const RUN_CONNECTIONS_MOST: u64 = 11_208;
 
 /// The most connections that one run of the check opens against a server of the seed log that
 /// keeps the contract and keeps a connection wherever a request lets it, as the mock does,
 /// besides those that ask for a stream again (the module doc, "The connections of a run"). It
 /// stands a route above what a run opens against the mock, and each route that the check gains
 /// raises it by what that route opens.
-pub const KEPT_RUN_CONNECTIONS_MOST: u64 = 2_282;
+pub const KEPT_RUN_CONNECTIONS_MOST: u64 = 2_283;
 
 /// How long one run of [`run`] or [`run_asking`] asks: ten minutes, where a run against the mock
 /// takes seconds. When it runs out, the check asks nothing more and stops with what it found and a
@@ -2948,6 +2949,7 @@ pub fn held_to_route(example: &Example) -> Result<(), String> {
         "inbox.rules" => through::<RulePage>(&body),
         "inbox.rules.declared" => through::<One<DeclaredRules>>(&body),
         "transcripts.get" => through::<TranscriptPage>(&body),
+        "titles.list" => through::<TitlePage>(&body),
         "transcripts.live" => {
             let frames = body
                 .as_array()
@@ -3252,6 +3254,7 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
             "transcripts.live",
             get(format!("/v1/transcripts/{session}/live")),
         ),
+        ("titles.list", get(format!("/v1/titles?session={session}"))),
         // The vault, which the mock does not serve, as a server with the switch of phase 2 off: each
         // example is 501 not_built.
         ("secrets.list", get("/v1/secrets".to_owned())),
@@ -3676,7 +3679,7 @@ mod tests {
         );
         assert_eq!(
             asked.unserved,
-            BTreeSet::from(["router", "secrets", "transcripts", "budgets"]),
+            BTreeSet::from(["router", "secrets", "transcripts", "budgets", "titles"]),
             "the check says which resources it left out, by their names, so that the test of a server holds them to those that it is not built for yet (Asked::unserved)"
         );
     }
@@ -3701,6 +3704,7 @@ mod tests {
             ("transcripts.get", "limit"),
             ("transcripts.live", "agent"),
             ("transcripts.live", "after"),
+            ("titles.list", "session"),
         ] {
             assert!(
                 refusals::cases(ROUTES, None)
@@ -4147,14 +4151,17 @@ mod tests {
                 let of = route.resource;
                 matches!(
                     of,
-                    Resource::Secrets | Resource::Transcripts | Resource::Budgets
+                    Resource::Secrets
+                        | Resource::Transcripts
+                        | Resource::Budgets
+                        | Resource::Titles
                 )
             })
             .map(|route| route.id)
             .collect();
         assert_eq!(
             left, left_out,
-            "the examples that the mock answers 501 not_built are those of secrets, transcripts and budgets, which it leaves out"
+            "the examples that the mock answers 501 not_built are those of secrets, transcripts, budgets and titles, which it leaves out"
         );
     }
 

@@ -1,5 +1,5 @@
-//! The conversations of the mock: what it answers on the two routes of `transcripts` where it was
-//! started with them ([`Options::transcripts`](super::Options::transcripts)).
+//! The conversations of the mock: what it answers on the two routes of `transcripts` and on the one
+//! of `titles` where it was started with them ([`Options::transcripts`](super::Options::transcripts)).
 //!
 //! No golden log holds a conversation, since the text of one enters no event. So the mock makes
 //! its own, of invented words: every session of its log, and every in-session worker of one, has
@@ -40,12 +40,12 @@ use std::sync::{Arc, Mutex};
 use hive_api::contract::cursor::{TranscriptCursor, TranscriptItemId};
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::live::CONTENT_TYPE;
-use hive_api::contract::query::{TranscriptLiveQuery, TranscriptQuery};
+use hive_api::contract::query::{TitlesQuery, TranscriptLiveQuery, TranscriptQuery};
 use hive_api::contract::transcripts::{
-    CallOutcome, CompactedBy, ImageFormat, ItemContent, LineUnknown, SaidBy, Shown, TEXT_MOST,
-    TEXT_OF_PAGE_MOST, TranscriptAppended, TranscriptCaughtUp, TranscriptFrame, TranscriptItem,
-    TranscriptPage, TranscriptReset, TranscriptResetReason, TranscriptUnread, UnreadWhy,
-    VIEWERS_MOST,
+    CallOutcome, CompactedBy, ImageFormat, ItemContent, LineUnknown, SaidBy, SessionTitle, Shown,
+    TEXT_MOST, TEXT_OF_PAGE_MOST, TITLE_MOST, TitlePage, TitledBy, TranscriptAppended,
+    TranscriptCaughtUp, TranscriptFrame, TranscriptItem, TranscriptPage, TranscriptReset,
+    TranscriptResetReason, TranscriptUnread, UnreadWhy, VIEWERS_MOST,
 };
 use hive_core::cost::Count;
 use hive_core::id::{AgentId, ExternalId, SessionId};
@@ -96,6 +96,46 @@ impl Talk {
     /// its place are two.
     fn written(&self, n: u32) -> usize {
         self.cuts.iter().filter(|cut| **cut < n).count()
+    }
+}
+
+/// The titles that a session has here, by its number in the log: a name that it was given, a title
+/// that the harness made, with what a client must draw as text, one with a value of the vault, one
+/// that is cut, and for the fifth none. The log of the seed holds five sessions.
+const TITLES: [Option<(&str, TitledBy)>; 5] = [
+    Some(("The barn", TitledBy::Given)),
+    Some((
+        "<b>Mend</b> the gate\n\u{1b}[31m\u{202e}now",
+        TitledBy::Harness,
+    )),
+    Some(("Turn vault:mill/gate-key", TitledBy::Harness)),
+    Some(("LONG", TitledBy::Harness)),
+    None,
+];
+
+/// The titles that `query` asks for, of the sessions that the log holds.
+pub(super) fn titles(views: &Views, query: &TitlesQuery, talk: &Talk, at: Timestamp) -> TitlePage {
+    let titled = |session: &SessionId| {
+        let number = views
+            .sessions
+            .iter()
+            .position(|view| view.session.id == *session)?;
+        let (text, by) = TITLES[number % TITLES.len()]?;
+        let title = match text {
+            "LONG" => Shown::within(&"plank ".repeat(TITLE_MOST), 0, TITLE_MOST),
+            text => Shown::within(text, u32::from(text.contains("vault:")), TITLE_MOST),
+        };
+        Some(SessionTitle {
+            session: *session,
+            title,
+            by,
+        })
+    };
+    let read = talk.unread.is_none();
+    let asked = query.sessions.iter().filter(|_| read);
+    TitlePage {
+        at,
+        items: asked.filter_map(titled).collect(),
     }
 }
 
@@ -1418,6 +1458,43 @@ mod tests {
         assert_eq!(page.items[0].id.as_str(), "18.0");
         let newest: TranscriptPage = body(&get(&api, &format!("{at}?limit=1")));
         assert_eq!(newest.held_back, None, "a page before it says nothing yet");
+    }
+
+    #[test]
+    fn a_session_has_its_title_and_one_without_has_no_entry() {
+        let api = talking(1);
+        let sessions: SessionPage = body(&get(&api, "/v1/sessions?limit=1000"));
+        let ids: Vec<SessionId> = sessions.items.iter().map(|view| view.session.id).collect();
+        let titles = |ids: &[SessionId]| {
+            let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
+            let page: TitlePage =
+                body(&get(&api, &format!("/v1/titles?session={}", ids.join(","))));
+            page.items
+        };
+        let all = titles(&ids);
+        let named: Vec<SessionId> = all.iter().map(|title| title.session).collect();
+        let without = ids.iter().position(|id| !named.contains(id));
+        let without = without.expect("a session of the seed has no title");
+        let mut left = ids.clone();
+        left.remove(without);
+        assert_eq!(named, left, "in the order in which they were asked for");
+        assert_eq!(titles(&ids[without..=without]), []);
+        for title in &all {
+            let (text, whole) = (&title.title.text, title.title.bytes.get());
+            assert!(text.len() <= TITLE_MOST, "a title is cut: {text}");
+            assert_eq!(title.title.cut, whole > TITLE_MOST as u64, "{text}");
+        }
+        let any = |is: fn(&SessionTitle) -> bool| all.iter().any(is);
+        assert!(any(|title| title.title.cut), "none is cut: {all:?}");
+        assert!(any(|title| title.title.masked == 1), "no mask: {all:?}");
+        assert!(
+            any(|title| title.by == TitledBy::Given),
+            "none given: {all:?}"
+        );
+        // A session that the server does not know is no error, and no file that is away is one.
+        assert_eq!(titles(&[whose().session]), []);
+        api.unread(Some(UnreadWhy::Gone));
+        assert_eq!(titles(&ids), []);
     }
 
     #[test]

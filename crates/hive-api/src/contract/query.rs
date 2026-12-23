@@ -423,6 +423,13 @@ const SESSION: Param = Param {
     default: Default::None,
     about: "Only what belongs to this session, by id.",
 };
+const TITLED: Param = Param {
+    name: "session",
+    value: schema::<SessionId>,
+    list: true,
+    default: Default::None,
+    about: "The sessions whose titles are asked for, by id, 100 at most; without it, none.",
+};
 const WORKER: Param = Param {
     name: "agent",
     value: schema::<AgentId>,
@@ -839,6 +846,19 @@ pub struct TranscriptLiveQuery {
     pub agent: Option<AgentId>,
     /// The stream starts after this cursor, or at the end of the file.
     pub after: Option<TranscriptCursor>,
+}
+
+/// `GET /v1/titles`: of which sessions.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TitlesQuery {
+    /// The sessions, each once, [`TitlesQuery::MOST`] at most.
+    pub sessions: Vec<SessionId>,
+}
+
+impl TitlesQuery {
+    /// The most sessions of one request, as many as a page of a list holds where a request gives no
+    /// limit: the server opens a file for each.
+    pub const MOST: usize = 100;
 }
 
 /// A query that a route reads from its pairs.
@@ -1309,10 +1329,56 @@ impl FromPairs for TranscriptLiveQuery {
     }
 }
 
+impl FromPairs for TitlesQuery {
+    const PARAMS: &'static [Param] = &[TITLED];
+
+    fn from_pairs(pairs: &Pairs<'_>) -> Result<Self, BadParameter> {
+        check_names(pairs, Self::PARAMS)?;
+        let read = |item: &str| {
+            item.parse().map_err(|_| {
+                BadParameter::new(TITLED.name, format!("{item:?} is no id of a session"))
+            })
+        };
+        let sessions = Read(pairs).list(&TITLED, read)?.unwrap_or_default();
+        if sessions.len() > Self::MOST {
+            return Err(BadParameter::new(
+                TITLED.name,
+                format!(
+                    "it names {} sessions, and a request takes {}",
+                    sessions.len(),
+                    Self::MOST
+                ),
+            ));
+        }
+        Ok(Self { sessions })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use hive_core::spine::ProjectFields;
+
+    #[test]
+    fn the_titles_are_asked_of_a_hundred_sessions_at_most_each_once() {
+        let of = |n: usize| format!("019af463-8f9b-7008-8203-{n:012x}");
+        let ids = |n: usize| (0..n).map(of).collect::<Vec<_>>().join(",");
+        let read = |value: &str| TitlesQuery::from_pairs(&[("session", value)]);
+        let most = read(&ids(TitlesQuery::MOST)).expect("a hundred are taken");
+        assert_eq!(most.sessions.len(), TitlesQuery::MOST);
+        assert_eq!(most.sessions[1].to_string(), of(1), "in their order");
+        let none = TitlesQuery::from_pairs(&[]).expect("no session is asked for");
+        assert_eq!(none.sessions, []);
+        for refused in [
+            ids(TitlesQuery::MOST + 1),
+            format!("{},{}", of(1), of(1)),
+            format!("{},", of(1)),
+            "session-of-two".to_owned(),
+        ] {
+            let bad = read(&refused).expect_err("it is refused");
+            assert_eq!(bad.problem().parameter.as_deref(), Some("session"));
+        }
+    }
 
     const P1: &str = "019af463-8f9b-7002-8203-040506070801";
     const P2: &str = "019af463-8f9b-7002-8203-040506070802";

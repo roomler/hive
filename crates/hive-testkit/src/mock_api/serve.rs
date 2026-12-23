@@ -107,7 +107,7 @@ use hive_api::contract::proof::{ProofKey, proof_header};
 use hive_api::contract::query::{
     self, AgentsQuery, CostQuery, EventsQuery, FindingsQuery, FromPairs, InboxQuery, LiveQuery,
     MarkedQuery, NoQuery, Paging, PlacementsQuery, ProjectSet, ProjectsQuery, RouterSessionsQuery,
-    RunsQuery, SessionsQuery, TasksQuery, TranscriptLiveQuery, TranscriptQuery,
+    RunsQuery, SessionsQuery, TasksQuery, TitlesQuery, TranscriptLiveQuery, TranscriptQuery,
 };
 use hive_api::contract::resource::Resource;
 use hive_api::contract::router::{RouterDecision, RouterSessionView, WorkerDecision};
@@ -1602,6 +1602,11 @@ impl Shared {
                     other => other,
                 })
             }
+            "titles.list" => {
+                let query: TitlesQuery = ask.query()?;
+                ask.no_body()?;
+                json(200, &transcripts::titles(views, &query, &self.talk(), now))
+            }
             "codes.make" => {
                 ask.query::<NoQuery>()?;
                 ask.no_body()?;
@@ -1667,10 +1672,11 @@ impl Shared {
     }
 
     /// Whether it serves `resource`: every resource of phase 1, those of [`LATER`], and the
-    /// conversations and the budgets where it was started with them, less those of
+    /// conversations with the titles and the budgets where it was started with them, less those of
     /// [`Options::without`].
     fn serves(&self, resource: Resource) -> bool {
-        let transcripts = resource == Resource::Transcripts && self.lock().talk.is_some();
+        let of_a_file = matches!(resource, Resource::Transcripts | Resource::Titles);
+        let transcripts = of_a_file && self.lock().talk.is_some();
         let budgets = resource == Resource::Budgets && self.budgets;
         (resource.phase() == Some(1) || LATER.contains(&resource) || transcripts || budgets)
             && !self.without.contains(&resource)

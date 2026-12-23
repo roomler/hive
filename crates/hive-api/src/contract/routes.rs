@@ -55,14 +55,14 @@ use super::live::{EventItem, EventPage, FRAMES, FrameKind};
 use super::query::{
     AgentsQuery, BadParameter, CostQuery, EventsQuery, FindingsQuery, FromPairs, InboxQuery,
     LiveQuery, MarkedQuery, NoQuery, Pairs, Param, PlacementsQuery, ProjectsQuery,
-    RouterSessionsQuery, RunsQuery, SessionsQuery, TasksQuery, TranscriptLiveQuery,
+    RouterSessionsQuery, RunsQuery, SessionsQuery, TasksQuery, TitlesQuery, TranscriptLiveQuery,
     TranscriptQuery,
 };
 use super::resource::Resource;
 use super::router::RouterSessionPage;
 use super::secrets::{RotatedBody, ScopeBody, SecretOne, SecretPage, StoreBody, UseBody};
 use super::tasks::TaskPage;
-use super::transcripts::{TRANSCRIPT_FRAMES, TranscriptPage};
+use super::transcripts::{TRANSCRIPT_FRAMES, TitlePage, TranscriptPage};
 use super::views::{
     AccountPage, ActorView, AgentPage, AgentView, Installation, NodePage, One, PlacementPage,
     ProjectPage, RunPage, RunTree, RunView, SessionPage, SessionView, Uses,
@@ -890,6 +890,19 @@ pub const ROUTES: &[Route] = &[
         summary: "Sets the budget of a run, a project or an account, changes its cap or takes it away, and records it as budget.set. It replaces no other cap, so the answer names every other one that holds all the work of the place, whatever is left of it, with where it stands, and says what could not be asked for one. A cap that holds a part of that work alone is not named and may still refuse that part. The last command holds. Only the person sets a budget: a command that a process of a session sends is refused, 422 command_refused.",
     },
     Route {
+        id: "titles.list",
+        method: Method::Get,
+        path: "/v1/titles",
+        resource: Resource::Titles,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<TitlesQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<TitlePage>),
+        errors: &[ErrorCode::BadParameter],
+        summary: "The titles of sessions of this node, each read from the end of the harness's own transcript. A session without one has no entry, and one that the server does not know is no error. A request of which the server can tell that a process of a session sent it is refused 403 origin_refused.",
+    },
+    Route {
         id: "codes.make",
         method: Method::Post,
         path: "/v1/codes",
@@ -1106,6 +1119,7 @@ mod tests {
         ("transcripts.get", "GET", "/v1/transcripts/{session}"),
         ("transcripts.live", "GET", "/v1/transcripts/{session}/live"),
         ("budgets.set", "POST", "/v1/budgets"),
+        ("titles.list", "GET", "/v1/titles"),
         ("codes.make", "POST", "/v1/codes"),
         ("open.redeem", "POST", "/v1/open"),
     ];
