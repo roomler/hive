@@ -1194,6 +1194,7 @@ dependencies = [
  "hive-testkit",
  "proptest",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]
