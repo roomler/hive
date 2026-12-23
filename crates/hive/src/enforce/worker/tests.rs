@@ -6,12 +6,14 @@ use hive_core::account::{Account, AccountFields, AccountKind};
 use hive_core::cost::{Count, Money};
 use hive_core::event::EventId;
 use hive_core::event::budget::{BoundPlace, BudgetCure, BudgetPin, BudgetPlace};
+use hive_core::event::placement::{DecidedLimits, ListsAsked, Unweighed};
 use hive_core::id::{AccountId, RunId};
 use hive_core::id::{AgentId, NodeId, ProjectId, RANDOM_BYTES, WorkspaceId};
 use hive_core::name::{HarnessName, RuleName};
 use hive_core::placement::AccountRef;
 use hive_core::placement::{Placement, PlacementFields};
 use hive_registry::kinds::project::AccountSelector;
+use hive_registry::problem::{Code, Problem};
 use hive_router::budget::{Budget, Held, OfAccount, OfRuns, Spending, Spent, Unpriced};
 use hive_router::contract::{Dial, Policy, Retry, Route, Router};
 use hive_router::enforce::Pin;
@@ -123,6 +125,8 @@ struct Desk {
     known: bool,
     /// Whether every run above the worker is known.
     runs_whole: bool,
+    /// The project files above that of the worker's project that do not read.
+    unread: &'static [&'static str],
     /// The model that the call names.
     asked: Option<&'static str>,
     /// Whether the routes of the project read.
@@ -216,6 +220,7 @@ impl Desk {
             above: None,
             known: false,
             runs_whole: true,
+            unread: &[],
             asked: None,
             routes: true,
             gives: GIVES,
@@ -337,6 +342,20 @@ impl Desk {
             let takes = model.as_str() == of || self.new.contains(&model.as_str());
             takes.then(|| setting(&format!("claude-{of}-4-1")))
         };
+        let steps = steps(&files);
+        let problems: Vec<_> = self
+            .unread
+            .iter()
+            .map(|file| Problem::error(file, 1, 1, Code::Unreadable, "a file that reads"))
+            .collect();
+        let line = if !self.unread.is_empty() {
+            Line::Unread {
+                steps: &steps,
+                problems: &problems,
+            }
+        } else {
+            Line::Read(&steps)
+        };
         outcome(&Known {
             level: self.level,
             launched: self.launched,
@@ -357,7 +376,7 @@ impl Desk {
             },
             limits: &Limits {
                 pins: &pins,
-                line: Line::Read(&steps(&files)),
+                line,
                 accounts: &[own()],
                 budgets: &budgets,
                 zone: &Zone::named(self.zone)
@@ -733,6 +752,96 @@ fn a_worker_that_the_router_has_no_tier_for_starts_as_it_was_asked_for_and_is_sa
     );
 }
 
+/// A project file above the one of the worker.
+const UNREAD: &str = "group/.hive/project.toml";
+
+/// What a row of a table changes of the desk that it asks.
+type Changes<'a> = &'a [&'a dyn Fn(&mut Desk)];
+
+#[test]
+fn the_coordinator_reads_what_nobody_could_hold_the_worker_to() {
+    let list = |desk: &mut Desk| desk.allowed = Some("client");
+    let account = |desk: &mut Desk| {
+        desk.budget = Some(Budget {
+            place: Place::Account(own().id),
+            cap: micros(1),
+        });
+    };
+    let run = |desk: &mut Desk| {
+        desk.beside = Some(Budget {
+            place: Place::Run(RunId::new(at(), [9; RANDOM_BYTES])),
+            cap: micros(1),
+        });
+        desk.runs_whole = false;
+    };
+    let file = |desk: &mut Desk| desk.unread = &[UNREAD];
+    // One file may have more than one problem.
+    let files = |desk: &mut Desk| desk.unread = &[UNREAD, ".hive/project.toml", UNREAD];
+    let session = "The account of this session is not known, so the worker was not held to";
+    let above = "A run above this one is not known, so the worker was not held to its budget.";
+    let unread = "The project file group/.hive/project.toml does not read, so the worker was held to no account and no budget that it says, and to no list of accounts above it. The person corrects the file.";
+    let changes: [(Changes<'_>, Option<String>); 8] = [
+        (&[], None),
+        (
+            &[&list],
+            Some(format!("{session} the accounts that its project allows.")),
+        ),
+        (
+            &[&account],
+            Some(format!("{session} the budgets of the accounts.")),
+        ),
+        (
+            &[&list, &account],
+            Some(format!(
+                "{session} the accounts that its project allows and to the budgets of the accounts."
+            )),
+        ),
+        (&[&run], Some(above.to_owned())),
+        (&[&file], Some(unread.to_owned())),
+        (
+            &[&files],
+            Some("The project files .hive/project.toml and group/.hive/project.toml do not read, so the worker was held to no account and no budget that they say, and to no list of accounts above them. The person corrects each.".to_owned()),
+        ),
+        (
+            &[&file, &account, &run],
+            Some(format!(
+                "{unread} {session} the budgets of the accounts. {above}"
+            )),
+        ),
+    ];
+    for (changes, says) in changes {
+        let desk = |level: Level| {
+            let mut desk = Desk::new(level);
+            desk.asked = Some("haiku");
+            changes.iter().for_each(|change| change(&mut desk));
+            desk
+        };
+        // A call that is rewritten has no room for words, so they stand beside it.
+        let applied = desk(Level::Enforce).some();
+        assert_eq!(applied.becomes, dial("opus", Some("high")), "{says:?}");
+        assert_eq!(applied.unasked, says);
+        // An advice holds them itself, at each level, and nobody says them twice.
+        let mut fork = desk(Level::Enforce);
+        fork.of = self::fork();
+        for (advised, ends) in [
+            (desk(Level::Advise), "by the rule reviewers."),
+            (fork, "whatever its call names."),
+        ] {
+            let got = advised.some();
+            let says = says.as_ref().map(|says| format!(" {says}"));
+            let says = says.unwrap_or_default();
+            assert!(words(&got).ends_with(&format!("{ends}{says}")), "{got:?}");
+            assert_eq!(got.unasked, None);
+        }
+    }
+    // A refusal is of what is known, and no worker starts by it.
+    let mut reached = Desk::new(Level::Enforce).budget(Place::Project(project()), 100);
+    reached.unread = &[UNREAD];
+    let reached = reached.some();
+    assert!(!words(&reached).contains("does not read"), "{reached:?}");
+    assert_eq!(reached.unasked, None);
+}
+
 #[test]
 fn the_outcome_says_what_could_not_be_weighed_and_what_could_not_be_asked() {
     let desk = |level: Level| {
@@ -761,6 +870,65 @@ fn the_outcome_says_what_could_not_be_weighed_and_what_could_not_be_asked() {
         assert_eq!(unlisted.some().lists, OfLists::Unknown);
         unlisted.dial = false;
         assert_eq!(unlisted.some().lists, OfLists::Unknown, "with no tier too");
+    }
+}
+
+#[test]
+fn the_decision_of_a_worker_says_what_it_was_held_to() {
+    let limits = |desk: &Desk| {
+        let limits = decided(&desk.some()).limits.clone();
+        *limits.unwrap_or_else(|| panic!("a decision with its limits"))
+    };
+    for level in [Level::Advise, Level::Enforce] {
+        let free = DecidedLimits {
+            lowered: vec![],
+            left_out: vec![],
+            lost: None,
+            accounts: ListsAsked::Asked,
+            unweighed: vec![],
+        };
+        assert_eq!(limits(&Desk::new(level)), free, "{level:?}");
+        // The spend lowers the tier, and what is held for other work lowers it further.
+        let mut desk = Desk::new(level).budget(Place::Project(project()), 95);
+        desk.held = micros(3_000_000);
+        let got = limits(&desk);
+        let place = BoundPlace::Project { project: project() };
+        let said = got.lowered.iter().map(|one| {
+            assert!(one.day.is_some() && one.pin.is_none(), "{one:?}");
+            (one.place.clone(), one.spent, one.held, one.cure)
+        });
+        let (spent, held) = (micros(95_000_000), micros(3_000_000));
+        assert_eq!(
+            said.collect::<Vec<_>>(),
+            [
+                (place.clone(), spent, held, BudgetCure::Cap),
+                (place, spent, held, BudgetCure::Wait),
+            ],
+            "{level:?}"
+        );
+        let lowered = got.lowered;
+        assert_eq!(got.left_out, []);
+        assert_eq!(
+            DecidedLimits {
+                lowered,
+                ..free.clone()
+            },
+            limits(&desk)
+        );
+        // What nobody could weigh, and a list that nobody could ask.
+        let mut unknown = Desk::new(level).budget(Place::Account(own().id), 0);
+        unknown.beside = Some(Budget {
+            place: Place::Run(RunId::new(at(), [9; RANDOM_BYTES])),
+            cap: micros(1),
+        });
+        unknown.runs_whole = false;
+        unknown.allowed = Some("client");
+        let held = DecidedLimits {
+            accounts: ListsAsked::Unknown,
+            unweighed: vec![Unweighed::Account, Unweighed::Runs],
+            ..free
+        };
+        assert_eq!(limits(&unknown), held, "{level:?}");
     }
 }
 
