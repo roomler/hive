@@ -4,7 +4,7 @@
 //! It reads the events that make and move a task, `task.created` of each version and
 //! `task.updated`, whoever wrote them: a task that Hive keeps, and a task mirrored from a harness's
 //! own list, which names the harness's id of it (`harness_id`) and sits in the session whose list
-//! holds it. Of each task it keeps its creation and its latest change, and from them its run, its
+//! holds it. Of each task it keeps its creations and its changes, and from them its run, its
 //! session, its owner, its status and the times of its creation and of its latest change.
 //!
 //! Its state depends on the set of events and not on the order in which they came, so it takes
@@ -17,6 +17,12 @@
 //! where a change in another run came before it, or of its earliest change where the projection
 //! holds no creation, as the test kit and the route of the tasks read it, and a task with no run
 //! counts for no run.
+//!
+//! An event that comes again with another text, as a change that a transcript and then a hook give,
+//! takes the place of the earlier one of its id, whatever that one said: the projection knows the
+//! task that each event is of, and what stands without it is what the events that are left say. So
+//! no such event asks for a rebuild. What it holds grows with the changes of the tasks, of which a
+//! task has a few.
 //!
 //! The counts of a card are those of the test kit (`golden/standing.rs` of `hive-testkit`): of the
 //! tasks of a run, or of the tasks that an agent owns, every task but the dropped ones, and done of
@@ -96,10 +102,9 @@ pub struct TaskState {
 /// An event of a task, by its time and its id, which order the events of a task.
 type At = (Timestamp, Uuid);
 
-/// The earliest creation of a task.
+/// A creation of a task.
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Made {
-    at: At,
     run: Option<RunId>,
     session: Option<SessionId>,
     data: task::Created,
@@ -108,71 +113,84 @@ struct Made {
 /// A change of a task.
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Moved {
-    at: At,
     run: Option<RunId>,
     status: TaskStatus,
     owner: Option<AgentId>,
+    /// The checklist that it names, where it names one.
+    checklist: Option<Vec<ChecklistItemSpec>>,
 }
 
-/// What the projection holds of one task.
+/// What the projection holds of one task: each of its events, by its time and its id.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 struct Facts {
-    made: Option<Made>,
-    first_change: Option<Moved>,
-    last_change: Option<Moved>,
-    checklist: Option<(At, Vec<ChecklistItemSpec>)>,
+    creations: BTreeMap<At, Made>,
+    changes: BTreeMap<At, Moved>,
 }
 
 impl Facts {
+    /// The creation that stands: the earliest, with its time.
+    fn made(&self) -> Option<(Timestamp, &Made)> {
+        let ((at, _), made) = self.creations.first_key_value()?;
+        Some((*at, made))
+    }
+
+    /// The earliest change, with its time.
+    fn first_change(&self) -> Option<(Timestamp, &Moved)> {
+        let ((at, _), change) = self.changes.first_key_value()?;
+        Some((*at, change))
+    }
+
+    /// The latest change, with its time.
+    fn last_change(&self) -> Option<(Timestamp, &Moved)> {
+        let ((at, _), change) = self.changes.last_key_value()?;
+        Some((*at, change))
+    }
+
+    /// The checklist of the latest change that names one.
+    fn checklist(&self) -> Option<&Vec<ChecklistItemSpec>> {
+        (self.changes.values().rev()).find_map(|change| change.checklist.as_ref())
+    }
+
+    /// Takes back an event of the task.
+    fn take_back(&mut self, id: Uuid) {
+        self.creations.retain(|(_, held), _| *held != id);
+        self.changes.retain(|(_, held), _| *held != id);
+    }
+
     /// The run of the task: of its creation, or of its earliest change where none came.
     fn run(&self) -> Option<RunId> {
-        self.made.as_ref().map_or_else(
-            || self.first_change.as_ref().and_then(|change| change.run),
-            |made| made.run,
+        self.made().map_or_else(
+            || self.first_change().and_then(|(_, change)| change.run),
+            |(_, made)| made.run,
         )
     }
 
     /// The status of the task and the agent that owns it: of its latest change, or `todo` and the
     /// owner of its creation where none came.
     fn standing(&self) -> (TaskStatus, Option<AgentId>) {
-        match (&self.last_change, &self.made) {
-            (Some(change), _) => (change.status, change.owner),
-            (None, Some(made)) => (TaskStatus::Todo, made.data.owner),
+        match (self.last_change(), self.made()) {
+            (Some((_, change)), _) => (change.status, change.owner),
+            (None, Some((_, made))) => (TaskStatus::Todo, made.data.owner),
             (None, None) => (TaskStatus::Todo, None),
         }
     }
 
     /// The task as these facts give it, where they hold an event of it.
     fn state(&self, id: TaskId) -> Option<TaskState> {
-        let first = match (&self.made, &self.first_change) {
-            (Some(made), _) => made.at.0,
-            (None, Some(change)) => change.at.0,
+        let first = match (self.made(), self.first_change()) {
+            (Some((at, _)), _) | (None, Some((at, _))) => at,
             (None, None) => return None,
         };
-        let last = [
-            self.made.as_ref().map(|made| made.at.0),
-            self.last_change.as_ref().map(|change| change.at.0),
-        ]
-        .into_iter()
-        .flatten()
-        .max()
-        .unwrap_or(first);
+        let last = self.last_change().map_or(first, |(at, _)| at.max(first));
+        let made = self.made().map(|(_, made)| made);
         let run = self.run();
         let (status, owner) = self.standing();
-        let harness_id = self
-            .made
-            .as_ref()
-            .and_then(|made| made.data.harness_id.clone());
-        let session = self
-            .made
-            .as_ref()
+        let harness_id = made.and_then(|made| made.data.harness_id.clone());
+        let session = made
             .filter(|made| made.data.harness_id.is_some())
             .and_then(|made| made.session);
-        let record = self.made.as_ref().zip(run).and_then(|(made, run)| {
-            let checklist = self
-                .checklist
-                .as_ref()
-                .map_or(&made.data.checklist, |(_, checklist)| checklist);
+        let record = made.zip(run).and_then(|(made, run)| {
+            let checklist = self.checklist().unwrap_or(&made.data.checklist);
             Task::new(TaskFields {
                 id,
                 run,
@@ -211,6 +229,8 @@ pub struct Tasks {
     of_run: BTreeMap<RunId, BTreeSet<TaskId>>,
     /// The tasks that each agent owns, by their facts ([`Facts::standing`]).
     of_owner: BTreeMap<AgentId, BTreeSet<TaskId>>,
+    /// The task that each event is of.
+    of_event: BTreeMap<Uuid, TaskId>,
 }
 
 impl Tasks {
@@ -244,13 +264,17 @@ impl Tasks {
         counted(self.statuses(self.of_owner.get(&agent)))
     }
 
+    /// The run and the owner under which a task is filed, as its facts give them.
+    fn filed(&self, id: TaskId) -> (Option<RunId>, Option<AgentId>) {
+        self.tasks
+            .get(&id)
+            .map_or((None, None), |facts| (facts.run(), facts.standing().1))
+    }
+
     /// Files a task again under its run and its owner, from where its facts filed it before they
     /// changed.
     fn file(&mut self, id: TaskId, before: (Option<RunId>, Option<AgentId>)) {
-        let after = self
-            .tasks
-            .get(&id)
-            .map_or((None, None), |facts| (facts.run(), facts.standing().1));
+        let after = self.filed(id);
         if after.0 != before.0 {
             unfile(&mut self.of_run, before.0, id);
             refile(&mut self.of_run, after.0, id);
@@ -323,55 +347,56 @@ impl Projection for Tasks {
             Data::TaskUpdated(updated) => updated.task,
             _ => return,
         };
-        let before = self
-            .tasks
-            .get(&id)
-            .map_or((None, None), |facts| (facts.run(), facts.standing().1));
+        let before = self.filed(id);
+        let facts = self.tasks.entry(id).or_default();
         match &event.data {
             Data::TaskCreated(created) => {
-                let facts = self.tasks.entry(created.id).or_default();
-                if facts.made.as_ref().is_none_or(|made| at < made.at) {
-                    facts.made = Some(Made {
-                        at,
-                        run: event.run,
-                        session: event.session,
-                        data: created.clone(),
-                    });
-                }
+                let made = Made {
+                    run: event.run,
+                    session: event.session,
+                    data: created.clone(),
+                };
+                facts.creations.insert(at, made);
             }
             Data::TaskUpdated(updated) => {
-                let facts = self.tasks.entry(updated.task).or_default();
                 let moved = Moved {
-                    at,
                     run: event.run,
                     status: updated.status,
                     owner: updated.owner,
+                    checklist: updated.checklist.clone(),
                 };
-                if facts
-                    .first_change
-                    .as_ref()
-                    .is_none_or(|first| at < first.at)
-                {
-                    facts.first_change = Some(moved.clone());
-                }
-                if facts.last_change.as_ref().is_none_or(|last| at > last.at) {
-                    facts.last_change = Some(moved);
-                }
-                if let Some(checklist) = &updated.checklist
-                    && facts.checklist.as_ref().is_none_or(|(last, _)| at > *last)
-                {
-                    facts.checklist = Some((at, checklist.clone()));
-                }
+                facts.changes.insert(at, moved);
             }
             _ => {}
         }
+        self.of_event.insert(at.1, id);
         self.file(id, before);
+    }
+
+    /// Takes the event in place of the earlier one of its id, always (the module doc).
+    fn replace(&mut self, stored: &Stored) -> bool {
+        let event = stored.event.id();
+        if let Some(id) = self.of_event.remove(&event) {
+            let before = self.filed(id);
+            if let Some(facts) = self.tasks.get_mut(&id) {
+                facts.take_back(event);
+                if *facts == Facts::default() {
+                    self.tasks.remove(&id);
+                }
+            }
+            self.file(id, before);
+        }
+        if self.reads().takes(stored) {
+            self.apply(stored);
+        }
+        true
     }
 
     fn reset(&mut self) {
         self.tasks.clear();
         self.of_run.clear();
         self.of_owner.clear();
+        self.of_event.clear();
     }
 }
 
