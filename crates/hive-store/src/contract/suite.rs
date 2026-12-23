@@ -27,7 +27,7 @@ use std::sync::Mutex;
 
 use hive_core::body::BodyRef;
 use hive_core::event::secret::Door;
-use hive_core::event::{Data, Event, ReadEvent, Stated};
+use hive_core::event::{Data, Event, KindName, ReadEvent, Stated};
 use hive_core::id::{AgentId, ProjectId, RunId, SessionId};
 use hive_core::name::RunName;
 use hive_core::strategy::{self as generate, config};
@@ -83,6 +83,7 @@ macro_rules! store_suite {
             a_read_by_run_or_session_holds_unread_events,
             a_follower_of_a_scope_ends_with_what_a_new_reader_gets,
             the_ids_of_a_scope_are_those_that_a_read_of_it_gives,
+            the_events_of_a_kind_are_those_that_a_read_of_every_event_gives,
             the_earlier_places_of_an_id_are_those_that_reads_gave,
             every_append_is_answered_and_counted_as_the_rules_say,
             a_reader_sees_every_append_that_returned,
@@ -1755,6 +1756,206 @@ pub fn the_ids_of_a_scope_are_those_that_a_read_of_it_gives<S: Store>(make: impl
             Ok(())
         },
     );
+}
+
+/// A property: the events of a kind after a position (`Reader::of_kind`) are those of the kind that a
+/// read of every event after it gives, whole and in its order, however the store finds them, and
+/// their pages end where that read ends. An event of a page came again where a read of every event
+/// from the start of that page says so. It runs for each kind that the texts state and for one
+/// that none states, from the beginning, after every position that a read gives, and after one
+/// that is later than any change, which is stale for both. It runs over texts from the generators,
+/// events that this build cannot read among them, twins of them that differ in their data or their
+/// tree, and events of another kind under an id that came before, so that an id leaves its kind,
+/// appended in any order and batches and read in pages of a size drawn small.
+pub fn the_events_of_a_kind_are_those_that_a_read_of_every_event_gives<S: Store>(
+    make: impl Fn() -> S,
+) {
+    let cases = texts().prop_flat_map(|texts| {
+        let n = texts.len();
+        (
+            Just(texts),
+            proptest::collection::vec(proptest::option::weighted(0.4, different()), n),
+            proptest::collection::vec(proptest::option::weighted(0.3, 0..n), n),
+            proptest::collection::vec(any::<u32>(), 3 * n),
+            proptest::collection::vec(1..=4_usize, 1..4),
+            1..=3_usize,
+        )
+    });
+    hold::<S, _>(
+        "the_events_of_a_kind_are_those_that_a_read_of_every_event_gives",
+        "the events of a kind after a position are those of the kind that a read of every event after it gives, in its order",
+        "the doc of Reader::of_kind in crates/hive-store/src/contract/events.rs",
+        cases,
+        |(texts, twins, moved, keys, sizes, size)| {
+            let mut all = texts.clone();
+            for (text, twin) in texts.iter().zip(twins) {
+                all.extend(twin.as_ref().map(|twin| twin.of(text)));
+            }
+            // The id of a text in another text, of another kind for the most part.
+            for (text, other) in texts.iter().zip(moved) {
+                let id = json!(reading(text).stated.id);
+                all.extend(
+                    other
+                        .and_then(|other| texts.get(other))
+                        .map(|other| edited(other, |fields| set(fields, "id", Some(id.clone())))),
+                );
+            }
+            let mut keyed: Vec<(u32, String)> = keys.iter().copied().zip(all).collect();
+            keyed.sort_by_key(|(key, _)| *key);
+            let arrived: Vec<String> = keyed.into_iter().map(|(_, text)| text).collect();
+            let mut kinds: BTreeSet<KindName> = arrived
+                .iter()
+                .filter_map(|text| reading(text).stated.kind)
+                .collect();
+            kinds.extend(KindName::try_from("zz_no.text".to_owned()).ok());
+            let mut store = make();
+            for batch in batches(&arrived, sizes) {
+                append(&mut store, batch)?;
+            }
+            let reader = store.reader();
+            let whole = NonZeroUsize::new(arrived.len() + 1).unwrap_or(NonZeroUsize::MIN);
+            let page = NonZeroUsize::new(*size).unwrap_or(NonZeroUsize::MIN);
+            let held = read_all(&reader, &Scope::All, None, whole.get())?;
+            let last = held
+                .last()
+                .map_or(0, |stored| stored.position.change().get());
+            let ahead =
+                NonZeroU64::new(last + 1).map(|change| Position::new(store.store(), change, 0));
+            let starts = core::iter::once(None)
+                .chain(held.iter().map(|stored| Some(stored.position)))
+                .chain([ahead]);
+            let mut reads = Vec::new();
+            // Whether an event came again, by the start of the read and the change of the event.
+            let mut again = BTreeMap::new();
+            for after in starts {
+                let from = after.map_or(0, |after| after.change().get());
+                let read = match reader.read(&Scope::All, after.as_ref(), whole) {
+                    Ok(read) => {
+                        let events = read.entries.iter().filter_map(Entry::event);
+                        again.extend(
+                            events
+                                .map(|event| ((from, event.position.change().get()), event.again)),
+                        );
+                        Ok(read)
+                    }
+                    Err(ReadError::Stale(stale)) => Err(stale),
+                    Err(ReadError::Store(error)) => {
+                        return fail(format!(
+                            "A read of every event after {after:?} failed: {error}"
+                        ));
+                    }
+                };
+                reads.push((after, read));
+            }
+            for (after, read) in &reads {
+                for kind in &kinds {
+                    let got = pages_of_kind(&reader, kind, *after, page, &again)?;
+                    let want = match read {
+                        Ok(read) => Ok((
+                            read.entries
+                                .iter()
+                                .filter_map(Entry::event)
+                                .filter(|event| event.stated.kind.as_ref() == Some(kind))
+                                .map(OfKind::of)
+                                .collect::<Vec<OfKind>>(),
+                            read.until,
+                        )),
+                        Err(stale) => Err(*stale),
+                    };
+                    if got != want {
+                        return fail(format!(
+                            "The events of {kind:?} after {after:?}, in pages of {page}, and where they end are {got:?}, and a read of every event gives {want:?}. Next: give each event whose text states the kind, whole and in the order of the changes, and as the last `until` that of a read of every event"
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// What a read says of an event wherever it starts, by which two reads of it are held against each
+/// other.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct OfKind {
+    position: Position,
+    stated: Stated,
+    text: String,
+}
+
+impl OfKind {
+    fn of(stored: &Stored) -> Self {
+        Self {
+            position: stored.position,
+            stated: stored.stated.clone(),
+            text: stored.text.get().to_owned(),
+        }
+    }
+}
+
+/// The events of a kind, and the `until` of the last page of them.
+type EventsOfKind = (Vec<OfKind>, Option<Position>);
+
+/// The events of a kind after a position, in pages of `page`, and the `until` of the last page, or
+/// why the position is stale. Each event came again as `again` says by the start of its page and the
+/// change of the event.
+fn pages_of_kind(
+    reader: &dyn Reader,
+    kind: &KindName,
+    after: Option<Position>,
+    page: NonZeroUsize,
+    again: &BTreeMap<(u64, u64), bool>,
+) -> Result<Result<EventsOfKind, Stale>, TestCaseError> {
+    let mut events = Vec::new();
+    let mut at = after;
+    loop {
+        let from = at.map_or(0, |at| at.change().get());
+        let read = match reader.of_kind(kind, at.as_ref(), page) {
+            Ok(read) => read,
+            Err(ReadError::Stale(stale)) if at == after => return Ok(Err(stale)),
+            Err(error) => {
+                return fail(format!(
+                    "A read of the events of {kind:?} after {at:?} failed: {error}. Next: give a page for a position the store gave"
+                ));
+            }
+        };
+        if read.entries.len() > page.get() {
+            return fail(format!(
+                "A read of at most {page} events of {kind:?} gave {} entries. Next: give at most the limit",
+                read.entries.len()
+            ));
+        }
+        for entry in read.entries {
+            match entry {
+                Entry::Event(stored) => {
+                    let want = again.get(&(from, stored.position.change().get()));
+                    if want != Some(&stored.again) {
+                        return fail(format!(
+                            "A read of the events of {kind:?} after {at:?} says of the event at {} that it came again: {}, and a read of every event from there says {want:?}. Next: judge it by the start of the page",
+                            stored.position, stored.again
+                        ));
+                    }
+                    events.push(OfKind::of(&stored));
+                }
+                Entry::Left { id, position } => {
+                    return fail(format!(
+                        "A read of the events of {kind:?} after {at:?} gave a notice that the id {id} left at {position}. Next: give events alone"
+                    ));
+                }
+            }
+        }
+        if !read.more {
+            return Ok(Ok((events, read.until)));
+        }
+        match read.until {
+            Some(until) if Some(until) != at => at = Some(until),
+            until => {
+                return fail(format!(
+                    "A page of the events of {kind:?} says that more follows, and its until is {until:?} after a read after {at:?}. Next: give as until the position up to which the store looked"
+                ));
+            }
+        }
+    }
 }
 
 /// A property: the earlier places of an id below a change (`Reader::earlier`) are, for each change
