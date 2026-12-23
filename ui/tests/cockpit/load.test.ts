@@ -27,6 +27,7 @@ test("a whole load asks the routes of the terminal cockpit, in its order", async
   const asked: string[] = [];
   await load(api(replay(fixtures("export-214", 4332), false, asked)), { chosen: null, zone: ZONE, inbox: true, opened: new Set() }, all(), null, counter());
   assert.deepEqual(asked, [
+    "/v1/installation",
     "/v1/nodes",
     "/v1/projects",
     "/v1/sessions?needs_you=true",
@@ -42,7 +43,7 @@ test("a whole load asks the routes of the terminal cockpit, in its order", async
   ]);
 });
 
-test("a narrowed load names the chosen projects on every route but the project tree and a run's tree", async () => {
+test("a narrowed load names the chosen projects on every route but the installation, the project tree and a run's tree", async () => {
   const asked: string[] = [];
   const projects = chosen("export-214", 4332);
   const loaded = await load(
@@ -54,7 +55,7 @@ test("a narrowed load names the chosen projects on every route but the project t
   );
   const narrowing = `project=${projects.join(",")}`;
   for (const target of asked) {
-    const whole = target === "/v1/projects" || target.endsWith("/tree");
+    const whole = target === "/v1/installation" || target === "/v1/projects" || target.endsWith("/tree");
     assert.equal(target.includes(narrowing), !whole, target);
   }
   assert.deepEqual(loaded.narrowed, projects);
@@ -90,24 +91,24 @@ test("the cursor of a load is that of the oldest answer that it holds, kept or a
   const asked: string[] = [];
   const send = numbered(replay(fixtures("export-214", 4332), false, asked));
   const first = await load(api(send), asking, all(), null, counter());
-  assert.equal(asked.indexOf(`/v1/runs/${run}/tree`), 6);
-  assert.equal(first.cursor, "c.1", "a whole load stands on its first answer");
+  assert.equal(asked.indexOf(`/v1/runs/${run}/tree`), 7);
+  assert.equal(first.cursor, "c.2", "a whole load stands on the first answer that has a cursor");
   assert.deepEqual(first.held, [
-    { run: null, cursor: "c.1" },
-    { run, cursor: "c.7" },
+    { run: null, cursor: "c.2" },
+    { run, cursor: "c.8" },
   ]);
   const lists = await load(api(send), asking, { all: false, lists: true, runs: new Set() }, first, counter());
-  assert.equal(lists.cursor, "c.7", "fresh lists, and the tree of the load before, which is older");
+  assert.equal(lists.cursor, "c.8", "fresh lists, and the tree of the load before, which is older");
   const tree = await load(api(send), asking, { all: false, lists: false, runs: new Set([run]) }, lists, counter());
-  assert.equal(tree.cursor, "c.13", "a fresh tree, and the lists of the load before, which are older");
+  assert.equal(tree.cursor, "c.15", "a fresh tree, and the lists of the load before, which are older");
   assert.deepEqual(tree.held, [
-    { run: null, cursor: "c.13" },
-    { run, cursor: "c.24" },
+    { run: null, cursor: "c.15" },
+    { run, cursor: "c.26" },
   ]);
   const none = await load(api(send), asking, { all: false, lists: false, runs: new Set() }, tree, counter());
-  assert.equal(none.cursor, "c.13");
+  assert.equal(none.cursor, "c.15");
   const again = await load(api(send), asking, all(), none, counter());
-  assert.equal(again.cursor, "c.25", "a load of everything holds nothing of the load before");
+  assert.equal(again.cursor, "c.28", "a load of everything holds nothing of the load before");
 });
 
 async function whole(log: string, after: number, opened: Set<string> = new Set()): Promise<Loaded> {
@@ -125,8 +126,31 @@ test("a mark of the lists asks every list again, and keeps the trees that no eve
     counter(),
   );
   assert.ok(!asked.some((target) => target.endsWith("/tree")), "no tree is asked again");
-  assert.equal(asked.length, 11);
+  assert.equal(asked.length, 12);
   assert.equal(after.trees.get("01b8ee4e-5040-7ead-a39c-b96328600a86"), before.trees.get("01b8ee4e-5040-7ead-a39c-b96328600a86"));
+});
+
+test("what the sanitizer cannot do is asked with the lists, and kept by a load of a tree alone", async () => {
+  const closed = { closed: { since: "2030-01-04T22:02:00.000Z", why: "the key is out of reach" } };
+  let state: unknown;
+  const recorded = replay(fixtures("export-214", 4332), false);
+  const send: Send = async (target, init) => {
+    const answer = await recorded(target, init);
+    if (target !== "/v1/installation") return answer;
+    const body = (await answer.json()) as Record<string, unknown>;
+    return new Response(JSON.stringify({ ...body, sanitizer: state }), { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+  const asking = { chosen: null, zone: ZONE, inbox: true, opened: new Set<string>() };
+  const lists = { all: false, lists: true, runs: new Set<string>() };
+  const open = await load(api(send), asking, all(), null, counter());
+  assert.equal(open.sanitizer, null);
+  state = closed;
+  const tree = await load(api(send), asking, { all: false, lists: false, runs: new Set(open.trees.keys()) }, open, counter());
+  assert.equal(tree.sanitizer, null);
+  const shut = await load(api(send), asking, lists, tree, counter());
+  assert.deepEqual(shut.sanitizer, closed);
+  state = undefined;
+  assert.equal((await load(api(send), asking, lists, shut, counter())).sanitizer, null);
 });
 
 test("a mark of one run asks its tree alone, and the load stands on that answer", async () => {

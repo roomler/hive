@@ -6,16 +6,17 @@
 //
 // | # | Route | For |
 // |---|---|---|
-// | 1 | `nodes.list` | the head: the home node and the nodes online |
-// | 2 | `projects.list`, unnarrowed | the paths of the projects that Spend names |
-// | 3 | `sessions.list?needs_you=true` | Needs you |
-// | 4 | `inbox.list`, where the installation serves the inbox | Needs you |
-// | 5 | `runs.list?ended=false` | Runs: the live ones |
-// | 6 | `runs.list?ended=true&ended_since=<day start>&limit=50` | Runs: those that ended today |
-// | 7 | `runs.tree` of every live run, and of an ended run that the person opened | Runs, Cache, Needs you |
-// | 8 | `accounts.list` | Limits, and the names of the accounts on the cards |
-// | 9 | `cost.get?by=day&from=<6 days back>&to=<today>`, and `by=project,day`, `by=tier,day`, `by=role,day` | Spend, and today's cache |
-// | 10 | `runs.list?ended=true&limit=1`, where the load holds nothing | whether a run ever ended |
+// | 1 | `installation.get`, unnarrowed | Needs you: what the sanitizer cannot do now |
+// | 2 | `nodes.list` | the head: the home node and the nodes online |
+// | 3 | `projects.list`, unnarrowed | the paths of the projects that Spend names |
+// | 4 | `sessions.list?needs_you=true` | Needs you |
+// | 5 | `inbox.list`, where the installation serves the inbox | Needs you |
+// | 6 | `runs.list?ended=false` | Runs: the live ones |
+// | 7 | `runs.list?ended=true&ended_since=<day start>&limit=50` | Runs: those that ended today |
+// | 8 | `runs.tree` of every live run, and of an ended run that the person opened | Runs, Cache, Needs you |
+// | 9 | `accounts.list` | Limits, and the names of the accounts on the cards |
+// | 10 | `cost.get?by=day&from=<6 days back>&to=<today>`, and `by=project,day`, `by=tier,day`, `by=role,day` | Spend, and today's cache |
+// | 11 | `runs.list?ended=true&limit=1`, where the load holds nothing | whether a run ever ended |
 //
 // Needs you stands on two of them. The sessions that wait are asked first and the inbox after them,
 // so an item raised between the two answers is in the inbox. A read of the inbox that fails fails
@@ -24,10 +25,11 @@
 //
 // `accounts.list` is narrowed too: the API leaves the windows of an account whole under a
 // narrowing, and adds what the chosen projects spent on it today (`narrowed_today`), which Limits
-// marks beside the whole. The installation, with its zone, is the shell's, which asked it when
-// the door opened.
+// marks beside the whole. The zone and what the installation serves are the shell's, which asked it
+// when the door opened. A load asks it again for its sanitizer alone, which closes and opens while the
+// tab is shown.
 //
-// Today is the day of the `at` of the first answer in the zone of the installation, so the days of
+// Today is the day of the `at` of the first list in the zone of the installation, so the days of
 // Spend are the server's and never the browser's. The runs that ended today are asked since the
 // start of that day in that zone (`dayStart`), so one page holds the runs that ended today, and a
 // `next` of that page says that more ended today than it holds, whenever they started (B16's D42).
@@ -62,6 +64,7 @@ import type {
   RunTreeOne,
   RunView,
   RunViewPage,
+  SanitizerState,
   SessionViewPage,
   Timestamp,
 } from "../../api/generated.ts";
@@ -97,6 +100,8 @@ export type Inbox = { read: "not_served" } | { read: "failed"; why: string } | {
 export interface Loaded {
   projects: ProjectViewPage;
   nodes: NodeViewPage;
+  /** What the sanitizer cannot do now, or `null` while it does all that it is for. */
+  sanitizer: SanitizerState | null;
   needs: SessionViewPage;
   inbox: Inbox;
   live: RunViewPage;
@@ -200,16 +205,18 @@ export async function load(api: Api, asking: Asking, mark: Mark, before: Loaded 
   /** The answers of this load that it holds, in the order in which they came. */
   const fresh: Held[] = [];
 
-  let lists: Pick<Loaded, "nodes" | "projects" | "needs" | "inbox" | "live" | "ended" | "narrowed" | "today" | "weekStart">;
+  let lists: Pick<Loaded, "sanitizer" | "nodes" | "projects" | "needs" | "inbox" | "live" | "ended" | "narrowed" | "today" | "weekStart">;
   if (kept !== null && !mark.lists) {
     lists = kept;
   } else {
+    const { sanitizer = null } = await api.get("installation.get");
     const nodes = took(await api.get("nodes.list", { query: { project } }));
     fresh.push({ run: null, cursor: nodes.cursor });
     const projects = took(await api.get("projects.list"));
     const today = dayOf(Date.parse(nodes.at), asking.zone);
     const endedFrom = endedSince(today, asking.zone);
     lists = {
+      sanitizer,
       nodes,
       projects,
       needs: took(await api.get("sessions.list", { query: { project, needs_you: true } })),
@@ -267,6 +274,7 @@ export async function load(api: Api, asking: Asking, mark: Mark, before: Loaded 
   const oldest = held[0];
   if (oldest === undefined) throw new Error("a load holds the lists");
   return {
+    sanitizer: lists.sanitizer,
     nodes: lists.nodes,
     projects: lists.projects,
     needs: lists.needs,

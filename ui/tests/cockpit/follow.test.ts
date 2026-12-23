@@ -71,7 +71,7 @@ test("the tab loads at once, and follows the stream after the cursor of that loa
   const followed = follow(shell);
   clock.move(0);
   await settle();
-  assert.equal(asked.length, 12);
+  assert.equal(asked.length, 13);
   assert.equal(followed.loaded.value?.cursor, "m1-7900bf7d40b021f6.4332");
   assert.equal(followed.now.value, Date.parse("2030-01-04T22:14:00.000Z"));
   assert.deepEqual(streams, [{ after: "m1-7900bf7d40b021f6.4332", projects: null }]);
@@ -247,7 +247,7 @@ test("a sleep of the system that breaks no stream makes the next tick load the l
   assert.equal(asked.length, first, "nothing before the tick");
   clock.move(1);
   await settle();
-  assert.deepEqual(asked.slice(first, first + 2), ["/v1/nodes", "/v1/projects"], "the tick loads the lists again");
+  assert.deepEqual(asked.slice(first, first + 3), ["/v1/installation", "/v1/nodes", "/v1/projects"], "the tick loads the lists again");
   assert.equal(followed.now.value, Date.parse("2030-01-04T23:31:00.000Z"), "the head shows the daemon's time again");
   assert.equal(streams.length, 1, "the stream that lived on goes on");
   // The load anchored the time anew, and the tick after it sees no sleep.
@@ -271,7 +271,7 @@ test("midnight in the zone of the installation makes the lists stale, and not a 
   assert.equal(asked.length, first, "no load before midnight");
   clock.move(MINUTE);
   await settle();
-  assert.deepEqual(asked.slice(first, first + 2), ["/v1/nodes", "/v1/projects"]);
+  assert.deepEqual(asked.slice(first, first + 3), ["/v1/installation", "/v1/nodes", "/v1/projects"]);
   assert.ok(!asked.slice(first).some((target) => target.endsWith("/tree")), "the trees are kept");
   followed.stop();
   shell.live.stop();
@@ -290,12 +290,12 @@ test("a change of the chosen projects gives one load with the choice on every ro
   await settle();
   clock.move(1_000);
   await settle();
-  // One load, and the choice on every route but the tree of the projects and the tree of a run.
+  // One load, and the choice on every route but the installation, the tree of the projects and the tree of a run.
   const again = asked.slice(first);
   assert.equal(again.length, first, again.join("\n"));
   assert.equal(new Set(again).size, again.length, "each route is asked once");
   for (const target of again) {
-    const whole = target === "/v1/projects" || target.endsWith("/tree");
+    const whole = target === "/v1/installation" || target === "/v1/projects" || target.endsWith("/tree");
     assert.equal(target.includes(`project=${project[0]}`), !whole, target);
   }
   // The limits stay whole: every account with its limits and its day, and the share of the choice
@@ -325,7 +325,7 @@ test("a page hidden past midnight opens no stream, and once shown it loads every
   const followed = follow(shell);
   clock.move(0);
   await settle();
-  assert.deepEqual(streams, [{ after: "c.1", projects: null }]);
+  assert.deepEqual(streams, [{ after: "c.2", projects: null }]);
   shell.live.hidden();
   clock.move(5 * MINUTE);
   await settle();
@@ -334,11 +334,11 @@ test("a page hidden past midnight opens no stream, and once shown it loads every
   // 22:19 to midnight.
   clock.move(101 * MINUTE);
   await settle();
-  assert.deepEqual(asked.slice(before, before + 1), ["/v1/nodes"], "midnight loads the lists");
+  assert.deepEqual(asked.slice(before, before + 2), ["/v1/installation", "/v1/nodes"], "midnight loads the lists");
   assert.equal(followed.loaded.value?.today, "2030-01-04", "the recorded answers stay on their day");
   assert.equal(streams.length, 1, "a hidden page takes no place of the daemon at midnight");
   assert.equal(shell.live.state.value, "paused");
-  assert.equal(followed.loaded.value?.cursor, "c.7", "the kept tree is older than the fresh lists");
+  assert.equal(followed.loaded.value?.cursor, "c.8", "the kept tree is older than the fresh lists");
   shell.live.shown();
   await settle();
   clock.move(1_000);
