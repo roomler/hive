@@ -385,7 +385,7 @@ fn stream(
         store.checkpoints.apart();
     }
     if let Some(cap) = knobs.cap {
-        store.checkpoints.cap(cap);
+        store.checkpoints.cap(cap, super::checkpoint::LAST);
     }
     if let Some(limit) = knobs.limit {
         store
@@ -616,7 +616,7 @@ fn stream(
             spread(&mut of(&|noted| noted == Noted::FileSync))
         ),
         format!(
-            "the writer's waits at the cap for a pass: {}",
+            "the writer's waits for a pass: {}",
             spread(&mut of(&|noted| noted == Noted::CapWait))
         ),
         written(&noted, took),
@@ -768,7 +768,7 @@ fn crashed(days: u8, frames: u32) -> String {
         after: u32::MAX,
         most: u32::MAX,
     });
-    store.checkpoints.cap(u32::MAX);
+    store.checkpoints.cap(u32::MAX, u32::MAX);
     let (log, running) = crate::log::writer::Log::start(store, queue).expect("the writer starts");
     let (mut day, mut held) = (days, 0);
     while held < frames {

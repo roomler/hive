@@ -73,6 +73,12 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../../migrations/0005-folded-marks.sql"),
         then: Some(super::folded::deflate_plain),
     },
+    Migration {
+        version: 6,
+        name: "rows-of-an-id",
+        sql: include_str!("../../migrations/0006-rows-of-an-id.sql"),
+        then: None,
+    },
 ];
 
 /// The version of the last migration of this build.

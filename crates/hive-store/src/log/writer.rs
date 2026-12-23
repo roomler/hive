@@ -37,8 +37,8 @@
 //!
 //! No commit copies the journal into the database file. Once the jobs of a group are answered, the
 //! thread wakes the checkpointer of the store each time that the journal grew by its bound, and
-//! copies the rest itself only where a stream of groups never let the checkpointer copy it whole
-//! (`SqliteStore::after_group`).
+//! waits for it, for a bounded time, only where a stream of groups never let it copy the journal
+//! whole (`SqliteStore::after_group`). [`Log::depth`] says how long the journal is.
 //!
 //! Where the transaction of a group fails, at its beginning, at a savepoint or at its commit, the
 //! whole group is rolled back in the store as it stands, and every job of it is answered with the
@@ -58,7 +58,7 @@ use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_cha
 use std::thread::JoinHandle;
 
 use crate::contract::StoreError;
-use crate::sqlite::{Durability, SqliteStore, Syncs};
+use crate::sqlite::{Depth, Durability, SqliteStore, Syncs};
 
 /// The most jobs in one group, so that one commit stays short.
 pub const GROUP_MOST: usize = 256;
@@ -122,6 +122,8 @@ pub struct Log {
     queue: SyncSender<Command>,
     /// How far the store is synced.
     syncs: Syncs,
+    /// How long the journal of the store is.
+    depth: Depth,
 }
 
 /// The writer thread, which gives the store back when it stops.
@@ -154,13 +156,14 @@ impl Log {
     /// Starts the writer thread with the store and a queue of `queue` jobs.
     pub fn start(store: SqliteStore, queue: NonZeroUsize) -> io::Result<(Self, Running)> {
         let (sender, receiver) = sync_channel(queue.get());
-        let syncs = store.syncs();
+        let (syncs, depth) = (store.syncs(), store.depth());
         let thread = std::thread::Builder::new()
             .name("hive-store-writer".to_owned())
             .spawn(move || work(store, &receiver))?;
         let log = Self {
             queue: sender,
             syncs,
+            depth,
         };
         Ok((log.clone(), Running { thread, log }))
     }
@@ -218,6 +221,11 @@ impl Log {
     /// How far the store of the thread is synced, which stays readable once the thread stopped.
     pub fn syncs(&self) -> &Syncs {
         &self.syncs
+    }
+
+    /// How long the journal of the store is, as the last group of the thread left it.
+    pub fn depth(&self) -> &Depth {
+        &self.depth
     }
 }
 
