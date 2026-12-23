@@ -999,7 +999,9 @@ fn without_takes(
 ///   is [`SETTLE_TICKS`] ticks after its end and finds a hook stamped a day after its newest. So at
 ///   the end of a day the record surely holds no more takes ([`Takes::least`]) than the hooks
 ///   posted since the oldest file began that no tick seen let go. The bound counts ticks and not
-///   minutes, so it is as strict where a tick takes ten minutes as where it takes one. A tick that
+///   minutes, so it is as strict where a tick takes ten minutes as where it takes one. A file that
+///   a look finds began after the look before it, one step earlier, so its first take may be of
+///   the step [`LAG`] steps before the one at which the test saw it. A tick that
 ///   is not seen only lets the record hold more.
 /// - **The daemon still ticks.** A daemon that ticks no more lets nothing go, and shows no tick to
 ///   hold its record to. So at the end of a day the last tick seen, or the start, lies no further
@@ -1016,7 +1018,7 @@ fn takes_bounded(
         let seen = seen.before(end as u32);
         let oldest = (0..seen.begun.len())
             .find(|at| !seen.let_go(*at))
-            .map_or(0, |at| (seen.begun[at] + 1).saturating_sub(LAG) as usize);
+            .map_or(0, |at| seen.begun[at].saturating_sub(LAG) as usize);
         let bound = (steps[oldest..end].iter().sum::<usize>() + kept) as u64;
         if held.least > bound {
             return Some(format!(
@@ -2311,6 +2313,41 @@ fn the_record_of_the_takes_is_held_to_the_ticks_that_the_test_saw() {
         most > (2 * RECORD_HOOKS + RECORD_HOOKS / 3) as u64,
         "a record swept on time held {most} takes, more than two days and five minutes"
     );
+}
+
+/// A file that the test sees before a step began after its look before the step before, when a
+/// connection could still post the step [`LAG`] steps back. The record may hold the hooks of that
+/// step, and none of the step before it.
+#[test]
+fn a_file_of_the_record_may_hold_the_step_that_was_posted_as_it_began() {
+    let (begun, a_step) = (200, 700);
+    let seen = Seen {
+        begun: vec![0, 20, begun],
+        // The second tick after the end of the second file, a day of steps later, lets it go.
+        ticks: [20, begun, begun + 10, 2 * DAY + 100]
+            .map(|step| Tick {
+                step,
+                at: Duration::from_secs(u64::from(step)),
+            })
+            .to_vec(),
+        ..Seen::default()
+    };
+    let steps = vec![a_step; 3 * DAY as usize];
+    let posted = vec![(a_step * DAY as usize, Duration::from_secs(u64::from(DAY))); 3];
+    let bounded = |from: u32, more: u64| {
+        let least = u64::from(3 * DAY - from) * a_step as u64 + more;
+        let held = Takes {
+            takes: least,
+            least,
+            bytes: least * LINE_BYTES,
+        };
+        let mut takes = vec![Takes::default(); 3];
+        takes[2] = held;
+        takes_bounded(&takes, &seen, &steps, &posted, 0)
+    };
+    assert_eq!(bounded(begun - LAG, 0), None, "the step posted as it began");
+    let failure = bounded(begun - LAG, 1).expect("a take of the step before it is one too many");
+    assert!(failure.contains("no tick seen let go"), "{failure}");
 }
 
 /// A file goes at the second tick after its end, and only once every hook of a step a day after it
