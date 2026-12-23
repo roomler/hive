@@ -62,11 +62,17 @@
 //! [`SENDS_MOST`] are on their way at once, and what has no turn is told as not taken, with nothing
 //! of it written ([`Tell::NotYet`]). An end waits for none of them, and once it began no line is
 //! taken: those that wait and those that come are refused at once, so the keeper stays after the end
-//! for no line but the one that is written, for [`SEND_WAIT`] at the most, counted from the end.
+//! for no line but the one that is written, for [`SEND_WAIT`] at the most, counted from when it left
+//! the output.
 //!
 //! A process that left the tree may hold the harness's output open after the tree ended. The
-//! keeper reads on for [`OUTPUT_WAIT`], within which it has what the tree wrote before its end. Then
-//! it takes no more of it, tells each follower so ([`Tell::Held`]) and ends as it does otherwise.
+//! keeper reads on until no line came for [`OUTPUT_WAIT`], within which it has what the tree wrote
+//! before its end. A line begins the wait again, since what came late may be the keeper's own doing:
+//! a write to its disk that stood for all of the wait. It begins again [`OUTPUT_AGAIN`] times at the
+//! most, and for no more than a pipe holds ([`PIPE_MOST`]), so a process that goes on writing does
+//! not hold the keeper. Then the keeper takes no more of the output, tells each follower so
+//! ([`Tell::Held`]) and ends as it does otherwise. Where the end of the tree failed, a process of the
+//! tree may still run and write, so the keeper reads on until the output ends.
 //!
 //! What the keeper tells is a line of JSON ([`Tell`]); the line of the stream that
 //! [`Tell::Line`] announces follows it as the bytes that it counts and a line feed, so a line of
@@ -146,9 +152,16 @@ pub const SENDS_MOST: usize = 8;
 /// written.
 pub const SEND_WAIT: u64 = 30_000;
 
-/// How long, in milliseconds, the keeper reads the harness's output after the end of the tree. What
-/// the tree wrote before its end waits in the pipe, which holds a megabyte at the most.
+/// How long, in milliseconds, the keeper waits after the end of the tree for one more line of the
+/// harness's output. What the tree wrote before its end waits in the pipe ([`PIPE_MOST`]).
 pub const OUTPUT_WAIT: u64 = 10_000;
+
+/// How often a line that came begins [`OUTPUT_WAIT`] again. A write of the keeper that stands is one
+/// wait however long it stands, so this bounds the lines of a process outside of the tree alone.
+pub const OUTPUT_AGAIN: u32 = 5;
+
+/// The most bytes that a pipe holds, and so the most that the tree can have left in its output.
+pub const PIPE_MOST: u64 = 1 << 20;
 
 /// How long the keeper of the mode `keep` waits for everything before the ask of a connection,
 /// from its accept, and the daemon for each read of the keeper's proof.
@@ -620,10 +633,10 @@ pub enum Tell {
         /// What it waits for.
         why: String,
     },
-    /// The output of the harness was still open this long after the end of its tree, so a process
-    /// outside of the tree holds it, and the keeper takes no more of it. The end follows.
+    /// The output of the harness was still open this long after the end of its tree, or longer, so a
+    /// process outside of the tree holds it, and the keeper takes no more of it. The end follows.
     Held {
-        /// How long the keeper waited for it, in milliseconds.
+        /// How long the keeper waited for one more line at the least, in milliseconds.
         waited: u64,
     },
     /// The session ended, and no process of its tree runs: the harness's exit code, where it gave
@@ -1048,9 +1061,9 @@ struct Keep {
     /// Signalled as a line gives its turn back, and as the end of the tree begins.
     turn: Condvar,
     /// How long, in milliseconds, a line waits for those before it, and the end of the keeper for one
-    /// that is still written after the end of the tree.
+    /// that is still written once the output was left.
     send_wait: u64,
-    /// How long, in milliseconds, the output is read after the end of the tree.
+    /// How long, in milliseconds, one more line of the output is waited for after the end of the tree.
     output_wait: u64,
     /// The tree, until it ended.
     tree: Mutex<Option<Tree>>,
@@ -1086,7 +1099,7 @@ struct State {
     busy: usize,
     /// Whether the output was read to its end.
     read: bool,
-    /// Whether the end of the tree is over, however it went.
+    /// Whether no process of the tree runs any more. An end that failed leaves it unset.
     gone: bool,
     /// Whether the output was still open as the keeper stopped reading it ([`Tell::Held`]).
     held: bool,
@@ -1113,8 +1126,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Keep {
     /// Takes the lines of the harness's `output` on a thread of its own, and returns once it ended,
-    /// or [`Keep::output_wait`] after the end of the tree, where a process outside of the tree
-    /// still holds it.
+    /// or once the tree ended and no line came for [`Keep::output_wait`], where a process outside of
+    /// the tree still holds it. A line begins the wait again within the bounds that the module doc
+    /// gives.
     fn read_out(self: &Arc<Self>, output: impl Read + Send + 'static) -> io::Result<()> {
         let keep = Arc::clone(self);
         std::thread::Builder::new().spawn(move || {
@@ -1122,15 +1136,23 @@ impl Keep {
             lock(&keep.state).read = true;
             keep.changed.notify_all();
         })?;
-        let state = self
+        let mut state = self
             .changed
             .wait_while(lock(&self.state), |state| !state.read && !state.gone)
             .unwrap_or_else(PoisonError::into_inner);
         let wait = std::time::Duration::from_millis(self.output_wait);
-        let (mut state, _) = self
-            .changed
-            .wait_timeout_while(state, wait, |state| !state.read)
-            .unwrap_or_else(PoisonError::into_inner);
+        let first = state.end;
+        for _ in 0..=OUTPUT_AGAIN {
+            let before = state.end;
+            (state, _) = self
+                .changed
+                .wait_timeout_while(state, wait, |state| !state.read)
+                .unwrap_or_else(PoisonError::into_inner);
+            // An append holds the state, so one that stood for all of the wait shows here.
+            if state.read || state.end == before || state.end - first >= PIPE_MOST {
+                break;
+            }
+        }
         state.held = !state.read;
         Ok(())
     }
@@ -1185,11 +1207,14 @@ impl Keep {
             *lock(&self.code) = Some(ending(tree.end(None, &*self.clock, self.bounds)));
         }
         drop(held);
-        lock(&self.state).gone = true;
-        self.changed.notify_all();
-        lock(&self.code)
+        let ending = lock(&self.code)
             .clone()
-            .unwrap_or_else(|| Err("the end of the tree did not finish".to_owned()))
+            .unwrap_or_else(|| Err("the end of the tree did not finish".to_owned()));
+        if ending.is_ok() {
+            lock(&self.state).gone = true;
+            self.changed.notify_all();
+        }
+        ending
     }
 
     /// Ends the session once the harness's output ended: ends the tree, tells each follower how
@@ -2198,12 +2223,29 @@ mod tests {
 
     /// As [`kept`], with the wait of everything before an ask, in milliseconds.
     fn kept_within(folder: &Path, code: Option<Ending>, hello: u64) -> (Arc<Keep>, Reach) {
+        let keep = Arc::new(keep_in(folder, code, hello));
+        let since = keep.clock.now();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+        let reach = Reach {
+            port: listener.local_addr().expect("the port's address").port(),
+            token: keep.token.clone(),
+            proof: keep.proof.clone(),
+            keeper: std::process::id(),
+            since,
+        };
+        let served = Arc::clone(&keep);
+        std::thread::spawn(move || serve(&listener, &served));
+        (keep, reach)
+    }
+
+    /// The keeper of [`kept_within`], which answers nobody.
+    fn keep_in(folder: &Path, code: Option<Ending>, hello: u64) -> Keep {
         let path = folder.join(STREAM);
         let mut stream = append_own(&path).expect("the stream");
         stream.write_all(b"{\"n\":1}\n").expect("a line");
         let arrivals = append_own(&folder.join(ARRIVED)).expect("the times");
         let at = Timestamp::from_unix_millis(1_790_000_000_000).expect("a time");
-        let keep = Arc::new(Keep {
+        Keep {
             token: "ab".repeat(32),
             proof: ProofKey::from_bytes([0x17; 32]),
             path,
@@ -2229,18 +2271,7 @@ mod tests {
                 held: false,
             }),
             changed: Condvar::new(),
-        });
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
-        let reach = Reach {
-            port: listener.local_addr().expect("the port's address").port(),
-            token: keep.token.clone(),
-            proof: keep.proof.clone(),
-            keeper: std::process::id(),
-            since: at,
-        };
-        let served = Arc::clone(&keep);
-        std::thread::spawn(move || serve(&listener, &served));
-        (keep, reach)
+        }
     }
 
     /// A time that cannot be kept ends no session: the line is kept, whole, and has no time.
@@ -2724,6 +2755,161 @@ mod tests {
         );
         let stream = fs::read(folder.join(STREAM)).expect("the stream");
         assert_eq!(stream, b"{\"n\":1}\n{\"n\":2}\n");
+    }
+
+    /// A clock that stands for a write that stalls: the keeper reads it for each line, as it holds
+    /// the stream. Its first reading says so and waits until it is let go.
+    struct Stalls {
+        reached: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        goes_on: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Clock for Stalls {
+        fn now(&self) -> Timestamp {
+            if let Some(reached) = lock(&self.reached).take() {
+                let _ = reached.send(());
+                let _ = lock(&self.goes_on).recv();
+            }
+            Timestamp::from_unix_millis(1_790_000_000_000).expect("a time")
+        }
+    }
+
+    /// Reads `output` with `keep` on a thread of its own, and says when that is over.
+    fn reads_out(keep: &Arc<Keep>, output: std::io::PipeReader) -> std::sync::mpsc::Receiver<bool> {
+        let (told, tells) = std::sync::mpsc::channel();
+        let keep = Arc::clone(keep);
+        std::thread::spawn(move || {
+            let _ = told.send(keep.read_out(output).is_ok());
+        });
+        tells
+    }
+
+    const SOON: std::time::Duration = std::time::Duration::from_millis(300);
+    const LONG: std::time::Duration = std::time::Duration::from_secs(20);
+
+    /// A write of the keeper that stands for longer than the wait loses no line that the tree left in
+    /// the pipe, and no process is said to hold an output that is closed.
+    #[test]
+    fn a_write_that_stands_for_longer_than_the_wait_loses_no_line() {
+        let home = hive_testkit::runner::home::Home::new("keeper-stalls").expect("a folder");
+        let (reached, reaches) = std::sync::mpsc::channel();
+        let (go_on, goes_on) = std::sync::mpsc::channel();
+        let clock = Stalls {
+            reached: Mutex::new(Some(reached)),
+            goes_on: Mutex::new(goes_on),
+        };
+        let mut keep = keep_in(home.folder(), Some(Ok(Some(0))), 20_000);
+        keep.clock = Arc::new(clock);
+        keep.output_wait = 1_500;
+        let wait = std::time::Duration::from_millis(keep.output_wait);
+        let keep = Arc::new(keep);
+        assert_eq!(keep.end_tree(), Ok(Some(0)));
+        let (output, mut holder) = std::io::pipe().expect("a pipe");
+        let tells = reads_out(&keep, output);
+        assert!(tells.recv_timeout(SOON).is_err(), "the output was left");
+        for n in 0..60 {
+            holder
+                .write_all(format!("{{\"n\":{n}}}\n").as_bytes())
+                .expect("a line");
+        }
+        drop(holder);
+        reaches
+            .recv_timeout(LONG)
+            .expect("the first line is written");
+        assert!(tells.recv_timeout(2 * wait).is_err(), "a write under way");
+        go_on.send(()).expect("the write goes on");
+        assert_eq!(tells.recv_timeout(LONG), Ok(true));
+        assert!(!lock(&keep.state).held, "a closed output is told as held");
+        let stream = fs::read_to_string(home.folder().join(STREAM)).expect("the stream");
+        assert_eq!(stream.lines().count(), 61, "lines of the tree are lost");
+    }
+
+    /// A process outside of the tree that goes on writing begins the wait again only so often.
+    #[test]
+    fn an_output_that_goes_on_after_the_end_does_not_hold_the_keeper() {
+        let home = hive_testkit::runner::home::Home::new("keeper-goes-on").expect("a folder");
+        let mut keep = keep_in(home.folder(), Some(Ok(Some(0))), 20_000);
+        keep.output_wait = 100;
+        let keep = Arc::new(keep);
+        assert_eq!(keep.end_tree(), Ok(Some(0)));
+        let (output, mut holder) = std::io::pipe().expect("a pipe");
+        let tells = reads_out(&keep, output);
+        let left = (0..1_000).any(|_| {
+            holder.write_all(b"{}\n").expect("a line");
+            tells.recv_timeout(std::time::Duration::from_millis(20)) == Ok(true)
+        });
+        assert!(left, "a process that goes on writing holds the keeper");
+        assert!(lock(&keep.state).held, "the output is told as ended");
+    }
+
+    /// What comes within the wait after the end of the tree is kept, and an output that ends within
+    /// it is told as no held one.
+    #[test]
+    fn an_output_is_read_on_after_the_end_for_the_wait() {
+        let home = hive_testkit::runner::home::Home::new("keeper-read-on").expect("a folder");
+        let mut keep = keep_in(home.folder(), Some(Ok(Some(0))), 20_000);
+        keep.output_wait = 60_000;
+        let keep = Arc::new(keep);
+        let (output, mut holder) = std::io::pipe().expect("a pipe");
+        let tells = reads_out(&keep, output);
+        assert_eq!(keep.end_tree(), Ok(Some(0)));
+        assert!(
+            tells.recv_timeout(SOON).is_err(),
+            "the output was left at the end"
+        );
+        holder.write_all(b"{\"n\":2}\n").expect("a line");
+        drop(holder);
+        assert_eq!(tells.recv_timeout(LONG), Ok(true));
+        assert!(
+            !lock(&keep.state).held,
+            "an output that ended is told as held"
+        );
+        let stream = fs::read(home.folder().join(STREAM)).expect("the stream");
+        assert_eq!(stream, b"{\"n\":1}\n{\"n\":2}\n");
+    }
+
+    /// After an end that failed a process of the tree may still write, so the output is read to its
+    /// end, and nobody outside of the tree is said to hold it.
+    #[test]
+    fn after_an_end_that_failed_the_output_is_read_to_its_end() {
+        let home = hive_testkit::runner::home::Home::new("keeper-failed").expect("a folder");
+        let failed = Err("the tree still runs".to_owned());
+        let keep = Arc::new(keep_in(home.folder(), Some(failed.clone()), 20_000));
+        let (output, holder) = std::io::pipe().expect("a pipe");
+        let tells = reads_out(&keep, output);
+        assert_eq!(keep.end_tree(), failed);
+        let wait = std::time::Duration::from_millis(keep.output_wait);
+        assert!(
+            tells.recv_timeout(5 * wait).is_err(),
+            "the output of a tree that runs was left"
+        );
+        drop(holder);
+        assert_eq!(tells.recv_timeout(LONG), Ok(true));
+        assert!(!lock(&keep.state).held, "a tree that runs is told as gone");
+    }
+
+    /// A line that waits for one whose write hangs is let go as the end of the tree begins, and not
+    /// only once its own wait has passed.
+    #[test]
+    fn a_line_that_waits_is_let_go_at_once_as_the_end_begins() {
+        let home = hive_testkit::runner::home::Home::new("keeper-at-once").expect("a folder");
+        let mut keep = keep_in(home.folder(), Some(Ok(Some(0))), 20_000);
+        keep.send_wait = 60_000;
+        let keep = Arc::new(keep);
+        lock(&keep.sends).under_way = true;
+        lock(&keep.sends).lines = 1;
+        let (told, tells) = std::sync::mpsc::channel();
+        let waits = Arc::clone(&keep);
+        std::thread::spawn(move || {
+            let _ = told.send(matches!(Turn::of(&waits), Ok(None)));
+        });
+        assert!(tells.recv_timeout(SOON).is_err(), "the line did not wait");
+        assert_eq!(keep.end_tree(), Ok(Some(0)));
+        assert_eq!(
+            tells.recv_timeout(LONG),
+            Ok(true),
+            "a line that waited was not let go as the end began"
+        );
     }
 
     /// A connection that gives the token and no ask is refused once the wait has passed, and then

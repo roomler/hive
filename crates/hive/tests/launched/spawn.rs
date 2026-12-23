@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use hive::daemon::diagnostics::Diagnostics;
 use hive::daemon::launched::keeper::{Ask, REACH, Reach, STREAM, TREE, Tell, write_tell};
-use hive::daemon::launched::spawn::{AGAIN_PACE, KeeperSpawn};
+use hive::daemon::launched::spawn::{AGAIN_PACE, Given, KeeperSpawn};
 use hive::daemon::sources::SystemClock;
 use hive_api::contract::proof::{Nonce, ProofKey};
 use hive_claude::launch::env::{EnvPlan, EnvValue};
@@ -889,6 +889,11 @@ fn an_output_that_was_left_is_said_in_the_log_and_the_end_is_taken() {
     assert!(
         says.recv_timeout(Duration::from_secs(2)).is_err(),
         "the end after it was not taken as one"
+    );
+    assert_eq!(
+        spawn.given(&process),
+        Some(Given::Whole),
+        "the stream before the end was not taken as whole"
     );
     let _ = keeper.join();
 }
