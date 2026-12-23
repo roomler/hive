@@ -28,8 +28,10 @@
 //! holds its files and lost the one with its id, the sanitizer is closed, and
 //! [`HomeSanitizer::closed`] says why. A body is then unchecked, and no store takes it. An event
 //! passes, since a run without its events is told wrong, checked against the values that were found
-//! last where there are any. It tries again once a file of the vault changes, and after
-//! [`AGAIN_MS`], since a store that was locked says nothing when it opens.
+//! last where there are any. It tries again once a file of the vault changes, and [`AGAIN_MS`] after
+//! an answer, since a store that was locked says nothing when it opens. A store that gives no answer is
+//! not asked again before the vault changes: the reading that waits for it takes the answer whenever
+//! it comes.
 //!
 //! It holds no value: the matcher keeps keyed fingerprints (`hive_vault::matcher`).
 
@@ -75,7 +77,7 @@ const OVERTAKEN: u64 = 3;
 /// What a sanitizer says while the matcher of a vault that changed is made.
 const READING: &str = "the vault changed, and is being read";
 
-/// What it says once somebody waited [`WITHIN`] for that.
+/// What it says once that takes longer than [`WITHIN`].
 const SILENT: &str = "the store that keeps the key of the vault does not answer";
 
 /// What a sanitizer says of a folder of a vault that lost the file with its id, or that the system
@@ -87,7 +89,17 @@ const LOST: &str = "the folder of the vault is there, and no vault stands in it:
 const FAULT: &str = "the making of the matcher stopped on a fault of this build";
 
 /// The files of a vault whose change can change what its matcher finds, or whether it is made.
-const FILES: [&str; 4] = ["vault.json", "handles.json", "known.json", "key.json"];
+const FILES: [&str; 5] = [
+    "vault.json",
+    "handles.json",
+    "known.json",
+    "key.json",
+    "key.txt",
+];
+
+/// The folders of a vault: that of its encrypted files and that of its grants. What comes and goes in
+/// them comes with a change of a file, so only whether they are there counts.
+const FOLDERS: [&str; 2] = ["files", "grants"];
 
 /// The values of one matcher, as the functions that mask ask for them.
 #[derive(Debug)]
@@ -138,7 +150,8 @@ pub struct Closed(pub String);
 /// What a file was when it was looked at, or `None` where it was not there.
 type Seen = Option<(u64, Option<SystemTime>, u64)>;
 
-/// What the files of a vault were when they were looked at: another mark says that one changed.
+/// What the files of a vault were when they were looked at, the settings first: another mark says that
+/// one changed.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Mark(Vec<Seen>);
 
@@ -163,8 +176,9 @@ impl VaultOf {
         standing: impl FnOnce(&Path, By) -> Result<Option<Vault>, NotOpened>,
     ) -> Result<Matcher, Closed> {
         match standing(&self.0, By::Matcher) {
-            // The first add of the person writes the file with the id before any other of them.
-            Ok(None) if self.mark().0[..FILES.len()].iter().any(Option::is_some) => {
+            // The first add of the person writes the file with the id before any other of them. The lock
+            // of the vault is taken before that, and says nothing.
+            Ok(None) if self.mark().0[1..].iter().any(Option::is_some) => {
                 Err(Closed(LOST.to_owned()))
             }
             Ok(None) => Ok(Matcher::empty()),
@@ -177,15 +191,10 @@ impl VaultOf {
 impl Guarded for VaultOf {
     fn mark(&self) -> Mark {
         let folder = vault::folder(&self.0);
-        let files = FILES.map(|name| folder.join(name));
-        let settings = self.0.join(vault::SETTINGS);
-        Mark(
-            files
-                .iter()
-                .chain([&settings])
-                .map(|file| seen(file))
-                .collect(),
-        )
+        let files = FILES.map(|name| seen(&folder.join(name)));
+        let folders = FOLDERS.map(|name| stands(&folder.join(name)));
+        let settings = seen(&self.0.join(vault::SETTINGS));
+        Mark([settings].into_iter().chain(files).chain(folders).collect())
     }
 
     fn matcher(&self) -> Result<Matcher, Closed> {
@@ -201,6 +210,11 @@ fn seen(file: &Path) -> Seen {
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(_) => Some((u64::MAX, None, 0)),
     }
+}
+
+/// Whether `folder` is there, and that it is the same one. Its time is that of the last change in it.
+fn stands(folder: &Path) -> Seen {
+    seen(folder).map(|(_, _, id)| (0, None, id))
 }
 
 /// The id of a file on its disk, which another file that takes its name does not have, where the
@@ -257,6 +271,8 @@ struct Making {
     taken: u64,
     /// The vault as the last one saw it, while it runs.
     reads: Option<Mark>,
+    /// When the last one began.
+    began: Option<Timestamp>,
     /// How many run.
     runs: usize,
     /// The vault for which somebody waited in vain, and for which nobody waits again.
@@ -267,6 +283,15 @@ impl Making {
     /// Whether nobody reads the vault as `mark` says that it is, and there is room for one more.
     fn is_free(&self, mark: &Mark) -> bool {
         self.reads.as_ref() != Some(mark) && self.runs < MAKES
+    }
+
+    /// Whether the last one, which runs, takes longer than `within` at `now`. From a clock that was set
+    /// back on, its time is counted anew.
+    fn hangs(&mut self, now: Timestamp, within: Duration) -> bool {
+        let began = self.began.map_or(now, |began| began.min(now));
+        self.began = Some(began);
+        let took = now.unix_millis() - began.unix_millis();
+        u128::try_from(took).is_ok_and(|took| took > within.as_millis())
     }
 }
 
@@ -330,6 +355,7 @@ impl HomeSanitizer {
             return;
         }
         making.begun += 1;
+        making.began = Some(self.0.clock.now());
         making.runs += 1;
         making.reads = Some(mark.clone());
         let (of, mark, number) = (self.clone(), mark.clone(), making.begun);
@@ -405,7 +431,7 @@ impl HomeSanitizer {
 
     /// What the person is to be told by a job with the values `known`: that the sanitizer closed, that it
     /// is closed for another reason, or that it opened again, each once however many jobs ask. A vault
-    /// that is being read is no news, unless somebody waited for it in vain.
+    /// that is being read is no news, unless that takes longer than one waits.
     pub fn news(&self, known: &Known) -> Option<String> {
         let (closed, checked) = match known {
             Known::Now(_) => (None, true),
@@ -450,12 +476,14 @@ impl HomeSanitizer {
     }
 
     /// Why what is held is not what the vault holds now, or `None` where it is. The vault is then read on
-    /// a thread apart.
+    /// a thread apart. A reading that takes long is told also where nobody waited for it, as where jobs
+    /// alone ask.
     fn behind(&self) -> Option<Closed> {
         let mark = self.0.stale()?;
         let mut making = lock(&self.0.making);
         self.reads(&mut making, &mark);
-        let late = making.late.as_ref() == Some(&mark);
+        let hangs = making.hangs(self.0.clock.now(), self.0.within);
+        let late = hangs || making.late.as_ref() == Some(&mark);
         let why = if late { SILENT } else { READING };
         Some(Closed(why.to_owned()))
     }

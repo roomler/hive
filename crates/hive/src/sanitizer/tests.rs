@@ -15,12 +15,13 @@ use hive_rules::sanitizer::{MaskedEvent, event};
 use hive_store::contract::{Checked, NotPassed, Passed, Sanitizer as _};
 use hive_testkit::runner::home::Home;
 use hive_vault::backends::Secret;
+use hive_vault::folder::Files as _;
 use hive_vault::matcher::{Known, MatchKey, Matcher};
 use hive_vault::vault::Add;
 
 use super::{
     AGAIN_MS, Closed, FAULT, Guarded, HomeSanitizer, LOST, MAKES, Mark, OVERTAKEN, READING, SILENT,
-    Values, VaultOf, lock, seen,
+    Values, VaultOf, WITHIN, lock, seen,
 };
 use crate::vault::{self, By};
 
@@ -153,6 +154,16 @@ fn known(sanitizer: &HomeSanitizer) -> (bool, Option<String>) {
         super::Known::Now(_) => (true, None),
         super::Known::Before { values, why } => (values.is_some(), Some(why.0)),
     }
+}
+
+/// Gives `home` the ids that a daemon writes at its first start.
+pub(crate) fn write_the_ids(home: &std::path::Path) {
+    let ids = hive_store::ingest::Home {
+        node: NodeId::new(at(7), [2; 10]),
+        person: PersonId::new(at(7), [3; 10]),
+        unfiled: ProjectId::new(at(7), [4; 10]),
+    };
+    crate::daemon::ids::write_ids(home, &ids).expect("the ids of the home");
 }
 
 /// Has the vault of `home`, whose ids stand, guard [`VALUE`] as [`HANDLE`]. Its values go into its
@@ -671,6 +682,49 @@ fn the_person_is_told_once_for_each_change() {
     assert_eq!(news(), None);
 }
 
+/// Where jobs alone ask, nobody waits, and that a store hangs is told by the clock, once. A clock that
+/// was set back tells nothing by itself. Nobody waits for longer than a closed one does before it asks
+/// again.
+#[test]
+fn a_reading_that_takes_long_is_told_where_nobody_waits() {
+    let wait = i64::try_from(WITHIN.as_millis()).expect("a wait");
+    assert!(wait < AGAIN_MS);
+    let (told, clock) = (
+        Arc::new(Told::default()),
+        SimulatedClock::new(at(1_000_000)),
+    );
+    told.guards(&[(HANDLE, VALUE)]);
+    let sanitizer = HomeSanitizer::over(Box::new(Arc::clone(&told)), Arc::new(clock.clone()));
+    let silent = told.answers.lock();
+    let says = |why: &str| {
+        assert_eq!(known(&sanitizer), (false, Some(why.to_owned())));
+        sanitizer.news(&sanitizer.known())
+    };
+    assert_eq!(says(READING), None);
+    clock.set(at(1_000_000 + wait));
+    assert_eq!(says(READING), None);
+    clock.set(at(1));
+    assert_eq!(says(READING), None);
+    clock.set(at(1 + wait));
+    assert_eq!(says(READING), None);
+    clock.set(at(2 + wait));
+    let long = says(SILENT).expect("it takes long");
+    assert!(long.contains(SILENT), "{long}");
+    assert_eq!(says(SILENT), None);
+    // One that begins now has its own time, and one that finds no place has that of the last.
+    for change in 1..=MAKES {
+        told.guards(&[(HANDLE, VALUE)]);
+        let why = if change < MAKES { READING } else { SILENT };
+        if change == MAKES {
+            clock.set(at(3 + 2 * wait));
+        }
+        says(why);
+    }
+    drop(silent);
+    read_by(&sanitizer, 0);
+    assert_eq!(closed(&sanitizer), None);
+}
+
 /// A closed one waits before it tries again, but not where the vault changed.
 #[test]
 fn a_change_of_a_closed_vault_is_read_at_once() {
@@ -683,8 +737,9 @@ fn a_change_of_a_closed_vault_is_read_at_once() {
     assert_eq!(closed(&sanitizer), None);
 }
 
-/// Each file that the matcher is made of is looked at, and the settings that say where its key is. The
-/// vault is opened for the matcher, for which no store of the system asks the person.
+/// Each file that the matcher is made of is looked at, and the settings that say where its key is, and
+/// whether the folders of the vault are there. The vault is opened for the matcher, for which no store
+/// of the system asks the person.
 #[test]
 fn each_file_of_the_vault_is_looked_at_and_nobody_is_asked() {
     let home = Home::new("sanitizer-files").expect("a home of the test");
@@ -693,7 +748,13 @@ fn each_file_of_the_vault_is_looked_at_and_nobody_is_asked() {
     std::fs::create_dir_all(&folder).expect("the folder of the vault");
     let settings = home.folder().join(vault::SETTINGS);
     // By name, so that none leaves the list of the code unseen.
-    let named = ["vault.json", "handles.json", "known.json", "key.json"];
+    let named = [
+        "vault.json",
+        "handles.json",
+        "known.json",
+        "key.json",
+        "key.txt",
+    ];
     let files = named.iter().map(|name| folder.join(name)).chain([settings]);
     let mut marks = vec![vault_of.mark()];
     for file in files {
@@ -702,6 +763,20 @@ fn each_file_of_the_vault_is_looked_at_and_nobody_is_asked() {
         assert!(!marks.contains(&mark), "{}", file.display());
         marks.push(mark);
     }
+    for name in ["files", "grants"] {
+        std::fs::create_dir(folder.join(name)).expect("a folder of the vault");
+        let mark = vault_of.mark();
+        assert!(!marks.contains(&mark), "{name}");
+        marks.push(mark);
+        // What comes in one changes its time, and is no change of the vault. The clock of a disk can be
+        // too slow to tell the two apart here, and Windows opens no folder to set its time.
+        std::fs::write(folder.join(name).join("one"), "one").expect("a file in it");
+        if cfg!(unix) {
+            std::fs::File::open(folder.join(name))
+                .and_then(|inside| inside.set_modified(std::time::UNIX_EPOCH))
+                .expect("the time of the folder is set");
+        }
+    }
     assert_eq!(marks.last(), Some(&vault_of.mark()));
     let mut asked = None;
     let made = vault_of.matcher_of(|_, by| {
@@ -709,6 +784,41 @@ fn each_file_of_the_vault_is_looked_at_and_nobody_is_asked() {
         Ok(None)
     });
     assert_eq!((made.is_err(), asked), (true, Some(By::Matcher)));
+}
+
+/// Whatever a vault writes after its id says that one stood in the folder, whichever of it is left. The
+/// lock is taken before the id is written, and says nothing.
+#[test]
+fn what_is_left_of_a_vault_is_no_home_without_one() {
+    let home = Home::new("sanitizer-left").expect("a home of the test");
+    write_the_ids(home.folder());
+    let folder = vault::folder(home.folder());
+    crate::vault::files::HomeFiles
+        .folder(&folder)
+        .expect("the folder of the vault");
+    let sanitizer = HomeSanitizer::of(home.folder(), Arc::new(SimulatedClock::new(at(0))));
+    std::fs::write(folder.join("vault.lock"), "").expect("the lock");
+    assert_eq!(passes(&sanitizer, VALUE), Ok(VALUE.to_owned()));
+    let files = ["handles.json", "known.json", "key.json", "key.txt"];
+    for name in files.iter().chain(&["files", "grants"]) {
+        let left = folder.join(name);
+        if files.contains(name) {
+            std::fs::write(&left, "").expect("a file of the vault");
+        } else {
+            crate::vault::files::HomeFiles
+                .folder(&left)
+                .expect("a folder of the vault");
+        }
+        assert_eq!(closed(&sanitizer), Some(Closed(LOST.to_owned())), "{name}");
+        let body = passes(&sanitizer, VALUE);
+        assert_eq!(body, Err(NotPassed::Unchecked), "{name}");
+        if files.contains(name) {
+            std::fs::remove_file(&left).expect("the file goes");
+        } else {
+            std::fs::remove_dir(&left).expect("the folder goes");
+        }
+        assert_eq!(closed(&sanitizer), None, "{name}");
+    }
 }
 
 /// A file of the vault is another where its length, its time or its id is, and one that is not there
@@ -753,15 +863,7 @@ fn a_file_that_changed_in_any_way_is_another() {
 fn it_follows_the_vault_of_its_home() {
     let home = Home::new("sanitizer").expect("a home of the test");
     let folder = home.folder();
-    crate::daemon::ids::write_ids(
-        folder,
-        &hive_store::ingest::Home {
-            node: NodeId::new(at(7), [2; 10]),
-            person: PersonId::new(at(7), [3; 10]),
-            unfiled: ProjectId::new(at(7), [4; 10]),
-        },
-    )
-    .expect("the ids of the home");
+    write_the_ids(folder);
     let sanitizer = HomeSanitizer::of(folder, Arc::new(SimulatedClock::new(at(0))));
     assert_eq!(passes(&sanitizer, VALUE), Ok(VALUE.to_owned()));
     assert!(!vault::folder(folder).exists(), "a text makes no vault");

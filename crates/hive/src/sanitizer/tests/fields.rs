@@ -5,6 +5,7 @@
 
 use hive_adapter::{Adapter as _, Cx, Input, Known, Skipped, Tree};
 use hive_claude::adapter::ClaudeCode;
+use hive_claude::hooks::OWN_AGENT;
 use hive_core::clock::{SeededEntropy, SimulatedClock};
 use hive_core::event::Source;
 use hive_core::id::{ExternalId, NodeId, SessionId};
@@ -12,6 +13,7 @@ use hive_core::spine::EndCause;
 use hive_rules::sanitizer::input;
 use serde_json::{Value, json};
 
+use super::super::Values;
 use super::{at, guarding};
 
 /// Hive holds no session.
@@ -107,6 +109,17 @@ fn answer(worker: bool) -> Value {
     answer
 }
 
+/// `line` as whoever knows something by it reads it where `field` was withheld.
+fn without(line: &Value, field: &str, values: &Values) -> Vec<u8> {
+    let mut held = line.clone();
+    // More layers of escapes than are read.
+    *held.pointer_mut(field).expect("a field of the line") =
+        format!("x\\{}", "x5c".repeat(40)).into();
+    let held = input(held.to_string().as_bytes(), values).expect("it is withheld");
+    assert_eq!(held.withheld().len(), 1, "{field}: {held:?}");
+    held.emptied()
+}
+
 /// Of a line without the field nothing is known that the whole line does not say, and less than that. The
 /// reader says what it left out, but for the folder of a line of a transcript, since a later line of the
 /// session can name it. Whoever gave the line tells the person of that as of all that was withheld.
@@ -161,13 +174,7 @@ fn a_field_that_was_withheld_is_taken_for_nothing_else() {
     for (source, line, fields) in cases {
         let (whole, said) = read(&source, line.to_string().as_bytes());
         for &field in fields {
-            let mut held = line.clone();
-            // More layers of escapes than are read.
-            *held.pointer_mut(field).expect("a field of the line") =
-                format!("x\\{}", "x5c".repeat(40)).into();
-            let held = input(held.to_string().as_bytes(), &*values).expect("it is withheld");
-            assert_eq!(held.withheld().len(), 1, "{field}: {held:?}");
-            let (events, skipped) = read(&source, &held.emptied());
+            let (events, skipped) = read(&source, &without(&line, field, &values));
             let known = events.iter().all(|event| whole.contains(event));
             assert!(
                 known && events.len() < whole.len(),
@@ -181,4 +188,39 @@ fn a_field_that_was_withheld_is_taken_for_nothing_else() {
             );
         }
     }
+}
+
+/// Two fields say something by an empty string, or are done without. Claude Code gives its own agent an
+/// empty type, so the end of a worker whose type was withheld is told of none, and its reader says so in
+/// the words for that agent. A line of a transcript whose time does not read has that of its reading, and
+/// the reader says nothing of it. So whoever gives the line tells the person what was withheld.
+#[test]
+fn two_fields_that_were_withheld_are_read_as_empty() {
+    let (sanitizer, ..) = guarding();
+    sanitizer.ready();
+    let values = sanitizer.values().expect("the vault is open");
+    let of_worker = json!({ "prompt_id": "p-1", "agent_id": "a-1", "agent_type": "reviewer" });
+    let end = hook("SubagentStop", of_worker);
+    let finished = |events: &[Value]| {
+        let mut kinds = events.iter().map(|event| &event["kind"]);
+        kinds.any(|kind| kind == "agent.finished")
+    };
+    let (whole, _) = read(&Source::Hook, end.to_string().as_bytes());
+    assert!(finished(&whole), "{whole:#?}");
+    let (events, skipped) = read(&Source::Hook, &without(&end, "/agent_type", &values));
+    assert!(!finished(&events), "{events:#?}");
+    assert!(skipped.contains(&OWN_AGENT), "{skipped:?}");
+
+    let line = answer(false);
+    let (mut whole, said) = read(&Source::TranscriptImport, line.to_string().as_bytes());
+    let emptied = without(&line, "/timestamp", &values);
+    let (mut events, skipped) = read(&Source::TranscriptImport, &emptied);
+    assert_eq!(skipped, said);
+    let times = |events: &mut Vec<Value>| -> Vec<Value> {
+        let times = events.iter_mut().map(|event| event["at"].take());
+        times.collect()
+    };
+    let (stated, now) = (times(&mut whole), times(&mut events));
+    assert!(!whole.is_empty() && stated.iter().all(|time| !now.contains(time)));
+    assert_eq!(events, whole, "the same but for the time");
 }
