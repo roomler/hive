@@ -196,6 +196,10 @@ const UNSERVED: &[(&str, &str)] = &[
     ("inbox.rules.declared", NO_INBOX),
     ("inbox.get", NO_INBOX),
     ("inbox.words", NO_INBOX),
+    (
+        "titles.list",
+        "the daemon of this build reads no title of a session",
+    ),
 ];
 
 /// Why no item of the inbox is searched. Once the daemon raises one for the call of [`ASKS`], it is
