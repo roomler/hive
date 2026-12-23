@@ -62,12 +62,15 @@
 //! every CR LF read as LF ([`text_of`]), so that a checkout of Windows, where git may write CR LF,
 //! gives the text, the lines and the version of a checkout of Linux.
 
+mod git;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
+pub(crate) use self::git::{Lies, key_of};
 use crate::place::Place;
 
 /// The folder of a repository that holds its definitions.

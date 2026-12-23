@@ -660,6 +660,54 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_the_home_lists_for_another_project_than_its_own_is_said_and_fails_nothing() {
+        let (_made, at) = place("check-listed");
+        let (home, shop) = (at.join("home"), at.join("shop"));
+        let clients = home.join("projects").join("clients").join("project.toml");
+        write(
+            &clients,
+            &format!(
+                "id = \"019a3c00-0000-7000-8000-000000000001\"\n[[workspace]]\npath = '{}'\n",
+                shop.display()
+            ),
+        );
+        write(&shop.join(".hive").join("project.toml"), PROJECT);
+        let (code, output, errors) = checked(&home, &["shop"], Some(&at));
+        assert_eq!((code, errors.as_str()), (ExitCode::SUCCESS, ""), "{output}");
+        let file = Path::new("shop").join(".hive").join("project.toml");
+        let said = format!(
+            "{}:2:1: warning: the home lists this folder for another project, in {}, so ",
+            file.display(),
+            clients.display()
+        );
+        assert!(output.contains(&said), "{output}");
+        assert!(output.contains(" [name_differs]\n"), "{output}");
+    }
+
+    #[test]
+    fn what_two_repositories_disagree_about_is_said_where_both_are_named() {
+        let (_made, at) = place("check-both");
+        let home = at.join("home");
+        folder(&home);
+        for (name, text) in [
+            ("one", PROJECT.to_owned()),
+            ("two", PROJECT.replace("outer", "other")),
+        ] {
+            write(&at.join(name).join(".hive").join("project.toml"), &text);
+        }
+        for (words, here, code) in [
+            (&[][..], "one", ExitCode::SUCCESS),
+            (&["."], "two", ExitCode::SUCCESS),
+            (&["../one", "."], "two", ExitCode::FAILURE),
+        ] {
+            let (ended, output, errors) = checked(&home, words, Some(&at.join(here)));
+            assert_eq!((ended, errors.as_str()), (code, ""), "{words:?}: {output}");
+            let is_said = output.contains("[duplicate_id]");
+            assert_eq!(is_said, code == ExitCode::FAILURE, "{output}");
+        }
+    }
+
+    #[test]
     fn a_folder_named_that_is_none_or_in_no_repository_ends_with_two_and_checks_nothing() {
         let clean = clean();
         let home = clean.join("installation");
