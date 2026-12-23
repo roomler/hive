@@ -2742,6 +2742,37 @@ mod waits {
             return;
         }
         let home: PathBuf = home.to_path_buf();
+        // The witness: this process, which is not the daemon's, writes and syncs 1 MB to the same disk each
+        // second, and says for each minute of the wall how long that took.
+        if switch("HIVE_PROBE_WITNESS") == Some(1) {
+            let path = home.parent().unwrap_or(&home).join("witness.bin");
+            std::thread::spawn(move || {
+                use std::io::{Seek as _, Write as _};
+                let wall = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+                let bytes = vec![7_u8; 1 << 20];
+                let mut file = std::fs::File::create(&path).unwrap();
+                let (mut minute, mut took) = (wall().as_secs() / 60, Vec::new());
+                loop {
+                    let (at, began) = (wall(), Instant::now());
+                    let wrote = file.rewind().and_then(|()| file.write_all(&bytes)).and_then(|()| file.sync_all());
+                    let ms = began.elapsed().as_millis() as u64;
+                    if wrote.is_err() || ms > 1_000 {
+                        println!("WITNESSED at={} ms={ms} ok={}", at.as_secs(), wrote.is_ok());
+                    }
+                    // A write that began in a minute counts for it, however long it stood.
+                    let of = at.as_secs() / 60;
+                    if of != minute {
+                        took.sort_unstable();
+                        let at = |part: f64| took.get(((took.len().max(1) - 1) as f64 * part) as usize).copied().unwrap_or(0);
+                        println!("WITNESS wall={minute} n={} p50={} p99={} max={}", took.len(), at(0.5), at(0.99), at(1.0));
+                        took.clear();
+                        minute = of;
+                    }
+                    took.push(ms);
+                    std::thread::sleep(Duration::from_secs(1).saturating_sub(began.elapsed()));
+                }
+            });
+        }
         std::thread::spawn(move || {
             let mut minute = 0;
             loop {
