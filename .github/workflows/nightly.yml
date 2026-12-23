@@ -152,10 +152,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        of: [after]
+        of: [r2]
         try: [1, 2]
         include:
-          - { of: after, at: 482fe97f60a6eccbaafdc075a553915afd2b157d }
+          - { of: r2, at: 3044a21447e6b05edf7a5fc254cf3c351fe1c698 }
     runs-on: windows-2025
     timeout-minutes: 180
     steps:

@@ -13,7 +13,7 @@ edit('hive-store/src/log/writer.rs',[
  ['            Ok(()) => Ok(()),\n            Err(TrySendError::Full(_))','            Ok(()) => { crate::probe::value("queue", crate::probe::QUEUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed).max(0) as u64 + 1); Ok(()) }\n            Err(TrySendError::Full(_))'],
 ]);
 edit('hive-store/src/sqlite/mod.rs',[
- ['            self.checkpoints.after_group(&self.connection);','            crate::probe::pages("p", &self.connection);\n            self.checkpoints.after_group(&self.connection);'],
+ ['            (self.checkpoints).after_group(&self.connection, || syncer.behind(true));','            crate::probe::pages("p", &self.connection);\n            (self.checkpoints).after_group(&self.connection, || syncer.behind(true));'],
 ]);
 edit('hive-store/src/sqlite/checkpoint.rs',[
  ['        self.last = journal.frames;\n','        self.last = journal.frames;\n        crate::probe::value("frames", u64::from(journal.frames));\n        crate::probe::value("behind", u64::from(journal.frames.saturating_sub(journal.copied)));\n'],
@@ -26,6 +26,10 @@ edit('hive-store/src/sqlite/checkpoint.rs',[
  ['        let awaited = self.wake().and_then(|next| self.await_pass(next, bound));','        let awaited = { let _h = crate::probe::doing("w.capwait", if bound.is_some() { "bounded" } else { "unbounded" }); self.wake().and_then(|next| self.await_pass(next, bound)) };','any'],
  ['    let apart = flushes.lock().unwrap_or_else(PoisonError::into_inner);','    let apart = { let _l = crate::probe::doing("c.lock", ""); flushes.lock().unwrap_or_else(PoisonError::into_inner) };','any'],
  ['    let synced = file::sync(connection);','    let synced = { let _y = crate::probe::doing("c.filesync", ""); file::sync(connection) };','any'],
+]);
+edit('hive-store/src/blobs/mod.rs',[
+ ['                true => file.sync_all().map(|()| true),','                true => { let _s = crate::probe::doing("b.sync", ""); file.sync_all().map(|()| true) },'],
+ ['        let bytes = body.body();\n        let digest','        let _b = crate::probe::doing("b.put", "");\n        let bytes = body.body();\n        let digest'],
 ]);
 edit('hive-store/src/sqlite/syncer.rs',[
  ['    let held = flushes.lock().unwrap_or_else(PoisonError::into_inner);\n    #[cfg(test)]\n    {\n        let in_lock','    let held = { let _l = crate::probe::doing("s.lock", ""); flushes.lock().unwrap_or_else(PoisonError::into_inner) };\n    #[cfg(test)]\n    {\n        let in_lock','any'],
