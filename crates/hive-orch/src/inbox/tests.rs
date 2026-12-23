@@ -440,6 +440,37 @@ fn the_latest_deferral_is_in_force() {
     assert_eq!(entry.state(), State::Open, "a deferred item stays open");
 }
 
+/// The inbox finds a number by halving the order of the raises, so that order has to hold after each
+/// event, whatever came first.
+#[test]
+fn the_number_of_an_item_is_its_place_after_each_raise_in_any_order() {
+    let minutes = [7, 2, 9, 2, 5, 1, 8, 5, 3, 6];
+    let mut log = Vec::new();
+    let mut stands: Vec<(i64, NeedsYouId)> = Vec::new();
+    let mut raise = |n: u8, minute: i64| {
+        log.push(raised(minute, n, At::Installation, question(), None));
+        let inbox = inbox_of(&log);
+        stands.retain(|(_, one)| *one != item(n));
+        stands.push((minute, item(n)));
+        stands.sort_unstable();
+        for (place, (_, one)) in (1..).zip(&stands) {
+            assert_eq!(inbox.number(*one), Some(Number(place)));
+            assert_eq!(inbox.by_number(Number(place)), Some(*one));
+        }
+        let entries = inbox.entries().into_iter();
+        let order: Vec<_> = entries.map(|entry| entry.raised.id).collect();
+        let by_place: Vec<_> = stands.iter().map(|(_, one)| *one).collect();
+        assert_eq!(order, by_place);
+    };
+    for (n, minute) in (1..).zip(minutes) {
+        raise(n, minute);
+    }
+    // Raised again, and earlier: to the front, by one place, and among those of one minute.
+    for (n, minute) in [(3, 0), (1, 5), (7, 2)] {
+        raise(n, minute);
+    }
+}
+
 #[test]
 fn an_item_is_numbered_by_its_earliest_raise() {
     let log = [
