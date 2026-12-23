@@ -43,6 +43,7 @@ use hive_store::sqlite::schema::{self, NotTaken};
 use super::{Given, needs};
 use crate::daemon::home::{others_may_write, rights_line};
 use crate::doctor::report::{Check, Findings, Id};
+use crate::setup::shell::{Shell, quoted_for};
 
 /// The depth below the folder of the bodies that the store writes: `sha256/<two digits>/<file>`.
 pub const BODIES_DEPTH: usize = 3;
@@ -87,60 +88,71 @@ fn beside(file: &Path, ending: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// The commands that leave the home `home` to the user of this process alone on macOS and Linux,
-/// whose mode lets others write (`open`) or not. One that does not and that others may write all the
-/// same belongs to another user. `None` is a home whose mode does not read.
+/// The commands that leave the folder `home`, which the words call `what`, to the user of this
+/// process alone on macOS and Linux, whose mode lets others write (`open`) or not. One that does not
+/// and that others may write all the same belongs to another user. `None` is a home whose mode does
+/// not read.
 #[cfg_attr(
     not(unix),
     allow(dead_code, reason = "read by the tests on every system")
 )]
-fn alone_by_mode(home: &Path, open: Option<bool>) -> String {
-    let home = home.display();
-    let own = format!("sudo chown \"$(id -un)\" \"{home}\"");
+fn alone_by_mode(home: &Path, what: &str, open: Option<bool>) -> String {
+    let Some(home) = quoted_for(Shell::Posix, home).map(|home| home.word) else {
+        return by_hand(what);
+    };
+    let own = format!("sudo chown \"$(id -un)\" {home}");
     match open {
         Some(true) => format!(
-            "run chmod go-w \"{home}\", which leaves the home to you alone; where that is refused, the home belongs to another user, and {own} comes first"
+            "run chmod go-w {home}, which leaves {what} to you alone; where that is refused, {what} belongs to another user, and {own} comes first"
         ),
         Some(false) => {
-            format!("run {own}, which gives the home to you: it belongs to another user")
+            format!("run {own}, which gives {what} to you: it belongs to another user")
         }
-        None => format!("run {own} && chmod 700 \"{home}\", which leaves the home to you alone"),
+        None => format!("run {own} && chmod 700 {home}, which leaves {what} to you alone"),
     }
 }
 
-/// The commands that leave the home `home` to the user `user`, a SID, alone on Windows. The first
-/// takes out what somebody added to the rights of the folder, and the second what its own folder
-/// hands down. PowerShell and the command prompt both read them.
+/// The commands that leave the folder `home`, which the words call `what`, to the user `user`, a
+/// SID, alone on Windows. The first takes out what somebody added to the rights of the folder, and
+/// the second what its own folder hands down. PowerShell reads them, and the command prompt where
+/// the path is plain.
 #[cfg_attr(
     not(windows),
     allow(dead_code, reason = "read by the tests on every system")
 )]
-fn alone_by_rights(home: &Path, user: &str) -> String {
-    let home = home.display();
+fn alone_by_rights(home: &Path, what: &str, user: &str) -> String {
+    let Some(home) = quoted_for(Shell::Windows, home) else {
+        return by_hand(what);
+    };
+    let (shell, home) = (home.shell_named(), home.word);
     format!(
-        "run icacls \"{home}\" /reset and then icacls \"{home}\" /inheritance:r /grant:r \"*{user}:(OI)(CI)F\" \"*S-1-5-18:(OI)(CI)F\", which leave the home to you and the system alone; where the home belongs to another user, an administrator first runs takeown /f \"{home}\" in your session"
+        "run icacls {home} /reset and then icacls {home} /inheritance:r /grant:r \"*{user}:(OI)(CI)F\" \"*S-1-5-18:(OI)(CI)F\"{shell}, which leave {what} to you and the system alone; where {what} belongs to another user, an administrator first runs takeown /f {home} in your session"
     )
 }
 
-/// What a person does about a home that others may write, or whose rights do not read.
+/// What a person does about a folder where no command can be named: its path holds a sign that no
+/// line holds safely ([`quoted_for`]), or the user is not known.
+fn by_hand(what: &str) -> String {
+    format!("make {what} writable by its user alone, by hand")
+}
+
+/// What a person does about a home, or another folder that is to be the user's alone, that others may
+/// write, or whose rights do not read. The words call it `what`.
 #[cfg(unix)]
-fn alone(home: &Path) -> String {
+pub(super) fn alone(home: &Path, what: &str) -> String {
     use std::os::unix::fs::MetadataExt as _;
     let open = fs::metadata(home)
         .ok()
         .map(|metadata| metadata.mode() & 0o022 != 0);
-    alone_by_mode(home, open)
+    alone_by_mode(home, what, open)
 }
 
-/// What a person does about a home that others may write, or whose rights do not read.
+/// What a person does about a home, or another folder that is to be the user's alone, that others may
+/// write, or whose rights do not read. The words call it `what`.
 #[cfg(windows)]
-fn alone(home: &Path) -> String {
-    crate::daemon::home::user_sid().map_or_else(
-        |_| {
-            "make the home writable by its user alone, in its properties, under Security".to_owned()
-        },
-        |user| alone_by_rights(home, &user),
-    )
+pub(super) fn alone(home: &Path, what: &str) -> String {
+    crate::daemon::home::user_sid()
+        .map_or_else(|_| by_hand(what), |user| alone_by_rights(home, what, &user))
 }
 
 /// What a person does to have a new database in the place of `file`. The daemon ends first, since it
@@ -185,7 +197,7 @@ pub fn home(given: &Given<'_>, done: &[Check]) -> Check {
             return Check::fail(
                 Id::Home,
                 format!("the home {} cannot be read: {error}", home.display()),
-                alone(home),
+                alone(home, "the home"),
             );
         }
     }
@@ -206,12 +218,15 @@ pub fn home(given: &Given<'_>, done: &[Check]) -> Check {
             rights_line(home)
                 .map(|line| line.trim_start_matches("hive daemon: ").to_owned())
                 .unwrap_or_else(|| format!("others may write into the home {}", home.display())),
-            alone(home),
+            alone(home, "the home"),
         ),
         Err(error) if error.kind() == io::ErrorKind::Unsupported => {
             findings.pass(format!("its rights are not judged: {error}"));
         }
-        Err(error) => findings.warn(format!("its rights cannot be read: {error}"), alone(home)),
+        Err(error) => findings.warn(
+            format!("its rights cannot be read: {error}"),
+            alone(home, "the home"),
+        ),
     }
     match local::judge(home, &given.machine.roots()) {
         Ok(()) => findings.pass("it lies on a local disk and in no synced folder"),
@@ -486,24 +501,24 @@ mod tests {
     #[test]
     fn a_home_that_others_may_write_is_mended_by_a_command_with_its_own_path() {
         let home = Path::new("/work/user/a home");
-        let open = alone_by_mode(home, Some(true));
+        let open = alone_by_mode(home, "the home", Some(true));
         assert!(
             open.starts_with("run chmod go-w \"/work/user/a home\", which"),
             "{open}"
         );
         let own = "sudo chown \"$(id -un)\" \"/work/user/a home\"";
         assert!(open.contains(own), "{open}");
-        let other = alone_by_mode(home, Some(false));
+        let other = alone_by_mode(home, "the home", Some(false));
         assert!(
             other.starts_with(&format!("run {own}, which")) && !other.contains("chmod"),
             "a mode that lets nobody else write is not what is wrong: {other}"
         );
-        let unread = alone_by_mode(home, None);
+        let unread = alone_by_mode(home, "the home", None);
         assert!(
             unread.starts_with(&format!("run {own} && chmod 700 ")),
             "{unread}"
         );
-        let rights = alone_by_rights(home, "S-1-5-21-1-2-3-1001");
+        let rights = alone_by_rights(home, "the home", "S-1-5-21-1-2-3-1001");
         for part in [
             "run icacls \"/work/user/a home\" /reset and then icacls \"/work/user/a home\" /inheritance:r",
             "\"*S-1-5-21-1-2-3-1001:(OI)(CI)F\"",

@@ -790,10 +790,12 @@ mod tests {
         given.record = Some(crate::doctor::testing::record(&program));
         given.profiles = vec![work.clone()];
         let advice = hooks(&given, &[]).advice.expect("an advice");
+        // The folder of the test may hold a sign that wants single quotes, as in a short name of Windows.
+        let quoted = crate::setup::shell::quoted(&work).expect("a form").word;
         let work = work.display();
         for part in [
             format!("{CONFIG_VAR} set to {work}"),
-            format!("hive setup claude --config-dir \"{work}\""),
+            format!("hive setup claude --config-dir {quoted}"),
         ] {
             assert!(advice.contains(&part), "{part}: {advice}");
         }

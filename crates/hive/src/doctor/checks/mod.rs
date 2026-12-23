@@ -14,16 +14,18 @@
 //! | [`store`] | `home`, `database`, `bodies` |
 //! | [`daemon`] | `daemon`, `web`, `harness.claude-code.roundtrip` |
 //! | [`harness`] | `harness.claude-code.version`, `harness.claude-code.hooks` |
+//! | [`import`] | `import` |
 //! | [`system`] | `clock`, `long_paths`, `proxy`, `trust` |
 //!
 //! | Check | Needs |
 //! |---|---|
-//! | `database`, `bodies` | `home` |
+//! | `database`, `bodies`, `import` | `home` |
 //! | `web` | `daemon` |
 //! | `harness.claude-code.roundtrip` | `daemon`, `database` |
 
 pub mod daemon;
 pub mod harness;
+pub mod import;
 pub mod install;
 pub mod store;
 pub mod system;
@@ -85,7 +87,7 @@ impl Given<'_> {
 pub type Run = fn(&Given<'_>, &[Check]) -> Check;
 
 /// The table, in order.
-pub const TABLE: [(Id, Run); 15] = [
+pub const TABLE: [(Id, Run); 16] = [
     (Id::Binary, install::binary),
     (Id::Marks, install::marks),
     (Id::Home, store::home),
@@ -97,6 +99,7 @@ pub const TABLE: [(Id, Run); 15] = [
     (Id::Harness, harness::harness),
     (Id::Hooks, harness::hooks),
     (Id::Roundtrip, daemon::roundtrip),
+    (Id::Import, import::import),
     (Id::Clock, system::clock),
     (Id::LongPaths, system::long_paths),
     (Id::Proxy, system::proxy),

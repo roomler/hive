@@ -55,6 +55,7 @@ fn a_clean_home_is_green() {
         Id::Daemon,
         Id::Roundtrip,
         Id::Hooks,
+        Id::Import,
         Id::Clock,
         Id::Proxy,
     ] {

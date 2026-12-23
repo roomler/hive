@@ -40,6 +40,7 @@ use crate::doctor::report::{Check, Findings, Id};
 use crate::setup::binary::leftovers;
 use crate::setup::layout::NoLayout;
 use crate::setup::record::{LogonDone, PathDone};
+use crate::setup::shell::{Shell, quoted_for};
 
 /// The name of the program that a person types.
 pub const PROGRAM: &str = "hive";
@@ -173,9 +174,14 @@ fn zone(program: &Path) -> Check {
             format!(
                 "the installed program bears the mark of a download ({ZONE}): SmartScreen and Smart App Control judge it at each start"
             ),
-            format!(
-                "take the mark off with Unblock-File -Path '{}' in PowerShell",
-                program.display()
+            quoted_for(Shell::Windows, program).map_or_else(
+                || BY_HAND.to_owned(),
+                |program| {
+                    format!(
+                        "take the mark off with Unblock-File -LiteralPath {} in PowerShell",
+                        program.word
+                    )
+                },
             ),
         ),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Check::pass(
@@ -185,12 +191,29 @@ fn zone(program: &Path) -> Check {
         Err(error) => Check::warn(
             Id::Marks,
             format!("the mark of a download on the installed program cannot be read: {error}"),
-            format!(
-                "look for it with Get-Item -Path '{}' -Stream * in PowerShell",
-                program.display()
+            quoted_for(Shell::Windows, program).map_or_else(
+                || BY_HAND.to_owned(),
+                |program| {
+                    format!(
+                        "look for it with Get-Item -LiteralPath {} -Stream * in PowerShell",
+                        program.word
+                    )
+                },
             ),
         ),
     }
+}
+
+/// What a person does about a program whose name no command can hold safely ([`quoted_for`]).
+const BY_HAND: &str =
+    "look at the marks of the program by hand: its path holds a sign that no command holds safely";
+
+/// `command` with the program after it, as a shell of macOS reads it.
+fn xattr(command: &str, program: &Path) -> String {
+    quoted_for(Shell::Posix, program).map_or_else(
+        || BY_HAND.to_owned(),
+        |program| format!("{command} {}", program.word),
+    )
 }
 
 /// macOS: the attribute of a download on the program, which `xattr -p` reads.
@@ -209,9 +232,9 @@ fn quarantine(given: &Given<'_>, program: &Path) -> Check {
             format!(
                 "the installed program bears the mark of a download ({QUARANTINE}): Gatekeeper stops a program that is not notarised"
             ),
-            format!(
-                "take the mark off with xattr -d {QUARANTINE} '{}'",
-                program.display()
+            xattr(
+                "take the mark off with xattr -d com.apple.quarantine",
+                program,
             ),
         ),
         Ok(ran) if ran.code == Some(1) => Check::pass(
@@ -228,17 +251,17 @@ fn quarantine(given: &Given<'_>, program: &Path) -> Check {
                 ),
                 String::from_utf8_lossy(&ran.errors).trim()
             ),
-            format!(
-                "look at the attributes of the program with xattr -l '{}'",
-                program.display()
+            xattr(
+                "look at the attributes of the program with xattr -l",
+                program,
             ),
         ),
         Err(error) => Check::warn(
             Id::Marks,
             format!("{XATTR} did not run: {error}"),
-            format!(
-                "look at the attributes of the program with xattr -l '{}'",
-                program.display()
+            xattr(
+                "look at the attributes of the program with xattr -l",
+                program,
             ),
         ),
     }
