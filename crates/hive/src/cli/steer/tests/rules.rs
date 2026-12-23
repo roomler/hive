@@ -1,0 +1,886 @@
+//! `hive steer rules`: what it shows and asks before anything is confirmed, what it sends, and what
+//! it says of what became of it, against a daemon of a unit test and against the mock of the kit.
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use hive_core::clock::{Entropy, NoEntropy};
+use hive_core::id::RANDOM_BYTES;
+use hive_testkit::runner::home::Home;
+use serde_json::{Value, json};
+
+use super::{EVENT, nothing, problem};
+use crate::cli::answer::terminal::{Size, Terminal};
+use crate::cli::client::{Answered, Api, Client, Commanded};
+use crate::cli::code::Code;
+use crate::cli::events::testing::{mock, ran};
+use crate::cli::look::fake::{Fake, one};
+use crate::cli::out::{Out, Style};
+use crate::cli::steer::rules::ask::{MORE, question};
+use crate::cli::steer::rules::{
+    CHANGED, Here, MAY_STAND, NO_MORE, NOT_YET, REFUSED, act, digits_of,
+};
+use crate::cli::steer::session::Daemon;
+use crate::cli::words::{Asked, Call, engine};
+
+/// The example of the mock, as the daemon of the tests gives it.
+const EXAMPLE: &str =
+    include_str!("../../../../../hive-testkit/src/mock_api/examples/inbox.rules.declared.json");
+
+const DECLARED: &str = "/v1/inbox/rules/declared";
+
+/// The declared rules of the example.
+fn declared() -> Value {
+    let example: Value = serde_json::from_str(EXAMPLE).expect("the example reads");
+    example["answer"]["body"]["item"].clone()
+}
+
+/// The same rules, once the person confirmed something.
+fn confirmed() -> Value {
+    let mut item = declared();
+    item["confirmed"] = json!({"event": EVENT, "at": "2030-01-07T08:00:00.000Z", "rules": hash()});
+    item
+}
+
+/// The hash of the rules of the example.
+fn hash() -> String {
+    declared()["declared"].as_str().expect("a hash").to_owned()
+}
+
+/// A daemon that gives `items` one after the other, the last one again and again, and answers every
+/// command with `then`.
+struct Stub {
+    fake: Fake,
+    items: RefCell<VecDeque<Value>>,
+    then: fn() -> io::Result<Commanded>,
+    sent: RefCell<Vec<(String, Value)>>,
+    /// A member of the answer beside the rules.
+    beside: Option<&'static str>,
+}
+
+impl Stub {
+    fn new(items: impl IntoIterator<Item = Value>, then: fn() -> io::Result<Commanded>) -> Self {
+        Self {
+            fake: Fake::new(),
+            items: RefCell::new(items.into_iter().collect()),
+            then,
+            sent: RefCell::default(),
+            beside: None,
+        }
+    }
+}
+
+impl Api for Stub {
+    fn get(&self, target: &str) -> io::Result<Answered> {
+        let mut items = self.items.borrow_mut();
+        if target != DECLARED || items.is_empty() {
+            return self.fake.get(target);
+        }
+        let item = if items.len() > 1 {
+            items.pop_front()
+        } else {
+            items.front().cloned()
+        };
+        let mut answer = one(item.expect("an item"));
+        if let Some(beside) = self.beside {
+            answer[beside] = json!("a later revision");
+        }
+        Ok(Answered {
+            status: 200,
+            body: answer.to_string().into_bytes(),
+        })
+    }
+}
+
+impl Daemon for Stub {
+    fn command(&self, target: &str, body: &[u8]) -> io::Result<Commanded> {
+        let body = serde_json::from_slice(body).expect("a body of JSON");
+        self.sent.borrow_mut().push((target.to_owned(), body));
+        (self.then)()
+    }
+}
+
+/// The random bytes of a test, and the digits that they give.
+struct Drawn([u8; RANDOM_BYTES]);
+
+impl Entropy for Drawn {
+    fn draw(&self) -> Result<[u8; RANDOM_BYTES], NoEntropy> {
+        Ok(self.0)
+    }
+}
+
+const DRAWN: Drawn = Drawn([0, 0, 18, 219, 9, 9, 9, 9, 9, 9]);
+const DIGITS: &str = "4827";
+
+/// A terminal of a test and the person at it.
+struct Desk {
+    /// Whether the standard input is one, and whether the standard error is.
+    answers: bool,
+    shows: bool,
+    size: Cell<Option<Size>>,
+    /// Its size from the second question for it on.
+    later: Option<Size>,
+    /// Its size once everything was typed, where that is another one.
+    answered: Option<Size>,
+    drops: bool,
+    /// What was typed and not read yet.
+    typed: RefCell<VecDeque<u8>>,
+    /// What the person types at each question, once it stands.
+    types: RefCell<VecDeque<&'static str>>,
+}
+
+/// A terminal on which the whole example fits one screen.
+const LARGE: Size = Size {
+    columns: 100,
+    rows: 200,
+};
+
+impl Desk {
+    fn new(size: Size, types: &[&'static str]) -> Self {
+        Self {
+            answers: true,
+            shows: true,
+            size: Cell::new(Some(size)),
+            later: Some(size),
+            answered: None,
+            drops: true,
+            typed: RefCell::default(),
+            types: RefCell::new(types.iter().copied().collect()),
+        }
+    }
+
+    /// No terminal: a script whose input holds `input`.
+    fn script(input: &'static str) -> Self {
+        Self {
+            answers: false,
+            shows: false,
+            size: Cell::new(None),
+            later: None,
+            drops: false,
+            ..Self::new(LARGE, &[input])
+        }
+    }
+}
+
+impl Terminal for Desk {
+    fn answers(&self) -> bool {
+        self.answers
+    }
+
+    fn shows(&self) -> bool {
+        self.shows
+    }
+
+    fn size(&self) -> Option<Size> {
+        if self.answered.is_some() && self.types.borrow().is_empty() {
+            return self.answered;
+        }
+        self.size.replace(self.later)
+    }
+
+    fn drop_typed(&self) -> io::Result<()> {
+        if !self.drops {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        self.typed.borrow_mut().clear();
+        Ok(())
+    }
+}
+
+impl Read for &Desk {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let mut typed = self.typed.borrow_mut();
+        if typed.is_empty() {
+            typed.extend(self.types.borrow_mut().pop_front().unwrap_or("").bytes());
+        }
+        typed.read(buffer)
+    }
+}
+
+/// The standard error of a test, which does not take a text that holds `breaks_at`.
+#[derive(Default)]
+struct Errors {
+    text: Vec<u8>,
+    breaks_at: Option<&'static str>,
+}
+
+impl Write for Errors {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let text = String::from_utf8_lossy(bytes);
+        if self.breaks_at.is_some_and(|breaks| text.contains(breaks)) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        self.text.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Runs `hive steer rules <words>` at `desk` against `daemon`: its code, its output and its errors.
+fn at(desk: &Desk, daemon: &dyn Daemon, words: &[&str]) -> (Code, String, String) {
+    of_home("home", desk, daemon, words, Errors::default(), &DRAWN)
+}
+
+/// [`at`], for the Hive of `home`, with the standard error `errors` and the digits of `entropy`.
+fn of_home(
+    home: &str,
+    desk: &Desk,
+    daemon: &dyn Daemon,
+    words: &[&str],
+    mut errors: Errors,
+    entropy: &dyn Entropy,
+) -> (Code, String, String) {
+    let words = [&["steer", "rules"], words].concat();
+    let Ok(Asked::Run(_, parsed)) = engine::read(crate::cli::COMMANDS, &words) else {
+        panic!("hive {} reads", words.join(" "));
+    };
+    let mut output = Vec::new();
+    let here = Here {
+        terminal: desk,
+        entropy,
+        default_home: Some(PathBuf::from("home")),
+    };
+    let mut out = Out::new(&mut output, Style::PLAIN);
+    let code = act(
+        &mut Call {
+            home: Path::new(home),
+            parsed: &parsed,
+            look: None,
+            out: &mut out,
+            errors: &mut errors,
+            input: &mut &*desk,
+        },
+        daemon,
+        &here,
+    );
+    let text = |bytes: Vec<u8>| String::from_utf8(bytes).expect("a text");
+    (code, text(output), text(errors.text))
+}
+
+fn took() -> io::Result<Commanded> {
+    let accepted = json!({"command": EVENT, "event": EVENT, "cursor": "store.7"});
+    Ok(Commanded::Accepted(
+        serde_json::from_value(accepted).expect("an answer that took a command"),
+    ))
+}
+
+#[test]
+fn the_rules_are_shown_with_their_hash_and_nothing_is_sent() {
+    let stub = Stub::new([declared()], took);
+    let (code, output, errors) = at(&Desk::script(""), &stub, &[]);
+    assert_eq!((code, errors.as_str()), (Code::Done, ""));
+    assert!(stub.sent.borrow().is_empty());
+    for said in [
+        "Nobody has confirmed any standing rules.\n",
+        "\nRule 1\n| tests\nNOT IN FORCE: it is new, and nobody has confirmed it.\n",
+        "\n| cargo test*\n",
+        "\nWHAT A YES DOES\n",
+        "\nTo confirm all of this as it stands: hive steer rules --confirm\n",
+        "\nFor a script, which is not asked, the command that names what you read here:\n",
+    ] {
+        assert!(output.contains(said), "{said}\nis not in\n{output}");
+    }
+    let last = format!("hive steer rules --confirm --hash {} --seen none", hash());
+    assert_eq!(output.lines().last(), Some(last.as_str()));
+    assert!(
+        output.lines().all(|line| line.len() <= 80 || line == last),
+        "a line is wider than 80 columns: {output}"
+    );
+    // What was confirmed last is named by its event.
+    let since = Stub::new([confirmed()], took);
+    let (_, shown, _) = at(&Desk::script(""), &since, &[]);
+    let last = format!(
+        "hive steer rules --confirm --hash {} --seen {EVENT}",
+        hash()
+    );
+    assert_eq!(shown.lines().last(), Some(last.as_str()));
+    let (code, output, _) = at(&Desk::script(""), &stub, &["--json"]);
+    assert_eq!(code, Code::Done);
+    let printed: Value = serde_json::from_str(&output).expect("JSON");
+    assert_eq!(printed["item"], declared());
+}
+
+#[test]
+fn the_digits_of_the_question_confirm_what_was_shown() {
+    let stub = Stub::new([declared()], took);
+    let (code, output, errors) = at(&Desk::new(LARGE, &["4827\n"]), &stub, &["--confirm"]);
+    assert_eq!(code, Code::Done, "{errors}");
+    assert!(
+        errors.contains("\nWHAT A YES DOES\n")
+            && errors.ends_with(&format!("{}\n", question(DIGITS))),
+        "{errors}"
+    );
+    assert!(
+        output.contains(&format!("recorded as the event {EVENT}.")),
+        "{output}"
+    );
+    assert_eq!(
+        *stub.sent.borrow(),
+        [(
+            "/v1/inbox/rules/confirm".to_owned(),
+            json!({"rules": hash(), "seen": null})
+        )]
+    );
+}
+
+#[test]
+fn nothing_but_the_digits_confirms() {
+    let long: &'static str = format!("{DIGITS}{}\n", " ".repeat(300)).leak();
+    for types in [
+        "y\n",
+        "yes\n",
+        "\n",
+        "",
+        "4827",
+        "48\n",
+        "4828\n",
+        "48270\n",
+        "\u{1b}[200~4827\n",
+        long,
+    ] {
+        let stub = Stub::new([declared()], took);
+        let (code, output, errors) = at(&Desk::new(LARGE, &[types]), &stub, &["--confirm"]);
+        assert_eq!((code, output.as_str()), (Code::Failed, ""), "{types:?}");
+        assert!(stub.sent.borrow().is_empty(), "{types:?} confirms");
+        assert!(
+            errors.ends_with("the digits of the question were not typed.\n"),
+            "{errors}"
+        );
+    }
+}
+
+/// What lay in the terminal before the question stood answers nothing, not even the digits, and every
+/// screen is gone on from.
+#[test]
+fn the_rules_are_read_to_their_end_and_nothing_that_was_typed_before_counts() {
+    let small = Size {
+        columns: 60,
+        rows: 20,
+    };
+    let desk = Desk::new(small, &["\n"; 40]);
+    desk.typed.borrow_mut().extend("4827\n4827\n".bytes());
+    let stub = Stub::new([declared()], took);
+    let (code, _, errors) = at(&desk, &stub, &["--confirm"]);
+    assert_eq!(code, Code::Failed);
+    assert!(stub.sent.borrow().is_empty());
+    assert!(errors.matches(MORE).count() >= 3, "{errors}");
+    for screen in errors.split(MORE) {
+        // The end of the line of the question before stands first.
+        assert!(screen.lines().count() <= small.rows + 1, "{screen}");
+    }
+    let stub = Stub::new([declared()], took);
+    let (code, _, errors) = at(&Desk::new(small, &["\n", "4827\n"]), &stub, &["--confirm"]);
+    assert_eq!(code, Code::Failed);
+    assert!(
+        errors.ends_with("the rules were not read to their end.\n"),
+        "{errors}"
+    );
+    assert!(stub.sent.borrow().is_empty());
+}
+
+#[test]
+fn a_script_confirms_only_what_it_names_both_parts_of() {
+    let stub = Stub::new([declared()], took);
+    let (code, _, errors) = at(&Desk::script("4827\n"), &stub, &["--confirm"]);
+    assert_eq!(code, Code::Failed);
+    assert!(errors.contains("no terminal is here to ask on"), "{errors}");
+    let other = format!("sha256:{}", "1".repeat(64));
+    let words = ["--confirm", "--hash", &other, "--seen", "none"];
+    let (code, _, errors) = at(&Desk::script(""), &stub, &words);
+    assert_eq!(code, Code::Failed);
+    assert!(
+        errors.contains(&format!("have another hash, {}.\n", hash())),
+        "{errors}"
+    );
+    let hash = hash();
+    for (words, said) in [
+        (
+            &["--confirm", "--hash", "4827", "--seen", "none"][..],
+            "--hash takes sha256:",
+        ),
+        (
+            &["--confirm", "--hash", &hash, "--seen", "yesterday"],
+            "--seen takes the id of an event, or none",
+        ),
+        (&["--hash", &hash, "--seen", "none"], "go with --confirm"),
+        // A hash that a script kept would confirm again what the person took out since.
+        (
+            &["--confirm", "--hash", &hash],
+            "--seen has to name the confirmation that stood then",
+        ),
+        (&["--confirm", "--seen", "none"], "--seen goes with --hash"),
+    ] {
+        let (code, _, errors) = at(&Desk::script(""), &stub, words);
+        assert_eq!(code, Code::Words, "{errors}");
+        assert!(errors.contains(said), "{said}: {errors}");
+    }
+    // The person confirmed since, or took a confirmation back by another one: the hash is the same.
+    let since = Stub::new([confirmed()], took);
+    let words = ["--confirm", "--hash", &hash, "--seen", "none"];
+    let (code, _, errors) = at(&Desk::script(""), &since, &words);
+    assert_eq!(code, Code::Failed);
+    assert!(
+        errors.contains(&format!("another one than you name, {EVENT}.")),
+        "{errors}"
+    );
+    assert!(stub.sent.borrow().is_empty() && since.sent.borrow().is_empty());
+    let words = ["--confirm", "--hash", &hash, "--seen", EVENT];
+    let (code, _, errors) = at(&Desk::script(""), &since, &words);
+    assert_eq!(code, Code::Done, "{errors}");
+    assert_eq!(
+        since.sent.borrow()[0].1,
+        json!({"rules": hash, "seen": EVENT})
+    );
+    let words = ["--confirm", "--hash", &hash, "--seen", "none"];
+    let (code, _, errors) = at(&Desk::script(""), &stub, &words);
+    assert_eq!(code, Code::Done, "{errors}");
+    assert!(
+        errors.contains("| cargo test*\n"),
+        "what is confirmed is shown: {errors}"
+    );
+    assert_eq!(stub.sent.borrow().len(), 1);
+}
+
+#[test]
+fn a_terminal_that_does_not_show_the_whole_confirms_nothing() {
+    let narrow = Size {
+        columns: 39,
+        rows: 60,
+    };
+    let low = Size {
+        columns: 100,
+        rows: 7,
+    };
+    let mut unseen = Desk::new(LARGE, &["4827\n"]);
+    unseen.shows = false;
+    let mut piped = Desk::new(LARGE, &["4827\n"]);
+    piped.answers = false;
+    let mut unknown = Desk::new(LARGE, &["4827\n"]);
+    unknown.size = Cell::new(None);
+    let mut keeps = Desk::new(LARGE, &["4827\n"]);
+    keeps.drops = false;
+    let mut typed = Desk::new(LARGE, &["4827\n"]);
+    typed.answered = Some(Size {
+        columns: 90,
+        rows: 200,
+    });
+    let becomes = |columns, rows| {
+        let mut desk = Desk::new(LARGE, &["4827\n"]);
+        desk.later = Some(Size { columns, rows });
+        desk
+    };
+    for (desk, said) in [
+        (Desk::new(narrow, &["4827\n"]), "smaller than 40 columns"),
+        (Desk::new(low, &["4827\n"]), "smaller than 40 columns"),
+        // The digits are asked for on the one and typed on the other.
+        (unseen, "no terminal is here to ask on"),
+        (piped, "no terminal is here to ask on"),
+        (unknown, "does not say how large it is"),
+        (keeps, "does not drop what was typed"),
+        (becomes(90, 200), "changed its size"),
+        (becomes(100, 7), "changed its size"),
+        // It changes as the digits are typed, so the question no longer stands where it was read.
+        (typed, "changed its size"),
+    ] {
+        let stub = Stub::new([declared()], took);
+        let (code, _, errors) = at(&desk, &stub, &["--confirm"]);
+        assert_eq!(code, Code::Failed);
+        assert!(errors.contains(said), "{said}: {errors}");
+        assert!(stub.sent.borrow().is_empty(), "{said}");
+    }
+}
+
+/// What was not shown is not confirmed, by the hash neither.
+#[test]
+fn nothing_is_sent_for_an_answer_that_this_build_does_not_show_whole() {
+    let changed = |place: &str, value: Value| {
+        let mut item = declared();
+        *item.pointer_mut(place).expect("a place") = value;
+        item
+    };
+    let mut later = declared();
+    later["rules"][0]["says"]["until"] = json!("2031-01-01");
+    for (item, said) in [
+        (changed("/version", json!(3)), "it is too old for them"),
+        (later, "that this build does not know"),
+        (
+            changed("/rules/0/says/does/patterns/0", json!("*")),
+            "is not that of the rules shown here",
+        ),
+        (
+            changed("/refused", json!({"kind": "not_passed"})),
+            "The rules cannot be confirmed as they stand",
+        ),
+    ] {
+        let hash = hash();
+        for words in [
+            &["--confirm"][..],
+            &["--confirm", "--hash", &hash, "--seen", "none"],
+        ] {
+            let stub = Stub::new([item.clone()], took);
+            let (code, _, errors) = at(&Desk::new(LARGE, &["4827\n"]), &stub, words);
+            assert_eq!(code, Code::Failed, "{errors}");
+            assert!(errors.contains(said), "{said}: {errors}");
+            assert!(!errors.contains("Type "), "{errors}");
+            assert!(stub.sent.borrow().is_empty(), "{said}");
+        }
+    }
+}
+
+/// A conflict shows how the rules stand now, and sends nothing for them.
+#[test]
+fn a_conflict_shows_the_new_rules_and_sends_nothing_by_itself() {
+    let mut now = declared();
+    now["rules"][0]["says"]["does"]["patterns"][0] = json!("cargo publish*");
+    let stub = Stub::new([declared(), now], || {
+        Ok(Commanded::Conflict(problem("command_conflict")))
+    });
+    let (code, output, errors) = at(
+        &Desk::new(LARGE, &["4827\n", "4827\n"]),
+        &stub,
+        &["--confirm"],
+    );
+    assert_eq!((code, output.as_str()), (Code::Failed, ""));
+    let asked = errors.find("Type 4827").expect("the question");
+    let new = errors.find("| cargo publish*").expect("the new rules");
+    assert!(asked < new, "{errors}");
+    assert!(
+        errors.ends_with(&format!("hive steer rules: {CHANGED}\n")),
+        "{errors}"
+    );
+    assert_eq!(stub.sent.borrow().len(), 1);
+}
+
+/// The daemon refuses a sender that is a session and rules that cannot be confirmed any more with one code.
+/// The rules tell the two apart.
+#[test]
+fn a_refusal_is_said_as_that_of_the_sender_only_where_the_rules_can_be_confirmed() {
+    let mut unread = declared();
+    unread["refused"] = json!({"kind": "unread", "files": ["/srv/hive/inbox.toml"]});
+    unread["declared"] = Value::Null;
+    let stub = Stub::new([declared(), unread], || {
+        Ok(Commanded::Refused(problem("command_refused")))
+    });
+    let (code, _, errors) = at(&Desk::new(LARGE, &["4827\n"]), &stub, &["--confirm"]);
+    assert_eq!(code, Code::Failed);
+    assert!(errors.contains("\n| /srv/hive/inbox.toml\n"), "{errors}");
+    assert!(
+        errors.ends_with(&format!("hive steer rules: {NO_MORE}\n")),
+        "{errors}"
+    );
+}
+
+/// Where the rules are not read again, or not shown, neither of the two reasons is given.
+#[test]
+fn a_refusal_whose_reason_cannot_be_told_is_said_as_neither() {
+    let mut unread = declared();
+    unread["refused"] = json!({"kind": "unread", "files": ["/srv/hive/other.toml"]});
+    unread["declared"] = Value::Null;
+    for (then, breaks_at) in [(Value::Null, None), (unread, Some("/srv/hive/other.toml"))] {
+        let stub = Stub::new([declared(), then], || {
+            Ok(Commanded::Refused(problem("command_refused")))
+        });
+        let errors = Errors {
+            breaks_at,
+            ..Errors::default()
+        };
+        let desk = Desk::new(LARGE, &["4827\n"]);
+        let (code, _, errors) = of_home("home", &desk, &stub, &["--confirm"], errors, &DRAWN);
+        assert_eq!(code, Code::Failed);
+        assert!(
+            errors.ends_with("hive steer rules: Nothing was confirmed.\n"),
+            "{errors}"
+        );
+    }
+}
+
+/// A member beside the rules may say something of them, and nobody saw it.
+#[test]
+fn nothing_is_sent_for_an_answer_with_a_member_that_this_build_does_not_know() {
+    let mut stub = Stub::new([declared()], took);
+    stub.beside = Some("until");
+    let hash = hash();
+    for words in [
+        &["--confirm"][..],
+        &["--confirm", "--hash", &hash, "--seen", "none"],
+    ] {
+        let (code, _, errors) = at(&Desk::new(LARGE, &["4827\n"]), &stub, words);
+        assert_eq!(code, Code::Failed, "{errors}");
+        assert!(errors.contains("that this build does not know"), "{errors}");
+    }
+    assert!(stub.sent.borrow().is_empty());
+}
+
+/// A question that nobody could read, and digits that nobody drew, confirm nothing.
+#[test]
+fn nothing_is_sent_where_the_rules_were_not_written_or_no_digits_were_drawn() {
+    /// A system that gives no random bytes.
+    struct Dry;
+    impl Entropy for Dry {
+        fn draw(&self) -> Result<[u8; RANDOM_BYTES], NoEntropy> {
+            Err(NoEntropy)
+        }
+    }
+    let hash = hash();
+    let script = ["--confirm", "--hash", &hash, "--seen", "none"];
+    let stub = Stub::new([declared()], took);
+    for words in [&["--confirm"][..], &script] {
+        let errors = Errors {
+            breaks_at: Some("WHAT A YES DOES"),
+            ..Errors::default()
+        };
+        let desk = Desk::new(LARGE, &["4827\n"]);
+        let (code, _, errors) = of_home("home", &desk, &stub, words, errors, &DRAWN);
+        assert_eq!(code, Code::Failed);
+        assert!(
+            errors.ends_with("the rules could not be shown.\n"),
+            "{errors}"
+        );
+    }
+    let desk = Desk::new(LARGE, &["0000\n"]);
+    let (code, _, errors) = of_home(
+        "home",
+        &desk,
+        &stub,
+        &["--confirm"],
+        Errors::default(),
+        &Dry,
+    );
+    assert_eq!(code, Code::Failed);
+    assert!(errors.contains("gives no random digits"), "{errors}");
+    assert!(stub.sent.borrow().is_empty());
+}
+
+/// The rules of another Hive than the person's own are said to be, right before the question.
+#[test]
+fn another_home_than_the_default_one_is_named_before_the_question() {
+    let stub = Stub::new([declared()], took);
+    let named = "This is the Hive of another home than your default one:\n| other\n";
+    let desk = Desk::new(LARGE, &["4827\n"]);
+    let errors = Errors::default();
+    let (_, _, errors) = of_home("other", &desk, &stub, &["--confirm"], errors, &DRAWN);
+    assert!(
+        errors.contains(&format!("{named}{}", question(DIGITS))),
+        "{errors}"
+    );
+    let (_, _, errors) = at(&Desk::new(LARGE, &["4827\n"]), &stub, &["--confirm"]);
+    assert!(!errors.contains("another home"), "{errors}");
+}
+
+/// The rules, where a project went that was confirmed with the folders `gone`.
+fn taken_out(gone: &[&str]) -> Value {
+    let mut item = confirmed();
+    let mut was = item["projects"][0]["says"].clone();
+    was["project"] = json!("019af463-8f9b-700a-8203-04050607080a");
+    was["path"] = json!("gone");
+    was["parent"] = Value::Null;
+    was["others"] = json!([]);
+    was["folders"] = (gone.iter())
+        .map(|at| json!({"node": null, "folder": at, "stands": true, "repository": null}))
+        .collect();
+    item["gone_projects"] = json!([{"was": was, "claimed_by": null, "not_loaded": null}]);
+    item
+}
+
+/// The question counts the folders that a yes takes out of what was confirmed, and says nothing of none. The
+/// count stands on the screen of the question, whatever its height.
+#[test]
+fn the_folders_that_a_yes_takes_out_are_counted_on_the_screen_of_the_question() {
+    for (gone, says) in [
+        (&[] as &[&str], None),
+        (&["/srv/gone"], Some("one folder is")),
+        (&["/srv/gone", "/srv/till"], Some("2 folders are")),
+    ] {
+        for rows in 8..=60 {
+            let size = Size { columns: 40, rows };
+            let stub = Stub::new([taken_out(gone)], took);
+            let (_, _, errors) = at(&Desk::new(size, &["\n"; 200]), &stub, &["--confirm"]);
+            let (shown, _) = errors.split_once(&question(DIGITS)).expect("the question");
+            let last = shown.rsplit(MORE).next().unwrap_or_default();
+            let last = last.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert_eq!(
+                shown.matches("By a yes ").count(),
+                usize::from(says.is_some())
+            );
+            if let Some(says) = says {
+                let says = format!(
+                    "By a yes {says} taken out of what was confirmed, as you read. So a rule may answer for you there what was kept from it until now."
+                );
+                assert!(last.ends_with(&says), "{rows} rows: {last}");
+            }
+            let taken: usize = (shown
+                .rsplit(MORE)
+                .next()
+                .unwrap_or_default()
+                .trim_start_matches('\n')
+                .lines())
+            .map(|line| line.chars().count() / size.columns + 1)
+            .sum();
+            assert!(
+                taken + question(DIGITS).len() / size.columns < rows,
+                "{rows} rows: {shown}"
+            );
+        }
+    }
+}
+
+/// After a conflict the rules are said to stand above only where they do.
+#[test]
+fn rules_that_could_not_be_shown_after_a_conflict_are_not_said_to_stand_above() {
+    let mut now = declared();
+    now["rules"][0]["says"]["does"]["patterns"][0] = json!("cargo publish*");
+    for (then, breaks_at) in [(now, Some("cargo publish*")), (Value::Null, None)] {
+        let stub = Stub::new([declared(), then], || {
+            Ok(Commanded::Conflict(problem("command_conflict")))
+        });
+        let errors = Errors {
+            breaks_at,
+            ..Errors::default()
+        };
+        let desk = Desk::new(LARGE, &["4827\n"]);
+        let (code, _, errors) = of_home("home", &desk, &stub, &["--confirm"], errors, &DRAWN);
+        assert_eq!(code, Code::Failed);
+        assert!(
+            errors.ends_with("changed since they were read. hive steer rules shows them.\n"),
+            "{errors}"
+        );
+    }
+}
+
+/// Whatever the height, the last lines of the rules and the whole question stand on one screen.
+#[test]
+fn no_screen_is_higher_than_the_terminal() {
+    for rows in 8..=40 {
+        let size = Size { columns: 40, rows };
+        let stub = Stub::new([declared()], took);
+        let (code, _, errors) = at(&Desk::new(size, &["\n"; 200]), &stub, &["--confirm"]);
+        assert_eq!(code, Code::Failed);
+        let (shown, _) = errors.split_once("Type 4827").expect("the question");
+        for (n, screen) in format!("{shown}{}", question(DIGITS))
+            .split(MORE)
+            .enumerate()
+        {
+            // The end of the line of the question before stands first.
+            let screen = if n == 0 { screen } else { &screen[1..] };
+            let last = n == errors.matches(MORE).count();
+            let taken: usize = (screen.lines())
+                .map(|line| line.chars().count() / size.columns + 1)
+                .sum();
+            assert!(taken + usize::from(!last) <= rows, "{rows} rows: {screen}");
+        }
+    }
+}
+
+/// A terminal that got lower as the rules are read gets lower screens.
+#[test]
+fn each_screen_is_made_for_the_height_that_the_terminal_has_then() {
+    let mut desk = Desk::new(LARGE, &["\n"; 60]);
+    desk.later = Some(Size {
+        columns: 100,
+        rows: 10,
+    });
+    let stub = Stub::new([declared()], took);
+    let (code, _, errors) = at(&desk, &stub, &["--confirm"]);
+    assert_eq!(code, Code::Failed);
+    assert!(errors.matches(MORE).count() >= 5, "{errors}");
+    // The end of the line of the question before stands first.
+    assert!(
+        errors
+            .split(MORE)
+            .all(|screen| screen.lines().count() <= 11),
+        "{errors}"
+    );
+}
+
+#[test]
+fn every_other_answer_is_said_as_what_it_is() {
+    type Answers = fn() -> io::Result<Commanded>;
+    let cases: [(Answers, Code, &str); 4] = [
+        (
+            || Ok(Commanded::Refused(problem("command_refused"))),
+            Code::Failed,
+            REFUSED,
+        ),
+        (
+            || {
+                Ok(Commanded::Other(Answered {
+                    status: 501,
+                    body: serde_json::to_vec(&problem("not_built")).expect("a problem writes"),
+                }))
+            },
+            Code::Version,
+            NOT_YET,
+        ),
+        (
+            || {
+                Ok(Commanded::Other(Answered {
+                    status: 500,
+                    body: serde_json::to_vec(&problem("internal")).expect("a problem writes"),
+                }))
+            },
+            Code::Failed,
+            MAY_STAND,
+        ),
+        (|| Err(nothing()), Code::NoDaemon, MAY_STAND),
+    ];
+    for (then, code, said) in cases {
+        let stub = Stub::new([declared()], then);
+        let (got, output, errors) = at(&Desk::new(LARGE, &["4827\n"]), &stub, &["--confirm"]);
+        assert_eq!((got, output.as_str()), (code, ""), "{errors}");
+        assert!(
+            errors.ends_with(&format!("hive steer rules: {said}\n")),
+            "{errors}"
+        );
+    }
+}
+
+#[test]
+fn a_daemon_that_does_not_serve_the_rules_is_said_to_be_one() {
+    for (status, error) in [(501, "not_built"), (404, "not_found")] {
+        let mut stub = Stub::new([], took);
+        stub.fake = Fake::new().refusing(DECLARED, status, error);
+        for words in [&[][..], &["--confirm"]] {
+            let (code, output, errors) = at(&Desk::new(LARGE, &["4827\n"]), &stub, words);
+            assert_eq!((code, output.as_str()), (Code::Version, ""));
+            assert_eq!(errors, format!("hive steer rules: {NOT_YET}\n"));
+        }
+        assert!(stub.sent.borrow().is_empty());
+    }
+}
+
+#[test]
+fn the_digits_are_four_and_come_from_what_was_drawn() {
+    assert_eq!(digits_of(DRAWN.0), DIGITS);
+    assert_eq!(digits_of([0; RANDOM_BYTES]), "0000");
+    assert_eq!(digits_of([0, 0, 0, 42, 1, 1, 1, 1, 1, 1]), "0042");
+    assert_ne!(digits_of([1, 0, 0, 0, 0, 0, 0, 0, 0, 0]), "0000");
+}
+
+/// Over the socket, against the mock: the whole way of a person and of a script.
+#[test]
+fn the_mock_takes_the_confirmation_of_a_person_and_of_a_script() {
+    let home = Home::new("steer-rules").expect("a home");
+    let _api = mock("seed", home.folder());
+    let client = Client::find(home.folder()).expect("the mock is found");
+    let (code, output, errors) = at(&Desk::new(LARGE, &["4827\n"]), &client, &["--confirm"]);
+    assert_eq!(code, Code::Done, "{errors}");
+    assert!(
+        output.starts_with("The standing rules are confirmed"),
+        "{output}"
+    );
+    let (code, shown, errors) = ran(&["steer", "rules"], home.folder());
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    let last = shown.lines().last().expect("the command of a script");
+    let words: Vec<&str> = last.split(' ').skip(1).collect();
+    let (code, output, errors) = ran(&words, home.folder());
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    assert!(
+        output.starts_with("The standing rules are confirmed"),
+        "{output}"
+    );
+}

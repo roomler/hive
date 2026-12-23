@@ -10,10 +10,13 @@
 //! - `hive steer pause <session>`: interrupts the turn of a live session that Hive launched, which
 //!   then waits for its next prompt, `sessions.interrupt`. A pause is undone by the next prompt,
 //!   so it asks nothing.
+//! - `hive steer rules`: shows the standing rules that the definition files declare, and with
+//!   `--confirm` confirms them as a whole, `inbox.rules.declared` and `inbox.rules.confirm` ([`rules`]).
 //!
 //! The answers of the inbox are `hive answer` (B33), a rotation `hive rotate` (B35) and the
 //! proposals `hive proposals` (B37): each is the command of the block that builds what it does.
 
+pub mod rules;
 pub mod session;
 
 #[cfg(test)]
@@ -30,10 +33,10 @@ pub const COMMAND: Command = Command {
     phase: 2,
     block: "B38",
     kind: Kind::Local,
-    about: "Steers a session: stop it, or pause its turn.",
+    about: "Stops or pauses a session, and confirms the standing rules.",
     words: &[],
     clashes: &[],
-    subcommands: &[STOP, PAUSE],
+    subcommands: &[STOP, PAUSE, RULES],
     run: Run::Group,
 };
 
@@ -89,6 +92,42 @@ pub const PAUSE: Command = Command {
     clashes: &[],
     subcommands: &[],
     run: Run::Parsed(pause),
+};
+
+/// `hive steer rules`.
+pub const RULES: Command = Command {
+    name: "rules",
+    phase: 2,
+    block: "B38",
+    kind: Kind::Local,
+    about: "The standing rules that your files declare, to confirm them.",
+    words: &[
+        Word {
+            name: "--confirm",
+            value: Value::Flag,
+            many: false,
+            required: false,
+            about: "Shows them, asks once more, and confirms them as a whole.",
+        },
+        Word {
+            name: "--hash",
+            value: Value::Text("hash"),
+            many: false,
+            required: false,
+            about: "Confirms the rules of this hash without asking, for a script. It goes with --seen.",
+        },
+        Word {
+            name: "--seen",
+            value: Value::Text("event"),
+            many: false,
+            required: false,
+            about: "The confirmation that stood last as you read the rules: its event, or none.",
+        },
+        JSON,
+    ],
+    clashes: &[],
+    subcommands: &[],
+    run: Run::Parsed(rules::run),
 };
 
 /// `hive steer stop`.

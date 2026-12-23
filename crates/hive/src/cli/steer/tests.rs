@@ -7,6 +7,7 @@
 
 mod alike;
 mod hub;
+mod rules;
 mod second;
 
 use std::cell::RefCell;

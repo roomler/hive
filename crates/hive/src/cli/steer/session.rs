@@ -150,7 +150,9 @@ pub fn act(call: &mut Call<'_, '_>, daemon: &dyn Daemon, action: Action) -> Code
         }
         Commanded::Conflict(problem) => call.fault(&refused(409, problem)),
         Commanded::Refused(problem) => call.fault(&refused(422, problem)),
-        Commanded::Other(answered) => call.fault(&other(action, &answered, newer.is_some())),
+        Commanded::Other(answered) => {
+            call.fault(&other_of(action.route(), &answered, newer.is_some()))
+        }
     }
 }
 
@@ -185,25 +187,22 @@ fn first_line(input: &mut dyn Read) -> Option<String> {
 }
 
 /// The refusal `problem` of the daemon with `status`.
-fn refused(status: u16, problem: Problem) -> Fault {
+pub(super) fn refused(status: u16, problem: Problem) -> Fault {
     Fault::Refused { status, problem }
 }
 
 /// The fault of an answer that is neither taken, a conflict nor a refusal: its problem where its
 /// body reads as one, as `404 not_found` or `501 not_built`, else an answer that does not read,
 /// which ends with the code of another version where the daemon is of a later revision (`newer`).
-fn other(action: Action, answered: &Answered, newer: bool) -> Fault {
+pub(super) fn other_of(route: &'static str, answered: &Answered, newer: bool) -> Fault {
     match serde_json::from_slice::<Problem>(&answered.body) {
         Ok(problem) if answered.status != 202 => refused(answered.status, problem),
-        _ => Fault::Unread {
-            route: action.route(),
-            newer,
-        },
+        _ => Fault::Unread { route, newer },
     }
 }
 
 /// The fault of a command that got no answer, in the words of a look.
-fn unanswered(error: &io::Error) -> Fault {
+pub(super) fn unanswered(error: &io::Error) -> Fault {
     if let Some(NotTheDaemon { port }) = NotTheDaemon::of(error) {
         return Fault::NotTheDaemon { port };
     }
