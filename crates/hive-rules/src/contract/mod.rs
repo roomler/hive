@@ -23,7 +23,7 @@ pub mod rule;
 #[cfg(any(test, feature = "suite"))]
 pub mod suite;
 
-pub use ask::{Ask, Can, Subject, Through, Typed};
+pub use ask::{Ask, Can, SaidBy, StartsOn, Subject, Through, Typed};
 pub use list::{Answer, Done, Go, ListError, Matched, RuleList, SanitizerRules};
 pub use point::{Point, Runner, Wait};
 pub use rule::{Action, Answered, Rule, Unreachable, Verdict};
@@ -37,6 +37,7 @@ mod tests {
     use hive_core::event::tool::ToolClass;
     use hive_core::id::{ExternalId, NodeId};
     use hive_core::name::RuleName;
+    use hive_core::placement::DialSetting;
     use hive_core::time::Timestamp;
     use serde_json::value::{RawValue, to_raw_value};
 
@@ -148,6 +149,130 @@ mod tests {
                 list.unreachable(Point::ToolResultBack, lost),
                 Unreachable::Open
             );
+        }
+    }
+
+    /// Rewrites the call that spawns a worker, and says what the worker starts on then where `says` does.
+    struct Rewrites {
+        name: RuleName,
+        says: Option<StartsOn>,
+    }
+
+    impl Rule for Rewrites {
+        fn name(&self) -> &RuleName {
+            &self.name
+        }
+
+        fn points(&self) -> &[Point] {
+            &[Point::ToolAboutToRun]
+        }
+
+        fn runs(&self) -> Runner {
+            Runner::Code
+        }
+
+        fn reports_only(&self) -> bool {
+            false
+        }
+
+        fn unreachable(&self) -> Unreachable {
+            Unreachable::Open
+        }
+
+        fn answered(&self) -> Answered {
+            Answered::Home
+        }
+
+        fn evaluate(&self, _: &Ask) -> Option<Verdict> {
+            let with = RawValue::from_string("{}".to_owned())
+                .unwrap_or_else(|error| panic!("no input is JSON: {error}"));
+            Some(Verdict::Act(Action::Rewrite { with }))
+        }
+
+        fn starts_on(&self, _: &Ask) -> Option<StartsOn> {
+            self.says.clone()
+        }
+    }
+
+    /// Refuses a worker, with what the ask says that it starts on.
+    struct Says(RuleName);
+
+    impl Rule for Says {
+        fn name(&self) -> &RuleName {
+            &self.0
+        }
+
+        fn points(&self) -> &[Point] {
+            &[Point::ToolAboutToRun]
+        }
+
+        fn runs(&self) -> Runner {
+            Runner::Code
+        }
+
+        fn reports_only(&self) -> bool {
+            false
+        }
+
+        fn unreachable(&self) -> Unreachable {
+            Unreachable::Open
+        }
+
+        fn answered(&self) -> Answered {
+            Answered::Home
+        }
+
+        fn evaluate(&self, ask: &Ask) -> Option<Verdict> {
+            let reason = match &ask.starts_on {
+                None => "nobody looked".to_owned(),
+                Some(on) => match on.model() {
+                    None => "not known".to_owned(),
+                    Some(model) => model.as_str().to_owned(),
+                },
+            };
+            Some(Verdict::Act(Action::Deny { reason }))
+        }
+    }
+
+    /// A later rule is given what the worker starts on after a rewrite: what the rule that rewrote the
+    /// call says of it, and what the ask said before where that rule says nothing, also where the point
+    /// takes no rewrite.
+    #[test]
+    fn a_later_rule_is_given_what_a_worker_starts_on_after_a_rewrite() {
+        let on = |model: &str, by: SaidBy| StartsOn::Model {
+            model: DialSetting::from_reported(model).unwrap_or_else(|error| panic!("{error:?}")),
+            by,
+        };
+        let named = |name: &str| -> RuleName { name.parse().unwrap_or_else(|_| panic!("{name}")) };
+        let asked = || Some(on("model-a", SaidBy::Call));
+        let defined = || Some(on("model-b", SaidBy::Definition));
+        for (before, says, rewrites, wanted) in [
+            (asked(), defined(), true, "model-b"),
+            (asked(), None, true, "model-a"),
+            (asked(), Some(StartsOn::NotKnown), true, "not known"),
+            (Some(StartsOn::NotKnown), defined(), true, "model-b"),
+            (None, None, true, "nobody looked"),
+            (asked(), defined(), false, "model-a"),
+        ] {
+            let list = ToyList::new(
+                SanitizerRules::of_this_build(),
+                vec![
+                    Arc::new(Rewrites {
+                        name: named("rewrites"),
+                        says,
+                    }),
+                    Arc::new(Says(named("says"))),
+                ],
+            )
+            .unwrap_or_else(|error| panic!("the list of the toy rules is refused: {error}"));
+            let mut ask = call(ToolClass::Execute, "x");
+            ask.can = Can::new(true, false, rewrites, false);
+            ask.starts_on = before;
+            let refused = Go::Refused {
+                by: named("says"),
+                reason: wanted.to_owned(),
+            };
+            assert_eq!(list.answer(&ask).go, refused, "{ask:?}");
         }
     }
 

@@ -112,7 +112,9 @@ impl fmt::Debug for SanitizerRules {
 ///   The first refusal, hold or raise ends the answer: no rule after it is asked;
 /// - [`Rewrite`](super::Action::Rewrite) replaces what passes ([`super::Subject::rewritten`])
 ///   where the point can rewrite and the subject has a part to rewrite. Every later rule sees what
-///   it was rewritten to, and the answer holds the last rewrite;
+///   it was rewritten to, and the answer holds the last rewrite. With it every later rule sees what a
+///   worker starts on by then ([`super::Ask::starts_on`]): what the rule says of it after its rewrite
+///   ([`Rule::starts_on`]), or what the ask said before where the rule says nothing;
 /// - [`AddContext`](super::Action::AddContext) adds its text where the point can add context, in
 ///   the order asked;
 /// - what the point cannot take ([`super::Can`]), a template, which the daemon does not run yet,
