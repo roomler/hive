@@ -507,7 +507,10 @@ impl Checkpoints {
         Self {
             file,
             synced,
-            bounds: Bounds::STORE,
+            bounds: Bounds {
+                after: crate::probe::switch("HIVE_PROBE_AFTER").map_or(AFTER, |after| after as u32),
+                ..Bounds::STORE
+            },
             cap: CAP,
             last_bound: LAST,
             hold: HOLD,
@@ -549,6 +552,8 @@ impl Checkpoints {
             self.woke = 0;
         }
         self.last = journal.frames;
+        crate::probe::value("frames", u64::from(journal.frames));
+        crate::probe::value("behind", u64::from(journal.frames.saturating_sub(journal.copied)));
         self.depth.keep(journal);
         #[cfg(test)]
         self.afters.push(After {
@@ -562,7 +567,7 @@ impl Checkpoints {
             self.woke = 0;
         } else if journal.frames >= self.bounds.most {
             self.past_most(connection, journal, waits);
-        } else if journal.frames.saturating_sub(self.woke) >= self.bounds.after {
+        } else if journal.frames.saturating_sub(self.woke) >= if crate::probe::as_it_is() { AFTER } else { self.bounds.after } {
             self.woke = journal.frames;
             self.wake();
         }
@@ -586,7 +591,7 @@ impl Checkpoints {
         let bound = (journal.frames < self.last_bound).then_some(self.hold);
         #[cfg(test)]
         let span = super::bench::span();
-        let awaited = self.wake().and_then(|next| self.await_pass(next, bound));
+        let awaited = { let _h = crate::probe::doing("w.capwait", if bound.is_some() { "bounded" } else { "unbounded" }); self.wake().and_then(|next| self.await_pass(next, bound)) };
         #[cfg(test)]
         {
             super::bench::noted(super::bench::Noted::CapWait, span, journal.frames);
@@ -643,6 +648,7 @@ impl Checkpoints {
     fn copy(&mut self, connection: &Connection, journal: Journal) {
         #[cfg(test)]
         let span = super::bench::span();
+        let _k = crate::probe::doing("w.copy", "");
         let _copied = Journal::copied_by(connection);
         #[cfg(test)]
         {
@@ -843,7 +849,7 @@ fn pass(connection: &Connection, synced: bool, flushes: &Mutex<()>) -> bool {
     let before = Journal::of(connection).ok().flatten();
     #[cfg(test)]
     let span = super::bench::span();
-    let after = Journal::copied_by(connection).ok().flatten();
+    let after = { let _p = crate::probe::doing("c.pass", ""); Journal::copied_by(connection).ok().flatten() };
     #[cfg(test)]
     super::bench::noted(
         super::bench::Noted::Pass,
@@ -864,10 +870,10 @@ fn pass(connection: &Connection, synced: bool, flushes: &Mutex<()>) -> bool {
     if !synced || now.is_none_or(|now| !now.behind()) {
         return true;
     }
-    let apart = flushes.lock().unwrap_or_else(PoisonError::into_inner);
+    let apart = { let _l = crate::probe::doing("c.lock", ""); flushes.lock().unwrap_or_else(PoisonError::into_inner) };
     #[cfg(test)]
     let span = super::bench::span();
-    let synced = file::sync(connection);
+    let synced = { let _y = crate::probe::doing("c.filesync", ""); file::sync(connection) };
     drop(apart);
     if synced.is_ok() {
         point!(FileSynced);

@@ -2053,6 +2053,7 @@ where
     /// the wait for what it gave, which comes once what it wrote is synced to the disk: at once
     /// where the hub writes its store itself, and from the thread of the keeper otherwise. It never
     /// waits: a full queue is [`Busy::Full`] at once (`keep.rs`, Jobs in flight).
+    #[track_caller]
     fn hand_off(
         &mut self,
         job: impl FnOnce(&mut S, Viewing<S>) -> Result<Took, StoreError> + Send + 'static,
@@ -2066,6 +2067,7 @@ where
     /// failed, its group did not commit, the job panicked, or the keeper did not take it. The job
     /// counts among the jobs in flight until it is answered, and an input that a part hands gives
     /// way to it (`served.rs`, A part that hands an input).
+    #[track_caller]
     fn hand_off_settled(
         &mut self,
         job: impl FnOnce(&mut S, Viewing<S>) -> Result<Took, StoreError> + Send + 'static,
@@ -2077,6 +2079,7 @@ where
 
     /// [`Hub::hand_off_settled`], with the job counted among the jobs in flight where `counted`
     /// says so: every job of the hub but the input that a part hands.
+    #[track_caller]
     fn hand_off_counted(
         &mut self,
         job: impl FnOnce(&mut S, Viewing<S>) -> Result<Took, StoreError> + Send + 'static,
@@ -2094,6 +2097,7 @@ where
                 let _ = answer.send(took);
             }
             Writes::Kept(keeper) => {
+                let label = format!("{}:{}", hive_store::probe::short(core::panic::Location::caller().file()), core::panic::Location::caller().line());
                 // A `done` that the keeper drops without a call settles the job as not kept.
                 let settling = Settling(Some(Box::new(settle)));
                 let gave = Arc::new(Mutex::new(None));
@@ -2101,6 +2105,7 @@ where
                 keeper
                     .hand(
                         Box::new(move |writer: &mut S, view| {
+                            let _j = hive_store::probe::doing("job", &label);
                             let took = job(writer, view)?;
                             *given.lock().unwrap_or_else(PoisonError::into_inner) = Some(took);
                             Ok(())

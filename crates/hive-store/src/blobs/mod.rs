@@ -148,7 +148,7 @@ impl Files {
         let written = std::fs::File::create_new(&beside).and_then(|mut file| {
             file.write_all(bytes)?;
             match self.synced {
-                true => file.sync_all().map(|()| true),
+                true => crate::probe::layer::body(|| file.sync_all()).map(|()| true),
                 false => Ok(false),
             }
         });

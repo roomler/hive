@@ -1,43 +1,27 @@
-# What runs every night on the main branch, and by hand from the Actions page.
-#
-# Everything that `just ci` checks, built plainly and without coverage on each system, and the
-# advisories against the dependencies (block B02). Then the lanes of block B23, each a job of its
-# own that writes its results to nightly-out/ and fails where its lane fails: the performance
-# budgets and the soak on each system, every test once more under the profile that tries a failed
-# test again and then the kill tests of the night, every fuzz target under libFuzzer on Linux
-# x86_64, the mutants of the pure cores on Linux x86_64, on one system the exported schema of an
-# event against its reader, the flows of the web UI in Chromium, Firefox and WebKit on Linux
-# x86_64, and the page of the coverage ledger against what its generator writes, on Linux x86_64.
-# The job `record` takes in every result, adds the night to the history of the nights on the
-# branch nightly-history, and keeps one ticket for each lane that fails. A run on a Sunday is the
-# week, in which the soak plays a larger week, the fuzz targets run longer and every pure core is
-# mutated whole. A block adds a test to a lane by a file or a module of the lane's name, never by a
-# line here. docs/testing.md says what the night holds and how a failing lane reports. No lane
-# calls a model, and none runs in the checks of a pull request.
-
+# A probe of the hold inside a job of the writer: never merged.
 name: nightly
 
 on:
-  schedule:
-    - cron: "23 2 * * *"
   workflow_dispatch:
     inputs:
-      week:
-        description: Run the lanes of the week
-        type: boolean
-        default: false
-      lanes:
-        description: "The lanes of block B23 to run, by name (measure, tests, fuzz, mutants, schema, browsers, ledger), or all"
+      name:
+        description: What the run measures
         type: string
-        default: all
+        default: micro
+      micro:
+        description: The arguments of the small probe of a flush beside reads, or nothing
+        type: string
+        default: ""
+      cells:
+        description: The weeks to play, a list of name, minutes and env
+        type: string
+        default: "[]"
 
 permissions:
   contents: read
 
-# One run of a branch at a time, so that two nights never overlap on the main branch, and a lane
-# tried on a branch by hand does not wait for the night.
 concurrency:
-  group: nightly-${{ github.ref }}
+  group: hold-${{ inputs.name }}
   cancel-in-progress: false
 
 defaults:
@@ -46,560 +30,65 @@ defaults:
 
 env:
   CARGO_TERM_COLOR: always
-  NODE: "24"
 
 jobs:
-  everything:
-    name: everything (${{ matrix.system }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { system: linux-x86_64, runner: ubuntu-24.04 }
-          - { system: linux-aarch64, runner: ubuntu-24.04-arm }
-          - { system: windows-x86_64, runner: windows-2025 }
-          - { system: macos-arm64, runner: macos-26 }
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
-    steps:
-      - name: Check out the branch of the run, the main branch at night or the one chosen by hand
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ env.NODE }}
-      - name: Install the Rust toolchain that rust-toolchain.toml names
-        run: rustup toolchain install
-      - name: Install just
-        if: runner.os != 'Windows'
-        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
-        with:
-          tool: just@1.59.0
-      # The action unpacks the zip of just with an unzip that the Windows images lack since
-      # 20261207.335.1 (tools/ci/install-just.ps1 says more).
-      - name: Install just on Windows, from its release
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./tools/ci/install-just.ps1
-      # The store tests of the vault start a secret service of their own in their temporary
-      # folder: a dbus-daemon and a gnome-keyring-daemon, with HOME and the XDG folders there. The
-      # images of Ubuntu carry no gnome-keyring. The test jobs of ci.yml install the same.
-      - name: Install a secret service for the store tests of the vault
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends gnome-keyring dbus
-      - name: Everything that is checked before a merge
-        run: just ci
-
-  advisories:
-    name: advisories
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Check out the branch of the run, the main branch at night or the one chosen by hand
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install the Rust toolchain that rust-toolchain.toml names
-        run: rustup toolchain install
-      - name: Install just and cargo-deny
-        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
-        with:
-          tool: just@1.59.0,cargo-deny@0.22.3
-      - name: The advisories against the dependencies
-        run: just advisories
-
-  # What the lanes of B23 share: the lanes of the run, whether it is the week, the scale of the
-  # soak, and the date of the night, which is read here once, from the runner's clock.
-  plan:
-    name: plan of the night
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      lanes: ${{ steps.plan.outputs.lanes }}
-      week: ${{ steps.plan.outputs.week }}
-      scale: ${{ steps.plan.outputs.scale }}
-      night: ${{ steps.plan.outputs.night }}
-      shards: ${{ steps.plan.outputs.shards }}
-    steps:
-      - name: Check out the branch of the run
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ env.NODE }}
-      - name: Plan the night
-        id: plan
-        env:
-          EVENT: ${{ github.event_name }}
-          ASKED_WEEK: ${{ inputs.week }}
-          ASKED_LANES: ${{ inputs.lanes }}
-        run: node tools/nightly/plan.mjs --event "$EVENT" --week "$ASKED_WEEK" --lanes "$ASKED_LANES" --night "$(date -u +%F)" --weekday "$(date -u +%u)" >> "$GITHUB_OUTPUT"
-
-  # The performance budgets five times and the soak once, on one build for release. The record
-  # judges what they measured; a real node holds a budget itself, and never in this workflow.
-  # On hosted Windows, the slowest system, the build took 25 minutes, the budgets 4 minutes, and the
-  # week of the soak at the scale of the night took 61 minutes. Nextest stops the week after two
-  # hours (.config/nextest.toml), and the job is given 180 minutes.
-  measure:
-    name: budgets and soak (${{ matrix.system }})
-    needs: plan
-    if: contains(fromJSON(needs.plan.outputs.lanes), 'measure')
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { system: linux-x86_64, runner: ubuntu-24.04 }
-          - { system: linux-aarch64, runner: ubuntu-24.04-arm }
-          - { system: windows-x86_64, runner: windows-2025 }
-          - { system: macos-arm64, runner: macos-26 }
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 180
-    steps:
-      - name: Check out the branch of the run
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ env.NODE }}
-      - name: Install the Rust toolchain that rust-toolchain.toml names
-        run: rustup toolchain install
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
-        with:
-          tool: cargo-nextest@0.9.152
-      - name: The budgets and the soak
-        env:
-          SYSTEM: ${{ matrix.system }}
-          NIGHT: ${{ needs.plan.outputs.night }}
-          SCALE: ${{ needs.plan.outputs.scale }}
-        run: node tools/nightly/lane.mjs measure --system "$SYSTEM" --night "$NIGHT" --scale "$SCALE"
-      - name: Keep the results and the reports
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: nightly-measure-${{ matrix.system }}
-          path: nightly-out/
-          if-no-files-found: warn
-          retention-days: 30
-
-  # Every test of the Cargo workspace once more, under the nextest profile that tries a failed
-  # test once more, so that a flaky test is told from a failure, and then the kill tests of the
-  # night, which a module or a test binary named kill holds, in a step with its own bound.
-  tests:
-    name: every test, tried again (${{ matrix.system }})
-    needs: plan
-    if: contains(fromJSON(needs.plan.outputs.lanes), 'tests')
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { system: linux-x86_64, runner: ubuntu-24.04 }
-          - { system: linux-aarch64, runner: ubuntu-24.04-arm }
-          - { system: windows-x86_64, runner: windows-2025 }
-          - { system: macos-arm64, runner: macos-26 }
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 270
-    steps:
-      - name: Check out the branch of the run
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ env.NODE }}
-      - name: Install the Rust toolchain that rust-toolchain.toml names
-        run: rustup toolchain install
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
-        with:
-          tool: cargo-nextest@0.9.152
-      # The lane runs the store tests of the vault, which on Linux start a secret service of their
-      # own and fail where none can start, so it installs what the job everything installs.
-      - name: Install a secret service for the store tests of the vault
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends gnome-keyring dbus
-      - name: Every test, tried once more where it fails
-        env:
-          SYSTEM: ${{ matrix.system }}
-          NIGHT: ${{ needs.plan.outputs.night }}
-        run: node tools/nightly/lane.mjs tests --system "$SYSTEM" --night "$NIGHT"
-      # The kill tests of the night, each a thousand rounds of ending a process at a point of its
-      # work, on the build of the step before and where it failed too: the ticket `kill`. nextest
-      # stops each test of the profile after an hour and tries a failed one once more, so the step
-      # is given 150 minutes, and the job 270.
-      - name: The kill tests, a thousand rounds each
-        if: ${{ !cancelled() }}
-        timeout-minutes: 150
-        env:
-          SYSTEM: ${{ matrix.system }}
-          NIGHT: ${{ needs.plan.outputs.night }}
-        run: node tools/nightly/lane.mjs kill --system "$SYSTEM" --night "$NIGHT"
-      - name: Keep the results and the report
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: nightly-tests-${{ matrix.system }}
-          path: nightly-out/
-          if-no-files-found: warn
-          retention-days: 30
-
-  # Every fuzz target under libFuzzer, on Linux x86_64 alone, for its share of the night, from the
-  # corpus that the last night on the schedule kept and the seeds beside the target. A crash fails
-  # the lane and its result names the input. The package is written at run time (fuzz.mjs make).
-  fuzz:
-    name: fuzzing (${{ matrix.system }})
-    needs: plan
-    if: contains(fromJSON(needs.plan.outputs.lanes), 'fuzz')
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { system: linux-x86_64, runner: ubuntu-24.04 }
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - name: Check out the branch of the run
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ env.NODE }}
-      - name: Install the Rust toolchain that rust-toolchain.toml names
-        run: rustup toolchain install
-      - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz --version 0.13.2 --locked
-      - name: The corpus of the last night on the schedule, which a run by hand does without
-        if: github.event_name == 'schedule'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: node tools/nightly/fuzz.mjs corpus fuzz/corpus
-      - name: The package of the targets
-        run: node tools/nightly/fuzz.mjs make fuzz/made
-      - name: Every target for its share of the night
-        env:
-          SYSTEM: ${{ matrix.system }}
-          NIGHT: ${{ needs.plan.outputs.night }}
-          WEEK: ${{ needs.plan.outputs.week }}
-        run: node tools/nightly/fuzz.mjs run --system "$SYSTEM" --night "$NIGHT" --week "$WEEK"
-      - name: Keep the result and what crashed
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: nightly-fuzz-${{ matrix.system }}
-          path: |
-            nightly-out/
-            fuzz/made/artifacts/
-          if-no-files-found: warn
-          retention-days: 30
-      - name: Keep the corpus for the next night
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzz-corpus
-          path: fuzz/corpus/
-          if-no-files-found: ignore
-          retention-days: 30
-
-  # The mutants of the pure cores, on Linux x86_64 alone: on a night those of what changed in them
-  # since the last night on the schedule whose lane mutants passed, which the history names, so the
-  # checkout holds every commit and the branch of the history; a night whose diff outgrows the time
-  # of its one shard leaves nothing and fails, and the base stays until the week passes. In the week
-  # it mutates every pure core whole, in the shards of the plan side by side. Each mutant rebuilds
-  # its crate and every crate of the Cargo workspace between it and its tests, so the crates of the
-  # workspace are built without optimisation and without debug information, which took the build of
-  # a mutant from 219 to 322 s down to 29 to 43 s. The dependencies, which the baseline builds once,
-  # keep the optimisation of the dev profile, so that SQLite and proptest do not slow the tests; the
-  # threads of the tests get stacks of 16 MiB, since a test of the store overflows the stack of 2
-  # MiB without optimisation. A shard keeps what it found for the job `mutants`, which judges them
-  # together.
-  mutants-shards:
-    name: mutants, shard ${{ matrix.shard }}
-    needs: plan
-    if: contains(fromJSON(needs.plan.outputs.lanes), 'mutants')
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: ${{ needs.plan.outputs.week == 'true' && 180 || 120 }}
-    env:
-      CARGO_PROFILE_DEV_OPT_LEVEL: "0"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      RUST_MIN_STACK: "16777216"
-    steps:
-      - name: Check out the branch of the run, with every commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - name: Install Node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ env.NODE }}
-      - name: Install the Rust toolchain that rust-toolchain.toml names
-        run: rustup toolchain install
-      - name: Install cargo-mutants
-        run: cargo install cargo-mutants --version 27.1.0 --locked
-      - name: Build the dependencies with the optimisation of the dev profile
-        run: printf '[profile.dev.package."*"]\nopt-level = 1\n' >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
-      - name: The mutants of the shard
-        env:
-          SHARD: ${{ matrix.shard }}
-          OF: ${{ strategy.job-total }}
-          WEEK: ${{ needs.plan.outputs.week }}
-        run: node tools/nightly/mutants.mjs run --shard "$SHARD/$OF" --week "$WEEK" --out mutants-out
-      - name: Keep what the shard found
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: mutants-shard-${{ matrix.shard }}
-          path: mutants-out/
-          if-no-files-found: warn
-          retention-days: 30
-
-  # Judges what the shards found, also where one of them failed or ended early: a shard that left
-  # nothing fails the lane.
-  mutants:
-    name: mutants (${{ matrix.system }})
-    needs: [plan, mutants-shards]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.lanes), 'mutants') }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { system: linux-x86_64, runner: ubuntu-24.04 }
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 10
-    steps:
-      - name: Check out the branch of the run
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ env.NODE }}
-      - name: Take what the shards found
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: mutants-shard-*
-          path: mutants-in
-      - name: The result of the lane
-        if: ${{ !cancelled() }}
-        env:
-          SYSTEM: ${{ matrix.system }}
-          NIGHT: ${{ needs.plan.outputs.night }}
-          WEEK: ${{ needs.plan.outputs.week }}
-          SHARDS: ${{ needs.plan.outputs.shards }}
-        run: |
-          mkdir -p mutants-in
-          node tools/nightly/mutants.mjs judge mutants-in/* --system "$SYSTEM" --night "$NIGHT" --week "$WEEK" --shards "$SHARDS"
-      - name: Keep the result
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: nightly-mutants-${{ matrix.system }}
-          path: nightly-out/
-          if-no-files-found: warn
-          retention-days: 30
-
-  # The exported schema of an event held against its reader, on one system, since both are the same
-  # on every system: the cases that the kit writes, about 206,000, judged by a validator from
-  # outside, Ajv, installed from the lock of tools/nightly/schema with no script. A case that the
-  # reader reads and the schema refuses, or that the schema takes and no rule across fields
-  # explains, is a fault, and fails the lane.
-  schema:
-    name: the schema against its reader (${{ matrix.system }})
-    needs: plan
-    if: contains(fromJSON(needs.plan.outputs.lanes), 'schema')
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { system: linux-x86_64, runner: ubuntu-24.04 }
-    runs-on: ${{ matrix.runner }}
+  micro:
+    name: flush probe
+    if: inputs.micro != ''
+    runs-on: windows-2025
     timeout-minutes: 60
     steps:
-      - name: Check out the branch of the run
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ env.NODE }}
-      - name: Install the Rust toolchain that rust-toolchain.toml names
-        run: rustup toolchain install
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
-        with:
-          tool: cargo-nextest@0.9.152
-      - name: The cases of the schema, judged against the reader
+      - name: The probe
         env:
-          SYSTEM: ${{ matrix.system }}
-          NIGHT: ${{ needs.plan.outputs.night }}
-        run: node tools/nightly/lane.mjs schema --system "$SYSTEM" --night "$NIGHT"
-      - name: Keep the result and the report
+          ARGS: ${{ inputs.micro }}
+        run: |
+          mkdir -p nightly-out
+          rustc -O --edition 2021 -A warnings hold-probe/flushprobe.rs -o "$RUNNER_TEMP/flushprobe.exe"
+          at="$(cygpath -m "$TEMP")/hold"; mkdir -p "$at"
+          df -h; echo "at $at"
+          read -ra args <<< "$ARGS"
+          "$RUNNER_TEMP/flushprobe.exe" "$at" "${args[@]}" 2>&1 | tee nightly-out/micro.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: nightly-schema-${{ matrix.system }}
+          name: hold-micro
           path: nightly-out/
-          if-no-files-found: warn
           retention-days: 30
 
-  # The flows of the web UI in the three engines, Chromium, Firefox and WebKit, on Linux x86_64,
-  # where each change runs them in Chromium alone. The engines go into a folder of the runner
-  # outside the checkout, and the libraries of the system that Firefox and WebKit need come from
-  # the program of playwright-core, which installs them with apt. An engine that fails does not stop
-  # the next one, and the result names each engine that failed. Each engine checks and builds the
-  # web UI again before its flows, and the flows took about 35 minutes in each of Firefox and WebKit
-  # on a loaded machine: the job is given 90 minutes.
-  browsers:
-    name: browser flows in three engines (${{ matrix.system }})
-    needs: plan
-    if: contains(fromJSON(needs.plan.outputs.lanes), 'browsers')
+  week:
+    name: week (${{ matrix.cell.name }})
+    if: inputs.cells != '[]'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { system: linux-x86_64, runner: ubuntu-24.04 }
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+        cell: ${{ fromJSON(inputs.cells) }}
+    runs-on: windows-2025
+    timeout-minutes: 180
     steps:
-      - name: Check out the branch of the run
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ env.NODE }}
-      - name: Install the Rust toolchain that rust-toolchain.toml names, for the mock of the API
-        run: rustup toolchain install
-      - name: Install just
-        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
-        with:
-          tool: just@1.59.0
-      - name: The three engines
-        env:
-          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/browsers
+      - name: Build
         run: |
-          just ui-browsers chromium
-          just ui-browsers firefox
-          just ui-browsers webkit
-      # No recipe installs libraries of the system, so this step runs the program of playwright-core
-      # that `just ui-browsers` installed, which asks apt for them through sudo.
-      - name: The libraries of the system that Firefox and WebKit need
-        working-directory: ui
-        run: node node_modules/playwright-core/cli.js install-deps firefox webkit
-      - name: The flows in each engine
+          rustup toolchain install
+          cargo test --release --no-run -p hive --test soak
+      - name: The week
         env:
-          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/browsers
-          SYSTEM: ${{ matrix.system }}
-          NIGHT: ${{ needs.plan.outputs.night }}
-        run: node tools/nightly/browsers.mjs run --system "$SYSTEM" --night "$NIGHT"
-      - name: Keep the result
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: nightly-browsers-${{ matrix.system }}
-          path: nightly-out/
-          if-no-files-found: warn
-          retention-days: 30
-
-  # The page of the coverage ledger, docs/testing/ledger.md, against what its generator writes from
-  # the sources of the branch, and every thing of it by a test or a written reason. A pull request
-  # holds the second alone, since the page lists every skipped test and almost every change would
-  # have to write it. The page is written the same on every system, so it is read on one.
-  ledger:
-    name: the coverage ledger (${{ matrix.system }})
-    needs: plan
-    if: contains(fromJSON(needs.plan.outputs.lanes), 'ledger')
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { system: linux-x86_64, runner: ubuntu-24.04 }
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 10
-    steps:
-      - name: Check out the branch of the run
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ env.NODE }}
-      - name: The page of the ledger against what its generator writes
-        env:
-          SYSTEM: ${{ matrix.system }}
-          NIGHT: ${{ needs.plan.outputs.night }}
-        run: node tools/nightly/lane.mjs ledger --system "$SYSTEM" --night "$NIGHT"
-      - name: Keep the result
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: nightly-ledger-${{ matrix.system }}
-          path: nightly-out/
-          if-no-files-found: warn
-          retention-days: 30
-
-  # Takes in every result, adds the night to the history of the nights, and keeps one ticket for
-  # each lane that fails. Only a run on the schedule on the main branch writes the history and the
-  # tickets; any other run writes what it would do to its summary.
-  record:
-    name: record of the night
-    needs: [plan, measure, tests, fuzz, mutants, schema, browsers, ledger]
-    if: ${{ !cancelled() && needs.plan.result == 'success' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: write
-      issues: write
-    steps:
-      - name: Check out the branch of the run
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ env.NODE }}
-      - name: Take the results of the lanes
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: nightly-*
-          path: nightly-in
-      # A night whose lanes kept nothing is still recorded: each of its lanes failed or did not run.
-      - name: Keep the history and the tickets
-        if: ${{ !cancelled() }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          NIGHT: ${{ needs.plan.outputs.night }}
-          EVENT: ${{ github.event_name }}
-          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          COMMIT: ${{ github.sha }}
-          LANES: ${{ needs.plan.outputs.lanes }}
-          JOBS: ${{ toJSON(needs) }}
-          ACT: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
+          MINUTES: ${{ matrix.cell.minutes }}
+          SWITCHES: ${{ matrix.cell.env }}
         run: |
-          mkdir -p nightly-in
-          node tools/nightly/record.mjs nightly-in --night "$NIGHT" --event "$EVENT" --run "$RUN" --commit "$COMMIT" --lanes "$LANES" --jobs "$JOBS" --act "$ACT"
+          mkdir -p nightly-out
+          for s in $SWITCHES; do export "${s?}"; done
+          export HIVE_PROBE_LOG="$(cygpath -m "$PWD")/nightly-out/probe.log" HIVE_SOAK_SCALE=81
+          echo "switches $SWITCHES" | tee nightly-out/cell.txt
+          MSYS2_ARG_CONV_EXCL='*' typeperf -si 10 -f CSV -o nightly-out/system.csv -y '\Memory\Available MBytes' '\Memory\Modified Page List Bytes' '\Memory\Cache Bytes' '\PhysicalDisk(_Total)\Avg. Disk sec/Write' '\PhysicalDisk(_Total)\Avg. Disk sec/Read' '\PhysicalDisk(_Total)\Disk Write Bytes/sec' '\PhysicalDisk(_Total)\Disk Read Bytes/sec' '\PhysicalDisk(_Total)\Disk Writes/sec' '\PhysicalDisk(_Total)\Disk Reads/sec' '\PhysicalDisk(_Total)\Current Disk Queue Length' '\Processor(_Total)\% Processor Time' '\Process(hive)\% Processor Time' '\Process(hive)\Working Set' '\Process(hive)\Private Bytes' > nightly-out/typeperf.txt 2>&1 &
+          timeout "${MINUTES}m" cargo test --release -p hive --test soak -- --ignored --exact --nocapture a_busy_week_through_a_real_daemon_stays_level 2>&1 | tee nightly-out/week.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: hold-week-${{ matrix.cell.name }}
+          path: nightly-out/
+          retention-days: 30

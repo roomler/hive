@@ -6,6 +6,7 @@
 pub mod blobs;
 pub mod contract;
 pub mod ingest;
+pub mod probe;
 pub mod log;
 pub mod projections;
 pub mod queue;

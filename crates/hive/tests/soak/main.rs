@@ -1069,7 +1069,14 @@ fn play(daemon: &impl Under, week: Week, steps: u32, print: &mut dyn FnMut(&Meas
                     let mut posted = Posted::default();
                     for hook in hooks {
                         let stamp = stamp_of(&hook);
+                        if waits::spools() {
+                            let spooled = spool::keep(&home, HARNESS, &stamp, hook.input.as_bytes(), &spool::BOUND);
+                            assert!(matches!(spooled, Ok(spool::Kept::File(_))), "{spooled:?}");
+                            posted.kept += 1;
+                            continue;
+                        }
                         let (status, took) = kept.post(&hook.input, &stamp, &home);
+                        waits::note(took);
                         posted.longest = posted.longest.max(took);
                         match status {
                             200 => {}
@@ -1121,7 +1128,9 @@ fn play(daemon: &impl Under, week: Week, steps: u32, print: &mut dyn FnMut(&Meas
     let mut measuring = Duration::ZERO;
     let whole = Span::within(WEEK_MOST);
     let (mut today, mut posted_today) = (Span::within(WEEK_MOST), 0usize);
+    waits::say(&home);
     for step in 0..steps {
+        waits::step(step);
         let earlier: Duration = played.posted.iter().map(|(_, took)| *took).sum();
         played.seen.look(&home, step, earlier + today.took());
         let mut each: Vec<Vec<week::Hook>> = (0..CONNECTIONS).map(|_| Vec::new()).collect();
@@ -2657,4 +2666,101 @@ fn the_sessions_that_stand_are_read_over_every_page_and_the_pages_are_bounded() 
         endless.taken.lock().expect("the sessions").pages,
         ids.len() + 1
     );
+}
+
+/// What the hooks waited, a line a minute, and a posting at slow rates from a step on: a probe.
+mod waits {
+    #![allow(clippy::all, clippy::pedantic, clippy::disallowed_methods, clippy::disallowed_types, missing_docs)]
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+    static TOOK: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    static BEGAN: Mutex<Option<Instant>> = Mutex::new(None);
+    static STEP: AtomicU64 = AtomicU64::new(0);
+    /// The hooks that the spool still gets.
+    static SPOOL: AtomicI64 = AtomicI64::new(-1);
+    /// From when on, in seconds after the slow posting began, and at how many hooks a second.
+    const RATES: [(u64, u64); 3] = [(0, 10), (1_200, 50), (1_680, 10)];
+    /// The hooks that go into the spool at the last change of the rate.
+    const SPOOLED: i64 = 5_000;
+    fn switch(name: &str) -> Option<u64> {
+        std::env::var(name).ok()?.trim().parse().ok()
+    }
+    /// The seconds since the slow posting began, faster by a factor where a try asks for it.
+    fn since() -> Option<u64> {
+        let began = (*BEGAN.lock().unwrap())?;
+        Some(began.elapsed().as_secs() * switch("HIVE_PROBE_PACE_FACTOR").unwrap_or(1))
+    }
+    /// The hooks a second now, 0 where the posting is as fast as it goes.
+    fn rate() -> u64 {
+        let Some(since) = since() else { return 0 };
+        if switch("HIVE_PROBE_PLAN") == Some(2) {
+            return if since < 2_880 { 50 } else { 10 };
+        }
+        if switch("HIVE_PROBE_PLAN") == Some(3) {
+            return 10;
+        }
+        RATES.iter().rev().find(|(from, _)| *from <= since).map_or(0, |(_, rate)| *rate)
+    }
+    /// Whether the next hook goes into the spool, as where the daemon is down.
+    pub fn spools() -> bool {
+        // Plan 3 is a spool of 3,000 hooks every six minutes, beside 10 hooks a second.
+        if switch("HIVE_PROBE_PLAN") == Some(3) {
+            static ROUND: AtomicU64 = AtomicU64::new(0);
+            let round = since().unwrap_or(0) / 360;
+            if round > 0 && ROUND.fetch_max(round, Ordering::SeqCst) < round {
+                SPOOL.store(3_000, Ordering::SeqCst);
+            }
+            return round > 0 && SPOOL.load(Ordering::SeqCst) > 0 && SPOOL.fetch_sub(1, Ordering::SeqCst) > 0;
+        }
+        let due = switch("HIVE_PROBE_PLAN") != Some(2) && since().is_some_and(|since| since >= RATES[2].0);
+        if !due {
+            return false;
+        }
+        let _ = SPOOL.compare_exchange(-1, SPOOLED, Ordering::SeqCst, Ordering::SeqCst);
+        SPOOL.load(Ordering::SeqCst) > 0 && SPOOL.fetch_sub(1, Ordering::SeqCst) > 0
+    }
+    /// Keeps a wait, and where the posting is slow holds the connection for its part of the rate.
+    pub fn note(took: Duration) {
+        TOOK.lock().unwrap().push(took.as_millis() as u32);
+        let rate = rate();
+        if rate > 0 {
+            let each = Duration::from_millis(1_000 * super::CONNECTIONS as u64 / rate);
+            std::thread::sleep(each.saturating_sub(took));
+        }
+    }
+    pub fn step(step: u32) {
+        STEP.store(u64::from(step), Ordering::Relaxed);
+        if switch("HIVE_PROBE_PACE_FROM").is_some_and(|from| u64::from(step) >= from) {
+            BEGAN.lock().unwrap().get_or_insert_with(Instant::now);
+        }
+    }
+    pub fn say(home: &Path) {
+        static ONCE: AtomicBool = AtomicBool::new(false);
+        if switch("HIVE_PROBE_WAITS") != Some(1) || ONCE.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let home: PathBuf = home.to_path_buf();
+        std::thread::spawn(move || {
+            let mut minute = 0;
+            loop {
+                // Up to the next minute of the wall, by which the daemon changes its way too.
+                let wall = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+                let ended = wall().as_secs() / 60;
+                std::thread::sleep(Duration::from_secs((ended + 1) * 60).saturating_sub(wall()));
+                minute += 1;
+                let mut took = std::mem::take(&mut *TOOK.lock().unwrap());
+                took.sort_unstable();
+                let at = |part: f64| took.get(((took.len().max(1) - 1) as f64 * part) as usize).copied().unwrap_or(0);
+                let over = |ms: u32| took.iter().filter(|took| **took > ms).count();
+                let left = (SPOOL.load(Ordering::SeqCst) >= 0)
+                    .then(|| super::spool::waiting(&home).map_or(-1, |hooks| hooks.len() as i64));
+                println!(
+                    "WAITS wall={ended} minute={minute} step={} rate={} n={} p50={} p99={} p999={} max={} over1s={} over5s={} spool={left:?}",
+                    STEP.load(Ordering::Relaxed), rate(), took.len(), at(0.5), at(0.99), at(0.999), at(1.0), over(1_000), over(5_000)
+                );
+            }
+        });
+    }
 }

@@ -212,7 +212,7 @@ impl Log {
         D: FnOnce(Result<R, StoreError>) + Send + 'static,
     {
         match self.queue.try_send(Command::Job(boxed(job, done), durable)) {
-            Ok(()) => Ok(()),
+            Ok(()) => { crate::probe::value("queue", crate::probe::QUEUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed).max(0) as u64 + 1); Ok(()) }
             Err(TrySendError::Full(_)) => Err(Refused::Full),
             Err(TrySendError::Disconnected(_)) => Err(Refused::Stopped),
         }
@@ -295,6 +295,7 @@ fn work(mut store: SqliteStore, queue: &Receiver<Command>) -> SqliteStore {
             Ok(command) => command,
             Err(TryRecvError::Empty) => {
                 store.sync_behind(true);
+                let _idle = crate::probe::doing("w.idle", "");
                 match queue.recv() {
                     Ok(command) => command,
                     Err(_) => break,
@@ -346,7 +347,11 @@ fn gather(first: Command, queue: &Receiver<Command>) -> (Vec<Job>, Durability, b
 /// run, and the group is rolled back.
 fn run_group(store: &mut SqliteStore, jobs: Vec<Job>, durability: Durability) {
     let mut answers: Vec<Finish> = Vec::with_capacity(jobs.len());
-    let mut failed = store.begin_group(durability).err();
+    crate::probe::QUEUED.fetch_sub(jobs.len() as i64, std::sync::atomic::Ordering::Relaxed);
+    crate::probe::value("jobs", jobs.len() as u64);
+    let group = crate::probe::doing("w.group", "");
+    let mut failed = { let _b = crate::probe::doing("w.begin", ""); store.begin_group(durability).err() };
+    let group_began = std::time::Instant::now();
     for job in jobs {
         if failed.is_none()
             && let Err(error) = store.mark_job()
@@ -376,7 +381,7 @@ fn run_group(store: &mut SqliteStore, jobs: Vec<Job>, durability: Durability) {
         }
     }
     let ended = match failed {
-        None => store.commit_group(),
+        None => { let _c = crate::probe::doing("w.commit", if durability == Durability::Synced { "synced" } else { "written" }); store.commit_group() }
         Some(error) => {
             store.rollback_group();
             Err(error)
@@ -399,6 +404,9 @@ fn run_group(store: &mut SqliteStore, jobs: Vec<Job>, durability: Durability) {
         }
     }
     reached!(Answered);
+    drop(group);
+    crate::probe::layer::group_ended(group_began);
+    let _after = crate::probe::doing("w.after", "");
     // Once its callers are answered: the journal, which the checkpointer copies beside the writer.
     store.after_group();
 }

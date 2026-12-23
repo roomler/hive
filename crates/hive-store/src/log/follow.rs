@@ -938,6 +938,7 @@ impl Followers {
         net: Option<&dyn FoldedRead>,
         back: &mut Vec<RunId>,
     ) -> Result<Option<Position>, StoreError> {
+        let _r = crate::probe::rebuilding("hub", "all of them");
         let at = self.pass_every(reader)?;
         if let Some(folded) = net
             && !self.parted.is_empty()
@@ -1104,6 +1105,7 @@ impl Followers {
             }
             if again {
                 if !kept.replace(event) {
+                    crate::probe::again(kept.name(), event.text.get());
                     alone.insert(index);
                 }
             } else if kept.reads().takes(event) {
@@ -1124,6 +1126,7 @@ impl Followers {
             kept.reset();
             return Ok(());
         };
+        let _r = crate::probe::rebuilding("hub", kept.name());
         'pass: for _ in 0..MOST_PASSES {
             kept.reset();
             let mut taken = BTreeSet::new();

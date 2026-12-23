@@ -111,6 +111,7 @@ fn rebuild_in(
     reader: &dyn Reader,
     size: NonZeroUsize,
 ) -> Result<Option<Position>, StoreError> {
+    let _r = crate::probe::rebuilding("one", projection.name());
     'pass: for _ in 0..MOST_PASSES {
         projection.reset();
         let mut taken = BTreeSet::new();
@@ -182,6 +183,7 @@ fn catch_up_in(
         for event in page.entries.iter().filter_map(Entry::event) {
             if event.again {
                 if !projection.replace(event) {
+                    crate::probe::again(projection.name(), event.text.get());
                     return rebuild_in(projection, reader, size);
                 }
             } else if projection.reads().takes(event) {

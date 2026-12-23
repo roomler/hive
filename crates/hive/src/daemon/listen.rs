@@ -2734,7 +2734,10 @@ pub(super) async fn tick_of_the_ends(hub: &Arc<Mutex<Hub<SqliteStore>>>) -> Dura
     // The watch of the harnesses and the forget of the takes count the ticks, and run on a
     // tick of a minute at the soonest, while the ticks that fold come back to back
     // (`hub/fold.rs`, The tick).
-    let counts = on_the_hub(hub, Hub::tick).await.unwrap_or(true);
+    let _tick = hive_store::probe::doing("tick", "");
+    let counts = on_the_hub(hub, |hub: &mut Hub<SqliteStore>| { hub.probe_counts("begin"); hub.tick() }).await.unwrap_or(true);
+    hive_store::probe::value("tick.counts", u64::from(counts));
+    hive_store::probe::line(&format!("TICK begins counts={counts}"));
     // A fold that failed, or a rebuild by a new price table that failed, is asked for again,
     // apart (the module doc, The serving).
     if let Some(Some(rebuild)) = on_the_hub(hub, |hub| hub.refold()).await {
@@ -2760,22 +2763,33 @@ pub(super) async fn tick_of_the_ends(hub: &Arc<Mutex<Hub<SqliteStore>>>) -> Dura
     // hub, and the job of each step's rows is waited for outside the lock of the hub, behind
     // the jobs of the hooks handed before it, before the next step (`hub/fold.rs`). Whether
     // another step follows is read once the job is kept, as the job may leave rows to it.
+    let mut steps = 0u32;
+    let folds = std::time::Instant::now();
     while let Some(waiting) = on_the_hub(hub, Hub::fold_ended).await {
+        steps += 1;
+        hub_probe(hub).await;
         if let Some(waiting) = waiting {
+            let _f = hive_store::probe::doing("f.wait", "");
             let _ = waiting.kept().await;
         }
         if on_the_hub(hub, |hub| hub.folds_more()).await != Some(true) {
             break;
         }
     }
+    hive_store::probe::line(&format!("TICK folded {steps} steps in {:.1}s, forgets={counts}", folds.elapsed().as_secs_f64()));
     if counts {
         write_late_apart(hub).await;
+        let _f = hive_store::probe::doing("tick.forget", "");
         forget_apart(hub).await;
     }
     // A tick that folded a group comes again after `AGAIN_MS`, and one that folded none after a
     // minute, so that what stands unfolded past the hold is what the hooks ended in a tick and that
     // wait (`hub/fold.rs`, The tick).
     on_the_hub(hub, Hub::ticked).await.unwrap_or(CLOSE_EVERY)
+}
+
+async fn hub_probe(hub: &Arc<Mutex<Hub<SqliteStore>>>) {
+    let _ = on_the_hub(hub, |hub: &mut Hub<SqliteStore>| hub.probe_counts("step")).await;
 }
 
 /// The write of the count of the asks that no rule answered, on the tick of the ends and off the lock
@@ -3250,7 +3264,9 @@ where
 {
     let hub = Arc::clone(hub);
     tokio::task::spawn_blocking(move || {
-        call(&mut hub.lock().unwrap_or_else(PoisonError::into_inner))
+        let mut held = { let _l = hive_store::probe::doing("hub.wait", ""); hub.lock().unwrap_or_else(PoisonError::into_inner) };
+        let _h = hive_store::probe::doing("hub", &hive_store::probe::short(core::any::type_name_of_val(&call)));
+        call(&mut held)
     })
     .await
     .ok()

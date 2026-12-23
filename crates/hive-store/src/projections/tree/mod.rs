@@ -454,6 +454,11 @@ impl Tree {
 
     /// The runs, newest first: by the time of their start and then by id, both descending. No
     /// absorbed run is among them.
+    pub fn probe(&self) -> [(&'static str, usize); 4] {
+        [("runs", self.runs.len()), ("agents", self.agents.len()), ("sessions", self.sessions.len()), ("ended", self.session_ends.len())]
+    }
+
+    #[allow(missing_docs)]
     pub fn runs(&self) -> Vec<&Run> {
         let mut runs: Vec<&Run> = self.shown.values().collect();
         runs.sort_by_key(|run| core::cmp::Reverse((run.started_at, run.id)));

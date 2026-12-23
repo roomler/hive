@@ -446,6 +446,7 @@ impl SqliteStore {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        crate::probe::layer::install();
         let mut connection = Connection::open_with_flags(&file, flags).map_err(failed)?;
         // rusqlite waits five seconds for a lock by default, which would be a wait for real time:
         // the writer takes again at once a lock that another connection holds for a moment
@@ -742,6 +743,7 @@ impl SqliteStore {
                 "a group begins only where no group and no transaction is open",
             ));
         }
+        crate::probe::layer::group_begins(&self.connection);
         let syncs = self.set_level(durability)?;
         self.connection
             .execute_batch("BEGIN IMMEDIATE")
@@ -906,6 +908,7 @@ impl SqliteStore {
     /// fails the group, which is done.
     pub(crate) fn after_group(&mut self) {
         if self.group.is_none() && self.connection.is_autocommit() {
+            crate::probe::pages("p", &self.connection);
             let syncer = &mut self.syncer;
             (self.checkpoints).after_group(&self.connection, || syncer.behind(true));
         }
@@ -1042,8 +1045,14 @@ fn set_up(connection: &Connection, file: &Path, synced: bool) -> Result<(), Open
         ))
         .map_err(failed)?;
     connection
-        .execute_batch(&format!("PRAGMA cache_size = -{CACHE_KIB};"))
+        .execute_batch(&format!("PRAGMA cache_size = -{};", crate::probe::switch("HIVE_PROBE_CACHE_KIB").unwrap_or(CACHE_KIB as u64)))
         .map_err(failed)?;
+    if let Some(mib) = crate::probe::switch("HIVE_PROBE_MMAP_MIB") {
+        let kept: i64 = connection
+            .query_row(&format!("PRAGMA mmap_size = {}", mib << 20), [], |row| row.get(0))
+            .map_err(failed)?;
+        crate::probe::line(&format!("MMAP {kept}"));
+    }
     flushed(connection).map_err(failed)?;
     Ok(())
 }
@@ -1571,6 +1580,12 @@ fn reading(file: &Path) -> Result<Connection, StoreError> {
     connection
         .busy_timeout(Duration::ZERO)
         .map_err(StoreError::new)?;
+    // The readers take the same switches as the writer: a read that waits under the lock of the hub holds the hooks too.
+    if let Some(mib) = crate::probe::switch("HIVE_PROBE_MMAP_MIB") {
+        let _: i64 = connection
+            .query_row(&format!("PRAGMA mmap_size = {}", mib << 20), [], |row| row.get(0))
+            .map_err(StoreError::new)?;
+    }
     Ok(connection)
 }
 
