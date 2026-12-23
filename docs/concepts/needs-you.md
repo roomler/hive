@@ -91,7 +91,7 @@ A definition file lies where an agent can write it, and an agent writes the reco
 
 The API has its words already. It gives the declared rules with what differs from those that were confirmed last, and at each that waits for the next confirmation since it was confirmed why it does (`inbox.rules.declared`), and takes the confirmation of them as a whole by the hash of what it gave (`inbox.rules.confirm`), from the person alone. The hash is of what the rules say and not of the bytes of their files, so a comment that changed asks for nothing. Where a file changed since the person read, nothing is confirmed.
 
-On the command line `hive steer rules` shows them, and `hive steer rules --confirm` confirms them. In the terminal UI the key `r` opens them in the same words, and confirms them once they were read to their end ([Cockpit](cockpit.md)):
+The person reads and confirms them in one of three places: at the foot of Needs you in the web UI, with the key `r` in the terminal UI (both in [Cockpit](cockpit.md)), or on the command line, where `hive steer rules` shows them and `hive steer rules --confirm` confirms them. All three say the same words:
 
 - **What is confirmed is what was shown.** The command makes the hash itself, of what it shows. Where the daemon gives another one, writes the rules in another version of their form, or says anything that this build does not know, nothing is sent, and the command says so.
 - **It says where a rule answers now.** A rule is in force as it was confirmed only where it answers in every project in which it holds. Where one of these is new, changed or stopped, the rule says in which projects it answers and in which not yet, and the project says so too. One that holds everywhere names only those in which it does not.

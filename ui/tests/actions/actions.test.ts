@@ -513,6 +513,7 @@ test("the actions stand beside each session of Needs you and each agent with a l
   assert.deepEqual(own.map(({ name, panel, place }) => [name, panel, place]), [
     ["actions/needs", "needs", "row"],
     ["actions/needs-became", "needs", "foot"],
+    ["actions/rules", "needs", "foot"],
     ["actions/runs", "runs", "agent"],
     ["actions/runs-became", "runs", "foot"],
   ]);

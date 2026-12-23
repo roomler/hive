@@ -791,11 +791,9 @@ fn a_sign_in_the_name_of_a_file_that_does_not_load_is_said() {
     assert!(rest.contains("\n| /srv/a\\u{202e}b.toml\n"), "{text}");
 }
 
-/// The confirmation names it for a project that went and beside one that stays, and it is one folder.
-#[test]
-fn a_folder_that_was_confirmed_twice_is_named_once() {
-    let till = "/srv/work/acme/till";
-    let item = with(|item| {
+/// The rules where the confirmation names the folder `till` for a project that went and beside one that stays.
+fn confirmed_twice(till: &str) -> Value {
+    with(|item| {
         let mut was = item["projects"][2]["says"].clone();
         was["others"] =
             json!([{"folder": till, "repository": null, "project": OTHER, "path": "till"}]);
@@ -808,7 +806,13 @@ fn a_folder_that_was_confirmed_twice_is_named_once() {
             json!([{"node": null, "folder": till, "stands": true, "repository": null}]);
         was["others"] = json!([]);
         item["gone_projects"] = json!([{"was": was, "claimed_by": null, "not_loaded": null}]);
-    });
+    })
+}
+
+#[test]
+fn a_folder_that_was_confirmed_twice_is_named_once() {
+    let till = "/srv/work/acme/till";
+    let item = confirmed_twice(till);
     let shown = text(&item);
     let (_, falls) = shown.split_once(yes::FALLS).expect("the folders");
     let named = falls
@@ -1013,4 +1017,304 @@ fn a_project_without_a_folder_that_stands_is_not_said_to_be_answered() {
     let (_, rule) = shown.split_once("\nRule 2\n").expect("the rule");
     let (rule, _) = rule.split_once("\n\n").expect("its end");
     assert!(!rule.contains("that has a folder here"), "{rule}");
+}
+
+/// An answer of the snapshot: its name, the answer, and what a yes does to it in figures, where a model
+/// says it that knows nothing of the lines.
+type Told = (String, Value, Option<Value>);
+
+/// The answers of the snapshot: between them every sentence of the module, but those of a kind that a
+/// later revision adds, and every two effects of a yes that meet.
+fn told() -> Vec<Told> {
+    let lapse = |lapse: Value| {
+        with(|item| {
+            item["rules"][0]["in_force"] = json!(false);
+            item["rules"][0]["lapsed"] = lapse;
+        })
+    };
+    let refused = |refused: Value| {
+        let mut item = answer();
+        item["refused"] = refused;
+        item["declared"] = Value::Null;
+        item["projects"] = json!([]);
+        item["rules"] = json!([]);
+        item
+    };
+    let first = with(|item| {
+        item["confirmed"] = Value::Null;
+        for n in 0..3 {
+            item["projects"][n]["new"] = json!(true);
+            item["rules"][n]["new"] = json!(true);
+            item["rules"][n]["in_force"] = json!(n == 2);
+        }
+        item["rules"][0]["says"]["does"]["also"] = json!([]);
+        item["rules"][0]["says"]["does"]["patterns"] = json!([]);
+        item["rules"][1]["says"]["does"]["kinds"] = json!([]);
+        item["rules"][2]["says"]["does"]["consequences"] = json!([]);
+        item["rules"][2]["says"]["holds_in"] = json!({"kind": "everywhere"});
+    });
+    let changed = with(|item| {
+        let mut before = rules()[2].clone();
+        before["does"] = json!({"kind": "ask", "classes": [], "patterns": [], "consequences": []});
+        before["file"] = json!("/srv/a\u{202e}b/inbox.toml");
+        item["rules"][2]["was"] = before;
+        item["rules"][1]["moved"] = json!(true);
+        item["rules"][1]["was"] = rules()[0].clone();
+        item["rules"][1]["in_force"] = json!(false);
+        item["rules"][0]["says"]["holds_in"]["projects"] = json!([]);
+        item["rules"][0]["says"]["does"]["patterns"] = json!(["rm  -rf ", "r\u{f4}le\u{a0}*"]);
+        let mut calls = rules()[2].clone();
+        calls["does"]["consequences"] = json!(["publishes", "merges", "deletes"]);
+        calls["does"]["patterns"] = json!([]);
+        let mut every = calls.clone();
+        every["does"]["consequences"] = json!([]);
+        item["gone"] = json!([calls, every, rules()[0]]);
+        let mut stood = item["projects"][2]["says"].clone();
+        stood["path"] = json!("clients/shop");
+        item["projects"][2]["was"] = stood;
+        item["projects"][2]["not_loaded"] = json!("/srv/work/shop");
+        item["projects"][1]["new"] = json!(true);
+        item["projects"][1]["claimed_by"] = json!("/srv/work/b/.hive/project.toml");
+        let mut went = projects()[1].clone();
+        went["project"] = json!(OTHER);
+        item["gone_projects"] =
+            json!([{"was": went, "claimed_by": "/srv/c.toml", "not_loaded": "/srv/work/acme"}]);
+    });
+    let signed = with(|item| {
+        item["projects"][1]["says"]["path"] = json!("clients/r\u{f4}le");
+        item["projects"][1]["hidden_signs"] = json!(true);
+        item["projects"][1]["new"] = json!(true);
+    });
+    let claimed = with(|item| item["projects"][1]["claimed_by"] = json!("/srv/c.toml"));
+    // What the page and the terminal have to write alike, though each finds it by its own tables.
+    let hostile = with(|item| {
+        item["rules"][0]["says"]["does"]["patterns"] = json!([
+            "\u{301}a",
+            "\u{ff9e}",
+            "\u{ff76}\u{ff9e}",
+            "a\u{301}\u{301}",
+            " \u{301}",
+            "\u{1f44b}\u{1f3fd}",
+            "a\u{1f3fd}",
+            "\u{1f3fd}",
+            "\u{1f697}\u{1f3fd}",
+            "\u{1f468}\u{200d}\u{1f469}",
+            "\u{2764}\u{fe0f}",
+            "1\u{fe0f}\u{20e3}",
+            "\u{1f1e7}\u{1f1ec}",
+            "\u{1161}\u{11a8}",
+            "\u{1100}\u{1161}",
+            "\u{915}\u{94d}\u{937}\u{93f}",
+            "\u{93f}",
+            "\u{e33}",
+            "\u{202e}\u{301}",
+            "\u{e000}\u{301}",
+            "\u{378}",
+            "\u{ff21}\u{754c}",
+            "\u{644}\u{627}",
+            "\u{2028}",
+            "a\u{85}b",
+            "\u{ad}",
+            "\u{3000}",
+            "\\u{41}",
+            "| x",
+        ]);
+    });
+    let mut version = answer();
+    version["version"] = json!(SpelledRules::VERSION + 1);
+    let mut hash = answer();
+    hash["declared"] = json!(format!("sha256:{}", "1".repeat(64)));
+    let mut later = answer();
+    later["rules"][0]["says"]["until"] = json!("2031-01-01");
+    let named = [
+        ("as confirmed", answer()),
+        ("the first time", first),
+        ("changed", changed),
+        ("a sign that the daemon alone knows", signed),
+        ("a claim on the project above", claimed),
+        ("taken out for a while", lapse(json!({"kind": "taken_out"}))),
+        ("other words", lapse(json!({"kind": "changed"}))),
+        (
+            "a project left",
+            lapse(json!({"kind": "project_left", "project": OTHER, "path": "clients/old"})),
+        ),
+        (
+            "an asking rule went",
+            lapse(json!({"kind": "asking_rule_went", "rule": "careful"})),
+        ),
+        (
+            "stopped",
+            with(|item| {
+                item["rules"][0]["in_force"] = json!(false);
+                item["rules"][2]["in_force"] = json!(false);
+                item["rules"][1]["says"]["does"]["kinds"][0] = json!("r\u{f4}le");
+                item["rules"][1]["hidden_signs"] = json!(true);
+            }),
+        ),
+        (
+            "too long",
+            refused(json!({"kind": "too_long", "bytes": 70_000, "file": "/srv/hive/inbox.toml"})),
+        ),
+        ("not passed", refused(json!({"kind": "not_passed"}))),
+        (
+            "unread",
+            refused(json!({"kind": "unread", "files": ["/srv/a.toml", "/srv/b.toml"]})),
+        ),
+        ("none", with(|item| item["rules"] = json!([]))),
+        ("another version", version),
+        ("another hash", hash),
+        (
+            "a project that the list lacks",
+            with(|item| {
+                let named = &mut item["rules"][0]["says"]["holds_in"]["projects"];
+                named.as_array_mut().expect("projects").push(json!(OTHER));
+            }),
+        ),
+        (
+            "a folder with two projects",
+            with(|item| {
+                item["projects"][2]["says"]["folders"] = projects()[1]["folders"].clone();
+            }),
+        ),
+        (
+            "a project twice",
+            with(|item| item["projects"][2]["says"]["project"] = json!(ACME)),
+        ),
+        (
+            "projects in another order",
+            with(|item| {
+                item["projects"]
+                    .as_array_mut()
+                    .expect("projects")
+                    .swap(0, 1)
+            }),
+        ),
+        (
+            "a project under none",
+            with(|item| item["projects"][2]["says"]["parent"] = Value::Null),
+        ),
+        (
+            "names in another order",
+            with(|item| item["rules"][0]["says"]["names"] = json!(["clients/new", "clients/acme"])),
+        ),
+        ("a folder confirmed twice", confirmed_twice("/srv/till")),
+        (
+            "projects of a rule in another order",
+            with(|item| item["rules"][0]["says"]["holds_in"]["projects"] = json!([SHOP, ACME])),
+        ),
+        (
+            // The units of UTF-16 have the two the other way round.
+            "paths in the order of their characters",
+            with(|item| {
+                for (id, path) in [
+                    (OTHER, "\u{ff5e}"),
+                    ("019af463-8f9b-700a-8203-040506070809", "\u{1f600}"),
+                ] {
+                    let mut one = item["projects"][0].clone();
+                    one["says"]["project"] = json!(id);
+                    one["says"]["path"] = json!(path);
+                    one["new"] = json!(true);
+                    item["projects"].as_array_mut().expect("projects").push(one);
+                }
+            }),
+        ),
+        (
+            "folders in another order",
+            with(|item| {
+                let folders = &mut item["projects"][1]["says"]["folders"];
+                folders.as_array_mut().expect("folders").swap(0, 1);
+            }),
+        ),
+        (
+            "a project beside itself",
+            with(|item| {
+                let folder = item["projects"][2]["says"]["folders"][0]["folder"].clone();
+                item["projects"][2]["says"]["others"][0]["folder"] = folder;
+            }),
+        ),
+        ("hostile texts", hostile),
+        ("a later member", later),
+    ];
+    let mut told: Vec<Told> = (named.into_iter())
+        .map(|(name, item)| (name.to_owned(), item, None))
+        .collect();
+    for (name, item, yes) in model::shared() {
+        told.push((name, item, Some(yes)));
+    }
+    // Of the drawn answers with several folders each one that brings a sentence that none before it has.
+    let sentences = |item: &Value| -> BTreeSet<String> {
+        let says = |line| match line {
+            Line::Says(words) => Some(words.replace(|one: char| one.is_ascii_digit(), "#")),
+            Line::Gap | Line::Words(_) => None,
+        };
+        read(item).lines.into_iter().filter_map(says).collect()
+    };
+    let mut said: BTreeSet<String> = told.iter().flat_map(|one| sentences(&one.1)).collect();
+    for n in 0..400 {
+        let item = drawn::nth(n);
+        let more = sentences(&item);
+        if !more.is_subset(&said) {
+            said.extend(more);
+            told.push((format!("drawn {n}"), item, None));
+        }
+    }
+    told
+}
+
+/// The snapshot, which the tests of the web UI read as well (`ui/tests/actions/rules.test.ts`).
+const TOLD: &str = "../../ui/tests/actions/rules.json";
+
+/// `value` on one line, in ASCII alone, so that no sign of it hides in the file.
+fn ascii(value: &Value) -> String {
+    let mut line = String::new();
+    for character in value.to_string().chars() {
+        if character.is_ascii() {
+            line.push(character);
+        } else {
+            for unit in character.encode_utf16(&mut [0; 2]) {
+                line.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    line
+}
+
+/// What the module says of each answer is what the snapshot holds: the page and the terminal say the
+/// same. `HIVE_SNAPSHOT=write` writes it again.
+#[test]
+fn the_lines_are_those_that_the_web_ui_says() {
+    let told: Vec<String> = (told().into_iter())
+        .map(|(name, item, yes)| {
+            let shown = read(&item);
+            let lines: Vec<String> = (shown.lines.into_iter())
+                .map(|line| match line {
+                    Line::Gap => Value::Null,
+                    Line::Says(words) => json!({"says": words}),
+                    Line::Words(words) => json!({"words": words}),
+                })
+                .map(|line| ascii(&line))
+                .collect();
+            let why = shown.command.err().map(Unsent::sentence);
+            format!(
+                "{{\"name\":{},\"why\":{},\"yes\":{},\n\"item\":{},\n\"lines\":[\n{}\n]}}",
+                ascii(&json!(name)),
+                ascii(&json!(why)),
+                ascii(&json!(yes)),
+                ascii(&item),
+                lines.join(",\n")
+            )
+        })
+        .collect();
+    let drawn = format!("[\n{}\n]\n", told.join(",\n"));
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(TOLD);
+    if std::env::var("HIVE_SNAPSHOT").as_deref() == Ok("write") {
+        std::fs::write(&path, drawn).expect("the snapshot is written");
+        return;
+    }
+    let held = std::fs::read_to_string(&path).expect("the snapshot is there");
+    assert_eq!(
+        drawn,
+        held.replace("\r\n", "\n"),
+        "HIVE_SNAPSHOT=write writes it again"
+    );
 }

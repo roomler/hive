@@ -941,3 +941,50 @@ fn what_a_yes_does_is_what_the_model_says() {
         "the lines and the model differ"
     );
 }
+
+/// Drawn answers for the test of the web UI, each with its name and with what a yes does by this model:
+/// how many rules begin to answer, how many answer in more places, of how many what they ask ends or
+/// changes, whether the order does, whether a rule that answers already may answer more by these two,
+/// how many folders a yes takes out of what was confirmed, and whether anything changes. Between them they
+/// hold every effect, every two that meet in one of the worlds, and each kind of yes: by the first of these
+/// figures that is not none, and one that changes nothing.
+pub(super) fn shared() -> Vec<(String, Value, Value)> {
+    let mut draw = Draw(1223);
+    let mut met: BTreeSet<(Effect, Effect)> = BTreeSet::new();
+    let mut kinds: BTreeSet<Option<Effect>> = BTreeSet::new();
+    let mut shared = Vec::new();
+    for n in 0..4_000 {
+        let world = draw_world(&mut draw);
+        let (item, effects) = (world.answer(), world.effects());
+        let all: BTreeSet<Effect> = effects.values().flatten().copied().collect();
+        let pairs = all
+            .iter()
+            .flat_map(|one| all.iter().map(move |other| (*one, *other)));
+        let new: BTreeSet<(Effect, Effect)> = pairs.filter(|pair| !met.contains(pair)).collect();
+        let changes = all.iter().any(|one| *one != Effect::StaysStopped);
+        // The first ones are small, so that a person can read them.
+        let small = world.rules.len() <= if n < 1_000 { 2 } else { 5 };
+        let first = [
+            Effect::BeginsToAnswer,
+            Effect::AnswersInMore,
+            Effect::Opens,
+            Effect::Falls,
+        ];
+        let first = first.into_iter().find(|one| all.contains(one));
+        // One that changes something and does none of these is of a kind of its own.
+        let kind = first.or(changes.then_some(Effect::Place));
+        let is_new = !new.is_empty() || !kinds.contains(&kind);
+        if !is_new || !small || shown(&item).is_ok_and(|read| read.command.is_err()) {
+            continue;
+        }
+        met.extend(new);
+        kinds.insert(kind);
+        let of = |effect| effects.values().filter(|all| all.contains(&effect)).count();
+        let yes = json!({"begins": of(Effect::BeginsToAnswer), "more": of(Effect::AnswersInMore),
+            "asks": of(Effect::EndsToAsk), "order": all.contains(&Effect::Order),
+            "opens": all.contains(&Effect::Opens), "falls": of(Effect::Falls),
+            "changes": changes});
+        shared.push((format!("world {n}"), item, yes));
+    }
+    shared
+}
