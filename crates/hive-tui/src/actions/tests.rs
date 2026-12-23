@@ -3,11 +3,16 @@
 
 use std::path::Path;
 
+use hive_api::contract::query::ProjectSet;
+use hive_core::time::{Duration, Timestamp};
+
 use super::*;
-use crate::cockpit::Outcome;
+use crate::cockpit::{Cockpit, Effect, Input, Outcome, SETTLE_MS};
 use crate::draw::layout::width_of;
-use crate::draw::{self, Shown};
+use crate::draw::{self, Screen as _, Shown, TextScreen};
 use crate::extend::Extension;
+use crate::load::{self, Stale};
+use crate::page::sample::{AT, Table};
 use crate::view::tests::{agent, block, cards, item, needs, page, run, session};
 use crate::view::{Overlay, Step, View};
 
@@ -53,7 +58,10 @@ fn the_cockpit_is_wired_to_steering() {
             press(&mut view, &page, &[Key::Enter]),
             Step::Ask(ask(action, &held(&page, 1)))
         );
-        assert!(view.overlay.is_none(), "the question closes as it asks");
+        assert!(
+            !matches!(view.overlay, Some(Overlay::Panel(_))),
+            "the question closes as it asks"
+        );
     }
 }
 
@@ -86,7 +94,10 @@ fn every_key_but_enter_closes_the_question_and_does_nothing_else() {
                 Step::Redraw,
                 "{key:?} sends nothing"
             );
-            assert!(view.overlay.is_none(), "{key:?} closes the question");
+            assert!(
+                !matches!(view.overlay, Some(Overlay::Panel(_))),
+                "{key:?} closes the question"
+            );
         }
     }
 }
@@ -176,7 +187,7 @@ fn a_card_acts_on_its_live_session_whether_it_waits_or_not() {
                 Step::Say(NO_SESSION.to_owned()),
                 "{key} on {selected:?}"
             );
-            assert!(view.overlay.is_none());
+            assert!(!matches!(view.overlay, Some(Overlay::Panel(_))));
         }
     }
 }
@@ -198,10 +209,7 @@ fn a_question_tells_two_agents_of_one_name_apart() {
     let (one, other) = (of(1), of(2));
     assert_eq!(one.who, other.who, "one name");
     for (target, project) in [(&one, "books"), (&other, "media/clips")] {
-        let confirm = Confirm {
-            action: Action::Pause,
-            held: target.clone(),
-        };
+        let confirm = Confirm::of(Action::Pause, target.clone());
         let lines = confirm.lines(74).join("\n");
         for part in [
             target.who.as_str(),
@@ -227,10 +235,7 @@ fn a_question_and_what_became_of_it_name_the_node_where_there_is_more_than_one()
         held.node = node;
         let what = ask(Action::Stop, &held).what;
         assert_eq!(what.ends_with(", node w2"), said, "{what}");
-        let confirm = Confirm {
-            action: Action::Stop,
-            held: held.clone(),
-        };
+        let confirm = Confirm::of(Action::Stop, held.clone());
         let lines = confirm.lines(74);
         assert_eq!(lines.contains(&"node     w2".to_owned()), said, "{lines:?}");
     }
@@ -270,13 +275,77 @@ fn a_question_stands_whole_at_the_least_size_whatever_the_page_holds_below() {
 }
 
 #[test]
+fn a_key_that_came_too_soon_leaves_the_question_as_one_that_came_later_does() {
+    for action in [Action::Stop, Action::Pause] {
+        // Enter alone, as often as it came too soon, changes nothing of the question.
+        let mut confirm = Confirm::of(action, held(&steered(), 1));
+        assert!(!confirm.passed(Key::Enter));
+        assert!(matches!(confirm.on_key(Key::Enter), PanelStep::Ask(_)));
+        for key in [Key::Char('n'), Key::Char('s'), Key::Down] {
+            let mut confirm = Confirm::of(action, held(&steered(), 1));
+            assert!(confirm.passed(key), "{key:?} changes what it asks");
+            assert!(!confirm.passed(key), "once");
+            let lines = confirm.lines(74);
+            assert_eq!(lines.last().map(String::as_str), Some(LEFT));
+            assert!(!lines.join("\n").contains("enter "), "{lines:?}");
+            assert!(matches!(confirm.on_key(Key::Enter), PanelStep::Close));
+        }
+    }
+}
+
+/// The calls of a cockpit over the sample that is handed these keys on its first row, each so long after
+/// the one before it, and the last frame.
+fn handed(keys: &[(Key, u64)]) -> (Vec<Ask>, String) {
+    let mut table = Table::new();
+    let (narrowing, stale) = (ProjectSet::default(), Stale::all());
+    let loaded = load::load(&mut table, &narrowing, &stale, None).expect("the sample loads");
+    let (mut cockpit, _) = Cockpit::new(narrowing);
+    let start: Timestamp = AT.parse().expect("a time");
+    cockpit.on(Input::Loaded(Box::new(Ok(loaded))), start);
+    let mut screen = TextScreen::new(80, 40);
+    let (mut now, mut calls) = (start, Vec::new());
+    for (key, after) in [(Key::Down, 0)].iter().chain(keys) {
+        let after = Duration::from_millis(*after).expect("a span");
+        now = now.checked_add(after).expect("a time");
+        let effects = cockpit.on(Input::Key(*key, now), now);
+        if effects.contains(&Effect::Draw) {
+            let drawn = screen.draw(&cockpit.shown(&STEER)).expect("a frame");
+            cockpit.drawn(now, drawn);
+        }
+        calls.extend(effects.into_iter().filter_map(|effect| match effect {
+            Effect::Ask(ask) => Some(ask),
+            _ => None,
+        }));
+    }
+    (calls, screen.last().to_owned())
+}
+
+#[test]
+fn a_quick_other_key_before_enter_stops_and_pauses_nothing() {
+    for (asks, path) in [('s', "/stop"), ('z', "/interrupt")] {
+        let asks = (Key::Char(asks), 0);
+        let (calls, _) = handed(&[asks, (Key::Enter, SETTLE_MS)]);
+        assert!(calls[0].target.ends_with(path), "{calls:?}");
+        for quick in [1, SETTLE_MS - 1] {
+            let (calls, last) = handed(&[asks, (Key::Char('n'), quick)]);
+            assert!(calls.is_empty() && last.contains(LEFT), "{last}");
+            for more in [vec![], vec![(Key::Enter, 1)], vec![(Key::Char('n'), 1)]] {
+                let mut keys = vec![asks, (Key::Char('n'), quick)];
+                keys.extend(more);
+                keys.extend([(Key::Enter, SETTLE_MS), (Key::Enter, SETTLE_MS)]);
+                let (calls, last) = handed(&keys);
+                assert!(calls.is_empty(), "{keys:?}: {calls:?}");
+                assert!(!last.contains(LEFT), "the question closed: {last}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_path_wider_than_the_question_keeps_its_run() {
     let mut held = held(&steered(), 1);
     held.run_path = format!("{}/payments", ["a-long-project"; 9].join("/"));
-    let confirm = Confirm {
-        action: Action::Stop,
-        held,
-    };
+    let confirm = Confirm::of(Action::Stop, held);
     let lines = confirm.lines(74);
     assert!(lines[1].ends_with("/payments"), "{lines:?}");
 }
@@ -285,10 +354,7 @@ fn a_path_wider_than_the_question_keeps_its_run() {
 fn a_name_wider_than_the_question_goes_on_in_the_next_line() {
     let mut held = held(&steered(), 1);
     held.who = format!("{}-{}", "reviewer".repeat(12), "x".repeat(40));
-    let confirm = Confirm {
-        action: Action::Stop,
-        held: held.clone(),
-    };
+    let confirm = Confirm::of(Action::Stop, held.clone());
     let lines = confirm.lines(72);
     assert!(
         lines.iter().all(|line| width_of(line) <= 72),
@@ -379,6 +445,8 @@ fn the_frames_of_steering() {
     snapshot("inbox.80.txt", &frame(&page, &view));
     view.on_key(Key::Char('s'), &page, &[], &STEER);
     snapshot("stop.80.txt", &frame(&page, &view));
+    // The question closes, and the list of the inbox where it still stands.
+    view.on_key(Key::Esc, &page, &[], &STEER);
     view.on_key(Key::Esc, &page, &[], &STEER);
     view.on_key(Key::Char('j'), &page, &[], &STEER);
     view.on_key(Key::Char('z'), &page, &[], &STEER);
