@@ -11,7 +11,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
@@ -26,7 +26,7 @@ use hive_claude::hooks::point::HookPoint;
 use hive_claude::launch::args::{Arg, Asked, Definition, Effect, Mode, Widening, render};
 use hive_claude::launch::control::{
     AsksAQuestion, ClaudeControl, Definitions, Judged, Logins, Observing, Seams, ShownAnother,
-    repository_root, settings,
+    Unheard, repository_root, settings,
 };
 use hive_claude::launch::env::{
     ANTHROPIC_CONFIG, CONFIG_DIR, EnvPlan, EnvValue, LOGINS, Login, OVERRIDES, anthropic_folder,
@@ -2923,7 +2923,17 @@ fn a_yes_grants_the_call_that_was_shown_and_no_other() {
     spawn.write(&can_use("req-1", "Bash", "toolu_1", &input("ls")));
     let before = spawn.seen().len();
     let spaced = words("rm -r build").replace(':', ": ");
-    for shown in [&words("ls"), &spaced, "", "null", "{}"] {
+    for shown in [
+        &words("ls"),
+        &spaced,
+        // As long as the call, and the call but for the case of its letters.
+        &words("rm -r guild"),
+        &words("rm -r Build"),
+        &words("rm -r build").to_uppercase(),
+        "",
+        "null",
+        "{}",
+    ] {
         assert!(
             another(give("toolu_2", &yes(shown))),
             "a yes to {shown} grants another call: look at answer_permission in crates/hive-claude/src/launch/control.rs"
@@ -3185,6 +3195,143 @@ fn the_stream_opens_its_keyed_request_though_the_hook_asked_first_and_its_answer
         ),
         "the answer released the call, and nothing waits"
     );
+}
+
+/// A daemon that holds the call `toolu_1` of the session `NEW` only once it is told so, and has each
+/// request before it looked at again.
+#[derive(Default)]
+struct HeldLater {
+    holds: AtomicBool,
+    /// How often a stream said that nobody is told of a request.
+    unheard: AtomicU64,
+}
+
+impl Observing for HeldLater {
+    fn with(&self, observe: &mut dyn FnMut(&Cx<'_>)) {
+        if self.holds.load(Ordering::SeqCst) {
+            HookAskedFirst.with(observe);
+        } else {
+            Standing.with(observe);
+        }
+    }
+
+    fn unheard(&self) -> bool {
+        self.unheard.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+}
+
+/// The launched session `NEW` in the context `observing`, what its sink takes, and where its lines
+/// are written.
+fn read_in(
+    scratch: &Scratch,
+    observing: Arc<dyn Observing>,
+) -> (ClaudeControl, Arc<Recorder>, Arc<AnswersAtOnce>) {
+    let spawn = Recorder::reporting(Some(VERSION));
+    let control = control_seeing(
+        scratch,
+        Arc::clone(&spawn) as Arc<dyn Spawn>,
+        program(),
+        &[Capability::AnswerPermission],
+        observing,
+    );
+    let sink = Arc::new(AnswersAtOnce::default());
+    control
+        .launch(
+            launch_in(scratch),
+            &token(VERSION),
+            Arc::clone(&sink) as Arc<dyn Sink>,
+        )
+        .unwrap();
+    (control, spawn, sink)
+}
+
+/// How often the sink took the request of a permission, and the words that came beside each.
+fn told_of(sink: &AnswersAtOnce) -> (usize, Vec<String>) {
+    let kept = sink.kept.lock().unwrap();
+    let events = kept.iter().flat_map(|observed| &observed.events);
+    let requests = events
+        .filter(|event| matches!(event.data, Data::PermissionRequested(_)))
+        .count();
+    let words = kept
+        .iter()
+        .flat_map(|observed| &observed.asked)
+        .map(|asked| asked.words.clone())
+        .collect();
+    (requests, words)
+}
+
+/// A request that the stream tells before Hive holds its call is not lost: the control keeps it, says
+/// so to its context, and gives it to the sink with its words, once, as soon as a look finds the call.
+#[test]
+fn a_request_that_is_read_before_its_call_is_told_once_hive_holds_the_call() {
+    let scratch = Scratch::new("control-early");
+    let daemon = Arc::new(HeldLater::default());
+    let (control, spawn, sink) = read_in(&scratch, Arc::clone(&daemon) as Arc<dyn Observing>);
+    let input = json!({ "command": "ls" });
+    spawn.write(&can_use("req-1", "Bash", "toolu_1", &input));
+    assert_eq!(told_of(&sink), (0, vec![]));
+    assert_eq!(
+        daemon.unheard.load(Ordering::SeqCst),
+        1,
+        "the context is told: look at Reader::line in crates/hive-claude/src/launch/control.rs"
+    );
+    let waits = Unheard {
+        session: id(NEW),
+        call: "toolu_1".into(),
+    };
+    let taken = sink.kept.lock().unwrap().len();
+    for _ in 0..2 {
+        assert_eq!(control.look_again(&|_| true), std::slice::from_ref(&waits));
+    }
+    assert_eq!(
+        sink.kept.lock().unwrap().len(),
+        taken,
+        "a look that finds no call gives the sink nothing"
+    );
+    daemon.holds.store(true, Ordering::SeqCst);
+    for _ in 0..2 {
+        assert_eq!(control.look_again(&|_| true), []);
+        assert_eq!(
+            told_of(&sink),
+            (1, vec![input.to_string()]),
+            "the request is told once, with its words: look at look_again in crates/hive-claude/src/launch/control.rs"
+        );
+    }
+}
+
+/// A request that waits no longer is never told late: one whose call ran or was refused, one that the
+/// harness took back, one of a turn that ended and one of a session that nobody holds. So a stream
+/// that is read again from its start tells no request of a call that ended long ago. Where the
+/// context has none looked at again, none is kept.
+#[test]
+fn a_request_that_waits_no_longer_is_not_told_late() {
+    let closed = [
+        json!({ "type": "user", "message": { "role": "user", "content": [
+            { "type": "tool_result", "tool_use_id": "toolu_1", "content": "" }
+        ] } }),
+        json!({ "type": "control_cancel_request", "request_id": "req-1" }),
+        json!({ "type": "result", "subtype": "success" }),
+    ];
+    let asks = can_use("req-1", "Bash", "toolu_1", &json!({ "command": "ls" }));
+    for line in closed.iter().map(Some).chain([None]) {
+        let scratch = Scratch::new("control-early-closed");
+        let daemon = Arc::new(HeldLater::default());
+        let (control, spawn, sink) = read_in(&scratch, Arc::clone(&daemon) as Arc<dyn Observing>);
+        spawn.write(&asks);
+        match line {
+            Some(line) => spawn.write(line),
+            None => assert_eq!(control.look_again(&|session| *session != id(NEW)), []),
+        }
+        daemon.holds.store(true, Ordering::SeqCst);
+        assert_eq!(control.look_again(&|_| true), [], "{line:?}");
+        assert_eq!(told_of(&sink).0, 0, "{line:?}");
+    }
+
+    let scratch = Scratch::new("control-early-left");
+    let (control, spawn, _) = read_in(&scratch, Arc::new(Standing));
+    spawn.write(&asks);
+    assert_eq!(control.look_again(&|_| true), []);
 }
 
 /// The id of another session, which a second launch on the same control names.
