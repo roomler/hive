@@ -47,7 +47,7 @@ use hive_core::spine::Project;
 use hive_core::time::Timestamp;
 
 use super::cost::CostBy;
-use super::cursor::{Cursor, PageToken};
+use super::cursor::{Cursor, Malformed, PageToken, TranscriptCursor};
 use super::error::{ErrorCode, Problem};
 use super::views::SessionState;
 
@@ -368,6 +368,10 @@ fn limit_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({ "type": "integer", "minimum": Paging::LEAST, "maximum": Paging::MOST })
 }
 
+fn items_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({ "type": "integer", "minimum": Paging::LEAST, "maximum": TranscriptQuery::MOST })
+}
+
 fn kind_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
         "type": "string",
@@ -418,6 +422,34 @@ const SESSION: Param = Param {
     list: false,
     default: Default::None,
     about: "Only what belongs to this session, by id.",
+};
+const WORKER: Param = Param {
+    name: "agent",
+    value: schema::<AgentId>,
+    list: false,
+    default: Default::None,
+    about: "The in-session worker of the session whose own transcript is read, by id; without it, the session's own.",
+};
+const BEFORE: Param = Param {
+    name: "before",
+    value: schema::<TranscriptCursor>,
+    list: false,
+    default: Default::None,
+    about: "The page holds the lines before this cursor, the older of a page; without it, the newest.",
+};
+const AFTER_LINE: Param = Param {
+    name: "after",
+    value: schema::<TranscriptCursor>,
+    list: false,
+    default: Default::None,
+    about: "The stream starts after this cursor, the newer of a page, or at the end of the file without it; the header Last-Event-ID comes before it.",
+};
+const LIMIT_ITEMS: Param = Param {
+    name: "limit",
+    value: items_schema,
+    list: false,
+    default: Default::Whole(TranscriptQuery::DEFAULT),
+    about: "The items at which the page ends: it may hold some more, or fewer where their text is long.",
 };
 const TASK_AGENT: Param = Param {
     name: "agent",
@@ -779,6 +811,36 @@ pub struct LiveQuery {
     pub after: Option<Cursor>,
 }
 
+/// `GET /v1/transcripts/{session}`: whose transcript, and which page of it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TranscriptQuery {
+    /// The in-session worker whose own transcript is read, and not the session's.
+    pub agent: Option<AgentId>,
+    /// The page holds the lines before this cursor, or the newest where it is not given. A text
+    /// that is no cursor is refused with `cursor_malformed`.
+    pub before: Option<TranscriptCursor>,
+    /// The items at which the page ends, 1 to [`TranscriptQuery::MOST`],
+    /// [`TranscriptQuery::DEFAULT`] where it is not given.
+    pub limit: u32,
+}
+
+impl TranscriptQuery {
+    /// The limit where a request gives none.
+    pub const DEFAULT: u32 = 50;
+    /// The greatest limit.
+    pub const MOST: u32 = 200;
+}
+
+/// `GET /v1/transcripts/{session}/live`: whose transcript, and from where. The header
+/// `Last-Event-ID` comes before `after`, as on the stream of events.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TranscriptLiveQuery {
+    /// The in-session worker whose own transcript is read, and not the session's.
+    pub agent: Option<AgentId>,
+    /// The stream starts after this cursor, or at the end of the file.
+    pub after: Option<TranscriptCursor>,
+}
+
 /// A query that a route reads from its pairs.
 pub trait FromPairs: Sized {
     /// The parameters it takes, for the document and for the refusal of any other name.
@@ -905,8 +967,14 @@ impl<'a> Read<'_, 'a> {
     /// The limit of a page, a plain whole number within [`Paging::LEAST`] and [`Paging::MOST`],
     /// or the default of [`LIMIT`].
     fn limit(&self) -> Result<u32, BadParameter> {
-        let Some(value) = self.raw(&LIMIT) else {
-            return Ok(match LIMIT.default {
+        self.limit_of(&LIMIT, Paging::MOST)
+    }
+
+    /// The limit of a page by `param`, a plain whole number within [`Paging::LEAST`] and `most`,
+    /// or the default of the parameter.
+    fn limit_of(&self, param: &Param, most: u32) -> Result<u32, BadParameter> {
+        let Some(value) = self.raw(param) else {
+            return Ok(match param.default {
                 Default::Whole(limit) => limit,
                 Default::None | Default::Flag(_) => Paging::DEFAULT,
             });
@@ -917,14 +985,13 @@ impl<'a> Read<'_, 'a> {
         value
             .parse::<u32>()
             .ok()
-            .filter(|limit| digits && (Paging::LEAST..=Paging::MOST).contains(limit))
+            .filter(|limit| digits && (Paging::LEAST..=most).contains(limit))
             .ok_or_else(|| {
                 BadParameter::new(
-                    LIMIT.name,
+                    param.name,
                     format!(
-                        "{value:?} is no limit: write a whole number from {} to {}",
-                        Paging::LEAST,
-                        Paging::MOST
+                        "{value:?} is no limit: write a whole number from {} to {most}",
+                        Paging::LEAST
                     ),
                 )
             })
@@ -943,9 +1010,17 @@ impl<'a> Read<'_, 'a> {
     }
 
     fn after(&self, param: &Param) -> Result<Option<Cursor>, BadParameter> {
+        self.cursor(param)
+    }
+
+    /// A cursor of the log or of a transcript: both are read from text alike, and refused alike.
+    fn cursor<C: TryFrom<String, Error = Malformed>>(
+        &self,
+        param: &Param,
+    ) -> Result<Option<C>, BadParameter> {
         self.raw(param)
             .map(|value| {
-                Cursor::try_from(value.to_owned()).map_err(|why| BadParameter {
+                C::try_from(value.to_owned()).map_err(|why| BadParameter {
                     error: ErrorCode::CursorMalformed,
                     parameter: param.name.to_owned(),
                     message: format!("{value:?} is no cursor: a cursor is {why}"),
@@ -1207,6 +1282,33 @@ impl FromPairs for LiveQuery {
     }
 }
 
+impl FromPairs for TranscriptQuery {
+    const PARAMS: &'static [Param] = &[WORKER, BEFORE, LIMIT_ITEMS];
+
+    fn from_pairs(pairs: &Pairs<'_>) -> Result<Self, BadParameter> {
+        check_names(pairs, Self::PARAMS)?;
+        let read = Read(pairs);
+        Ok(Self {
+            agent: read.one(&WORKER, "id of an agent")?,
+            before: read.cursor(&BEFORE)?,
+            limit: read.limit_of(&LIMIT_ITEMS, Self::MOST)?,
+        })
+    }
+}
+
+impl FromPairs for TranscriptLiveQuery {
+    const PARAMS: &'static [Param] = &[WORKER, AFTER_LINE];
+
+    fn from_pairs(pairs: &Pairs<'_>) -> Result<Self, BadParameter> {
+        check_names(pairs, Self::PARAMS)?;
+        let read = Read(pairs);
+        Ok(Self {
+            agent: read.one(&WORKER, "id of an agent")?,
+            after: read.cursor(&AFTER_LINE)?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1408,6 +1510,43 @@ mod tests {
                 .expect_err("the query of the test is refused");
             assert_eq!(refused.parameter, "limit", "{bad:?} reads as a limit");
         }
+    }
+
+    #[test]
+    fn a_page_of_a_transcript_takes_a_limit_of_its_own_and_a_cursor_that_reads() {
+        let nothing = read::<TranscriptQuery>("").expect("a query of nothing");
+        assert_eq!(
+            (nothing.agent, nothing.before, nothing.limit),
+            (None, None, 50)
+        );
+        for (query, limit) in [("limit=1", 1), ("limit=200", 200)] {
+            let taken = read::<TranscriptQuery>(query).expect(query);
+            assert_eq!(taken.limit, limit, "{query}");
+        }
+        for query in ["limit=0", "limit=201", "limit=01", "limit="] {
+            let refused = read::<TranscriptQuery>(query).expect_err(query);
+            assert_eq!(
+                (refused.parameter.as_str(), refused.error),
+                ("limit", ErrorCode::BadParameter),
+                "{query}"
+            );
+        }
+        let refused = read::<TranscriptQuery>("before=a~b").expect_err("no cursor");
+        assert_eq!(
+            (refused.parameter.as_str(), refused.error),
+            ("before", ErrorCode::CursorMalformed)
+        );
+        let live = read::<TranscriptLiveQuery>("after=120.a").expect("a cursor");
+        assert_eq!(
+            live.after.as_ref().map(TranscriptCursor::as_str),
+            Some("120.a")
+        );
+        assert_eq!(
+            read::<TranscriptLiveQuery>("limit=1")
+                .expect_err("no page")
+                .parameter,
+            "limit"
+        );
     }
 
     #[test]

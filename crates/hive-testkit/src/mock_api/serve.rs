@@ -106,12 +106,13 @@ use hive_api::contract::proof::{ProofKey, proof_header};
 use hive_api::contract::query::{
     self, AgentsQuery, CostQuery, EventsQuery, FindingsQuery, FromPairs, InboxQuery, LiveQuery,
     MarkedQuery, NoQuery, Paging, PlacementsQuery, ProjectSet, ProjectsQuery, RouterSessionsQuery,
-    RunsQuery, SessionsQuery, TasksQuery,
+    RunsQuery, SessionsQuery, TasksQuery, TranscriptLiveQuery, TranscriptQuery,
 };
 use hive_api::contract::resource::Resource;
 use hive_api::contract::router::{RouterDecision, RouterSessionView, WorkerDecision};
 use hive_api::contract::routes::{Method, Route, path_value};
 use hive_api::contract::tasks::TaskView;
+use hive_api::contract::transcripts::VIEWERS_MOST;
 use hive_api::contract::views::{
     ActorView, AgentView, ApiVersion, Installation, One, Page, PlacementView, RunTree, SessionView,
     Uses,
@@ -128,7 +129,9 @@ use hive_core::task::{ChecklistItem, ChecklistItemSpec, Task, TaskFields, TaskId
 use super::golden::{Checkpoint, GoldenLog, LogError};
 
 pub mod inbox;
+mod transcripts;
 use super::http::{self, Body, Framing, JSON, Then, Unread};
+use transcripts::{Talk, Viewer, Whose};
 
 /// The most connections that the mock holds at once, its streams among them. It closes one more
 /// unanswered, at once. A number of the mock's own: the contract binds no server to it.
@@ -143,7 +146,7 @@ pub const REQUEST_MOST_MS: u64 = 30_000;
 
 // The mock holds every stream that it serves within its connections.
 const _: () = assert!(
-    STREAMS_MOST < CONNECTIONS_MOST,
+    STREAMS_MOST + VIEWERS_MOST < CONNECTIONS_MOST,
     "the streams fit within the connections"
 );
 
@@ -188,12 +191,19 @@ pub struct Options {
     /// check names some. Of the resources of a later phase whose routes are built, it serves those
     /// of [`LATER`], the inbox, and never `secrets`: a server built that far.
     pub without: Vec<Resource>,
+    /// How many lines the transcript of each session holds, where the mock serves the
+    /// conversations of its sessions ([`transcripts`]). None from the start, and it then answers the
+    /// routes of `transcripts` `501 not_built`, as those of `secrets`: no golden log holds a
+    /// conversation, so the check that both servers run holds the answers of neither, and the mock
+    /// makes its own for a surface that is built against it.
+    pub transcripts: Option<u32>,
 }
 
 /// The resources of a later phase that the mock serves, as a server whose switch of phase 2 is on
 /// and that is built as far as the inbox and not the vault: the inbox, whose commands it answers
 /// from its log ([`inbox`]). The vault (`secrets`) it serves not, and answers its routes
-/// `501 not_built`.
+/// `501 not_built`. The conversations (`transcripts`) it serves only where it is started with them
+/// ([`Options::transcripts`]).
 pub const LATER: &[Resource] = &[Resource::Inbox];
 
 /// How the mock writes what the contract leaves to each server. Each way is right, and a client
@@ -237,6 +247,7 @@ impl Options {
             chunked: false,
             wire: Wire::default(),
             without: Vec::new(),
+            transcripts: None,
         }
     }
 }
@@ -256,6 +267,7 @@ impl fmt::Debug for Options {
             .field("chunked", &self.chunked)
             .field("wire", &self.wire)
             .field("without", &self.without)
+            .field("transcripts", &self.transcripts)
             .finish()
     }
 }
@@ -508,10 +520,10 @@ impl MockApi {
             state = self
                 .shared
                 .changed
-                .wait_timeout_while(state, tick, |state| state.streams > 0)
+                .wait_timeout_while(state, tick, |state| state.streams + state.viewers > 0)
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .0;
-            if state.streams == 0 {
+            if state.streams + state.viewers == 0 {
                 return true;
             }
         }
@@ -625,7 +637,12 @@ struct State {
     stopping: bool,
     /// Whether the thread of the accept still runs.
     accepting: bool,
+    /// The streams of events that it serves.
     streams: usize,
+    /// The streams of conversations that it serves.
+    viewers: usize,
+    /// The transcripts, where it was started with them.
+    talk: Option<Talk>,
     /// How far each open stream has given the log, by the number of its connection: the released
     /// position up to which it has read and written its frames.
     given: BTreeMap<u64, u32>,
@@ -702,6 +719,8 @@ enum Reply {
     Problem(Problem, Vec<Method>),
     /// The live stream, from a start and through a narrowing.
     Stream(Live),
+    /// The live stream of a conversation.
+    View(Viewer),
 }
 
 /// Where a stream starts and what it admits.
@@ -788,6 +807,8 @@ impl Shared {
                 stopping: false,
                 accepting: true,
                 streams: 0,
+                viewers: 0,
+                talk: options.transcripts.map(Talk::of),
                 given: BTreeMap::new(),
                 connections: Vec::new(),
                 connected: 0,
@@ -1005,6 +1026,10 @@ impl Shared {
         match self.answer(passed, query, &pairs, &body) {
             Reply::Stream(live) => {
                 self.stream(socket, number, live, proof);
+                Then::Close
+            }
+            Reply::View(viewer) => {
+                self.view(socket, number, &viewer, proof);
                 Then::Close
             }
             reply => {
@@ -1543,6 +1568,25 @@ impl Shared {
                     start_after(ask.headers, query.after.as_ref()).map_err(|why| why.problem())?;
                 Ok(Reply::Stream(Live { after, query }))
             }
+            "transcripts.get" | "transcripts.live" => {
+                let session: SessionId =
+                    path_value(&ask.params, "session").map_err(|why| why.problem())?;
+                if ask.route.id == "transcripts.live" {
+                    let query: TranscriptLiveQuery = ask.query()?;
+                    ask.no_body()?;
+                    let after = transcripts::after(ask.headers, &query)?;
+                    let whose = Whose::named(views, session, query.agent)?;
+                    return Ok(Reply::View(Viewer { whose, after }));
+                }
+                let query: TranscriptQuery = ask.query()?;
+                ask.no_body()?;
+                let whose = Whose::named(views, session, query.agent)?;
+                let page = json(200, &whose.page(&query, &self.talk(), now)?)?;
+                Ok(match page {
+                    Reply::Json(status, text) => Reply::Json(status, transcripts::later(&text)),
+                    other => other,
+                })
+            }
             "codes.make" => {
                 ask.query::<NoQuery>()?;
                 ask.no_body()?;
@@ -1563,10 +1607,11 @@ impl Shared {
         }
     }
 
-    /// Whether it serves `resource`: every resource of phase 1 and those of [`LATER`], less those
-    /// of [`Options::without`].
+    /// Whether it serves `resource`: every resource of phase 1, those of [`LATER`] and the
+    /// conversations where it was started with them, less those of [`Options::without`].
     fn serves(&self, resource: Resource) -> bool {
-        (resource.phase() == Some(1) || LATER.contains(&resource))
+        let transcripts = resource == Resource::Transcripts && self.lock().talk.is_some();
+        (resource.phase() == Some(1) || LATER.contains(&resource) || transcripts)
             && !self.without.contains(&resource)
     }
 
@@ -1791,7 +1836,7 @@ impl Shared {
         let released = state.released;
         state.given.insert(number, released);
         drop(state);
-        let _guard = StreamGuard(self.as_ref(), number);
+        let _guard = StreamGuard::of_events(self.as_ref(), number);
         let closed = Arc::new(Mutex::new(false));
         self.watch(socket, number, Arc::clone(&closed));
         let mut head = headers(200, &[]);
@@ -2011,15 +2056,42 @@ fn closed_by_its_client(read: &io::Result<usize>, connection: &TcpStream) -> boo
 
 /// Counts a stream down when it ends, however it ends, and takes it off what the streams have
 /// given: the stream of the connection of its number.
-struct StreamGuard<'a>(&'a Shared, u64);
+struct StreamGuard<'a> {
+    shared: &'a Shared,
+    number: u64,
+    /// Whether it is the stream of a conversation, which is counted apart.
+    conversation: bool,
+}
+
+impl<'a> StreamGuard<'a> {
+    fn of_events(shared: &'a Shared, number: u64) -> Self {
+        Self {
+            shared,
+            number,
+            conversation: false,
+        }
+    }
+
+    fn of_conversation(shared: &'a Shared, number: u64) -> Self {
+        Self {
+            shared,
+            number,
+            conversation: true,
+        }
+    }
+}
 
 impl Drop for StreamGuard<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.lock();
-        state.streams -= 1;
-        state.given.remove(&self.1);
+        let mut state = self.shared.lock();
+        if self.conversation {
+            state.viewers -= 1;
+        } else {
+            state.streams -= 1;
+        }
+        state.given.remove(&self.number);
         drop(state);
-        self.0.changed.notify_all();
+        self.shared.changed.notify_all();
     }
 }
 
@@ -2455,7 +2527,7 @@ impl Shared {
                 let body = serde_json::to_string(&problem).unwrap_or_default();
                 (problem.error.status(), allow, body)
             }
-            Reply::Stream(_) => return Ok(()),
+            Reply::Stream(_) | Reply::View(_) => return Ok(()),
         };
         let mut set = headers(status, &allow);
         set.extend(proof);
@@ -2484,7 +2556,11 @@ impl Shared {
     /// Writes frames of the stream, each as [`Frame::text`] makes it with its lines ended as the
     /// server was started, in chunks where it was started so.
     fn write_frames(&self, out: &mut impl Write, frames: &[Frame]) -> io::Result<()> {
-        let mut text: String = frames.iter().map(Frame::text).collect();
+        self.write_text(out, frames.iter().map(Frame::text).collect())
+    }
+
+    /// Writes the text of frames, of events or of a conversation.
+    fn write_text(&self, out: &mut impl Write, mut text: String) -> io::Result<()> {
         if self.wire.line_end != "\n" {
             text = text.replace('\n', self.wire.line_end);
         }
@@ -3047,7 +3123,7 @@ Authorization: Bearer {}
         ]
     }
 
-    fn get(api: &MockApi, target: &str) -> client::Answer {
+    pub(super) fn get(api: &MockApi, target: &str) -> client::Answer {
         client::ask(
             &api.address().to_string(),
             "GET",
@@ -3058,7 +3134,7 @@ Authorization: Bearer {}
         .unwrap_or_else(|why| panic!("GET {target} is answered: {why}"))
     }
 
-    fn body<T: DeserializeOwned>(answer: &client::Answer) -> T {
+    pub(super) fn body<T: DeserializeOwned>(answer: &client::Answer) -> T {
         serde_json::from_slice(&answer.body).unwrap_or_else(|why| {
             panic!(
                 "the answer {} reads: {why}: {}",
@@ -3286,7 +3362,7 @@ Authorization: Bearer {}
         }
     }
 
-    fn open(api: &MockApi, target: &str) -> (u16, BufReader<TcpStream>) {
+    pub(super) fn open(api: &MockApi, target: &str) -> (u16, BufReader<TcpStream>) {
         let stream = client::send(
             &api.address().to_string(),
             "GET",

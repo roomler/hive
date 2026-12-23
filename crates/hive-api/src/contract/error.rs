@@ -18,7 +18,8 @@ use super::cursor::Cursor;
 pub enum ErrorCode {
     /// The `Host` of the request is not the server's own. `403`.
     HostRefused,
-    /// The `Origin` or the `Sec-Fetch-Site` of the request is not the server's own. `403`.
+    /// The `Origin` or the `Sec-Fetch-Site` of the request is not the server's own, or a process of a
+    /// session of a harness asks for what is the person's. `403`.
     OriginRefused,
     /// The request carries no token. `401`.
     TokenMissing,
@@ -42,8 +43,9 @@ pub enum ErrorCode {
     BadBody,
     /// A body longer than the contract allows. `413`.
     BodyTooLarge,
-    /// A cursor of another store, or of a position this store does not have. `410`. On the live
-    /// stream the same case is a `reset` frame instead.
+    /// A cursor of another store, or of a position this store does not have, or of a place that a
+    /// transcript no longer holds. `410`. On a live stream the same case is a `reset` or a
+    /// `transcript_reset` frame instead.
     CursorUnknown,
     /// A command whose id the server took before with another path or body, or that was checked
     /// against a state that another command has changed since. `409`.
@@ -149,7 +151,8 @@ pub struct Problem {
     pub message: String,
     /// The parameter that did not read, for `bad_parameter` and `cursor_malformed`.
     pub parameter: Option<String>,
-    /// The newest cursor of the store, for `cursor_unknown`, from which a client starts again.
+    /// The newest cursor of the store, for `cursor_unknown` of a cursor of the log, from which a client
+    /// starts again. For one of a transcript it is `null`: the client loads the newest page.
     pub cursor: Option<Cursor>,
 }
 

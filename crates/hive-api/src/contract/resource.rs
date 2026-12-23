@@ -70,6 +70,9 @@ pub enum Resource {
     Secrets,
     /// Reserved: the navigator over the knowledge base (phase 5).
     Search,
+    /// The conversations of the sessions, read from the transcripts that their harness keeps
+    /// (phase 2): built, and served by a server that reads them.
+    Transcripts,
     /// A resource that this build does not know, from a later revision. It has no path, and a
     /// server never names it.
     #[serde(other)]
@@ -79,7 +82,7 @@ pub enum Resource {
 impl Resource {
     /// Every resource that this build knows, served and reserved. [`Resource::Other`] is none of
     /// them.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::Installation,
         Self::Actor,
         Self::Projects,
@@ -101,6 +104,7 @@ impl Resource {
         Self::Proposals,
         Self::Secrets,
         Self::Search,
+        Self::Transcripts,
     ];
 
     /// The name of the resource in the path, which is also its name on the wire.
@@ -127,6 +131,7 @@ impl Resource {
             Self::Proposals => "proposals",
             Self::Secrets => "secrets",
             Self::Search => "search",
+            Self::Transcripts => "transcripts",
             Self::Other => "other",
         }
     }
@@ -134,7 +139,7 @@ impl Resource {
     /// The phase that serves the resource first, or `None` for one this build does not know.
     pub fn phase(self) -> Option<u8> {
         match self {
-            Self::Inbox | Self::Proposals | Self::Secrets => Some(2),
+            Self::Inbox | Self::Proposals | Self::Secrets | Self::Transcripts => Some(2),
             Self::Schedules => Some(3),
             Self::Search => Some(5),
             Self::Other => None,
@@ -143,10 +148,9 @@ impl Resource {
     }
 
     /// Whether this build holds the routes of the resource: every resource of phase 1, and those of
-    /// later phases that are built behind the switch of their phase, `inbox` and `secrets` of
-    /// phase 2.
+    /// later phases that are built, `inbox`, `secrets` and `transcripts` of phase 2.
     pub fn built(self) -> bool {
-        self.phase() == Some(1) || matches!(self, Self::Inbox | Self::Secrets)
+        self.phase() == Some(1) || matches!(self, Self::Inbox | Self::Secrets | Self::Transcripts)
     }
 
     /// Whether the resource is reserved: named now, served by a later phase, and with no route in
@@ -192,7 +196,8 @@ mod tests {
             | Resource::Schedules
             | Resource::Proposals
             | Resource::Secrets
-            | Resource::Search => true,
+            | Resource::Search
+            | Resource::Transcripts => true,
             Resource::Other => false,
         }
     }
@@ -256,7 +261,7 @@ mod tests {
             .filter(|r| r.built() && r.phase().is_some_and(|phase| phase > 1))
             .map(|r| r.name())
             .collect();
-        assert_eq!(later_and_built, ["inbox", "secrets"]);
+        assert_eq!(later_and_built, ["inbox", "secrets", "transcripts"]);
         assert!(
             !Resource::Other.built(),
             "the name other is built by no build"

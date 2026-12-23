@@ -108,7 +108,8 @@ pub(super) enum Class {
     /// Every parameter of every route: a value that does not read.
     Unreadable,
     /// Each bound of each parameter that has bounds, on each route that takes it: the value past
-    /// the bound is refused, and the value at it is answered.
+    /// the bound is refused, and the value at it is answered, or on a route with an id in its path
+    /// `404 not_found`, since the id of the case names nothing.
     Bound,
     /// Each pair of [`APART`] on each route that takes both: the value that the reader refuses
     /// beside the first is refused, and the one that it takes is answered.
@@ -429,7 +430,13 @@ fn query_cases(cases: &mut Vec<Refusal>, route: &Route, ahead: Option<&str>) {
                     Class::Bound,
                     format!("{name} at {bound}, on {id}"),
                     format!("{name}={at}"),
-                    Some(Expect::Answered),
+                    // The example of an id names nothing in the seed log, which a server finds
+                    // once it read the query: a value that is refused is told before that.
+                    Some(if route.path.contains('{') {
+                        Expect::refused(ErrorCode::NotFound)
+                    } else {
+                        Expect::Answered
+                    }),
                 ));
             }
         }
