@@ -15,7 +15,8 @@
 //! column and hold nothing of the conversation (`hive_tui::transcript::words`). Every line of the
 //! conversation stands behind the mark of `hive answer`, within the columns of the terminal, and a
 //! control character, an escape of a terminal, a mark of direction or a hidden character in it
-//! stands as its escape ([`show`]). Into a pipe the same is written, since what reads a pipe may show
+//! stands as its escape ([`show`]), but for a tab, which stands as blanks up to the next of every four
+//! columns. Into a pipe the same is written, since what reads a pipe may show
 //! it on a terminal.
 //!
 //! **Nothing is left out in silence.** The lines before the first one shown, the records of the
