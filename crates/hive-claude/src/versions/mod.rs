@@ -7,7 +7,7 @@
 //!
 //! The ranges grow by a recording: a session of the new release is recorded with the person's
 //! consent, the scrubber of the test kit makes it a fixture, and the range takes the release in the
-//! same change.
+//! same change, with the row that says what its short names give a worker ([`worker::GIVEN`]).
 //!
 //! The tested file, `tested.txt` beside this module, names the same releases, one line each, for the
 //! canary of block B24 (`tools/canary/release.mjs`), which plans each night against it. A line that
@@ -18,6 +18,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use hive_adapter::{AdapterLevel, Capability, HarnessVersion, VersionRange, Writers};
 use hive_core::account::Limit;
 use hive_core::event::{KindName, Source, model_request, permission, session, skill, task, turn};
+
+pub mod worker;
 
 /// The ranges of tested versions, each as its first and its last version.
 pub const TESTED: &[(&str, &str)] = &[
