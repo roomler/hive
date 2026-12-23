@@ -62,8 +62,10 @@ export class Reading {
     this.below = 0;
   }
 
-  /** Takes the rows that came: those before the first and those after the last. */
+  /** Takes the rows that came: those before the first and those after the last. Rows before `first` are held no
+   * more: they go only while the page follows the end, so none of them is where the person reads. */
   grew(first: number, end: number): void {
+    if (first > this.heights.first) this.heights.drop(first);
     this.heights.prepend(this.heights.first - first);
     const more = end - this.heights.end;
     this.heights.append(more);

@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { Refused, Unreached } from "../../src/api/client.ts";
 import type { ErrorCode, TranscriptItem, TranscriptPage } from "../../src/api/generated.ts";
 import { RETRY_MS, SILENT_MS } from "../../src/shell/live/store.ts";
-import { Conversation, PAGE_MS, RETRY_MOST_MS, type Source } from "../../src/transcript/read/follow.ts";
+import { Conversation, HELD_KEPT, HELD_MOST, PAGE_MS, RETRY_MOST_MS, type Source } from "../../src/transcript/read/follow.ts";
 import type { TranscriptFrame } from "../../src/transcript/read/frames.ts";
 import { HandClock } from "../kit/clock.ts";
 import { item, line, lines, page } from "./items.ts";
@@ -201,6 +201,19 @@ test("a page that cannot be read though the stream had caught up is asked for ag
   assert.deepEqual([ids(), talk.unread.value], [[1, 2, 3, 4, 5, 6], null]);
 });
 
+test("a conversation that cannot be read says why until a page of it came, and never that nothing was said", async () => {
+  const { talk, streams, server } = running(nothing("locked", "Not now."));
+  await settle();
+  server.pages.set(null, new Promise(() => {}));
+  await streams[0]!.give(caughtUp("2.a"));
+  assert.deepEqual([talk.unread.value, talk.held.end - talk.held.first], ["Not now.", 0], "the page is on its way");
+  server.pages.set(null, page(lines(1, 2), { newer: "2.a" }));
+  talk.pause();
+  talk.resume();
+  await settle();
+  assert.equal(talk.unread.value, null);
+});
+
 test("a reset whose page cannot be read leaves nothing of the old file, and the new one is read once it can be", async () => {
   const { talk, streams, server, ids, clock } = running(page(lines(1, 2), { newer: "2.a", older: "0.a", passed: 4 }));
   await settle();
@@ -318,6 +331,61 @@ test("lines that the server holds back before the first are said in its words, a
   server.pages.set("8.a", { ...page(lines(7, 8), { older: null }), held_back });
   await talk.loadOlder();
   assert.deepEqual([talk.older.value, talk.heldBack.value], ["none", "Another account could write the lines before \\u{202e}."]);
+});
+
+test("of too many items the oldest go, and come again with the page before what is left", async () => {
+  const { talk, streams, server, asked, ids } = running(page(lines(9_001, 9_010), { newer: "9010.a", older: "9000.a", passed: 7 }));
+  await settle();
+  server.pages.set("9000.a", page(lines(8_991, 9_000), { older: null, passed: 5 }));
+  await talk.loadOlder();
+  await streams[0]!.give(caughtUp("9010.a"));
+  let last = 9_010;
+  while (talk.held.end - talk.held.first <= HELD_MOST) {
+    talk.bounds(null);
+    await streams[0]!.give(appended(`${last + 30}.a`, last + 1, last + 30, 1));
+    last += 30;
+  }
+  assert.deepEqual([ids()[0], talk.older.value], [8_991, "none"], "nothing goes up to the bound");
+  talk.bounds(talk.held.first + 5);
+  assert.equal(ids()[0], 8_991, "nor what holds the focus, or stands after it");
+  talk.bounds(null);
+  const left = ids();
+  assert.ok(left.length >= HELD_KEPT && left.length < HELD_KEPT + 100, `${left.length} are left`);
+  assert.deepEqual([left.at(-1), talk.older.value, talk.passed.value], [last, "some", left.length / 30], "and the records before them are counted no more");
+  const before = `${left[0]! - 1}.a`;
+  server.pages.set(before, page(lines(left[0]! - 50, left[0]! - 1), { older: "x.a" }));
+  await talk.loadOlder();
+  assert.deepEqual([asked.at(-1), ids()], [before, Array.from({ length: left.length + 50 }, (_, n) => left[0]! - 50 + n)]);
+});
+
+test("after the oldest items went, the records that are not shown are counted once each, wherever pages of them alone stood", async () => {
+  // Each line of the file that has no item is a record: 31 to 40 and 71 to 80.
+  const one = (n: number): boolean => (n > 30 && n <= 40) || (n > 70 && n <= 80);
+  const cut = (from: number, to: number): TranscriptPage => {
+    const all = Array.from({ length: to - from + 1 }, (_, n) => from + n);
+    return page(all.filter((n) => !one(n)).map((n) => line(n)), { newer: `${to}.a`, older: from === 1 ? null : `${from - 1}.a`, passed: all.filter(one).length });
+  };
+  // The newest page holds records alone, and so does one further up.
+  const { talk, streams, server, ids } = running(cut(71, 80));
+  for (let to = 10; to <= 70; to += 10) server.pages.set(`${to}.a`, cut(to - 9, to));
+  await settle();
+  assert.deepEqual([ids()[0], talk.passed.value], [61, 10]);
+  const grows = async (from: number): Promise<number> => {
+    let last = from;
+    for (; talk.held.end - talk.held.first <= HELD_MOST; last += 500) await streams[0]!.give(appended(`${last + 500}.a`, last + 1, last + 500));
+    return last;
+  };
+  await streams[0]!.give(caughtUp("80.a"), appended("81.a", 81, 81));
+  while (ids()[0]! > 21) await talk.loadOlder();
+  assert.equal(talk.passed.value, 20);
+  // What holds the focus is the item 41: the lines from there on stay, and the records before it go.
+  const last = await grows(81);
+  talk.bounds(talk.held.numberOf("41.0")!);
+  assert.deepEqual([ids()[0], talk.passed.value], [41, 10], "those among the lines that are left");
+  await talk.loadOlder();
+  assert.deepEqual([ids()[0], talk.passed.value], [21, 20], "those that came again, once");
+  talk.bounds(talk.held.numberOf("61.0")!);
+  assert.deepEqual([ids()[0], talk.passed.value, ids().at(-1)], [61, 10, last], "the records of the newest page stand after its first item");
 });
 
 test("an answer that comes after the view closed is taken by nobody, and opens no stream", async () => {

@@ -53,6 +53,13 @@ export class Heights {
     for (const height of rows) this.#add(height);
   }
 
+  /** Drops the rows before the number `first`. */
+  drop(first: number): void {
+    const rows = this.#rows.slice(first - this.#first);
+    this.begin(first, 0);
+    for (const height of rows) this.#add(height);
+  }
+
   /** Adds a row that gets the number `row`, between two others. Those after it get the next numbers. */
   insert(row: number): void {
     const rows = [...this.#rows];

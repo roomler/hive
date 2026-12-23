@@ -175,16 +175,16 @@ const start = computed(() => {
   <template v-if="talk.loaded.value">
     <p v-if="!empty || start !== null" class="start">
       <button v-if="talk.older.value !== 'none'" type="button" :aria-disabled="talk.older.value === 'loading'" @click="talk.loadOlder()">Older lines</button>
-      <span v-if="start !== null" role="status">{{ start }}<template v-if="late !== null && talk.older.value === 'failed'">{{ " " }}{{ late }}</template></span>
+      {{ " " }}<span v-if="start !== null" role="status">{{ start }}<template v-if="late !== null && talk.older.value === 'failed'">{{ " " }}{{ late }}</template></span>
     </p>
     <List v-if="!empty" ref="list" :of="talk" :zone="zone" :today="today" :over="() => top?.offsetHeight ?? 0" @older="talk.loadOlder()" @below="(count) => (below = count)" />
-    <p v-if="talk.unread.value !== null" class="problem unread" role="status">{{ talk.unread.value }}<template v-if="!empty"> What stands above was read before.</template></p>
+    <p v-if="talk.unread.value !== null" class="problem unread" role="status">{{ talk.unread.value }}<template v-if="!empty">{{ " " }}What stands above was read before.</template></p>
     <p v-else-if="empty && talk.older.value === 'none'" class="nothing">Nothing was said yet.</p>
     <p v-if="talk.unfinished.value > 0" class="writing">The harness is writing a line: {{ many(talk.unfinished.value, "byte") }} so far. It is shown once it is whole.</p>
   </template>
   <footer class="foot">
     <p v-if="now !== null" class="now">
-      <span>{{ now.words }}<template v-if="now.when !== ''"> {{ now.when }}</template></span>
+      <span>{{ now.words }}<template v-if="now.when !== ''">{{ " " }}{{ now.when }}</template></span>
       <template v-for="(tool, place) in now.tools" :key="place">{{ " " }}<span class="tool"><bdi class="text mono name">{{ tool.name }}</bdi> {{ tool.when }}</span></template>
       <template v-if="now.more > 0">{{ " " }}<span>and {{ now.more }} more</span></template>
       <template v-if="session.behind.value">{{ " " }}<span>as Hive knew it last</span></template>
