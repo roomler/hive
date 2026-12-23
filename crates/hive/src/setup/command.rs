@@ -26,6 +26,7 @@ use hive_core::place::System;
 
 use crate::cli::out::text::printable;
 use crate::cli::words::{Command, Kind, Run, Streams, Value, Word};
+use crate::doctor::checks::on_path;
 
 use super::binary;
 use super::harness::{self, Again, Call};
@@ -33,6 +34,7 @@ use super::joins::{claude_options, setup_claude};
 use super::layout::{Layout, NoLayout};
 use super::path;
 use super::record::{self, PathDone};
+use super::serving::{self, Serving};
 use super::session;
 use super::steps::{self, Found, Options, Outcome, Real, State, carry_out, planned, tell};
 
@@ -559,9 +561,18 @@ fn setup(
         Ok(outcome) => {
             let again = found.again(&options);
             let code = ended(&outcome, &options, &found.layout, &again, output, errors);
-            let next = steps::next_of_the_harness(&options, &found);
-            if let Some(next) = next.filter(|_| outcome.done() && !options.json) {
-                tell(output, "hive setup", &next);
+            if !outcome.undo && !outcome.done() {
+                let now = serving::serving(&found.layout.home, &found.layout.program());
+                if let Some(start) = steps::start_by_hand(&outcome, &found, &now) {
+                    tell(errors, "hive setup", &start);
+                }
+            }
+            if outcome.done() && !options.json {
+                let mut next = steps::last_words(&options, &found);
+                next.extend(steps::next_of_the_harness(&options, &found));
+                for next in next {
+                    tell(output, "hive setup", &next);
+                }
             }
             code
         }
@@ -754,7 +765,22 @@ fn found(
     let entry = (options.undo && !options.no_logon && logon && !noted)
         .then(|| steps::entry_of(&this, &layout.home))
         .flatten();
+    let (serving, first) = if options.undo {
+        (Serving::Not { before: false }, None)
+    } else {
+        let first = on_path(&crate::doctor::machine::Real, "hive")
+            .filter(|first| !options.no_path && !binary::same_file(first, &program))
+            .filter(|first| {
+                let path = env("PATH").unwrap_or_default();
+                first.parent().is_some_and(|other| {
+                    serving::first_before(layout.system, &path, &layout.bin, other)
+                })
+            });
+        (serving::serving(&layout.home, &program), first)
+    };
     Ok(Found {
+        serving,
+        first,
         this_is_installed: installed && binary::same_file(&this, &program),
         logon,
         elevated: session::elevated(),

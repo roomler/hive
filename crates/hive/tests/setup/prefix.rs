@@ -12,7 +12,9 @@ use std::process::{Command, Output, Stdio};
 
 use hive::daemon::ids;
 use hive::daemon::install::{Entry, Installed as Entered, installed};
+use hive::setup::binary::same_file;
 use hive::setup::record::{self, LogonDone};
+use hive::setup::serving::{Serving, serving};
 use hive::setup::steps::{Outcome, State};
 use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
 use hive_core::time::Timestamp;
@@ -736,6 +738,96 @@ fn an_upgrade_under_a_prefix_replaces_the_binary_and_keeps_the_home() {
         !folders.prefix.exists(),
         "undo leaves no prefix that setup made"
     );
+}
+
+/// A daemon that runs from another folder goes on beside no setup: the first one stops it, and so does
+/// one that is run again from setup's own place. The daemon of setup serves then, and a setup that
+/// finds that one leaves it as it is.
+#[test]
+fn setup_stops_a_daemon_of_another_program_and_starts_its_own() {
+    let folders = Folders::new("setup-prefix-another");
+    let (home, program) = (folders.prefix_home(), folders.program());
+    let older = older_build(&folders);
+    let daemon = |program: &Path, word: &str| {
+        let ran = run(program, ["daemon", word], &home, &folders.profile);
+        assert!(ran.status.success(), "{}", said(&ran));
+    };
+    let words = ["--no-logon", "--no-harness"];
+    for installed in [false, true] {
+        if installed {
+            daemon(&program, "stop");
+        }
+        daemon(&older, "start");
+        let found = serving(&home, &program);
+        let ran = folders.setup(if installed { &program } else { this_build() }, &words);
+        if !program.is_file() {
+            // Nothing else would stop it once the test has failed.
+            daemon(&older, "stop");
+        }
+        assert!(
+            matches!(&found, Serving::Other(file) if same_file(file, &older)),
+            "{found:?}"
+        );
+        let set_up = outcome(&ran, 0);
+        let stopped = set_up.steps.iter().find(|ran| ran.step == "stop_daemon");
+        let stopped = stopped.expect("setup stops it");
+        assert_eq!(stopped.state, State::Done);
+        assert!(stopped.says.contains("older"), "{}", stopped.says);
+        assert_eq!(
+            serving(&home, &program),
+            Serving::Ours,
+            "installed: {installed}"
+        );
+    }
+    let before = fs::read(home.join("daemon.json")).expect("the daemon names itself");
+    let again = outcome(&folders.setup(&program, &words), 0);
+    assert!(again.steps.iter().all(|ran| ran.step != "stop_daemon"));
+    let after = fs::read(home.join("daemon.json")).expect("the daemon names itself");
+    assert_eq!(after, before, "the same daemon goes on");
+    let undo = ["--no-logon", "--no-harness", "--undo", "--remove-home"];
+    outcome(&folders.setup(this_build(), &undo), 0);
+}
+
+/// Where the new daemon does not come up, and neither does the one before, the last line of setup says
+/// how to start one, once: that command starts it as soon as what was in the way is gone.
+#[test]
+fn a_setup_whose_daemon_does_not_come_up_ends_with_how_to_start_one() {
+    let folders = Folders::new("setup-prefix-no-daemon");
+    let (home, program) = (folders.prefix_home(), folders.program());
+    let older = older_build(&folders);
+    let daemon = |program: &Path, word: &str| {
+        let ran = run(program, ["daemon", word], &home, &folders.profile);
+        assert!(ran.status.success(), "{}", said(&ran));
+    };
+    let words = ["--no-logon", "--no-harness"];
+    daemon(&older, "start");
+    // The daemon that runs has read its ids, and no other start reads these.
+    let ids = home.join("ids.json");
+    let kept = fs::read(&ids).expect("the ids read");
+    fs::write(&ids, "{}").expect("the ids are damaged");
+    for by_hand in [false, true] {
+        let ran = folders.setup(this_build(), &words);
+        let errors = String::from_utf8_lossy(&ran.stderr).into_owned();
+        let failed = outcome(&ran, 1);
+        let mut ends = vec![("logon".to_owned(), State::Failed)];
+        if !by_hand {
+            // The new program, and then the one before.
+            ends.extend([(); 2].map(|()| ("start_again".to_owned(), State::Failed)));
+        }
+        let all = states(&failed);
+        assert_eq!(all[all.len() - ends.len()..], ends, "{failed:?}");
+        let last = errors.lines().last().expect("setup says how it ended");
+        assert!(last.contains(&home.display().to_string()), "{errors}");
+        let start = hive::setup::harness::typed(&program, "daemon start");
+        let ends = format!("With HIVE_HOME set to it, this starts one: {start}");
+        assert!(last.ends_with(&ends), "{errors}");
+        assert_eq!(errors.matches("no daemon runs in ").count(), 1, "{errors}");
+    }
+    fs::write(&ids, &kept).expect("the ids are whole again");
+    daemon(&program, "start");
+    assert_eq!(serving(&home, &program), Serving::Ours);
+    let undo = ["--no-logon", "--no-harness", "--undo", "--remove-home"];
+    outcome(&folders.setup(this_build(), &undo), 0);
 }
 
 /// An upgrade that fails after it stopped the daemon leaves the home with a daemon, and says the

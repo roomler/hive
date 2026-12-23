@@ -15,9 +15,11 @@
 //! daemon makes at its first start; `hive setup claude` for each profile; the record.
 //!
 //! A setup that stopped a daemon that ran, and whose later step fails before the daemon runs
-//! again, starts it again through the program that is in place then ([`Step::StartAgain`]): the
-//! new one where it was placed, and else the one before. So no failure leaves a home without the
-//! daemon that it had. Undo stops the daemon because it is asked to, and starts none.
+//! again, starts one again through the program that is in place then ([`Step::StartAgain`]): the
+//! new one where it was placed, and else the one before, or this program where none was installed.
+//! Where that does not come up and the daemon
+//! was one of another program, that program starts it. Where no daemon runs after all of it, the
+//! command ends with how to start one ([`start_by_hand`]). Undo stops the daemon because it is asked to, and starts none.
 //!
 //! An entry of the start at logon that this user may not change stops neither setup nor undo: `hive
 //! daemon install` and `uninstall` do the rest, and say so in the last line of their errors
@@ -58,6 +60,7 @@ use super::layout::Layout;
 use super::made::{self, Taken, Unproven};
 use super::path::{self, Added, Note};
 use super::record::{self, FileDone, HarnessDone, LogonDone, PathDone, Record};
+use super::serving::Serving;
 use crate::cli::out::text::printable;
 use crate::daemon::command::REST_DONE;
 
@@ -68,8 +71,11 @@ pub enum Step {
     Guard,
     /// Stop the daemon of the home through the program that is installed, before it is replaced.
     StopDaemon {
-        /// The installed program.
+        /// The installed program, or this one where none is installed.
         program: PathBuf,
+        /// The file that the daemon runs, where that is another program or another version than the one
+        /// at setup's place.
+        other: Option<PathBuf>,
     },
     /// Start the daemon that [`Step::StopDaemon`] stopped again, after a later step of setup
     /// failed. No plan holds it: the runner adds it ([`run`]).
@@ -179,12 +185,16 @@ impl Step {
                 "refuse a database of a newer Hive in {}",
                 layout.home.display()
             ),
-            Self::StopDaemon { program } => {
+            Self::StopDaemon { program, other } => {
                 let stop = Call::of(layout, program).line("daemon stop", &[]);
-                format!("stop the daemon of the home with {stop}")
+                let runs = other
+                    .as_ref()
+                    .map(|other| format!(", which runs {},", other.display()))
+                    .unwrap_or_default();
+                format!("stop the daemon of the home{runs} with {stop}")
             }
             Self::StartAgain { program } => format!(
-                "start the daemon that ran before again: run {} with HIVE_HOME={}",
+                "start a daemon of the home again: run {} with HIVE_HOME={}",
                 harness::typed(program, "daemon start"),
                 harness::quoted(&layout.home.to_string_lossy())
             ),
@@ -362,6 +372,10 @@ pub struct Found {
     pub gone: Vec<PathBuf>,
     /// For undo, what is wrong with a folder of `--gone` or of `--config-dir`, for which it stops.
     pub wrong: Vec<String>,
+    /// For setup, the daemon of the home as setup begins.
+    pub serving: Serving,
+    /// For setup, another `hive` that a terminal finds before the one of setup.
+    pub first: Option<PathBuf>,
     /// For undo of a record that names no entry of the start at logon: the program that the entry of
     /// this home runs, where the system has one all the same ([`entry_of`]).
     pub entry: Option<PathBuf>,
@@ -533,9 +547,20 @@ fn plan_setup(options: &Options, found: &Found) -> Plan {
         });
     }
     steps.push(Step::Guard);
-    if found.installed && !found.this_is_installed {
+    // `daemon start` and `daemon install` start none beside a daemon that answers.
+    let other = match &found.serving {
+        Serving::Other(file) => Some(file.clone()),
+        _ => None,
+    };
+    let stays = !found.installed && found.serving == Serving::Unknown;
+    if found.installed && !found.this_is_installed || other.is_some() || stays {
         steps.push(Step::StopDaemon {
-            program: program.clone(),
+            program: if found.installed {
+                program.clone()
+            } else {
+                found.this.clone()
+            },
+            other,
         });
     }
     steps.push(Step::PlaceBinary {
@@ -1209,6 +1234,73 @@ pub fn next_of_the_harness(options: &Options, found: &Found) -> Option<String> {
     })
 }
 
+/// What a person has to know once setup is done, and no step says: that a terminal finds another
+/// `hive` first, and that a page of Hive which was open before asks for a new code, since its
+/// credential ended with the daemon of before.
+pub fn last_words(options: &Options, found: &Found) -> Vec<String> {
+    if options.undo {
+        return Vec::new();
+    }
+    let program = found.layout.program();
+    let mut says = Vec::new();
+    if let Some(first) = &found.first {
+        says.push(format!(
+            "another hive stands first on the path, {}: a terminal runs that one, and the hooks run {}. Take it away, or put {} before its folder on the path",
+            first.display(),
+            program.display(),
+            found.layout.bin.display()
+        ));
+    }
+    let stops = plan(options, found)
+        .steps
+        .iter()
+        .any(|step| matches!(step, Step::StopDaemon { .. }));
+    let anew = match found.serving {
+        Serving::Not { before } => before,
+        _ => stops,
+    };
+    if anew {
+        let with = if found.layout.default_home {
+            String::new()
+        } else {
+            format!(", with HIVE_HOME set to {}", found.layout.home.display())
+        };
+        says.push(format!(
+            "a page of Hive that was open before asks for a new code, which this gives{with}: {}",
+            harness::typed(&program, "open")
+        ));
+    }
+    says
+}
+
+/// How the person starts the daemon after a setup that failed, where none runs in the home though one
+/// did before or a step was to start one. `now` is the daemon of the home after the run. A run that
+/// stopped at the guard changed nothing, and what ran before starts as it did.
+pub fn start_by_hand(outcome: &Outcome, found: &Found, now: &Serving) -> Option<String> {
+    let Serving::Not { before } = now else {
+        return None;
+    };
+    let failed = |name: &str| {
+        let mut steps = outcome.steps.iter();
+        steps.any(|ran| ran.state == State::Failed && ran.step == name)
+    };
+    if outcome.undo || outcome.done() || failed("guard") || !(*before || failed("logon")) {
+        return None;
+    }
+    let program = Some(found.layout.program()).filter(|program| program.is_file());
+    let program = program.unwrap_or_else(|| found.this.clone());
+    let with = if found.layout.default_home {
+        "This"
+    } else {
+        "With HIVE_HOME set to it, this"
+    };
+    Some(format!(
+        "no daemon runs in {} now. {with} starts one: {}",
+        found.layout.home.display(),
+        harness::typed(&program, "daemon start")
+    ))
+}
+
 /// Adds a profile to the record, where it is not there.
 pub(super) fn add_profile(record: &mut Record, profile: &Path) {
     match &mut record.harness {
@@ -1527,12 +1619,13 @@ fn note_looked(
 /// Runs the steps of a plan in order with a doer (the module doc), saying each on `output` as it
 /// ends. Stops at the first step that fails, which it does not say there: the outcome holds why,
 /// and the command says it once, with what to run next. Where a daemon that ran was stopped and
-/// does not run again by then, [`Step::StartAgain`] follows the step that failed.
+/// does not run again by then, [`Step::StartAgain`] follows the step that failed, and once more through
+/// the other program that the daemon ran, where the first does not start it.
 pub fn run(plan: &Plan, layout: &Layout, doer: &mut dyn Doer, output: &mut dyn Write) -> Outcome {
     let home = &layout.home;
     let mut record = plan.record.clone();
     let mut ran = Vec::new();
-    // The program whose daemon was stopped, until a daemon runs again.
+    // The program that stopped the daemon and the other one that it ran, until a daemon runs again.
     let mut stopped = None;
     let had = was_a_home(plan, layout);
     // The program, where it is kept for another home.
@@ -1595,10 +1688,10 @@ pub fn run(plan: &Plan, layout: &Layout, doer: &mut dyn Doer, output: &mut dyn W
             // undo takes out what the record names.
             record.logon = Some(LogonDone::Installed);
         }
-        if let Step::StopDaemon { program } = step
+        if let Step::StopDaemon { program, other } = step
             && doer.daemon_runs()
         {
-            stopped = Some(program);
+            stopped = Some((program, other.as_ref()));
         }
         let before = if plan.undo || matches!(step, Step::Guard) {
             Ok(())
@@ -1678,7 +1771,11 @@ pub fn run(plan: &Plan, layout: &Layout, doer: &mut dyn Doer, output: &mut dyn W
         }
     }
     let failed = ran.last().is_some_and(|ran| ran.state == State::Failed);
-    if let Some(program) = stopped.filter(|_| failed || waits) {
+    let again = stopped.filter(|_| failed || waits).map(|(program, other)| {
+        let other = other.filter(|other| !binary::same_file(other, program));
+        std::iter::once(program).chain(other)
+    });
+    for program in again.into_iter().flatten() {
         let step = Step::StartAgain {
             program: program.clone(),
         };
@@ -1690,6 +1787,9 @@ pub fn run(plan: &Plan, layout: &Layout, doer: &mut dyn Doer, output: &mut dyn W
             ),
         };
         said(&mut ran, output, &step, state, says);
+        if state == State::Done {
+            break;
+        }
     }
     Outcome {
         setup: FORMAT,
@@ -1803,12 +1903,21 @@ fn told(step: &Step, done: &Done, layout: &Layout, undo: bool) -> (State, String
             "the database of {} is of a schema that this build knows",
             layout.home.display()
         )),
-        (Step::StopDaemon { program }, _) => done_with(format!(
+        (
+            Step::StopDaemon {
+                other: Some(other), ..
+            },
+            _,
+        ) => done_with(format!(
+            "the daemon of the home ran {} and is stopped: from now on it runs the program of setup",
+            other.display()
+        )),
+        (Step::StopDaemon { program, .. }, _) => done_with(format!(
             "the daemon of the home is stopped through {}, so that its binary can be replaced",
             program.display()
         )),
         (Step::StartAgain { program }, _) => done_with(format!(
-            "the daemon that ran before is started again through {}",
+            "a daemon of the home runs again, started through {}",
             program.display()
         )),
         (Step::PlaceBinary { target, .. }, Done::Placed(placed)) => match placed {
@@ -1994,7 +2103,7 @@ impl Doer for Real {
                     ),
                 )),
             },
-            Step::StopDaemon { program } => self.stop(
+            Step::StopDaemon { program, .. } => self.stop(
                 program,
                 &words(&["daemon", "stop"]),
                 output,
@@ -2607,6 +2716,8 @@ mod tests {
         fail: Option<&'static str>,
         runs: bool,
         starts_again: bool,
+        /// The program that starts the daemon again where another does not.
+        starts_through: Option<PathBuf>,
         locked: bool,
         /// Whether the entry of the start at logon waits for the desktop.
         waits: bool,
@@ -2655,7 +2766,9 @@ mod tests {
             if self.fail == Some(step.name()) {
                 return Err(io::Error::other("the test fails it"));
             }
-            if !self.starts_again && matches!(step, Step::StartAgain { .. }) {
+            if !self.starts_again
+                && matches!(step, Step::StartAgain { program } if self.starts_through.as_ref() != Some(program))
+            {
                 return Err(io::Error::other("it does not start"));
             }
             Ok(match step {
@@ -2702,6 +2815,8 @@ mod tests {
             away: Vec::new(),
             gone: Vec::new(),
             wrong: Vec::new(),
+            serving: Serving::Not { before: false },
+            first: None,
             entry: None,
             stale: Vec::new(),
             lines_kept: Vec::new(),
@@ -2721,6 +2836,7 @@ mod tests {
             fail,
             runs: true,
             starts_again: true,
+            starts_through: None,
             locked: false,
             waits: false,
             reads: true,
@@ -2973,10 +3089,75 @@ mod tests {
                 "{fail}: the command says a failure once, on the standard error: {output}"
             );
             assert_eq!(
-                output.contains("the daemon that ran before is started again"),
+                output.contains("a daemon of the home runs again"),
                 starts_again,
                 "{fail}: {output}"
             );
+        }
+    }
+
+    /// A daemon of another program that setup stopped is started again through that program where the
+    /// new one does not come up. Where that one does not either, the command says how to start one.
+    #[test]
+    fn a_new_daemon_that_does_not_come_up_leaves_the_one_before_or_a_line_that_starts_one() {
+        let home = Home::new("setup-steps-before").expect("a folder of the test");
+        let mut found = found(&home);
+        let other = home.folder().join("elsewhere").join("hive");
+        found.serving = Serving::Other(other.clone());
+        let not = Serving::Not { before: true };
+        for starts_through in [None, Some(other.clone())] {
+            let comes_up = starts_through.is_some();
+            let mut doer = seen(&found, Some("logon"));
+            doer.starts_again = false;
+            doer.starts_through = starts_through;
+            let outcome = carry_out(&Options::default(), &found, &mut doer, &mut io::sink())
+                .expect("a process that is not elevated runs");
+            let last = if comes_up { State::Done } else { State::Failed };
+            assert_eq!(
+                states(&outcome)[outcome.steps.len() - 3..],
+                [
+                    ("logon", State::Failed),
+                    ("start_again", State::Failed),
+                    ("start_again", last)
+                ]
+            );
+            let through = [&found.this, &other].map(|program| Step::StartAgain {
+                program: program.clone(),
+            });
+            assert_eq!(doer.steps[doer.steps.len() - 2..], through);
+            assert_eq!(start_by_hand(&outcome, &found, &found.serving), None);
+            let says = start_by_hand(&outcome, &found, &not).expect("no daemon runs");
+            // The home stands before the command, so that what a person copies is the command.
+            let start = harness::typed(&found.this, "daemon start");
+            let (home, command) = says.split_once(" starts one: ").expect("the command");
+            assert!(home.contains("HIVE_HOME set to it"), "{says}");
+            assert_eq!(command, start);
+            assert_eq!(says.lines().count(), 1, "{says}");
+        }
+        // Where the first start brings it up, the other program is not asked.
+        let mut doer = seen(&found, Some("place_binary"));
+        let outcome = carry_out(&Options::default(), &found, &mut doer, &mut io::sink())
+            .expect("a process that is not elevated runs");
+        assert_eq!(states(&outcome).last(), Some(&("start_again", State::Done)));
+        assert_eq!(
+            doer.steps.last(),
+            Some(&Step::StartAgain {
+                program: found.this.clone()
+            })
+        );
+        // A daemon that the person stopped is named too, and one that never was is not.
+        found.serving = not.clone();
+        for (fail, now, told) in [
+            ("place_binary", not.clone(), true),
+            ("place_binary", Serving::Not { before: false }, false),
+            ("logon", Serving::Not { before: false }, true),
+            ("guard", not.clone(), false),
+        ] {
+            let mut doer = seen(&found, Some(fail));
+            let outcome = carry_out(&Options::default(), &found, &mut doer, &mut io::sink())
+                .expect("a process that is not elevated runs");
+            let says = start_by_hand(&outcome, &found, &now);
+            assert_eq!(says.is_some(), told, "{fail}: {now:?}");
         }
     }
 
@@ -4021,6 +4202,8 @@ mod tests {
             away: Vec::new(),
             gone: Vec::new(),
             wrong: Vec::new(),
+            serving: Serving::Not { before: false },
+            first: None,
             entry: None,
             stale: Vec::new(),
             lines_kept: Vec::new(),

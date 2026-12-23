@@ -160,6 +160,12 @@ pub fn daemon_of(home: &Path, program: &Path) -> Option<Running> {
     })
 }
 
+/// The file that the process `process` runs, by the path that it has now and that opens it:
+/// `crate::daemon::sources` gives the one that the system keeps by its device, which opens nothing.
+pub fn file_of(process: u32) -> Option<PathBuf> {
+    calls::file_of(process)
+}
+
 /// A process that runs, held open so that its number stays its own.
 #[derive(Debug)]
 pub struct Running {
@@ -255,22 +261,32 @@ mod calls {
         wait(&handle, most)
     }
 
+    /// The path of the file that the process `process` runs, where it runs and the system says it.
+    pub(super) fn file_of(process: u32) -> Option<PathBuf> {
+        image(&opened(process, PROCESS_QUERY_LIMITED_INFORMATION)?)
+    }
+
     /// A handle of the process `process`, with the right to wait for it, where it runs and runs
     /// the file `program`.
     pub(super) fn running(process: u32, program: &Path) -> Option<OwnedHandle> {
+        let rights = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+        let handle = opened(process, rights)?;
+        binary::same_file(&image(&handle)?, program).then_some(handle)
+    }
+
+    /// A handle of the process `process` with `rights`, where it runs.
+    fn opened(process: u32, rights: u32) -> Option<OwnedHandle> {
         // SAFETY: the call takes a number and gives a handle or none.
-        let raw = unsafe {
-            OpenProcess(
-                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-                0,
-                process,
-            )
-        };
+        let raw = unsafe { OpenProcess(rights, 0, process) };
         if raw.is_null() {
             return None;
         }
         // SAFETY: the call gave a handle of a process, which this value owns and closes.
-        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        Some(unsafe { OwnedHandle::from_raw_handle(raw) })
+    }
+
+    /// The path of the file that the process of `handle` runs, which has the right to query it.
+    fn image(handle: &OwnedHandle) -> Option<PathBuf> {
         let mut name = vec![0_u16; PATH_MOST];
         let mut size = u32::try_from(name.len()).unwrap_or(u32::MAX);
         // SAFETY: the handle is open with the right to query it, and the call writes at most
@@ -287,8 +303,7 @@ mod calls {
             return None;
         }
         name.truncate(usize::try_from(size).unwrap_or(0));
-        let image = PathBuf::from(OsString::from_wide(&name));
-        binary::same_file(&image, program).then_some(handle)
+        Some(PathBuf::from(OsString::from_wide(&name)))
     }
 
     /// Waits for the process of `handle` to end, at most `most`, and says whether it ended. A

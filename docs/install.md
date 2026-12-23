@@ -148,7 +148,7 @@ Then open in your own browser the address that `hive open --print` prints on the
 
 ## An upgrade
 
-Download, check and unpack the new version as above, and run its `setup`. It stops the daemon, puts the new program in the place of the old one and starts the daemon again. Your home, with its history, stays. Sessions of Claude Code that run go on, and their hooks run the new program. A version older than the one that wrote your history is refused before anything changes.
+Download, check and unpack the new version as above, and run its `setup`. It stops the daemon, also one that runs from another folder, puts the new program in the place of the old one and starts the daemon again. A page of Hive that was open then asks for a new code, which `hive open` gives. Where the new daemon does not come up, setup starts the one that ran before, or its last line says how to start one. Where another `hive` stands before the one of setup on your path, setup names it as its last word. Your home, with its history, stays. Sessions of Claude Code that run go on, and their hooks run the new program. A version older than the one that wrote your history is refused before anything changes.
 
 ## Take Hive out
 

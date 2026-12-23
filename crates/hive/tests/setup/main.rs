@@ -104,7 +104,8 @@ where
 
 /// Every command that setup and undo print names the program and the home that it is for: a person
 /// may have a daily Hive beside the one of the test, and a bare `hive setup --undo` would undo that
-/// one. No home of a test is the default one. What a step ran stands in brackets, and is none to type.
+/// one. No home of a test is the default one. What a step ran stands in brackets, and is none to type,
+/// and neither is the name with a colon at which `hive daemon start` begins what it says.
 fn every_command_is_whole(output: &Output) {
     const COMMANDS: [&str; 5] = [" setup", " daemon ", " doctor", " import", " selftest"];
     let text = [&output.stdout[..], b"\n", &output.stderr].concat();
@@ -120,7 +121,11 @@ fn every_command_is_whole(output: &Output) {
             let (before, after) = (&said_by_setup[..at], &said_by_setup[at + name.len()..]);
             let after = after.strip_prefix(".exe").unwrap_or(after);
             let after = after.trim_start_matches(['"', '\'']);
-            if before.ends_with('(') || !COMMANDS.iter().any(|command| after.starts_with(command)) {
+            let says = after.starts_with(" daemon start: ");
+            if before.ends_with('(')
+                || says
+                || !COMMANDS.iter().any(|command| after.starts_with(command))
+            {
                 continue;
             }
             assert!(
@@ -129,7 +134,9 @@ fn every_command_is_whole(output: &Output) {
                 said(output)
             );
             assert!(
-                after.contains(" --home ") || after.contains(" with HIVE_HOME"),
+                after.contains(" --home ")
+                    || after.contains(" with HIVE_HOME")
+                    || before.contains("ith HIVE_HOME set to "),
                 "a command without its home: {line}\n{}",
                 said(output)
             );
