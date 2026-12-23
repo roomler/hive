@@ -47,8 +47,15 @@
 //! ([`super::handle::held`]), is no such case in the walk of the importer. That says nothing of who
 //! may write it, and its rights read beside the program that holds it ([`Handle::beside`]). So the
 //! walk gives it as any other, and the importer judges it and leaves it for a later tick
-//! ([`super::importer`], The read). One whose rights do not read, as under an oplock, is refused, and
-//! so is a folder that another program holds, as nothing under it can be looked at meanwhile.
+//! ([`super::importer`], The read). One whose rights do not read, as under an oplock, is refused.
+//!
+//! A folder that another program holds is refused as well, as nothing under it can be looked at
+//! meanwhile, a right of another account among that. But the walk says of it whether nobody but a
+//! program of the user or of the system can be the one that holds it ([`Walked::held`]): its
+//! judgement passes beside that program ([`Handle::beside`]), that of its way as well for a listed
+//! folder, and no other account has a right by which it could hold it
+//! ([`Handle::others_may_hold`]). The importer waits for such a folder ([`super::importer`], A folder
+//! that another program holds).
 //!
 //! Where an open, a listing or a judgement fails because the system has no more open files or
 //! memory for the process ([`super::handle::wanting`]), nothing is refused and nothing is unread:
@@ -232,6 +239,9 @@ pub struct Walked {
     /// The folders under it that the judgement of their handles refused, or that did not open or
     /// read: the walk passed each over with everything under it.
     pub refused: Vec<Refused>,
+    /// The identities of the folders among the refused ones that did not open as a program holds
+    /// them, which nobody but one of the user or of the system can be (the module doc).
+    pub held: BTreeSet<Identity>,
     /// The transcripts under it that did not open or read, and those that the judgement of their
     /// handles refused, where the walk judges them.
     pub refused_transcripts: Vec<Refused>,
@@ -269,6 +279,9 @@ pub enum Looked {
         identity: Option<Identity>,
         /// Whether the user or the system owns it, where it opened as a folder.
         own: bool,
+        /// Whether nobody but a program of the user or of the system can be the one that holds it (the
+        /// module doc).
+        held: bool,
         /// Why.
         error: io::Error,
     },
@@ -306,11 +319,13 @@ pub fn listed(
         Err(Shut::Refused {
             identity,
             own,
+            held,
             error,
         }) => {
             return Looked::Refused {
                 identity,
                 own,
+                held,
                 error,
             };
         }
@@ -326,6 +341,7 @@ pub fn listed(
         return Looked::Refused {
             identity: top.identity,
             own: top.own,
+            held: false,
             error: top.error,
         };
     }
@@ -342,8 +358,45 @@ enum Shut {
     Refused {
         identity: Option<Identity>,
         own: bool,
+        held: bool,
         error: io::Error,
     },
+}
+
+/// The identity of the folder at `path` that did not open with `error`, where nobody but a program
+/// of the user or of the system can be the one that holds it (the module doc): a program holds it,
+/// no other account could hold what `beside` opens beside that program, and `judge` passes it, so the
+/// user or the system owns it. `above` holds the folder above it; where that is `None` it is a listed
+/// folder, whose way is judged as well. `None` where any of these does not pass or does not read. That
+/// the system has no more open files or memory for the look says nothing of the folder, and is the
+/// error. The walk asks it of a folder, and the read of a transcript of the folder that holds it
+/// ([`super::importer`], The read).
+pub(super) fn held_by_the_user(
+    (path, error): (&Path, &io::Error),
+    beside: impl FnOnce() -> io::Result<Handle>,
+    above: Option<&Handle>,
+    judge: &dyn Judge,
+) -> io::Result<Option<Identity>> {
+    if !held(error) {
+        return Ok(None);
+    }
+    let look = || {
+        let folder = beside()?;
+        if folder.others_may_hold(above)? {
+            return Ok(None);
+        }
+        if above.is_some() {
+            judge.judge(&folder, path, What::Folder)?;
+        } else {
+            judge.judge(&folder, path, What::Listed)?;
+            judge.way(path)?;
+        }
+        folder.identity().map(Some)
+    };
+    match look() {
+        Err(again) if wanting(&again) => Err(again),
+        looked => Ok(looked.unwrap_or(None)),
+    }
 }
 
 /// The listed folder `folder`, held open with its identity where a walk may go under it, as
@@ -354,6 +407,19 @@ fn top(folder: &Path, judge: &dyn Judge) -> Result<(Handle, Identity), Shut> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(Shut::Unread(error)),
         Err(error) if wanting(&error) => return Err(Shut::Wanting(error)),
         Err(error) => {
+            let beside = || Handle::listed_beside(folder);
+            match held_by_the_user((folder, &error), beside, None, judge) {
+                Ok(None) => {}
+                Ok(identity) => {
+                    return Err(Shut::Refused {
+                        identity,
+                        own: true,
+                        held: true,
+                        error,
+                    });
+                }
+                Err(again) => return Err(Shut::Wanting(again)),
+            }
             // Looked at for its identity and its owner alone, and refused.
             let glimpse = match Handle::glimpse_listed(folder) {
                 Err(again) if again.kind() == io::ErrorKind::NotFound => {
@@ -363,6 +429,7 @@ fn top(folder: &Path, judge: &dyn Judge) -> Result<(Handle, Identity), Shut> {
                 glimpse => glimpse.ok(),
             };
             return Err(Shut::Refused {
+                held: false,
                 identity: glimpse.map(|glimpse| glimpse.identity),
                 own: judge.glimpsed(
                     folder,
@@ -380,6 +447,7 @@ fn top(folder: &Path, judge: &dyn Judge) -> Result<(Handle, Identity), Shut> {
             return Err(Shut::Refused {
                 identity: None,
                 own: judge.glimpsed(folder, Kind::Folder, None),
+                held: false,
                 error,
             });
         }
@@ -391,6 +459,7 @@ fn top(folder: &Path, judge: &dyn Judge) -> Result<(Handle, Identity), Shut> {
         Shut::Refused {
             identity: Some(identity),
             own: judge.owned(&handle, folder),
+            held: false,
             error,
         }
     };
@@ -570,10 +639,22 @@ fn under(
         let path = top.path.join(&name);
         let above = top.above.clone();
         let opened = top.handle.open(&name);
-        // A folder that does not open, for any cause but that it is not there, is looked at for
-        // its identity and its owner alone, and refused.
-        let glimpsed = match &opened {
-            Err(error) if error.kind() != io::ErrorKind::NotFound && !wanting(error) => {
+        // Where nobody but a program of the user or of the system can hold it, it is given so.
+        let held = match &opened {
+            Err(error) => held_by_the_user(
+                (&path, error),
+                || top.handle.beside(&name, Kind::Folder),
+                Some(&top.handle),
+                judge,
+            ),
+            Ok(_) => Ok(None),
+        };
+        // Any other folder that does not open, for any cause but that it is not there, is looked at
+        // for its identity and its owner alone, and refused.
+        let glimpsed = match (&opened, &held) {
+            (Err(error), Ok(None))
+                if error.kind() != io::ErrorKind::NotFound && !wanting(error) =>
+            {
                 Some(top.handle.glimpse(&name, &path))
             }
             _ => None,
@@ -598,6 +679,24 @@ fn under(
                 continue;
             }
             Err(error) => {
+                match held {
+                    Ok(None) => {}
+                    Ok(identity) => {
+                        walked.held.extend(identity);
+                        walked.refused.push(Refused {
+                            path,
+                            identity,
+                            above,
+                            own: true,
+                            error,
+                        });
+                        continue;
+                    }
+                    Err(again) => {
+                        walked.wanting = Some(again);
+                        continue;
+                    }
+                }
                 match glimpsed {
                     // A file where the listing gave a folder.
                     Some(Ok(glimpse)) if glimpse.kind == Kind::File => {
@@ -731,7 +830,7 @@ fn level(
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) if wanting(&error) => walked.wanting = Some(error),
                 Err(error) if judged == Judged::AtTheRead && held(&error) => {
-                    match handle.beside(&name) {
+                    match handle.beside(&name, Kind::File) {
                         // Another program holds it: found as any other, and judged at its read.
                         Ok(file) => {
                             let own = under_marked.then(|| judge.owned(&file, &path.join(&name)));

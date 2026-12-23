@@ -760,6 +760,31 @@ pub fn own_open(file: &File, folder: bool, looks: &Looks) -> io::Result<()> {
     }
 }
 
+/// Whether an account other than the user's own and the system's could hold the folder that `file`
+/// holds open, so that no other open lists it: on Windows by a right on it to list or to traverse
+/// it, to write it or to delete it, as an open that asks for one of these may share the folder with
+/// nobody, or by the right to delete a child of the folder `above` it, which lets it be opened to
+/// delete it. An open that asks for none of these keeps no other from it. On the systems with file
+/// modes no open is kept from a folder so, and it is `true`: a caller that asks there waits for
+/// nobody.
+pub(super) fn others_may_hold(file: &File, above: Option<&File>) -> io::Result<bool> {
+    #[cfg(windows)]
+    {
+        if rights::read_of(file)?.others & rights::HOLDS != 0 {
+            return Ok(true);
+        }
+        Ok(match above {
+            Some(above) => rights::read_of(above)?.others & rights::REMOVES != 0,
+            None => false,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (file, above);
+        Ok(true)
+    }
+}
+
 /// Whether the account of the user id `owner` is the user of this process or root.
 #[cfg(unix)]
 #[must_use]
@@ -1249,7 +1274,7 @@ mod rights {
     use std::ptr;
 
     use windows_sys::Win32::Foundation::{
-        ERROR_SUCCESS, GENERIC_ALL, GENERIC_WRITE, HANDLE, LocalFree,
+        ERROR_SUCCESS, GENERIC_ALL, GENERIC_EXECUTE, GENERIC_READ, GENERIC_WRITE, HANDLE, LocalFree,
     };
     use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
@@ -1260,9 +1285,9 @@ mod rights {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
-        FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FileAttributeTagInfo,
-        GetFileInformationByHandleEx, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+        FILE_DELETE_CHILD, FILE_EXECUTE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+        FileAttributeTagInfo, GetFileInformationByHandleEx, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
     };
     use windows_sys::Win32::System::SystemServices::{
         ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE, ACCESS_DENIED_ACE_TYPE,
@@ -1299,6 +1324,22 @@ mod rights {
     /// generic rights that hold a write.
     pub(super) const WRITES: u32 =
         FILE_WRITE_DATA | FILE_APPEND_DATA | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+
+    /// The rights by which another account opens a folder so that it shares it with nobody, and no
+    /// other open lists it: the system holds an open against the share mode of another only where
+    /// that one asks to read, to write, to execute or to delete, which on a folder are to list it,
+    /// to add to it, to traverse it and to delete it. The rights to change who may do what count as
+    /// well, as they give any of these.
+    pub(super) const HOLDS: u32 = FILE_READ_DATA
+        | FILE_EXECUTE
+        | FILE_WRITE_DATA
+        | FILE_APPEND_DATA
+        | DELETE
+        | CHANGES
+        | GENERIC_READ
+        | GENERIC_EXECUTE
+        | GENERIC_WRITE
+        | GENERIC_ALL;
 
     /// The tag of a junction, which a mount of a volume in a folder shares.
     pub(super) const MOUNT_POINT: u32 = IO_REPARSE_TAG_MOUNT_POINT;

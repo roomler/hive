@@ -46,7 +46,10 @@
 //! On Windows it can fail because another program holds the file or the folder ([`held`]): one that
 //! opened it and shares it with nobody, or that locked its bytes. The rights of such a file still
 //! read, through a handle that asks for them and not for its bytes, which no share mode stops
-//! ([`Handle::beside`]). An oplock holds such a handle back too, so there they do not.
+//! ([`Handle::beside`], [`Handle::listed_beside`]). An oplock holds such a handle back too, so there
+//! they do not. What lies in a folder cannot be listed beside the program that holds it, so a folder
+//! tells also whether an account other than the user's could be the one that holds it
+//! ([`Handle::others_may_hold`]).
 //!
 //! A handle is held to the rule of its kind by what the handle itself reads ([`Handle::judge`],
 //! [`Handle::judge_listed`]), as [`folders`] says of the rule by path: on the systems with file
@@ -236,10 +239,11 @@ impl Handle {
     }
 
     /// The entry `name` of this folder, which another program holds so that it does not open to be
-    /// read ([`held`]), opened as itself beside that program to judge it and to read its owner, its
-    /// identity and its length alone. What is no plain file is the error `InvalidData`, and the
-    /// systems with file modes, on which no program holds a file so, give `Unsupported`.
-    pub(super) fn beside(&self, name: &OsStr) -> io::Result<Self> {
+    /// read or listed ([`held`]), opened as itself beside that program to judge it and to read its
+    /// owner, its identity and its length alone. What is not of the kind `kind` is the error
+    /// `InvalidData`, and the systems with file modes, on which no program holds a file so, give
+    /// `Unsupported`.
+    pub(super) fn beside(&self, name: &OsStr, kind: Kind) -> io::Result<Self> {
         if self.kind != Kind::Folder || !is_one_name(name) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -250,10 +254,36 @@ impl Handle {
         {
             #[cfg(test)]
             open::one_more()?;
-            Ok(Self::holding(system::beside(&self.file, name)?, Kind::File))
+            Ok(Self::holding(system::beside(&self.file, name, kind)?, kind))
         }
         #[cfg(not(windows))]
-        Err(io::ErrorKind::Unsupported.into())
+        {
+            let _ = kind;
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    /// The listed folder `folder`, which another program holds so that it does not open to be
+    /// listed, opened beside that program as [`Handle::beside`] opens an entry.
+    pub(super) fn listed_beside(folder: &Path) -> io::Result<Self> {
+        #[cfg(windows)]
+        {
+            #[cfg(test)]
+            open::one_more()?;
+            Ok(Self::holding(system::listed_beside(folder)?, Kind::Folder))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = folder;
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    /// Whether an account other than the user's own and the system's could hold the folder that the
+    /// handle holds, which lies in the folder `above` where one is given
+    /// ([`folders::others_may_hold`]).
+    pub(super) fn others_may_hold(&self, above: Option<&Self>) -> io::Result<bool> {
+        folders::others_may_hold(&self.file, above.map(|above| &above.file))
     }
 
     /// The names of the entries of this folder, each with what the listing says it is, read
@@ -931,20 +961,32 @@ mod system {
         glimpsed(Some(folder), &name, 0)
     }
 
-    /// Opens the plain file `name` of the folder that `folder` holds, relative to its handle and as
-    /// itself, with the rights to read its attributes and its rights and none to read its bytes,
-    /// which no share mode of another open stops.
-    pub(super) fn beside(folder: &File, name: &OsStr) -> io::Result<File> {
+    /// Opens the entry `name` of the folder that `folder` holds, relative to its handle and as
+    /// itself, a folder or a plain file as `wanted` says, with the rights to read its attributes
+    /// and its rights and none to read its bytes or to list it, which no share mode of another open
+    /// stops.
+    pub(super) fn beside(folder: &File, name: &OsStr, wanted: Kind) -> io::Result<File> {
         let name: Vec<u16> = name.encode_wide().collect();
+        looked_at(Some(folder), &name, wanted)
+    }
+
+    /// Opens the listed folder `folder` as itself, by its name in the space of names of the system,
+    /// as [`beside`] opens an entry.
+    pub(super) fn listed_beside(folder: &Path) -> io::Result<File> {
+        looked_at(None, &nt_name(folder)?, Kind::Folder)
+    }
+
+    /// Opens `name`, relative to `root` where one is given, as [`beside`] says.
+    fn looked_at(root: Option<&File>, name: &[u16], wanted: Kind) -> io::Result<File> {
         let rights = FILE_READ_ATTRIBUTES | SYNCHRONIZE | READ_CONTROL;
-        let file = opened(Some(folder), &name, 0, rights)?;
-        match kind(&file)? {
-            Some(Kind::File) => Ok(file),
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "what is looked at is no plain file",
-            )),
+        let file = opened(root, name, 0, rights)?;
+        if kind(&file)? == Some(wanted) {
+            return Ok(file);
         }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "what is looked at is of another kind",
+        ))
     }
 
     /// Looks at the listed folder `folder` as itself, by its name in the space of names of the
