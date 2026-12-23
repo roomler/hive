@@ -723,7 +723,10 @@ impl Control for ClaudeControl {
                     question,
                     Some(steer::QUESTION_TOOL),
                     None,
-                    |waiting| Ok(steer::answer(&waiting.request, &waiting.input, text)),
+                    |waiting| {
+                        steer::answer(&waiting.request, &waiting.input, text)
+                            .map_err(|error| ControlError::Harness(Box::new(error)))
+                    },
                 );
             }
             _ => return Err(ControlError::Cannot),

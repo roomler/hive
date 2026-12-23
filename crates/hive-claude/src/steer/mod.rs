@@ -14,6 +14,9 @@
 //! | the yes to the `can_use_tool` of the tool `AskUserQuestion`, whose `updatedInput` adds `answers`, the text by each question | the answer to a question that the agent asked |
 
 use hive_core::id::ExternalId;
+use hive_rules::guard::halves::made_whole;
+use serde::Serialize;
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
 /// The subtype of the request to interrupt the turn.
@@ -53,26 +56,43 @@ pub const DENIED: &str = "The person denied this call.";
 pub const QUESTION_TOOL: &str = "AskUserQuestion";
 
 /// The line of a yes to the permission asked for under the id of the request, without its line
-/// feed: the call runs with `input`, the input as the session asked for it.
-pub fn allow(request: &str, input: &Value) -> String {
-    answered(
-        request,
-        json!({ "behavior": "allow", "updatedInput": input }),
-    )
+/// feed: the call runs with `input`, the input as the session asked for it. An input of raw JSON
+/// goes back byte for byte, with half of a character or a number past a double in it, since any
+/// other input would be another call.
+pub fn allow<T: Serialize + ?Sized>(request: &str, input: &T) -> String {
+    let decided = Allows {
+        behavior: "allow",
+        updated_input: input,
+    };
+    answered(request, &decided)
+}
+
+/// What a yes decides.
+#[derive(Serialize)]
+struct Allows<'a, T: ?Sized> {
+    behavior: &'static str,
+    #[serde(rename = "updatedInput")]
+    updated_input: &'a T,
 }
 
 /// The line of a no to the permission asked for under the id of the request, without its line
 /// feed ([`DENIED`]).
 pub fn deny(request: &str) -> String {
-    answered(request, json!({ "behavior": "deny", "message": DENIED }))
+    answered(request, &json!({ "behavior": "deny", "message": DENIED }))
 }
 
 /// The line of the answer to a question that the agent asked, without its line feed: the yes to
 /// the permission of its call of [`QUESTION_TOOL`] under the id of the request, whose input gains
 /// `answers`, the text by the words of each question that `input` holds. An input that holds no
-/// question gains no answer.
-pub fn answer(request: &str, input: &Value, text: &str) -> String {
-    let mut input = input.clone();
+/// question gains no answer. Half of a character in the input is U+FFFD there, in a question and in
+/// the key of its answer alike.
+///
+/// # Errors
+///
+/// Where the input does not read as a value, such as one that is nested too deep. Nothing is made
+/// up in its place.
+pub fn answer(request: &str, input: &RawValue, text: &str) -> Result<String, serde_json::Error> {
+    let mut input: Value = serde_json::from_str(&made_whole(input.get()))?;
     let answers: Map<String, Value> = input
         .get("questions")
         .and_then(Value::as_array)
@@ -84,16 +104,36 @@ pub fn answer(request: &str, input: &Value, text: &str) -> String {
     if let Some(object) = input.as_object_mut() {
         object.insert("answers".into(), Value::Object(answers));
     }
-    allow(request, &input)
+    Ok(allow(request, &input))
 }
 
 /// A `control_response` `success` under the id of the request, with what it decided.
-fn answered(request: &str, decided: Value) -> String {
-    json!({
-        "type": "control_response",
-        "response": { "subtype": "success", "request_id": request, "response": decided },
-    })
-    .to_string()
+fn answered(request: &str, decided: &impl Serialize) -> String {
+    let answered = Answered {
+        kind: "control_response",
+        response: Response {
+            subtype: "success",
+            request_id: request,
+            response: decided,
+        },
+    };
+    serde_json::to_string(&answered).unwrap_or_else(|error| unreachable!("a line of JSON: {error}"))
+}
+
+/// The line of an answer to a request of the harness.
+#[derive(Serialize)]
+struct Answered<'a, T> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    response: Response<'a, T>,
+}
+
+/// The answer under the id of its request.
+#[derive(Serialize)]
+struct Response<'a, T> {
+    subtype: &'static str,
+    request_id: &'a str,
+    response: &'a T,
 }
 
 #[cfg(test)]
@@ -101,6 +141,14 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+
+    fn raw(input: &Value) -> Box<RawValue> {
+        serde_json::value::to_raw_value(input).expect("a value of JSON")
+    }
+
+    fn answered(request: &str, input: &RawValue, text: &str) -> String {
+        answer(request, input, text).expect("the input reads")
+    }
 
     fn read(line: &str) -> Value {
         assert!(!line.contains('\n'), "a line holds no line feed: {line:?}");
@@ -151,6 +199,18 @@ mod tests {
         assert_eq!(no["response"]["response"].get("updatedInput"), None);
     }
 
+    /// A yes sends back each byte of an input that no value of `serde_json` holds as it stands: half
+    /// of a character, a number past a double and one of many digits.
+    #[test]
+    fn a_yes_sends_back_the_input_byte_for_byte() {
+        let input = r#"{"b":"ls \ud83d","a":[1e400, 123456789012345678901234567890, 1.0]}"#;
+        let raw = RawValue::from_string(input.to_owned()).expect("a value of JSON");
+        let line = allow("req-7", &raw);
+        let yes = format!(r#""behavior":"allow","updatedInput":{input}"#);
+        assert!(line.contains(&yes), "{line}");
+        assert!(!line.contains('\n'));
+    }
+
     /// The answer to a question allows the call of the question's tool, with the input as asked
     /// and the text by the words of each question.
     #[test]
@@ -158,7 +218,7 @@ mod tests {
         let input = json!({ "questions": [
             { "question": "Which branch?", "header": "Branch", "options": [], "multiSelect": false },
         ] });
-        let line = read(&answer("req-5", &input, "The release branch."));
+        let line = read(&answered("req-5", &raw(&input), "The release branch."));
         let decided = &line["response"]["response"];
         assert_eq!(line["response"]["request_id"], "req-5");
         assert_eq!(decided["behavior"], "allow");
@@ -167,10 +227,20 @@ mod tests {
             decided["updatedInput"]["answers"],
             json!({ "Which branch?": "The release branch." })
         );
-        let none = read(&answer("req-6", &json!({}), "Yes."));
+        let none = read(&answered("req-6", &raw(&json!({})), "Yes."));
         assert_eq!(
             none["response"]["response"]["updatedInput"]["answers"],
             json!({})
         );
+        // Half of a character in a question is the same sign there and in the key of its answer.
+        let cut = r#"{"questions":[{"question":"Which \ud83d"}]}"#;
+        let cut = RawValue::from_string(cut.to_owned()).expect("a value of JSON");
+        let line = read(&answered("req-8", &cut, "This one."));
+        let decided = &line["response"]["response"]["updatedInput"];
+        assert_eq!(decided["questions"][0]["question"], "Which \u{fffd}");
+        assert_eq!(decided["answers"], json!({ "Which \u{fffd}": "This one." }));
+        let deep = format!("{}{}", "[".repeat(300), "]".repeat(300));
+        let deep = RawValue::from_string(deep).expect("a value of JSON");
+        assert!(answer("req-9", &deep, "This one.").is_err());
     }
 }
