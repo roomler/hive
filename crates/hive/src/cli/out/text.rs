@@ -26,24 +26,42 @@ pub const CUT: char = '~';
 /// The fewest columns that a column which shrinks is cut to, its mark included.
 pub const SHRINK_LEAST: usize = 4;
 
-/// Whether `character` would move a terminal or hide text: a control character, a character of
+/// Whether `character` would move a terminal or not be seen: a control character, a character of
 /// format (the marks of direction, the invisible joiners and spaces, the mark of byte order, the
-/// tags), or a separator of lines or paragraphs. The same set as `hive check` (B11's D19).
+/// tags), one that Unicode lets a program leave out of sight, as the selectors of a variant, a
+/// filler that is drawn as a blank, or a separator of lines or paragraphs. The same set as the
+/// terminal cockpit's (`hive_tui::page::needs::plain`), so that a person reads the same words of an
+/// item wherever they answer it.
 pub fn moves(character: char) -> bool {
     character.is_control()
         || matches!(
             character,
             '\u{00ad}'
+                | '\u{034f}'
+                | '\u{0600}'..='\u{0605}'
                 | '\u{061c}'
-                | '\u{180e}'
+                | '\u{06dd}'
+                | '\u{070f}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08e2}'
+                | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
                 | '\u{200b}'..='\u{200f}'
                 | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{206f}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
                 | '\u{feff}'
-                | '\u{fff9}'..='\u{fffb}'
-                | '\u{e0001}'
-                | '\u{e0020}'..='\u{e007f}'
+                | '\u{ffa0}'
+                | '\u{fff0}'..='\u{fffb}'
+                | '\u{110bd}'
+                | '\u{110cd}'
+                | '\u{13430}'..='\u{1343f}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e0fff}'
         )
 }
 
@@ -327,6 +345,31 @@ mod tests {
         let shown = printable(text);
         assert!(!shown.chars().any(moves), "{shown}");
         assert_eq!(shown, "a\\u{1b}[2Jb\\u{202e}c\\u{2028}d");
+    }
+
+    #[test]
+    fn the_set_that_is_shown_as_escapes_is_the_one_of_the_terminal_cockpit() {
+        // The cockpit draws in columns, so it escapes some more beside a letter: what takes no
+        // column and joins no letter, the vowels and the ends of Hangul and the caret of Devanagari.
+        let mut more: Vec<(u32, u32)> = Vec::new();
+        for character in '\0'..=char::MAX {
+            let text = format!("a{character}b");
+            let cockpit = hive_tui::page::needs::plain(&text);
+            if moves(character) {
+                assert_eq!(cockpit, printable(&text), "{character:?}");
+            } else if cockpit != text {
+                let code = u32::from(character);
+                match more.last_mut() {
+                    Some((_, last)) if *last + 1 == code => *last = code,
+                    _ => more.push((code, code)),
+                }
+            }
+        }
+        let more: Vec<String> = more
+            .iter()
+            .map(|(first, last)| format!("{first:x}-{last:x}"))
+            .collect();
+        assert_eq!(more, ["1161-11ff", "a8fa-a8fa", "d7b0-d7c6", "d7cb-d7fb"]);
     }
 
     #[test]
