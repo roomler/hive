@@ -59,10 +59,19 @@ test("the oldest items go, those after them keep their numbers, and they come ag
   held.append([item("1.0", { kind: "call", call: "c", tool: shown("Count"), input: shown("{}") }), ...lines(2, 6)]);
   held.drop(3);
   assert.deepEqual([ids(held), held.first, held.end, held.at(3).id, held.numberOf("5.0"), held.has("1.0")], [["4.0", "5.0", "6.0"], 3, 6, "4.0", 4, false]);
-  assert.equal(held.toolOf(item("7.0", { kind: "result", call: "c", outcome: "ok", text: shown("x") })), null);
   held.prepend(lines(2, 4));
   held.append(lines(7, 7));
   assert.deepEqual([ids(held), held.first], [["2.0", "3.0", "4.0", "5.0", "6.0", "7.0"], 1]);
+});
+
+test("a result keeps the name of its tool after its call was dropped, and the name goes with the result", () => {
+  const held = new Held();
+  const result = item("3.0", { kind: "result", call: "c", outcome: "ok", text: shown("x") }, "tool");
+  held.append([item("1.0", { kind: "call", call: "c", tool: shown("Count"), input: shown("{}") }), ...lines(2, 2), result, ...lines(4, 4)]);
+  held.drop(2);
+  assert.deepEqual([ids(held), held.toolOf(result)?.text], [["3.0", "4.0"], "Count"]);
+  held.drop(3);
+  assert.equal(held.toolOf(result), null);
 });
 
 test("a result names the tool of its call, also where the call came later with an older page", () => {

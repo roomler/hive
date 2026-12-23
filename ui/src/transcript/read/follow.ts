@@ -21,7 +21,11 @@
 //   `late` says so: a browser opens few connections to one address, and those of other tabs may hold them all.
 // - **One stream.** It is closed with the view, and while the page is hidden (`pause`), since the server and
 //   the browser have few of them. One that the server has no place for is asked again, and one that fails
-//   at the server ever more seldom, up to `RETRY_MOST_MS`, while what is held stays.
+//   at the server ever more seldom, up to `RETRY_MOST_MS`, while what is held stays. One that is refused
+//   for what it asks would be refused again: what is held stays, `refused` says why, and the stream is asked
+//   for again once the page is loaded, or was hidden and is shown. Whether a cursor still fits the file is
+//   no refusal: the stream says that with a `reset`.
+// - **A hidden page asks for nothing.** Where its newest page did not come, it is asked for once it is shown.
 // - **What is held has a bound.** Of more than `HELD_MOST` items the oldest go, down to `HELD_KEPT` or a few
 //   more, while the page follows the end (`bounds`). They are lines before the first that is held as any
 //   other, and come again with their page when the person scrolls there.
@@ -84,6 +88,8 @@ export type StreamState =
   | "retrying"
   /** The server serves as many conversations as it can. */
   | "busy"
+  /** The server refused it for what it asks, and `refused` says why. It is not asked again by itself. */
+  | "refused"
   /** The page is hidden, and gave the stream back. */
   | "paused"
   /** Nothing is followed: the conversation is not there, or the view closed. */
@@ -116,6 +122,8 @@ export class Conversation {
   /** What went wrong with the last request of the newest page, or `null`. */
   readonly problem: Ref<string | null> = ref(null);
   readonly stream: Ref<StreamState> = ref("connecting");
+  /** Why the server refused the stream, with no full stop at its end, or `null`. */
+  readonly refused: Ref<string | null> = ref(null);
   readonly older: Ref<OlderState> = ref("none");
   /** What the server says of the lines before those held that it holds back, or `null`. */
   readonly heldBack: Ref<string | null> = ref(null);
@@ -240,10 +248,11 @@ export class Conversation {
     }
   }
 
-  /** Drops the oldest items where more than `HELD_MOST` are held, but none from the number `spare` on. */
-  bounds(spare: number | null): void {
+  /** Drops the oldest items where more than `HELD_MOST` are held and the page follows the end, but none from
+   * the number `spare` on. */
+  bounds(follows: boolean, spare: number | null): void {
     const { held } = this;
-    if (held.end - held.first <= HELD_MOST || this.#olderLoad !== null || this.#loading !== null) return;
+    if (!follows || held.end - held.first <= HELD_MOST || this.#olderLoad !== null || this.#loading !== null) return;
     const most = Math.min(held.end - HELD_KEPT, spare ?? held.end);
     const numbers = this.#parts.map((part) => held.numberOf(part.id) ?? held.end);
     const at = numbers.map((number) => number <= most).lastIndexOf(true);
@@ -353,7 +362,7 @@ export class Conversation {
       return;
     }
     this.problem.value = error instanceof Refused ? `The daemon refused the conversation: ${error.message}` : "The daemon did not answer. The page asks again.";
-    this.#again(() => void this.#load());
+    if (this.stream.value !== "paused") this.#again(() => void this.#load());
   }
 
   #ends(): void {
@@ -393,6 +402,7 @@ export class Conversation {
     const connection = new AbortController();
     this.#connection = connection;
     this.#reads = false;
+    this.refused.value = null;
     this.stream.value = "connecting";
     void this.#follow(connection).catch((error: unknown) => this.#broke(connection, error));
   }
@@ -473,13 +483,16 @@ export class Conversation {
     this.#connection = null;
     if (error instanceof Refused && error.ended) return this.#ends();
     const busy = error instanceof Refused && error.problem?.error === "busy";
-    this.stream.value = busy ? "busy" : "retrying";
-    // A stream that is refused for what it asks, as for a cursor that the server does not read, starts anew
-    // with the newest page. One that fails at the server goes on where it was.
     const refused = error instanceof Refused && !busy;
+    if (refused && error.status < 500) {
+      this.refused.value = visible(error.message.replace(/\.+$/, ""));
+      this.stream.value = "refused";
+      return;
+    }
+    this.stream.value = busy ? "busy" : "retrying";
     if (refused) this.#refusals += 1;
     const wait = refused ? Math.max(this.#retryMs, Math.min(RETRY_MOST_MS, this.#retryMs * 2 ** (this.#refusals - 1))) : this.#retryMs;
-    this.#again(() => (refused && error.status < 500 ? void this.#load() : this.#open()), wait);
+    this.#again(() => this.#open(), wait);
   }
 
   #again(run: () => void, wait = this.#retryMs): void {

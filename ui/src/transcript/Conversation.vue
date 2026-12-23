@@ -100,6 +100,7 @@ const STREAM: Record<StreamState, string> = {
   live: "New lines come by themselves.",
   retrying: "The connection broke. The page connects again and misses no line.",
   busy: "Hive serves as many conversations at once as it can. New lines come once another is closed.",
+  refused: "",
   paused: "Paused while the page is hidden.",
   off: "",
 };
@@ -190,7 +191,8 @@ const start = computed(() => {
       <template v-if="session.behind.value">{{ " " }}<span>as Hive knew it last</span></template>
     </p>
     <p v-if="droppedShort !== null" class="problem again">{{ droppedShort }}</p>
-    <p v-if="talk.unread.value === null && STREAM[talk.stream.value] !== ''" class="stream">{{ STREAM[talk.stream.value] }}</p>
+    <p v-if="talk.refused.value !== null" class="problem refused" role="status">The daemon refused to give new lines: {{ talk.refused.value }}. Load the page again to ask once more.</p>
+    <p v-else-if="talk.unread.value === null && STREAM[talk.stream.value] !== ''" class="stream">{{ STREAM[talk.stream.value] }}</p>
     <p class="below">
       <span role="status">{{ below > 0 ? `${many(below, "new item")} below.` : "" }}</span>
       <button type="button" @click="list?.toEnd()">Go to the end</button>
