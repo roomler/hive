@@ -8,6 +8,7 @@ use hive_core::spine::{AgentOutcome, RunOutcome};
 use ratatui::buffer::Buffer;
 
 use crate::cockpit::Outcome;
+use crate::extend::Sight;
 use crate::page::needs;
 use crate::page::words::{self, LimitMark};
 use crate::page::{
@@ -44,10 +45,7 @@ pub fn draw(buffer: &mut Buffer, shown: &Shown<'_>, depth: Depth) -> Drawn {
     let limit_rows = rows(limits.len() + usize::from(unread));
     let Some(areas) = layout::areas(width, height, rows(needs), limit_rows) else {
         too_small(&mut pen, width, height, shown);
-        return Drawn {
-            page: false,
-            open: false,
-        };
+        return Drawn::default();
     };
     head(&mut pen, areas.head, shown);
     match shown.page {
@@ -75,7 +73,7 @@ pub fn draw(buffer: &mut Buffer, shown: &Shown<'_>, depth: Depth) -> Drawn {
         }
     }
     keys_line(&mut pen, areas.keys, shown);
-    let mut open = true;
+    let (mut open, mut completes) = (true, false);
     if let Some(overlay) = &shown.view.overlay {
         // The keys are a list that no key scrolls, and a panel of an extension may end with what a
         // person has to read before the key that answers it, so both take every row between the head
@@ -91,13 +89,17 @@ pub fn draw(buffer: &mut Buffer, shown: &Shown<'_>, depth: Depth) -> Drawn {
             width: width - 4,
             height: below - areas.needs.y,
         };
-        open = draw_overlay(&mut pen, over, overlay, shown);
+        (open, completes) = draw_overlay(&mut pen, over, overlay, shown);
     }
     if let Some(outcome) = shown.outcome {
         draw_outcome(&mut pen, areas.keys.y, width, outcome);
         open = false;
     }
-    Drawn { page: true, open }
+    Drawn {
+        page: true,
+        open,
+        completes,
+    }
 }
 
 /// Says in a window too small for the page what the page needs, and what waits for the person until then: a
@@ -1437,8 +1439,14 @@ fn details(
 }
 
 /// Draws what is open over the page in a frame of its own. A list that no mark moves says on its
-/// last row how many rows it leaves out.
-fn draw_overlay(pen: &mut Pen<'_>, area: Area, overlay: &Overlay, shown: &Shown<'_>) -> bool {
+/// last row how many rows it leaves out. Gives what the frame then holds of it: [`Drawn::open`] and
+/// [`Drawn::completes`].
+fn draw_overlay(
+    pen: &mut Pen<'_>,
+    area: Area,
+    overlay: &Overlay,
+    shown: &Shown<'_>,
+) -> (bool, bool) {
     let inner = area.width.saturating_sub(4);
     let (title, lines, selected) = overlay_lines(overlay, shown, inner);
     pen.clear(area.x, area.y, area.width, area.height);
@@ -1455,6 +1463,23 @@ fn draw_overlay(pen: &mut Pen<'_>, area: Area, overlay: &Overlay, shown: &Shown<
         None => left_out(lines.len(), room),
         Some(_) => (room, 0),
     };
+    let wide = |line: &Vec<Piece>| {
+        let width: u16 = line.iter().map(|(text, _)| layout::width_of(text)).sum();
+        width > inner.saturating_sub(2)
+    };
+    // What became of a call stands over the last lines until the next key, so that frame says
+    // nothing of what was in sight.
+    let completes = match (overlay, shown.outcome) {
+        (Overlay::Panel(panel), None) => panel.drawn(Sight {
+            width: inner.saturating_sub(2),
+            rows: usize::from(area.height.saturating_sub(2)),
+            shown: (lines.iter().take(room))
+                .take_while(|line| !wide(line))
+                .count(),
+        }),
+        _ => false,
+    };
+    let moves = matches!(overlay, Overlay::Panel(panel) if panel.moves());
     let kept = &shown.view.scroll.overlay;
     let mut words_end = 0;
     if let (Overlay::Inbox(mark), Some(page)) = (overlay, shown.page) {
@@ -1488,7 +1513,7 @@ fn draw_overlay(pen: &mut Pen<'_>, area: Area, overlay: &Overlay, shown: &Shown<
             area.x + 4,
             area.y + 1 + rows(room),
             inner.saturating_sub(2),
-            &if matches!(overlay, Overlay::Panel(_)) {
+            &if matches!(overlay, Overlay::Panel(_)) && !moves {
                 format!("+{more} more: it takes no answer before the window shows them all")
             } else {
                 format!("+{more} more")
@@ -1506,11 +1531,8 @@ fn draw_overlay(pen: &mut Pen<'_>, area: Area, overlay: &Overlay, shown: &Shown<
             pen.ink(area.x + 2, y, inner, Ink::Selected);
         }
     }
-    let wide = |line: &Vec<Piece>| {
-        let width: u16 = line.iter().map(|(text, _)| layout::width_of(text)).sum();
-        width > inner.saturating_sub(2)
-    };
-    lines.len() <= room && !lines.iter().any(wide)
+    let open = (moves || lines.len() <= room) && !lines.iter().any(wide);
+    (open, completes)
 }
 
 #[cfg(test)]
@@ -1518,6 +1540,7 @@ mod tests {
     use super::*;
     use crate::draw::tests::sample_page;
     use crate::draw::{Shown, text};
+    use crate::extend::{Panel, PanelStep};
     use crate::page::needs::Number;
     use crate::view::Marked;
     use crate::view::keys::Key;
@@ -1579,6 +1602,145 @@ mod tests {
             width,
             height,
         )
+    }
+
+    /// A panel of twenty lines, which it moves, that keeps what each frame showed of them.
+    struct Twenty(std::sync::Arc<std::sync::Mutex<Vec<Sight>>>);
+
+    impl Panel for Twenty {
+        fn title(&self) -> String {
+            "twenty".to_owned()
+        }
+
+        fn lines(&self, width: u16) -> Vec<String> {
+            (0..20)
+                .map(|line| format!("line {line} of {width}"))
+                .collect()
+        }
+
+        fn moves(&self) -> bool {
+            true
+        }
+
+        fn drawn(&self, sight: Sight) -> bool {
+            self.0.lock().unwrap().push(sight);
+            sight.shown == 20
+        }
+
+        fn on_key(&mut self, _: Key) -> PanelStep {
+            PanelStep::Close
+        }
+    }
+
+    /// A panel that moves its three lines, the second of so many columns, and keeps what each frame
+    /// showed of them.
+    struct Moved(usize, std::sync::Arc<std::sync::Mutex<Vec<Sight>>>);
+
+    impl Panel for Moved {
+        fn title(&self) -> String {
+            "moved".to_owned()
+        }
+
+        fn lines(&self, _: u16) -> Vec<String> {
+            vec!["a line".to_owned(), "x".repeat(self.0), "a line".to_owned()]
+        }
+
+        fn moves(&self) -> bool {
+            true
+        }
+
+        fn drawn(&self, sight: Sight) -> bool {
+            self.1.lock().unwrap().push(sight);
+            false
+        }
+
+        fn on_key(&mut self, _: Key) -> PanelStep {
+            PanelStep::Close
+        }
+    }
+
+    #[test]
+    fn a_panel_that_moves_its_lines_takes_no_key_while_one_of_them_is_cut() {
+        let page = sample_page();
+        for (columns, open) in [(70, true), (71, false)] {
+            let heard = std::sync::Arc::default();
+            let mut view = View::new();
+            let panel = Moved(columns, std::sync::Arc::clone(&heard));
+            view.overlay = Some(Overlay::Panel(Box::new(panel)));
+            let shown = Shown {
+                page: Some(&page),
+                view: &view,
+                trouble: None,
+                outcome: None,
+                extensions: &[],
+            };
+            let mut screen = crate::draw::TextScreen::new(80, 24);
+            let drawn = crate::draw::Screen::draw(&mut screen, &shown).unwrap();
+            assert_eq!(drawn.open, open, "a line of {columns} columns");
+            // A line that is cut was not in sight, and what stands under it does not count.
+            let shown = heard.lock().unwrap().pop().unwrap().shown;
+            assert_eq!(shown, if open { 3 } else { 1 }, "{columns} columns");
+        }
+    }
+
+    #[test]
+    fn a_panel_hears_from_each_frame_how_many_of_its_lines_were_in_sight() {
+        let page = sample_page();
+        for (height, whole) in [(40, true), (22, false)] {
+            let heard = std::sync::Arc::default();
+            let panel = Twenty(std::sync::Arc::clone(&heard));
+            let screen = drawn(&page, Some(Overlay::Panel(Box::new(panel))), 80, height);
+            let lines = screen.lines().filter(|row| row.contains("line ")).count();
+            let sight = heard.lock().unwrap().pop().unwrap();
+            assert_eq!(sight.shown, lines, "at {height} rows:\n{screen}");
+            assert_eq!(sight.shown == 20, whole, "at {height} rows:\n{screen}");
+            assert_eq!(sight.rows >= 20, whole, "at {height} rows: {sight:?}");
+            // The row that says how many are left out is one that the window has for them.
+            let said = usize::from(screen.contains("more"));
+            assert_eq!(said == 0, whole, "at {height} rows:\n{screen}");
+            if !whole {
+                assert_eq!(sight.rows, sight.shown + 1, "at {height} rows:\n{screen}");
+            }
+            let of = format!("line 0 of {} ", sight.width);
+            assert!(screen.contains(&of), "the width of its lines:\n{screen}");
+            assert!(!screen.contains("it takes no answer"), "{screen}");
+        }
+        // It holds an answer back itself, so a frame that shows a part of it lets the keys rest.
+        let mut view = View::new();
+        view.overlay = Some(Overlay::Panel(Box::new(Twenty(std::sync::Arc::default()))));
+        let shown = Shown {
+            page: Some(&page),
+            view: &view,
+            trouble: None,
+            outcome: None,
+            extensions: &[],
+        };
+        for (height, completes) in [(22, false), (40, true)] {
+            let mut screen = crate::draw::TextScreen::new(80, height);
+            let drawn = crate::draw::Screen::draw(&mut screen, &shown).unwrap();
+            assert_eq!((drawn.open, drawn.completes), (true, completes), "{height}");
+        }
+        // A frame in which the outcome of a call stands over the panel tells it nothing.
+        let heard = std::sync::Arc::default();
+        let mut view = View::new();
+        view.overlay = Some(Overlay::Panel(Box::new(Twenty(std::sync::Arc::clone(
+            &heard,
+        )))));
+        let outcome = Outcome {
+            what: "stop of reviewer".to_owned(),
+            said: "Taken.".to_owned(),
+            bad: false,
+            more: 0,
+        };
+        let shown = Shown {
+            page: Some(&page),
+            view: &view,
+            trouble: None,
+            outcome: Some(&outcome),
+            extensions: &[],
+        };
+        text(&shown, 80, 40);
+        assert!(heard.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -2205,10 +2367,11 @@ mod tests {
             Drawn {
                 page: true,
                 open: true,
+                completes: false,
             },
             Drawn {
                 page: true,
-                open: false,
+                ..Drawn::default()
             },
         );
         // Sixteen lines are the most of the smallest window.
@@ -2235,11 +2398,7 @@ mod tests {
             more: 0,
         };
         assert_eq!(frame(of(1), LOWEST, Some(&outcome)).0, part);
-        let none = Drawn {
-            page: false,
-            open: false,
-        };
-        assert_eq!(frame(of(1), LOWEST - 1, None).0, none);
+        assert_eq!(frame(of(1), LOWEST - 1, None).0, Drawn::default());
     }
 
     /// An extension that binds `z`.

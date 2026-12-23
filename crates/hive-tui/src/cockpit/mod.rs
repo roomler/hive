@@ -66,7 +66,10 @@
 //!   followed the last key that it passed over, but the two that leave it. A key carries the time at
 //!   which it was read from the terminal, so a frame that takes long makes no early key a late one.
 //!   A window too small for the page shows no question, so the wait begins once it is large enough,
-//!   and it begins again with every new size.
+//!   and it begins again with every new size. A panel that moves its lines takes its keys before all
+//!   of them were on a frame, and holds back its answers itself ([`crate::extend::Panel::moves`]). The
+//!   wait begins again at the end of the frame with which it has shown them all, so that no key that
+//!   was typed ahead of the last line answers it.
 //! - **The narrowing.** A new choice makes everything stale, connects the stream again after the
 //!   load of the new choice, and is remembered by the binary for the next start. A load that was
 //!   under way for the choice before is passed over.
@@ -579,13 +582,15 @@ impl Cockpit {
 
     /// The frame that was asked for is on the screen since `now`, and holds `drawn` of it. A question
     /// may be read from the first frame on that shows the whole of it, and from the next such frame
-    /// again after one that does not. What became of a call may be taken away by a key from the first
-    /// frame on that shows it.
+    /// again after one that does not. A panel that moves its lines is read from the frame on that
+    /// completes them. What became of a call may be taken away by a key from the first frame on that
+    /// shows it.
     pub fn drawn(&mut self, now: Timestamp, drawn: Drawn) {
         self.rest = match self.rest {
             Rest::NotAsked => Rest::NotAsked,
             _ if !drawn.open => Rest::Undrawn,
             Rest::Undrawn => Rest::Since(now),
+            Rest::Since(_) if drawn.completes => Rest::Since(now),
             since => since,
         };
         let stands = drawn.page && self.outcome.is_some() && !self.asks();
@@ -963,6 +968,11 @@ impl Cockpit {
             self.view.keep(before, &page);
             page.cuts = before.cuts.clone();
         }
+        if let Some(Overlay::Panel(panel)) = &mut self.view.overlay
+            && panel.hears(&page)
+        {
+            self.rest = Rest::Undrawn;
+        }
         self.page = Some(page);
         draw(effects);
     }
@@ -1149,7 +1159,7 @@ mod tests {
 
     use super::*;
     use crate::draw::{LOWEST, NARROWEST, TextScreen};
-    use crate::extend::{Panel, PanelStep, Reply};
+    use crate::extend::{Panel, PanelStep, Reply, Sight};
     use crate::view::Selected;
     use crate::view::keys::Binding;
 
@@ -1342,6 +1352,8 @@ mod tests {
             match key {
                 Key::Char('z') => Some(Reply::Open(Box::new(Question(String::new())))),
                 Key::Char('w') => Some(Reply::Say("Choose a row first.".to_owned())),
+                Key::Char('y') => Some(Reply::Open(Box::new(OfTheInbox(false)))),
+                Key::Char('u') => Some(Reply::Open(Box::new(Long::default()))),
                 _ => None,
             }
         }
@@ -1372,6 +1384,148 @@ mod tests {
         }
     }
 
+    /// A question about whether the inbox was read, which is another one once that changes.
+    struct OfTheInbox(bool);
+
+    impl Panel for OfTheInbox {
+        fn title(&self) -> String {
+            "the inbox?".to_owned()
+        }
+
+        fn lines(&self, _: u16) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn hears(&mut self, page: &Page) -> bool {
+            core::mem::replace(&mut self.0, page.inbox_unread) != page.inbox_unread
+        }
+
+        fn on_key(&mut self, _: Key) -> PanelStep {
+            PanelStep::Ask(pause())
+        }
+    }
+
+    /// A question of sixty lines, which it moves by `j`: it takes Enter once every line was in sight.
+    #[derive(Default)]
+    struct Long {
+        above: usize,
+        seen: core::cell::Cell<usize>,
+    }
+
+    impl Long {
+        const LINES: usize = 60;
+    }
+
+    impl Panel for Long {
+        fn title(&self) -> String {
+            "a long question?".to_owned()
+        }
+
+        fn lines(&self, _: u16) -> Vec<String> {
+            (self.above..Self::LINES)
+                .map(|line| format!("line {line}."))
+                .collect()
+        }
+
+        fn moves(&self) -> bool {
+            true
+        }
+
+        fn drawn(&self, sight: Sight) -> bool {
+            let before = self.seen.get();
+            if self.above <= before {
+                self.seen.set(before.max(self.above + sight.shown));
+            }
+            before < Self::LINES && self.seen.get() == Self::LINES
+        }
+
+        fn on_key(&mut self, key: Key) -> PanelStep {
+            match key {
+                Key::Char('j') => self.above = (self.above + 1).min(Self::LINES - 1),
+                Key::Enter if self.seen.get() == Self::LINES => return PanelStep::Ask(pause()),
+                _ => {}
+            }
+            PanelStep::Stay
+        }
+    }
+
+    #[test]
+    fn a_long_question_takes_no_answer_that_was_typed_ahead_of_its_last_line() {
+        let last = format!("line {}.", Long::LINES - 1);
+        // Enter is read with the keys before it, or so long after the frame of the last line.
+        for (rests, answers) in [
+            (None, false),
+            (Some(0), false),
+            (Some(SETTLE_MS - 1), false),
+            (Some(SETTLE_MS), true),
+        ] {
+            let mut cockpit = asking();
+            let mut screen = TextScreen::new(80, 30);
+            // Gives whether the last line is in sight, and whether something was asked.
+            let mut hand = |key: Key, read: u64, now: u64| {
+                let effects = cockpit.on(Input::Key(key, at(read)), at(now));
+                if effects.contains(&Effect::Draw) {
+                    let drawn = screen.draw(&cockpit.shown(&[])).expect("a frame");
+                    cockpit.drawn(at(now), drawn);
+                }
+                (screen.last().contains(&last), asks(&effects))
+            };
+            hand(Key::Char('u'), 0, 0);
+            // Every key was read at once, and each has its frame.
+            let mut came = None;
+            for n in 1..=50 {
+                let now = 1_000 + n * 10;
+                if hand(Key::Char('j'), 1_000, now).0 && came.is_none() {
+                    came = Some(now);
+                }
+            }
+            let came = came.expect("the last line came into sight");
+            assert!(came > 1_010, "the first key showed it");
+            let read = rests.map_or(1_000, |rest| came + rest);
+            let (_, asked) = hand(Key::Enter, read, read.max(1_600));
+            assert_eq!(asked, answers, "read at {read}, the last line at {came}");
+        }
+    }
+
+    #[test]
+    fn a_key_that_was_read_before_the_frame_of_a_changed_question_does_not_answer_it() {
+        let mut cockpit = asking();
+        typed(&mut cockpit, Key::Char('y'), at(0));
+        let unread = Inbox::Unread(Asked::NoDaemon);
+        cockpit.on(Input::Inbox(Box::new(unread)), at(5_000));
+        let effects = cockpit.on(Input::Loaded(Box::new(Ok(loaded(2, at(5_000))))), at(5_000));
+        // The frame takes a second, and the key was read under it, long after the page came.
+        frame(&mut cockpit, &effects, at(6_000), WHOLE);
+        let effects = cockpit.on(Input::Key(Key::Enter, at(5_900)), at(6_001));
+        assert!(!asks(&effects), "read before the frame of the new question");
+        frame(&mut cockpit, &effects, at(6_001), WHOLE);
+        // A key that is held repeats, and never rests.
+        for ms in (6_010..9_000).step_by(33) {
+            let effects = typed(&mut cockpit, Key::Enter, at(ms));
+            assert!(!asks(&effects), "a held key at {ms}");
+        }
+        assert!(asks(&typed(&mut cockpit, Key::Enter, at(9_500))));
+    }
+
+    #[test]
+    fn a_question_that_the_page_changed_under_the_person_takes_a_key_only_after_a_rest() {
+        let mut cockpit = asking();
+        typed(&mut cockpit, Key::Char('y'), at(0));
+        let comes = |cockpit: &mut Cockpit, n: u32, ms: u64| {
+            let unread = Inbox::Unread(Asked::NoDaemon);
+            cockpit.on(Input::Inbox(Box::new(unread)), at(ms));
+            let answers = Input::Loaded(Box::new(Ok(loaded(n, at(ms)))));
+            let effects = cockpit.on(answers, at(ms));
+            assert!(effects.contains(&Effect::Draw), "the page changed");
+            frame(cockpit, &effects, at(ms), WHOLE);
+        };
+        comes(&mut cockpit, 2, 1_000);
+        assert!(!asks(&typed(&mut cockpit, Key::Enter, at(1_100))));
+        // A page that changed beside the question leaves the rest as it was.
+        comes(&mut cockpit, 3, 61_000);
+        assert!(asks(&typed(&mut cockpit, Key::Enter, at(61_100))));
+    }
+
     /// A key that is read at `at` and taken at once, and the frame that it asks for, drawn at once.
     fn typed(cockpit: &mut Cockpit, key: Key, at: Timestamp) -> Vec<Effect> {
         let effects = cockpit.on(Input::Key(key, at), at);
@@ -1383,12 +1537,14 @@ mod tests {
     const WHOLE: Drawn = Drawn {
         page: true,
         open: true,
+        completes: false,
     };
 
     /// A frame of a window that is too small for the page.
     const SMALL: Drawn = Drawn {
         page: false,
         open: false,
+        completes: false,
     };
 
     /// The frame that `effects` ask for, drawn at `at` as `drawn` says.
@@ -1653,8 +1809,8 @@ mod tests {
     #[test]
     fn a_question_of_which_a_line_was_left_out_begins_its_rest_with_the_frame_that_shows_it_all() {
         let part = Drawn {
-            page: true,
             open: false,
+            ..WHOLE
         };
         let mut cockpit = asking();
         typed(&mut cockpit, Key::Char('z'), at(0));

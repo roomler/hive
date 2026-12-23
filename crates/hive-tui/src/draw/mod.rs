@@ -64,12 +64,16 @@ pub trait Screen {
 }
 
 /// What a frame holds of what it was asked to show.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Drawn {
     /// Whether the screen is large enough for the page, so that it holds what became of a call.
     pub page: bool,
-    /// Whether every line of what is open over the page stands on it whole.
+    /// Whether every line of what is open over the page stands on it whole, or is moved into sight by a
+    /// panel that holds back its answers itself ([`crate::extend::Panel::moves`]).
     pub open: bool,
+    /// Whether it is the frame with which such a panel has shown all that is to be read before an answer
+    /// ([`crate::extend::Panel::drawn`]).
+    pub completes: bool,
 }
 
 /// The frame at this size as text: one line for each row, with its end trimmed, each ending with

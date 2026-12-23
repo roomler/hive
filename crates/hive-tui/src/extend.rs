@@ -15,6 +15,11 @@
 //! ([`crate::cockpit::SETTLE_MS`]), and a paste reaches it as text alone ([`Panel::on_paste`]), so
 //! neither the rest of a paste nor a key pressed too often answers its question. What became of a
 //! call stands on the screen under the words that name it ([`Ask::what`]), until the next key.
+//!
+//! What a question says is on the screen whole before the panel takes a key. A panel that moves its
+//! lines ([`Panel::moves`]) gives that up, and has to hold back its answers itself until each line
+//! was in sight ([`Panel::drawn`]): one that forgets it takes an answer to words that were on no
+//! frame, and nothing of the cockpit stops it.
 
 use crate::page::Page;
 use crate::view::Selected;
@@ -47,8 +52,36 @@ pub trait Panel: Send {
 
     /// Its lines at this width. A line longer than the width is cut, and lines that find no room are
     /// left out and counted. A panel takes no key but Esc and Ctrl+C while a line of it is cut or
-    /// left out, so it wraps what may be long.
+    /// left out, so it wraps what may be long. One that moves its lines takes its keys while lines are
+    /// left out ([`Panel::moves`]).
     fn lines(&self, width: u16) -> Vec<String>;
+
+    /// Whether the panel moves its own lines through its window, as a long text under `j` and `k`.
+    /// Such a panel takes a key before every line of it was on a frame. It has to hold back its answers
+    /// itself until the person was shown all that they answer, and to say at which frame that was
+    /// ([`Panel::drawn`]). One that does not takes an answer to words that were never in sight.
+    fn moves(&self) -> bool {
+        false
+    }
+
+    /// Hears after each frame how many of its lines were in sight, for a panel that takes an answer
+    /// only once the person was shown what it answers. Gives whether this frame completed that, and the
+    /// ones before it did not: the keys then rest from this frame on, as after the panel opened, so that
+    /// no key that was read before the last line stood on the screen answers it. A frame in which the
+    /// outcome of a call stands over the panel is not heard. The drawing changes nothing of the page, so
+    /// a panel keeps what it learns in a cell.
+    fn drawn(&self, sight: Sight) -> bool {
+        let _ = sight;
+        false
+    }
+
+    /// Hears that the page under it changed, so that a panel that asks about an item of the page sees
+    /// that the item left or is another one now. Gives whether what it asks changed with it: it then
+    /// takes no key until the keys rest, as after it opened.
+    fn hears(&mut self, page: &Page) -> bool {
+        let _ = page;
+        false
+    }
 
     /// What a key does. Esc closes every panel before it reaches this.
     fn on_key(&mut self, key: Key) -> PanelStep;
@@ -58,6 +91,17 @@ pub trait Panel: Send {
     fn on_paste(&mut self, text: &str) {
         let _ = text;
     }
+}
+
+/// What a frame showed of the lines of a panel.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Sight {
+    /// The width at which the panel gave its lines.
+    pub width: u16,
+    /// The rows that the frame has for them.
+    pub rows: usize,
+    /// How many of them were in sight whole, from the first one to the first that was cut or left out.
+    pub shown: usize,
 }
 
 /// What a key does in a panel.
