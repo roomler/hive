@@ -1,5 +1,6 @@
 //! The secret family: a secret was used, a secret's value was caught at a door, exposed, or passed a
-//! door that did not check it, and the person allowed what a pattern finds
+//! door that did not check it, what had passed so was searched, and the person allowed what a pattern
+//! finds
 //! (`docs/concepts/vault.md`, `docs/concepts/sanitizer.md`).
 //!
 //! An event names a secret by its handle, or by the name of the pattern that found a value no
@@ -14,6 +15,7 @@ use serde_json::value::RawValue;
 use super::kind::{read_kind, sealed};
 use super::{Depth, EventError, EventFields, EventId, Keying, Kind, Version, Who};
 use crate::actor::Actor;
+use crate::cost::Count;
 use crate::handle::{Backend, Handle, PatternName, Scope, SecretRef};
 use crate::id::{ExternalId, ProjectId};
 use crate::needs::NeedsYouId;
@@ -378,6 +380,32 @@ impl Kind for Unchecked {
         }
         Ok(())
     }
+}
+
+/// `secret.searched`: the sanitizer opened again, and what Hive had stored unchecked was searched
+/// (`docs/concepts/sanitizer.md`, the rules).
+///
+/// It ends what an event `secret.passed` without a secret began, and names that event. What the log
+/// took from there on up to this event was held against the values of the vault, and so was the text
+/// that brought that event with it, so a daemon that starts again searches none of it a second time
+/// and leaves none out. Each secret whose value was found has an event `secret.passed` of its own
+/// before this one, which names it and the first event that holds the value. The sanitizer is code
+/// and names no actor. Serialised as `{"passed":"01890a5d-ac96-774b-bcce-b302099a8057","found":0}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Searched {
+    /// The event `secret.passed` from which on texts passed unchecked.
+    pub passed: EventId,
+    /// How many secrets had their value in what passed, each counted once.
+    pub found: Count,
+}
+
+impl Kind for Searched {
+    const NAME: &'static str = "secret.searched";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Installation, Depth::Installation);
+    const WHO: Who = Who::Absent;
+    const KEYING: Keying = Keying::Unkeyed;
 }
 
 /// The two doors of the sanitizer that let a text pass unchecked. Every other of the six ([`Door`])
@@ -932,6 +960,32 @@ mod tests {
         }
         let nothing_found = read(&passed("stored", "null", &event));
         assert_eq!(nothing_found.unwrap_err(), EventError::Match);
+    }
+
+    #[test]
+    fn a_search_names_the_event_that_it_ends_and_counts_what_it_found() {
+        let searched = |data: &str, actor: &str, depth: Depth| {
+            text(EVENT, "secret.searched", data, actor, depth)
+        };
+        let data = format!(r#"{{"passed":"{OTHER}","found":0}}"#);
+        for found in ["0", "3"] {
+            let data = data.replace(":0}", &format!(":{found}}}"));
+            round_trip(&searched(&data, "null", Depth::Installation));
+        }
+        // It is of the whole log, so it names no session, and nobody asked for it.
+        assert!(read(&searched(&data, "null", Depth::Session)).is_err());
+        assert!(read(&searched(&data, PERSON, Depth::Installation)).is_err());
+        for wrong in [
+            data.replace(&format!(r#""{OTHER}""#), "null"),
+            data.replace(r#""found":0"#, r#""found":-1"#),
+            data.replace(r#","found":0"#, ""),
+            data.replace('}', r#","text":"an invented one"}"#),
+        ] {
+            assert!(
+                read(&searched(&wrong, "null", Depth::Installation)).is_err(),
+                "{wrong}"
+            );
+        }
     }
 
     #[test]
