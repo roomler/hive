@@ -80,6 +80,7 @@ use hive_adapter::{
     Capability, CarryOver, Control, ControlError, Cx, Declaration, HarnessVersion, Input, Launch,
     Launched, Reach, Sink, Skipped, Steer, Tested, Untested,
 };
+use hive_core::account::LimitWindow;
 use hive_core::event::permission::PermissionVerdict;
 use hive_core::event::{Data, Event, Source};
 use hive_core::id::ExternalId;
@@ -282,6 +283,7 @@ impl ClaudeControl {
             sink,
             key,
             open: Arc::clone(&self.open),
+            limited: Mutex::default(),
         });
         let process = self
             .seams
@@ -562,6 +564,8 @@ struct Reader {
     /// The requests of the sessions that wait for Hive's answer, which the line opens or closes
     /// before the sink takes what it says.
     open: Open,
+    /// The last reading of each window, by its time and the share by which it was ordered.
+    limited: Mutex<BTreeMap<LimitWindow, (Timestamp, u32)>>,
 }
 
 impl Reader {
@@ -598,9 +602,14 @@ impl Reader {
     /// the line came, and any other as it is. None where the limit was given before, where its
     /// window was reset since, or where nobody kept its time, but for a refusal whose reset is
     /// ahead: until then it stays true, whatever its age, and has the time of now.
+    ///
+    /// The later of two readings of a window counts, and the ids order two of one time
+    /// ([`limits::id`]): in one session by their places in the stream, and between two sessions by
+    /// their shares, so that the larger one stands. A reading that is given a second time, as after
+    /// a daemon that was killed before it kept that the first was taken, has the id of the first.
     fn limit(
         &self,
-        at: u64,
+        begins: u64,
         line: &[u8],
         event: Event,
         skipped: &mut Vec<Skipped>,
@@ -609,7 +618,7 @@ impl Reader {
             return Some(event);
         };
         let now = event.at;
-        let came = self.observing.came(&self.session, at, now);
+        let came = self.observing.came(&self.session, begins, now);
         if came == Came::Given {
             return None;
         }
@@ -625,7 +634,18 @@ impl Reader {
                 return None;
             }
         };
+        let mut share = limit.used.parts();
+        let mut limited = self.limited.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = limited.entry(limit.window.clone()).or_insert((at, share));
+        if last.0 == at {
+            // No less than that of the line before it, so that the place decides between the two.
+            share = share.max(last.1);
+        }
+        *last = (at, share);
+        drop(limited);
+        let of = serde_json::to_string(&(&self.session, &limit.account, &limit.window)).ok()?;
         let mut fields = event.into_fields();
+        fields.id = limits::id(at, share, begins, &of);
         fields.at = at;
         Event::new(fields).ok()
     }
@@ -749,6 +769,7 @@ impl Control for ClaudeControl {
             sink,
             key: held.session.clone(),
             open: Arc::clone(&self.open),
+            limited: Mutex::default(),
         });
         self.seams
             .spawn

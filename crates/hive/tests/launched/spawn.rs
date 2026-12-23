@@ -903,6 +903,11 @@ fn an_end_of_a_session_whose_keeper_was_killed_is_done_only_where_its_tree_ended
     )
     .expect("a reach");
     kill(reach.keeper);
+    // Windows closes the port of a killed process a moment before the process counts as ended.
+    assert!(
+        gone_within(reach.keeper),
+        "the keeper runs on after it was killed"
+    );
     let deadline = Deadline::after(WAIT);
     let (_open, pause) = mpsc::channel::<()>();
     while !TcpStream::connect((Ipv4Addr::LOCALHOST, reach.port))
