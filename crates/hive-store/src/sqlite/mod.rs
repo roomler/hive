@@ -41,7 +41,7 @@
 //!
 //! No commit copies the journal into the file: a checkpointer of the store does that beside the
 //! writer, on a connection and a thread of its own, and syncs the file where SQLite does not, and
-//! the writer copies the rest itself only where a stream of commits never pauses for it
+//! the writer waits for it, for a bounded time, only where a stream of commits never pauses for it
 //! (`checkpoint`). A connection that reads the journal beside the writer, the checkpointer's, a
 //! reader's or one of another program, takes the lock of the writer for a moment where it reads
 //! the head of the index of the journal while a commit writes it, so the writer's connection
@@ -127,6 +127,7 @@ use crate::contract::{
     Appended, BlobError, Blobs, Claim, Counts, Difference, Earlier, Page, Passed, Position,
     ReadError, Reader, Scope, Store, StoreError, StoreId, Stored, Writer,
 };
+pub use checkpoint::Depth;
 use local::{NotLocal, Roots};
 use rollup::{NotRolled, RollUp, RolledUp};
 use schema::{Migration, NotTaken};
@@ -617,6 +618,12 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// How long the journal of the store is, for whoever asks: a clone stays with the caller once the
+    /// store moves to the writer thread.
+    pub fn depth(&self) -> Depth {
+        self.checkpoints.depth()
+    }
+
     /// How far the journal of the store is synced, for whoever asks: a clone stays with the caller
     /// once the store moves to the writer thread.
     pub fn syncs(&self) -> Syncs {
@@ -893,13 +900,14 @@ impl SqliteStore {
     }
 
     /// What the writer does after a group, once its callers are answered: it reads the journal,
-    /// wakes the checkpointer each time that the journal grew by its bound, and copies the rest
-    /// itself where a stream of groups never let the checkpointer copy it whole (`checkpoint`). It
-    /// does nothing while a group or a transaction is open, and nothing of it fails the group,
-    /// which is done.
+    /// wakes the checkpointer each time that the journal grew by its bound, and waits for it, for
+    /// a bounded time, where a stream of groups never let it copy the journal whole
+    /// (`checkpoint`). It wakes the syncer before it waits. It does nothing while a group or a transaction is open, and nothing of it
+    /// fails the group, which is done.
     pub(crate) fn after_group(&mut self) {
         if self.group.is_none() && self.connection.is_autocommit() {
-            self.checkpoints.after_group(&self.connection);
+            let syncer = &mut self.syncer;
+            (self.checkpoints).after_group(&self.connection, || syncer.behind(true));
         }
     }
 

@@ -203,9 +203,10 @@ pub(super) enum Noted {
         sync: bool,
         pass: bool,
     },
-    /// The writer's own copy of the journal after a group, and whether it copied it whole.
+    /// The writer's own copy of the journal after a group, where no checkpointer runs, and whether
+    /// it copied it whole.
     Copy { whole: bool },
-    /// The writer's wait at the cap, for a pass of the checkpointer that runs, before its copy.
+    /// The writer's wait for a pass of the checkpointer.
     CapWait,
     /// A sync of the syncer.
     Sync,
@@ -279,7 +280,8 @@ struct Knobs {
     /// The length to which the file of the journal is cut back once the journal starts again,
     /// where it is not the store's.
     limit: Option<i64>,
-    /// The frames from which the writer waits for its own copy, where they are not the store's.
+    /// The frames from which the writer waits for a pass after every group, where they are not the
+    /// store's.
     cap: Option<u32>,
 }
 
@@ -385,7 +387,7 @@ fn stream(
         store.checkpoints.apart();
     }
     if let Some(cap) = knobs.cap {
-        store.checkpoints.cap(cap);
+        store.checkpoints.cap(cap, super::checkpoint::LAST);
     }
     if let Some(limit) = knobs.limit {
         store
@@ -616,7 +618,7 @@ fn stream(
             spread(&mut of(&|noted| noted == Noted::FileSync))
         ),
         format!(
-            "the writer's waits at the cap for a pass: {}",
+            "the writer's waits for a pass: {}",
             spread(&mut of(&|noted| noted == Noted::CapWait))
         ),
         written(&noted, took),
@@ -747,8 +749,8 @@ fn grown(log: &crate::log::writer::Log, batch: Vec<String>) -> u32 {
 /// no copy of the journal until it holds `frames` frames. A crash of the daemon leaves the
 /// database, its journal and the files of the bodies as they stand, with the mark of an unclean
 /// stop, which a copy of them taken while the writer is open stands for. The copy is opened as the
-/// daemon opens its store, and two hooks are handed: the writer copies the journal after the group
-/// of the first, and the second waits for that copy.
+/// daemon opens its store, and two hooks are handed: the writer waits for the copy of the journal after
+/// the group of the first, and the second waits behind it.
 fn crashed(days: u8, frames: u32) -> String {
     use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
     use hive_core::time::Timestamp;
@@ -768,7 +770,7 @@ fn crashed(days: u8, frames: u32) -> String {
         after: u32::MAX,
         most: u32::MAX,
     });
-    store.checkpoints.cap(u32::MAX);
+    store.checkpoints.cap(u32::MAX, u32::MAX);
     let (log, running) = crate::log::writer::Log::start(store, queue).expect("the writer starts");
     let (mut day, mut held) = (days, 0);
     while held < frames {
@@ -820,6 +822,10 @@ fn crashed(days: u8, frames: u32) -> String {
     let copies: Vec<String> = noted
         .iter()
         .filter_map(|(noted, took, frames)| match noted {
+            Noted::Pass => Some(format!(
+                "{:.1} ms of {frames} frames, by a pass",
+                took.as_secs_f64() * 1_000.0
+            )),
             Noted::Copy { whole } => Some(format!(
                 "{:.1} ms of {frames} frames{}",
                 took.as_secs_f64() * 1_000.0,
@@ -832,7 +838,7 @@ fn crashed(days: u8, frames: u32) -> String {
     format!(
         "a journal of {held} frames, {journal:.0} MiB, beside a database of {database:.0} MiB: the \
          opening {:.0} ms (checked: {checked}), the first hook answered after {:.1} ms, the \
-         writer's copies {copies:?}, the second hook answered after {:.1} ms",
+         copies {copies:?}, the second hook answered after {:.1} ms",
         ms(opening),
         ms(first),
         ms(second)
@@ -858,14 +864,18 @@ fn copied(from: &Path, to: &Path) {
 }
 
 #[test]
-#[ignore = "a measure, run by hand: a start after a crash with a journal at the cap"]
-fn a_start_after_a_crash_with_a_journal_at_the_cap() {
+#[ignore = "a measure, run by hand: a start after a crash with a journal at each bound"]
+fn a_start_after_a_crash_with_a_journal_at_each_bound() {
     let rounds: usize = std::env::var("HIVE_BENCH_ROUNDS")
         .ok()
         .and_then(|rounds| rounds.parse().ok())
         .unwrap_or(1);
     for round in 0..rounds {
-        for frames in [super::checkpoint::MOST, super::checkpoint::CAP] {
+        for frames in [
+            super::checkpoint::MOST,
+            super::checkpoint::CAP,
+            super::checkpoint::LAST,
+        ] {
             println!("round {round}: {}", crashed(3, frames));
         }
     }

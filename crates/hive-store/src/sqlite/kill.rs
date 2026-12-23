@@ -1198,7 +1198,10 @@ fn appended(seed: u64, mut store: SqliteStore) -> Result<SqliteStore, String> {
     });
     if let Some(point) = copy {
         // The journal is copied after a few groups: by the writer alone where the child parks in
-        // its copy, and by the checkpointer alone otherwise.
+        // its copy, as where no checkpointer runs, and by the checkpointer alone otherwise.
+        if point == Point::WriterCopied {
+            store.checkpoints.alone();
+        }
         store.checkpoints.bound(match point {
             Point::WriterCopied => Bounds {
                 after: u32::MAX,

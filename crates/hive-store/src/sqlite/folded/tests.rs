@@ -1001,7 +1001,8 @@ fn each_filter_of_a_list_reads_the_index_of_its_column() {
                     let read = &steps[0];
                     assert!(
                         read.starts_with("SEARCH folded_rows USING ")
-                            && read.contains(&format!("INDEX {index} (mark=? AND family=?"))
+                            && read.contains(&format!("INDEX {index} ("))
+                            && read.contains("mark=? AND family=?")
                             && read.contains(column),
                         "{narrow:?} reads {index} by {column}: {steps:?}"
                     );
@@ -1396,13 +1397,16 @@ fn migration_5_numbers_the_marks_and_leaves_out_the_keys_of_events() {
 
     let opened = open_with(&home, schema::MIGRATIONS).expect("the store migrates");
     let migrated = opened.migrated.as_ref().expect("the file is migrated");
-    assert_eq!((migrated.from, migrated.to), (4, 5));
+    assert_eq!((migrated.from, migrated.to), (4, schema::known()));
     assert!(
         migrated.copy.is_file(),
         "the copy before the migration is there"
     );
     let mut store = opened.store;
-    assert_eq!(number(&store, "PRAGMA user_version"), 5);
+    assert_eq!(
+        number(&store, "PRAGMA user_version"),
+        i64::from(schema::known())
+    );
     assert_eq!(indexes(&store), INDEXES);
     assert_eq!(number(&store, "SELECT count(*) FROM folded_marks"), 2);
     assert_eq!(
@@ -1785,6 +1789,73 @@ fn the_keys_of_a_group_take_as_many_steps_beside_two_thousand_groups_as_beside_n
     store.close().expect("the store closes");
 }
 
+/// Migration 6 keys the indexes of the folded rows by a run, an agent and a session by the id
+/// first: the rows of every family of a group that name one run stand side by side, so that a fold
+/// writes one page of the index for them and not one for each family. Every row and every answer
+/// of a store of version 5 stays.
+#[test]
+fn migration_6_stands_the_rows_of_an_id_side_by_side_in_its_index() {
+    let home = Home::new("folded-ids").expect("a home of the kit");
+    let mut before = open_with(&home, &schema::MIGRATIONS[..5])
+        .expect("a store of version 5")
+        .store;
+    let the_mark = mark("build-1");
+    let store = before.reader().store();
+    let groups: Vec<Folded> = (1..=40u64)
+        .map(|n| Folded {
+            group: group(n),
+            mark: the_mark,
+            at: crate::contract::Position::new(store, NonZeroU64::new(n).expect("not zero"), 1),
+            rows: (0..6u64)
+                .map(|family| Row {
+                    family: format!("family-{family}"),
+                    ..listed(n, n % 4)
+                })
+                .collect(),
+        })
+        .collect();
+    before.fold(&groups).expect("the groups fold");
+    // The ids in the order of their index, each once for each stretch of rows that name it.
+    let stretches = |store: &SqliteStore, column: &str| -> usize {
+        let mut read = store
+            .connection
+            .prepare(&format!(
+                "SELECT {column} FROM folded_rows INDEXED BY folded_rows_by_{column} \
+                 WHERE {column} IS NOT NULL"
+            ))
+            .expect("the index reads");
+        let mut ids: Vec<Vec<u8>> = (read.query_map([], |row| row.get(0)))
+            .expect("the index reads")
+            .collect::<Result<_, _>>()
+            .expect("the index reads");
+        ids.dedup();
+        ids.len()
+    };
+    let answers = |store: &SqliteStore| -> Vec<String> {
+        (filters().iter())
+            .flat_map(|narrow| {
+                [Order::NewestFirst, Order::OldestFirst]
+                    .map(|order| format!("{:?}", narrowed(store, &the_mark, narrow, order, 4)))
+            })
+            .collect()
+    };
+    let held = answers(&before);
+    for column in ["run", "agent", "session"] {
+        assert_eq!(stretches(&before, column), 40 * 6, "{column} before");
+    }
+    before.close().expect("the store closes");
+    let opened = open_with(&home, schema::MIGRATIONS).expect("the store migrates");
+    let migrated = opened.migrated.as_ref().expect("the file is migrated");
+    assert_eq!((migrated.from, migrated.to), (5, schema::known()));
+    let after = opened.store;
+    assert_eq!(indexes(&after), INDEXES);
+    for column in ["run", "agent", "session"] {
+        assert_eq!(stretches(&after, column), 40, "{column} after");
+    }
+    assert_eq!(answers(&after), held, "every answer stands");
+    after.close().expect("the store closes");
+}
+
 /// The opening vacuums the file after migration 5, which writes the folded rows into new tables
 /// and drops the old one, whose pages it leaves free: on a store of version 4 whose folded rows
 /// fill most of the file, the opening migrates it, says that it vacuumed it, and leaves no free
@@ -1824,7 +1895,7 @@ fn the_opening_vacuums_the_pages_that_migration_5_leaves_free() {
     before.close().expect("the store closes");
     let opened = open_with(&home, schema::MIGRATIONS).expect("the store migrates");
     let migrated = opened.migrated.as_ref().expect("the file is migrated");
-    assert_eq!((migrated.from, migrated.to), (4, 5));
+    assert_eq!((migrated.from, migrated.to), (4, schema::known()));
     assert!(migrated.vacuumed, "the opening vacuumed the file");
     let after = opened.store;
     assert_eq!(
