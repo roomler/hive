@@ -19,7 +19,8 @@
 //! command line reads no clock for a figure. Today is the day of the answer of the lists in the
 //! zone of the installation, as in the cockpit. The line of the runs counts apart the live runs
 //! started by hand whose sessions all ended, `1 live, 1 quiet, 2 ended today`, and their rows
-//! stand after those that run and say when each went quiet and when it closes.
+//! stand after those that run and say when each went quiet and when it closes. While the sanitizer is
+//! closed, a text of its own above the items says for how long and why, whole.
 //!
 //! With `--json` it prints one object, each member the answer of one route as the daemon gave it
 //! ([`MEMBERS`]), and `trees` a list of the answers of `runs.tree`, one for each live run: a script
@@ -35,6 +36,7 @@ use super::code::Code;
 use super::look::cockpit::{self, Recorder, row_word};
 use super::out::text::{Align, Column, Table, WIDTH, cut, printable, width_of};
 use super::out::{Mark, Style, figure};
+use super::router::report::wrap;
 use super::words::{Call, Command, Kind, Run};
 
 /// The command.
@@ -80,6 +82,11 @@ pub fn render(status: &Status) -> String {
 pub fn render_in(status: &Status, style: Style) -> String {
     let page = cockpit::page(status);
     let mut text = head(&page);
+    for said in &page.sanitizer {
+        for line in wrap(&printable(said), WIDTH - 1) {
+            text.push_str(&format!(" {}\n", style.marked(Mark::Alarm, &line)));
+        }
+    }
     text.push_str(&labelled("needs you", &needs_you(&page), style));
     text.push_str(&labelled("runs", &runs(status, &page), style));
     text.push_str(&labelled("limits", &limits(&page), style));
@@ -426,6 +433,38 @@ mod tests {
                  \x20           cache hit 75%  cold starts 1  $0.00\n"
             )
         );
+    }
+
+    /// A closed sanitizer is said above the items, whole and in lines of at most 80 columns, and nothing
+    /// is said of an open one. The JSON gives it as the daemon gave it.
+    #[test]
+    fn status_says_above_the_items_that_the_sanitizer_is_closed() {
+        let mut installation = fake::installation("UTC");
+        let why = "the folder of the vault is there, and no vault stands in it: its file vault.json is missing\u{1b}[2J";
+        installation["sanitizer"] =
+            json!({"closed": {"since": "2030-01-07T18:58:00.000Z", "why": why}});
+        let daemon = || daemon("UTC").with("/v1/installation", installation.clone());
+        let (code, output, _) = ran(&daemon(), &["status"]);
+        assert_eq!(code, Code::Done);
+        let lines: Vec<&str> = output.lines().collect();
+        let items = lines.iter().position(|line| line.starts_with(" needs you"));
+        let said = &lines[1..items.expect("the items")];
+        assert_eq!(
+            said.iter()
+                .map(|line| line.trim_start())
+                .collect::<Vec<_>>()
+                .join(" "),
+            "Sanitizer closed 1h02m, no body stored: make the vault answer (hive doctor). Why: the folder of the vault is there, \
+             and no vault stands in it: its file vault.json is missing\\u{1b}[2J"
+        );
+        for line in said {
+            assert!(crate::cli::out::text::width_of(line) <= 80, "{line:?}");
+        }
+        let (_, output, _) = ran(&daemon(), &["status", "--json"]);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("JSON");
+        assert_eq!(value["installation"], installation);
+        let (_, open, _) = ran(&self::daemon("UTC"), &["status"]);
+        assert!(!open.contains("anitizer"), "{open}");
     }
 
     /// A live run whose sessions all ended is counted apart as quiet, stands after the run that
