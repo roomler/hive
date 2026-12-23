@@ -1470,6 +1470,7 @@ where
     /// it finds groups to fold, and a minute ([`CLOSE_EVERY`]) where it folded none, or the hub
     /// does not fold. It keeps the wait for the count of the next tick ([`Hub::tick`]).
     pub fn ticked(&mut self) -> core::time::Duration {
+        self.probe_counts("end");
         let Some(fold) = self.fold.as_mut() else {
             return CLOSE_EVERY;
         };
@@ -1491,6 +1492,25 @@ where
     /// that the start asks for again, before the hub serves, as it reads every session row of the
     /// mark and every key. A rebuild apart keeps what is named, which only grows, and the screen;
     /// each fold adds what it names, and each job of the writer what it changed of the keys.
+    pub fn probe_counts(&self, at: &str) {
+        if let Some(tree) = lock(&self.followers).get::<Tree>() {
+            for (kind, n) in tree.probe() {
+                hive_store::probe::value(&format!("h.{kind}.{at}"), n as u64);
+            }
+        }
+        let Some(fold) = &self.fold else { return };
+        let found = match &*lock(&fold.search) {
+            Search::Found(found) => found.len(),
+            _ => 0,
+        };
+        hive_store::probe::value(&format!("h.found.{at}"), found as u64);
+        let held = fold.joined.held();
+        hive_store::probe::value(&format!("h.wait.{at}"), (held.again.len() + held.left.len()) as u64);
+        drop(held);
+        hive_store::probe::value(&format!("h.known.{at}"), fold.joined.known().as_ref().map_or(0, Hashes::len) as u64);
+    }
+
+    #[allow(missing_docs)]
     pub(super) fn name_again(&mut self) {
         let Some(fold) = &self.fold else {
             return;

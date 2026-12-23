@@ -621,7 +621,7 @@ fn pass(
             ));
         }
     }
-    let held = flushes.lock().unwrap_or_else(PoisonError::into_inner);
+    let held = { let _l = crate::probe::doing("s.lock", ""); flushes.lock().unwrap_or_else(PoisonError::into_inner) };
     #[cfg(test)]
     {
         let in_lock = shared.lock().in_lock.clone();
@@ -631,7 +631,7 @@ fn pass(
     }
     #[cfg(test)]
     let span = super::bench::span();
-    let synced = file.sync_data();
+    let synced = { let _y = crate::probe::doing("s.sync", ""); crate::probe::layer::journal_synced(|| file.sync_data()) };
     #[cfg(test)]
     super::bench::noted(super::bench::Noted::Sync, span, 0);
     drop(held);
