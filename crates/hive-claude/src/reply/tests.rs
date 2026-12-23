@@ -197,6 +197,65 @@ fn each_point_replies_in_the_form_of_its_hook() {
     }
 }
 
+/// What the fake harness reads, in the dialect of Claude Code, of each action at each point: the
+/// refusal and the hold with their reason, the rewrite as it was given, and the context. A hold is a
+/// refusal where Claude Code has no other form of it, and at the permission nothing, since Claude
+/// Code asks the person there. An action that a point cannot take reaches nobody: it goes on.
+#[test]
+fn each_action_at_each_point_reaches_the_fake_harness_as_it_expects() {
+    use hive_testkit::fake::claude::Claude;
+    use hive_testkit::fake::dialect::{Dialect as _, Verdict as Reads};
+    use hive_testkit::fake::engine::Surface;
+
+    const WHY: &str = "the reason of the rule";
+    const INPUT: &str = r#"{"command":"ls"}"#;
+    let token = token();
+    let refuses = || Reads::Refused(WHY.to_owned());
+    let asks = || Reads::Held(WHY.to_owned());
+    let rewrites = || Reads::Rewritten(INPUT.to_owned());
+    let adds = || Reads::Context(vec!["one".to_owned()]);
+    let on = || Reads::GoOn;
+    // The point, and what a refusal, a hold, a rewrite and context read as there.
+    let expected = [
+        (Point::PromptSubmitted, [refuses(), refuses(), on(), adds()]),
+        (
+            Point::ToolAboutToRun,
+            [refuses(), asks(), rewrites(), adds()],
+        ),
+        (Point::PermissionRequested, [refuses(), on(), on(), on()]),
+        (Point::ToolResultBack, [on(), on(), rewrites(), adds()]),
+        (Point::WorkerAboutToStart, [on(), on(), on(), adds()]),
+        (Point::WorkerStopped, [refuses(), on(), on(), adds()]),
+        (Point::AgentSaysDone, [refuses(), on(), on(), adds()]),
+    ];
+    for point in every_point() {
+        let row = (expected.iter()).find_map(|(at, row)| (*at == point).then(|| row.clone()));
+        assert_eq!(
+            row.is_some(),
+            points().contains_key(&point),
+            "{point:?} is declared where the test names it"
+        );
+        let [refused_as, held_as, rewritten_as, context_as] =
+            row.unwrap_or_else(|| [on(), on(), on(), on()]);
+        for (what, answer, expected) in [
+            ("nothing", Answer::go_on(), on()),
+            ("a refusal", refused(WHY), refused_as),
+            ("a hold", held(WHY), held_as),
+            ("a rewrite", rewritten(INPUT, &[]), rewritten_as),
+            ("context", context(&["one"]), context_as),
+        ] {
+            let bytes = reply(point, &answer, Some(&token));
+            for surface in [Surface::HookHttp, Surface::HookCommand] {
+                assert_eq!(
+                    Claude.reads(surface, &bytes),
+                    expected,
+                    "{what} at {point:?}, on {surface:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn a_hold_at_the_permission_and_an_answer_with_nothing_to_add_reply_nothing() {
     let token = token();
