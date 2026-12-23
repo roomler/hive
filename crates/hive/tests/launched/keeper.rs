@@ -19,6 +19,7 @@ use hive::daemon::launched::keeper::{
 use hive::daemon::launched::tree::Bounds;
 use hive::daemon::sources::SystemClock;
 use hive_api::contract::proof::{Nonce, ProofKey};
+use hive_core::id::ExternalId;
 use hive_core::time::Timestamp;
 use hive_testkit::fake::args::{DIALECT, HOME, VARIABLES};
 use hive_testkit::fake::orphan::{Orphans, runs};
@@ -105,7 +106,7 @@ fn keeper() {
         keeper::HELLO_WAIT
     };
     let code = keeper::run(
-        std::io::stdin().lock(),
+        keeper::standard_input().expect("the spec of the session comes on it"),
         Arc::new(SystemClock),
         bounds,
         hello,
@@ -143,9 +144,13 @@ fn on_one_processor() {
     }
 }
 
+/// The file in the folder of the harness that wakes the helper as `late`.
+const WAKE: &str = "wake";
+
 /// A program of the tests below, which plays a harness that writes a line of [`LONG`] bytes, or
-/// sixteen as `many` and none as `quiet` or `deaf`, and a short one, and waits for the end of its
-/// input, or as `deaf` reads none of it.
+/// sixteen as `many` and none as `quiet`, `deaf` or `late`, and a short one, and waits for the end of
+/// its input, or as `deaf` reads none of it. As `late` it reads it once the file [`WAKE`] is in its
+/// folder, and writes for each line how long it is and whether it is of one letter alone.
 /// Without its variable it passes at once.
 #[test]
 #[ignore = "a helper program that the tests of this file start; it does nothing without its variable"]
@@ -158,7 +163,7 @@ fn noisy() {
     long.push(b'\n');
     let longs = match role.to_str() {
         Some("many") => 16,
-        Some("quiet" | "deaf") => 0,
+        Some("quiet" | "deaf" | "late") => 0,
         _ => 1,
     };
     for _ in 0..longs {
@@ -172,6 +177,19 @@ fn noisy() {
     if role == "deaf" {
         let (_held, wait) = mpsc::channel::<()>();
         let _ = wait.recv_timeout(HELPER_MOST);
+        return;
+    }
+    if role == "late" {
+        let (_held, pause) = mpsc::channel::<()>();
+        while !Path::new(WAKE).exists() {
+            let _ = pause.recv_timeout(Duration::from_millis(20));
+        }
+        for line in std::io::stdin().lock().lines() {
+            let line = line.expect("a line of text");
+            let first = line.chars().next();
+            let whole = line.chars().all(|letter| Some(letter) == first);
+            println!(r#"{{"read":{},"whole":{whole}}}"#, line.len());
+        }
         return;
     }
     let mut rest = String::new();
@@ -465,9 +483,11 @@ fn held_by(id: u32, text: &[u8]) -> Vec<(String, usize)> {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_secret_of_the_environment_reaches_the_harness_and_stays_in_no_memory_of_the_keeper() {
+    // With a quote, a backslash and a control character, which a text in JSON writes in another way.
     let secret: String = (0..24_u32)
         .map(|at| format!("{:04x}", at * 2_749 + 7_919))
-        .collect();
+        .collect::<String>()
+        + "\"\\\u{1}plum";
     let home = Home::new("launched-keeper-secret").expect("a folder");
     let installed = installed(&home, waiting(false));
     let mut spec = spec(&installed, &home);
@@ -490,7 +510,12 @@ fn a_secret_of_the_environment_reaches_the_harness_and_stays_in_no_memory_of_the
     );
     // The end of the value: the system's own list of free memory overwrites the first bytes of what
     // was let go, and would hide a copy.
-    let held = held_by(keeper.child.id(), &secret.as_bytes()[64..]);
+    let end = &secret[64..];
+    let digits: String = end.bytes().map(|byte| format!("{byte:02x}")).collect();
+    let held: Vec<_> = [end, &digits]
+        .into_iter()
+        .flat_map(|text| held_by(keeper.child.id(), text.as_bytes()))
+        .collect();
     assert!(
         held.is_empty(),
         "the keeper holds the value of a variable after the start of the harness: {held:?}: look at crates/hive/src/daemon/launched/start.rs"
@@ -535,38 +560,181 @@ fn an_end_ends_the_tree_and_tells_each_follower() {
     );
 }
 
-/// A line of some length waits in the pipe for a harness that does not read, so the send is told
-/// and an end after it is told within its bounds.
-#[test]
-fn a_line_that_the_harness_does_not_read_holds_neither_its_send_nor_an_end() {
-    let home = Home::new("launched-keeper-unread").expect("a folder");
+/// A keeper of a harness that says one line and reads nothing, once it said it.
+fn deaf(home: &Home) -> (Started, Reach) {
+    let (started, reach, _) = playing("deaf", home);
+    (started, reach)
+}
+
+/// A keeper of [`noisy`] as `role`, once it said its short line, and the follower that heard it.
+fn playing(role: &str, home: &Home) -> (Started, Reach, BufReader<TcpStream>) {
     let spec = KeepSpec {
         program: std::env::current_exe().expect("the path of the test executable"),
         args: [NOISY, "--exact", "--ignored", "--nocapture", ONE_THREAD]
             .map(str::to_owned)
             .to_vec(),
         remove: Vec::new(),
-        set: vec![(NOISY_ROLE.into(), "deaf".into())],
+        set: vec![(NOISY_ROLE.into(), role.into())],
         dir: home.folder().to_owned(),
         folder: home.folder().join("sessions").join("one"),
     };
-    let mut started = Started::start(&spec);
+    let started = Started::start(&spec);
     let reach = started.reach();
     let mut follower = asked(&reach, &Ask::Follow { from: 0 });
     while !matches!(told(&mut follower), (Tell::Line { .. }, line) if line.ends_with(SHORT_LINE)) {}
-    let line = format!(r#"{{"type":"user","text":"{}"}}"#, "a".repeat(20_000));
-    let mut sending = asked(&reach, &Ask::Send { line, by: None });
-    assert_eq!(told(&mut sending).0, Tell::Sent);
-    let mut ending = asked(&reach, &Ask::End);
-    let (ended, _) = told(&mut ending);
+    (started, reach, follower)
+}
+
+/// A line of `bytes` times this letter.
+fn a_line_like(letter: char, bytes: usize) -> Ask {
+    Ask::Send {
+        line: letter.to_string().repeat(bytes),
+        by: None,
+    }
+}
+
+/// A line for the harness of about this many bytes.
+fn a_line_of(bytes: usize) -> Ask {
+    Ask::Send {
+        line: format!(r#"{{"type":"user","text":"{}"}}"#, "a".repeat(bytes)),
+        by: None,
+    }
+}
+
+/// Ends the session, which is told as an end, and holds that the keeper ends with it.
+fn ends(started: &mut Started, reach: &Reach) {
+    let (ended, _) = told(&mut asked(reach, &Ask::End));
     assert!(
         matches!(ended, Tell::Ended { .. }),
-        "the end was not told: {ended:?}"
+        "the end was not told: {ended:?}: look at Keep::end_tree in crates/hive/src/daemon/launched/keeper.rs"
     );
     assert!(
         started.ended().is_some(),
         "the keeper runs on after the end"
     );
+}
+
+/// A line of some length waits in the pipe for a harness that does not read, so the send is told
+/// and an end after it is told within its bounds.
+#[test]
+fn a_line_that_the_harness_does_not_read_holds_neither_its_send_nor_an_end() {
+    let home = Home::new("launched-keeper-unread").expect("a folder");
+    let (mut started, reach) = deaf(&home);
+    assert_eq!(told(&mut asked(&reach, &a_line_of(20_000))).0, Tell::Sent);
+    ends(&mut started, &reach);
+}
+
+/// A line longer than the pipe waits for a harness that does not read, and a second one waits for
+/// the first. An end waits for neither: it ends the harness, and with it both writes.
+#[test]
+fn an_end_waits_for_no_line_that_the_harness_does_not_read() {
+    let home = Home::new("launched-keeper-stuck").expect("a folder");
+    let (mut started, reach) = deaf(&home);
+    let (tells, heard) = mpsc::channel();
+    for _ in 0..2 {
+        let mut sending = asked(&reach, &a_line_of(200_000));
+        let tells = tells.clone();
+        std::thread::spawn(move || tells.send(told(&mut sending).0));
+    }
+    assert!(
+        heard.recv_timeout(Duration::from_secs(1)).is_err(),
+        "a line longer than the pipe was written to a harness that reads nothing"
+    );
+    ends(&mut started, &reach);
+    for _ in 0..2 {
+        let sent = heard.recv_timeout(WAIT).expect("the send is answered");
+        assert!(matches!(sent, Tell::Refused { .. }), "{sent:?}");
+    }
+}
+
+/// As many lines as a keeper has places for, each longer than the pipe, come at once for a harness
+/// that reads nothing. All but the few that may wait are told that they are not taken, and an end
+/// finds its way past those that do.
+#[test]
+fn an_end_finds_its_way_past_any_number_of_lines_that_are_not_read() {
+    let home = Home::new("launched-keeper-lines").expect("a folder");
+    let (mut started, reach) = deaf(&home);
+    let (tells, heard) = mpsc::channel();
+    for _ in 0..keeper::LIVE_MOST {
+        let mut sending = asked(&reach, &a_line_of(200_000));
+        let tells = tells.clone();
+        std::thread::spawn(move || {
+            let _ = tells.send(read_tell(&mut sending).ok().flatten().map(|(tell, _)| tell));
+        });
+    }
+    for _ in keeper::SENDS_MOST..keeper::LIVE_MOST {
+        let told = heard.recv_timeout(WAIT);
+        assert!(
+            matches!(told, Ok(Some(Tell::NotYet { .. }))),
+            "a line beyond those that may wait was taken: {told:?}: look at Turn in crates/hive/src/daemon/launched/keeper.rs"
+        );
+    }
+    ends(&mut started, &reach);
+}
+
+/// A line that waits for its turn as its sender goes never reaches the harness, whenever that
+/// reads. So a prompt that is sent again under another id reaches it once, and no interrupt comes
+/// late. The one that was written as its sender went does reach it, and so does one whose sender
+/// waits.
+#[test]
+fn a_line_whose_sender_went_while_it_waited_is_not_written() {
+    let home = Home::new("launched-keeper-late-line").expect("a folder");
+    let (mut started, reach, mut follower) = playing("late", &home);
+    let mut first = asked(&reach, &a_line_like('a', 200_000));
+    first
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .expect("a bound of the reads");
+    assert!(read_tell(&mut first).is_err(), "the harness reads already");
+    let line = |line: String| Ask::Send { line, by: None };
+    let prompt = |id: &str| {
+        let id = ExternalId::from_reported(id).expect("an id");
+        hive_claude::steer::prompt("Go on.", Some(&id))
+    };
+    let gone = asked(&reach, &line(prompt("prompt-1")));
+    let late = asked(&reach, &line(hive_claude::steer::interrupt("req-1")));
+    let again = prompt("prompt-again");
+    let long = again.len();
+    let mut waits = asked(&reach, &line(again));
+    drop((first, gone, late));
+    std::fs::write(home.folder().join(WAKE), "").expect("the harness wakes");
+    assert_eq!(told(&mut waits).0, Tell::Sent);
+    let mut last = asked(&reach, &a_line_like('d', 11));
+    assert_eq!(told(&mut last).0, Tell::Sent);
+    let read: Vec<String> = (0..3)
+        .map(|_| String::from_utf8(told(&mut follower).1).expect("a line of text"))
+        .collect();
+    assert_eq!(
+        read,
+        [(200_000, true), (long, false), (11, true)]
+            .map(|(long, whole)| format!(r#"{{"read":{long},"whole":{whole}}}"#)),
+        "look at send in crates/hive/src/daemon/launched/keeper.rs"
+    );
+    ends(&mut started, &reach);
+}
+
+/// Lines of several senders at once, each longer than the pipe, reach the harness one after
+/// another, none cut by another.
+#[test]
+fn lines_sent_at_once_reach_the_harness_whole() {
+    let home = Home::new("launched-keeper-whole").expect("a folder");
+    let (mut started, reach, mut follower) = playing("late", &home);
+    std::fs::write(home.folder().join(WAKE), "").expect("the harness wakes");
+    let mut sending: Vec<_> = ('a'..='f')
+        .map(|letter| asked(&reach, &a_line_like(letter, 300_000)))
+        .collect();
+    for sending in &mut sending {
+        assert_eq!(told(sending).0, Tell::Sent);
+    }
+    for _ in &sending {
+        let (_, line) = told(&mut follower);
+        assert_eq!(
+            String::from_utf8_lossy(&line),
+            r#"{"read":300000,"whole":true}"#,
+            "the lines were written through one another: look at Turn in crates/hive/src/daemon/launched/keeper.rs"
+        );
+    }
+    ends(&mut started, &reach);
 }
 
 #[test]
@@ -905,7 +1073,7 @@ fn a_daemon_is_answered_while_every_place_is_held_by_a_connection_that_says_noth
 }
 
 #[test]
-fn a_connection_beyond_the_places_of_asks_that_gave_the_token_is_closed_unanswered() {
+fn a_follow_and_a_line_beyond_the_places_are_not_taken_yet_and_an_end_is_answered() {
     let home = Home::new("launched-keeper-full").expect("a folder");
     let installed = installed(&home, waiting(true));
     let _orphans = Orphans::of(&installed);
@@ -918,14 +1086,17 @@ fn a_connection_beyond_the_places_of_asks_that_gave_the_token_is_closed_unanswer
             follower
         })
         .collect();
-    let beyond = keeper::ask(&reach, &Ask::End);
-    let error = beyond.err().unwrap_or_else(|| {
-        panic!("an ask beyond the places was answered: look at Live in crates/hive/src/daemon/launched/keeper.rs")
-    });
-    assert_ne!(
-        error.kind(),
-        ErrorKind::PermissionDenied,
-        "a keeper whose places are taken was taken for a port without the key: {error}"
+    for beyond in [Ask::Follow { from: 0 }, a_line_of(20)] {
+        let told = told_by(&mut asked(&reach, &beyond));
+        assert!(
+            matches!(told, Tell::NotYet { .. }),
+            "an ask beyond the places was answered with {told:?}: look at Asking in crates/hive/src/daemon/launched/keeper.rs"
+        );
+    }
+    let told = told_by(&mut asked(&reach, &Ask::End));
+    assert!(
+        matches!(told, Tell::Ended { .. }),
+        "an end found no place beside the follows: {told:?}: look at answer in crates/hive/src/daemon/launched/keeper.rs"
     );
     drop(followers);
     drop(started);
@@ -965,20 +1136,16 @@ fn a_follow_whose_daemon_went_gives_its_place_back_while_the_session_writes_noth
     let deadline = Deadline::after(Duration::from_secs(5));
     let (_open, pause) = mpsc::channel::<()>();
     let mut again = loop {
-        match keeper::ask(&reach, &Ask::Follow { from: 0 }) {
-            Ok(connection) => break connection,
-            Err(error) => assert!(
+        let mut again = asked(&reach, &Ask::Follow { from: 0 });
+        match told_by(&mut again) {
+            Tell::Line { .. } => break again,
+            told => assert!(
                 !deadline.passed(),
-                "a follow was kept out by followers that went while the session wrote nothing: {error}: look at watched and follow in crates/hive/src/daemon/launched/keeper.rs"
+                "a follow was kept out by followers that went while the session wrote nothing: {told:?}: look at watched and follow in crates/hive/src/daemon/launched/keeper.rs"
             ),
         }
         let _ = pause.recv_timeout(Duration::from_millis(20));
     };
-    again
-        .get_ref()
-        .set_read_timeout(Some(WAIT))
-        .expect("a bound of the reads");
-    assert!(matches!(told_by(&mut again), Tell::Line { .. }));
     // A follow that ends while the keeper runs closes its connection, its watch with it.
     let mut beyond = asked(&reach, &Ask::Follow { from: u64::MAX });
     beyond

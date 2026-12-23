@@ -1213,7 +1213,7 @@ pub(super) fn keep_launching(folder: &Path, launching: &Launching) -> io::Result
 /// Why it does not read.
 fn launching_at(path: &Path) -> Result<Launching, String> {
     let bytes = fs::read(path).map_err(|error| error.to_string())?;
-    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+    serde_json::from_slice(&bytes).map_err(|error| super::unread(&error))
 }
 
 /// The launches kept in `folder` ([`LAUNCHING`]) that did not begin, each with its session and the
@@ -1303,7 +1303,7 @@ fn places_in(folder: &Path) -> Vec<(u64, PathBuf)> {
 /// Why it does not read.
 fn pending_at(path: &Path) -> Result<Pending, String> {
     let bytes = fs::read(path).map_err(|error| error.to_string())?;
-    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+    serde_json::from_slice(&bytes).map_err(|error| super::unread(&error))
 }
 
 /// The commands kept in the folder of the session `session` that the part is to do, in the order in
@@ -1419,8 +1419,9 @@ fn kept_in(sessions: &Path, diagnostics: &Diagnostics) -> Vec<(PathBuf, Kept)> {
         match serde_json::from_slice::<Kept>(&bytes) {
             Ok(record) => kept.push((folder, record)),
             Err(error) => diagnostics.say(format!(
-                "launched: the record of a session in {} does not read ({error}); the session is not taken up again",
-                folder.display()
+                "launched: the record of a session in {} does not read ({}); the session is not taken up again",
+                folder.display(),
+                super::unread(&error)
             )),
         }
     }
@@ -2118,7 +2119,7 @@ impl Worker {
                 } else {
                     if !sent_before(&act) {
                         self.diagnostics.say(format!(
-                            "{words}; it was tried for {tried} s, and is given up"
+                            "{words}; it was tried for {tried} s, and is given up, though a try whose line is still on its way may yet reach the session"
                         ));
                     }
                     if let What::Answer(_, answer) = &act.what {

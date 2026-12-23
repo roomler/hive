@@ -22,10 +22,12 @@
 //!   after its restart reaches the harness once, and a call takes no second verdict from a daemon
 //!   that does not know the first ([`once`]): it names the record of the first, so that the daemon
 //!   tells the same answer sent again from another one; [`Ask::End`] ends the tree,
-//!   politely and then hard ([`Tree::end`]), and answers once none of it runs;
+//!   politely and then hard ([`Tree::end`]), and answers once none of it runs. It never waits for a
+//!   line that the harness does not read: the hard end of the tree ends the write of that line;
 //! - ends the tree once the harness's output ends, as where the harness ended by itself, tells each
 //!   follower that the session ended, removes [`TREE`] and then [`REACH`], and ends itself with the
-//!   harness's code once the connection of each answer under way is closed ([`Busy`]): Windows
+//!   harness's code once the connection of each answer under way is closed ([`Busy`]), which is one
+//!   from its token on, so that an ask on its way as the session ends is answered: Windows
 //!   resets a connection that a process leaves open as it exits, which loses what the follower had
 //!   not yet read.
 //!
@@ -40,18 +42,24 @@
 //! with its proof ([`Tell::Proof`]) as `api.json` does (`hive_api::contract::proof`): a program
 //! that took the port of a keeper that is gone cannot give it, and [`ask`] sends the token and the
 //! ask only once the proof is right. The token then comes on a short line of its own, which the
-//! keeper compares before it reads the ask. Each line before the ask is bounded, and everything
-//! that the keeper reads of a connection before its ask, the drain of a refusal too, is read within
-//! one wait counted from the connection's accept by the keeper's clock ([`HELLO_WAIT`] in the mode
+//! keeper compares before it reads the ask. Each line is bounded, and everything that the keeper
+//! reads of a connection up to the end of its ask, the drain of a refusal too, is read within one
+//! wait counted from the connection's accept by the keeper's clock ([`HELLO_WAIT`] in the mode
 //! `keep`), each read of it bounded by what is left of that wait. A read whose bound passes ends
 //! the hello: it is never read again, since on Windows a receive that its timeout ended may lose a
-//! byte or break the connection. The keeper answers at most [`LIVE_MOST`] connections at once;
-//! where all are taken, it shuts the oldest connection that has not yet given the token, and
-//! answers the new one in its place. The answer of a shut connection ends at once: on Linux and
+//! byte or break the connection. The keeper answers at most [`LIVE_MOST`] connections at once that
+//! have not yet given the token; one more takes the place of the oldest of them, which it shuts.
+//! The answer of a shut connection ends at once: on Linux and
 //! macOS the shutdown ends a read that had begun, and on Windows, where it does not, the keeper
 //! cancels that read as well. So no user of the node without the token can make the keeper hold
 //! memory or threads, or keep the daemon out: that would take [`LIVE_MOST`] connections opened
-//! within the daemon's own hello, which on the loopback address is well under a millisecond.
+//! within the daemon's own hello, which on the loopback address is well under a millisecond. Of the
+//! follows and the sends it answers [`LIVE_MOST`] at once, and an end always.
+//!
+//! The lines for the harness go one after another ([`Turn`]). A harness that does not read holds the
+//! one that is written, for as long as it runs. Those behind it wait for [`SEND_WAIT`] at the most,
+//! [`SENDS_MOST`] are on their way at once, and what has no turn is told as not taken, with nothing
+//! of it written ([`Tell::NotYet`]). An end waits for none of them.
 //!
 //! What the keeper tells is a line of JSON ([`Tell`]); the line of the stream that
 //! [`Tell::Line`] announces follows it as the bytes that it counts and a line feed, so a line of
@@ -116,9 +124,20 @@ const TELL_MOST: u64 = 4096;
 /// so that what the connection sent ends in no reset that loses the refusal.
 const DRAIN_MOST: u64 = 4 * 1024 * 1024;
 
-/// The most connections that a keeper answers at once. One more takes the place of the oldest that
-/// has not yet given the token, which is shut, and is closed unanswered where none has not.
+/// The most connections of each of two kinds that a keeper answers at once. Of those that have not
+/// yet given the token, one more takes the place of the oldest, which is shut. Of the follows and
+/// the sends, one more is not taken now ([`Tell::NotYet`]). An end needs no place of either, so
+/// nothing else keeps it out.
 pub const LIVE_MOST: usize = 64;
+
+/// The most lines on their way to the harness at once: the one that is written, and those that wait
+/// for it. One more is refused at once, and may be sent again ([`Tell::NotYet`]).
+pub const SENDS_MOST: usize = 8;
+
+/// How long, in milliseconds, a line waits for those before it: half of what the daemon waits for
+/// its answer (`ANSWER_WAIT` of [`super::spawn`]), so that the daemon hears that nothing of it was
+/// written.
+pub const SEND_WAIT: u64 = 30_000;
 
 /// How long the keeper of the mode `keep` waits for everything before the ask of a connection,
 /// from its accept, and the daemon for each read of the keeper's proof.
@@ -127,9 +146,13 @@ pub const HELLO_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 /// How long the keeper waits for a follower to take what it writes before it lets the follower go.
 pub const WRITE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The room in which the keeper reads its spec, so that a spec within it is read without a move
-/// that would leave a copy unwiped.
-pub const SPEC_ROOM: usize = 64 * 1024;
+/// The room in which a spec is written and read first. One that needs more moves, and the place that
+/// it leaves is overwritten ([`Wiped`]).
+const SPEC_ROOM: usize = 64 * 1024;
+
+/// The most connections counted at once, whatever they do: those that have not yet given the token,
+/// the follows and the sends, and as many again for the ends and for the shut ones whose answers end.
+const COUNTED_MOST: usize = 4 * LIVE_MOST;
 
 /// The stack of the thread that watches a follow ([`watched`]), which reads one byte and wakes the
 /// follow: far less than a thread of the system takes by itself.
@@ -146,7 +169,7 @@ pub fn bounds() -> Bounds {
 }
 
 /// What the daemon hands a keeper on its standard input. Its `Debug` shows the names of the
-/// variables set and none of their values.
+/// variables set and none of their values, and each value is overwritten as it is let go.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeepSpec {
@@ -157,12 +180,187 @@ pub struct KeepSpec {
     /// The variables removed from its environment.
     pub remove: Vec<String>,
     /// The variables set in its environment, after the removal. A key of an API account is one
-    /// of them, and is in nothing that the keeper writes.
+    /// of them, and is in nothing that the keeper writes. They go to the keeper as [`plain`] says.
+    #[serde(rename = "set_hex", with = "plain")]
     pub set: Vec<(String, String)>,
     /// Its working folder, the workspace.
     pub dir: PathBuf,
     /// The session's own folder, which holds its stream and [`REACH`].
     pub folder: PathBuf,
+}
+
+impl KeepSpec {
+    /// Takes the variables that are set, and gives the places of their values, overwritten.
+    fn wiped(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.set)
+            .into_iter()
+            .map(|(_, value)| {
+                let mut place = value.into_bytes();
+                overwrite(&mut place);
+                place
+            })
+            .collect()
+    }
+}
+
+impl Drop for KeepSpec {
+    fn drop(&mut self) {
+        self.wiped();
+    }
+}
+
+/// The variables of a spec on their way to the keeper: each value as the digits of its bytes. A
+/// text in JSON with a quote, a backslash or a control character is read through memory that the
+/// reader lets go as it is, and digits are read in place. The field has a name of its own, so that
+/// a keeper of another build refuses the spec and never takes digits for a value.
+mod plain {
+    use std::fmt;
+
+    use serde::de::{self, Deserialize as _, Deserializer, Visitor};
+    use serde::ser::{SerializeSeq as _, Serializer};
+
+    /// A value as its digits, written without a text of them in between.
+    struct Digits<'a>(&'a str);
+
+    impl fmt::Display for Digits<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.0.bytes().try_for_each(|byte| write!(f, "{byte:02x}"))
+        }
+    }
+
+    impl serde::Serialize for Digits<'_> {
+        fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+            to.collect_str(self)
+        }
+    }
+
+    /// A value read from its digits.
+    struct Value(String);
+
+    impl<'de> serde::Deserialize<'de> for Value {
+        fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+            struct Read;
+
+            impl Visitor<'_> for Read {
+                type Value = Value;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("the digits of a value")
+                }
+
+                fn visit_str<E: de::Error>(self, digits: &str) -> Result<Value, E> {
+                    // The words name no part of the value.
+                    value(digits)
+                        .map(Value)
+                        .ok_or_else(|| E::custom("a value is not the digits of a text"))
+                }
+            }
+
+            from.deserialize_str(Read)
+        }
+    }
+
+    /// The text whose digits these are, in one piece of memory.
+    fn value(digits: &str) -> Option<String> {
+        let mut bytes = Vec::with_capacity(digits.len() / 2);
+        let digit = |byte: u8| char::from(byte).to_digit(16);
+        for pair in digits.as_bytes().chunks(2) {
+            let read = match pair {
+                [high, low] => digit(*high).zip(digit(*low)),
+                _ => None,
+            };
+            let Some((high, low)) = read else {
+                super::wipe(bytes);
+                return None;
+            };
+            bytes.push(u8::try_from(high * 16 + low).ok()?);
+        }
+        String::from_utf8(bytes)
+            .map_err(|error| super::wipe(error.into_bytes()))
+            .ok()
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        set: &[(String, String)],
+        to: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut all = to.serialize_seq(Some(set.len()))?;
+        for (name, value) in set {
+            all.serialize_element(&(name, Digits(value)))?;
+        }
+        all.end()
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        from: D,
+    ) -> Result<Vec<(String, String)>, D::Error> {
+        let set = Vec::<(String, Value)>::deserialize(from)?;
+        Ok(set
+            .into_iter()
+            .map(|(name, value)| (name, value.0))
+            .collect())
+    }
+}
+
+/// Bytes that may hold a secret: they are overwritten where they move as they grow, and as they
+/// are let go.
+#[derive(Default)]
+pub(super) struct Wiped(Vec<u8>);
+
+impl Wiped {
+    /// Makes room for `more` bytes. Where it moves for it, it gives the place that it left,
+    /// overwritten.
+    fn room(&mut self, more: usize) -> Option<Vec<u8>> {
+        let needed = self.0.len() + more;
+        (needed > self.0.capacity()).then(|| {
+            let mut wider = Vec::with_capacity(needed.max(2 * self.0.capacity()).max(SPEC_ROOM));
+            wider.extend_from_slice(&self.0);
+            let mut left = std::mem::replace(&mut self.0, wider);
+            overwrite(&mut left);
+            left
+        })
+    }
+
+    /// Everything that `from` gives until its end.
+    fn read(mut from: impl Read) -> io::Result<Self> {
+        let mut all = Self::default();
+        loop {
+            drop(all.room(1));
+            let held = all.0.len();
+            all.0.resize(all.0.capacity(), 0);
+            let read = from.read(&mut all.0[held..]);
+            all.0.truncate(held + read.as_ref().map_or(0, |read| *read));
+            match read {
+                Ok(0) => return Ok(all),
+                Ok(_) => {}
+                Err(error) if interrupted(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// The bytes.
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Write for Wiped {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        drop(self.room(bytes.len()));
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for Wiped {
+    fn drop(&mut self) {
+        wipe(std::mem::take(&mut self.0));
+    }
 }
 
 impl core::fmt::Debug for KeepSpec {
@@ -405,6 +603,12 @@ pub enum Tell {
         /// The record by which it was sent, where one was given.
         by: Option<String>,
     },
+    /// The ask is not taken now, and nothing of it was done: the line of an [`Ask::Send`] waits
+    /// for lines before it, or an [`Ask::Follow`] finds every place taken. It may be asked again.
+    NotYet {
+        /// What it waits for.
+        why: String,
+    },
     /// The session ended, and no process of its tree runs: the harness's exit code, where it gave
     /// one.
     Ended {
@@ -443,7 +647,7 @@ fn read_head(from: &mut impl BufRead) -> io::Result<Option<Tell>> {
     }
     serde_json::from_slice(&head)
         .map(Some)
-        .map_err(io::Error::other)
+        .map_err(|error| super::unread_error(&error))
 }
 
 /// Reads one [`Tell`], with the bytes of a line after a [`Tell::Line`]. `None` at the end of the
@@ -526,14 +730,12 @@ pub fn ask(reach: &Reach, ask: &Ask) -> io::Result<BufReader<TcpStream>> {
         ));
     }
     reader.get_ref().set_read_timeout(None)?;
-    let mut words = Vec::with_capacity(reach.token.len() + 1);
-    words.extend_from_slice(reach.token.as_bytes());
-    words.push(b'\n');
+    let mut words = Wiped::default();
+    words.write_all(reach.token.as_bytes())?;
+    words.write_all(b"\n")?;
     serde_json::to_writer(&mut words, ask).map_err(io::Error::other)?;
-    words.push(b'\n');
-    let written = go_out(reader.get_mut(), &words);
-    wipe(words);
-    written?;
+    words.write_all(b"\n")?;
+    go_out(reader.get_mut(), words.bytes())?;
     Ok(reader)
 }
 
@@ -544,8 +746,24 @@ fn go_out(to: &mut dyn Write, words: &[u8]) -> io::Result<()> {
         .map_err(Untold::of)
 }
 
+/// The standard input of this program, past the buffer in which the standard library reads it: that
+/// one is never overwritten, and would hold on to a piece of the spec. The mode `keep` reads its spec
+/// from here.
+///
+/// # Errors
+///
+/// Where the program has no standard input.
+pub fn standard_input() -> io::Result<File> {
+    #[cfg(windows)]
+    let own = std::os::windows::io::AsHandle::as_handle(&io::stdin()).try_clone_to_owned()?;
+    #[cfg(not(windows))]
+    let own = std::os::fd::AsFd::as_fd(&io::stdin()).try_clone_to_owned()?;
+    Ok(File::from(own))
+}
+
 /// The mode `keep` of the program: reads its spec from `input` to its end, holds the session until
 /// it ends, and gives the harness's exit code, or a failure where the session could not be held.
+/// The input is that of [`standard_input`], since a reader with a buffer keeps what went through it.
 /// The end of the tree waits by `clock` within `bounds` ([`Tree::end`]), and the keeper waits for
 /// everything before the ask of a connection within `hello` by `clock`, [`HELLO_WAIT`] in the mode
 /// `keep`.
@@ -569,13 +787,12 @@ fn keep(
     bounds: Bounds,
     hello: std::time::Duration,
 ) -> io::Result<Option<i32>> {
-    let mut text = Vec::with_capacity(SPEC_ROOM);
-    let read = input.read_to_end(&mut text);
+    let text = Wiped::read(&mut input);
     drop(input);
-    let spec =
-        read.and_then(|_| serde_json::from_slice::<KeepSpec>(&text).map_err(io::Error::other));
-    wipe(text);
-    let mut spec = spec?;
+    let mut spec = text.and_then(|text| {
+        serde_json::from_slice::<KeepSpec>(text.bytes())
+            .map_err(|error| super::unread_error(&error))
+    })?;
     make_own_folder(&spec.folder)?;
     let path = spec.folder.join(STREAM);
     let mut stream = append_own(&path)?;
@@ -597,9 +814,8 @@ fn keep(
     tell_reach(&reached);
     wipe(reached);
     let started = start(&spec);
-    for (_, value) in &mut spec.set {
-        wipe(std::mem::take(value).into_bytes());
-    }
+    // Now, and not only as the session ends.
+    drop(spec.wiped());
     let mut tree = match started {
         Ok(tree) => tree,
         Err(error) => {
@@ -621,8 +837,10 @@ fn keep(
         token,
         proof,
         path,
-        input: Mutex::new(tree.harness().stdin.take()),
-        given: Mutex::default(),
+        input: Mutex::new(tree.harness().stdin.take().map(Arc::new)),
+        sends: Mutex::default(),
+        turn: Condvar::new(),
+        send_wait: SEND_WAIT,
         tree: Mutex::new(Some(tree)),
         code: Mutex::new(None),
         clock,
@@ -752,8 +970,13 @@ fn start(spec: &KeepSpec) -> io::Result<Tree> {
 
 /// Overwrites bytes that held a secret before they are let go.
 fn wipe(mut bytes: Vec<u8>) {
+    overwrite(&mut bytes);
+}
+
+/// Overwrites `bytes`, which held a secret.
+fn overwrite(bytes: &mut [u8]) {
     bytes.fill(0);
-    std::hint::black_box(&bytes);
+    std::hint::black_box(bytes);
 }
 
 /// A token that no other process can guess: 32 random bytes, in hexadecimal.
@@ -788,10 +1011,17 @@ struct Keep {
     proof: ProofKey,
     /// The session's stream.
     path: PathBuf,
-    /// The harness's standard input, until the harness ended.
-    input: Mutex<Option<Input>>,
-    /// What the harness's standard input was given and takes once ([`once`]); locked under `input`.
-    given: Mutex<BTreeMap<String, Option<String>>>,
+    /// The harness's standard input, until an end takes it. It is locked only for as long as it is
+    /// taken or shared, never for a write: a line under way holds a share of it, so the input
+    /// closes once the end took it and that line is written or failed.
+    input: Mutex<Option<Arc<Input>>>,
+    /// The lines on their way to the harness ([`Turn`]). It is never locked for a write.
+    sends: Mutex<Sends>,
+    /// Signalled as a line gives its turn back.
+    turn: Condvar,
+    /// How long, in milliseconds, a line waits for those before it, and the end of the keeper for one
+    /// that is still written after the end of the tree.
+    send_wait: u64,
     /// The tree, until it ended.
     tree: Mutex<Option<Tree>>,
     /// How the end of the tree went, once it ended.
@@ -823,6 +1053,18 @@ struct State {
     /// The answers under way, which the keeper waits for before it ends, each until its connection
     /// is closed ([`Busy`]).
     busy: usize,
+}
+
+/// The lines on their way to the harness.
+#[derive(Default)]
+struct Sends {
+    /// Whether one is written now.
+    under_way: bool,
+    /// How many there are: the one that is written, and those that wait for their turn.
+    lines: usize,
+    /// What the harness was given and takes once ([`once`]), each with the record by which it was
+    /// sent, where one was given.
+    given: BTreeMap<String, Option<String>>,
 }
 
 /// Locks `mutex`, and takes it as it is where a thread panicked while it held it.
@@ -872,8 +1114,8 @@ impl Keep {
     fn end_tree(&self) -> Ending {
         let mut held = lock(&self.tree);
         if let Some(tree) = held.take() {
-            let input = lock(&self.input).take();
-            *lock(&self.code) = Some(ending(tree.end(input, &*self.clock, self.bounds)));
+            drop(lock(&self.input).take());
+            *lock(&self.code) = Some(ending(tree.end(None, &*self.clock, self.bounds)));
         }
         drop(held);
         lock(&self.code)
@@ -884,18 +1126,24 @@ impl Keep {
     /// Ends the session once the harness's output ended: ends the tree, tells each follower how
     /// its end went ([`told_end`]), removes what the keeper wrote in the session's `folder`
     /// ([`forget`]), and waits for the answers under way, each until its connection is closed
-    /// ([`Busy`]). Gives how the end went.
+    /// ([`Busy`]). The one that writes a line which nobody reads it waits for no longer than a line
+    /// waits for its turn: the end of the tree ends such a write, unless a process that left the
+    /// tree holds the other end of the input, as macOS and Linux let one. Gives how the end went.
     fn finish(&self, folder: &Path) -> Ending {
         let ending = self.end_tree();
         lock(&self.state).ended = Some(ending.clone());
         self.changed.notify_all();
         forget(folder, &ending);
+        let wait = std::time::Duration::from_millis(self.send_wait);
+        let mut waited = false;
         let mut state = lock(&self.state);
-        while state.busy > 0 {
-            state = self
+        while state.busy > usize::from(waited && lock(&self.sends).under_way) {
+            let (now, quiet) = self
                 .changed
-                .wait(state)
+                .wait_timeout(state, wait)
                 .unwrap_or_else(PoisonError::into_inner);
+            state = now;
+            waited |= quiet.timed_out();
         }
         drop(state);
         ending
@@ -914,7 +1162,7 @@ impl Keep {
     }
 }
 
-/// An answer under way, counted in [`State::busy`] from the read of its ask until it is dropped,
+/// An answer under way, counted in [`State::busy`] from its token on until it is dropped,
 /// which [`serve`] does only once the answer's connection is closed and its place given back. So
 /// the keeper never ends with the connection of an answer open: a connection that a process leaves
 /// open as it exits is reset on Windows, and the reset loses what its peer has not yet read, as the
@@ -935,12 +1183,14 @@ impl Drop for Busy {
     }
 }
 
-/// The connections that a keeper answers: how many, and those that have not yet given the token,
-/// the oldest first.
+/// The connections that a keeper answers: how many, how many of them are follows and sends, and
+/// those that have not yet given the token, the oldest first.
 #[derive(Default)]
 struct Places {
     /// The connections answered now, the shut ones among them until their answers end.
     live: usize,
+    /// The follows and the sends among them.
+    asks: usize,
     /// The number of the next connection.
     next: u64,
     /// The connections answered now that have not yet given the token, each by its number, with
@@ -961,20 +1211,21 @@ struct Live {
 }
 
 impl Live {
-    /// The connection `stream` counted, where fewer than [`LIVE_MOST`] are. Where all are taken,
-    /// the oldest connection that has not yet given the token is shut, its flag set, and `stream`
-    /// counted in its place. The shut one is counted until its answer ends, which is at once: the
+    /// The connection `stream` counted, where fewer than [`LIVE_MOST`] have not yet given the token.
+    /// Where so many have not, the oldest of them is shut, its flag set, and `stream` counted in its
+    /// place. The shut one is counted until its answer ends, which is at once: the
     /// shutdown ends a read that had begun on Linux and macOS, and on Windows the read is cancelled
     /// as well ([`cancel_read`]); its answer reads no more once its flag is set
-    /// ([`Before::bound`]). No more than twice [`LIVE_MOST`] are ever counted. `None` where none
-    /// can be shut.
+    /// ([`Before::bound`]). `None` where [`COUNTED_MOST`] are counted, which the shut ones reach
+    /// only where their answers do not end.
     fn enter(keep: &Arc<Keep>, stream: Arc<TcpStream>) -> Option<Self> {
         let mut places = lock(&keep.places);
-        if places.live >= LIVE_MOST {
-            if places.live >= 2 * LIVE_MOST {
-                return None;
-            }
-            let (_, oldest, shut) = places.before.pop_front()?;
+        if places.live >= COUNTED_MOST {
+            return None;
+        }
+        if places.before.len() >= LIVE_MOST
+            && let Some((_, oldest, shut)) = places.before.pop_front()
+        {
             shut.store(true, Ordering::SeqCst);
             let _ = oldest.shutdown(Shutdown::Both);
             cancel_read(&oldest);
@@ -1000,6 +1251,27 @@ impl Live {
         lock(&self.keep.places)
             .before
             .retain(|(number, _, _)| *number != self.number);
+    }
+}
+
+/// The place of a follow or a send, which its drop gives back.
+struct Asking<'a>(&'a Keep);
+
+impl<'a> Asking<'a> {
+    /// A place, where fewer than [`LIVE_MOST`] are taken.
+    fn enter(keep: &'a Keep) -> Option<Self> {
+        let mut places = lock(&keep.places);
+        if places.asks >= LIVE_MOST {
+            return None;
+        }
+        places.asks += 1;
+        Some(Self(keep))
+    }
+}
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.places).asks -= 1;
     }
 }
 
@@ -1037,7 +1309,7 @@ fn cancel_read(stream: &TcpStream) {
 #[cfg(not(windows))]
 fn cancel_read(_stream: &TcpStream) {}
 
-/// Answers each connection on a thread of its own, at most [`LIVE_MOST`] at once ([`Live`]). A
+/// Answers each connection on a thread of its own, as many at once as [`Live`] and [`Asking`] say. A
 /// connection that finds no place, or for which the system gives no thread, is closed unanswered.
 /// An answer counted once its ask was read ([`Busy`]) is no longer counted only once its
 /// connection is closed and its place given back.
@@ -1147,8 +1419,8 @@ fn line_of(
 }
 
 /// Answers the one ask of a connection: the proof of its nonce, then, where its token is the
-/// keeper's, its ask, which it counts in `counted` once it is read ([`Busy`]). Everything before
-/// the ask is read within `before`. A follow's watch has ended by the answer's end.
+/// keeper's, its ask. The answer is counted in `counted` from the token on ([`Busy`]), and everything
+/// up to the end of the ask is read within `before`. A follow's watch has ended by the answer's end.
 fn answer(live: &Live, before: &Before<'_>, counted: &mut Option<Busy>) {
     let (keep, stream) = (&*live.keep, &live.stream);
     let mut reader = BufReader::new(&**stream);
@@ -1170,17 +1442,34 @@ fn answer(live: &Live, before: &Before<'_>, counted: &mut Option<Busy>) {
         return refuse_hello(stream, &mut reader, &mut to, why, before);
     }
     live.trusted();
-    if stream.set_read_timeout(None).is_err() {
-        return;
-    }
-    let ask = match line_of(&mut reader, ASK_MOST, || true)
+    // Counted before the ask is read, so that the keeper does not end between the two.
+    *counted = Some(Busy::new(&live.keep));
+    let ask = match line_of(&mut reader, ASK_MOST, || before.bound(stream))
         .map(|line| serde_json::from_slice::<Ask>(&line))
     {
         Some(Ok(ask)) => ask,
-        Some(Err(error)) => return refuse(&mut to, &format!("no ask of a keeper: {error}")),
+        Some(Err(error)) => {
+            let why = format!(
+                "no ask of a keeper: it does not read at {}",
+                super::unread(&error)
+            );
+            return refuse(&mut to, &why);
+        }
         None => return refuse(&mut to, "no ask of a keeper within its bound"),
     };
-    *counted = Some(Busy::new(&live.keep));
+    if stream.set_read_timeout(None).is_err() {
+        return;
+    }
+    let _place = match &ask {
+        Ask::End => None,
+        Ask::Follow { .. } | Ask::Send { .. } => {
+            let Some(place) = Asking::enter(keep) else {
+                let why = "the keeper answers as many follows and lines as it can";
+                return not_yet(&mut to, why);
+            };
+            Some(place)
+        }
+    };
     match ask {
         Ask::Follow { from } => {
             // A follow that the system gives no thread to watch is closed unanswered, as a
@@ -1195,7 +1484,7 @@ fn answer(live: &Live, before: &Before<'_>, counted: &mut Option<Busy>) {
                 let _ = watch.join();
             }
         }
-        Ask::Send { line, by } => send(&mut to, keep, &line, by),
+        Ask::Send { line, by } => send(&mut to, keep, stream, &line, by),
         Ask::End => {
             let _ = write_tell(&mut to, &told_end(&keep.end_tree()), &[]);
         }
@@ -1276,32 +1565,98 @@ fn refuse(to: &mut impl Write, why: &str) {
     );
 }
 
+/// Tells that an ask is not taken now, and that nothing of it was done.
+fn not_yet(to: &mut impl Write, why: &str) {
+    let _ = write_tell(
+        to,
+        &Tell::NotYet {
+            why: why.to_owned(),
+        },
+        &[],
+    );
+}
+
+/// The turn of a line on the harness's standard input, which its drop gives to the next: so the
+/// lines go one after another, and a line that the harness does not read holds no lock.
+struct Turn<'a>(&'a Keep);
+
+impl<'a> Turn<'a> {
+    /// The turn of one more line, once none is written, or why it has none: [`SENDS_MOST`] are on
+    /// their way, or those before it were still on theirs after [`Keep::send_wait`]. The wait ends
+    /// once it has passed and is not begun again.
+    fn of(keep: &'a Keep) -> Result<Self, &'static str> {
+        let mut sends = lock(&keep.sends);
+        if sends.lines >= SENDS_MOST {
+            return Err("as many lines as may wait for the harness are on their way to it");
+        }
+        sends.lines += 1;
+        let wait = std::time::Duration::from_millis(keep.send_wait);
+        let (mut sends, _) = keep
+            .turn
+            .wait_timeout_while(sends, wait, |sends| sends.under_way)
+            .unwrap_or_else(PoisonError::into_inner);
+        if sends.under_way {
+            sends.lines -= 1;
+            return Err("a line before it is still on its way to the harness");
+        }
+        sends.under_way = true;
+        Ok(Self(keep))
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut sends = lock(&self.0.sends);
+        sends.under_way = false;
+        sends.lines -= 1;
+        drop(sends);
+        self.0.turn.notify_one();
+    }
+}
+
+/// Whether the peer of `stream`, which sends nothing after its ask, let go of the connection.
+fn left(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return true;
+    }
+    let looked = stream.peek(&mut [0_u8; 1]);
+    stream.set_nonblocking(false).is_err()
+        || !matches!(looked, Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+}
+
 /// Writes the line of an [`Ask::Send`] on the harness's standard input, with its line feed in one
 /// write, so that a line that was not written whole is none that the harness takes. A prompt whose id
 /// it wrote before and a second answer to one request it does not write, and tells by which record
-/// the first was sent ([`Tell::Before`]).
-fn send(to: &mut impl Write, keep: &Keep, line: &str, by: Option<String>) {
+/// the first was sent ([`Tell::Before`]). It writes nothing of a line that has no turn ([`Turn`]), nor
+/// of one whose sender went while it waited: nobody would hear what became of it, and an interrupt
+/// that comes late cuts a later turn. The line that is under way as its sender goes stays under way,
+/// and is written once the harness reads.
+fn send(to: &mut impl Write, keep: &Keep, stream: &TcpStream, line: &str, by: Option<String>) {
     if line.contains('\n') {
         return refuse(to, "a line for the harness holds a line feed");
     }
-    let mut input = lock(&keep.input);
+    let turn = match Turn::of(keep) {
+        Ok(turn) => turn,
+        Err(why) => return not_yet(to, why),
+    };
     let this = once(line);
-    let mut given = lock(&keep.given);
-    if let Some(this) = &this
-        && let Some(first) = given.get(this)
-    {
-        let before = Tell::Before {
-            what: this.clone(),
-            by: first.clone(),
-        };
-        drop(given);
-        drop(input);
-        let _ = write_tell(to, &before, &[]);
+    let first = this
+        .as_ref()
+        .and_then(|this| lock(&keep.sends).given.get(this).cloned());
+    if let (Some(this), Some(by)) = (&this, first) {
+        drop(turn);
+        let what = this.clone();
+        let _ = write_tell(to, &Tell::Before { what, by }, &[]);
         return;
     }
-    let written = input.as_mut().map_or_else(
+    if left(stream) {
+        return;
+    }
+    let input = lock(&keep.input).clone();
+    let written = input.map_or_else(
         || Err(io::Error::other("the harness takes no input")),
         |input| {
+            let mut input = &*input;
             input.write_all(format!("{line}\n").as_bytes())?;
             input.flush()
         },
@@ -1309,10 +1664,9 @@ fn send(to: &mut impl Write, keep: &Keep, line: &str, by: Option<String>) {
     if written.is_ok()
         && let Some(this) = this
     {
-        given.insert(this, by);
+        lock(&keep.sends).given.insert(this, by);
     }
-    drop(given);
-    drop(input);
+    drop(turn);
     match written {
         Ok(()) => {
             let _ = write_tell(to, &Tell::Sent, &[]);
@@ -1451,6 +1805,62 @@ mod tests {
         let mut value = serde_json::to_value(spec()).expect("a spec as JSON");
         value["shell"] = serde_json::Value::Bool(true);
         assert!(serde_json::from_value::<KeepSpec>(value).is_err());
+    }
+
+    /// A value goes to the keeper as digits, whatever it holds, and is the same there. A spec whose
+    /// values are no digits is refused, in words that hold none of them.
+    #[test]
+    fn the_values_of_a_spec_are_digits_on_their_way() {
+        let mut given = spec();
+        let value = "quince \"\\\n\u{1}\u{fc}";
+        given.set.push(("ORCHARD_KEY".into(), value.into()));
+        given.set.push(("EMPTY".into(), String::new()));
+        let mut text = Wiped::default();
+        serde_json::to_writer(&mut text, &given).expect("a spec as JSON");
+        let wire = std::str::from_utf8(text.bytes()).expect("a text");
+        assert!(!wire.contains("quince") && !wire.contains('\\'), "{wire}");
+        let read: KeepSpec = serde_json::from_slice(text.bytes()).expect("the spec");
+        assert_eq!(read, given);
+
+        for wrong in ["damson", "646", "ff"] {
+            let mut value = serde_json::to_value(spec()).expect("a spec as JSON");
+            value["set_hex"][0][1] = wrong.into();
+            let error = serde_json::from_value::<KeepSpec>(value).expect_err("no spec");
+            assert!(!error.to_string().contains(wrong), "{error}");
+        }
+    }
+
+    /// The value of each variable of a spec is overwritten in full as the spec is let go.
+    #[test]
+    fn the_values_of_a_spec_are_overwritten_as_it_is_let_go() {
+        let mut given = spec();
+        given.set.push(("ORCHARD_KEY".into(), "damson".into()));
+        assert_eq!(given.wiped(), [vec![0; 17], vec![0; 6]]);
+        assert!(given.set.is_empty());
+    }
+
+    /// The place that a secret leaves as its room grows is overwritten in full.
+    #[test]
+    fn a_place_that_is_left_is_overwritten() {
+        let mut held = Wiped::default();
+        held.write_all(b"damson").expect("room");
+        let left = held.room(2 * SPEC_ROOM).expect("another place");
+        assert_eq!(left, [0; 6]);
+        assert_eq!(held.bytes(), b"damson");
+        assert!(held.room(1).is_none(), "it left a place that has room");
+    }
+
+    /// A spec longer than its first room is written and read whole.
+    #[test]
+    fn a_long_spec_is_whole_on_its_way() {
+        let mut given = spec();
+        given.set.push(("LONG".into(), "pear".repeat(SPEC_ROOM)));
+        let mut text = Wiped::default();
+        serde_json::to_writer(&mut text, &given).expect("a spec as JSON");
+        let read = Wiped::read(text.bytes()).expect("the bytes");
+        assert_eq!(read.bytes(), text.bytes());
+        let read: KeepSpec = serde_json::from_slice(read.bytes()).expect("the spec");
+        assert_eq!(read, given);
     }
 
     #[test]
@@ -1616,17 +2026,22 @@ mod tests {
     #[test]
     fn a_line_that_was_not_written_takes_no_id() {
         let folder = hive_testkit::runner::home::Home::new("keeper-unwritten").expect("a folder");
-        let (keep, _) = kept(folder.folder(), None);
+        let (_keep, reach) = kept(folder.folder(), None);
         for line in [
             r#"{"type":"user","uuid":"0d6b4ff2-7c1e-4b3a-9f0e-5a2c8d7e1b64"}"#,
             r#"{"type":"control_response","response":{"request_id":"req-1"}}"#,
         ]
         .repeat(2)
         {
-            let mut told = Vec::new();
-            send(&mut told, &keep, line, Some("record-1".to_owned()));
-            let told = String::from_utf8_lossy(&told).into_owned();
-            assert!(told.contains("was not written"), "{told}");
+            let line = Ask::Send {
+                line: line.to_owned(),
+                by: Some("record-1".to_owned()),
+            };
+            let told = next_told(&mut ask(&reach, &line).expect("the keeper is reached"));
+            assert!(
+                matches!(&told, Tell::Refused { why } if why.contains("was not written")),
+                "{told:?}"
+            );
         }
     }
 
@@ -1696,6 +2111,11 @@ mod tests {
     /// before as `code` says, with no tree and no harness, answering on the loopback address until
     /// the test's process ends, its clock standing; and its reach.
     fn kept(folder: &Path, code: Option<Ending>) -> (Arc<Keep>, Reach) {
+        kept_within(folder, code, 20_000)
+    }
+
+    /// As [`kept`], with the wait of everything before an ask, in milliseconds.
+    fn kept_within(folder: &Path, code: Option<Ending>, hello: u64) -> (Arc<Keep>, Reach) {
         let path = folder.join(STREAM);
         let mut stream = append_own(&path).expect("the stream");
         stream.write_all(b"{\"n\":1}\n").expect("a line");
@@ -1706,12 +2126,14 @@ mod tests {
             proof: ProofKey::from_bytes([0x17; 32]),
             path,
             input: Mutex::new(None),
-            given: Mutex::default(),
+            sends: Mutex::default(),
+            turn: Condvar::new(),
+            send_wait: 200,
             tree: Mutex::new(None),
             code: Mutex::new(code),
             clock: Arc::new(hive_core::clock::SimulatedClock::new(at)),
             bounds: bounds(),
-            hello: 20_000,
+            hello,
             places: Mutex::new(Places::default()),
             state: Mutex::new(State {
                 stream,
@@ -1954,6 +2376,170 @@ mod tests {
             matches!(read_tell(&mut follower), Ok(None)),
             "the keeper ended and left the connection of a follow open"
         );
+    }
+
+    /// An ask whose token the keeper took is answered, though the session ends before the ask is
+    /// whole.
+    #[test]
+    fn a_keeper_that_ends_answers_an_ask_whose_token_it_took() {
+        let home = hive_testkit::runner::home::Home::new("keeper-counted").expect("a folder");
+        let folder = home.folder().to_owned();
+        let (keep, reach) = kept(&folder, Some(Ok(Some(0))));
+        let mut asker = BufReader::new(
+            TcpStream::connect((Ipv4Addr::LOCALHOST, reach.port)).expect("the keeper is reached"),
+        );
+        let hello = format!("{}\n", Nonce::from_bytes([5; 16]).text());
+        asker
+            .get_mut()
+            .write_all(hello.as_bytes())
+            .expect("a hello");
+        assert!(matches!(next_told(&mut asker), Tell::Proof { .. }));
+        let token = format!("{}\n", reach.token);
+        asker
+            .get_mut()
+            .write_all(token.as_bytes())
+            .expect("a token");
+        // The answer is counted, and its ask is not there yet.
+        let state = keep
+            .changed
+            .wait_timeout_while(
+                lock(&keep.state),
+                std::time::Duration::from_secs(5),
+                |state| state.busy == 0,
+            )
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+        assert_eq!(
+            state.busy, 1,
+            "a connection that gave its token is not counted: look at answer in crates/hive/src/daemon/launched/keeper.rs"
+        );
+        drop(state);
+        let (finished, done) = std::sync::mpsc::channel();
+        let finishing = Arc::clone(&keep);
+        std::thread::spawn(move || {
+            let _ = finished.send(finishing.finish(&folder));
+        });
+        assert!(
+            done.recv_timeout(std::time::Duration::from_millis(500))
+                .is_err(),
+            "the keeper ended before it read an ask whose token it took"
+        );
+        let mut words = serde_json::to_vec(&Ask::Follow { from: 0 }).expect("an ask");
+        words.push(b'\n');
+        asker.get_mut().write_all(&words).expect("the ask");
+        assert_eq!(next_told(&mut asker), Tell::Line { at: 0, len: 7 });
+        assert_eq!(next_told(&mut asker), Tell::Ended { code: Some(0) });
+        assert_eq!(
+            done.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(Ok(Some(0)))
+        );
+    }
+
+    /// A connection that gave the token, and no ask yet.
+    fn with_the_token(reach: &Reach) -> BufReader<TcpStream> {
+        let mut connection = BufReader::new(
+            TcpStream::connect((Ipv4Addr::LOCALHOST, reach.port)).expect("the keeper is reached"),
+        );
+        let hello = format!("{}\n", Nonce::from_bytes([5; 16]).text());
+        connection
+            .get_mut()
+            .write_all(hello.as_bytes())
+            .expect("a hello");
+        assert!(matches!(next_told(&mut connection), Tell::Proof { .. }));
+        let token = format!("{}\n", reach.token);
+        connection
+            .get_mut()
+            .write_all(token.as_bytes())
+            .expect("a token");
+        connection
+    }
+
+    /// The refusal of an ask that does not read names no word of it.
+    #[test]
+    fn the_refusal_of_an_ask_quotes_nothing_of_it() {
+        let home = hive_testkit::runner::home::Home::new("keeper-odd-ask").expect("a folder");
+        let (_keep, reach) = kept(home.folder(), Some(Ok(Some(0))));
+        for ask in ["{\"damson\":1}\n", "\"damson\"\n"] {
+            let mut connection = with_the_token(&reach);
+            connection
+                .get_mut()
+                .write_all(ask.as_bytes())
+                .expect("an ask");
+            let told = next_told(&mut connection);
+            assert!(
+                matches!(&told, Tell::Refused { why } if !why.contains("damson")),
+                "{told:?}"
+            );
+        }
+    }
+
+    /// The write of a line that hangs on after the end of the tree, since a process outside of it
+    /// holds the input, holds the keeper only for the wait. Any other answer holds it until its end.
+    #[test]
+    fn a_write_that_hangs_after_the_end_holds_the_keeper_only_for_the_wait() {
+        let home = hive_testkit::runner::home::Home::new("keeper-hangs").expect("a folder");
+        let folder = home.folder().to_owned();
+        let (keep, _) = kept(&folder, Some(Ok(Some(0))));
+        lock(&keep.sends).under_way = true;
+        let (writes, follows) = (Busy::new(&keep), Busy::new(&keep));
+        let (finished, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = finished.send(keep.finish(&folder));
+        });
+        let long = std::time::Duration::from_millis(1_000);
+        assert!(done.recv_timeout(long).is_err(), "a follow is cut off");
+        drop(follows);
+        assert_eq!(done.recv_timeout(long * 5), Ok(Ok(Some(0))));
+        drop(writes);
+    }
+
+    /// A connection that gives the token and no ask is refused once the wait has passed, and then
+    /// holds the keeper's end no more.
+    #[test]
+    fn a_token_that_no_ask_follows_holds_the_keeper_only_for_the_wait() {
+        let home = hive_testkit::runner::home::Home::new("keeper-no-ask").expect("a folder");
+        let folder = home.folder().to_owned();
+        let (keep, reach) = kept_within(&folder, Some(Ok(Some(0))), 1_000);
+        let mut silent = with_the_token(&reach);
+        let told = next_told(&mut silent);
+        assert!(matches!(told, Tell::Refused { .. }), "{told:?}");
+        let (finished, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = finished.send(keep.finish(&folder));
+        });
+        assert_eq!(
+            done.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(Ok(Some(0)))
+        );
+    }
+
+    /// A line whose turn does not come within the wait is not taken, and says so; one beyond those
+    /// that may wait is told at once. Once the turn is free again, a line is taken.
+    #[test]
+    fn a_line_with_no_turn_is_told_that_nothing_of_it_was_written() {
+        let home = hive_testkit::runner::home::Home::new("keeper-turn").expect("a folder");
+        let (keep, reach) = kept(home.folder(), Some(Ok(Some(0))));
+        let sent = || {
+            let line = Ask::Send {
+                line: "{}".into(),
+                by: None,
+            };
+            next_told(&mut ask(&reach, &line).expect("the keeper is reached"))
+        };
+        let on_their_way = |under_way, lines| {
+            let mut sends = lock(&keep.sends);
+            (sends.under_way, sends.lines) = (under_way, lines);
+        };
+        on_their_way(true, 1);
+        assert!(matches!(sent(), Tell::NotYet { why } if why.contains("still on its way")));
+        assert_eq!(lock(&keep.sends).lines, 1, "it waits no more");
+        on_their_way(true, SENDS_MOST);
+        assert!(matches!(sent(), Tell::NotYet { why } if why.contains("as many lines")));
+        on_their_way(false, 0);
+        // It has its turn, and the session has no harness.
+        assert!(matches!(sent(), Tell::Refused { .. }));
+        let sends = lock(&keep.sends);
+        assert_eq!((sends.under_way, sends.lines), (false, 0));
     }
 
     /// A write of an ask that fails says that the keeper may have it, whatever kind its error has.

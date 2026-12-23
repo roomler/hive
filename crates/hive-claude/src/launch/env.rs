@@ -1,8 +1,9 @@
 //! The environment of a launched session: the daemon's own, less what would override what Hive
 //! sets in one place, with the profile and the login of the placement's account.
 //!
-//! The variables are changed for the launched process only ([`EnvPlan::apply`]). Nothing here
-//! changes the environment of the daemon, of the person's shell or of the machine.
+//! The variables are changed for the launched process only ([`EnvPlan::handed`]), and for the
+//! program as it is asked for its version ([`EnvPlan::apply`]). Nothing here changes the environment
+//! of the daemon, of the person's shell or of the machine.
 //!
 //! # What is removed, what is set and what is kept
 //!
@@ -243,8 +244,9 @@ pub fn overriding(name: &str) -> Option<&'static str> {
         .find(|known| known.eq_ignore_ascii_case(name))
 }
 
-/// The value of a key of an API account. It has no `Display` and no `Serialize`, and its `Debug`
-/// shows no part of it, so it reaches no log, no event and no reach.
+/// A value that may be a secret, as the key of an API account is. It has no `Display` and no
+/// `Serialize`, and its `Debug` shows no part of it, so it reaches no log, no event and no reach.
+/// Each copy is overwritten as it is let go.
 #[derive(Clone, PartialEq, Eq)]
 pub struct KeyValue(String);
 
@@ -252,6 +254,38 @@ impl KeyValue {
     /// The key, as the vault handed it.
     pub fn new(value: String) -> Self {
         Self(value)
+    }
+
+    /// The value itself, no copy of it, for what starts the process that gets it. That
+    /// overwrites it in its turn.
+    pub fn into_value(mut self) -> String {
+        std::mem::take(&mut self.0)
+    }
+
+    /// Takes the value out, and gives the place that held it, overwritten.
+    fn wiped(&mut self) -> Vec<u8> {
+        let mut place = std::mem::take(&mut self.0).into_bytes();
+        place.fill(0);
+        std::hint::black_box(&place);
+        place
+    }
+}
+
+impl Drop for KeyValue {
+    fn drop(&mut self) {
+        self.wiped();
+    }
+}
+
+impl From<String> for KeyValue {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
+impl From<&str> for KeyValue {
+    fn from(value: &str) -> Self {
+        Self::new(value.to_owned())
     }
 }
 
@@ -289,15 +323,14 @@ pub struct EnvPlan {
 }
 
 /// What [`EnvPlan::handed`] gives: the names of the variables removed, and each variable set
-/// with its value as the process gets it.
-pub type Handed = (Vec<String>, Vec<(String, String)>);
+/// with its value as the process gets it, which is overwritten as it is let go.
+pub type Handed = (Vec<String>, Vec<(String, KeyValue)>);
 
 impl EnvPlan {
     /// The variables removed, and the variables set with each value as the process gets it, for
     /// the keeper of the daemon, which starts the process in its turn and takes them on its
-    /// standard input. With [`Self::apply`], it is one of the two places that hand a key on; the
-    /// caller wipes what it gave once it handed it. A path that is no text, which the keeper could
-    /// not take as the process gets it, is an error, before any key is copied.
+    /// standard input. It is the one place that hands a key on. A path that is no text, which the
+    /// keeper could not take as the process gets it, is an error, before any key is copied.
     pub fn handed(&self) -> io::Result<Handed> {
         if let Some((name, _)) = self
             .set
@@ -315,8 +348,8 @@ impl EnvPlan {
             .iter()
             .map(|(name, value)| {
                 let value = match value {
-                    EnvValue::Path(path) => path.to_str().unwrap_or_default().to_owned(),
-                    EnvValue::Key(key) => key.0.clone(),
+                    EnvValue::Path(path) => path.to_str().unwrap_or_default().into(),
+                    EnvValue::Key(key) => key.clone(),
                 };
                 ((*name).to_owned(), value)
             })
@@ -324,18 +357,17 @@ impl EnvPlan {
         Ok((remove, set))
     }
 
-    /// Changes the environment of a process that is about to start, and of no other: the
-    /// variables removed, then the variables set. With [`Self::handed`], it is one of the two
-    /// places that hand a key on.
+    /// Changes the environment of the program that is about to be asked for its version, and of no
+    /// other process: the variables removed, then the paths set. A key it gives to none: a version
+    /// needs no login, and a command keeps copies of its variables that nothing overwrites.
     pub fn apply(&self, command: &mut Command) {
         for name in &self.remove {
             command.env_remove(name);
         }
         for (name, value) in &self.set {
-            match value {
-                EnvValue::Path(path) => command.env(name, path),
-                EnvValue::Key(key) => command.env(name, &key.0),
-            };
+            if let EnvValue::Path(path) = value {
+                command.env(name, path);
+            }
         }
     }
 }
@@ -727,7 +759,7 @@ mod tests {
     }
 
     #[test]
-    fn a_key_is_set_as_its_one_variable_and_shown_by_no_debug() {
+    fn a_key_is_handed_as_its_one_variable_and_reaches_no_command_and_no_debug() {
         let secret = "sk-planted-7f3e";
         let plan = plan(
             Path::new("profile-folder"),
@@ -736,9 +768,17 @@ mod tests {
         );
         let mut command = Command::new("harness");
         plan.apply(&mut command);
-        assert_eq!(of(&command, API_KEY), Some(Some(OsStr::new(secret))));
+        let (_, set) = plan.handed().expect("every path is text");
+        let keys: Vec<&str> = set
+            .iter()
+            .filter(|(_, value)| value.0 == secret)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(keys, [API_KEY]);
+        // The command by which the program is asked for its version gets no key, its own or
+        // another.
         for (name, _) in OVERRIDES.iter().chain(LOGINS) {
-            if *name != API_KEY && *name != ANTHROPIC_CONFIG {
+            if *name != ANTHROPIC_CONFIG {
                 assert_eq!(of(&command, name), Some(None), "{name} is removed");
             }
         }
@@ -749,6 +789,14 @@ mod tests {
                 .all(|word| !word.to_string_lossy().contains(secret)),
             "the key is no word of the command"
         );
+    }
+
+    /// The place of a value is overwritten as the value is let go, in full and with nothing beside.
+    #[test]
+    fn a_value_is_overwritten_as_it_is_let_go() {
+        let mut key = KeyValue::new("sk-planted-7f3e".into());
+        assert_eq!(key.wiped(), [0; 15]);
+        assert_eq!(key.into_value(), "");
     }
 
     #[test]
@@ -793,12 +841,12 @@ mod tests {
             [
                 (
                     "CLAUDE_CONFIG_DIR".to_owned(),
-                    PathBuf::from("profiles/orchard").display().to_string()
+                    PathBuf::from("profiles/orchard")
+                        .display()
+                        .to_string()
+                        .into()
                 ),
-                (
-                    "ANTHROPIC_API_KEY".to_owned(),
-                    "invented-key-0000".to_owned()
-                ),
+                ("ANTHROPIC_API_KEY".to_owned(), "invented-key-0000".into()),
             ]
         );
     }
