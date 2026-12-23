@@ -11358,6 +11358,8 @@ mod tests {
     #[test]
     fn a_start_on_a_home_that_stays_held_ends_and_says_that_nobody_answered() {
         assert_eq!(looked(None, None, None), (Err(false), LOCK_LOOKS + 1, 2));
+        // The looks take the time that the module doc says, which a test moves by hand.
+        assert_eq!(LOCK_PAUSE * LOCK_LOOKS, Duration::from_secs(2));
     }
 
     /// A daemon that answers, or says that it starts, serves the home: the start ends at the first

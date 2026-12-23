@@ -431,9 +431,10 @@ fn a_daemon_of_a_service_ends_with_0_only_where_another_serves_the_home() {
 }
 
 /// A start whose daemon ended since another process holds the home waits on: that one may be a daemon
-/// that is busy, or stops. It is done once a daemon answers.
+/// that is busy, or stops. Once it let go of the home and none answers, as nobody else would start a
+/// daemon, the command starts one more, and is done once that one answers.
 #[test]
-fn a_start_beside_a_home_that_is_held_waits_until_a_daemon_answers() {
+fn a_start_beside_a_home_that_is_held_waits_and_starts_one_more_once_it_is_free() {
     let home = Started::new("busy");
     let lock = HomeLock::take(&home.folder).expect("the lock of the home");
     let folder = home.folder.clone();
@@ -452,13 +453,10 @@ fn a_start_beside_a_home_that_is_held_waits_until_a_daemon_answers() {
     });
     assert!(!start.is_finished(), "the command waits on");
     drop(lock);
-    let mut daemon = Foreground::start(&home.folder);
     let started = start.join().expect("the command ends");
     assert_eq!(started.code(), Some(0), "{started:?}");
-    let stopped = run(&home.folder, &["daemon", "stop"]);
-    assert_eq!(stopped.code(), Some(0), "{stopped:?}");
-    let ended = daemon.ended();
-    assert_eq!(ended.code(), Some(0), "{ended:?}");
+    let status = run(&home.folder, &["daemon", "status"]);
+    assert_eq!(status.code(), Some(0), "{status:?}");
 }
 
 #[test]
