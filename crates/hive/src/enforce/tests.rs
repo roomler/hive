@@ -99,12 +99,43 @@ fn what_the_coordinator_names_gives_way_to_the_routed_tier_and_nothing_else_chan
                 of: WorkerType::Named("reviewer".to_owned()),
                 model: Some("opus".to_owned()),
                 effort: Some("max".to_owned()),
+                script: false,
             }]
         );
     }
     // The effort of the coordinator does not stay beside a model that has none to set.
     let (verdict, _) = answer(dial("haiku", None), &ask("Agent", NAMED));
     assert_eq!(call(verdict), format!(r#"{{{REST},"model":"haiku"}}"#));
+}
+
+#[test]
+fn a_call_that_runs_a_script_is_refused_or_advised_and_its_members_are_left() {
+    // What the script names beside is none of a worker.
+    let call = ask(
+        SCRIPT,
+        r#"{"script":"review()","subagent_type":"fork","model":"opus","effort":"max"}"#,
+    );
+    let refused = Becomes::Refused("The budget is reached.".to_owned());
+    let (verdict, asked) = answer(Some(refused), &call);
+    let reason = "The budget is reached.".to_owned();
+    assert_eq!(verdict, Some(Verdict::Act(Action::Deny { reason })));
+    let script = Spawn {
+        session: session(),
+        agent: Some(agent()),
+        at: at(),
+        level: Level::Enforce,
+        of: WorkerType::Plain,
+        model: None,
+        effort: None,
+        script: true,
+    };
+    assert_eq!(asked, [script]);
+    let text = "The account is none of the project's.".to_owned();
+    let (verdict, _) = answer(Some(Becomes::Advised(text.clone())), &call);
+    assert_eq!(verdict, Some(Verdict::Act(Action::AddContext { text })));
+    for other in [None, dial("haiku", None), Some(Becomes::Defined)] {
+        assert_eq!(answer(other.clone(), &call).0, None, "{other:?}");
+    }
 }
 
 #[test]

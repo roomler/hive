@@ -96,6 +96,7 @@ struct Desk {
     defined: Option<(&'static str, Option<&'static str>)>,
     /// The type of the worker.
     of: WorkerType,
+    script: bool,
     pinned: bool,
     budget: Option<Budget>,
     /// A second budget, of which as much is spent and held.
@@ -193,6 +194,7 @@ impl Desk {
             failed: None,
             defined: None,
             of: WorkerType::Plain,
+            script: false,
             pinned: false,
             budget: None,
             beside: None,
@@ -352,6 +354,7 @@ impl Desk {
                 effort: effort.as_ref(),
             }),
             of: &self.of,
+            script: self.script,
             asked: asked.as_ref(),
         })
     }
@@ -1555,4 +1558,90 @@ fn a_refusal_for_a_missing_price_says_whose_price_it_is_and_what_lets_a_worker_t
         words(&half).ends_with(" No model that its call can name fits either: the budget of the project's day leaves too little for it, $99.50 of $100.00 spent. The person changes the budget, or the work waits for the next day. The budget stands in acme/.hive/project.toml."),
         "{half:?}"
     );
+}
+
+#[test]
+fn a_reached_budget_refuses_a_script_with_the_tier_of_a_worker_and_nothing_else_becomes_of_one() {
+    let runs = runs();
+    for level in [Level::Advise, Level::Enforce] {
+        for (place, why) in [
+            (
+                Place::Project(project()),
+                "Hive starts no worker here: the budget of the project's day leaves too little for it, $100.00 of $100.00 spent. The person changes the budget, or the work waits for the next day. The budget stands in acme/.hive/project.toml.",
+            ),
+            (
+                Place::Run(runs[0]),
+                "Hive starts no worker here: the budget of the run leaves too little for it, $100.00 of $100.00 spent. The person changes the budget.",
+            ),
+        ] {
+            let mut desk = Desk::new(level).budget(place, 100);
+            desk.script = true;
+            let got = desk.some();
+            assert_eq!(words(&got), why, "{level:?}");
+            assert!(matches!(got.becomes, Becomes::Refused(_)), "{level:?}");
+            assert_eq!(got.hold, None, "{level:?}");
+            let refusal = refused(&got);
+            assert_eq!(refusal.tier, Tier::Deep, "{level:?}");
+            assert_eq!(reached(refusal).cap, micros(100_000_000));
+            // The tier is the one that the rules gave, where the harness has no model of it as well.
+            desk.dial = false;
+            assert_eq!(refused(&desk.some()).tier, Tier::Deep, "{level:?}");
+            // Where no routes read there is no tier to record, and the budget refuses all the same.
+            desk.routes = false;
+            let got = desk.some();
+            assert_eq!(words(&got), why, "{level:?}");
+            assert_eq!(got.record, None, "{level:?}");
+        }
+        // It goes on where a worker would be lowered, refused, or placed nowhere.
+        for spent in [0, 95, 99] {
+            for (dial, routes) in [(true, true), (false, true), (true, false)] {
+                let mut desk = Desk::new(level).budget(Place::Project(project()), spent);
+                (desk.script, desk.dial, desk.routes) = (true, dial, routes);
+                assert_eq!(desk.outcome(), None, "{level:?}, {spent}");
+            }
+        }
+    }
+    let mut shadow = Desk::new(Level::Shadow).budget(Place::Project(project()), 100);
+    shadow.script = true;
+    assert_eq!(shadow.outcome(), None);
+}
+
+#[test]
+fn a_script_in_a_session_on_an_account_that_the_project_does_not_allow_is_held_as_a_worker_is() {
+    for (dial, routes) in [(true, true), (false, true), (true, false)] {
+        let desk = |level: Level, allowed: &'static str| {
+            let mut desk = Desk::new(level).budget(Place::Project(project()), 0);
+            (desk.allowed, desk.known) = (Some(allowed), true);
+            (desk.script, desk.dial, desk.routes) = (true, dial, routes);
+            desk.asked = Some("opus");
+            desk
+        };
+        let record = (!routes).then_some(Record::NoRoutes);
+        let refused = desk(Level::Enforce, "client").some();
+        assert!(
+            matches!(&refused.becomes, Becomes::Refused(why) if why.starts_with("Hive starts no worker here: this session runs on an account that its project does not allow")),
+            "{refused:?}"
+        );
+        assert_eq!((refused.record, refused.hold), (None, None));
+        let advised = desk(Level::Advise, "client").some();
+        assert!(
+            matches!(&advised.becomes, Becomes::Advised(why) if why.starts_with("The router would start no worker here: this session runs on an account")),
+            "{advised:?}"
+        );
+        // Nobody knows on which models the script starts its workers, so nothing is held.
+        assert_eq!((advised.record, advised.hold), (record, None));
+        for level in [Level::Advise, Level::Enforce] {
+            assert_eq!(desk(level, "own").outcome(), None, "{level:?}");
+            let mut unknown = desk(level, "client");
+            unknown.known = false;
+            assert_eq!(unknown.outcome(), None, "{level:?}");
+        }
+        // A reached budget is said before the list.
+        let mut spent = desk(Level::Enforce, "client");
+        spent.spent.money = micros(100_000_000);
+        assert!(
+            words(&spent.some()).contains("the budget of the project's day leaves too little"),
+            "{routes}"
+        );
+    }
 }
