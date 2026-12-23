@@ -240,6 +240,15 @@ fn view(more: Value) -> InboxItemView {
     serde_json::from_value(item(961, 1, more)).expect("an item of the test reads")
 }
 
+/// The members of an item in the state `state` that say all that a waiting item says of its wait.
+fn waited(state: &str) -> Value {
+    json!({
+        "state": state, "aside_until": after(20), "deadline": after(30), "blocked": 3,
+        "late_costs": 4_000_000, "rule_takes": {"rule": "late-yes", "at": after(26)},
+        "way": {"kind": "attach", "harness_session": null, "command": null},
+    })
+}
+
 #[test]
 fn an_item_says_where_it_stands() {
     let now: Timestamp = AT.parse().expect("a time");
@@ -280,6 +289,10 @@ fn an_item_says_where_it_stands() {
             vec!["in a state that this build does not know"],
         ),
         (json!({"way": {"kind": "phone"}}), vec![NO_WAY]),
+        // What a waiting item says of its wait is left out where nothing waits any more.
+        (waited("answered"), vec!["answered"]),
+        (waited("expired"), vec!["expired"]),
+        (waited("withdrawn"), vec!["withdrawn"]),
     ];
     for (more, want) in cases {
         assert_eq!(
@@ -316,6 +329,7 @@ fn a_row_says_beside_its_wait_where_it_stands_and_is_an_alarm_only_while_it_wait
         (json!({"way": attach}), Some("not here"), true),
         (json!({"state": "put_off"}), Some("state not known"), true),
         (json!({"state": "answered"}), Some("answered"), false),
+        (waited("answered"), Some("answered"), false),
         (json!({"state": "expired"}), Some("expired"), false),
         (json!({"state": "withdrawn"}), Some("withdrawn"), false),
     ];
@@ -588,6 +602,23 @@ fn words_that_the_server_does_not_hold_are_said_to_be_missing_before_them_all() 
     let lines = said(&view(asked), 200);
     assert_eq!(lines[0], format!("{MISSING} {READ_IN_SESSION}"));
     assert!(!READ_FIRST.contains("session"));
+}
+
+#[test]
+fn an_item_that_waits_no_more_says_nothing_of_what_to_read_before_an_answer() {
+    let of = |state: &str| said(&view(json!({"options": options(1), "state": state})), 200);
+    let waits = of("open");
+    assert_eq!(waits[0], format!("{MISSING} {READ_FIRST}"));
+    for state in ["answered", "expired", "withdrawn"] {
+        assert_eq!(of(state), waits[1..], "{state}: its words stand as before");
+        let command =
+            json!({"kind": "attach", "harness_session": null, "command": "claude --resume a"});
+        let of = |state: &str| attach(&view(json!({"state": state, "way": command})), 200);
+        assert_eq!((of("open").len(), of(state).len()), (2, 0), "{state}");
+    }
+    for state in ["taken", "put_off"] {
+        assert_eq!(of(state), waits, "{state}: it may take an answer");
+    }
 }
 
 #[test]
