@@ -3068,6 +3068,28 @@ fn a_result_closes_what_the_main_thread_asked_and_not_what_a_worker_asked() {
     );
 }
 
+/// A call whose input holds half of a character waits as any other, and a yes lets it run with the
+/// input that the session wrote, the half in it.
+#[test]
+fn a_yes_to_a_call_with_half_a_character_sends_its_input_as_it_came() {
+    let scratch = Scratch::new("control-half");
+    let (control, spawn, tested, reach) = answering(&scratch);
+    let asked = can_use(
+        "req-1",
+        "Bash",
+        "toolu_1",
+        &json!({ "command": "ls # HALF" }),
+    );
+    let asked = asked.to_string().replace("HALF", "\\ud83d");
+    spawn.latest().line(0, asked.as_bytes());
+    let before = spawn.seen().len();
+    control.steer(&reach, yes("toolu_1"), &tested).unwrap();
+    let seen = spawn.seen();
+    assert_eq!(seen.len(), before + 1, "the yes is sent");
+    let input = r#""updatedInput":{"command":"ls # \ud83d"}"#;
+    assert!(seen[before].contains(input), "{}", seen[before]);
+}
+
 /// A stop drops what waits in the session, the harness's cancel takes back the request under its
 /// `request_id`, and a request without its input waits for no answer: an answer to any of them
 /// sends nothing and is `Gone`, while what still waits is answered.

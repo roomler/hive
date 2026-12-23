@@ -1758,15 +1758,32 @@ fn send(to: &mut impl Write, keep: &Keep, stream: &TcpStream, line: &str, by: Op
 /// request of the harness, which is a `control_response` under its `request_id`. A call that asks
 /// again asks under another request, and may be answered again. `None` for every other line.
 pub fn once(line: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(line).ok()?;
-    match value.get("type")?.as_str()? {
-        "user" => Some(the_prompt(value.get("uuid")?.as_str()?)),
+    let sent: Sent = serde_json::from_str(line).ok()?;
+    match sent.kind.as_str() {
+        "user" => Some(the_prompt(&sent.uuid?)),
         "control_response" => Some(format!(
             "the answer to the request {}",
-            value.get("response")?.get("request_id")?.as_str()?
+            sent.response?.request_id?
         )),
         _ => None,
     }
+}
+
+/// The keys of a line to the session by which [`once`] names it. Every other key is passed over and
+/// not read: the answer to a request holds the input of the call as the session wrote it, with half
+/// of a character or a nesting that a value of `serde_json` does not take.
+#[derive(serde::Deserialize)]
+struct Sent {
+    #[serde(rename = "type")]
+    kind: String,
+    uuid: Option<String>,
+    response: Option<SentResponse>,
+}
+
+/// The one key of an answer that [`once`] reads.
+#[derive(serde::Deserialize)]
+struct SentResponse {
+    request_id: Option<String>,
 }
 
 /// The words in which [`once`] names the prompt of the id `id`.
@@ -2141,6 +2158,10 @@ mod tests {
             Some("the answer to the request req-1")
         );
         assert_eq!(once(&yes), once(&no));
+        // The input that a yes sends back may hold half of a character.
+        let cut = yes.replace("{}", r#"{"command":"ls \ud83d"}"#);
+        assert_ne!(cut, yes);
+        assert_eq!(once(&cut), once(&yes));
         assert_ne!(once(&no), once(&hive_claude::steer::deny("req-2")));
         let id = hive_core::id::ExternalId::from_reported("prompt-1").expect("an id");
         assert_eq!(

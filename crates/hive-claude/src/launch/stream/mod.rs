@@ -44,7 +44,13 @@
 //! `can_use_tool` opens one under the `tool_use_id` of its call, with the `request_id` and the
 //! input that the answer names; the `tool_result` of the call, its `permission_denied` or a
 //! `control_cancel_request` under its `request_id` closes it, and the `result` of the turn closes
-//! every one.
+//! every one. The input stays as the session wrote it, byte for byte, so that a yes lets that call
+//! run and no other.
+//!
+//! Half of a character, which the harness writes as an escape where a text was cut, is read as U+FFFD
+//! wherever it stands in a line, and hides nothing that stands beside it.
+
+use std::borrow::Cow;
 
 use hive_adapter::{
     Cx, Declaration, HarnessVersion, Input, Observed, OpenCall, Seen, Skipped, Tree, Warning,
@@ -58,8 +64,10 @@ use hive_core::event::{
 };
 use hive_core::id::{AgentId, ExternalId, ReportedName, TurnId};
 use hive_core::placement::DialSetting;
+use hive_rules::guard::halves::made_whole;
 use serde::Deserialize;
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::hooks::class;
 
@@ -135,10 +143,9 @@ struct System {
     tool_use_id: Option<String>,
 }
 
-/// A request of the harness that waits for an answer, under the id that the answer names.
+/// A request of the harness that waits for an answer.
 #[derive(Clone, Debug, Deserialize)]
 struct ControlRequest {
-    request_id: Option<String>,
     request: Request,
 }
 
@@ -148,25 +155,46 @@ struct Request {
     subtype: String,
     tool_name: Option<String>,
     tool_use_id: Option<String>,
-    input: Option<Value>,
     /// The worker whose call it is, where the request names one. No recording shows a request that
     /// does.
     agent_id: Option<String>,
 }
 
+/// The input of the call that a `can_use_tool` asks about, as the line holds it.
+#[derive(Deserialize)]
+struct Asking {
+    request: AskedInput,
+}
+
+/// The one key of the request that [`Asking`] reads.
+#[derive(Deserialize)]
+struct AskedInput {
+    input: Option<Box<RawValue>>,
+}
+
 /// A request of a call's permission that waits for Hive's answer, as the control keeps it
 /// ([`super::control`]).
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, Debug)]
 pub struct Waiting {
     /// The id of the request, under which the answer goes.
     pub request: String,
     /// The tool of the call.
     pub tool: String,
-    /// The input of the call as the session asked for it, an object.
-    pub input: Value,
+    /// The input of the call, byte for byte as the session asked for it, an object.
+    pub input: Box<RawValue>,
     /// Whether the request names a worker of the session. One that names none counts as the main
     /// thread's.
     pub worker: bool,
+}
+
+impl PartialEq for Waiting {
+    /// Two inputs are the same where they hold the same bytes.
+    fn eq(&self, other: &Self) -> bool {
+        self.request == other.request
+            && self.tool == other.tool
+            && self.input.get() == other.input.get()
+            && self.worker == other.worker
+    }
 }
 
 /// What one line of the stream says of the requests that wait for Hive's answer.
@@ -186,52 +214,94 @@ pub enum Waits {
     Ended,
 }
 
+/// The line with U+FFFD in place of each half of a character ([`made_whole`]), which the harness
+/// writes as an escape where a text was cut. JSON takes such an escape and no text of Rust holds
+/// one, so that without this the whole line would not read. A line that is no UTF-8 stays as it is.
+fn whole(line: &[u8]) -> Cow<'_, [u8]> {
+    match core::str::from_utf8(line).map(made_whole) {
+        Ok(Cow::Owned(text)) => Cow::Owned(text.into_bytes()),
+        Ok(Cow::Borrowed(_)) | Err(_) => Cow::Borrowed(line),
+    }
+}
+
 /// What a line of the stream says of the requests that wait, or `None` where it says nothing of
-/// them. A `can_use_tool` without its `request_id`, its tool, the id of its call or its input
+/// them. Half of a character anywhere in the line hides nothing of it, and stays in the input that
+/// a yes sends back. A `can_use_tool` without its `request_id`, its tool, the id of its call or its input
 /// waits for no answer that Hive could give: a yes sends the input as the session asked for it,
 /// and an input made up in its place would not be that.
 pub fn waits(line: &[u8]) -> Option<Waits> {
-    let value: Value = serde_json::from_slice(line).ok()?;
-    match value.get("type").and_then(Value::as_str)? {
+    let whole = whole(line);
+    let told: Told<'_> = serde_json::from_slice(&whole).ok()?;
+    match told.kind.as_str() {
         "control_request" => {
-            let ControlRequest {
-                request_id,
-                request,
-            } = serde_json::from_value(value).ok()?;
+            let request: Request = read(told.request?)?;
             if request.subtype != "can_use_tool" {
                 return None;
             }
             let waiting = Waiting {
-                request: request_id?,
+                request: read(told.request_id?)?,
                 tool: request.tool_name?,
-                input: request.input?,
+                // Of the line as it came, and not of the one made whole.
+                input: serde_json::from_slice::<Asking>(line).ok()?.request.input?,
                 worker: request.agent_id.is_some(),
             };
             Some(Waits::Asked(request.tool_use_id?, waiting))
         }
         "user" => {
-            let closed: Vec<String> = value
-                .pointer("/message/content")
-                .and_then(Value::as_array)
+            let blocks: Vec<&RawValue> = read(read::<Message<'_>>(told.message?)?.content)?;
+            let closed: Vec<String> = blocks
                 .into_iter()
-                .flatten()
-                .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
-                .filter_map(|block| block.get("tool_use_id").and_then(Value::as_str))
-                .map(str::to_owned)
+                .filter_map(read::<Block>)
+                .filter(|block| block.kind == "tool_result")
+                .map(|block| block.tool_use_id)
                 .collect();
             (!closed.is_empty()).then_some(Waits::Closed(closed))
         }
-        "system" if value.get("subtype").and_then(Value::as_str) == Some("permission_denied") => {
-            let id = value.get("tool_use_id").and_then(Value::as_str)?;
-            Some(Waits::Closed(vec![id.to_owned()]))
+        "system" if read::<String>(told.subtype?)? == "permission_denied" => {
+            Some(Waits::Closed(vec![read(told.tool_use_id?)?]))
         }
-        "control_cancel_request" => {
-            let id = value.get("request_id").and_then(Value::as_str)?;
-            Some(Waits::Cancelled(id.to_owned()))
-        }
+        "control_cancel_request" => Some(Waits::Cancelled(read(told.request_id?)?)),
         "result" => Some(Waits::Ended),
         _ => None,
     }
+}
+
+/// The value as a `T`, or `None` where it has another form.
+fn read<'a, T: Deserialize<'a>>(value: &'a RawValue) -> Option<T> {
+    serde_json::from_str(value.get()).ok()
+}
+
+/// The keys of a line that say what waits, each read on its own. What the line holds beside them is
+/// passed over, however deep it is nested.
+#[derive(Deserialize)]
+struct Told<'a> {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(borrow)]
+    subtype: Option<&'a RawValue>,
+    #[serde(borrow)]
+    request_id: Option<&'a RawValue>,
+    #[serde(borrow)]
+    request: Option<&'a RawValue>,
+    #[serde(borrow)]
+    message: Option<&'a RawValue>,
+    #[serde(borrow)]
+    tool_use_id: Option<&'a RawValue>,
+}
+
+/// The message of a `user` line.
+#[derive(Deserialize)]
+struct Message<'a> {
+    #[serde(borrow)]
+    content: &'a RawValue,
+}
+
+/// A block of a message that names a call.
+#[derive(Deserialize)]
+struct Block {
+    #[serde(rename = "type")]
+    kind: String,
+    tool_use_id: String,
 }
 
 /// The session of a line, in its tree, with what the reading needs of the context.
@@ -246,7 +316,7 @@ struct Place<'a> {
 /// named: `None` where the line is no such `init`, and `Some(None)` where it is one that names no
 /// version that reads.
 pub fn init_version(bytes: &[u8], session: &ExternalId) -> Option<Option<HarnessVersion>> {
-    let Ok(Line::System(system)) = serde_json::from_slice::<Line>(bytes) else {
+    let Ok(Line::System(system)) = serde_json::from_slice::<Line>(&whole(bytes)) else {
         return None;
     };
     let another = system
@@ -292,7 +362,7 @@ pub fn observe(
     cx: &Cx<'_>,
 ) -> Observed {
     let mut observed = Observed::default();
-    let Ok(line) = serde_json::from_slice::<Line>(input.bytes) else {
+    let Ok(line) = serde_json::from_slice::<Line>(&whole(input.bytes)) else {
         token(declaration, input.stated.cloned(), &mut observed);
         observed.skipped.push(NOT_A_LINE);
         return observed;

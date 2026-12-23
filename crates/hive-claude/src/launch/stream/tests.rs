@@ -15,6 +15,7 @@ use hive_core::placement::AccountRef;
 use hive_core::spine::EndCause;
 use hive_core::time::Timestamp;
 use proptest::prelude::*;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use super::{
@@ -167,6 +168,10 @@ fn observed(line: &Value, known: &dyn Known) -> Observed {
 
 fn bytes(line: &Value) -> Vec<u8> {
     serde_json::to_vec(line).unwrap_or_else(|error| panic!("a line of the tests is JSON: {error}"))
+}
+
+fn raw(text: &str) -> Box<RawValue> {
+    RawValue::from_string(text.to_owned()).expect("a value of JSON")
 }
 
 fn init(version: &str) -> Value {
@@ -654,7 +659,7 @@ fn a_request_waits_under_its_call_with_its_id_and_its_input() {
                 worker: false,
                 request: "2a7e4c1b-3d9f-4b8a-a6c5-7e1d0f2b9c38".into(),
                 tool: "Bash".into(),
-                input: json!({ "command": "ls" }),
+                input: raw(r#"{"command":"ls"}"#),
             }
         ))
     );
@@ -678,6 +683,93 @@ fn a_request_waits_under_its_call_with_its_id_and_its_input() {
     let mut other = asked("Bash", CALL);
     other["request"]["subtype"] = json!("interrupt");
     assert_eq!(waits(&bytes(&other)), None);
+}
+
+/// The line as JavaScript writes it where each `HALF` was cut to half of a character.
+fn cut(line: &Value) -> Vec<u8> {
+    let text = line.to_string();
+    let half = text.replace("HALF", "\\ud83d");
+    assert_ne!(half, text, "the line holds a half");
+    assert!(serde_json::from_str::<Value>(&half).is_err(), "{half}");
+    half.into_bytes()
+}
+
+/// Half of a character hides no request and no end of one, and stays in the input of the call.
+#[test]
+fn half_a_character_in_a_line_hides_nothing_of_what_waits() {
+    let mut request = asked("Bash", CALL);
+    request["request"]["input"] = json!({ "command": "ls # HALF" });
+    request["request"]["description"] = json!("Lists HALF");
+    let Some(Waits::Asked(call, waiting)) = waits(&cut(&request)) else {
+        panic!("a request that waits");
+    };
+    assert_eq!(call, CALL);
+    assert_eq!(waiting.input.get(), r#"{"command":"ls # \ud83d"}"#);
+    // Nor does one in the name of the tool, which is read with the sign of a lost character.
+    let Some(Waits::Asked(_, waiting)) = waits(&cut(&asked("mcp__one__HALF", CALL))) else {
+        panic!("a request that waits");
+    };
+    assert_eq!(waiting.tool, "mcp__one__\u{fffd}");
+
+    let ran = json!({ "type": "user", "message": { "role": "user", "content": [
+        { "type": "text", "text": "HALF" },
+        { "type": "tool_result", "tool_use_id": CALL, "content": "done HALF" },
+    ] } });
+    assert_eq!(waits(&cut(&ran)), Some(Waits::Closed(vec![CALL.into()])));
+    let mut refused = denied("Bash", CALL);
+    refused["message"] = json!("HALF");
+    let closed = Some(Waits::Closed(vec![CALL.into()]));
+    assert_eq!(waits(&cut(&refused)), closed);
+    let result = json!({ "type": "result", "subtype": "success", "result": "Done HALF" });
+    assert_eq!(waits(&cut(&result)), Some(Waits::Ended));
+}
+
+/// The input of a call goes on byte for byte, also one that no value of `serde_json` holds, and so
+/// does a result beside which a call ends.
+#[test]
+fn a_request_waits_with_an_input_that_no_value_holds() {
+    let deep = format!("{}{}", "[".repeat(300), "]".repeat(300));
+    for input in [
+        format!(r#"{{"of":{deep}}}"#),
+        r#"{"of":1e400}"#.to_owned(),
+        r#"{"of":123456789012345678901234567890, "and":1.0}"#.to_owned(),
+    ] {
+        let line = asked("Bash", CALL).to_string();
+        let line = line.replace(r#"{"command":"ls"}"#, &input);
+        let Some(Waits::Asked(_, waiting)) = waits(line.as_bytes()) else {
+            panic!("a request that waits: {line}");
+        };
+        assert_eq!(waiting.input.get(), input);
+    }
+    let ran = format!(
+        r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"{CALL}","content":{deep}}}]}}}}"#
+    );
+    let closed = Some(Waits::Closed(vec![CALL.into()]));
+    assert_eq!(waits(ran.as_bytes()), closed);
+}
+
+/// Half of a character hides neither the start of a session nor a request from the events.
+#[test]
+fn half_a_character_in_a_line_is_no_skip() {
+    let mut start = init(TESTED);
+    start["tools"] = json!(["Bash", "HALF"]);
+    assert_eq!(
+        init_version(&cut(&start), &external(SESSION)),
+        init_version(&bytes(&init(TESTED)), &external(SESSION))
+    );
+    let known = Launched::holding(vec![(CALL, "Bash")]);
+    let mut request = asked("Bash", CALL);
+    request["request"]["input"] = json!({ "command": "ls HALF" });
+    for (line, events) in [(start, 2), (request, 1)] {
+        let observed = observed_with(&cut(&line), &known, Some(TESTED));
+        assert_eq!(observed.skipped, [], "{line}");
+        assert!(observed.events.len() >= events, "{line}: {observed:?}");
+    }
+    assert_eq!(
+        observed_with(b"{\"type\":", &known, Some(TESTED)).skipped,
+        [NOT_A_LINE],
+        "what does not read is said"
+    );
 }
 
 /// The result of a call and its denial close its request, the harness's cancel takes back the
