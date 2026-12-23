@@ -23,6 +23,7 @@ hive-core = { path = "../hive-core" }
 hive-registry = { path = "../hive-registry" }
 hive-store = { path = "../hive-store" }
 proptest = { workspace = true, optional = true }
+uuid.workspace = true
 
 [dev-dependencies]
 hive-core = { path = "../hive-core", features = ["testing"] }

@@ -19,9 +19,17 @@
 //! the ledger took no facts of that id: it is applied where the ledger reads its kind, and left
 //! where it does not, or where this build cannot read it. So a hook sent again, or a spool drained
 //! twice, rebuilds nothing, as almost every such event is of a kind the ledger does not read. The
-//! ledger keeps the ids of the events whose facts it took to tell them, and an event that comes
-//! again in place of one of those is left to a rebuild (`Projection::replace` says `false`), since
-//! the ledger keeps only the fact that stands of each key and cannot take one back.
+//! ledger keeps the ids of the events whose facts it took to tell them. Since it keeps only the
+//! fact that stands of each key and cannot take one back, it leaves an event that comes again in
+//! place of one of those (`Projection::replace` says `false`), and has the group of that event
+//! taken again from the log instead: it forgets the group, and the events of the group give it
+//! once more ([`Parted::step_back`]). It forgets with it each agent that a start in a run of the
+//! group named, also where nobody says that the agent is of the group. A writer is then given each
+//! subject of the group that waits again, as after a rebuild, and with them each worker that is
+//! hosted in a session of the group and started outside it. Two cases are left to a rebuild, since
+//! the events of the group do not give all that would be forgotten: an agent of the group that also
+//! started in a run outside it, and one that is hosted in a session outside it of which the ledger
+//! holds a start or a decision.
 //!
 //! **A subject** is what one decision is for: a session with its own agent, or a worker hosted in
 //! a session with that session. A `placement.decided` is for the agent of its envelope in the
@@ -69,6 +77,8 @@
 //! from its events. The ledger names no group and keeps no record of one. The subjects decided
 //! twice ([`Ledger::twice`]) are kept through a fold, as the faults that they are, so that a group
 //! that comes back is not counted again: they grow with the faults and never with the sessions.
+//! Where a decision of a folded group comes again elsewhere, that group comes back without it, and
+//! its subjects are counted from the decisions that it still holds ([`Parted::takes_again`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -80,7 +90,8 @@ use hive_core::placement::{Placement, PlacementFields};
 use hive_core::spine::{AgentRole, Hosting};
 use hive_core::time::Timestamp;
 use hive_store::contract::{Projection, Reads, Stored};
-use hive_store::log::fold::{Group, Key, Parted};
+use hive_store::log::fold::{Before, Group, Key, Parted};
+use uuid::Uuid;
 
 use super::decide::Facts;
 
@@ -142,6 +153,9 @@ pub struct Ledger {
     agents: BTreeMap<AgentId, (Point, AgentFacts)>,
     /// What the start of each session that stands says.
     starts: BTreeMap<SessionId, (Point, StartFacts)>,
+    /// The run, and the session that hosts it, of every start of each agent, whether it stands or
+    /// not.
+    started: BTreeMap<AgentId, BTreeSet<(RunId, Option<SessionId>)>>,
     /// Every decision of each session, by the agent it is for and by its point.
     decisions: BTreeMap<SessionId, BTreeMap<AgentId, BTreeMap<Point, Decided>>>,
     /// The subjects whose start the ledger took and that have no decision, by their sessions, so
@@ -169,6 +183,7 @@ impl PartialEq for Ledger {
             runs,
             agents,
             starts,
+            started,
             decisions,
             undecided,
             taken,
@@ -179,6 +194,7 @@ impl PartialEq for Ledger {
         *runs == other.runs
             && *agents == other.agents
             && *starts == other.starts
+            && *started == other.started
             && *decisions == other.decisions
             && *undecided == other.undecided
             && *taken == other.taken
@@ -235,6 +251,13 @@ fn keep<K: Ord, V>(facts: &mut BTreeMap<K, (Point, V)>, key: K, point: Point, fa
     if facts.get(&key).is_none_or(|(held, _)| point < *held) {
         facts.insert(key, (point, fact));
     }
+}
+
+/// How many of the decisions of a subject are at the level `shadow`.
+fn shadow(points: &BTreeMap<Point, Decided>) -> usize {
+    (points.values())
+        .filter(|decided| decided.level == Level::Shadow)
+        .count()
 }
 
 /// A session as its start found it: its harness, its node and its workspace, observed, with no
@@ -490,6 +513,7 @@ impl Ledger {
                     host,
                 };
                 keep(&mut self.agents, agent, point, facts);
+                (self.started.entry(agent).or_default()).insert((run, host));
                 self.came(Lacked::Agent(agent));
                 if let Some(session) = host {
                     self.wait((session, agent));
@@ -516,12 +540,6 @@ impl Ledger {
                     .or_default()
                     .entry(agent)
                     .or_default();
-                let shadow = |points: &BTreeMap<Point, Decided>| {
-                    points
-                        .values()
-                        .filter(|decided| decided.level == Level::Shadow)
-                        .count()
-                };
                 let before = shadow(points);
                 points.insert(point, decided.clone());
                 // A decision is only added here, so the count of a subject only rises: an event that
@@ -546,23 +564,17 @@ impl Ledger {
     fn forget_session(&mut self, session: SessionId) {
         self.starts.remove(&session);
         let decided = self.decisions.remove(&session).unwrap_or_default();
-        let hosted = |agent: &AgentId, agents: &BTreeMap<AgentId, (Point, AgentFacts)>| {
-            agents
-                .get(agent)
-                .is_some_and(|(_, facts)| facts.host == Some(session))
+        let hosted = |agent: &AgentId| {
+            (self.started.get(agent)).is_some_and(|starts| {
+                let mut hosts = starts.iter().map(|(_, host)| *host);
+                hosts.any(|host| host == Some(session))
+            })
         };
-        let mut waiting: BTreeSet<AgentId> = self
-            .undecided
-            .remove(&session)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|agent| hosted(agent, &self.agents))
+        let undecided = self.undecided.remove(&session).unwrap_or_default();
+        let waiting: BTreeSet<AgentId> = (undecided.into_iter())
+            .chain(decided.into_keys())
+            .filter(hosted)
             .collect();
-        waiting.extend(
-            decided
-                .into_keys()
-                .filter(|agent| hosted(agent, &self.agents)),
-        );
         if !waiting.is_empty() {
             self.undecided.insert(session, waiting);
         }
@@ -572,12 +584,29 @@ impl Ledger {
     /// Forgets the start of an agent, the subject of a worker that it is, and the ids that it took
     /// of it.
     fn forget_agent(&mut self, agent: AgentId) {
-        if let Some((_, facts)) = self.agents.remove(&agent)
-            && let Some(host) = facts.host
-        {
-            self.unwait((host, agent));
+        self.agents.remove(&agent);
+        for (_, host) in self.started.remove(&agent).unwrap_or_default() {
+            if let Some(host) = host {
+                self.unwait((host, agent));
+            }
         }
         self.forget_taken(Owner::Agent(agent));
+    }
+
+    /// Whether the events of a group give again all that the ledger forgets with it (the module
+    /// doc, An event that comes again).
+    fn comes_again_with(&self, group: &Group) -> bool {
+        let stands = |session: &SessionId| {
+            self.starts.contains_key(session) || self.decisions.contains_key(session)
+        };
+        (group.agents.iter())
+            .filter_map(|agent| self.started.get(agent))
+            .flatten()
+            .all(|(run, host)| {
+                let host_comes =
+                    host.is_none_or(|host| group.sessions.contains(&host) || !stands(&host));
+                group.runs.contains(run) && host_comes
+            })
     }
 
     /// Forgets the ids of the events of one owner whose facts the ledger took.
@@ -683,6 +712,61 @@ impl Parted for Ledger {
         }
     }
 
+    /// Counts again the subjects decided twice, and leaves the event to [`Projection::replace`]. A
+    /// session that folded left its subjects in the count, and it comes back for the event without
+    /// the earlier text, which no longer counts.
+    fn takes_again(&mut self, _: &Stored, before: &Before) -> bool {
+        let came_back = |session: &SessionId| {
+            let mut places = before.places().into_iter().flatten();
+            places.any(|(_, place)| place.as_ref() == Some(session))
+        };
+        let (starts, decisions) = (&self.starts, &self.decisions);
+        self.twice.retain(|(session, agent)| {
+            let held = decisions.get(session);
+            let folded = held.is_none() && !starts.contains_key(session) && !came_back(session);
+            folded || (held.and_then(|of| of.get(agent))).is_some_and(|of| shadow(of) > 1)
+        });
+        false
+    }
+
+    /// Forgets the group as at a fold, with the agents that started in its runs and the subjects of
+    /// it that were decided twice, since its decisions come again. It says `false` where the events
+    /// of the group do not give all of that again (the module doc). What a writer has not taken yet
+    /// of an agent of the group in a session outside it stays, as nothing gives it again, and a
+    /// worker that started outside the group and waits in a session of it is fresh for a writer: its
+    /// start does not come again, and its decision and what it was found in may have changed.
+    fn step_back(&mut self, group: &Group, _: &BTreeSet<Uuid>) -> bool {
+        let mut group = group.clone();
+        for (agent, starts) in &self.started {
+            if starts.iter().any(|(run, _)| group.runs.contains(run)) {
+                group.agents.insert(*agent);
+            }
+        }
+        if !self.comes_again_with(&group) {
+            return false;
+        }
+        let stays = |(session, agent): &Subject| {
+            !group.sessions.contains(session) && group.agents.contains(agent)
+        };
+        let (mut fresh, mut decided) = (Vec::new(), Vec::new());
+        if let Some(marks) = &self.marks {
+            let lacking = marks.lacking.values().flatten();
+            fresh.extend((marks.fresh.iter().chain(lacking)).copied().filter(stays));
+            decided.extend(marks.decided.iter().copied().filter(stays));
+        }
+        self.forget(&group);
+        let waiting = (group.sessions.iter())
+            .filter_map(|session| self.undecided.get_key_value(session))
+            .flat_map(|(session, agents)| agents.iter().map(|agent| (*session, *agent)));
+        fresh.extend(waiting);
+        if let Some(marks) = &mut self.marks {
+            marks.fresh.extend(fresh);
+            marks.decided.extend(decided);
+        }
+        (self.twice).retain(|(session, _)| !group.sessions.contains(session));
+        true
+    }
+
     /// Whether it holds the start of a run, the start of an agent, or the start or a decision of a
     /// session. It keeps nothing by a harness id.
     fn holds(&self, key: &Key) -> bool {
@@ -696,6 +780,9 @@ impl Parted for Ledger {
         }
     }
 }
+
+#[cfg(test)]
+mod again;
 
 #[cfg(test)]
 mod folded;
