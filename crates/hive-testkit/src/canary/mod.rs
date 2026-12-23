@@ -8,6 +8,11 @@
 //! both cases, with encoders of this module's own, so that it checks the matcher of the vault and
 //! is not checked by it.
 //!
+//! A value that was cut is found as well, as by a line of a log or a name that holds so many
+//! characters and no more: the first [`CUT`] bytes of a value are enough, in each of its forms, and
+//! [`Found::long`] says how much stands there. A piece that lost its beginning, or that holds less
+//! than that, is not found.
+//!
 //! The search reads a stream of bytes ([`Canary::search`]) and every file under a folder
 //! ([`Canary::search_tree`]): the home of a daemon with its log, its store, its spool and its logs,
 //! the standard output and error of every command, and every answer of the API. A test fails on
@@ -30,6 +35,10 @@ pub const MARKER: &str = "hivecanary";
 /// The letters and digits drawn after the marker.
 const DRAWN: usize = 24;
 
+/// The first bytes of a value that tell it from every other: the marker and 8 of the letters and
+/// digits drawn after it. A search finds a value that was cut after them.
+pub const CUT: usize = MARKER.len() + 8;
+
 /// What a value is drawn from after the marker.
 const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
 
@@ -37,12 +46,31 @@ const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
 pub struct Canary {
     values: Vec<Vec<u8>>,
     short: Vec<u8>,
-    /// Every form of every value: the number of the value, the name of the form and its bytes.
-    forms: Vec<(usize, &'static str, Vec<u8>)>,
+    /// Every form of every value.
+    forms: Vec<Form>,
     /// The first [`KEY`] bytes that forms begin with, each with the forms that begin with them.
     /// The values share their marker, so a form of each kind begins alike in every value, and a
     /// search looks for a dozen beginnings and not for every form of every value.
     keys: Vec<(Vec<u8>, Vec<usize>)>,
+}
+
+/// One form of one value.
+struct Form {
+    /// The number of the value.
+    value: usize,
+    name: &'static str,
+    bytes: Vec<u8>,
+    /// How many of the bytes the first [`CUT`] bytes of the value take in this form.
+    cut: usize,
+}
+
+impl Form {
+    /// How many bytes of the form `bytes` begins with, where they are enough to know the value.
+    fn begins(&self, bytes: &[u8]) -> Option<usize> {
+        let same = self.bytes.iter().zip(bytes);
+        let long = same.take_while(|(one, other)| one == other).count();
+        (long >= self.cut).then_some(long)
+    }
 }
 
 /// The bytes of the beginning of a form that a search looks for first. Every form of a value of
@@ -70,6 +98,8 @@ pub struct Found {
     pub place: String,
     /// The byte where it starts.
     pub at: usize,
+    /// How many bytes of the form stand there: all of them, or fewer where the value was cut.
+    pub long: usize,
 }
 
 impl Canary {
@@ -86,18 +116,28 @@ impl Canary {
         }
         let mut short = b"hc".to_vec();
         short.extend((0..5).map(|_| draw.of(ALPHABET)));
-        let forms: Vec<(usize, &'static str, Vec<u8>)> = values
+        let forms: Vec<Form> = values
             .iter()
             .enumerate()
             .flat_map(|(value, planted)| {
-                forms(planted)
-                    .into_iter()
-                    .map(move |(form, bytes)| (value, form, bytes))
+                let beginnings = forms(&planted[..CUT]);
+                forms(planted).into_iter().map(move |(name, bytes)| {
+                    let cut = beginnings
+                        .iter()
+                        .find(|(_, beginning)| bytes.starts_with(beginning))
+                        .map_or(bytes.len(), |(_, beginning)| beginning.len());
+                    Form {
+                        value,
+                        name,
+                        bytes,
+                        cut,
+                    }
+                })
             })
             .collect();
         let mut keys: Vec<(Vec<u8>, Vec<usize>)> = Vec::new();
-        for (index, (_, _, bytes)) in forms.iter().enumerate() {
-            let key = &bytes[..KEY];
+        for (index, form) in forms.iter().enumerate() {
+            let key = &form.bytes[..KEY];
             match keys.iter_mut().find(|(held, _)| held == key) {
                 Some((_, members)) => members.push(index),
                 None => keys.push((key.to_vec(), vec![index])),
@@ -121,8 +161,9 @@ impl Canary {
         &self.values
     }
 
-    /// `bytes` as text with every value in every form put out of sight as `<value n, form>`, for
-    /// the words of an assertion that fails: they show what a place held and never a value.
+    /// `bytes` as text with every value in every form, whole or cut, put out of sight as
+    /// `<value n, form>`, for the words of an assertion that fails: they show what a place held and
+    /// never a value.
     pub fn redacted(&self, bytes: &[u8]) -> String {
         let mut kept = Vec::with_capacity(bytes.len());
         let mut from = 0;
@@ -130,33 +171,29 @@ impl Canary {
             if found.at < from {
                 continue;
             }
-            let long = self
-                .forms
-                .iter()
-                .find(|(value, form, _)| *value == found.value && *form == found.form)
-                .map_or(0, |(_, _, encoded)| encoded.len());
             kept.extend_from_slice(&bytes[from..found.at]);
             kept.extend_from_slice(format!("<value {}, {}>", found.value, found.form).as_bytes());
-            from = found.at + long;
+            from = found.at + found.long;
         }
         kept.extend_from_slice(&bytes[from..]);
         String::from_utf8_lossy(&kept).into_owned()
     }
 
-    /// Every value in every form in `bytes`, named `place`, ordered by where it starts and then by
-    /// the number of the value.
+    /// Every value in every form in `bytes`, whole or cut after its first [`CUT`] bytes, named
+    /// `place`, ordered by where it starts and then by the number of the value.
     pub fn search(&self, place: &str, bytes: &[u8]) -> Vec<Found> {
         let mut found = Vec::new();
         for (key, members) in &self.keys {
             for at in places(bytes, key) {
                 for &member in members {
-                    let (value, form, encoded) = &self.forms[member];
-                    if bytes[at..].starts_with(encoded) {
+                    let form = &self.forms[member];
+                    if let Some(long) = form.begins(&bytes[at..]) {
                         found.push(Found {
-                            value: *value,
-                            form,
+                            value: form.value,
+                            form: form.name,
                             place: place.to_owned(),
                             at,
+                            long,
                         });
                     }
                 }
