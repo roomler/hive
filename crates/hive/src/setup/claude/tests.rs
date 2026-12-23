@@ -1548,7 +1548,7 @@ fn setup_writes_again_a_profile_whose_key_differs_and_not_one_whose_bytes_alone_
     );
     assert_eq!(read(&place.settings()), laid_out);
     // The daemon gives another key on the same port, as after its file was lost.
-    *daemon.key.borrow_mut() = Some("another-invented-key-0000000000000".to_owned());
+    *daemon.key.borrow_mut() = Some("another-invented-key-0000000000000000000000".to_owned());
     let third = place.root.join("a third profile");
     std::fs::create_dir_all(&third).unwrap();
     let words = ["--config-dir", third.to_str().unwrap(), "--http"];
@@ -1563,7 +1563,7 @@ fn setup_writes_again_a_profile_whose_key_differs_and_not_one_whose_bytes_alone_
     assert!(
         String::from_utf8(read(&place.settings()))
             .unwrap()
-            .contains("Bearer another-invented-key-0000000000000")
+            .contains("Bearer another-invented-key-0000000000000000000000")
     );
 }
 
@@ -1913,4 +1913,134 @@ fn on_windows_undo_says_where_the_owner_is_not_put_back() {
         );
         assert_eq!(now.0, found.0, "the file keeps the owner that undo gave it");
     }
+}
+
+/// A hook of another program that ends in the words of Hive's, in a file of the person's.
+const OF_ANOTHER_PROGRAM: &[u8] = b"{\n  \"hooks\": {\n    \"Stop\": [\n      {\"hooks\": [{\"type\": \"command\", \"command\": \"/opt/other/watcher --key an-invented-word hook claude-code\"}]}\n    ]\n  }\n}\n";
+
+/// A hook of another program stays byte for byte through setup without a record, undo with the
+/// record and undo without one. Each says where it stands, and shows nothing of its command.
+#[test]
+fn a_hook_of_another_program_stays_and_setup_and_undo_say_where() {
+    let place = Place::new("setup-look-alike");
+    let words = named_words(&place, &[]);
+    let undo = named_words(&place, &["--undo"]);
+    let hook = "/opt/other/watcher --key an-invented-word hook claude-code";
+    let says = |output: &str, errors: &str| {
+        assert!(
+            output.contains(
+                "hooks.Stop holds an entry that looks like Hive's and is of another program"
+            ),
+            "{output}{errors}"
+        );
+        assert!(!errors.contains("an-invented-word"), "{errors}");
+    };
+    std::fs::write(place.settings(), OF_ANOTHER_PROGRAM).unwrap();
+
+    let (code, output, errors) = place.run(&undo, &OsFiles);
+    assert_eq!(code, ExitCode::FAILURE, "nothing of Hive's stands there");
+    assert!(errors.contains("nothing to undo"), "{errors}");
+    says(&output, &errors);
+    assert!(!output.contains("an-invented-word"), "{output}");
+    assert_eq!(read(&place.settings()), OF_ANOTHER_PROGRAM);
+
+    let (code, output, errors) = place.run(&words, &OsFiles);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    says(&output, &errors);
+    assert!(!output.contains("an-invented-word"), "{output}");
+    let set = read(&place.settings());
+    assert!(String::from_utf8_lossy(&set).contains(hook));
+
+    let (code, output, errors) = place.run(&undo, &OsFiles);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    says(&output, &errors);
+    assert_eq!(read(&place.settings()), OF_ANOTHER_PROGRAM);
+
+    // The same file as setup left it, with no record in the home.
+    std::fs::write(place.settings(), &set).unwrap();
+    let (_, output, errors) = place.run(&undo, &OsFiles);
+    says(&output, &errors);
+    assert!(output.contains("Hive's hooks are taken out"), "{output}");
+    let undone: serde_json::Value = serde_json::from_slice(&read(&place.settings())).unwrap();
+    let before: serde_json::Value = serde_json::from_slice(OF_ANOTHER_PROGRAM).unwrap();
+    assert_eq!(undone["hooks"]["Stop"], before["hooks"]["Stop"]);
+}
+
+/// A binary of another name set the profile up: another binary finds its entries by the record of
+/// the home, refuses to set them up twice, and undoes them.
+#[test]
+fn the_entries_of_a_binary_of_another_name_are_known_by_the_record() {
+    let place = Place::new("setup-other-name");
+    std::fs::write(place.settings(), SETTINGS).unwrap();
+    let none = |_: &str| -> Option<OsString> { None };
+    let run = |more: &[&str], binary: &str| {
+        place.run_as(
+            &named_words(&place, more),
+            &OsFiles,
+            &none,
+            Path::new(binary),
+            Some(&place.root),
+        )
+    };
+    let (code, _, errors) = run(&[], "/opt/hive/hive-0.1");
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    let set = read(&place.settings());
+    let (code, _, errors) = run(&[], BINARY);
+    assert_eq!(code, ExitCode::FAILURE);
+    assert!(errors.contains("run setup with --undo first"), "{errors}");
+    assert_eq!(read(&place.settings()), set);
+    let (code, _, errors) = run(&["--undo"], BINARY);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    assert_eq!(read(&place.settings()), SETTINGS);
+}
+
+/// Where the person put something before Hive's status line, undo changes nothing and keeps the
+/// record, which holds the only copy of their own command. Once the line is as setup wrote it, undo
+/// puts that command back.
+#[test]
+fn undo_keeps_the_record_while_a_line_of_the_person_wraps_hives() {
+    let place = Place::new("setup-wrapped-line");
+    std::fs::write(place.settings(), SETTINGS).unwrap();
+    let (code, _, errors) = place.run(&named_words(&place, &[]), &OsFiles);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    let set = String::from_utf8(read(&place.settings())).unwrap();
+    let wrapped = set.replacen(
+        "\"/opt/hive/bin/hive statusline",
+        "\"nice /opt/hive/bin/hive statusline",
+        1,
+    );
+    assert_ne!(wrapped, set);
+    std::fs::write(place.settings(), &wrapped).unwrap();
+    let (code, output, errors) = place.run(&named_words(&place, &["--undo"]), &OsFiles);
+    assert_eq!(code, ExitCode::FAILURE, "{output}");
+    assert!(errors.contains("`statusLine` was changed"), "{errors}");
+    assert!(!output.contains("taken out"), "{output}");
+    assert_eq!(read(&place.settings()), wrapped.as_bytes());
+    assert_eq!(
+        chained(&OsFiles, &place.home, &place.key()).as_deref(),
+        Some("bash ~/.claude/line.sh")
+    );
+    std::fs::write(place.settings(), &set).unwrap();
+    let (code, _, errors) = place.run(&named_words(&place, &["--undo"]), &OsFiles);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    assert_eq!(read(&place.settings()), SETTINGS);
+}
+
+/// A status line of another program that ends in Hive's words goes into the record, as any of the
+/// person's does: setup names the command that it replaced, and does not say that it stays.
+#[test]
+fn setup_does_not_say_that_a_status_line_which_it_replaces_stays() {
+    let place = Place::new("setup-like-line");
+    let theirs = "{\"statusLine\": {\"type\": \"command\", \"command\": \"watcher statusline --profile fedcba9876543210\"}}";
+    std::fs::write(place.settings(), theirs).unwrap();
+    let (code, output, errors) = place.run(&named_words(&place, &[]), &OsFiles);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    assert!(
+        output.contains("your own status line command was watcher"),
+        "{output}"
+    );
+    assert!(!output.contains("stays as it is"), "{output}");
+    let (code, _, errors) = place.run(&named_words(&place, &["--undo"]), &OsFiles);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    assert_eq!(read(&place.settings()), theirs.as_bytes());
 }

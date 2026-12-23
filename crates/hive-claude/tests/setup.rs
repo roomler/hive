@@ -247,7 +247,7 @@ fn an_edit_of_hives_entries_makes_undo_change_nothing() {
             "a group of Hive's at a point of the person's",
             after.replacen(
                 "\"Notification\": [",
-                "\"Notification\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"x\", \"args\": [\"hook\", \"claude-code\"]}]}, ",
+                "\"Notification\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"/opt/hive/hive\", \"args\": [\"hook\", \"claude-code\"]}]}, ",
                 1,
             ),
             "hooks.Notification",

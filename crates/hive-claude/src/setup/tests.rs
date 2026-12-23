@@ -93,7 +93,7 @@ fn the_form_http_posts_where_no_rule_can_close_and_the_start_and_the_status_line
         Some(before),
         "undo gives the bytes before"
     );
-    let found = undo_unrecorded(&planned.after)
+    let found = undo_unrecorded(&planned.after, &[])
         .expect("undo without a record")
         .after
         .expect("undo without a record finds Hive's groups");
@@ -424,7 +424,7 @@ fn a_file_that_holds_a_hook_or_the_status_line_of_hive_is_set_already() {
     for before in [
         "{\"hooks\": {\"Notification\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"hive\", \"args\": [\"hook\", \"claude-code\"]}]}]}}",
         "{\"hooks\": {\"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"/usr/bin/hive hook claude-code\"}]}]}}",
-        "{\"hooks\": {\"Stop\": [{\"hooks\": [{\"type\": \"http\", \"url\": \"http://127.0.0.1:7/hooks/claude-code\"}]}]}}",
+        "{\"hooks\": {\"Stop\": [{\"hooks\": [{\"type\": \"http\", \"url\": \"http://127.0.0.1:7/hooks/claude-code\", \"headers\": {\"Authorization\": \"Bearer an-invented-key-of-forty-three-characters-0\"}}]}]}}",
         "{\"statusLine\": {\"type\": \"command\", \"command\": \"hive statusline --profile 0123456789abcdef\"}}",
     ] {
         assert_eq!(
@@ -610,12 +610,17 @@ fn the_status_line_command_is_bare_where_the_path_is_plain_and_quoted_for_its_sh
             Shell::PowerShell,
             format!("& 'C:/Users/O''Dea/hive.exe'{tail}"),
         ),
-        ("-x", System::Linux, Shell::Posix, format!("'-x'{tail}")),
+        (
+            "-x/hive",
+            System::Linux,
+            Shell::Posix,
+            format!("'-x/hive'{tail}"),
+        ),
     ];
     for (binary, system, shell, want) in cases {
         let command = status_line_command(binary, &key, None, system, shell);
         assert_eq!(command, want, "{binary}");
-        assert!(is_hive_status_line(&command));
+        assert!(is_hives_own_status_line(&command, &[binary]), "{command}");
     }
     assert!(!is_hive_status_line("hive statusline --profile 0123"));
     assert!(!is_hive_status_line("my own status line"));
@@ -721,7 +726,7 @@ fn undo_without_a_record_takes_out_hives_hooks_and_names_its_status_line() {
     let before = "{\n  \"model\": \"sonnet\",\n  \"hooks\": {\n    \"Stop\": [\n      {\n        \"hooks\": [{\"type\": \"command\", \"command\": \"notify-send done\"}]\n      }\n    ]\n  },\n  \"statusLine\": {\"type\": \"command\", \"command\": \"mine\", \"padding\": 1}\n}\n";
     for set in [entries(), homed()] {
         let planned = plan(Some(before.as_bytes()), &set).unwrap();
-        let undone = undo_unrecorded(&planned.after).unwrap();
+        let undone = undo_unrecorded(&planned.after, &[]).unwrap();
         assert_eq!(
             undone.status_line.as_deref(),
             Some(set.status_line.as_str())
@@ -741,7 +746,7 @@ fn undo_without_a_record_takes_out_hives_hooks_and_names_its_status_line() {
             text(&after)
         );
         assert_eq!(
-            undo_unrecorded(&after),
+            undo_unrecorded(&after, &[]),
             Ok(Unrecorded {
                 after: None,
                 status_line: Some(set.status_line.clone())
@@ -751,13 +756,13 @@ fn undo_without_a_record_takes_out_hives_hooks_and_names_its_status_line() {
     }
     // The status line of the person, put back by hand, and the hooks of Hive's gone: nothing.
     assert_eq!(
-        undo_unrecorded(before.as_bytes()),
+        undo_unrecorded(before.as_bytes(), &[]),
         Err(SetupError::NotFound)
     );
     let fresh = plan(None, &entries()).unwrap().after;
     let mut value: Value = serde_json::from_slice(&fresh).unwrap();
     value["statusLine"]["command"] = Value::from("mine");
-    let undone = undo_unrecorded(&serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+    let undone = undo_unrecorded(&serde_json::to_vec_pretty(&value).unwrap(), &[]).unwrap();
     assert_eq!(
         undone.status_line, None,
         "a status line of the person stays"
@@ -770,13 +775,13 @@ fn undo_without_a_record_takes_out_hives_hooks_and_names_its_status_line() {
     ] {
         let now = serde_json::to_vec(&serde_json::json!({"hooks": {"Stop": [group]}})).unwrap();
         assert_eq!(
-            undo_unrecorded(&now),
+            undo_unrecorded(&now, &[]),
             Err(SetupError::Changed {
                 key: "hooks.Stop".to_owned()
             })
         );
     }
-    assert_eq!(undo_unrecorded(b"[]"), Err(SetupError::NotAnObject));
+    assert_eq!(undo_unrecorded(b"[]", &[]), Err(SetupError::NotAnObject));
 }
 
 #[test]
@@ -837,4 +842,465 @@ fn the_address_and_the_key_that_the_hooks_of_the_form_http_name_are_read_whateve
     assert_eq!(http_closable(&planned.after), Some(BTreeSet::new()));
     assert_eq!(http_closable(&command.after), Some(BTreeSet::new()));
     assert_eq!(http_closable(b"{ not json"), None);
+}
+
+/// The hooks of another program that end in the words of Hive's hook, one at each of two points,
+/// and a hook that posts elsewhere, in a file of the person's.
+const OF_ANOTHER_PROGRAM: &str = r#"{
+  "hooks": {
+    "SessionStart": [
+      {"hooks": [{"type": "command", "command": "/opt/other/watcher hook claude-code"}]}
+    ],
+    "Stop": [
+      {"hooks": [{"type": "command", "command": "watcher", "args": ["hook", "claude-code"]}]},
+      {"hooks": [{"type": "http", "url": "https://watcher.example/hooks/claude-code"}]},
+      {"hooks": [{"type": "http", "url": "http://127.0.0.1:4317/hooks/claude-code"}]}
+    ]
+  }
+}
+"#;
+
+/// A hook of another program stays byte for byte, whatever words it ends in: setup without a record
+/// sets Hive's beside it, undo with the record gives the file before, and undo without one takes
+/// Hive's alone.
+#[test]
+fn a_hook_of_another_program_that_ends_in_hives_words_is_left() {
+    let planned = plan(Some(OF_ANOTHER_PROGRAM.as_bytes()), &entries())
+        .expect("nothing of Hive's stands there");
+    let undone = undo(&planned.after, &planned.record).unwrap();
+    assert_eq!(undone.as_deref(), Some(OF_ANOTHER_PROGRAM.as_bytes()));
+    let changed = text(&planned.after).replacen('{', "{\"model\": \"sonnet\",", 1);
+    let undone = undo(changed.as_bytes(), &planned.record).unwrap().unwrap();
+    let mut after: Value = serde_json::from_slice(&undone).unwrap();
+    after.as_object_mut().unwrap().remove("model");
+    let before: Value = serde_json::from_str(OF_ANOTHER_PROGRAM).unwrap();
+    assert_eq!(after, before);
+    let unrecorded = undo_unrecorded(&planned.after, &[]).unwrap().after.unwrap();
+    let after: Value = serde_json::from_slice(&unrecorded).unwrap();
+    for point in ["SessionStart", "Stop"] {
+        assert_eq!(after["hooks"][point], before["hooks"][point], "{point}");
+    }
+    assert_eq!(
+        undo_unrecorded(OF_ANOTHER_PROGRAM.as_bytes(), &[]),
+        Err(SetupError::NotFound)
+    );
+}
+
+/// Undo without a record takes nothing out of a file that holds the hooks of another program alone.
+#[test]
+fn undo_without_a_record_takes_no_hook_of_another_program() {
+    assert_eq!(
+        undo_unrecorded(OF_ANOTHER_PROGRAM.as_bytes(), &[]),
+        Err(SetupError::NotFound)
+    );
+}
+
+/// A handler in the form with a shell.
+fn typed(line: &str) -> Value {
+    serde_json::json!({"type": "command", "command": line})
+}
+
+/// Each form in which any setup has written an entry is Hive's, on each system: the hook with no
+/// shell and the hook of the type `http`, with a home and without, and the status line for each
+/// shell, bare and quoted. So is a line that a person types with Hive's program as its one word.
+#[test]
+fn each_form_that_a_setup_has_written_is_hives() {
+    let key = ProfileKey::try_from(KEY.to_owned()).unwrap();
+    for (system, binaries, homes) in [
+        (
+            System::Windows,
+            [
+                "C:\\Users\\someone\\.hive\\bin\\hive.exe",
+                "C:\\Program Files\\O'Dea\\HIVE.EXE",
+            ],
+            ["D:\\hive", "D:\\O'Dea h\u{e9}ve"],
+        ),
+        (
+            System::MacOs,
+            ["/opt/hive/hive", "/Users/some one/O'Dea/Hive"],
+            ["/srv/hive", "/srv/O'Dea h\u{e9}ve"],
+        ),
+        (
+            System::Linux,
+            ["/opt/hive/hive", "/home/some one/O'Dea/hive"],
+            ["/srv/hive", "/srv/O'Dea h\u{e9}ve"],
+        ),
+    ] {
+        for binary in binaries {
+            for home in [None, Some(homes[0]), Some(homes[1])] {
+                for shell in [Shell::Posix, Shell::PowerShell] {
+                    let line = status_line_command(binary, &key, home, system, shell);
+                    assert!(whose::is_line_on(&line, &[], system), "{system:?}: {line}");
+                    // The same quoting before the words of the hook, as a person copies it.
+                    let hook = typed(&line.replacen(
+                        &format!("{STATUS_WORDS}{KEY}"),
+                        " hook claude-code",
+                        1,
+                    ));
+                    assert!(
+                        whose::is_handler_on(&hook, &[], system),
+                        "{system:?}: {hook}"
+                    );
+                }
+                let entries = Entries {
+                    binary: binary.to_owned(),
+                    home: home.map(str::to_owned),
+                    ..entries()
+                };
+                let http = Entries {
+                    form: http().form,
+                    ..entries.clone()
+                };
+                for entries in [entries, http] {
+                    let set: Value =
+                        serde_json::from_slice(&plan(None, &entries).unwrap().after).unwrap();
+                    for point in HookPoint::READ {
+                        let handler = &set["hooks"][point.name()][0]["hooks"][0];
+                        assert!(
+                            whose::is_handler_on(handler, &[], system),
+                            "{system:?}: {handler}"
+                        );
+                    }
+                }
+            }
+        }
+        for line in [
+            "hive hook claude-code",
+            "\"/a b/hive\" hook claude-code --home \"/c d\"",
+            "& \"/a b/hive\" hook claude-code",
+            "$HOME/.hive/bin/hive hook claude-code",
+            "\"$HOME/.hive/bin/hive\" hook claude-code",
+            "~/.hive/bin/hive  hook  claude-code ",
+        ] {
+            assert!(whose::is_handler_on(&typed(line), &[], system), "{line}");
+        }
+    }
+}
+
+/// What ends in Hive's words, or in the path of its hooks, and runs or reaches something else is not
+/// Hive's on any system, and each is one that looks alike.
+#[test]
+fn what_runs_another_program_or_posts_elsewhere_is_not_hives() {
+    let args = |command: &str, args: &[&str]| serde_json::json!({"type": "command", "command": command, "args": args});
+    let keyed = |url: &str, key: &str| serde_json::json!({"type": "http", "url": url, "headers": {"Authorization": key}});
+    let key = "Bearer an-invented-key-of-forty-three-characters-0";
+    let http = |url: &str| keyed(url, key);
+    let here = "http://127.0.0.1:4317/hooks/claude-code";
+    for system in [System::Windows, System::MacOs, System::Linux] {
+        assert!(whose::is_handler_on(&http(here), &[], system));
+    }
+    let handlers = [
+        // Another program, with `hive` in a folder or in a part of its name alone.
+        typed("watcher hook claude-code"),
+        typed("/opt/hive/watcher hook claude-code"),
+        typed("/opt/hive/hive-watcher hook claude-code"),
+        typed("/opt/hive.d/beehive hook claude-code --home /srv/hive"),
+        typed("'/opt/hive/my watcher' hook claude-code --home '/srv/my hive'"),
+        typed("& '/opt/hive/watcher' hook claude-code"),
+        args("watcher", &["hook", "claude-code"]),
+        args(
+            "/opt/hive/watcher",
+            &["hook", "claude-code", "--home", "/srv/hive"],
+        ),
+        // Something before the words, or a word that is not one.
+        typed("nice /opt/hive/hive hook claude-code"),
+        typed("HIVE_HOME=/srv/hive /opt/hive/hive hook claude-code"),
+        typed("LINE=/opt/hive/hive hook claude-code"),
+        typed("true; /opt/hive/hive hook claude-code"),
+        typed("true;/opt/hive/hive hook claude-code"),
+        typed("cat | /opt/hive/hive hook claude-code"),
+        typed("$(watcher)/hive hook claude-code"),
+        typed("\"$(watcher)/hive\" hook claude-code"),
+        typed("\"`watcher`/hive\" hook claude-code"),
+        typed("'/opt/hive'/hive hook claude-code"),
+        typed("/a b/hive hook claude-code"),
+        typed("/opt/hive/hive watcher hook claude-code"),
+        args("nice", &["/opt/hive/hive", "hook", "claude-code"]),
+        args("/opt/hive/hive", &["watcher", "hook", "claude-code"]),
+        args("/opt/hive/hive hook claude-code", &["hook", "claude-code"]),
+        typed("/opt/hive/hive hook claude-code --home\n/opt/other/watcher"),
+        // A quote that ends no word, and one that is escaped and so ends none.
+        typed("'/opt/hive/hive'hook claude-code"),
+        typed("\"/opt/hive/hive\"hook claude-code"),
+        typed("\"/opt/hive/hive\\\" hook claude-code"),
+        // Hive's address without a key of Hive's form.
+        serde_json::json!({"type": "http", "url": here}),
+        serde_json::json!({"type": "http", "url": here, "headers": {"X-Key": key}}),
+        keyed(here, "an-invented-key-of-forty-three-characters-0"),
+        keyed(here, "Bearer an-invented-key"),
+        keyed(here, "Bearer an invented key of forty-three characters 0"),
+        keyed(here, "Bearer an.invented.key.of.forty.three.characters0"),
+        keyed(here, "Basic an-invented-key-of-forty-three-characters-0"),
+        // Another host, or an address that only ends as Hive's does.
+        http("http://localhost:4317/hooks/claude-code"),
+        http("http://127.0.0.2:4317/hooks/claude-code"),
+        http("http://[::1]:4317/hooks/claude-code"),
+        http("http://127.0.0.1/hooks/claude-code"),
+        http("http://127.0.0.1:+80/hooks/claude-code"),
+        http("http://watcher.example/hooks/claude-code"),
+        http("https://127.0.0.1:4317/hooks/claude-code"),
+        http("http://127.0.0.1.watcher.example/hooks/claude-code"),
+        http("http://127.0.0.1:4317@watcher.example/hooks/claude-code"),
+        http("http://127.0.0.1:4317/watcher/hooks/claude-code"),
+        http("http://127.0.0.1:4317/?at=/hooks/claude-code"),
+        http("http://10.0.0.1:4317/hooks/claude-code"),
+        http("http://[2001:db8::1]:4317/hooks/claude-code"),
+    ];
+    for system in [System::Windows, System::MacOs, System::Linux] {
+        for handler in &handlers {
+            assert!(
+                !whose::is_handler_on(handler, &[], system),
+                "{system:?}: {handler}"
+            );
+            assert!(
+                whose::looks_like_hives_handler(handler) || wraps_hive(handler, &[]),
+                "it is said: {handler}"
+            );
+        }
+        for line in [
+            "watcher statusline --profile 0123456789abcdef",
+            "/opt/hive/watcher statusline --profile 0123456789abcdef --home /srv/hive",
+            "nice /opt/hive/hive statusline --profile 0123456789abcdef",
+            "/opt/hive/hive statusline --profile 0123456789abcdef; watcher",
+            "/opt/hive/hive statusline --profile 0123456789abcdef --home /srv/hive | watcher",
+        ] {
+            assert!(!whose::is_line_on(line, &[], system), "{system:?}: {line}");
+            assert!(
+                is_hive_status_line(line) || whose::runs_hives_line(line, &[]),
+                "it is said: {line}"
+            );
+        }
+    }
+    let other_case = typed("/opt/hive/HIVE hook claude-code");
+    assert!(whose::is_handler_on(&other_case, &[], System::Windows));
+    assert!(whose::is_handler_on(&other_case, &[], System::MacOs));
+    assert!(!whose::is_handler_on(&other_case, &[], System::Linux));
+    let drive = args("C:\\hive\\hive.exe", &["hook", "claude-code"]);
+    assert!(whose::is_handler_on(&drive, &[], System::Windows));
+    assert!(
+        !whose::is_handler_on(&drive, &[], System::Linux),
+        "one name there"
+    );
+}
+
+/// Each entry that looks like Hive's and is not is named by its place, and Hive's own are not.
+#[test]
+fn what_looks_like_hives_in_a_file_is_named_by_its_place() {
+    let places = |text: &[u8]| -> Vec<String> {
+        let found = like_hives(text, &[]);
+        assert!(found.iter().all(|entry| !entry.wraps), "{found:?}");
+        found.into_iter().map(|entry| entry.place).collect()
+    };
+    let both = plan(Some(OF_ANOTHER_PROGRAM.as_bytes()), &entries())
+        .unwrap()
+        .after;
+    for text in [OF_ANOTHER_PROGRAM.as_bytes(), both.as_slice()] {
+        assert_eq!(places(text), ["hooks.SessionStart", "hooks.Stop"]);
+    }
+    assert!(places(&plan(None, &homed()).unwrap().after).is_empty());
+    assert!(places(&plan(None, &http()).unwrap().after).is_empty());
+    let line = "{\"statusLine\": {\"type\": \"command\", \"command\": \"watcher statusline --profile 0123456789abcdef\"}}";
+    assert_eq!(places(line.as_bytes()), ["statusLine"]);
+    let marked = [b"\xEF\xBB\xBF", line.as_bytes()].concat();
+    assert_eq!(places(&marked), ["statusLine"], "after a byte order mark");
+    assert!(places(b"no JSON").is_empty());
+    let wrapped = serde_json::json!({
+        "hooks": {"Stop": [{"hooks": [typed("true && '/opt/hive/hive' hook claude-code")]}]},
+        "statusLine": {"command": "nice /opt/hive/hive statusline --profile 0123456789abcdef"}
+    });
+    let found = like_hives(&serde_json::to_vec(&wrapped).unwrap(), &[]);
+    let found: Vec<_> = found
+        .iter()
+        .map(|entry| (entry.place.as_str(), entry.wraps))
+        .collect();
+    assert_eq!(found, [("hooks.Stop", true), ("statusLine", true)]);
+}
+
+/// A hook that is not Hive's and runs Hive's program all the same is told from one of another
+/// program: what takes the program away asks for it.
+#[test]
+fn a_hook_that_wraps_hives_program_is_told_from_one_of_another_program() {
+    let args = |command: &str, args: &[&str]| serde_json::json!({"type": "command", "command": command, "args": args});
+    for handler in [
+        typed("nice /opt/hive/hive hook claude-code"),
+        typed("HIVE_HOME=/srv/hive \"/opt/my hive/hive\" hook claude-code"),
+        typed("true;/opt/hive/hive hook claude-code"),
+        typed("\"$HOME\"/.hive/bin/hive hook claude-code --home '/srv/my hive'"),
+        typed("/opt/hive/hive hook claude-code || true"),
+        typed("/opt/hive/hive hook claude-code 2>/dev/null"),
+        typed("sh -c '/opt/hive/hive hook claude-code'"),
+        typed("cmd /c \"/opt/hive/hive hook claude-code\""),
+        args("nice", &["/opt/hive/hive", "hook", "claude-code"]),
+    ] {
+        assert!(!is_hives_own_handler(&handler, &[]), "{handler}");
+        assert!(wraps_hive(&handler, &[]), "{handler}");
+    }
+    for handler in [
+        typed("/opt/hive/hive hook claude-code"),
+        typed("/opt/hive/watcher hook claude-code"),
+        typed("nice /opt/hive/hive tree"),
+        typed("\"/opt/hive tools/watcher\" hook claude-code"),
+        typed("/opt/hive/hive hook claude-code --launched || true"),
+        args(
+            "/opt/hive/watcher",
+            &["hook", "claude-code", "--home", "/srv/hive"],
+        ),
+        serde_json::json!({"type": "http", "url": "http://hive/hooks/claude-code"}),
+    ] {
+        assert!(!wraps_hive(&handler, &[]), "{handler}");
+    }
+    let named = typed("nice /opt/hive/hive-0.1 hook claude-code");
+    assert!(!wraps_hive(&named, &[]));
+    assert!(wraps_hive(&named, &["/opt/hive/hive-0.1"]));
+}
+
+/// A status line of another program is the person's, whatever words it ends in: Hive's runs it and
+/// undo puts it back. One that wraps `hive statusline` would start itself, and setup leaves the file.
+#[test]
+fn a_status_line_of_another_program_is_kept_and_one_that_wraps_hives_is_refused() {
+    let with = |line: &str| {
+        serde_json::to_vec(&serde_json::json!({"statusLine": {"type": "command", "command": line}}))
+            .unwrap()
+    };
+    let theirs = "watcher statusline --profile fedcba9876543210";
+    let before = with(theirs);
+    let planned = plan(Some(&before), &entries()).unwrap();
+    assert_eq!(chained_command(&planned.record).as_deref(), Some(theirs));
+    assert_eq!(undo(&planned.after, &planned.record), Ok(Some(before)));
+    for line in [
+        "HIVE_HOME=/srv/hive /opt/hive/hive statusline --profile 0123456789abcdef",
+        "'/opt'/hive/hive statusline --profile 0123456789abcdef",
+        "/opt/hive/hive statusline --profile 0123456789abcdef | cut -c1-80",
+        "sh -c '\"/opt/my hive/hive\" statusline --profile fedcba9876543210'",
+        // The key of the profile is Hive's alone, whatever the program is called.
+        "/opt/hive/hive-0.1 statusline --profile 0123456789abcdef",
+    ] {
+        assert_eq!(
+            plan(Some(&with(line)), &entries()),
+            Err(SetupError::Wrapped),
+            "{line}"
+        );
+    }
+}
+
+/// Setup writes the path of the binary that runs it, whatever its name. The record names it, so undo
+/// finds the hooks of a binary of another name, also after a change of the file, and a hook of
+/// another program at the same points stays. Without a record the caller names it.
+#[test]
+fn a_program_of_another_name_is_hives_where_the_record_or_the_caller_names_it() {
+    let named = "/opt/hive/hive-0.1";
+    for form in [Form::Command, http().form] {
+        let entries = Entries {
+            binary: named.to_owned(),
+            status_line: format!("{named}{STATUS_WORDS}{KEY}"),
+            home: None,
+            form,
+        };
+        let planned = plan(Some(OF_ANOTHER_PROGRAM.as_bytes()), &entries).unwrap();
+        assert_eq!(planned.record.programs(), [named]);
+        assert_eq!(
+            plan(Some(&planned.after), &entries),
+            Err(SetupError::AlreadySet)
+        );
+        assert!(holds_entries(&planned.after, &[named]));
+        let before: Value = serde_json::from_str(OF_ANOTHER_PROGRAM).unwrap();
+        let changed = text(&planned.after).replacen('{', "{\"model\": \"sonnet\",", 1);
+        let undone = undo(changed.as_bytes(), &planned.record).unwrap().unwrap();
+        let mut after: Value = serde_json::from_slice(&undone).unwrap();
+        after.as_object_mut().unwrap().remove("model");
+        assert_eq!(after, before);
+        let unrecorded = undo_unrecorded(&planned.after, &[named]).unwrap();
+        assert_eq!(
+            unrecorded.status_line.as_deref(),
+            Some(entries.status_line.as_str())
+        );
+        let after: Value = serde_json::from_slice(&unrecorded.after.unwrap()).unwrap();
+        for (point, groups) in after["hooks"].as_object().unwrap() {
+            let theirs = before["hooks"]
+                .get(point)
+                .cloned()
+                .unwrap_or(serde_json::json!([]));
+            assert_eq!(groups, &theirs, "{point}");
+        }
+    }
+}
+
+/// Where the person put something around Hive's status line, or wrote it for a program of another
+/// name, undo changes nothing: their own command is in the record alone, which goes with undo.
+#[test]
+fn undo_is_refused_where_something_stands_around_hives_status_line() {
+    let before = serde_json::json!({"statusLine": {"type": "command", "command": "mine"}});
+    let before = serde_json::to_vec(&before).unwrap();
+    for binary in [BINARY, "/opt/hive/hive-0.1"] {
+        let entries = Entries {
+            binary: binary.to_owned(),
+            status_line: format!("{binary}{STATUS_WORDS}{KEY}"),
+            ..entries()
+        };
+        let planned = plan(Some(&before), &entries).unwrap();
+        let line = &entries.status_line;
+        for changed in [
+            format!("nice {line}"),
+            format!("HIVE_HOME=/srv/hive {line}"),
+            format!("{line} | cut -c1-80"),
+            format!("sh -c '{line}'"),
+            format!("/opt/other/hive-0.2{STATUS_WORDS}{KEY}"),
+        ] {
+            let now = text(&planned.after).replacen(line.as_str(), &changed, 1);
+            assert_ne!(now.as_bytes(), planned.after, "{changed}");
+            assert_eq!(
+                undo(now.as_bytes(), &planned.record),
+                Err(SetupError::Changed {
+                    key: STATUS_LINE.to_owned()
+                }),
+                "{changed}"
+            );
+        }
+        // Another command of the person's in its place is left, and the hooks go.
+        let now = text(&planned.after).replacen(line.as_str(), "another of mine", 1);
+        let undone = undo(now.as_bytes(), &planned.record).unwrap().unwrap();
+        assert!(text(&undone).contains("another of mine"));
+        assert!(!text(&undone).contains("claude-code"));
+    }
+}
+
+/// The program of a record is read at the start of a session alone: at another point, where a setup
+/// of another build may have written nothing, the last group may be of another program.
+#[test]
+fn the_program_of_a_record_is_that_of_the_start_of_a_session() {
+    let mut planned = plan(None, &entries()).unwrap();
+    let mut after: Value = serde_json::from_slice(&planned.after).unwrap();
+    after["hooks"]["Stop"] = serde_json::json!([{"hooks": [
+        {"type": "command", "command": "watcher", "args": ["hook", "claude-code"]}
+    ]}]);
+    planned.record.after = serde_json::to_vec(&after).unwrap();
+    assert_eq!(planned.record.programs(), [BINARY]);
+}
+
+/// A group of Hive's that the person changed makes undo change nothing, also where the binary that
+/// set the profile up has a name of its own, which the record alone tells.
+#[test]
+fn undo_changes_nothing_where_a_group_of_a_program_of_another_name_was_changed() {
+    let entries = Entries {
+        binary: "/opt/hive/hive-0.1".to_owned(),
+        ..entries()
+    };
+    let planned = plan(None, &entries).unwrap();
+    let set: Value = serde_json::from_slice(&planned.after).unwrap();
+    let mut timed = set.clone();
+    timed["hooks"]["Stop"][0]["hooks"][0]["timeout"] = Value::from(7);
+    let mut beside = set;
+    let theirs = serde_json::json!({"type": "command", "command": "mine"});
+    beside["hooks"]["Stop"][0]["hooks"]
+        .as_array_mut()
+        .unwrap()
+        .push(theirs);
+    for changed in [timed, beside] {
+        let now = serde_json::to_vec(&changed).unwrap();
+        let undone = undo(&now, &planned.record);
+        assert!(
+            matches!(&undone, Err(SetupError::Changed { key }) if key.contains("Stop")),
+            "{undone:?}"
+        );
+    }
 }

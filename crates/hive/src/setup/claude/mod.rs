@@ -49,6 +49,10 @@
 //! where it stands: the person's command was in the record alone. It says so, and what the person
 //! can do, with the code 1.
 //!
+//! **An entry that looks like Hive's and is not** ([`hive_claude::setup::whose`]), such as a hook of
+//! another program that ends in the words `hook claude-code`, is left as it is by setup and by undo,
+//! and each says where it stands.
+//!
 //! **The form `http`** (`--http`): Hive's hooks but the start of a session and the points that a
 //! rule can close are of the type `http`, which the harness posts itself to the daemon with the key
 //! of the daemon that admits the path of a hook alone ([`hive_claude::setup::Form::Http`]); the
@@ -640,7 +644,7 @@ pub fn run(
                     key: &key,
                 };
                 if options.undo {
-                    undo(cx.files, &at, cx.home, options.dry_run, output).map(|http| {
+                    undo(cx.files, &at, cx.home, binary, options.dry_run, output).map(|http| {
                         undid_http |= http;
                     })
                 } else if options.turn_key {
@@ -933,6 +937,45 @@ fn masked(text: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Says where the settings file holds an entry that looks like Hive's and is not, which setup and
+/// undo leave as it is (the module doc). It names the place and not the command, which may hold a
+/// key of the person's.
+fn say_what_looks_alike(
+    file: &Path,
+    text: &[u8],
+    programs: &[&str],
+    setup: bool,
+    output: &mut dyn Write,
+) {
+    let found = entries::like_hives(text, programs);
+    // Setup puts Hive's status line in the place of the person's, and says that itself.
+    for entry in found
+        .into_iter()
+        .filter(|entry| !setup || entry.place != entries::STATUS_LINE)
+    {
+        let what = if entry.wraps {
+            "runs Hive in a form that setup does not write. It stays as it is: take it out by hand where it is not to run"
+        } else {
+            "is of another program. It stays as it is"
+        };
+        let _ = writeln!(
+            output,
+            "{}: {} holds an entry that looks like Hive's and {what}",
+            file.display(),
+            entry.place
+        );
+    }
+}
+
+/// The programs of a record, and the binary that runs, as the readers of the entries take them.
+fn known<'a>(programs: &'a [String], binary: &'a str) -> Vec<&'a str> {
+    programs
+        .iter()
+        .map(String::as_str)
+        .chain([binary])
+        .collect()
+}
+
 /// Sets up one profile: the record first, then the settings file.
 fn set_up(
     files: &dyn Files,
@@ -954,14 +997,19 @@ fn set_up(
         Form::Command => None,
     };
     let before = files.read(file).map_err(|error| error.to_string())?;
+    // A setup before by a binary with another name is known by its record alone.
+    let recorded = record::read(files, folder).ok().flatten();
+    let programs = recorded.map_or_else(Vec::new, |record| record.programs());
+    let programs = known(&programs, &entries.binary);
+    let text = before.as_deref().unwrap_or_default();
+    if entries::holds_entries(text, &programs) {
+        return Err(SetupError::AlreadySet.to_string());
+    }
     let planned =
         entries::plan(before.as_deref(), entries).map_err(|why: SetupError| why.to_string())?;
     if dry_run {
-        let _ = write!(
-            output,
-            "{}",
-            shown_diff(file, before.as_deref().unwrap_or_default(), &planned.after)
-        );
+        let _ = write!(output, "{}", shown_diff(file, text, &planned.after));
+        say_what_looks_alike(file, text, &programs, true, output);
         return Ok(());
     }
     record::write_with(files, folder, &planned.record, http.as_ref()).map_err(|why| {
@@ -986,6 +1034,7 @@ fn set_up(
         file.display(),
         key.as_str()
     );
+    say_what_looks_alike(file, text, &programs, true, output);
     if let Form::Http { url, .. } = &entries.form {
         let _ = writeln!(output, "{}: {}", file.display(), trusted(port_of(url)));
     }
@@ -1049,7 +1098,7 @@ fn rewrite(files: &dyn Files, at: &Profile<'_>, entries: &Entries) -> Result<Rew
         entries::http_named(&now).unwrap_or_default(),
         entries::http_named(&planned.after).unwrap_or_default(),
     );
-    let closable = entries::http_closable(&now).unwrap_or_default();
+    let closable = entries::own_http_closable(&now).unwrap_or_default();
     if named == wanted && closable.is_empty() {
         return Ok(Rewritten::Not);
     }
@@ -1090,12 +1139,13 @@ fn undo(
     files: &dyn Files,
     at: &Profile<'_>,
     home: &Path,
+    binary: &str,
     dry_run: bool,
     output: &mut dyn Write,
 ) -> Result<bool, String> {
     let (file, folder) = (at.file, at.record.as_path());
     let Some(record) = record::read(files, folder).map_err(|error| error.to_string())? else {
-        return unrecorded(files, file, home, dry_run, output).map(|()| false);
+        return unrecorded(files, file, home, binary, dry_run, output).map(|()| false);
     };
     let http = record::read_http(files, folder).map_err(|error| error.to_string())?;
     let now = files.read(file).map_err(|error| error.to_string())?;
@@ -1109,6 +1159,13 @@ fn undo(
         record::remove(files, folder).map_err(|error| error.to_string())?;
         return Ok(http.is_some());
     };
+    say_what_looks_alike(
+        file,
+        &now,
+        &known(&record.programs(), binary),
+        false,
+        output,
+    );
     let undone = entries::undo(&now, &record).map_err(|why| why.to_string())?;
     if dry_run {
         let _ = write!(
@@ -1167,9 +1224,10 @@ fn undo_without_a_node(
     errors: &mut dyn Write,
 ) -> ExitCode {
     let mut code = ExitCode::SUCCESS;
+    let binary = cx.binary.to_str().unwrap_or_default();
     for profile in &options.profiles {
         let file = settings(profile);
-        if let Err(why) = unrecorded(cx.files, &file, cx.home, options.dry_run, output) {
+        if let Err(why) = unrecorded(cx.files, &file, cx.home, binary, options.dry_run, output) {
             let _ = writeln!(errors, "hive setup claude: {}: {why}", file.display());
             code = ExitCode::FAILURE;
         }
@@ -1183,6 +1241,7 @@ fn unrecorded(
     files: &dyn Files,
     file: &Path,
     home: &Path,
+    binary: &str,
     dry_run: bool,
     output: &mut dyn Write,
 ) -> Result<(), String> {
@@ -1196,7 +1255,8 @@ fn unrecorded(
         .read(file)
         .map_err(|error| error.to_string())?
         .ok_or_else(none)?;
-    let undone = entries::undo_unrecorded(&now).map_err(|why| match why {
+    say_what_looks_alike(file, &now, &[binary], false, output);
+    let undone = entries::undo_unrecorded(&now, &[binary]).map_err(|why| match why {
         SetupError::NotFound => none(),
         why => why.to_string(),
     })?;
