@@ -9,6 +9,7 @@
 //! beside its code (`src/transcript/tests.rs`), over files in memory, where no test waits.
 
 mod kit;
+mod load;
 
 use std::fs;
 use std::io::Write as _;

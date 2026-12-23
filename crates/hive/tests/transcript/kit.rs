@@ -2,6 +2,7 @@
 //! on a home of its own, a folder of transcripts of an invented session that its importer has on its
 //! list, and the stream of a conversation as a client reads it.
 
+use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -239,6 +240,22 @@ impl Serving {
         stream
     }
 
+    /// A connection on which one hook after another is posted.
+    pub fn kept(&self) -> Kept {
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
+        let stream = TcpStream::connect(address).expect("a connection to the daemon");
+        stream.set_read_timeout(Some(WAIT)).expect("a timeout");
+        stream.set_write_timeout(Some(WAIT)).expect("a timeout");
+        stream.set_nodelay(true).expect("no delay");
+        Kept {
+            head: format!(
+                "POST /hooks/{HARNESS} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\n",
+                self.token
+            ),
+            stream: BufReader::new(stream),
+        }
+    }
+
     /// What `look` finds, looked for again until it does. The clock of the daemon moves with each
     /// look.
     pub fn soon<T>(&self, what: &str, mut look: impl FnMut() -> Option<T>) -> T {
@@ -312,14 +329,39 @@ impl Serving {
     /// The stream of `target`, after the cursor `after`, and the status of its answer.
     pub fn live(&self, target: &str, after: Option<&str>) -> (u16, Stream) {
         let more = after.map_or_else(String::new, |after| format!("{LAST_EVENT_ID}: {after}\r\n"));
-        let mut reader = BufReader::new(self.sent(target, &more));
+        let mut reader = BufReader::new(Socket(Arc::new(self.sent(target, &more))));
         let head = head(&mut reader);
         (
             status(&head),
             Stream {
                 reader: BufReader::new(Chunked::new(reader)),
+                waiting: VecDeque::new(),
             },
         )
+    }
+}
+
+/// A connection of the hooks of one session.
+pub struct Kept {
+    head: String,
+    stream: BufReader<TcpStream>,
+}
+
+impl Kept {
+    /// Posts the hook `body`, and reads its answer whole.
+    pub fn hook(&mut self, body: &str) {
+        let request = format!("{}Content-Length: {}\r\n\r\n{body}", self.head, body.len());
+        (self.stream.get_mut().write_all(request.as_bytes())).expect("the hook is written");
+        let head = head(&mut self.stream);
+        assert_eq!(status(&head), 200, "{head}");
+        let length = head
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, length)| length.trim().parse().ok())
+            .unwrap_or(0);
+        let mut answer = vec![0; length];
+        self.stream.read_exact(&mut answer).expect("the answer");
     }
 }
 
@@ -392,9 +434,20 @@ impl<R: BufRead> Read for Chunked<R> {
     }
 }
 
+/// The socket of a stream, which another thread may end while it is read.
+struct Socket(Arc<TcpStream>);
+
+impl Read for Socket {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        self.0.as_ref().read(into)
+    }
+}
+
 /// The stream of a conversation, read frame by frame.
 pub struct Stream {
-    reader: BufReader<Chunked<BufReader<TcpStream>>>,
+    reader: BufReader<Chunked<BufReader<Socket>>>,
+    /// The words of the last frame that [`Stream::word`] has not given yet.
+    waiting: VecDeque<String>,
 }
 
 /// One frame of it.
@@ -433,6 +486,29 @@ impl Stream {
                 got.data = serde_json::from_str(data).expect("the data of a frame");
             }
         }
+    }
+
+    /// The words of the next item, over the frames that carry them.
+    pub fn word(&mut self) -> String {
+        loop {
+            if let Some(word) = self.waiting.pop_front() {
+                return word;
+            }
+            let got = self.one("transcript_appended");
+            let items: Vec<TranscriptItem> =
+                serde_json::from_value(got.data["items"].clone()).expect("the items of a frame");
+            self.waiting.extend(words(&items));
+        }
+    }
+
+    /// The socket of the stream, by which its reading is ended from outside.
+    pub fn socket(&self) -> Arc<TcpStream> {
+        Arc::clone(&self.reader.get_ref().inner.get_ref().0)
+    }
+
+    /// Reads the stream until it ends or its socket is shut, and gives nothing of it.
+    pub fn drain(mut self) {
+        let _ = std::io::copy(&mut self.reader, &mut std::io::sink());
     }
 
     /// The next frame, which has this name.
