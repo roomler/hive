@@ -107,6 +107,10 @@
 //! adds it in one place, through which every answer passes, a file of the web UI and the first
 //! answer of a stream as much as a refusal.
 //!
+//! A call that needs the projections waits for a job of the writer that has them, such as one that
+//! brings a long session back, before it takes the lock of the hub, and a hook of the token of
+//! `api.json` needs none, so it does not wait behind such a job (`hub/turn.rs`).
+//!
 //! A call may hold the lock of the hub for seconds, as one that reads the store while the disk takes
 //! a sync. A hook of the form `http` has no spool, and its harness gives it up after a second, so it
 //! does not wait for that lock at the door. The socket judges a `POST` to the path of a hook with a
@@ -496,7 +500,7 @@ use super::home::{
 use super::hook_key::{self, Keys};
 use super::hub::{
     DoorOfHooks, Given, HOOK_MOST, Hub, Kept as JobKept, Looking, NotWritten, Parts, Rebuild,
-    Request, Served, StopDoor, Telemetering, Waiting, not_written,
+    Request, Served, StopDoor, Telemetering, Waiting, not_written, with_the_turn,
 };
 use super::ids;
 use super::keep::QUEUE_OF_JOBS;
@@ -1939,7 +1943,9 @@ impl Drain {
         let path = format!("/hooks/{}", hook.harness);
         #[cfg(test)]
         seam::hands(&self.home);
-        // The lock of the hub first, and then that of the flight (the order of `Drain`).
+        // The lock of the hub first, and then that of the flight (the order of `Drain`). The hub
+        // admits the token of the daemon and hands the hook to its writer, which needs no
+        // projections and so not the turn at them (`hub/turn.rs`).
         let mut hub = self.hub.lock().unwrap_or_else(PoisonError::into_inner);
         // A hand that waited for the lock of the hub while the daemon began to stop hands nothing:
         // the stop did not wait for it past its grace, and the store may have closed since, so
@@ -2037,11 +2043,7 @@ impl Drain {
     /// that wait for its file through `flying`.
     fn kept(&self, waiting: Waiting, flying: &mut Flying) -> io::Result<()> {
         let kept = waiting.kept_now();
-        let answer = self
-            .hub
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .answer_kept(kept);
+        let answer = with_the_turn(&self.hub, |_| true, |hub| hub.answer_kept(kept));
         let taken = taken(&answer);
         flying.tell([settles(&taken)]);
         taken
@@ -2851,7 +2853,7 @@ where
     S: Store + Send + 'static,
     S::Reader: Reader + Send + Sync,
 {
-    if let Some(Some(writing)) = on_the_hub(hub, |hub| hub.write_late()).await {
+    if let Some(Some(writing)) = on_the_hub_alone(hub, |hub| hub.write_late()).await {
         let _ = tokio::task::spawn_blocking(move || writing.run()).await;
     }
 }
@@ -2865,7 +2867,7 @@ where
     S: Store + Send + 'static,
     S::Reader: Reader + Send + Sync,
 {
-    if let Some(forgetting) = on_the_hub(hub, Hub::forget_takes).await {
+    if let Some(forgetting) = on_the_hub_alone(hub, Hub::forget_takes).await {
         let _ = tokio::task::spawn_blocking(move || forgetting.run()).await;
     }
 }
@@ -3308,7 +3310,8 @@ impl Owned {
 /// Runs `call` on the hub under its one lock, on a thread of the runtime that may block, so that a
 /// long call of the hub, or a wait for its lock, holds no thread that serves connections (the
 /// module doc, The serving). A call that panicked is `None`, and the panic is said as every panic
-/// is.
+/// is. The call may take the projections: it waits for a job of the writer that has them before it
+/// takes the hub (`hub/turn.rs`).
 async fn on_the_hub<S, T>(
     hub: &Arc<Mutex<Hub<S>>>,
     call: impl FnOnce(&mut Hub<S>) -> T + Send + 'static,
@@ -3317,12 +3320,36 @@ where
     S: Store + Send + 'static,
     T: Send + 'static,
 {
+    on_the_hub_where(hub, |_| true, call).await
+}
+
+/// [`on_the_hub`] for a call that takes the projections only where `needs` says so, and otherwise
+/// waits for no job that has them.
+async fn on_the_hub_where<S, T>(
+    hub: &Arc<Mutex<Hub<S>>>,
+    needs: impl FnOnce(&Hub<S>) -> bool + Send + 'static,
+    call: impl FnOnce(&mut Hub<S>) -> T + Send + 'static,
+) -> Option<T>
+where
+    S: Store + Send + 'static,
+    T: Send + 'static,
+{
     let hub = Arc::clone(hub);
-    tokio::task::spawn_blocking(move || {
-        call(&mut hub.lock().unwrap_or_else(PoisonError::into_inner))
-    })
-    .await
-    .ok()
+    tokio::task::spawn_blocking(move || with_the_turn(&hub, needs, call))
+        .await
+        .ok()
+}
+
+/// [`on_the_hub`] for a call that needs no projections.
+async fn on_the_hub_alone<S, T>(
+    hub: &Arc<Mutex<Hub<S>>>,
+    call: impl FnOnce(&mut Hub<S>) -> T + Send + 'static,
+) -> Option<T>
+where
+    S: Store + Send + 'static,
+    T: Send + 'static,
+{
+    on_the_hub_where(hub, |_| false, call).await
 }
 
 /// The most bytes of a body that the daemon reads on the path of `own`, `None` for a route of the
@@ -3382,10 +3409,9 @@ where
 {
     let hub = Arc::clone(hub);
     tokio::task::spawn_blocking(move || {
-        let lock = || hub.lock().unwrap_or_else(PoisonError::into_inner);
-        let reader = lock().reader_apart();
+        let reader = with_the_turn(&hub, |_| false, |hub| hub.reader_apart());
         listing.answer(reader.as_ref(), &|judge| {
-            lock().with_views(|views| judge(views));
+            with_the_turn(&hub, |_| true, |hub| hub.with_views(|views| judge(views)));
         })
     })
     .await
@@ -3415,7 +3441,7 @@ where
     S: Store + Send + 'static,
     S::Reader: Reader + Send + Sync,
 {
-    let now = on_the_hub(hub, |hub| hub.now()).await;
+    let now = on_the_hub_alone(hub, |hub| hub.now()).await;
     let mut within = Deadline::after(now.map_or(end.budget, |now| end.left(now)));
     let before = Arc::clone(before);
     match tokio::task::spawn_blocking(move || {
@@ -3465,7 +3491,7 @@ where
     let synced = async {
         let (done, synced) = tokio::sync::oneshot::channel();
         // Where the call panicked, it dropped the sender, which ends the wait.
-        on_the_hub(hub, move |hub| {
+        on_the_hub_alone(hub, move |hub| {
             hub.once_synced(Box::new(move || {
                 let _ = done.send(());
             }));
@@ -3548,7 +3574,7 @@ where
     S::Reader: Reader + Send + Sync,
 {
     let (flight, clock, ending) =
-        on_the_hub(&hub, |hub| (hub.flight(), hub.clock(), hub.ending())).await?;
+        on_the_hub_alone(&hub, |hub| (hub.flight(), hub.clock(), hub.ending())).await?;
     let stops = move || ending.ended();
     let telemetering = Arc::new(telemetering);
     let splitting = Arc::clone(&telemetering);
@@ -3561,7 +3587,7 @@ where
     for (n, part) in parts.into_iter().enumerate() {
         flight.give_way(clock.as_ref(), &mut most, &stops).await;
         let taking = Arc::clone(&telemetering);
-        let waiting = match on_the_hub(&hub, move |hub| {
+        let waiting = match on_the_hub_alone(&hub, move |hub| {
             hub.telemetry_part(&taking, part, n + 1 == count)
         })
         .await?
@@ -3626,7 +3652,15 @@ where
         );
         let (handing, budget) = (ahead.take(), within.take());
         let ruled = ruled.clone();
-        let served = on_the_hub(&hub, move |hub| {
+        let asking = Arc::clone(&owned);
+        let needs = move |hub: &Hub<S>| {
+            hub.needs_projections(&Asked {
+                method: &asking.method,
+                path: &asking.path,
+                headers: &asking.headers(),
+            })
+        };
+        let served = on_the_hub_where(&hub, needs, move |hub| {
             let headers = owned.headers();
             let request = Request {
                 method: &owned.method,
@@ -3920,8 +3954,17 @@ where
         let parts = (head.headers, body);
         return hook_of_the_key(hub, (door, &stop.places), pace, (owned, ruled), parts).await;
     }
-    let asked = Arc::clone(&owned);
-    let door = on_the_hub(hub, move |hub| {
+    let (asked, asking) = (Arc::clone(&owned), Arc::clone(&owned));
+    // The door asks for the projections only for a hook with the previous key of the hooks.
+    let needs = move |hub: &Hub<S>| {
+        matches!(Own::of(&asking.path), Some(Own::Hook { .. }))
+            && hub.needs_projections(&Asked {
+                method: &asking.method,
+                path: &asking.path,
+                headers: &asking.headers(),
+            })
+    };
+    let door = on_the_hub_where(hub, needs, move |hub| {
         let headers = asked.headers();
         let asked = Asked {
             method: &asked.method,
@@ -4151,7 +4194,7 @@ where
         let hub = Arc::clone(hub);
         let step = tokio::spawn(async move {
             let _turn = turn;
-            let handed = on_the_hub(&hub, move |hub| hub.read_on(reading)).await;
+            let handed = on_the_hub_alone(&hub, move |hub| hub.read_on(reading)).await;
             match handed.unwrap_or(Err(NotWritten::Lost)) {
                 Ok(waiting) => waiting.kept().await.read(),
                 Err(not) => Err(not),
