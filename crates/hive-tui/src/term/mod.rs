@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use hive_core::clock::Clock;
 use hive_core::time::Timestamp;
-use ratatui::backend::CrosstermBackend;
+use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::{cursor, execute, terminal};
 
@@ -38,6 +38,8 @@ use crate::cockpit::Input;
 use crate::draw::colour::Depth;
 use crate::draw::{Drawn, Screen, Shown};
 use crate::view::keys::Key;
+
+pub mod whole;
 
 /// The start of the sequences that enter and leave the alternate screen: `h` enters, `l` leaves.
 pub const ALTERNATE: &[u8] = b"\x1b[?1049";
@@ -221,10 +223,12 @@ pub fn read(clock: &dyn Clock) -> io::Result<Option<Input>> {
 
 /// The terminal of the process, drawn through ratatui on crossterm: each frame writes only the
 /// cells that changed since the last. A new size is taken at the next frame, which is then drawn
-/// whole.
-pub struct Terminal {
-    inner: ratatui::Terminal<CrosstermBackend<Stdout>>,
+/// whole. A row with letters that terminals draw in different widths is written whole wherever it
+/// changed ([`whole`]).
+pub struct Terminal<B: Backend = CrosstermBackend<Stdout>> {
+    inner: ratatui::Terminal<B>,
     depth: Depth,
+    whole: whole::Whole,
 }
 
 impl Terminal {
@@ -233,21 +237,30 @@ impl Terminal {
         Ok(Self {
             inner: ratatui::Terminal::new(CrosstermBackend::new(io::stdout()))?,
             depth,
+            whole: whole::Whole::default(),
         })
     }
 }
 
-impl Screen for Terminal {
+impl<B: Backend<Error = io::Error>> Screen for Terminal<B> {
     fn size(&mut self) -> io::Result<(u16, u16)> {
         let size = self.inner.size()?;
         Ok((size.width, size.height))
     }
 
     fn draw(&mut self, shown: &Shown<'_>) -> io::Result<Drawn> {
-        let depth = self.depth;
-        let mut drawn = Drawn::default();
-        self.inner
-            .draw(|frame| drawn = crate::draw::frame_in(frame, shown, depth))?;
+        let (mut drawn, mut rows) = (Drawn::default(), Vec::new());
+        self.inner.draw(|frame| {
+            drawn = crate::draw::frame_in(frame, shown, self.depth);
+            rows = self.whole.take(frame.buffer_mut());
+        })?;
+        if !rows.is_empty() {
+            let backend = self.inner.backend_mut();
+            for (y, cells) in &rows {
+                whole::write(backend, *y, cells)?;
+            }
+            backend.flush()?;
+        }
         Ok(drawn)
     }
 }

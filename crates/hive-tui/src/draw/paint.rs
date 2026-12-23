@@ -1,9 +1,13 @@
 //! The cells of a frame: a pen that writes text cut to its room, and the borders of the panels.
 
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellDiffOption};
 
 use super::colour::{Depth, Ink, style};
-use super::layout::{cut, width_of};
+use super::layout::{cut, most_width_of, width_of};
+
+/// The mark of the cells of a text that some terminal may draw wider than ratatui counts it. They go to
+/// the terminal in one go ([`crate::term::whole`]).
+pub const TOGETHER: CellDiffOption = CellDiffOption::AlwaysUpdate;
 
 /// A piece of a line, with its ink.
 pub type Piece = (String, Ink);
@@ -12,12 +16,18 @@ pub type Piece = (String, Ink);
 pub struct Pen<'b> {
     buffer: &'b mut Buffer,
     depth: Depth,
+    /// Whether some cell of the buffer is marked as one of a text that is written in one go.
+    marked: bool,
 }
 
 impl<'b> Pen<'b> {
     /// A pen on this buffer, at this depth of colour.
     pub fn new(buffer: &'b mut Buffer, depth: Depth) -> Self {
-        Self { buffer, depth }
+        Self {
+            buffer,
+            depth,
+            marked: false,
+        }
     }
 
     /// The columns of the buffer.
@@ -25,7 +35,8 @@ impl<'b> Pen<'b> {
         self.buffer.area.width
     }
 
-    /// Writes `text` at `(x, y)` in `ink`, cut to `room` columns, and gives the column after it.
+    /// Writes `text` at `(x, y)` in `ink`, cut to `room` columns, and gives the column after it. Where some
+    /// terminal may draw it wider, its cells are marked ([`TOGETHER`]).
     pub fn text(&mut self, x: u16, y: u16, room: u16, text: &str, ink: Ink) -> u16 {
         if room == 0 || y >= self.buffer.area.height || x >= self.buffer.area.width {
             return x;
@@ -34,6 +45,18 @@ impl<'b> Pen<'b> {
         let (end, _) =
             self.buffer
                 .set_stringn(x, y, &text, usize::from(room), style(ink, self.depth));
+        let together = most_width_of(&text) != width_of(&text);
+        if together || self.marked {
+            self.marked = true;
+            let mark = if together {
+                TOGETHER
+            } else {
+                CellDiffOption::None
+            };
+            for at in x..end {
+                self.buffer[(at, y)].set_diff_option(mark);
+            }
+        }
         end
     }
 
@@ -81,7 +104,11 @@ impl<'b> Pen<'b> {
         if let Some(title) = title {
             // The title stands strong between blanks, after one dash.
             let room = inner.saturating_sub(1);
-            self.text(x + 2, y, room, &format!(" {title} "), Ink::Strong);
+            let end = self.text(x + 2, y, room, &format!(" {title} "), Ink::Strong);
+            // No dash stands where a terminal may draw the end of the title.
+            let more = most_width_of(&title) - width_of(&title);
+            let room = (x + width - 1).saturating_sub(end).min(more);
+            self.text(end, y, room, &" ".repeat(usize::from(room)), Ink::Text);
         }
         self.text(x + width - 1, y, 1, "+", Ink::Dim);
     }
