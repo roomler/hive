@@ -5241,6 +5241,47 @@ mod tests {
         }
     }
 
+    /// A listed folder that is away ends the holds under it and no other. A folder that is held for
+    /// longer than a minute while another listed folder is away at each look is refused and marked, a
+    /// listed one as one under it.
+    #[cfg(windows)]
+    #[test]
+    fn a_listed_folder_that_is_away_ends_no_hold_of_another_one() {
+        for which in ["listed", "under"] {
+            let mut world = World::new(&format!("import-held-away-{which}"), &[]);
+            let under = world.projects.join("p-one");
+            let session = under.join(SESSION);
+            begun(&session);
+            for path in [&world.projects, &under] {
+                granted_to(path, "");
+            }
+            let away = world.home.folder().join("away");
+            assert!(folders::add(world.home.folder(), "claude-code", &away).unwrap());
+            let (parts, _, said) = world.tick();
+            assert_eq!(parts, 1, "{which}: {said:?}");
+            let folder = if which == "listed" {
+                world.projects.clone()
+            } else {
+                under
+            };
+            let held = shut(&folder);
+            append(&session, &n(&session, 2));
+            assert_eq!(world.tick(), (0, 0, vec![folder_waits(&folder)]), "{which}");
+            world.pass(40_000);
+            assert_eq!(world.tick(), (0, 0, Vec::new()), "{which}");
+            world.pass(40_000);
+            let (parts, back, said) = world.tick();
+            assert_eq!((parts, back, said.len()), (0, 0, 1), "{which}: {said:?}");
+            assert!(said[0].contains("for longer than a minute"), "{said:?}");
+            drop(held);
+            let (parts, back, said) = world.tick();
+            assert_eq!((parts, back), (0, 1), "{which}: {said:?}");
+            append(&session, &n(&session, 3));
+            assert_eq!(world.tick().0, 1, "{which}");
+            assert_eq!(world.lines(), lines_of(&session, &[1, 3]), "{which}");
+        }
+    }
+
     /// What lies under a held folder is judged anew once it opens, before a byte of it is read: a
     /// transcript or a folder that another account may write by a right that it got during the hold,
     /// and holds still, is refused, and what was written to it is never read.
