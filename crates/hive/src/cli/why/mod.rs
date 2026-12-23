@@ -29,11 +29,14 @@
 //! a budget lowered the tier, and then the row above it holds the tier that its source gave. A rule
 //! is named with the project whose routes declare it, since a pin of a parent holds in its children.
 //!
-//! It says what the record says. The first version of `placement.decided` names no account that was
-//! passed over before the chosen one, and not whether the tier was lowered by what was spent, by
-//! money that is held for other work, or for a price that is missing. So where an order gave the
-//! account, a line below it says that an account passed over is not recorded, and the row of the
-//! budget says no more than that the budget lowered the tier.
+//! It says what the record says. A decision that was held to limits says them, so below the row of the
+//! budget stand the place, the cap, the spend and what was held of each budget that lowered the tier,
+//! below the model the budget that lost the warm cache of the session before, and below the account each
+//! one that was passed over, with why, and whether the lists of the project could be asked. A budget that
+//! nobody could weigh has a row of its own. A decision without limits, as the first version of
+//! `placement.decided` is, names none of it: where an order gave its account, a line below it says that an
+//! account passed over is not recorded, and its row of the budget says no more than that the budget
+//! lowered the tier.
 //!
 //! Below what was decided stands what runs, as the record of the session holds it, so that a choice
 //! which was only reported shows beside what ran. Where that record was observed, a row ends with
@@ -54,10 +57,12 @@
 
 use hive_api::contract::resource::Resource;
 use hive_api::contract::views::{
-    AccountPage, AccountView, NodePage, One, PlacementPage, PlacementView, ProjectPage,
+    AccountPage, AccountView, CostSum, NodePage, One, PlacementPage, PlacementView, ProjectPage,
     ProjectView, RunTree, SessionView,
 };
-use hive_core::event::placement::{Decided, Level};
+use hive_core::cost::{Count, Money};
+use hive_core::event::budget::{BoundPlace, BudgetBound, LeftOut, LeftOutWhy};
+use hive_core::event::placement::{Decided, DecidedLimits, Level, ListsAsked, Unweighed};
 use hive_core::id::{AccountFingerprint, NodeId, ProjectId, RunId, SessionId};
 use hive_core::name::RuleName;
 use hive_core::placement::{
@@ -238,13 +243,28 @@ impl Read {
     fn rule(&self, rule: &RuleName, project: Option<ProjectId>) -> String {
         let of = match project {
             None => "the installation".to_owned(),
-            Some(project) => self
-                .projects
-                .iter()
-                .find(|view| view.project.id == project)
-                .map_or_else(|| short(project), |view| printable(&view.path).into_owned()),
+            Some(project) => self.project(project),
         };
         format!("rule {} of {of}", rule.as_str())
+    }
+
+    /// The path of a project, else the start of its id.
+    fn project(&self, project: ProjectId) -> String {
+        self.projects
+            .iter()
+            .find(|view| view.project.id == project)
+            .map_or_else(|| short(project), |view| printable(&view.path).into_owned())
+    }
+
+    /// The place of a budget: a run, or the day of a project or of an account.
+    fn place(&self, place: &BoundPlace) -> String {
+        match place {
+            BoundPlace::Run { run } => format!("the run {}", self.names.run_path(*run)),
+            BoundPlace::Project { project } => format!("the day of {}", self.project(*project)),
+            BoundPlace::Account { account } => {
+                format!("the day of {}", self.account(Some(account)))
+            }
+        }
     }
 
     /// The name of an account in the person's list, else the start of its fingerprint or its id.
@@ -300,7 +320,8 @@ const FOUND: &str = "as the session was found";
 const DEFAULT: &str = "the default of the routes";
 /// The words of a choice of the person.
 const PERSON: &str = "the person";
-/// The line below an account that an order gave: the record names no account before it.
+/// The line below an account that an order gave where the decision has no limits: the record names no
+/// account before it.
 const PASSED_OVER: &str = "an account passed over is not recorded";
 /// The words of a record that the decision shown set: no report of the harness is in it.
 const SET: &str = "set by the decision, held against no report";
@@ -391,6 +412,102 @@ fn by_workspace(source: Option<&WorkspaceSource>) -> &'static str {
         Some(WorkspaceSource::Parent {}) => PARENT,
         Some(WorkspaceSource::Kept {}) => KEPT,
     }
+}
+
+/// The lines of what a decision was held to, each a row with words in its last column alone.
+fn below(lines: impl IntoIterator<Item = String>) -> impl Iterator<Item = [String; 3]> {
+    lines
+        .into_iter()
+        .map(|line| [String::new(), String::new(), line])
+}
+
+/// What a budget had spent of its cap when it bound the work, and what it held for other work.
+fn spent(bound: &BudgetBound) -> String {
+    let money = |money: Money, unpriced: Count| figure::money(&CostSum { money, unpriced });
+    let held = match bound.held {
+        Money::ZERO => String::new(),
+        held => format!(", {} held", money(held, Count::ZERO)),
+    };
+    format!(
+        "{} of {} spent{held}",
+        money(bound.spent, bound.unpriced),
+        money(bound.cap, Count::ZERO)
+    )
+}
+
+/// The lines below the row of the budget: each budget that lowered the tier.
+fn lowered(limits: &DecidedLimits, read: &Read) -> Vec<String> {
+    let lines = |bound: &BudgetBound| [format!("by {}", read.place(&bound.place)), spent(bound)];
+    limits.lowered.iter().flat_map(lines).collect()
+}
+
+/// The lines below the model: the budget that lost the warm cache of the session before.
+fn lost(limits: &DecidedLimits, read: &Read) -> Vec<String> {
+    let lines = |bound: &BudgetBound| {
+        [
+            "without the cache of the session before".to_owned(),
+            format!("by {}", read.place(&bound.place)),
+            spent(bound),
+        ]
+    };
+    limits.lost.iter().flat_map(lines).collect()
+}
+
+/// An account that was passed over, with why. A window that was used up says how long after the
+/// decision at `at` it reset.
+fn passed_over(left: &LeftOut, read: &Read, at: Timestamp) -> Vec<String> {
+    let of = match &left.account {
+        Some(account) => read.account(Some(account)),
+        None => "the former account".to_owned(),
+    };
+    match &left.why {
+        LeftOutWhy::NotAllowed {} => vec![format!("passed over {of}: not allowed here")],
+        LeftOutWhy::UsedUp { resets } => {
+            let until = resets
+                .and_then(|resets| figure::countdown(at, resets))
+                .map_or_else(String::new, |left| format!(" for {left} more"));
+            vec![format!("passed over {of}: used up{until}")]
+        }
+        LeftOutWhy::Budget { bound } => {
+            let its = matches!(&bound.place, BoundPlace::Account { account } if left.account.as_ref() == Some(account));
+            let by = if its {
+                "its budget".to_owned()
+            } else {
+                read.place(&bound.place)
+            };
+            // The place on a line of its own, since the path of a project may be long.
+            vec![
+                format!("passed over {of}"),
+                format!("by {by}"),
+                spent(bound),
+            ]
+        }
+    }
+}
+
+/// The lines below the account: each one that was passed over, and whether the lists of the project
+/// could be asked for the chosen one.
+fn accounts(limits: &DecidedLimits, read: &Read, at: Timestamp) -> Vec<String> {
+    let asked = match limits.accounts {
+        ListsAsked::Asked => None,
+        ListsAsked::Unknown => Some("not known whether the project allows it"),
+        ListsAsked::Unread => Some("a project file did not read: no list asked"),
+    };
+    limits
+        .left_out
+        .iter()
+        .flat_map(|left| passed_over(left, read, at))
+        .chain(asked.map(str::to_owned))
+        .collect()
+}
+
+/// The row of a budget that nobody could weigh.
+fn unweighed(one: &Unweighed) -> [String; 3] {
+    let of = match one {
+        Unweighed::Account => "one of the account, which is not known",
+        Unweighed::Runs => "one of a run above, which is not known",
+    };
+    ["budget".to_owned(), "not weighed".to_owned(), of.to_owned()]
 }
 
 /// The word of a level, and what it made of the choice.
@@ -520,6 +637,7 @@ fn runs_with(view: &PlacementView, read: &Read, host: &Host) -> Vec<[String; 3]>
 fn rows(view: &PlacementView, read: &Read, host: &Host) -> Vec<[String; 3]> {
     let chosen = &view.decided.placement;
     let reason = &chosen.reason;
+    let limits = view.decided.limits.as_deref();
     let mut rows = vec![
         [
             "harness".to_owned(),
@@ -539,24 +657,32 @@ fn rows(view: &PlacementView, read: &Read, host: &Host) -> Vec<[String; 3]> {
             format!("lowered the tier from {}", tier(from)),
         ]);
     }
-    rows.extend([
-        [
-            "model".to_owned(),
-            dial(&chosen.model, chosen.effort.as_ref()),
-            by_model(reason).to_owned(),
-        ],
-        [
-            "account".to_owned(),
-            read.account(chosen.account.as_ref()),
-            by_account(reason, chosen.account.is_some()).to_owned(),
-        ],
+    rows.extend(below(limits.map_or_else(Vec::new, |of| lowered(of, read))));
+    rows.extend(
+        limits
+            .iter()
+            .flat_map(|of| of.unweighed.iter().map(unweighed)),
+    );
+    rows.push([
+        "model".to_owned(),
+        dial(&chosen.model, chosen.effort.as_ref()),
+        by_model(reason).to_owned(),
     ]);
-    if matches!(
+    rows.extend(below(limits.map_or_else(Vec::new, |of| lost(of, read))));
+    rows.push([
+        "account".to_owned(),
+        read.account(chosen.account.as_ref()),
+        by_account(reason, chosen.account.is_some()).to_owned(),
+    ]);
+    let ordered = matches!(
         reason.account,
         Some(AccountSource::Priority {} | AccountSource::MostHeadroom {})
-    ) {
-        rows.push([String::new(), String::new(), PASSED_OVER.to_owned()]);
-    }
+    );
+    rows.extend(below(match limits {
+        Some(of) => accounts(of, read, view.at),
+        None if ordered => vec![PASSED_OVER.to_owned()],
+        None => Vec::new(),
+    }));
     rows.extend([
         [
             "node".to_owned(),
@@ -1124,6 +1250,163 @@ mod tests {
             running(&output, "runs with"),
             [["runs with", "-", "the session has not started"]]
         );
+    }
+
+    /// A budget at `place` that bound work, with this spend and hold in micro-dollars.
+    fn bound(place: &Value, spent: u64, unpriced: u64, held: u64) -> Value {
+        let day = json!({"from": "2030-01-07T00:00:00.000Z", "until": "2030-01-08T00:00:00.000Z"});
+        json!({
+            "place": place,
+            "day": if place["kind"] == "run" { Value::Null } else { day },
+            "cap": 100_000_000,
+            "unit": "money",
+            "spent": spent,
+            "unpriced": unpriced,
+            "held": held,
+            "pin": null,
+            "cure": "cap",
+        })
+    }
+
+    /// The limits of a decision that nothing held.
+    fn free() -> Value {
+        json!({
+            "lowered": [],
+            "left_out": [],
+            "lost": null,
+            "accounts": "asked",
+            "unweighed": [],
+        })
+    }
+
+    /// What `hive why` prints from the row `from` to the one before `until`, each line as its cells, of
+    /// a decision at the tier `standard` that was held to `limits`.
+    fn within(limits: &Value, from: &str, until: &str) -> Vec<Vec<String>> {
+        let mut reason = by_rule();
+        if limits["lowered"] != json!([]) {
+            reason["downgraded_from"] = json!("deep");
+        }
+        let mut decision = decision(COORDINATOR, "enforce", "standard", &reason, &Value::Null);
+        decision["decided"]["limits"] = limits.clone();
+        let output = why(&daemon(json!([decision])));
+        output
+            .lines()
+            .skip_while(|line| line.split_whitespace().next() != Some(from))
+            .take_while(|line| line.split_whitespace().next() != Some(until))
+            .map(|line| {
+                let cells = line.trim().split("  ").map(str::trim);
+                cells
+                    .filter(|cell| !cell.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_budget_that_lowered_the_tier_has_its_place_its_spend_and_what_it_held() {
+        let project = json!({"kind": "project", "project": fake::id::<ProjectId>(901)});
+        let run = json!({"kind": "run", "run": fake::id::<RunId>(1)});
+        let mut limits = free();
+        limits["lowered"] = json!([
+            bound(&project, 92_100_000, 0, 0),
+            bound(&run, 60_000_000, 2, 5_000_000),
+        ]);
+        assert_eq!(
+            within(&limits, "budget", "model"),
+            [
+                vec!["budget", "standard", "lowered the tier from deep"],
+                vec!["by the day of clients/web"],
+                vec!["$92.10 of $100.00 spent"],
+                vec!["by the run hive/ep-7"],
+                vec!["$60.00 +2 unpriced of $100.00 spent, $5.00 held"],
+            ]
+        );
+        // A decision that no budget lowered has no row of one.
+        assert_eq!(
+            within(&free(), "budget", "never"),
+            Vec::<Vec<String>>::new()
+        );
+    }
+
+    #[test]
+    fn a_budget_that_nobody_could_weigh_has_a_row_of_its_own() {
+        let mut limits = free();
+        limits["unweighed"] = json!(["account", "runs"]);
+        assert_eq!(
+            within(&limits, "budget", "model"),
+            [
+                [
+                    "budget",
+                    "not weighed",
+                    "one of the account, which is not known"
+                ],
+                [
+                    "budget",
+                    "not weighed",
+                    "one of a run above, which is not known"
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn the_budget_that_lost_the_warm_cache_stands_below_the_model() {
+        let mut limits = free();
+        let account = json!({"kind": "account", "account": listed(910)});
+        limits["lost"] = bound(&account, 99_000_000, 0, 0);
+        assert_eq!(
+            within(&limits, "model", "account"),
+            [
+                vec!["model", "sonnet-5.5, high", "the model set for this tier"],
+                vec!["without the cache of the session before"],
+                vec!["by the day of personal"],
+                vec!["$99.00 of $100.00 spent"],
+            ]
+        );
+    }
+
+    #[test]
+    fn each_account_that_was_passed_over_stands_below_the_chosen_one_with_why() {
+        let project = json!({"kind": "project", "project": fake::id::<ProjectId>(901)});
+        let own = json!({"kind": "account", "account": listed(911)});
+        let mut limits = free();
+        limits["left_out"] = json!([
+            {"account": listed(911), "why": {"kind": "not_allowed"}},
+            {"account": listed(911), "why": {"kind": "used_up", "resets": "2030-01-07T09:23:00.000Z"}},
+            {"account": listed(911), "why": {"kind": "used_up", "resets": null}},
+            {"account": listed(911), "why": {"kind": "budget", "bound": bound(&own, 100_000_000, 0, 0)}},
+            {"account": null, "why": {"kind": "budget", "bound": bound(&project, 98_000_000, 0, 0)}},
+        ]);
+        let head = vec!["account", "personal", "the person's order"];
+        assert_eq!(
+            within(&limits, "account", "node"),
+            [
+                head.iter().map(|cell| (*cell).to_owned()).collect(),
+                vec!["passed over work: not allowed here".to_owned()],
+                vec!["passed over work: used up for 2h10m more".to_owned()],
+                vec!["passed over work: used up".to_owned()],
+                vec!["passed over work".to_owned()],
+                vec!["by its budget".to_owned()],
+                vec!["$100.00 of $100.00 spent".to_owned()],
+                vec!["passed over the former account".to_owned()],
+                vec!["by the day of clients/web".to_owned()],
+                vec!["$98.00 of $100.00 spent".to_owned()],
+            ]
+        );
+        // The record names every account that was passed over, so where it names none there was none.
+        assert_eq!(within(&free(), "account", "node"), vec![head.clone()]);
+        for (asked, words) in [
+            ("unknown", "not known whether the project allows it"),
+            ("unread", "a project file did not read: no list asked"),
+        ] {
+            let mut limits = free();
+            limits["accounts"] = json!(asked);
+            assert_eq!(
+                within(&limits, "account", "node"),
+                [head.clone(), vec![words]]
+            );
+        }
     }
 
     #[test]
