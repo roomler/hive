@@ -115,6 +115,14 @@ pub trait Serve: Send + Sync {
     /// The resources whose routes it answers.
     fn resources(&self) -> &'static [Resource];
 
+    /// Whether it answers where the installation's setting steer is as `steer` says. Where it does
+    /// not, its routes answer `501 not_built` and `GET /v1/installation` names none of its
+    /// resources, as those of a resource that no `Serve` names.
+    fn stands(&self, steer: bool) -> bool {
+        let _ = steer;
+        true
+    }
+
     /// The answer to a request that passed the door to a route of one of its resources, given
     /// the state of the daemon and the actor of the request: an answer whole, a command, or work
     /// that runs once the lock of the hub is free (`served.rs`). It is called under that lock, so it
@@ -146,6 +154,7 @@ pub fn serves() -> Vec<Box<dyn Serve>> {
     vec![
         Box::new(crate::vault::serve::SecretsServe),
         Box::new(crate::transcript::serve::TranscriptServe),
+        Box::new(super::inbox::serve::InboxServe),
     ]
 }
 

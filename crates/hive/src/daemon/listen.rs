@@ -496,7 +496,7 @@ use super::home::{
 use super::hook_key::{self, Keys};
 use super::hub::{
     DoorOfHooks, Given, HOOK_MOST, Hub, Kept as JobKept, Looking, NotWritten, Parts, Rebuild,
-    Request, Served, StopDoor, Telemetering, Waiting,
+    Request, Served, StopDoor, Telemetering, Waiting, not_written,
 };
 use super::ids;
 use super::keep::QUEUE_OF_JOBS;
@@ -508,7 +508,7 @@ use super::parts::{self, Part, Stands, With};
 use super::paths::Own;
 use super::readings;
 use super::ruled::Since;
-use super::served::{Beside, Flight, Through, Write};
+use super::served::{Aside, Beside, Flight, Reading, Through, Write};
 use super::sources::{Deadline, created, pause, proof_bytes, token_bytes};
 use super::spool::{self, Cut, Drained, SPOOL, Spooled, UNREAD};
 use super::stamp::{SEED_BYTES, STAMP, Stamp};
@@ -1986,6 +1986,7 @@ impl Drain {
             | Served::Stream(_)
             | Served::List(_)
             | Served::Aside(..)
+            | Served::Reading(..)
             | Served::Telemetry(_) => Err(io::Error::other(
                 "the hub answered a hook with neither a job nor an answer",
             )),
@@ -2014,6 +2015,7 @@ impl Drain {
                 | Served::Stream(_)
                 | Served::List(_)
                 | Served::Aside(..)
+                | Served::Reading(..)
                 | Served::Telemetry(_) => server::refuse(ErrorCode::Internal),
             },
             // A queue of the keeper with no room for the hook: the batch handed before makes room.
@@ -2309,6 +2311,7 @@ impl Ahead {
                 | Served::Stream(_)
                 | Served::List(_)
                 | Served::Aside(..)
+                | Served::Reading(..)
                 | Served::Telemetry(_) => Became::Answered(server::refuse(ErrorCode::Internal)),
             });
         }
@@ -4046,19 +4049,15 @@ where
             // The work of a served resource runs with no lock held, and a stream that it gives takes
             // a place of its own, or is busy (`live.rs`, Beside the lock).
             Served::Aside(aside, room) => match room.run(aside).await {
-                Ran::Gave(Beside::Whole(answer)) => response(answer, closes),
                 Ran::Gave(Beside::Stream(frames)) => match room.view(frames) {
                     Some(relay) => return live::response(relay),
                     None => response(server::refuse(ErrorCode::Busy), closes),
                 },
-                Ran::Busy => {
-                    let says =
-                        "The daemon takes no more work of this kind now. Ask again in a moment.";
-                    let problem = Problem::new(ErrorCode::Busy, says);
-                    response(server::problem(&problem, &[]), closes)
-                }
-                Ran::Panicked => response(server::refuse(ErrorCode::Internal), true),
+                ran => beside(ran, closes),
             },
+            Served::Reading(reading, room) => {
+                beside(read_in_steps(hub, reading, &room).await, closes)
+            }
             Served::Stream(stream) => {
                 // A stream takes a place of its own, or is busy, and then a reader of its own
                 // (the module doc of `live.rs`). It is no whole answer, and its connection does
@@ -4111,6 +4110,63 @@ where
     // doc, The serving).
     pace.idle_after(answering);
     answered
+}
+
+/// The answer to a request whose work beside the lock gives no stream.
+fn beside(ran: Ran, closes: bool) -> Response {
+    match ran {
+        Ran::Gave(Beside::Whole(answer)) => response(answer, closes),
+        Ran::Busy => {
+            let says = "The daemon takes no more work of this kind now. Ask again in a moment.";
+            let problem = Problem::new(ErrorCode::Busy, says);
+            response(server::problem(&problem, &[]), closes)
+        }
+        Ran::Gave(Beside::Stream(_)) | Ran::Panicked => {
+            response(server::refuse(ErrorCode::Internal), true)
+        }
+    }
+}
+
+/// Has the writer of the store read the bodies that `reading` needs, step by step, each waited for
+/// outside the lock of the hub (`served.rs`, A read of bodies), and then makes the answer: what became
+/// of it, or the answer of a read of which a step was not taken. It holds one place in `room` from
+/// before its first step on, and takes a turn there for each. Dropped between two steps, it hands no
+/// further one, and dropped in a step it keeps the turn until the writer is done with that one.
+async fn read_in_steps<S>(
+    hub: &Arc<Mutex<Hub<S>>>,
+    mut reading: Box<dyn Reading>,
+    room: &live::Room,
+) -> Ran
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync,
+{
+    let Some(place) = room.work_place() else {
+        return Ran::Busy;
+    };
+    loop {
+        let Some(turn) = room.turn().await else {
+            return Ran::Busy;
+        };
+        let hub = Arc::clone(hub);
+        let step = tokio::spawn(async move {
+            let _turn = turn;
+            let handed = on_the_hub(&hub, move |hub| hub.read_on(reading)).await;
+            match handed.unwrap_or(Err(NotWritten::Lost)) {
+                Ok(waiting) => waiting.kept().await.read(),
+                Err(not) => Err(not),
+            }
+        });
+        let more;
+        (reading, more) = match step.await.unwrap_or(Err(NotWritten::Lost)) {
+            Ok(read) => read,
+            Err(not) => return Ran::Gave(Beside::Whole(not_written(&not))),
+        };
+        if !more {
+            let answer = Aside::new(move || Beside::Whole(reading.answer()));
+            return room.run_in(place, answer).await;
+        }
+    }
 }
 
 /// The answer to a hook that passed the door of the hooks of the key (the module doc, The serving).
@@ -6050,7 +6106,12 @@ mod tests {
                 consequences: Vec::new(),
             },
         };
-        let standing = Arc::new(crate::daemon::inbox::InForce::new(vec![asks], &[]));
+        let declared = hive_registry::kinds::inbox::DeclaredRule {
+            rule: asks,
+            file: "inbox.toml".to_owned(),
+            line: 1,
+        };
+        let standing = Arc::new(crate::daemon::inbox::InForce::new(vec![declared], &[]));
         runtime.block_on(take_defined(
             &hub,
             Defined {
@@ -12923,6 +12984,159 @@ mod tests {
         });
     }
 
+    /// A read of `wants` bodies, answered with how many it took as its status. It tells what is free in
+    /// the room as each step asks for a body, and as the answer is made.
+    struct Counting {
+        wants: u16,
+        took: u16,
+        room: live::Room,
+        steps: Arc<Mutex<Vec<(usize, usize)>>>,
+        answers: Arc<Mutex<Vec<(usize, usize)>>>,
+    }
+
+    impl Counting {
+        fn new(wants: u16, room: &live::Room) -> Self {
+            Self {
+                wants,
+                took: 0,
+                room: room.clone(),
+                steps: Arc::default(),
+                answers: Arc::default(),
+            }
+        }
+    }
+
+    impl Reading for Counting {
+        fn next(&mut self) -> Option<BodyRef> {
+            self.steps.lock().expect("the steps").push(self.room.free());
+            self.wants = self.wants.checked_sub(1)?;
+            let unknown = format!("sha256:{:064x}", self.wants);
+            Some(BodyRef::try_from(unknown).expect("a reference"))
+        }
+
+        fn took(&mut self, _: BodyRef, _: Option<Vec<u8>>) {
+            self.took += 1;
+        }
+
+        fn answer(self: Box<Self>) -> Answer {
+            let free = self.room.free();
+            self.answers.lock().expect("the answers").push(free);
+            Answer {
+                status: self.took,
+                headers: Vec::new(),
+                body: Vec::new(),
+            }
+        }
+    }
+
+    /// What `test` gives, with a hub whose writer reads and a room, on a clock that nothing holds up.
+    fn reads<T>(test: impl AsyncFnOnce(Arc<Mutex<Hub<MemoryStore>>>, live::Room) -> T) -> T {
+        let hub = crate::daemon::hub::inboxed::off_on_a_socket("41").hub;
+        let ending = live::Growth::new(None).ending();
+        let room = live::Room::new(ending, Diagnostics::new().0);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("a runtime of the test");
+        runtime.block_on(test(Arc::new(Mutex::new(hub)), room))
+    }
+
+    /// The status of an answer that a read gave.
+    fn status(ran: Ran) -> u16 {
+        let Ran::Gave(Beside::Whole(answer)) = ran else {
+            panic!("a read is answered whole");
+        };
+        answer.status
+    }
+
+    /// The socket has every body of a long read read before its answer is made, however many steps that
+    /// takes. The read holds one place among the requests with work from its first step to its answer,
+    /// and each step has the one turn, which nothing holds once the bodies are read.
+    #[test]
+    fn a_read_of_many_bodies_is_read_to_its_end_before_it_is_answered() {
+        reads(async |hub, room| {
+            let read = Counting::new(200, &room);
+            let (steps, answers) = (Arc::clone(&read.steps), Arc::clone(&read.answers));
+            let ran = read_in_steps(&hub, Box::new(read), &room).await;
+            assert_eq!(status(ran), 200, "one for each body");
+            let held = live::WORKS_MOST - 1;
+            let steps = steps.lock().expect("the steps");
+            assert!(steps.iter().all(|free| *free == (held, 0)), "{steps:?}");
+            assert_eq!(*answers.lock().expect("the answers"), [(held, 1)]);
+            assert_eq!(
+                room.free(),
+                (live::WORKS_MOST, 1),
+                "it gives back what it held"
+            );
+        });
+    }
+
+    /// A read hands no step while another one has the turn, and a read past the places of the requests
+    /// with work hands none at all. Each is busy, and gives back what it held.
+    #[test]
+    fn a_read_waits_for_its_turn_and_one_past_the_places_is_busy_at_once() {
+        reads(async |hub, room| {
+            let turn = room.turn().await.expect("the one turn");
+            let read = Counting::new(1, &room);
+            let steps = Arc::clone(&read.steps);
+            let ran = read_in_steps(&hub, Box::new(read), &room).await;
+            assert!(matches!(ran, Ran::Busy), "its turn did not come");
+            assert_eq!(room.free(), (live::WORKS_MOST, 0));
+            let read = Counting::new(1, &room);
+            let (ran, ()) = tokio::join!(read_in_steps(&hub, Box::new(read), &room), async move {
+                drop(turn)
+            });
+            assert_eq!(status(ran), 1, "its turn came");
+            let places: Vec<_> = (0..live::WORKS_MOST).map(|_| room.work_place()).collect();
+            assert!(places.iter().all(Option::is_some));
+            let read = Counting {
+                steps: Arc::clone(&steps),
+                ..Counting::new(1, &room)
+            };
+            let ran = read_in_steps(&hub, Box::new(read), &room).await;
+            assert!(
+                matches!(ran, Ran::Busy),
+                "every place is held, and the turn is free"
+            );
+            assert_eq!(*steps.lock().expect("the steps"), [], "no step was handed");
+        });
+    }
+
+    /// A client that goes while a step of its read is with the writer gives its place back at once, and the
+    /// turn once the writer is done. So clients that go again and again leave no row of steps before a hook.
+    #[test]
+    fn a_read_whose_client_goes_keeps_the_turn_until_its_step_is_done() {
+        /// A read of no body, whose one step says that it runs and then waits.
+        struct Holds(tokio::sync::mpsc::UnboundedSender<()>, mpsc::Receiver<()>);
+        impl Reading for Holds {
+            fn next(&mut self) -> Option<BodyRef> {
+                let _ = self.0.send(());
+                let _ = self.1.recv_timeout(WAIT);
+                None
+            }
+            fn took(&mut self, _: BodyRef, _: Option<Vec<u8>>) {}
+            fn answer(self: Box<Self>) -> Answer {
+                server::refuse(ErrorCode::Internal)
+            }
+        }
+        reads(async |hub, room| {
+            let (runs, mut running) = tokio::sync::mpsc::unbounded_channel();
+            let (release, released) = mpsc::channel();
+            tokio::select! {
+                _ = read_in_steps(&hub, Box::new(Holds(runs, released)), &room) => {
+                    panic!("the step waits")
+                }
+                began = running.recv() => began.expect("the step runs"),
+            }
+            assert_eq!(room.free(), (live::WORKS_MOST, 0), "the client went");
+            release.send(()).expect("the step still waits");
+            while room.free().1 == 0 {
+                tokio::task::yield_now().await;
+            }
+        });
+    }
+
     /// A question of the system that panics is one that the system did not answer, and what it was
     /// asked for is then refused as from a sender that nobody names (`inbox/sender.rs`).
     #[test]
@@ -12947,7 +13161,7 @@ mod tests {
     /// about by nothing.
     #[test]
     fn a_prompt_and_an_answer_are_refused_to_a_session_that_the_record_of_its_keeper_names() {
-        /// The answer to a command that passes: this hub serves neither the inbox nor a launch.
+        /// The answer to a command of a session that passes: this hub launches nothing.
         const PASSED: u16 = 501;
 
         let mine = std::process::id();
@@ -13045,10 +13259,20 @@ mod tests {
                         assert!(words.contains(says), "{what}, {case}: {words}");
                         assert!(words.contains(&what.to_lowercase()), "{case}: {words}");
                     } else {
-                        assert_eq!(status, PASSED, "{what}, {case}: {words}");
+                        let passed = if what == "The answer" { 202 } else { PASSED };
+                        assert_eq!(status, passed, "{what}, {case}: {words}");
                     }
                     let (status, words) = ask(&path, &page, body).await;
-                    assert_eq!(status, PASSED, "{what} of the page, {case}: {words}");
+                    let passed = match (what, says) {
+                        ("The answer", Some(_)) => 202,
+                        // The one with the token was taken before, and an item is answered once.
+                        ("The answer", None) => {
+                            assert!(words.contains("no longer waits"), "{case}: {words}");
+                            422
+                        }
+                        _ => PASSED,
+                    };
+                    assert_eq!(status, passed, "{what} of the page, {case}: {words}");
                 }
                 for command in ["interrupt", "stop"] {
                     let (status, words) = ask(&to(command), &token, &serde_json::json!({})).await;
@@ -13071,9 +13295,6 @@ mod tests {
     /// steering is off.
     #[test]
     fn a_command_of_the_inbox_and_a_page_are_refused_to_the_processes_of_a_session() {
-        /// The answer to a request of the inbox that passes: no daemon serves the inbox yet.
-        const PASSED: u16 = 501;
-
         let mine = std::process::id().to_string();
         // The process that the hooks of the session name, whether the system says that it is gone,
         // whether the session ended, whether the listener knows the ends of the connection, and what
@@ -13101,9 +13322,10 @@ mod tests {
                 true,
                 Some("does not know which process"),
             ),
-            // The session that asked is no more, so no process of it can answer.
+            // The session that asked is no more, so no process of it can answer. Its item went with
+            // it.
             (None, false, true, true, None),
-            // The end of a session that still runs takes nothing away.
+            // The end of a session that still runs takes nothing from the check.
             (
                 Some(mine.as_str()),
                 false,
@@ -13127,7 +13349,8 @@ mod tests {
             let (hubbed, item) =
                 crate::daemon::hub::inboxed::asked_on_a_socket(process, gone, ended);
             let case = format!("{process:?}, gone {gone}, ended {ended}, known {known}");
-            (case, hubbed, item, known, says)
+            // The end of the session withdraws its item, whatever process its hooks named.
+            (case, hubbed, item, known, says, ended)
         });
         let off = crate::daemon::hub::inboxed::off_on_a_socket(&mine);
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -13154,7 +13377,8 @@ mod tests {
                 ("/defer", serde_json::json!({ "until": until })),
                 ("/answer", serde_json::json!({ "choice": 0 })),
             ];
-            for (case, hubbed, item, known, says) in cases {
+            for (case, hubbed, item, known, says, went) in cases {
+                let passed = if went { 422 } else { 202 };
                 let (token, page) = (hubbed.token.clone(), hubbed.page.clone());
                 let hub = Arc::new(Mutex::new(hubbed.hub));
                 let mut sent = 0_u8;
@@ -13192,19 +13416,21 @@ mod tests {
                     }
                 };
                 let (status, listed) = ask("GET", "/v1/inbox", &token, Vec::new(), known).await;
-                assert_eq!(status, PASSED, "a read, {case}: {listed}");
+                assert_eq!(status, 200, "a read, {case}: {listed}");
                 for (command, body) in &commands {
                     let path = format!("/v1/inbox/{item}{command}");
                     let body = body.to_string().into_bytes();
                     let (status, words) = ask("POST", &path, &token, body.clone(), known).await;
                     let Some(says) = says else {
-                        assert_eq!(status, PASSED, "{command}, {case}: {words}");
+                        assert_eq!(status, passed, "{command}, {case}: {words}");
+                        assert_eq!(words.contains("was withdrawn"), went, "{case}: {words}");
                         continue;
                     };
                     assert_eq!(status, 422, "{command}, {case}: {words}");
                     assert!(words.contains(says), "{command}, {case}: {words}");
                     let (status, words) = ask("POST", &path, &page, body, known).await;
-                    assert_eq!(status, PASSED, "{command} of the page, {case}: {words}");
+                    assert_eq!(status, passed, "{command} of the page, {case}: {words}");
+                    assert_eq!(words.contains("was withdrawn"), went, "{case}: {words}");
                 }
                 // Whose it is comes before what it is about: a session is refused on an item that
                 // no view holds as well.
@@ -13216,7 +13442,7 @@ mod tests {
                 let (status, words) = ask("POST", &no_item, &token, body, known).await;
                 let of_a_session = says.is_some_and(|says| says.contains("a process of a session"));
                 let nobodys = says.is_some_and(|says| says.contains("names no process"));
-                let refused = if of_a_session || nobodys { 422 } else { PASSED };
+                let refused = if of_a_session || nobodys { 422 } else { 404 };
                 assert_eq!(status, refused, "no item, {case}: {words}");
                 // The way to a page is refused to a process of a session, and to nobody else.
                 let code = |words: &str| -> Vec<u8> {

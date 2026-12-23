@@ -164,7 +164,7 @@ impl Defined {
                 .into_iter()
                 .filter(|project| project.id != ids.unfiled),
         );
-        let standing = InForce::unconfirmed(inbox::in_force(snapshot), &projects);
+        let standing = InForce::unconfirmed(inbox::declared(snapshot), &projects);
         let list = prices::of(snapshot);
         let windows = list
             .as_ref()
@@ -959,7 +959,10 @@ mod tests {
             tree.iter().any(|project| project.parent == Some(clients)),
             "one project stands below the other"
         );
-        assert_eq!(*defined.standing, InForce::new(rules.to_vec(), tree));
+        let places = defined.standing.declared();
+        assert_eq!(*defined.standing, InForce::new(places.to_vec(), tree));
+        let lines: Vec<u32> = places.iter().map(|one| one.line).collect();
+        assert!(lines[0] < lines[1], "each at its line: {lines:?}");
     }
 
     /// The rules that are held back are said where each stands, and never by what they say: at the

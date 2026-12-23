@@ -221,6 +221,7 @@ use hive_core::id::{ExternalId, NodeId, ProjectId, SessionId, TurnId, WorkspaceI
 use hive_core::name::HarnessName;
 use hive_core::spine::{EndCause, Project, ProjectFields};
 use hive_core::time::{Duration, Timestamp};
+use hive_orch::inbox::facts::StoreFacts;
 use hive_orch::inbox::record::Inbox;
 use hive_orch::timers::book::Book;
 use hive_orch::timers::drive::{Answer as JobAnswer, Outside, Pending, Stopped};
@@ -229,8 +230,8 @@ use hive_router::shadow::ledger::Ledger as ShadowLedger;
 use hive_rules::contract::{Answer as RuleAnswer, Ask, Go};
 use hive_rules::list::asker::ASK_MOST;
 use hive_store::contract::{
-    Appended, NoSanitizer, Position, Projection, ReadError, Reader, Reads, Sanitizer, Scope, Stale,
-    Store, StoreError, Stored, catch_up,
+    Appended, Blobs, NoSanitizer, Position, Projection, ReadError, Reader, Reads, Sanitizer, Scope,
+    Stale, Store, StoreError, Stored, Writer, catch_up,
 };
 use hive_store::ingest::attribute::{Declarations, NoDeclarations};
 use hive_store::ingest::door::Open;
@@ -244,7 +245,7 @@ use hive_store::projections::limits::Limits;
 use hive_store::projections::tasks::Tasks;
 use hive_store::projections::time::Time;
 use hive_store::projections::tree::Tree;
-use hive_store::projections::tree::activity::Activity;
+use hive_store::projections::tree::activity::{Activity, Online};
 use hive_store::projections::tree::decisions::Decisions;
 use hive_store::sqlite::Durability;
 use hive_store::sqlite::SqliteReader;
@@ -260,6 +261,7 @@ use super::hook_key::{self, Ask as KeyAsk, Judged, Keys, NotGiven, gone_on};
 use super::inbox::held::Holds;
 use super::inbox::refused::{self, Settled};
 use super::inbox::sender::{self, Persons};
+use super::inbox::serve::Shown;
 use super::inbox::{self as items, InForce, Unwritten};
 use super::keep::{Busy, Keeper};
 use super::live::{Ending, Growth, OwnReader, Place, Places, Room, Watch};
@@ -272,8 +274,8 @@ use super::router::{NoPolicies, Policies, Routed, Routing, Writing, decisions};
 use super::ruled::late::Late;
 use super::ruled::{self, Answers, ByTheShim, Launches, NotReached, Ruled, Since, Unasked};
 use super::served::{
-    self, Aside, Command, Decided, Flight, Found, Handing, Ledger, On, PartJob, Reply, Sent,
-    Serving, Viewing,
+    self, Aside, Command, Decided, Deciding, Flight, Found, Handing, Ledger, On, PartJob, Reading,
+    Reply, Sent, Serving, Viewing,
 };
 use super::skips;
 use super::spool::Note;
@@ -1041,6 +1043,9 @@ enum Took {
     /// A command by its id, and what its job decided, or what the ledger kept of it
     /// (`served.rs`).
     Command { id: AnyUuid, decided: Decided },
+    /// A step of a read that needs bodies ([`Hub::read_on`]), which wrote nothing: the read, and
+    /// whether it may need another one.
+    Read(Box<dyn Reading>, bool),
     /// The write of a part ([`Hub::write`]).
     Written,
     /// A batch of the scheduler, with what the store answered of each of its texts
@@ -1128,6 +1133,18 @@ impl Kept {
         }
     }
 
+    /// The read whose step this job was ([`Hub::read_on`]), and whether it may need another one.
+    ///
+    /// # Errors
+    ///
+    /// Why the step was not taken.
+    pub fn read(self) -> Result<(Box<dyn Reading>, bool), NotWritten> {
+        match self.0? {
+            Took::Read(reading, more) => Ok((reading, more)),
+            _ => Err(NotWritten::Lost),
+        }
+    }
+
     /// When the answer of the rules to the hook whose job this is is due, where it asked them.
     pub fn due(&self) -> Option<ruled::Due> {
         match &self.0 {
@@ -1187,6 +1204,7 @@ impl std::fmt::Debug for Took {
             Self::Shadow => "Shadow",
             Self::Command { .. } => "Command",
             Self::Written => "Written",
+            Self::Read(..) => "Read",
             Self::Lost => "Lost",
             Self::Timers(_) => "Timers",
             Self::Fell => "Fell",
@@ -1297,6 +1315,36 @@ fn not_taken(not: NotTaken) -> StoreError {
         NotTaken::Event(_) => StoreError::new(Refused::Event),
         NotTaken::NoName(_) => StoreError::new(Refused::NoName),
         _ => StoreError::new("the ingest did not take the events of the observation"),
+    }
+}
+
+/// The writer of the store as the job of a command holds it, with the writer's own views, among
+/// them its copy of the inbox (`served.rs`, [`Deciding`]).
+struct Decides<'a, S> {
+    on: On<'a, S>,
+    viewed: &'a Mutex<Viewed>,
+}
+
+impl<S: Store> super::served::Writing for Decides<'_, S> {
+    fn view(&self, read: &mut dyn FnMut(&dyn Reader)) {
+        self.on.view(read);
+    }
+
+    fn writer(&mut self) -> &mut dyn Writer {
+        self.on.writer()
+    }
+}
+
+impl<S: Store> Deciding for Decides<'_, S> {
+    fn inbox(&mut self, read: &mut dyn FnMut(&Inbox)) -> Result<(), StoreError> {
+        let mut viewed = lock(self.viewed);
+        viewed.catch_up(&*self.on.writer, self.on.view)?;
+        read(&viewed.inbox);
+        Ok(())
+    }
+
+    fn blobs(&mut self) -> &mut dyn Blobs {
+        self.on.writer
     }
 }
 
@@ -1606,6 +1654,9 @@ pub enum Served {
     /// Work of a served resource, which the daemon runs in the room with no lock held (`live.rs`,
     /// Beside the lock).
     Aside(Aside, Room),
+    /// A read that needs bodies, which the socket takes in steps ([`Hub::read_on`]), and whose answer
+    /// is then made in the room as the work of a served resource is (`served.rs`, A read of bodies).
+    Reading(Box<dyn Reading>, Room),
     /// The answer to `POST /daemon/stop`, after which the daemon stops.
     Stop(Answer),
     /// The answer to a hook or to a body of telemetry, once its job on the writer of the store is
@@ -2223,6 +2274,14 @@ where
                     of_a_stream(body)
                 }
             },
+            Served::Reading(mut reading, _) => loop {
+                let step = self.read_on(reading);
+                match step.and_then(|waiting| waiting.kept_now().read()) {
+                    Ok((read, true)) => reading = read,
+                    Ok((read, false)) => break read.answer(),
+                    Err(not) => break not_written(&not),
+                }
+            },
             Served::Waits(waiting) => {
                 let kept = waiting.kept_now();
                 self.answer_kept(kept)
@@ -2790,6 +2849,23 @@ where
                 &Serving {
                     state: &state,
                     actor,
+                    inbox: Shown {
+                        inbox: one_of(&followers),
+                        facts: StoreFacts {
+                            tree: projected.tree,
+                            activity: projected.activity,
+                            cost: projected.cost,
+                            limits: projected.limits,
+                            accounts: &self.world.accounts,
+                            online: Online {
+                                after_report: self.world.online_after,
+                                here: projected.here,
+                            },
+                        },
+                        standing: &self.standing,
+                        sanitizer: &self.sanitizer,
+                        entropy: &self.entropy,
+                    },
                 },
             );
             drop(followers);
@@ -2797,6 +2873,7 @@ where
                 Reply::Whole(answer) => Served::Whole(answer),
                 Reply::Command(command) => self.command(request, command),
                 Reply::Aside(aside) => Served::Aside(aside, self.room.of(route.id)),
+                Reply::Reading(reading) => Served::Reading(reading, self.room.of(route.id)),
             };
         }
         match server::answer(asking, &state, &mut self.door, &mut draw) {
@@ -2814,7 +2891,8 @@ where
 
     /// The `Serve` that answers what `reached` reaches (`served.rs`), and its route: the one that names
     /// its resource, where the server of phase 1 does not serve that resource or a test handed it to a
-    /// `Serve`. `None` for any other route, and where no `Serve` names it.
+    /// `Serve`. `None` for any other route, and where no `Serve` names it that stands with the setting
+    /// steer as it is.
     fn served_by(&self, reached: &Reached<'_>) -> Option<(&dyn Serve, &'static Route)> {
         let (Reached::Credential { route, .. } | Reached::Code { route, .. }) = reached else {
             return None;
@@ -2825,6 +2903,7 @@ where
         }
         self.serves
             .iter()
+            .filter(|serve| serve.stands(self.door.steer))
             .find(|serve| serve.resources().contains(resource))
             .map(|serve| (serve.as_ref(), *route))
     }
@@ -2851,6 +2930,7 @@ where
         let beside: Vec<Resource> = self
             .serves
             .iter()
+            .filter(|serve| serve.stands(self.door.steer))
             .flat_map(|serve| serve.resources().iter().copied())
             .collect();
         server::installation_beside(&self.installation, &beside)
@@ -2880,13 +2960,17 @@ where
         let (ledger, settled) = (Arc::clone(&self.commands), Arc::clone(&self.commands));
         let wrote = Arc::new(AtomicBool::new(false));
         let kept_by_this = Arc::clone(&wrote);
+        let viewed = Arc::clone(&self.viewed);
         let job = move |writer: &mut S, view: Viewing<S>| {
             let found = lock(&ledger).find(id, sent, at);
             let decided = match found {
                 Found::Again(decided) => decided,
                 Found::Conflict => Decided::Refused(conflict),
                 Found::New => {
-                    let decided = job(&mut On { writer, view })?;
+                    let decided = job(&mut Decides {
+                        on: On { writer, view },
+                        viewed: &viewed,
+                    })?;
                     lock(&ledger).keep(id, sent, decided.clone(), at);
                     kept_by_this.store(true, Ordering::Release);
                     decided
@@ -2905,6 +2989,26 @@ where
             Ok(waiting) => Served::Waits(waiting),
             Err(not) => Served::Whole(not_written(&not)),
         }
+    }
+
+    /// Hands the next step of a read that needs bodies to the writer of the store, which alone reads
+    /// them (`served.rs`, A read of bodies): the wait for it, whose [`Kept::read`] gives the read back.
+    ///
+    /// # Errors
+    ///
+    /// Why the keeper took no job.
+    pub fn read_on(&mut self, mut reading: Box<dyn Reading>) -> Result<Waiting, NotWritten> {
+        let job = move |writer: &mut S, _view: Viewing<S>| {
+            let more = served::step(reading.as_mut(), writer);
+            Ok(Took::Read(reading, more))
+        };
+        // It writes nothing, so it waits for no sync, nothing of the log is read after it, and what a
+        // part hands need not give way to it.
+        let waiting = self.hand_off_counted(job, |_| {}, Durability::Written, false)?;
+        Ok(Waiting {
+            ahead: None,
+            ..waiting
+        })
     }
 
     /// Hands `job` of a part to the writer of the store (`served.rs`, A part that writes): the
@@ -4830,6 +4934,7 @@ where
                 ),
                 Decided::Refused(answer) => answer,
             },
+            Took::Read(..) => refused(ErrorCode::Internal, "A step of a read answers no request."),
             Took::Written => refused(ErrorCode::Internal, "A write of a part answers no request."),
             Took::Timers(_) => refused(
                 ErrorCode::Internal,
@@ -5292,7 +5397,7 @@ fn refused(code: ErrorCode, message: &str) -> Answer {
 /// keeper took no job, which a harness takes as a daemon that does not answer now; `400 bad_body`
 /// where the ingest refused what the input gave in a way that the same input always gives
 /// ([`Refused`]); and `500` where the store did not keep what the job wrote or the job was lost.
-fn not_written(not: &NotWritten) -> Answer {
+pub(super) fn not_written(not: &NotWritten) -> Answer {
     match not {
         NotWritten::Busy(busy) => refused(
             ErrorCode::Busy,
@@ -8070,10 +8175,11 @@ mod tests {
     }
 
     /// The resources of the crates that the daemon names beside the server of phase 1
-    /// (`parts::serves`), which a block adds by its line there.
+    /// (`parts::serves`) while the setting steer is off, which a block adds by its line there.
     fn wired() -> Vec<Resource> {
         crate::daemon::parts::serves()
             .iter()
+            .filter(|serve| serve.stands(false))
             .flat_map(|serve| serve.resources().iter().copied())
             .collect()
     }

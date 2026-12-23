@@ -61,6 +61,11 @@
 //! - a call that has not come back [`COMES_BACK`] after it began is said once in the diagnostics, by
 //!   the id of its route and never by a path, also where its client went.
 //!
+//! A read of bodies (`served.rs`) takes its place among those requests before its first step, and
+//! holds it until its answer is made. One step of one read is with the writer at a time
+//! ([`Room::turn`]), so a hook waits for one step and not for one of each read, however many pages
+//! ask at once.
+//!
 //! Where the work gives a stream, [`Relay`] drives it by the rules above, with these differences:
 //!
 //! - its places are its own, [`VIEWERS_MOST`] beside those of the events, and the place is taken
@@ -464,6 +469,8 @@ pub struct Room {
     calls: Arc<Semaphore>,
     /// The places of the requests whose work runs or waits, of [`WORKS_MOST`].
     works: Places,
+    /// The one turn of the reads of bodies, each step of which holds it.
+    steps: Places,
     /// The places of the streams, of [`VIEWERS_MOST`].
     viewers: Places,
     ending: Ending,
@@ -491,6 +498,7 @@ impl Room {
         Self {
             calls: Arc::new(Semaphore::new(ASIDE_MOST)),
             works: Places::of(WORKS_MOST),
+            steps: Places::of(1),
             viewers: Places::of(VIEWERS_MOST),
             ending,
             diagnostics,
@@ -508,9 +516,37 @@ impl Room {
 
     /// What became of `work`. Dropped while the work waits, it takes it out of the queue.
     pub async fn run(&self, work: Aside) -> Ran {
-        let Some(_place) = self.works.take() else {
-            return Ran::Busy;
-        };
+        match self.work_place() {
+            Some(place) => self.run_in(place, work).await,
+            None => Ran::Busy,
+        }
+    }
+
+    /// A place for a request that has work before the one that it runs ([`Room::run_in`]), or `None`
+    /// where every place is held.
+    pub fn work_place(&self) -> Option<Place> {
+        self.works.take()
+    }
+
+    /// The turn of one step of a read, which the read gives back between two steps, so that the reads
+    /// take turns. `None` where it does not come within [`WORK_WAITS`].
+    pub async fn turn(&self) -> Option<Place> {
+        tokio::select! {
+            biased;
+            turn = Arc::clone(&self.steps.places).acquire_owned() => turn.ok().map(Place),
+            () = Deadline::after(WORK_WAITS) => None,
+        }
+    }
+
+    /// How many places of requests with work are free, and how many turns of a step.
+    #[cfg(test)]
+    pub(crate) fn free(&self) -> (usize, usize) {
+        let free = |places: &Places| places.places.available_permits();
+        (free(&self.works), free(&self.steps))
+    }
+
+    /// What became of `work` of a request that holds `_place` already.
+    pub async fn run_in(&self, _place: Place, work: Aside) -> Ran {
         let permit = tokio::select! {
             biased;
             permit = Arc::clone(&self.calls).acquire_owned() => permit,

@@ -19,7 +19,7 @@
 use std::io::{Read as _, Write as _};
 use std::net::{Ipv4Addr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration as Wait;
 
@@ -132,6 +132,8 @@ struct Serving {
     port: u16,
     token: String,
     proof: String,
+    /// Whether the daemon runs with the setting steer on.
+    steer: bool,
     stop: Option<oneshot::Sender<()>>,
     end: mpsc::Receiver<std::io::Result<()>>,
 }
@@ -158,6 +160,9 @@ impl Serving {
             started.token.as_str().to_owned(),
             started.proof.text(),
         );
+        let hub = started.hub.lock().unwrap_or_else(PoisonError::into_inner);
+        let steer = hub.door().steer;
+        drop(hub);
         let (stop, stops) = oneshot::channel::<()>();
         let (ended, end) = mpsc::channel();
         thread::spawn(move || {
@@ -170,6 +175,7 @@ impl Serving {
             port,
             token,
             proof,
+            steer,
             stop: Some(stop),
             end,
         }
@@ -272,15 +278,16 @@ fn found(mut item: FindingView) -> FindingView {
     item
 }
 
-/// The resources of the contract that this build does not serve and that are not reserved: those
-/// that the check would leave out of a server of this build, from what the server serves
-/// ([`SERVES`]) and from the resources of the crates that the daemon names ([`parts::serves`]),
-/// and not from a list of names. It holds no resource of phase 1, as the build serves every one:
+/// The resources of the contract that a daemon of this build does not serve where its setting steer
+/// is as `steer` says, and that are not reserved: those that the check would leave out of it, from
+/// what the server serves ([`SERVES`]) and from the resources of the crates that the daemon names
+/// and that stand with that setting ([`parts::serves`]), and not from a list of names. It holds no resource of phase 1, as the build serves every one:
 /// what it holds is of a later phase that the contract builds before the daemon serves it, as
 /// `secrets` behind the switch of phase 2.
-fn not_served() -> std::collections::BTreeSet<&'static str> {
+fn not_served(steer: bool) -> std::collections::BTreeSet<&'static str> {
     let wired: Vec<Resource> = parts::serves()
         .iter()
+        .filter(|serve| serve.stands(steer))
         .flat_map(|serve| serve.resources().iter().copied())
         .collect();
     Resource::ALL
@@ -304,6 +311,7 @@ fn checked(serving: Serving) {
         Wait::from_secs(10),
         Wait::from_secs(120),
     );
+    let steer = serving.steer;
     serving.stop();
     assert!(
         failures.is_empty(),
@@ -315,7 +323,7 @@ fn checked(serving: Serving) {
             .collect::<Vec<_>>()
             .join("\n")
     );
-    let unserved = not_served();
+    let unserved = not_served(steer);
     assert_eq!(
         Resource::ALL
             .into_iter()

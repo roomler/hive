@@ -10,20 +10,24 @@ use hive_api::contract::command::Accepted;
 use hive_api::contract::resource::Resource;
 use hive_api::server::{Answer, Asking};
 use hive_core::actor::Actor;
-use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
+use hive_core::body::BodyRef;
+use hive_core::clock::{Draw, SeededEntropy, SimulatedClock, draw};
 use hive_core::event::EventId;
+use hive_core::id::RANDOM_BYTES;
 use hive_core::strategy::examples;
 use hive_core::time::Timestamp;
+use hive_store::blobs::clean::Clean;
 use hive_store::contract::MemoryStore;
 use hive_store::contract::{
-    Appended, Position, Projection, Reads, Scope, Store, StoreError, StoreId, Stored,
+    Appended, Blobs as _, Passed, Position, Projection, Reads, Scope, Store, StoreError, StoreId,
+    Stored,
 };
 use hive_testkit::mock_api::golden::GoldenLog;
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    Command, Decided, Flight, Found, Ledger, OverStore, Own, Reply, Sent, Serving, Through, Write,
-    Writing,
+    Command, Decided, Flight, Found, Ledger, OverStore, Own, Reading, Reply, Sent, Serving,
+    Through, Write, Writing, step,
 };
 use crate::daemon::hub::testing::{Cutting, DROPPED, Hubbed, NOT_COMMITTED, hub_with};
 use crate::daemon::hub::{Hub, Request, Served};
@@ -379,6 +383,63 @@ fn a_job_that_fails_keeps_no_answer_under_its_id() {
         assert_eq!(test.command(Some(ID), b"{}").status, 500);
     }
     assert_eq!(test.ran(), 2);
+}
+
+/// A read that keeps the length of each body, or `None` of one that the store does not give.
+struct Lengths {
+    wants: std::vec::IntoIter<BodyRef>,
+    took: Vec<(BodyRef, Option<usize>)>,
+}
+
+impl Reading for Lengths {
+    fn next(&mut self) -> Option<BodyRef> {
+        self.wants.next()
+    }
+
+    fn took(&mut self, body: BodyRef, bytes: Option<Vec<u8>>) {
+        self.took.push((body, bytes.map(|bytes| bytes.len())));
+    }
+
+    fn answer(self: Box<Self>) -> Answer {
+        answer(200)
+    }
+}
+
+/// A hook waits for one step of a read at the most, so a step takes few bodies, and fewer where they are
+/// large.
+#[test]
+fn a_step_of_a_read_takes_a_few_bodies_and_the_steps_take_each_once() {
+    let mut store = MemoryStore::new(StoreId::new(Draw::given(Timestamp::MIN, [0; RANDOM_BYTES])));
+    let mut put = |text: String| {
+        let passed = Passed::through(&Clean, text.into_bytes()).expect("it passes");
+        store.put(passed).expect("the store keeps it")
+    };
+    let small = (0..40).map(|n| format!("The words {n}."));
+    let mut wants: Vec<BodyRef> = small.map(&mut put).collect();
+    wants.extend((0..3).map(|n| put(format!("{n}").repeat(100 * 1024))));
+    let unknown = format!("sha256:{}", "ab".repeat(32));
+    wants.push(BodyRef::try_from(unknown).expect("a reference"));
+    let mut read = Lengths {
+        wants: wants.clone().into_iter(),
+        took: Vec::new(),
+    };
+    let mut steps = Vec::new();
+    loop {
+        let before = read.took.len();
+        let more = step(&mut read, &store);
+        steps.push(read.took.len() - before);
+        if !more {
+            break;
+        }
+    }
+    assert_eq!(
+        steps,
+        [16, 16, 10, 2],
+        "by their number, and by their bytes"
+    );
+    let (bodies, lengths): (Vec<_>, Vec<_>) = read.took.into_iter().unzip();
+    assert_eq!(bodies, wants);
+    assert_eq!(lengths[42..], [Some(100 * 1024), None]);
 }
 
 /// A route of the server stays the server's beside a `Serve` that names its resource but was not
