@@ -26,7 +26,9 @@
 //!
 //! A hit of any layer is given back as the bytes of the text itself that it is made of, each escape
 //! among them whole. What takes their place holds no character that JSON or a shell escapes, so it
-//! stands in a string at any depth, and every byte beside it stays as it came.
+//! stands in a string at any depth, and every byte beside it stays as it came. A handle with a sign
+//! right beside it that could belong to one stands in brackets, so that it never reads as the handle
+//! of another secret ([`handle_between()`]).
 //!
 //! In a JSON text ([`super::places`]) a hit is written inside the strings that it touches, the name
 //! of a member among them, and never over what stands between them, and an escape of the text that
@@ -56,6 +58,7 @@ use std::ops::Range;
 
 use hive_core::handle::SecretRef;
 
+use super::ends::handle_between;
 use super::margin::tightened;
 use super::places::{Token, tokens};
 use super::views::{Escapes, LONGEST, View, around};
@@ -267,7 +270,7 @@ fn rewritten(
 /// Adds to `hits` what `finder` finds in any layer of `text`, each hit as the bytes of the text
 /// itself that it takes, also where the text cannot be read to its end. What its layers hold is
 /// taken off what is left of `share`.
-fn search(
+pub(super) fn search(
     text: &[u8],
     finder: &dyn Finder,
     hits: &mut Vec<Hit>,
@@ -610,13 +613,17 @@ impl<'a> Covers<'a> {
             text.extend_from_slice(&self.text[copied..start]);
             let at = text.len();
             let words = cover.words();
-            if cover.scalar {
-                text.push(b'"');
-                text.extend_from_slice(words.as_bytes());
-                text.push(b'"');
+            let words = if cover.scalar {
+                format!("\"{words}\"")
+            } else if words.starts_with('[') {
+                words
             } else {
-                text.extend_from_slice(words.as_bytes());
-            }
+                let next = self.covers.get(&cover.end).map(Cover::words);
+                let behind = next.as_deref().map(str::as_bytes);
+                let behind = behind.unwrap_or(&self.text[cover.end..]);
+                handle_between(&text, &words, behind).into_owned()
+            };
+            text.extend_from_slice(words.as_bytes());
             places.push(Place {
                 was: start..cover.end,
                 at: at..text.len(),

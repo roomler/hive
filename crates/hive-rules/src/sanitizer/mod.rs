@@ -6,12 +6,14 @@
 //! another. It is code, reads no file and no clock, and holds no value: it asks a [`Finder`], behind
 //! which the matcher of the vault stands. [`event()`] masks the text of an event with it, which has
 //! to read as its kind afterwards, and [`input()`] a line that a harness gave, of which as much as can
-//! be read has to be.
+//! be read has to be. Whoever writes a handle into a text by itself asks [`handle_between()`] how it
+//! stands there.
 
 pub mod event;
 pub mod input;
 pub mod mask;
 
+mod ends;
 mod margin;
 mod places;
 #[cfg(test)]
@@ -22,6 +24,7 @@ mod views;
 #[cfg(test)]
 mod tests;
 
+pub use ends::handle_between;
 pub use event::{EventText, MaskedEvent, Stay, event};
 pub use input::{Input, Withheld, input};
 pub use mask::{Finder, Held, Hit, Masked, Place, Rewritten, Why, mask};

@@ -18,10 +18,10 @@ use std::fmt;
 use std::ops::Range;
 
 use hive_core::event::ReadEvent;
-use hive_core::handle::{Handle, SecretRef};
+use hive_core::handle::SecretRef;
 
-use super::mask::{Finder, Masked, Place, Rewritten, Share, WORK, WORK_LEAST, Why};
-use super::mask::{mask, mask_within, words_of};
+use super::mask::{Finder, Hit, Masked, Place, Rewritten, Share, WORK, WORK_LEAST, Why};
+use super::mask::{mask, mask_within, search, words_of};
 use super::strings::{by_strings, whole};
 use layout::{Layout, List, ORDERED};
 
@@ -130,12 +130,8 @@ fn by_fields(
     for (token, masked) in by_strings(text, finder, most).unwrap_or_default() {
         let spot = layout.spots.iter().position(|spot| spot.token == token);
         if let Some(spot) = spot {
-            let came = std::str::from_utf8(&text[token.at.clone()]).unwrap_or_default();
-            let is_handle = Handle::try_from(came.to_owned()).is_ok();
-            forms.insert(
-                spot,
-                forms_of(&token.at, (token.scalar, is_handle), masked, finder),
-            );
+            let came = (!token.scalar).then(|| &text[token.at.clone()]);
+            forms.insert(spot, forms_of(token.at.len(), came, masked, finder));
         }
     }
     let mut fields: Vec<(&str, Vec<usize>)> = Vec::new();
@@ -164,19 +160,20 @@ fn by_fields(
     (written, masking.wrote)
 }
 
-/// What a string can take, in the order in which it is tried: each holds the string with its
-/// quotation marks, and none holds a value. The first alone holds handles.
+/// What a string of `len` bytes can take, in the order in which it is tried: each holds the string with
+/// its quotation marks, and none holds a value. The first alone holds handles. `came` is the string as it
+/// came, or `None` for a scalar.
 fn forms_of(
-    at: &Range<usize>,
-    (scalar, is_handle): (bool, bool),
+    len: usize,
+    came: Option<&[u8]>,
     masked: Masked,
     finder: &dyn Finder,
 ) -> Vec<Rewritten> {
-    let marks = usize::from(!scalar);
+    let marks = usize::from(came.is_some());
     let alone = |secrets: Vec<SecretRef>| Rewritten {
         text: format!("\"{WORD}\"").into(),
         places: vec![Place {
-            was: marks..marks + at.len(),
+            was: marks..marks + len,
             at: 1..1 + WORD.len(),
             secrets,
         }],
@@ -193,8 +190,8 @@ fn forms_of(
         }
     }
     let mut forms = Vec::new();
-    // A handle with another name in it would be the handle of another secret.
-    if !scalar && !is_handle {
+    // Where the string names a handle itself, a name in it could make the handle of another secret.
+    if came.is_some_and(|came| !names_one(came, &secrets)) {
         let named = |place: &Place| place.secrets.first().map(name_of).unwrap_or_default();
         for form in [with(&part, named), with(&part, |_| WORD.to_owned())] {
             let mut left = usize::MAX;
@@ -211,6 +208,46 @@ fn forms_of(
     forms.insert(0, part);
     forms.push(alone(secrets));
     forms
+}
+
+/// Finds where a handle begins. What it finds is said to be the secret that it holds.
+struct Beginnings(SecretRef);
+
+/// What every handle begins with.
+const BEGINNING: &[u8] = b"vault:";
+
+impl Finder for Beginnings {
+    fn find(&self, text: &[u8]) -> Vec<Hit> {
+        let begins = |(start, bytes): (usize, &[u8])| {
+            (bytes == BEGINNING).then(|| Hit {
+                start,
+                end: start + bytes.len(),
+                secret: self.0.clone(),
+            })
+        };
+        let places = text.windows(BEGINNING.len()).enumerate();
+        places.filter_map(begins).collect()
+    }
+
+    fn longest(&self) -> usize {
+        BEGINNING.len()
+    }
+}
+
+/// Whether a string that holds a value of `secrets` names a handle itself, in whatever way its escapes
+/// are taken out, or cannot be read to its end.
+fn names_one(came: &[u8], secrets: &[SecretRef]) -> bool {
+    let Some(secret) = secrets.first() else {
+        return true;
+    };
+    let mut share = Share {
+        least: WORK_LEAST,
+        layers: usize::MAX,
+        left: &mut usize::MAX.clone(),
+    };
+    let mut found = Vec::new();
+    let read = search(came, &Beginnings(secret.clone()), &mut found, &mut share);
+    read.is_err() || !found.is_empty()
 }
 
 /// `part` with what `says` gives in each of its places.

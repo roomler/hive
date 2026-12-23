@@ -206,7 +206,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::super::mask::{LAYERS, Masked, WORK, mask};
-    use super::super::tests::Planted;
+    use super::super::tests::{Planted, handle};
     use super::{Input, input};
 
     const HANDLE: &str = "vault:acme/reports-db";
@@ -247,7 +247,7 @@ mod tests {
         assert_eq!(input(b"{\"cwd\":\"/srv\"}\n", &finder), None);
         assert_eq!(
             passed("{\"cwd\":\"/srv/planted-value-01\"}\n", &finder),
-            format!("{{\"cwd\":\"/srv/{HANDLE}\"}}\n")
+            format!("{{\"cwd\":\"/srv/[{HANDLE}]\"}}\n")
         );
     }
 
@@ -265,7 +265,7 @@ mod tests {
         assert!(now.ends_with("}\r\n"), "{now}");
         let expected = json!({
             "session_id": "0042",
-            "cwd": format!("/srv/{HANDLE}"),
+            "cwd": format!("/srv/[{HANDLE}]"),
             "tool_input": { "command": DEEP, "timeout": 7 },
             "tool_name": "Bash",
         });
@@ -283,6 +283,16 @@ mod tests {
         // A handle that is a value itself is not named.
         let finder = Planted::new(&[(VALUE, HANDLE), (HANDLE, "vault:b/c")]);
         assert_eq!(read(&passed(&came, &finder)), json!({ "command": DEEP }));
+        // Each of two is named, and told to whoever asks what was withheld.
+        let finder = Planted::new(&[(VALUE, HANDLE), ("another-planted", "vault:b/c")]);
+        let both = format!("planted-value-01 another-planted {}", deep());
+        let now = given(&json!([both]).to_string(), &finder);
+        let words = named.replace(HANDLE, &format!("{HANDLE} and vault:b/c"));
+        assert_eq!(now.text(), json!([words]).to_string().as_bytes());
+        let [withheld] = now.withheld() else {
+            panic!("one string: {:?}", now.withheld());
+        };
+        assert_eq!(withheld.secrets, [handle(HANDLE), handle("vault:b/c")]);
     }
 
     /// A line that no reading takes apart gives way whole: one that is no JSON, and one whose value
@@ -299,6 +309,10 @@ mod tests {
             passed("[{},{},{},{},{},{}]", &finder),
             format!("\"[withheld: a secret stays in it, and it holds {HANDLE}]\"")
         );
+        // The value takes a part of the words that stand for a string.
+        let finder = Planted::one("secrets]\",\"b\":\"x");
+        let came = json!({ "a": deep(), "b": "xy" }).to_string();
+        assert_eq!(passed(&came, &finder), format!("\"{DEEP}\""));
     }
 
     /// What was withheld is told by its place, and the line can be read as one that never held it.
@@ -370,6 +384,9 @@ mod tests {
         let folder = r"C:\work\shop";
         // The last of them holds the line as a whole, so that each is read by itself.
         strings.extend([VALUE.into(), folder.into(), deep().into()]);
+        // The longest is read last, when no work is left, and has no escape that would need some.
+        let plain = "a word ".repeat(60);
+        strings.push(format!("{plain}{VALUE}").into());
         let came = Value::from(strings).to_string();
         let before = finder.asked();
         let now = given(&came, &finder);
@@ -383,6 +400,7 @@ mod tests {
         assert_eq!(now[1000], HANDLE);
         assert_eq!(now[1001], folder);
         assert_eq!(now[1002], DEEP);
+        assert_eq!(now[1003], format!("{plain}{HANDLE}"));
     }
 
     /// One short string with more layers than are read gives way alone, also in a long line in which
