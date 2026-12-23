@@ -19,10 +19,14 @@
 //!
 //! The importer writes the event `import.progressed` of a transcript only where its position
 //! moved, and then at most once in [`PROGRESS_TICKS`] ticks, a minute, in the batch of a part or
-//! alone; at its stop it writes every progress that waits ([`Importer::stop`]). A part whose
-//! events hold one of a made id, which a second reading would write again under another id,
-//! carries its progress in its batch whatever the time, so that the progress in the log never lies
-//! before such a part. So a start after a stop goes on from where the import stood, and a start
+//! alone; at its stop it writes every progress that waits ([`Importer::stop`]). Once for each
+//! transcript it does not wait: the first tick that finds nothing new in a transcript whose progress
+//! in the log is behind writes it at once. So an import of many transcripts shows as done a tick
+//! after it is done, and not up to a minute later. That is at most one event more for each
+//! transcript in a run of the importer, and one that grows on every tick waits for its minute. A
+//! part whose events hold one of a made id, which a second reading would write again under another
+//! id, carries its progress in its batch whatever the time, so that the progress in the log never
+//! lies before such a part. So a start after a stop goes on from where the import stood, and a start
 //! after a crash reads again at most a minute of lines of each transcript, whose events all have
 //! keyed ids, which the store holds once. The events of the kind grow with the minutes in which a
 //! transcript grew, not with its parts.
@@ -379,6 +383,9 @@ pub struct Importer {
     /// The body of the last progress of each transcript in the log, with the tick on which the
     /// importer wrote it, or `None` for one that the log held at its start.
     written: BTreeMap<String, (Value, Option<u64>)>,
+    /// The transcripts whose progress did not wait at a tick that found nothing new in them, each
+    /// once (the module doc, The progress in the log).
+    ended: BTreeSet<String>,
     /// The one memory: the file of each session and the marks.
     memory: Memory,
     /// The memory as its file holds it.
@@ -460,6 +467,7 @@ impl Importer {
             again,
             progressed,
             written,
+            ended: BTreeSet::new(),
             kept,
             unborn: memory.unborn(),
             first_listed: super::handle::first_listed(
@@ -1512,7 +1520,7 @@ impl Importer {
         // The progress after the last part kept.
         let mut last_kept = progress.clone();
         let mut kept_parts = 0;
-        let (mut gone, mut failed) = (false, false);
+        let (mut gone, mut failed, mut ended) = (false, false, false);
         let topic = format!("transcript {key}");
         let same = if taken || (self.ticks + spread(key)).is_multiple_of(HEAD_TICKS) {
             SameLength::ReadHead
@@ -1527,6 +1535,7 @@ impl Importer {
             match follow::look_as(files, &transcript.path, &progress.followed, BOUNDS, same) {
                 Ok(look @ (Look::Same | Look::Gone)) => {
                     gone = matches!(look, Look::Gone);
+                    ended = !gone;
                     // A file whose length alone was looked at may not open still.
                     if gone || files.passed.get() {
                         self.went_right(&topic);
@@ -1637,10 +1646,16 @@ impl Importer {
             self.progressed.0.insert(key.to_owned(), last_kept);
         }
         let through = clean || kept_parts > 0;
-        let written = match kept {
-            Ok(()) => self.write_waiting(keep, key, false),
-            Err(error) => Err(error),
-        };
+        // A tick that read a part does not say that the transcript is at its end: one that grows on
+        // every tick waits for its minute.
+        let first_end = ended && kept_parts == 0 && !self.ended.contains(key);
+        let written = kept
+            .and_then(|()| self.write_waiting(keep, key, first_end))
+            .map(|wrote| {
+                if first_end && wrote {
+                    self.ended.insert(key.to_owned());
+                }
+            });
         (through, written)
     }
 
@@ -1669,10 +1684,10 @@ impl Importer {
     }
 
     /// Writes the progress of `key` alone where its position moved since its last progress in the
-    /// log, and where it is due or the importer stops.
-    fn write_waiting(&mut self, keep: &mut dyn Keep, key: &str, stopping: bool) -> io::Result<()> {
+    /// log, and where it is due or may not wait, as `now` says. Whether it wrote it.
+    fn write_waiting(&mut self, keep: &mut dyn Keep, key: &str, now: bool) -> io::Result<bool> {
         let Some(progress) = self.progressed.0.get(key) else {
-            return Ok(());
+            return Ok(false);
         };
         let body = progress.body(self.harness, key);
         if self
@@ -1680,10 +1695,10 @@ impl Importer {
             .get(key)
             .is_some_and(|(written, _)| *written == body)
         {
-            return Ok(());
+            return Ok(false);
         }
-        if !stopping && !self.due(key) {
-            return Ok(());
+        if !now && !self.due(key) {
+            return Ok(false);
         }
         let part = Part {
             harness: self.harness,
@@ -1694,7 +1709,7 @@ impl Importer {
         keep.take(part, Box::new(move |_| Some(carried)))?;
         self.written
             .insert(key.to_owned(), (body, Some(self.ticks)));
-        Ok(())
+        Ok(true)
     }
 
     /// Says once each folder under the listed folder `folder` that its walk passed over, and each

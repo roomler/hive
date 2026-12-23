@@ -8,10 +8,11 @@
 //! A transcript with no progress in the log is read from its start.
 //!
 //! The importer writes a progress only where a transcript's position moved, at most once a minute
-//! for a transcript, with every part that writes an event of a made id, and at its stop
-//! ([`super::importer`]), so that the events of the kind grow with the minutes of reading and not
-//! with its parts. The store gives no read of the last event of a kind for each transcript yet:
-//! until it does, the daemon reads every event of the kind at its start, and that rate bounds them.
+//! for a transcript, once more where it first finds nothing new after what it read, with every part
+//! that writes an event of a made id, and at its stop ([`super::importer`]), so that the events of
+//! the kind grow with the minutes of reading and not with its parts. The store gives no read of the
+//! last event of a kind for each transcript yet: until it does, the daemon reads every event of the
+//! kind at its start, and that rate bounds them.
 //!
 //! The body of the event, as the contract change asks it:
 //!
@@ -45,7 +46,9 @@ use serde_json::{Value, json};
 use super::follow::{self, BOUNDS, Bounds, Files, Followed, Head, Look};
 use super::{folders, walk};
 use crate::cli::client::Client;
+use crate::cli::out::text::printable;
 use crate::daemon::sources::Deadline;
+use crate::setup::shell::quoted;
 
 /// The stored name of the kind of the progress of an import.
 pub const KIND: &str = "import.progressed";
@@ -402,17 +405,36 @@ pub fn transcripts(
         }
         still = if last == Some(summary) { still + 1 } else { 0 };
         if still >= STILL_MOST {
-            let _ = writeln!(
-                output,
-                "the import of {} did not move in {still} looks: the daemon goes on with it, and `hive import transcripts {} --no-wait` shows where it stands",
-                folder.display(),
-                folder.display()
-            );
+            let _ = writeln!(output, "{}", did_not_move(folder, still));
             return ExitCode::FAILURE;
         }
         last = Some(summary);
         pause(SHOW_PAUSE);
     }
+}
+
+/// The note that ends the wait for the import of `folder`, which did not move in `still` looks. The
+/// command in it holds the folder as one word in which the shell runs nothing ([`quoted`]), and where
+/// no line can hold the folder, the note says so.
+fn did_not_move(folder: &Path, still: u32) -> String {
+    let stands = quoted(folder).map_or_else(
+        || {
+            "and `hive import transcripts <folder> --no-wait` shows where it stands, with the \
+             folder typed by hand, as its path holds a sign that no printed command holds safely"
+                .to_owned()
+        },
+        |folder| {
+            format!(
+                "and{} `hive import transcripts {} --no-wait` shows where it stands",
+                folder.shell_named(),
+                folder.word
+            )
+        },
+    );
+    format!(
+        "the import of {} did not move in {still} looks: the daemon goes on with it, {stands}",
+        printable(&folder.display().to_string())
+    )
 }
 
 /// How the looks of `hive import transcripts` left each transcript, by its key: the progress in the
@@ -596,6 +618,31 @@ mod tests {
     #[test]
     fn the_pause_between_two_looks_waits_outside_any_runtime() {
         pause(Duration::ZERO);
+    }
+
+    /// The note of a wait that ends holds a command to copy: a folder whose name a shell would run
+    /// in double quotes is one word in it that runs nothing, and one that no line can hold is in no
+    /// command and moves no text of the terminal.
+    #[test]
+    fn the_note_of_a_wait_that_ends_holds_its_folder_as_one_word() {
+        let note = |folder: &str| did_not_move(Path::new(folder), 36);
+        assert_eq!(
+            note("/work/my projects"),
+            "the import of /work/my projects did not move in 36 looks: the daemon goes on with \
+             it, and `hive import transcripts \"/work/my projects\" --no-wait` shows where it stands"
+        );
+        let shell = if cfg!(windows) { " in PowerShell" } else { "" };
+        assert_eq!(
+            note("/work/a$(run)"),
+            format!(
+                "the import of /work/a$(run) did not move in 36 looks: the daemon goes on with it, \
+                 and{shell} `hive import transcripts '/work/a$(run)' --no-wait` shows where it stands"
+            )
+        );
+        let by_hand = note("/work/a\u{1b}[2Jb\nc");
+        assert!(by_hand.contains("`hive import transcripts <folder> --no-wait`"));
+        assert!(by_hand.contains("typed by hand"), "{by_hand}");
+        assert!(!by_hand.contains(['\u{1b}', '\n']), "{by_hand:?}");
     }
 
     fn progress() -> Progress {
