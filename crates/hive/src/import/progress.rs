@@ -20,9 +20,10 @@
 //!  "read":<bytes>,"head":"<16 hex>"|null,"lines":<count>,"skipped":<count>}
 //! ```
 //!
-//! `lines` counts the whole lines that the follower handed on, and `skipped` the readings that the
-//! adapter dropped and the lines too long to hand on, both since the transcript was last read from
-//! its start. A body that does not read, or that is of another harness, is passed over.
+//! `lines` counts the whole lines up to `read`, those that were passed over among them, and `skipped`
+//! the readings that the adapter dropped and the lines that were passed over, as too long to hand
+//! on or as a marked file was read on from its end. Both count since the transcript was last read
+//! from its start. So a progress that read bytes always counts a line, which the store holds it to. A body that does not read, or that is of another harness, is passed over.
 //!
 //! `hive import transcripts` shows the progress of the import of a folder from the same events
 //! ([`transcripts`]), which it reads through the API, page by page: it keeps where it read to and
@@ -56,7 +57,8 @@ pub struct Progress {
     pub resume: Option<Resume>,
     /// How the follower kept the file.
     pub followed: Followed,
-    /// The whole lines handed on since the transcript was last read from its start.
+    /// The whole lines read since the transcript was last read from its start, those passed over
+    /// among them.
     pub lines: u64,
     /// The readings dropped and the lines passed over since then.
     pub skipped: u64,
@@ -558,6 +560,31 @@ fn pause(wait: Duration) {
     {
         runtime.block_on(async { Deadline::after(wait).await });
     }
+}
+
+/// Holds `body`, that of a progress, to what the store takes: the type and the rules of the kind
+/// `import.progressed` of the core. A keeper of a test refuses with it what the daemon's store
+/// refuses.
+#[cfg(test)]
+pub(super) fn taken(body: &Value) -> std::io::Result<()> {
+    use hive_core::event::{Data, EventFields, EventId, Source};
+    use hive_core::id::{NodeId, RANDOM_BYTES};
+    use hive_core::time::Timestamp;
+
+    let at = Timestamp::from_unix_millis(0).map_err(std::io::Error::other)?;
+    let fields = EventFields {
+        id: EventId::new(at, [1; RANDOM_BYTES]),
+        at,
+        node: NodeId::new(at, [2; RANDOM_BYTES]),
+        source: Source::Hive,
+        run: None,
+        agent: None,
+        session: None,
+        turn: None,
+        actor: None,
+        data: Data::ImportProgressed(serde_json::from_value(body.clone())?),
+    };
+    fields.rules().map_err(std::io::Error::other)
 }
 
 #[cfg(test)]

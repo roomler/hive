@@ -75,6 +75,26 @@
 //! judgement refuses is passed over on that tick and said once, as the walk says a folder that it
 //! refuses.
 //!
+//! # What a tick holds open
+//!
+//! A tick holds one transcript open at a time, whatever the number of transcripts: a read of
+//! another closes the one before it first. So the choice of the files of new sessions, which tries
+//! each of them, and the reads after it need no more open files for a folder of many transcripts
+//! than for one. A transcript that is read again after another was read is opened again, and each
+//! opening asks all that the first one asked: the entry is opened as itself under its folder and
+//! through no link, its identity is the one that the walk found, and the judgement of its owner and
+//! its rights passes before the first read. A file that was put in its place meanwhile has another
+//! identity and is not read, and one that was cut meanwhile gives fewer bytes, as it does under a
+//! handle that stays open. Beside the transcript a tick holds the folders on the way down of its
+//! walk ([`walk`]).
+//!
+//! The system can still have no open file or no memory left for the daemon, as where its
+//! connections took them all. That says nothing of a transcript or of a folder
+//! ([`handle::wanting`](super::handle::wanting)), so it refuses none and marks none. The tick ends
+//! there, with what it read before, and says so each time, and the next one goes on. Where the
+//! walks end so, the tick keeps what they saw refused, and binds, hands on and reads nothing, as
+//! what they did not reach may lie anywhere.
+//!
 //! # What a refusal marks
 //!
 //! The importer keeps one memory in a file of the home beside the list of folders: the file that
@@ -118,6 +138,50 @@
 //! saw. Where the memory cannot be written, the importer says so once and the tick reads nothing
 //! more, and the next tick tries again.
 //!
+//! # The marks of an older build
+//!
+//! A build before this one held every transcript of a tick open and took an open that failed for
+//! want of open files for a refusal, so it marked files that nothing was wrong with. It read them
+//! on from their ends, and where it had read nothing of them before, it made a progress that the
+//! store refuses, with bytes and no line, and ended every tick there. Its memory does not say why a
+//! mark was set, and is known by the member that it lacks ([`super::memory`]). So each of its marks
+//! is doubted until a tick finds the file, but the mark of a folder and one that a folder handed
+//! on which is marked still.
+//!
+//! A doubted mark goes only where every look that could have set it found of the file what stands
+//! there now, so that no refusal of it can have been right. The first tick that finds the file asks
+//! three things for that:
+//!
+//! - that the file was last changed in any way, written, given other rights, renamed or linked
+//!   ([`Handle::changed`]), before the first folder of the home was listed
+//!   ([`handle::first_listed`](super::handle::first_listed)), as no look of an importer in this home
+//!   was before that;
+//! - that it lies on the volume of the home, whose clock wrote both times;
+//! - and where its group may write it, that the accounts did not change since either
+//!   ([`Judge::accounts_changed`]): whether that group is the user alone is a judgement of the
+//!   accounts, and an account that leaves the group changes nothing on the file.
+//!
+//! A refusal of a folder over the file may have set the mark as well, and the folder may have been
+//! mended since. The file itself was then what it is now, its rights among it, so no other account
+//! could write into it: it holds what the user wrote. What another account wrote before the first
+//! listing it wrote under a grant that no look saw, a limit of the promise.
+//!
+//! Such a file loses its marks and is read from where the log
+//! says it was read. Where the log says that it was read to its end, and holds fewer lines handed
+//! on than the file has, the rest was passed over: the progress goes back to the line after the
+//! last that was handed on, whose resume the log still holds, and it is written so before anything
+//! is read, so that no event comes twice.
+//!
+//! Every other doubted mark stays, as a refusal may have set it: that of a file that changed since,
+//! or on another volume, or by an account that did; each on Windows, which has no such limit of open
+//! files; and each where the system does not tell one of the times, or the home was put here by a
+//! copy. Such a file is read on from its end, as the file of any mark is.
+//!
+//! Three things are not seen: a change of accounts that a directory service keeps, which is in no
+//! file here; a clock that was set back, which makes a later change look like an earlier one; and a
+//! folder `import` of the home that alone was made anew by a copy, whose birth is then no first
+//! listing.
+//!
 //! What the importer has to say, a folder that cannot be read or is refused, a folder under one
 //! that the walk passed over, a transcript that a judgement refused, a file that cannot be followed
 //! or is passed over, it says once ([`Ticked::said`]), and again only after it went right in
@@ -152,10 +216,11 @@ use tokio::sync::oneshot;
 
 use super::folders;
 use super::follow::{self, BOUNDS, Files, HEAD_MOST, Look, SameLength};
-use super::handle::{Handle, Identity, Kind, Opened};
+use super::handle::{Handle, Identity, Kind, Opened, copied, wanting};
 use super::memory::{Binding, Memory};
 use super::progress::{KIND, Progress, Progressed};
 use super::walk::{self, Found, Judge, Looked, Refused, Walked, What};
+use crate::daemon::ids::read_ids;
 use crate::daemon::sources::Deadline;
 
 /// The most parts of one file that one tick reads. A part is small, at most
@@ -219,7 +284,8 @@ pub struct Ticked {
     pub parts: u64,
     /// The bytes that the tick read of the transcripts, through their handles.
     pub read: u64,
-    /// What the importer has to say, each once.
+    /// What the importer has to say, each once, but that the tick ended early for want of open files
+    /// or memory, which each such tick says.
     pub said: Vec<String>,
 }
 
@@ -243,6 +309,12 @@ pub struct Importer {
     kept: Memory,
     /// The identities that the memory kept without the time of its birth and that no tick found yet.
     unborn: BTreeSet<Identity>,
+    /// When the first folder was listed, where the system tells it
+    /// ([`handle::first_listed`](super::handle::first_listed)): no look of an importer in this home
+    /// was before it.
+    first_listed: Option<u128>,
+    /// The volume of the home, where a change time is read ([`handle::volume`](super::handle::volume)).
+    volume: Option<u64>,
     /// The files, each with the key of its name, whose lines named another session than their
     /// name: passed over.
     others: BTreeSet<(Identity, String)>,
@@ -273,22 +345,45 @@ impl Importer {
         again: fn(Option<&Resume>) -> Option<Resume>,
         keep: &mut dyn Keep,
     ) -> io::Result<Self> {
-        let memory = Memory::read(home, harness)?;
+        let mut memory = Memory::read(home, harness)?;
         let bodies = keep.stored(KIND)?;
         let progressed = Progressed::read(harness, &bodies);
+        // The memory of an older build is written anew at the first tick, as it differs from this.
+        let kept = memory.clone();
+        if std::mem::take(&mut memory.older) {
+            // A transcript of which something was passed over may have been read on from its end.
+            let passed = memory.bindings.iter().filter(|(key, _)| {
+                (progressed.0.get(*key)).is_some_and(|progress| progress.skipped > 0)
+            });
+            let passed: Vec<Identity> = passed.map(|(_, binding)| binding.identity).collect();
+            memory.doubted.extend(passed);
+        }
         let written = progressed
             .0
             .iter()
             .map(|(key, progress)| (key.clone(), (progress.body(harness, key), None)))
             .collect();
+        // Ids that do not read say nothing of the home, but that the system has no room to read them
+        // says nothing of them.
+        let drawn = match read_ids(home) {
+            Ok(ids) => ids.and_then(|ids| ids.node.made_at()),
+            Err(error) if wanting(&error) => return Err(error),
+            Err(_) => None,
+        };
         Ok(Self {
             home: home.to_owned(),
             harness,
             again,
             progressed,
             written,
-            kept: memory.clone(),
+            kept,
             unborn: memory.unborn(),
+            first_listed: super::handle::first_listed(
+                home,
+                drawn,
+                &folders::list_file(home, harness),
+            ),
+            volume: super::handle::volume(home),
             memory,
             others: BTreeSet::new(),
             twice: BTreeSet::new(),
@@ -339,6 +434,10 @@ impl Importer {
                 self.went_right("list");
                 listed
             }
+            Err(error) if wanting(&error) => {
+                ended_early(&mut ticked, &error);
+                return ticked;
+            }
             Err(error) => {
                 self.say(
                     &mut ticked,
@@ -361,13 +460,20 @@ impl Importer {
         // The paths of the refused folders and transcripts whose identities no look read.
         let mut refused_at: Vec<PathBuf> = Vec::new();
         let mut entered: Vec<Identity> = Vec::new();
+        // Why the walks ended early, where the system had no more open files or memory.
+        let mut wanting: Option<io::Error> = None;
         for folder in listed {
+            if wanting.is_some() {
+                break;
+            }
             let topic = format!("folder {}", folder.display());
             let looked = walk::listed(&folder, judge, walk::Judged::AtTheRead, &marked);
             self.adopt(&looked);
             match looked {
-                Looked::Walked { walked, .. } => {
+                Looked::Wanting(error) => wanting = Some(error),
+                Looked::Walked { mut walked, .. } => {
                     self.went_right(&topic);
+                    wanting = walked.wanting.take();
                     entered.extend(walked.entered.iter().copied());
                     for under in &walked.refused {
                         refused_under.push(under.above.clone());
@@ -436,25 +542,31 @@ impl Importer {
                 );
             }
         }
-        judge.walked();
+        if wanting.is_none() {
+            judge.walked();
+        }
         // Every transcript found, in the order of the walk, with its listed folder, its key and the
-        // reader that opens it at its first read.
+        // reader that opens it where it is read.
         let files: Vec<(usize, &Found)> = walks
             .iter()
             .enumerate()
             .flat_map(|(at, (_, walked))| walked.found.iter().map(move |found| (at, found)))
             .collect();
         let keys: Vec<String> = files.iter().map(|(_, found)| found.of.key()).collect();
+        let desk = Desk::default();
         let readers: Vec<Reader<'_>> = files
             .iter()
-            .map(|(_, found)| Reader::new(found, judge))
+            .enumerate()
+            .map(|(at, (_, found))| Reader::new(at, found, judge, &desk))
             .collect();
         let mut first: BTreeMap<Identity, usize> = BTreeMap::new();
         for (at, (_, found)) in files.iter().enumerate() {
             first.entry(found.identity).or_insert(at);
         }
-        self.nameless
-            .retain(|identity, _| first.contains_key(identity));
+        if wanting.is_none() {
+            self.nameless
+                .retain(|identity, _| first.contains_key(identity));
+        }
         // 2. The bound files found, under the name of any transcript: where they lie now.
         let mut holders: BTreeMap<String, usize> = BTreeMap::new();
         for (key, binding) in &mut self.memory.bindings {
@@ -475,8 +587,18 @@ impl Importer {
                 || refused_at.iter().any(|path| binding.hint.starts_with(path))
             {
                 binding.marked = true;
+                self.memory.doubted.remove(&binding.identity);
             }
         }
+        // Where the walks ended early, what they did not reach is not known: what they saw refused
+        // is kept, and nothing is bound, handed on or read.
+        if let Some(error) = wanting {
+            self.write_memory(&mut ticked);
+            ended_early(&mut ticked, &error);
+            return ticked;
+        }
+        // The marks of an older build, before any mark is handed on.
+        let settled = self.settle(&first, &readers, keep, &mut ticked);
         let under: Vec<(Identity, &[Identity], bool)> = walks
             .iter()
             .flat_map(|(_, walked)| {
@@ -502,16 +624,18 @@ impl Importer {
             for &(identity, above, own) in &under {
                 if own && above.contains(&folder) && handed.insert(identity) {
                     self.memory.marked.insert(identity);
+                    self.memory.doubted.remove(&identity);
                 }
             }
             if !refused_under.iter().any(|above| above.contains(&folder)) {
                 self.memory.marked.remove(&folder);
                 self.memory.handed.remove(&folder);
+                self.memory.doubted.remove(&folder);
             }
         }
         // The marks are kept before any transcript is read: where they cannot be, the tick reads
         // nothing.
-        let mut stalled = !self.write_memory(&mut ticked);
+        let mut stalled = !self.write_memory(&mut ticked) || settled.is_err() || desk.wants();
         // 4. The bindings.
         let located: BTreeSet<String> = holders.keys().cloned().collect();
         let chosen = if stalled {
@@ -556,7 +680,7 @@ impl Importer {
         // sets is kept at once, before any later read of the tick, and where it cannot be kept the
         // tick reads nothing more.
         let mut done: BTreeSet<Identity> = BTreeSet::new();
-        let mut stopped = None;
+        let mut stopped = settled.err();
         for (at, ((_, found), key)) in files.iter().zip(&keys).enumerate() {
             if stalled {
                 break;
@@ -599,6 +723,7 @@ impl Importer {
                 // is read on from its end.
                 if let Some(left) = left.filter(|left| *left != found.identity) {
                     left_marked = self.memory.marked.insert(left);
+                    self.memory.doubted.remove(&left);
                 }
                 // A read that a judgement refused after a part that it kept keeps the session
                 // marked.
@@ -619,6 +744,10 @@ impl Importer {
                 stopped = Some(error);
                 break;
             }
+            // The system has no more open files or memory: the next tick goes on from here.
+            if desk.wants() {
+                break;
+            }
         }
         // What the judgements of the reads refused, by listed folder. A transcript refused before
         // that this tick found and did not judge stays refused.
@@ -634,7 +763,7 @@ impl Importer {
                     own: reader.own.get().unwrap_or(true),
                     error,
                 });
-            } else if reader.handle.borrow().is_none()
+            } else if !reader.passed.get()
                 && self
                     .refused
                     .get(&walks[*at].0)
@@ -652,6 +781,9 @@ impl Importer {
             self.said_refused(&mut ticked, &folder, walked.refused, transcripts, unjudged);
         }
         self.write_memory(&mut ticked);
+        if let Some(error) = desk.wanting.take() {
+            ended_early(&mut ticked, &error);
+        }
         if let Some(error) = stopped {
             let line = format!("the store did not take a part of an import: {error}");
             self.say(&mut ticked, "keep", line);
@@ -674,16 +806,133 @@ impl Importer {
         }
     }
 
+    /// Looks at the doubted files that this tick found, `first` by their identities among
+    /// `readers` (the module doc, The marks of an older build): one on the volume of the home whose
+    /// judgement rests on nothing that changed since the first folder was listed loses its marks, and goes back to the line after the last that was
+    /// handed on; any other keeps them, and is doubted no more. One that is gone waits for a later
+    /// tick, and one that does not open or that its judgement refuses is marked by this look, as at
+    /// a read. A refusal of the keeper is the error.
+    fn settle(
+        &mut self,
+        first: &BTreeMap<Identity, usize>,
+        readers: &[Reader<'_>],
+        keep: &mut dyn Keep,
+        ticked: &mut Ticked,
+    ) -> io::Result<()> {
+        let doubted: Vec<(Identity, usize)> = self
+            .memory
+            .doubted
+            .iter()
+            .filter_map(|file| Some((*file, *first.get(file)?)))
+            .collect();
+        'files: for (file, at) in doubted {
+            let reader = &readers[at];
+            // A marked folder over it hands it its own mark.
+            if (reader.found.above.iter()).any(|folder| self.memory.marked.contains(folder)) {
+                continue;
+            }
+            let changed = reader.changed();
+            if let Some(own) = reader.own.get() {
+                self.refuse(file, own);
+                continue;
+            }
+            let Ok(changed) = changed else {
+                if reader.desk.wants() {
+                    return Ok(());
+                }
+                continue;
+            };
+            let before = changed
+                .zip(self.first_listed)
+                .is_some_and(|(changed, listed)| changed < listed);
+            if before && self.volume == Some(file.volume) {
+                let keys: Vec<String> = self
+                    .memory
+                    .bindings
+                    .iter()
+                    .filter(|(_, binding)| binding.identity == file)
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                for key in &keys {
+                    self.go_back(reader, keep, key, ticked)?;
+                    if reader.desk.wants() {
+                        return Ok(());
+                    }
+                    if let Some(own) = reader.own.get() {
+                        self.refuse(file, own);
+                        continue 'files;
+                    }
+                }
+                self.memory.marked.remove(&file);
+                for key in &keys {
+                    if let Some(binding) = self.memory.bindings.get_mut(key) {
+                        binding.marked = false;
+                    }
+                }
+            }
+            self.memory.doubted.remove(&file);
+        }
+        Ok(())
+    }
+
+    /// Takes the progress of the transcript `key`, which `files` reads, back to the line after the
+    /// last that was handed to the adapter, where the rest of the file was passed over from there to
+    /// its end: the resume of the log is that of this line. An older build counted the lines that
+    /// it handed on alone, so the line is the one after as many of them. A progress whose counts say
+    /// anything else stays as it is. It is written at once, and a refusal of the keeper is the
+    /// error.
+    fn go_back(
+        &mut self,
+        files: &Reader<'_>,
+        keep: &mut dyn Keep,
+        key: &str,
+        ticked: &mut Ticked,
+    ) -> io::Result<()> {
+        let Some(before) = self.progressed.0.get(key).cloned() else {
+            return Ok(());
+        };
+        let path = &files.found.path;
+        if before.skipped == 0 || before.followed.read != files.found.length {
+            return Ok(());
+        }
+        let longest = u64::try_from(BOUNDS.line).unwrap_or(u64::MAX);
+        let length = files.found.length;
+        let Some((read, passed)) = after_lines(files, path, before.lines, length, longest) else {
+            return Ok(());
+        };
+        let Some(skipped) = before.skipped.checked_sub(passed).filter(|_| passed > 0) else {
+            return Ok(());
+        };
+        let mut progress = before.clone();
+        progress.followed.read = read;
+        progress.skipped = skipped;
+        self.progressed.0.insert(key.to_owned(), progress);
+        if let Err(error) = self.write_waiting(keep, key, true) {
+            self.progressed.0.insert(key.to_owned(), before);
+            return Err(error);
+        }
+        ticked.said.push(format!(
+            "the transcript {key} at {} is read on from {}, where an earlier build passed over {}, {}, as it took a want of open files for a refusal",
+            path.display(),
+            counted(read, "byte", "bytes"),
+            counted(files.found.length - read, "byte", "bytes"),
+            counted(passed, "line", "lines")
+        ));
+        Ok(())
+    }
+
     /// A folder that a tick refused, which the user or the system owns: marked anew, so that its
     /// next pass hands its mark to every file under it again.
     fn mark_folder(&mut self, folder: Identity) {
         self.memory.marked.insert(folder);
+        self.memory.doubted.remove(&folder);
         self.memory.handed.remove(&folder);
     }
 
     /// A file that a judgement at a read refused: marked where the user or the system owns it, and
     /// each session that is bound to it is marked.
     fn refuse(&mut self, file: Identity, own: bool) {
+        self.memory.doubted.remove(&file);
         if own {
             self.memory.marked.insert(file);
         }
@@ -707,6 +956,10 @@ impl Importer {
                 self.went_right("memory");
                 true
             }
+            Err(error) if wanting(&error) => {
+                ended_early(ticked, &error);
+                false
+            }
             Err(error) => {
                 let line = format!(
                     "the memory of the import cannot be written, and no transcript is read until it is: {error}"
@@ -725,8 +978,8 @@ impl Importer {
     /// length did not change since, is tried again only on the tick of its key among the ticks of
     /// a minute, as the head of a file is read. A refused file is marked and passed, one whose line names another
     /// session is passed over and remembered as such, and the first whose line names its own
-    /// session is chosen. A refusal is kept at once, and `None` where it cannot be: the tick reads
-    /// nothing more.
+    /// session is chosen. A refusal is kept at once, and `None` where it cannot be, or where the
+    /// system has no more open files or memory: the tick reads nothing more.
     fn choose(
         &mut self,
         files: &[(usize, &Found)],
@@ -784,6 +1037,7 @@ impl Importer {
                     Ok(None) => {
                         self.nameless.insert(file.identity, file.length);
                     }
+                    Err(_) if readers[at].desk.wants() => return None,
                     // A refusal is said with the folders that the tick passed over, and a file
                     // that went is passed.
                     Err(_) if readers[at].refused.borrow().is_some() => {
@@ -868,6 +1122,7 @@ impl Importer {
             head,
             scanned: None,
         };
+        progress.lines = progress.lines.saturating_add(lines);
         progress.skipped = progress.skipped.saturating_add(lines);
         let passed = length - from;
         self.progressed.0.insert(key.to_owned(), progress);
@@ -974,7 +1229,7 @@ impl Importer {
                             let next = Progress {
                                 resume: observed.resume.clone(),
                                 followed: then,
-                                lines: before.lines.saturating_add(lines),
+                                lines: before.lines.saturating_add(lines).saturating_add(passed),
                                 skipped: before
                                     .skipped
                                     .saturating_add(skipped)
@@ -1013,8 +1268,9 @@ impl Importer {
                 }
                 Err(error) => {
                     failed = true;
-                    // A refusal of a judgement is said with the folders that the tick passed over.
-                    if files.refused.borrow().is_none() {
+                    // A refusal of a judgement is said with the folders that the tick passed over,
+                    // and a want of open files at the end of the tick.
+                    if files.refused.borrow().is_none() && !files.desk.wants() {
                         let line = format!("the transcript {key} cannot be followed: {error}");
                         self.say(ticked, &topic, line);
                     }
@@ -1174,19 +1430,52 @@ fn named(reader: &Reader<'_>, of: &Of) -> io::Result<Option<bool>> {
     Ok(file::names_its_own(of, &part))
 }
 
+/// Says in `ticked`, once, that the tick ended early with `error`, as the system has no more open
+/// files or memory for the daemon. Each such tick says it: the daemon takes a tick that says nothing
+/// for a look at every transcript.
+fn ended_early(ticked: &mut Ticked, error: &io::Error) {
+    let line = format!(
+        "the import ended this look early and goes on at the next, as the system gave no more open files or memory: {error}"
+    );
+    if !ticked.said.contains(&line) {
+        ticked.said.push(line);
+    }
+}
+
+/// What the readers of one tick share.
+#[derive(Default)]
+struct Desk {
+    /// The one transcript that the tick holds open, by its place among the files of the tick: a
+    /// read of another closes it first.
+    open: RefCell<Option<(usize, Handle)>>,
+    /// Why the tick ends early, where the system had no more open files or memory for a read.
+    wanting: RefCell<Option<io::Error>>,
+}
+
+impl Desk {
+    /// Whether the system had no more open files or memory for a read of the tick.
+    fn wants(&self) -> bool {
+        self.wanting.borrow().is_some()
+    }
+}
+
 /// A transcript that a walk found, as the follower reads it: its length as the walk found it, and
-/// its bytes through a handle that is opened again as itself at its first read ([`Handle::at`]).
-/// The handle reads only where it holds the file that the walk found, by its identity: a file that
-/// is gone, or another that took its name, is gone to the follower. The handle is judged before its
+/// its bytes through a handle that is opened again as itself where the tick does not hold it open
+/// ([`Handle::at`], [`Desk::open`]). The handle reads only where it holds the file that the walk found, by its identity: a file that
+/// is gone, or another that took its name, is gone to the follower. Each handle is judged before its
 /// first read and after each read, and a judgement that refuses is the error of the read, so that
 /// nothing read before it is handed on.
 struct Reader<'a> {
+    /// Its place among the files of the tick.
+    at: usize,
     /// The transcript.
     found: &'a Found,
-    /// The judgement of its handle.
+    /// The judgement of its handles.
     judge: &'a dyn Judge,
-    /// Its handle, once it is opened.
-    handle: RefCell<Option<Handle>>,
+    /// What the readers of the tick share.
+    desk: &'a Desk,
+    /// Whether a handle of it passed a judgement.
+    passed: Cell<bool>,
     /// The bytes read through the handle.
     read: Cell<u64>,
     /// The refusal of a judgement of the handle, where one refused it.
@@ -1196,35 +1485,114 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    /// The reader of `found`, judged by `judge`, not opened yet.
-    fn new(found: &'a Found, judge: &'a dyn Judge) -> Self {
+    /// The reader of `found`, at `at` among the files of the tick, judged by `judge`, not opened
+    /// yet.
+    fn new(at: usize, found: &'a Found, judge: &'a dyn Judge, desk: &'a Desk) -> Self {
         Self {
+            at,
             found,
             judge,
-            handle: RefCell::new(None),
+            desk,
+            passed: Cell::new(false),
             read: Cell::new(0),
             refused: RefCell::new(None),
             own: Cell::new(None),
         }
     }
 
+    /// Keeps `error` for the tick where it says that the system has no more open files or memory,
+    /// which is no refusal, and gives it back. Whether it was one is what [`Desk::wants`] says.
+    fn want(&self, error: io::Error) -> io::Error {
+        if wanting(&error) {
+            *self.desk.wanting.borrow_mut() = Some(copied(&error));
+        }
+        error
+    }
+
     /// Judges `handle` as the handle that reads the transcript, before its first read or after a
-    /// read as `what` says, and keeps a refusal: a judgement that does not read refuses it too.
+    /// read as `what` says, and keeps a refusal: a judgement that does not read refuses it too, but
+    /// where the system has no more open files or memory for it.
     fn judged(&self, handle: &Handle, what: What) -> io::Result<()> {
         let judged = self.judge.judge(handle, &self.found.path, what);
-        if let Err(error) = &judged {
-            *self.refused.borrow_mut() = Some(io::Error::new(error.kind(), error.to_string()));
+        if let Err(error) = judged {
+            if wanting(&error) {
+                return Err(self.want(error));
+            }
+            *self.refused.borrow_mut() = Some(copied(&error));
             self.own
                 .set(Some(self.judge.owned(handle, &self.found.path)));
+            return Err(error);
         }
-        judged
+        Ok(())
+    }
+
+    /// Opens the transcript as itself and gives its handle where it holds the file that the walk
+    /// found, by its identity, and passes its judgement before a read.
+    fn opened(&self) -> io::Result<Handle> {
+        // An open that fails, for any cause but that the file is not there, refuses it.
+        let file = match Handle::at(&self.found.path) {
+            Ok(Opened::File(file)) => file,
+            Ok(_) => return Err(gone()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(error),
+            Err(error) => return Err(self.unopened(error)),
+        };
+        let identity: Identity = match file.identity() {
+            Ok(identity) => identity,
+            Err(error) => return Err(self.unopened(error)),
+        };
+        if identity != self.found.identity {
+            return Err(gone());
+        }
+        self.judged(&file, What::Read)?;
+        self.passed.set(true);
+        Ok(file)
+    }
+
+    /// What `read` reads through the handle of the transcript, judged after it. Where the tick
+    /// holds another transcript open, that one is closed first and this one is opened. A
+    /// transcript that a judgement refused is not opened again.
+    fn through<T>(&self, read: impl FnOnce(&Handle) -> io::Result<T>) -> io::Result<T> {
+        if let Some(error) = self.refused.borrow().as_ref() {
+            return Err(copied(error));
+        }
+        let mut open = self.desk.open.borrow_mut();
+        if !matches!(&*open, Some((at, _)) if *at == self.at) {
+            *open = None;
+            *open = Some((self.at, self.opened()?));
+        }
+        let Some((_, file)) = open.as_ref() else {
+            return Err(gone());
+        };
+        let read = read(file).map_err(|error| self.want(error))?;
+        self.judged(file, What::After)?;
+        Ok(read)
+    }
+
+    /// When anything last changed on which the judgement of the transcript rests: the file in any
+    /// way ([`Handle::changed`]), and the accounts as well where its group may write it
+    /// ([`Judge::accounts_changed`]). `None` where one of the times that it takes is not told.
+    fn changed(&self) -> io::Result<Option<u128>> {
+        self.through(|file| {
+            let changed = file.changed()?;
+            if !file.group_writes()? {
+                return Ok(changed);
+            }
+            let accounts = self.judge.accounts_changed();
+            Ok(changed
+                .zip(accounts)
+                .map(|(file, accounts)| file.max(accounts)))
+        })
     }
 
     /// The transcript did not open, or its identity did not read, with `error`, for a cause but
     /// that it is not there: it is refused, where a look at it finds the file that the walk found
     /// or finds nothing, with its owner where the look reads it. A look that finds another file, or
-    /// none at its path, leaves it gone.
+    /// none at its path, leaves it gone. An open or a look that failed because the system has no
+    /// more open files or memory refuses nothing.
     fn unopened(&self, error: io::Error) -> io::Error {
+        if wanting(&error) {
+            return self.want(error);
+        }
         let path = &self.found.path;
         let looked = match (path.parent(), path.file_name()) {
             (Some(folder), Some(name)) => {
@@ -1236,6 +1604,7 @@ impl<'a> Reader<'a> {
             Ok(glimpse) if glimpse.identity == self.found.identity => glimpse.own,
             Ok(_) => return gone(),
             Err(again) if again.kind() == io::ErrorKind::NotFound => return gone(),
+            Err(again) if wanting(&again) => return self.want(again),
             Err(_) => None,
         };
         let refused = io::Error::new(
@@ -1263,39 +1632,15 @@ impl Files for Reader<'_> {
     }
 
     fn read_at(&self, _path: &Path, from: u64, most: usize) -> io::Result<Vec<u8>> {
-        if let Some(error) = self.refused.borrow().as_ref() {
-            return Err(io::Error::new(error.kind(), error.to_string()));
-        }
-        let mut held = self.handle.borrow_mut();
-        if held.is_none() {
-            // An open that fails, for any cause but that the file is not there, refuses it.
-            let file = match Handle::at(&self.found.path) {
-                Ok(Opened::File(file)) => file,
-                Ok(_) => return Err(gone()),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(error),
-                Err(error) => return Err(self.unopened(error)),
-            };
-            let identity: Identity = match file.identity() {
-                Ok(identity) => identity,
-                Err(error) => return Err(self.unopened(error)),
-            };
-            if identity != self.found.identity {
-                return Err(gone());
-            }
-            self.judged(&file, What::Read)?;
-            *held = Some(file);
-        }
-        let Some(file) = held.as_ref() else {
-            return Err(gone());
-        };
-        let bytes = file.read_at(from, most)?;
-        self.read.set(
-            self.read
-                .get()
-                .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
-        );
-        self.judged(file, What::After)?;
-        Ok(bytes)
+        self.through(|file| {
+            let bytes = file.read_at(from, most)?;
+            self.read.set(
+                self.read
+                    .get()
+                    .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
+            );
+            Ok(bytes)
+        })
     }
 }
 
@@ -1324,6 +1669,45 @@ fn lines_between(files: &dyn Files, path: &Path, from: u64, to: u64) -> Option<u
         at = at.saturating_add(u64::try_from(part.len()).unwrap_or(u64::MAX));
     }
     Some(lines)
+}
+
+/// The byte after the first `lines` lines of the file at `path` that `files` reads, which is `to`
+/// bytes long, and the lines that end between it and `to`. A line of more than `longest` bytes with
+/// its end is not among the first, as the follower never handed it on. `None` where a read fails, or
+/// the file holds fewer.
+fn after_lines(
+    files: &dyn Files,
+    path: &Path,
+    lines: u64,
+    to: u64,
+    longest: u64,
+) -> Option<(u64, u64)> {
+    let (mut handed, mut passed) = (0_u64, 0_u64);
+    // Where the line that is read begins, and where the last line that was handed on ends.
+    let (mut begins, mut after) = (0_u64, 0_u64);
+    let mut at = 0_u64;
+    while at < to {
+        let most = usize::try_from(to - at).map_or(BOUNDS.part, |left| left.min(BOUNDS.part));
+        let part = files.read_at(path, at, most).ok()?;
+        if part.is_empty() {
+            return None;
+        }
+        for byte in part {
+            at += 1;
+            if byte != b'\n' {
+                continue;
+            }
+            if handed < lines && at - begins <= longest {
+                handed += 1;
+                after = at;
+                passed = 0;
+            } else {
+                passed += 1;
+            }
+            begins = at;
+        }
+    }
+    (handed == lines).then_some((after, passed))
 }
 
 /// The tick among [`HEAD_TICKS`] on which the head of the transcript `key` is read: FNV-1a of its
@@ -1377,14 +1761,19 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
+    use hive_core::id::{NodeId, PersonId, ProjectId, RANDOM_BYTES};
+    use hive_core::time::Timestamp;
     use hive_testkit::runner::home::Home;
 
     use super::super::handle::deny_listing;
+    use super::super::handle::open::{self, no_more, within};
     #[cfg(target_os = "linux")]
     use super::super::handle::{given_again, in_rounds};
+    use super::super::progress::taken;
     #[cfg(target_os = "linux")]
     use super::folders::Users as _;
     use super::*;
+    use crate::daemon::ids;
 
     /// A keeper that takes every part and keeps the lines of each that holds lines: a progress
     /// alone is no part of them.
@@ -1398,7 +1787,7 @@ mod tests {
 
         fn take(&mut self, part: Part<'_>, progress: Progressing) -> io::Result<Observed> {
             let observed = Observed::default();
-            let _ = progress(&observed);
+            progress(&observed).as_ref().map_or(Ok(()), taken)?;
             if !part.bytes.is_empty() {
                 self.0.push(part.bytes.to_vec());
             }
@@ -2741,6 +3130,10 @@ mod tests {
             self.looks.way(folder)
         }
 
+        fn accounts_changed(&self) -> Option<u128> {
+            Some(0)
+        }
+
         fn judge(&self, handle: &Handle, path: &Path, what: What) -> io::Result<()> {
             if self.granted.borrow().contains(path) {
                 return Err(io::Error::new(
@@ -2787,7 +3180,9 @@ mod tests {
                 return Err(io::Error::other("the store stopped"));
             }
             let observed = Observed::default();
-            self.bodies.extend(progress(&observed));
+            let body = progress(&observed);
+            body.as_ref().map_or(Ok(()), taken)?;
+            self.bodies.extend(body);
             if !part.bytes.is_empty() {
                 self.lines.push(part.bytes.to_vec());
             }
@@ -4141,5 +4536,1310 @@ mod tests {
         append(&session, &n(&session, 1));
         assert_eq!(world.tick().0, 1);
         assert_eq!(world.lines(), [&snapshot[..], &n(&session, 1)].concat());
+    }
+
+    /// The transcripts of the sessions `sessions`, by their numbers, in project folders of fifty
+    /// each under `projects`, each with the lines `ks`, in the order of the walk.
+    fn many(projects: &Path, sessions: std::ops::Range<u32>, ks: &[u32]) -> Vec<PathBuf> {
+        sessions
+            .map(|session| {
+                let folder = projects.join(format!("p-{:03}", session / 50));
+                let path = folder.join(format!("50000000-0000-4000-8000-{session:012}.jsonl"));
+                std::fs::create_dir_all(folder).unwrap();
+                std::fs::write(&path, lines_of(&path, ks)).unwrap();
+                path
+            })
+            .collect()
+    }
+
+    /// The import of a folder of far more transcripts than the process may open files holds one of
+    /// them open at a time, and nothing beside it at a read; the walk holds the folders on its way
+    /// down. Every one is read on the first tick, and nothing is said.
+    #[test]
+    fn one_transcript_is_open_at_a_time_however_many_there_are() {
+        struct Counting<'a>(&'a Grants, Cell<usize>);
+        impl Judge for Counting<'_> {
+            fn way(&self, folder: &Path) -> io::Result<()> {
+                self.0.way(folder)
+            }
+
+            fn judge(&self, handle: &Handle, path: &Path, what: What) -> io::Result<()> {
+                if matches!(what, What::Read | What::After) {
+                    self.1.set(self.1.get().max(open::held()));
+                }
+                self.0.judge(handle, path, what)
+            }
+        }
+        let mut world = World::new("import-many", &[]);
+        let paths = many(&world.projects, 0..1200, &[1, 2]);
+        let judge = Counting(&world.grants, Cell::new(0));
+        let (ticked, most) = within(16, || world.importer.tick_by(&mut world.kept, &judge));
+        assert_eq!((ticked.parts, ticked.said), (1200, Vec::new()));
+        assert_eq!(judge.1.get(), 1, "the handles that are open at a read");
+        assert!(most <= 4, "{most} handles were open at once");
+        let lines: Vec<u8> = paths
+            .iter()
+            .flat_map(|path| lines_of(path, &[1, 2]))
+            .collect();
+        assert!(
+            world.lines() == lines,
+            "each line once, in the order of the walk"
+        );
+        let (ticked, most) = within(16, || world.tick());
+        assert_eq!(ticked, (0, 0, Vec::new()));
+        assert!(most <= 4, "{most} handles were open at once");
+    }
+
+    /// A transcript that was refused before its first read, and that passes later, is read on from
+    /// its end with a progress that the store takes, and the transcripts after it are read as well.
+    #[test]
+    fn a_transcript_refused_before_its_first_read_does_not_stop_the_import() {
+        let mut world = World::new("import-refused-first", &[]);
+        let paths = many(&world.projects, 0..3, &[1, 2]);
+        world.grants.grant(&paths[0]);
+        world.grants.grant(&paths[1]);
+        assert_eq!(world.tick().0, 1);
+        world.grants.take(&paths[0]);
+        world.grants.take(&paths[1]);
+        let later = many(&world.projects, 3..4, &[1]);
+        let (parts, back, said) = world.tick();
+        assert_eq!((parts, back, said.len()), (1, 2, 2), "{said:?}");
+        world.restart();
+        for path in &paths {
+            append(path, &n(path, 3));
+        }
+        assert_eq!(world.tick(), (3, 0, Vec::new()));
+        let read = [
+            lines_of(&paths[2], &[1, 2]),
+            n(&later[0], 1),
+            n(&paths[0], 3),
+            n(&paths[1], 3),
+            n(&paths[2], 3),
+        ];
+        assert_eq!(world.lines(), read.concat());
+    }
+
+    /// A tick that meets the limit of open files loses nothing for good: once there is room again,
+    /// after a start or without one, every line of every transcript is read, each once.
+    #[test]
+    fn a_tick_at_the_limit_of_open_files_loses_nothing() {
+        let mut world = World::new("import-limit", &[]);
+        let paths = many(&world.projects, 0..60, &[1, 2]);
+        for limit in 0..12 {
+            let _ = within(limit, || world.tick());
+        }
+        world.restart();
+        for _ in 0..3 {
+            world.tick();
+        }
+        let mut read: Vec<Vec<u8>> = world
+            .lines()
+            .split_inclusive(|&byte| byte == b'\n')
+            .map(<[u8]>::to_vec)
+            .collect();
+        read.sort();
+        let mut lines: Vec<Vec<u8>> = paths
+            .iter()
+            .flat_map(|path| [n(path, 1), n(path, 2)])
+            .collect();
+        lines.sort();
+        assert!(read == lines, "{} of {} lines", read.len(), lines.len());
+    }
+
+    /// The files that the memory of the importer of `world` marks, those of marked sessions among
+    /// them.
+    fn marked(world: &World) -> usize {
+        let memory = &world.importer.memory;
+        memory.marked.len() + (memory.bindings.values().filter(|session| session.marked)).count()
+    }
+
+    /// Whether the importer said that a tick ended early for want of open files.
+    fn early(said: &[String]) -> bool {
+        said.iter()
+            .any(|line| line.contains("ended this look early"))
+    }
+
+    /// The lines that the keeper of `world` took, in the order of their bytes, and the lines `ks` of
+    /// each transcript of `paths`, in the same order.
+    fn taken_and_held(
+        world: &World,
+        paths: &[PathBuf],
+        ks: &[u32],
+    ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let mut taken: Vec<Vec<u8>> = world
+            .lines()
+            .split_inclusive(|&byte| byte == b'\n')
+            .map(<[u8]>::to_vec)
+            .collect();
+        let mut held: Vec<Vec<u8>> = paths
+            .iter()
+            .flat_map(|path| ks.iter().map(|&k| n(path, k)))
+            .collect();
+        taken.sort();
+        held.sort();
+        (taken, held)
+    }
+
+    /// The judgement of the system, for whose judgement `at`, counted from none over every one that
+    /// a tick asks, the system has no more open files.
+    struct Starved {
+        looks: folders::Looks,
+        at: u32,
+        asked: Cell<u32>,
+    }
+
+    impl Starved {
+        fn asks(&self) -> io::Result<()> {
+            let asked = self.asked.replace(self.asked.get() + 1);
+            if asked == self.at {
+                return Err(no_more());
+            }
+            Ok(())
+        }
+    }
+
+    impl Judge for Starved {
+        fn way(&self, folder: &Path) -> io::Result<()> {
+            self.asks()?;
+            self.looks.way(folder)
+        }
+
+        fn accounts_changed(&self) -> Option<u128> {
+            Some(0)
+        }
+
+        fn judge(&self, handle: &Handle, path: &Path, what: What) -> io::Result<()> {
+            self.asks()?;
+            self.looks.judge(handle, path, what)
+        }
+    }
+
+    /// Runs what it is given where the system gives as many opens as it is told, and refuses the next.
+    type Refusal = fn(u64, &mut dyn FnMut());
+
+    /// The ways in which the system refuses the open after those that it gives: every later one as
+    /// well, and that one alone.
+    const REFUSALS: [Refusal; 2] = [
+        |opens, run| open::after(opens, run),
+        |opens, run| open::but_one(opens, run),
+    ];
+
+    /// A want of open files says nothing of a transcript, wherever it comes: at each open and each
+    /// listing of a tick, alone and with every open after it, and at each of its judgements, of the way, a folder and a transcript,
+    /// before a read and after one. The tick says so and ends, it marks and refuses nothing, and
+    /// every line is read once in the end.
+    #[test]
+    fn a_want_of_open_files_marks_nothing_wherever_it_comes() {
+        for (mode, judged) in [(0, false), (1, false), (0, true)] {
+            let name = format!("import-want-{mode}-{judged}");
+            let mut world = World::new(&name, &[]);
+            let paths = many(&world.projects, 0..3, &[1, 2]);
+            let late = world.projects.join("p-late").join("inner");
+            std::fs::create_dir_all(&late).unwrap();
+            let mut ended = 0;
+            loop {
+                let judge = Starved {
+                    looks: folders::Looks::default(),
+                    at: if judged { ended } else { u32::MAX },
+                    asked: Cell::new(0),
+                };
+                // Each tick finds something to read in each file.
+                for path in &paths {
+                    append(path, &n(path, 3 + ended));
+                }
+                let opens = if judged { u64::MAX } else { u64::from(ended) };
+                let mut ticked = Ticked::default();
+                REFUSALS[mode](opens, &mut || {
+                    ticked = world.importer.tick_by(&mut world.kept, &judge);
+                });
+                assert_eq!(marked(&world), 0, "{mode} {judged} {ended}");
+                assert!(world.importer.refused.is_empty(), "{judged} {ended}");
+                if !early(&ticked.said) {
+                    assert_eq!(ticked.said, Vec::<String>::new(), "{judged} {ended}");
+                    break;
+                }
+                if judged {
+                    assert_eq!(judge.asked.get(), ended + 1, "the tick ends at the want");
+                }
+                assert_eq!(ticked.said.len(), 1, "{:?}", ticked.said);
+                ended += 1;
+            }
+            assert!(ended > 12, "{judged}: {ended} ticks ended early");
+            let ks: Vec<u32> = (1..=3 + ended).collect();
+            let (taken, held) = taken_and_held(&world, &paths, &ks);
+            assert!(taken == held, "{} of {} lines", taken.len(), held.len());
+        }
+    }
+
+    /// A folder that a walk saw refused before the walk ended early for want of open files is
+    /// marked, with the session under it, in the home as well: what was written under the grant is
+    /// passed over once the folder passes, though no whole tick saw it refused.
+    #[test]
+    fn what_a_walk_saw_refused_before_it_ended_early_is_kept() {
+        struct Ends<'a>(&'a Grants, PathBuf);
+        impl Judge for Ends<'_> {
+            fn way(&self, folder: &Path) -> io::Result<()> {
+                self.0.way(folder)
+            }
+
+            fn judge(&self, handle: &Handle, path: &Path, what: What) -> io::Result<()> {
+                if path == self.1 {
+                    return Err(no_more());
+                }
+                self.0.judge(handle, path, what)
+            }
+
+            fn walked(&self) {
+                panic!("a walk that ended early is no whole one");
+            }
+        }
+        let mut world = World::new("import-want-refused", &["p-one"]);
+        let session = world.session("p-one");
+        let folder = session.parent().unwrap().to_owned();
+        let last = world.projects.join("p-two");
+        std::fs::create_dir_all(&last).unwrap();
+        world.grants.grant(&folder);
+        append(&session, &n(&session, 2));
+        let judge = Ends(&world.grants, last);
+        let ticked = world.importer.tick_by(&mut world.kept, &judge);
+        assert!(early(&ticked.said), "{:?}", ticked.said);
+        assert_eq!((ticked.parts, marked(&world)), (0, 2));
+        world.grants.take(&folder);
+        starts(&mut world, None);
+        let (_, back, said) = world.tick();
+        assert_eq!(back, 1, "{said:?}");
+        append(&session, &n(&session, 3));
+        world.tick();
+        assert_eq!(world.lines(), lines_of(&session, &[1, 3]));
+    }
+
+    /// A want of open files gives a session to no other file of it, wherever it comes: a copy that
+    /// the walk finds first does not take a session whose file the walk or the read did not reach,
+    /// and where none is bound yet, the first of the walk is bound still.
+    #[test]
+    fn a_want_of_open_files_gives_no_session_to_another_file() {
+        for (mode, bound) in [(0, false), (0, true), (1, false), (1, true)] {
+            let mut opens = 0;
+            loop {
+                let mut world = World::new(&format!("import-want-copy-{opens}"), &[]);
+                let first = world.session("p-one");
+                let last = world.session("p-two");
+                let session = if bound { &last } else { &first };
+                for path in [&first, &last] {
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                }
+                std::fs::write(session, n(session, 1)).unwrap();
+                if bound {
+                    world.tick();
+                }
+                let other = if bound { &first } else { &last };
+                std::fs::write(other, lines_of(other, &[1, 8, 9])).unwrap();
+                append(session, &n(session, 2));
+                let mut said = Vec::new();
+                REFUSALS[mode](opens, &mut || said = world.tick().2);
+                world.tick();
+                append(session, &n(session, 3));
+                world.tick();
+                assert_eq!(
+                    world.lines(),
+                    lines_of(session, &[1, 2, 3]),
+                    "{mode} {bound} {opens}"
+                );
+                if !early(&said) {
+                    break;
+                }
+                opens += 1;
+            }
+            assert!(opens > 6, "{mode} {bound}: {opens} ticks ended early");
+        }
+    }
+
+    /// A transcript that does not open at its read for a cause of its own is refused by a look at it,
+    /// and where that look meets a want of open files it says nothing yet: the transcript is refused
+    /// on a tick whose look reads. A want that comes after the refusal, as at the write of the mark,
+    /// takes nothing of it back.
+    #[cfg(unix)]
+    #[test]
+    fn a_look_at_a_transcript_that_does_not_open_waits_for_an_open_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        struct Closes<'a>(&'a Grants, &'a Path);
+        impl Judge for Closes<'_> {
+            fn way(&self, folder: &Path) -> io::Result<()> {
+                self.0.way(folder)
+            }
+
+            fn judge(&self, handle: &Handle, path: &Path, what: What) -> io::Result<()> {
+                self.0.judge(handle, path, what)
+            }
+
+            fn glimpsed(&self, _: &Path, _: Kind, own: Option<bool>) -> bool {
+                own.expect("a refusal rests on a look that read the transcript and its owner")
+            }
+
+            fn walked(&self) {
+                std::fs::set_permissions(self.1, std::fs::Permissions::from_mode(0o000)).unwrap();
+            }
+        }
+        for refusal in REFUSALS {
+            let (mut opens, mut waited) = (0, 0);
+            loop {
+                let mut world = World::new("import-want-look", &[]);
+                let session = many(&world.projects, 0..1, &[1, 2]).remove(0);
+                let mut said = Vec::new();
+                refusal(opens, &mut || {
+                    let judge = Closes(&world.grants, &session);
+                    said = world.importer.tick_by(&mut world.kept, &judge).said;
+                });
+                let refused = said
+                    .iter()
+                    .any(|line| line.contains("does not open at its read"));
+                assert_eq!(marked(&world), usize::from(refused), "{opens}: {said:?}");
+                if !early(&said) {
+                    assert!(refused, "{said:?}");
+                    break;
+                }
+                waited += u64::from(!refused);
+                opens += 1;
+            }
+            assert!(
+                waited > 6,
+                "{waited} of {opens} ticks ended before the refusal"
+            );
+        }
+    }
+
+    /// What another account, or the user, does to a transcript between the read that chose it for
+    /// its session and the read that hands it on, while the tick holds another one open.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Between {
+        /// Another file is put in its place.
+        Replaced,
+        /// A link to another file of the session is put in its place.
+        #[cfg(unix)]
+        Linked,
+        /// It is removed.
+        Gone,
+        /// A grant lets another account write it, which does.
+        Granted,
+        /// It is cut to its first line.
+        Cut,
+    }
+
+    /// The judgement of the grants of a test, which does `what` to the transcript `first` at the
+    /// first judgement of a read of the transcript `second`.
+    struct Doing<'a> {
+        grants: &'a Grants,
+        what: Between,
+        first: PathBuf,
+        second: PathBuf,
+        done: Cell<bool>,
+    }
+
+    impl Judge for Doing<'_> {
+        fn way(&self, folder: &Path) -> io::Result<()> {
+            self.grants.way(folder)
+        }
+
+        fn judge(&self, handle: &Handle, path: &Path, what: What) -> io::Result<()> {
+            if what == What::Read && path == self.second && !self.done.replace(true) {
+                let aside = self.first.with_extension("aside");
+                match self.what {
+                    Between::Replaced => {
+                        std::fs::rename(&self.first, &aside).unwrap();
+                        std::fs::write(&self.first, n(&self.first, 7)).unwrap();
+                    }
+                    #[cfg(unix)]
+                    Between::Linked => {
+                        std::fs::rename(&self.first, &aside).unwrap();
+                        std::os::unix::fs::symlink(&aside, &self.first).unwrap();
+                    }
+                    Between::Gone => std::fs::rename(&self.first, &aside).unwrap(),
+                    Between::Granted => {
+                        self.grants.grant(&self.first);
+                        append(&self.first, &n(&self.first, 7));
+                    }
+                    Between::Cut => {
+                        let file = std::fs::OpenOptions::new().write(true).open(&self.first);
+                        let first = u64::try_from(n(&self.first, 1).len()).unwrap();
+                        file.unwrap().set_len(first).unwrap();
+                    }
+                }
+            }
+            self.grants.judge(handle, path, what)
+        }
+    }
+
+    /// A transcript that the tick closed to read another is opened again under all that its first
+    /// opening asked: a file, or a link, that was put in its place is not read; a grant that came
+    /// meanwhile refuses it and marks it; one that is gone is not read; and one that was cut gives
+    /// what it still holds.
+    #[test]
+    fn what_comes_between_two_openings_of_a_transcript_is_seen_at_the_second() {
+        for (what, handed, marks) in [
+            (Between::Replaced, &[][..], 0),
+            #[cfg(unix)]
+            (Between::Linked, &[][..], 0),
+            (Between::Gone, &[][..], 0),
+            (Between::Granted, &[][..], 1),
+            (Between::Cut, &[1][..], 0),
+        ] {
+            let mut world = World::new(&format!("import-between-{what:?}").to_lowercase(), &[]);
+            let paths = many(&world.projects, 0..2, &[1, 2]);
+            let judge = Doing {
+                grants: &world.grants,
+                what,
+                first: paths[0].clone(),
+                second: paths[1].clone(),
+                done: Cell::new(false),
+            };
+            let ticked = world.importer.tick_by(&mut world.kept, &judge);
+            assert!(judge.done.get());
+            let first = lines_of(&paths[0], handed);
+            assert_eq!(
+                world.lines(),
+                [first, lines_of(&paths[1], &[1, 2])].concat(),
+                "{what:?}: {:?}",
+                ticked.said
+            );
+            assert_eq!(marked(&world), marks, "{what:?}");
+        }
+    }
+
+    /// A line too long to hand on counts among the lines read and among those skipped, as each line
+    /// that was passed over does, so that the lines of a progress are all the lines up to it.
+    #[test]
+    fn a_progress_counts_the_lines_that_were_passed_over() {
+        let mut world = World::new("import-counted", &["p-one"]);
+        let session = world.session("p-one");
+        let length = std::fs::metadata(&session).unwrap().len();
+        let long = std::fs::OpenOptions::new().write(true).open(&session);
+        let end = length + u64::try_from(BOUNDS.line).unwrap();
+        long.unwrap().set_len(end).unwrap();
+        append(&session, b"\n");
+        append(&session, &n(&session, 3));
+        for _ in 0..3 {
+            world.tick();
+        }
+        assert_eq!(world.lines(), lines_of(&session, &[1, 3]));
+        let progress = world.importer.progressed.0.values().next().unwrap();
+        assert_eq!((progress.lines, progress.skipped), (3, 1));
+    }
+
+    /// Stops the importer of `world`, writes the memory that `edit` makes of its own as an older
+    /// build wrote it, which names no doubted files, and starts it again, in a home whose first folder
+    /// was listed at `listed`.
+    fn older(world: &mut World, listed: Option<u128>, edit: impl FnOnce(&mut Memory)) {
+        world.importer.stop(&mut world.kept);
+        let mut memory = world.importer.memory.clone();
+        edit(&mut memory);
+        memory.write(world.home.folder(), "claude-code").unwrap();
+        let file = super::super::memory::file(world.home.folder(), "claude-code");
+        let mut text: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(text.as_object_mut().unwrap().remove("doubted").is_some());
+        std::fs::write(&file, text.to_string()).unwrap();
+        starts(world, listed);
+    }
+
+    /// Starts the importer of `world` from its home and its log, with no stop, in a home whose
+    /// first folder was listed at `listed`.
+    fn starts(world: &mut World, listed: Option<u128>) {
+        world.importer = Importer::start(
+            world.home.folder(),
+            "claude-code",
+            no_resume,
+            &mut world.kept,
+        )
+        .unwrap();
+        world.importer.first_listed = listed;
+    }
+
+    /// The identity of the file or the folder at `path`.
+    fn identity(path: &Path) -> Identity {
+        match Handle::at(path).unwrap() {
+            Opened::File(at) | Opened::Folder(at) => at.identity().unwrap(),
+            Opened::Link | Opened::Other => {
+                panic!("{} is neither a file nor a folder", path.display())
+            }
+        }
+    }
+
+    /// When the file at `path` was last changed in any way, where the system tells it.
+    fn changed(path: &Path) -> Option<u128> {
+        let Opened::File(file) = Handle::at(path).unwrap() else {
+            panic!("{} is no file", path.display());
+        };
+        file.changed().unwrap()
+    }
+
+    /// Appends the line `k` to the file at `path` until the clock of the file system says that it
+    /// changed after the file at `before` did.
+    fn append_after(path: &Path, k: u32, before: &Path) {
+        let length = std::fs::metadata(path).unwrap().len();
+        loop {
+            append(path, &n(path, k));
+            if cfg!(windows) || changed(path) > changed(before) {
+                return;
+            }
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_len(length).unwrap();
+        }
+    }
+
+    /// The body of the progress that an older build wrote of the transcript at `path` that holds
+    /// the lines 1 to 3, where it handed on the first alone, `read` says how far it read, and
+    /// `skipped` lines were passed over.
+    fn older_progress(path: &Path, read: u64, skipped: u64) -> Value {
+        let key = path.file_stem().unwrap().to_str().unwrap();
+        let progress = Progress {
+            resume: Resume::new("v1:l=1".to_owned()),
+            followed: follow::Followed {
+                read,
+                head: follow::Head::of(&n(path, 1), BOUNDS.head),
+                scanned: None,
+            },
+            lines: 1,
+            skipped,
+        };
+        progress.body("claude-code", key)
+    }
+
+    /// The home that an older build left at the limit of open files, with the transcripts that it
+    /// left so, and with what each holds beside: three that nothing changed since before the first
+    /// folder was listed, one never read and marked, one read in part and marked with its session, and one
+    /// whose rest it passed over; and the like of the first two that changed after.
+    fn left_at_the_limit(name: &str) -> (World, Vec<PathBuf>, Option<u128>) {
+        let mut world = World::new(name, &[]);
+        let paths = many(&world.projects, 0..5, &[1, 2, 3]);
+        let first = u64::try_from(n(&paths[0], 1).len()).unwrap();
+        let whole = std::fs::metadata(&paths[0]).unwrap().len();
+        append_after(&paths[3], 4, &paths[2]);
+        append_after(&paths[4], 4, &paths[2]);
+        let listed = changed(&paths[3]).min(changed(&paths[4]));
+        world.kept.bodies = vec![
+            older_progress(&paths[1], first, 0),
+            older_progress(&paths[2], whole, 2),
+            older_progress(&paths[4], first, 0),
+        ];
+        let bound = |path: &Path, marked: bool| {
+            let key = path.file_stem().unwrap().to_str().unwrap().to_owned();
+            let binding = Binding {
+                identity: identity(path),
+                hint: path.to_owned(),
+                above: vec![identity(&world.projects), identity(path.parent().unwrap())],
+                marked,
+            };
+            (key, binding)
+        };
+        let bindings = [
+            bound(&paths[1], true),
+            bound(&paths[2], false),
+            bound(&paths[4], true),
+        ];
+        let marks = [0, 1, 3, 4].map(|at| identity(&paths[at]));
+        older(&mut world, listed, |memory| {
+            memory.bindings = BTreeMap::from(bindings);
+            memory.marked = BTreeSet::from(marks);
+        });
+        (world, paths, listed)
+    }
+
+    /// The lines that the import of the home of [`left_at_the_limit`] hands on: where the system
+    /// tells when a file was changed, every line of the three that nothing changed that was not
+    /// handed on before, and none that was; and nothing of the two that changed after, whose marks
+    /// stay, as they do on Windows for each. A later line of each is read.
+    fn left_lines(paths: &[PathBuf]) -> Vec<Vec<u8>> {
+        let mut lines: Vec<Vec<u8>> = if cfg!(unix) {
+            [
+                lines_of(&paths[0], &[1, 2, 3]),
+                lines_of(&paths[1], &[2, 3]),
+                lines_of(&paths[2], &[2, 3]),
+            ]
+            .concat()
+            .split_inclusive(|&byte| byte == b'\n')
+            .map(<[u8]>::to_vec)
+            .collect()
+        } else {
+            Vec::new()
+        };
+        lines.extend(paths.iter().map(|path| n(path, 5)));
+        lines.sort();
+        lines
+    }
+
+    /// A home that an older build left at the limit of open files goes on by itself at its first
+    /// start: it takes up what the log says was read. A transcript that did not change since
+    /// before the first folder was listed loses its mark, or goes back to where its rest was passed over, and
+    /// each line that was not handed on is, once; one that changed after keeps its mark, is read on
+    /// from its end and said; and the store takes every progress.
+    #[test]
+    fn a_home_that_an_older_build_left_at_the_limit_goes_on() {
+        let (mut world, paths, listed) = left_at_the_limit("import-older");
+        assert_eq!(world.importer.memory.doubted.len(), 5);
+        let (_, back, said) = world.tick();
+        assert_eq!(back, if cfg!(unix) { 2 } else { 4 }, "{said:?}");
+        let again = said.iter().filter(|line| line.contains("an earlier build"));
+        assert_eq!(again.count(), usize::from(cfg!(unix)), "{said:?}");
+        let kept = Memory::read(world.home.folder(), "claude-code").unwrap();
+        assert_eq!(
+            (kept.older, kept.doubted, kept.marked),
+            (false, BTreeSet::new(), BTreeSet::new())
+        );
+        assert_eq!(world.tick(), (0, 0, Vec::new()));
+        for path in &paths {
+            append(path, &n(path, 5));
+        }
+        world.importer.stop(&mut world.kept);
+        starts(&mut world, listed);
+        assert_eq!(world.tick(), (5, 0, Vec::new()));
+        assert_eq!(taken_and_held(&world, &[], &[]).0, left_lines(&paths));
+    }
+
+    /// The home of an older build is put right whatever stops the first ticks: the memory that
+    /// cannot be written after the progress was put back, a want of open files at each open of the
+    /// tick in turn, and a daemon that is killed at the first part. No line is lost, and none is read
+    /// twice after a stop. After a crash the lines of parts that carried no progress are read once
+    /// more, as after every crash (the module doc, The progress in the log): the store holds their
+    /// events once.
+    #[test]
+    fn a_home_of_an_older_build_is_put_right_whatever_stops_it() {
+        let whole = |world: &mut World, paths: &[PathBuf]| {
+            for _ in 0..2 {
+                world.tick();
+            }
+            for path in paths {
+                append(path, &n(path, 5));
+            }
+            world.tick();
+            taken_and_held(world, &[], &[]).0
+        };
+        let (mut world, paths, listed) = left_at_the_limit("import-older-unwritten");
+        let beside = unwritable(&world);
+        assert_eq!(world.tick().0, 0);
+        std::fs::remove_dir(beside).unwrap();
+        starts(&mut world, listed);
+        assert_eq!(whole(&mut world, &paths), left_lines(&paths));
+        let (mut world, paths, listed) = left_at_the_limit("import-older-killed");
+        assert_eq!(world.killed(), cfg!(unix));
+        world.importer.first_listed = listed;
+        assert_eq!(whole(&mut world, &paths), left_lines(&paths));
+        // A want at each open of the tick, alone and with every later one, and at each judgement.
+        for (want, stops) in (0..3).flat_map(|want| [(want, true), (want, false)]) {
+            let mut opens = 0;
+            loop {
+                let (mut world, paths, listed) = left_at_the_limit("import-older-want");
+                let mut said = Vec::new();
+                if let Some(refusal) = REFUSALS.get(want) {
+                    refusal(u64::from(opens), &mut || said = world.tick().2);
+                } else {
+                    let judge = Starved {
+                        looks: folders::Looks::default(),
+                        at: opens,
+                        asked: Cell::new(0),
+                    };
+                    said = world.importer.tick_by(&mut world.kept, &judge).said;
+                }
+                if stops {
+                    world.importer.stop(&mut world.kept);
+                }
+                starts(&mut world, listed);
+                let mut taken = whole(&mut world, &paths);
+                if !stops {
+                    let thrice = taken.windows(3).any(|of| of[0] == of[2]);
+                    assert!(!thrice, "{want} {opens}: a line is read a third time");
+                    taken.dedup();
+                }
+                assert_eq!(taken, left_lines(&paths), "{want} {opens}, a stop: {stops}");
+                if !early(&said) {
+                    break;
+                }
+                opens += 1;
+            }
+            assert!(opens > 12, "{want}: {opens} ticks ended early");
+        }
+    }
+
+    /// The judgement of a transcript whose group may write it rests on the accounts, and a change of
+    /// them changes nothing on the file: a mark of an older build on such a file goes only where the
+    /// accounts did not change since before the first folder was listed, and where the system tells
+    /// that. Where the group may not write the file, the accounts say nothing of it.
+    #[cfg(unix)]
+    #[test]
+    fn a_mark_on_a_file_that_its_group_may_write_goes_by_the_accounts_as_well() {
+        use std::os::unix::fs::PermissionsExt as _;
+        struct Passing(Option<u128>);
+        impl Judge for Passing {
+            fn way(&self, _folder: &Path) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn judge(&self, _handle: &Handle, _path: &Path, _what: What) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn accounts_changed(&self) -> Option<u128> {
+                self.0
+            }
+        }
+        for (mode, after, goes) in [
+            (0o600, None, true),
+            (0o644, None, true),
+            (0o644, Some(1), true),
+            (0o664, None, false),
+            (0o664, Some(1), false),
+            (0o664, Some(0), false),
+            (0o664, Some(-1), true),
+            (0o620, Some(1), false),
+        ] {
+            let mut world = World::new("import-older-accounts", &[]);
+            let session = many(&world.projects, 0..1, &[1, 2]).remove(0);
+            std::fs::set_permissions(&session, std::fs::Permissions::from_mode(mode)).unwrap();
+            let listed = changed(&session).unwrap() + 1;
+            older(&mut world, Some(listed), |memory| {
+                memory.marked = BTreeSet::from([identity(&session)]);
+            });
+            let judge = Passing(after.map(|after| listed.checked_add_signed(after).unwrap()));
+            world.importer.tick_by(&mut world.kept, &judge);
+            let lines = if goes {
+                lines_of(&session, &[1, 2])
+            } else {
+                Vec::new()
+            };
+            assert_eq!(world.lines(), lines, "{mode:o}, accounts {after:?}");
+        }
+    }
+
+    /// Another account that shares the group of the user may write a transcript at the first look,
+    /// which refuses and marks it, and leaves the group then, which leaves no trace on the file. The
+    /// mark is right, and it stays in the home of an older build, which says nothing of why it was
+    /// set.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mark_that_an_account_of_the_group_set_stays_when_the_account_leaves_it() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let mut world = World::new("import-older-group", &[]);
+        let session = many(&world.projects, 0..1, &[1, 2]).remove(0);
+        std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o664)).unwrap();
+        for folder in [&world.projects, session.parent().unwrap()] {
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let metadata = std::fs::metadata(&session).unwrap();
+        let shared_by = |shared: &'static [&'static str]| {
+            folders::Looks::of(Box::new(System {
+                user: metadata.uid(),
+                gid: metadata.gid(),
+                shared,
+            }))
+        };
+        let looks = shared_by(&["dana", "eli"]);
+        world.importer.tick_by(&mut world.kept, &looks);
+        assert_eq!(
+            world.importer.memory.marked,
+            BTreeSet::from([identity(&session)])
+        );
+        older(&mut world, Some(u128::MAX), |_| ());
+        for _ in 0..2 {
+            world
+                .importer
+                .tick_by(&mut world.kept, &shared_by(&["dana"]));
+        }
+        assert_eq!(world.lines(), b"");
+        append(&session, &n(&session, 3));
+        world
+            .importer
+            .tick_by(&mut world.kept, &shared_by(&["dana"]));
+        assert_eq!(world.lines(), n(&session, 3));
+    }
+
+    /// A mark that this build sets on a file that an older one had marked is its own, and is doubted
+    /// no more: what the file holds is passed over once it passes, though it did not change since
+    /// before the first folder was listed. A refusal of the file itself sets it, of one that an older
+    /// build marked and of one that it read on from its end alone, and so does one of the folder over
+    /// them.
+    #[test]
+    fn a_refusal_that_this_build_sees_is_not_doubted() {
+        for (at, folder, passes) in [(0, false, 1), (2, false, 0), (0, true, 4)] {
+            let (mut world, paths, _) = left_at_the_limit("import-older-refused");
+            world.importer.first_listed = Some(u128::MAX);
+            let refused = if folder {
+                paths[at].parent().unwrap()
+            } else {
+                &paths[at]
+            };
+            world.grants.grant(refused);
+            world.tick();
+            world.grants.take(refused);
+            let (_, back, said) = world.tick();
+            assert_eq!(back, passes, "{said:?}");
+            let lines = world.lines();
+            let of = |path: &Path| {
+                let mut lines = lines.split_inclusive(|&byte| byte == b'\n');
+                lines.any(|line| (1..=4).any(|k| line == n(path, k)))
+            };
+            assert!(!of(&paths[at]), "{at} {folder}");
+            assert_eq!(paths.iter().any(|path| of(path)), cfg!(unix) && !folder);
+            for _ in 0..2 {
+                assert_eq!(world.tick(), (0, 0, Vec::new()), "{at} {folder}");
+            }
+            assert_eq!(world.lines(), lines, "{at} {folder}");
+        }
+    }
+
+    /// A judgement that turns while the healing looks at a transcript whose rest an older build passed
+    /// over, or while the tick reads it after, marks it at once: nothing of it that was not handed on
+    /// before the refusal is handed on after it. Each judgement of its handles refuses in turn. Where
+    /// the memory cannot be written, the tick ends before its reads and the healing alone sees the
+    /// refusal: what is written before the next look is passed over as well.
+    #[test]
+    fn a_judgement_that_turns_while_an_older_mark_is_looked_at_marks() {
+        struct Once<'a> {
+            path: &'a Path,
+            at: u32,
+            asked: Cell<u32>,
+        }
+        impl Judge for Once<'_> {
+            fn way(&self, _folder: &Path) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn accounts_changed(&self) -> Option<u128> {
+                Some(0)
+            }
+
+            fn judge(&self, _handle: &Handle, path: &Path, what: What) -> io::Result<()> {
+                if path == self.path && matches!(what, What::Read | What::After) {
+                    let asked = self.asked.replace(self.asked.get() + 1);
+                    if asked == self.at {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "refused once",
+                        ));
+                    }
+                }
+                Ok(())
+            }
+        }
+        for unwritten in [false, true] {
+            let mut at = 0;
+            loop {
+                let (mut world, paths, _) = left_at_the_limit("import-older-turns");
+                let of = |world: &World| {
+                    let lines = world.lines();
+                    let lines = lines.split_inclusive(|&byte| byte == b'\n');
+                    lines
+                        .filter(|line| (1..=5).any(|k| *line == n(&paths[2], k)))
+                        .count()
+                };
+                let judge = Once {
+                    path: &paths[2],
+                    at,
+                    asked: Cell::new(0),
+                };
+                let beside = unwritten.then(|| unwritable(&world));
+                world.importer.tick_by(&mut world.kept, &judge);
+                let handed = of(&world);
+                if let Some(beside) = beside {
+                    assert_eq!(handed, 0, "{at}");
+                    std::fs::remove_dir(beside).unwrap();
+                }
+                let refused = judge.asked.get() > at;
+                if refused && unwritten {
+                    append(&paths[2], &n(&paths[2], 5));
+                }
+                for _ in 0..2 {
+                    world.tick();
+                }
+                if !refused {
+                    assert_eq!(of(&world), if cfg!(unix) { 2 } else { 0 });
+                    break;
+                }
+                assert_eq!(of(&world), handed, "{at}, unwritten: {unwritten}");
+                at += 1;
+            }
+            let least = if cfg!(unix) && !unwritten { 4 } else { 0 };
+            assert!(at > least, "{at} judgements");
+        }
+    }
+
+    /// A file that an older build passed over and that was moved since into a folder which the first
+    /// look of this build refuses takes the mark of that folder once the folder passes, and is
+    /// doubted no more: what it holds is passed over, and nothing says that it is read on.
+    #[test]
+    fn a_file_moved_into_a_refused_folder_is_not_doubted() {
+        let (mut world, paths, _) = left_at_the_limit("import-older-moved");
+        world.importer.first_listed = Some(u128::MAX);
+        let folder = world.projects.join("moved");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::rename(&paths[2], folder.join(paths[2].file_name().unwrap())).unwrap();
+        world.grants.grant(&folder);
+        world.tick();
+        world.grants.take(&folder);
+        for _ in 0..3 {
+            let said = world.tick().2;
+            assert!(
+                !said.iter().any(|line| line.contains("read on")),
+                "{said:?}"
+            );
+        }
+        let lines = world.lines();
+        let mut lines = lines.split_inclusive(|&byte| byte == b'\n');
+        assert!(!lines.any(|line| (1..=3).any(|k| line == n(&paths[2], k))));
+    }
+
+    /// A folder of another account that is refused marks the sessions whose files lie under it, and
+    /// no other thing keeps that mark: they are doubted no more, and once the folder passes, each is
+    /// read on from its end.
+    #[test]
+    fn a_session_under_a_refused_folder_of_another_account_is_not_doubted() {
+        let (mut world, paths, _) = left_at_the_limit("import-older-theirs");
+        world.importer.first_listed = Some(u128::MAX);
+        let folder = paths[1].parent().unwrap();
+        world.grants.theirs.borrow_mut().insert(folder.to_owned());
+        world.grants.grant(folder);
+        world.tick();
+        world.grants.take(folder);
+        for _ in 0..3 {
+            world.tick();
+        }
+        let lines = world.lines();
+        for path in [&paths[1], &paths[2], &paths[4]] {
+            let mut lines = lines.split_inclusive(|&byte| byte == b'\n');
+            assert!(!lines.any(|line| (1..=4).any(|k| line == n(path, k))));
+        }
+    }
+
+    /// The file that a session leaves for another is marked by this build and doubted no more,
+    /// though an older build had marked it: where it takes its session back, it is read on from its
+    /// end, though it holds a line more than the copy that held the session meanwhile.
+    #[test]
+    fn a_doubted_file_that_its_session_leaves_is_not_doubted() {
+        let (mut world, paths, _) = left_at_the_limit("import-older-left");
+        world.importer.first_listed = Some(u128::MAX);
+        let session = &paths[1];
+        let aside = world.home.folder().join("aside");
+        std::fs::rename(session, &aside).unwrap();
+        let copy = world
+            .projects
+            .join("a-copy")
+            .join(session.file_name().unwrap());
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(&copy, [n(session, 1), n(session, 2)].concat()).unwrap();
+        world.tick();
+        std::fs::rename(&aside, session).unwrap();
+        std::fs::remove_file(&copy).unwrap();
+        for _ in 0..3 {
+            world.tick();
+        }
+        append(session, &n(session, 5));
+        world.tick();
+        let lines = world.lines();
+        let taken: Vec<u32> = (1..=5)
+            .filter(|&k| {
+                let mut lines = lines.split_inclusive(|&byte| byte == b'\n');
+                lines.any(|line| line == n(session, k))
+            })
+            .collect();
+        assert_eq!(taken, [5]);
+    }
+
+    /// The place after the lines that were handed on, and the lines after it: a line longer than
+    /// the follower hands on is not one of them, and where the file holds fewer there is none.
+    #[test]
+    fn the_place_after_the_lines_handed_on() {
+        struct Held(&'static [u8]);
+        impl Files for Held {
+            fn length(&self, _path: &Path) -> io::Result<Option<u64>> {
+                Ok(u64::try_from(self.0.len()).ok())
+            }
+
+            fn read_at(&self, _path: &Path, from: u64, most: usize) -> io::Result<Vec<u8>> {
+                let from = usize::try_from(from).map_err(io::Error::other)?;
+                let rest = self.0.get(from..).unwrap_or_default();
+                // A part ends anywhere in a line.
+                Ok(rest[..rest.len().min(most).min(3)].to_vec())
+            }
+        }
+        let held = Held(b"aa\nlonger\nbb\n\ncc\n");
+        let of =
+            |lines: u64, longest: u64| after_lines(&held, Path::new("one"), lines, 17, longest);
+        assert_eq!(of(0, 7), Some((0, 5)));
+        assert_eq!(of(1, 7), Some((3, 4)));
+        assert_eq!(of(2, 7), Some((10, 3)));
+        assert_eq!(of(2, 6), Some((13, 2)));
+        assert_eq!(of(4, 6), Some((17, 0)));
+        assert_eq!(of(5, 7), Some((17, 0)));
+        assert_eq!(of(5, 6), None);
+        assert_eq!(after_lines(&held, Path::new("one"), 1, 18, 7), None);
+    }
+
+    /// Where the system gives no time of a birth or of a write, or a birth that is later than what the
+    /// home wrote says, the home does not tell when its first folder was listed; and in such a home no
+    /// mark of an older build goes: nothing that a mark hides is handed on, and a later line of each
+    /// transcript is.
+    #[test]
+    fn no_mark_goes_where_the_home_does_not_tell_when_its_first_folder_was_listed() {
+        use super::super::handle::trusted;
+        let times = [Some(20), Some(10), Some(10), Some(20)];
+        let told = |[first, home, ids, list]: [Option<u128>; 4]| trusted(first, home, ids, list);
+        assert_eq!(told(times), Some(20));
+        for at in 0..times.len() {
+            let mut unread = times;
+            unread[at] = None;
+            assert_eq!(told(unread), None, "the time {at} does not read");
+        }
+        assert_eq!(told([Some(20), Some(11), Some(10), Some(20)]), None);
+        assert_eq!(told([Some(21), Some(10), Some(10), Some(20)]), None);
+
+        // The home tells the time in the second case, and its transcripts lie on another volume.
+        for listed in [None, Some(u128::MAX)] {
+            let (mut world, paths, _) = left_at_the_limit("import-older-untold");
+            starts(&mut world, listed);
+            if listed.is_some() {
+                world.importer.volume = world.importer.volume.map(|volume| volume ^ 1);
+            }
+            for _ in 0..3 {
+                world.tick();
+            }
+            assert_eq!(world.lines(), b"", "{listed:?}");
+            for path in &paths {
+                append(path, &n(path, 5));
+            }
+            world.tick();
+            let (taken, held) = taken_and_held(&world, &paths, &[5]);
+            assert_eq!(taken, held, "{listed:?}");
+        }
+    }
+
+    /// Writes the ids of the home at `home` as they were drawn `earlier` milliseconds before the
+    /// home was born, and gives the time: 1970 where the system does not tell the birth.
+    fn draws(home: &Path, earlier: i64) -> Timestamp {
+        let born = std::fs::metadata(home).unwrap().created().ok();
+        let born = born.and_then(|born| born.duration_since(std::time::UNIX_EPOCH).ok());
+        let millis = born.map_or(0, |born| i64::try_from(born.as_millis()).unwrap() - earlier);
+        let at = Timestamp::from_unix_millis(millis).unwrap();
+        let ids = hive_store::ingest::Home {
+            node: NodeId::new(at, [7; RANDOM_BYTES]),
+            person: PersonId::new(at, [8; RANDOM_BYTES]),
+            unfiled: ProjectId::new(at, [9; RANDOM_BYTES]),
+        };
+        ids::write_ids(home, &ids).unwrap();
+        at
+    }
+
+    /// A home that was copied, with the times of its files and without, tells no time of its first
+    /// listing and lets no mark of an older build go, though the mark is on a transcript that was
+    /// mended since and did not change since the copy was made: the ids of the home are older than
+    /// its folder. The home that was copied tells it.
+    #[cfg(unix)]
+    #[test]
+    fn a_home_that_was_copied_lets_no_mark_go() {
+        for how in ["-R", "-Rp"] {
+            let mut world = World::new("import-older-copied", &[]);
+            let drawn = draws(world.home.folder(), 0);
+            let session = many(&world.projects, 0..1, &[1, 2]).remove(0);
+            older(&mut world, None, |memory| {
+                memory.marked = BTreeSet::from([identity(&session)]);
+            });
+            let place = Home::new("import-older-copy").unwrap();
+            let born = |home: &Path| std::fs::metadata(home).unwrap().created().ok();
+            // A copy in the millisecond in which the ids were drawn is told apart by nothing.
+            let copy = in_the_next(place.folder(), drawn, |copy| {
+                let copied = std::process::Command::new("cp")
+                    .arg(how)
+                    .args([world.home.folder(), copy])
+                    .status()
+                    .unwrap();
+                assert!(copied.success());
+            });
+            let start = |home: &Path, kept: &mut Logged| {
+                Importer::start(home, "claude-code", no_resume, kept).unwrap()
+            };
+            let mut kept = Logged::default();
+            let told = start(world.home.folder(), &mut kept).first_listed;
+            assert_eq!(told.is_some(), born(world.home.folder()).is_some(), "{how}");
+            let mut importer = start(&copy, &mut kept);
+            assert_eq!(importer.first_listed, None, "{how}");
+            assert_eq!(
+                importer.memory.doubted,
+                BTreeSet::from([identity(&session)])
+            );
+            for _ in 0..2 {
+                importer.tick_by(&mut kept, &world.grants);
+            }
+            assert_eq!(kept.lines, Vec::<Vec<u8>>::new(), "{how}");
+        }
+    }
+
+    /// The folder in `place` that `make` makes, made again until it was born after the millisecond of
+    /// `at`, where the system tells its birth.
+    #[cfg(unix)]
+    fn in_the_next(place: &Path, at: Timestamp, make: impl Fn(&Path)) -> PathBuf {
+        for turn in 0_u32.. {
+            let folder = place.join(turn.to_string());
+            make(&folder);
+            let Ok(born) = std::fs::metadata(&folder).unwrap().created() else {
+                return folder;
+            };
+            let born = born.duration_since(std::time::UNIX_EPOCH).unwrap();
+            if i64::try_from(born.as_millis()).unwrap() > at.unix_millis() {
+                return folder;
+            }
+        }
+        unreachable!("a later millisecond comes")
+    }
+
+    /// A transcript that was there before the first folder was listed is older than the time that the
+    /// home gives for it, though the home was made and started before the transcript was written; and
+    /// one written after is not. A home whose ids were drawn before its folder was born, or whose list
+    /// is older than the folder of the list, was put there with them, and tells no time.
+    #[test]
+    fn a_home_says_when_its_first_folder_was_listed() {
+        use super::super::handle::first_listed;
+        let before = Home::new("import-listed-before").unwrap();
+        let old = (before.folder()).join("10000000-0000-4000-8000-000000000001.jsonl");
+        let (home, drawn, list) = loop {
+            let home = Home::new("import-listed").unwrap();
+            let list = folders::list_file(home.folder(), "claude-code");
+            let drawn = draws(home.folder(), 0);
+            std::fs::write(&old, n(&old, 1)).unwrap();
+            assert_eq!(first_listed(home.folder(), Some(drawn), &list), None);
+            assert!(folders::add(home.folder(), "claude-code", before.folder()).unwrap());
+            let Some(first) = first_listed(home.folder(), Some(drawn), &list) else {
+                return assert!(
+                    std::fs::metadata(home.folder()).unwrap().created().is_err(),
+                    "the system tells the time and it is not taken"
+                );
+            };
+            // Both within one tick of the clock of the file system say nothing: again.
+            if changed(&old).is_none_or(|changed| changed < first) {
+                break (home, drawn, list);
+            }
+        };
+        let first = first_listed(home.folder(), Some(drawn), &list);
+        append(&old, &n(&old, 2));
+        assert!(changed(&old).is_none_or(|changed| Some(changed) >= first));
+        assert!(folders::add(home.folder(), "claude-code", home.folder()).unwrap());
+        assert_eq!(
+            first_listed(home.folder(), Some(drawn), &list),
+            first,
+            "a second folder"
+        );
+        let earlier = Timestamp::from_unix_millis(drawn.unix_millis() - 1).unwrap();
+        assert_eq!(first_listed(home.folder(), Some(earlier), &list), None);
+        assert_eq!(first_listed(home.folder(), None, &list), None);
+        let opened = std::fs::OpenOptions::new().write(true).open(&list).unwrap();
+        opened
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            .unwrap();
+        assert_eq!(first_listed(home.folder(), Some(drawn), &list), None);
+    }
+
+    /// One step of a drawn order.
+    #[derive(Clone, Debug)]
+    enum Step {
+        /// A tick in which the system gives every open, or gives as many as the number and refuses
+        /// the next one by the way of [`REFUSALS`] of this place.
+        Tick(Option<(usize, u64)>),
+        /// A tick in which the store takes this many parts, and no more.
+        Short(usize),
+        /// A line written into one of the transcripts.
+        Write(usize),
+        /// A new transcript.
+        New,
+        /// A transcript moved into another folder.
+        Move(usize),
+        /// A stop and a start.
+        Restart,
+        /// A daemon that is killed at its first part, and a start.
+        Kill,
+    }
+
+    /// In every drawn order of ticks that meet the limit of open files at any open, of ticks that
+    /// the store stops, of writes, new transcripts, moves, stops and kills, each line of each
+    /// transcript is handed on, in the order of its file, and nothing is marked. No line is handed
+    /// on twice, but after a kill, whose lines the store holds once by their ids.
+    #[test]
+    fn every_drawn_order_with_a_want_of_open_files_hands_on_each_line_once() {
+        use proptest::prelude::*;
+        let step = prop_oneof![
+            6 => (0..REFUSALS.len(), 0_u64..80).prop_map(|wants| Step::Tick(Some(wants))),
+            1 => Just(Step::Tick(None)),
+            1 => (0_usize..4).prop_map(Step::Short),
+            4 => (0_usize..8).prop_map(Step::Write),
+            2 => Just(Step::New),
+            1 => (0_usize..8).prop_map(Step::Move),
+            1 => Just(Step::Restart),
+            1 => Just(Step::Kill),
+        ];
+        let config = proptest::test_runner::Config {
+            cases: 96,
+            ..hive_core::strategy::config()
+        };
+        let mut runner = proptest::test_runner::TestRunner::new(config);
+        let ran = runner.run(&proptest::collection::vec(step, 1..24), |steps| {
+            let killed = steps.iter().any(|step| matches!(step, Step::Kill));
+            let mut world = World::new("import-drawn", &[]);
+            // Each transcript, where it lies, by its first path, and the lines that it holds.
+            let mut held: Vec<(PathBuf, PathBuf, u32)> = Vec::new();
+            for step in steps {
+                match step {
+                    Step::Tick(None) => drop(world.tick()),
+                    Step::Tick(Some((mode, opens))) => {
+                        REFUSALS[mode](opens, &mut || drop(world.tick()));
+                    }
+                    Step::Short(parts) => {
+                        world.kept.stops_after = Some(world.kept.lines.len() + parts);
+                        world.tick();
+                        world.kept.stops_after = None;
+                    }
+                    Step::New => {
+                        let session = u32::try_from(held.len()).unwrap();
+                        let path = many(&world.projects, session..session + 1, &[1]).remove(0);
+                        held.push((path.clone(), path, 1));
+                    }
+                    Step::Restart => world.restart(),
+                    Step::Kill => drop(world.killed()),
+                    Step::Write(at) | Step::Move(at) if held.is_empty() => {
+                        let _ = at;
+                    }
+                    Step::Write(at) => {
+                        let at = at % held.len();
+                        let (_, path, lines) = &mut held[at];
+                        *lines += 1;
+                        append(path, &n(path, *lines));
+                    }
+                    Step::Move(at) => {
+                        let at = at % held.len();
+                        let (_, path, lines) = &mut held[at];
+                        let folder = world.projects.join(format!("m-{lines}"));
+                        std::fs::create_dir_all(&folder).unwrap();
+                        let to = folder.join(path.file_name().unwrap());
+                        std::fs::rename(&*path, &to).unwrap();
+                        *path = to;
+                    }
+                }
+                prop_assert_eq!(marked(&world), 0);
+            }
+            for _ in 0..2 {
+                world.tick();
+            }
+            let taken = world.lines();
+            for (_, path, lines) in &held {
+                // The fields that name the session, with which each of its lines begins.
+                let own = line(path, "");
+                let session = own.strip_suffix(b"}\n").unwrap();
+                let mut of: Vec<&[u8]> = Vec::new();
+                for line in taken.split_inclusive(|&byte| byte == b'\n') {
+                    if line.starts_with(session) && !(killed && of.contains(&line)) {
+                        of.push(line);
+                    }
+                }
+                let ks: Vec<u32> = (1..=*lines).collect();
+                prop_assert_eq!(of.concat(), lines_of(path, &ks));
+            }
+            Ok(())
+        });
+        if let Err(error) = ran {
+            panic!("{error}");
+        }
     }
 }

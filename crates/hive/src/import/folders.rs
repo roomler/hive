@@ -135,6 +135,8 @@ use std::path::{Path, PathBuf};
 use crate::daemon::home::others_may_write;
 use crate::daemon::home::{make_own_folder, read_own, write_own};
 
+use super::handle::wanting;
+
 /// The folder of the lists in the home.
 pub const FOLDER: &str = "import";
 
@@ -245,6 +247,9 @@ pub fn own_listed_by(folder: &Path, rule: &dyn Rule) -> io::Result<()> {
             return Ok(());
         }
         rule.above(above).map_err(|error| {
+            if wanting(&error) {
+                return error;
+            }
             io::Error::new(
                 error.kind(),
                 format!(
@@ -322,6 +327,9 @@ fn way(folder: &Path, rule: &dyn Rule) -> io::Result<Vec<PathBuf>> {
                     target.clone()
                 } else {
                     let target = rule.entry(&entry).map_err(|error| {
+                        if wanting(&error) {
+                            return error;
+                        }
                         io::Error::new(
                             error.kind(),
                             format!(
@@ -514,11 +522,13 @@ pub fn above_among(folder: &Path, users: &dyn Users) -> io::Result<()> {
     if mode & 0o002 != 0 {
         return Err(above());
     }
+    users.room()?;
     if access_acl(Place::Path(folder), users) == Some(false)
         && is_private(metadata.gid(), user, users)
     {
         return Ok(());
     }
+    users.room()?;
     Err(io::Error::new(io::ErrorKind::PermissionDenied, GROUP_WRITE))
 }
 
@@ -585,6 +595,10 @@ impl Users for Looks {
         self.users.file_system(place)
     }
 
+    fn accounts_changed(&self) -> Option<u128> {
+        self.users.accounts_changed()
+    }
+
     fn access_acl(&self, place: Place<'_>) -> Option<bool> {
         self.users.access_acl(place)
     }
@@ -597,6 +611,10 @@ impl Users for Looks {
         let answer = self.users.another_has_primary(gid, user);
         self.answers.borrow_mut().insert((gid, user), answer);
         answer
+    }
+
+    fn room(&self) -> io::Result<()> {
+        self.users.room()
     }
 }
 
@@ -648,6 +666,21 @@ pub trait Users {
     /// by a look over the accounts that the user database lists; `None` where the look fails or
     /// the system gives no such look.
     fn another_has_primary(&self, gid: u32, user: u32) -> Option<bool>;
+
+    /// When the accounts and the groups last changed, in nanoseconds since 1970, by the files that
+    /// hold them, and `None` where the system does not tell it.
+    fn accounts_changed(&self) -> Option<u128> {
+        None
+    }
+
+    /// Whether the process may open the files that a look over the accounts opens: the error of
+    /// the system where it has none for it ([`wanting`]). A look that finds no room fails in
+    /// silence, as an account that the database does not hold, and the check would take that for
+    /// what the accounts are. So the check asks for the room before it looks, and again before it
+    /// refuses, as another thread of the process may have taken it meanwhile.
+    fn room(&self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// [`own`] with the users and the groups that `users` gives. A folder that others may write by the
@@ -690,9 +723,11 @@ fn own_by(metadata: &std::fs::Metadata, place: Place<'_>, users: &dyn Users) -> 
     if !owned || metadata.mode() & 0o002 != 0 {
         return Err(not_own());
     }
+    users.room()?;
     if access_acl(place, users) == Some(false) && is_private(metadata.gid(), user, users) {
         return Ok(());
     }
+    users.room()?;
     Err(io::Error::new(io::ErrorKind::PermissionDenied, GROUP_WRITE))
 }
 
@@ -893,6 +928,24 @@ impl Users for SystemUsers {
     fn another_has_primary(&self, gid: u32, user: u32) -> Option<bool> {
         database::another_has_primary(gid, user)
     }
+
+    /// The later change of `/etc/passwd` and `/etc/group` on Linux. An account of a directory
+    /// service is in neither. macOS keeps its accounts in another place, which only the system
+    /// reads, so it tells nothing there.
+    fn accounts_changed(&self) -> Option<u128> {
+        #[cfg(target_os = "linux")]
+        {
+            let changed =
+                |file: &str| super::handle::changed(&std::fs::metadata(Path::new(file)).ok()?);
+            Some(changed("/etc/passwd")?.max(changed("/etc/group")?))
+        }
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+
+    fn room(&self) -> io::Result<()> {
+        database::room()
+    }
 }
 
 /// The calls of the system that read its user database, and the file system and the access ACL of
@@ -993,6 +1046,24 @@ mod database {
     #[cfg(not(target_os = "linux"))]
     pub(super) fn access_acl(_place: Place<'_>) -> Option<bool> {
         None
+    }
+
+    /// The files that a look over the accounts opens at once at the most: a file of the database,
+    /// and the sockets of the services that the system asks beside it.
+    const ROOM: usize = 8;
+
+    /// Whether the process may open [`ROOM`] more files, by opening the root folder that many
+    /// times. An open that fails for another cause says nothing of the room.
+    pub(super) fn room() -> std::io::Result<()> {
+        let mut held = Vec::with_capacity(ROOM);
+        for _ in 0..ROOM {
+            match std::fs::File::open("/") {
+                Ok(file) => held.push(file),
+                Err(error) if super::wanting(&error) => return Err(error),
+                Err(_) => break,
+            }
+        }
+        Ok(())
     }
 
     /// The size of the first buffer of a look-up.
@@ -1512,6 +1583,8 @@ pub fn list_file(home: &Path, harness: &str) -> PathBuf {
 /// The folders on the list of a harness, in the order they were added. A home with no list has
 /// none.
 pub fn listed(home: &Path, harness: &str) -> io::Result<Vec<PathBuf>> {
+    #[cfg(test)]
+    super::handle::open::one_more()?;
     let text = match read_own(&list_file(home, harness), LIST_MOST) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1774,6 +1847,113 @@ mod tests {
                 Some(false)
             }
         }
+    }
+
+    /// The accounts of `given`, where the process has no room for a look over them at the ask
+    /// `at`, counted from none.
+    #[cfg(target_os = "linux")]
+    struct Crowded {
+        given: Given,
+        at: u32,
+        asked: std::cell::Cell<u32>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Users for Crowded {
+        fn effective(&self) -> u32 {
+            self.given.effective()
+        }
+
+        fn user(&self, uid: u32) -> Option<(String, u32)> {
+            self.given.user(uid)
+        }
+
+        fn group(&self, gid: u32) -> Option<(String, Vec<String>)> {
+            self.given.group(gid)
+        }
+
+        fn file_system(&self, place: Place<'_>) -> Option<i64> {
+            self.given.file_system(place)
+        }
+
+        fn access_acl(&self, place: Place<'_>) -> Option<bool> {
+            self.given.access_acl(place)
+        }
+
+        fn another_has_primary(&self, gid: u32, user: u32) -> Option<bool> {
+            self.given.another_has_primary(gid, user)
+        }
+
+        fn room(&self) -> io::Result<()> {
+            let asked = self.asked.replace(self.asked.get() + 1);
+            if asked == self.at {
+                return Err(io::Error::from_raw_os_error(libc::EMFILE));
+            }
+            Ok(())
+        }
+    }
+
+    /// Where the process has no room for the files that a look over the accounts opens, the check of
+    /// a folder that its group may write gives that want and no refusal: before the look, and
+    /// after one that found the group shared, which it may have done for want of room. The looks
+    /// that the importer keeps ask as well.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_look_over_the_accounts_without_room_refuses_no_folder() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let home = Home::new("import-folders-room").unwrap();
+        let folder = home.folder().join("projects");
+        fs::create_dir_all(&folder).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o775)).unwrap();
+        let metadata = fs::metadata(&folder).unwrap();
+        let crowded = |members: &'static [&'static str], at: u32| Crowded {
+            given: Given {
+                user: metadata.uid(),
+                primary: metadata.gid(),
+                gid: metadata.gid(),
+                group: "dana",
+                members,
+                file_system: ext4(),
+                acl: Some(false),
+                acl_reads: std::cell::Cell::new(0),
+                another: Some(false),
+            },
+            at,
+            asked: std::cell::Cell::new(0),
+        };
+        let handle = super::super::handle::Handle::listed(&folder).unwrap();
+        /// A judgement by the accounts that it is given.
+        type Check<'a> = &'a dyn Fn(&dyn Users) -> io::Result<()>;
+        let checks: [Check<'_>; 3] = [
+            &|users| own_among(&folder, users),
+            &|users| own_open_among(handle.file(), users),
+            &|users| above_among(&folder, users),
+        ];
+        for check in checks {
+            for (members, at, wants) in [
+                (&[][..], 0, true),
+                (&[][..], 9, false),
+                (&["eli"][..], 0, true),
+                (&["eli"][..], 1, true),
+                (&["eli"][..], 9, false),
+            ] {
+                for judged in [
+                    check(&crowded(members, at)),
+                    check(&Looks::of(Box::new(crowded(members, at)))),
+                ] {
+                    let said = judged.as_ref().map_err(ToString::to_string);
+                    match &judged {
+                        Err(error) if wants => {
+                            assert!(wanting(error), "{members:?} {at}: {said:?}")
+                        }
+                        Err(error) => assert_eq!(error.to_string(), GROUP_WRITE),
+                        Ok(()) => assert!(!wants && members.is_empty(), "{members:?} {at}"),
+                    }
+                }
+            }
+        }
+        database::room().unwrap();
     }
 
     /// D30, finding N2 of the narrow check of B13. On the systems with file modes, a folder that

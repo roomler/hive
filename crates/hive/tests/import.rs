@@ -1931,13 +1931,19 @@ impl Running {
     /// [`DAEMON_WAIT`] until it answers at the port of a new `api.json`: a daemon that was killed
     /// leaves its own behind, and each start draws a new token.
     fn start(home: &Path, errors: &Path) -> Self {
+        Self::start_by(Command::new(env!("CARGO_BIN_EXE_hive")), home, errors)
+    }
+
+    /// [`Running::start`] by `program`, which becomes the program `hive` with the words that it is
+    /// given.
+    fn start_by(mut program: Command, home: &Path, errors: &Path) -> Self {
         let token = |home: &Path| {
             read_api_file(home)
                 .ok()
                 .map(|file| file.token.as_str().to_owned())
         };
         let before = token(home);
-        let child = Command::new(env!("CARGO_BIN_EXE_hive"))
+        let child = program
             .args(["daemon", "--until-stdin-ends"])
             .env(HOME_VAR, home)
             .stdin(Stdio::piped())
@@ -2111,6 +2117,155 @@ fn until_one_pass(home: &Path, lines: &[u8]) -> Vec<serde_json::Value> {
         }
         pause(Duration::from_millis(250));
     }
+}
+
+/// The daemon that the system lets open 256 files, as macOS does by itself, imports a folder of
+/// more transcripts than that: each is read whole and once, nothing is said to be passed over, and
+/// the daemon answers its command line all the while, each ask over a connection of its own. The
+/// limit is that of the process of the daemon alone, and the test keeps its own.
+#[cfg(unix)]
+#[test]
+fn a_daemon_that_may_open_256_files_imports_more_transcripts_than_that() {
+    const TRANSCRIPTS: usize = 400;
+    let home = Home::new("import-256").unwrap();
+    let of_the_daemon = home.folder().join("hive");
+    std::fs::create_dir(&of_the_daemon).unwrap();
+    let projects = home.folder().join("projects");
+    let lines = played(&home.folder().join("played"));
+    let text = String::from_utf8(lines.clone()).unwrap();
+    for at in 0..TRANSCRIPTS {
+        let session = format!("60000000-0000-4000-8000-{at:012}");
+        let project = projects.join(format!("p-{}", at / 50));
+        std::fs::create_dir_all(&project).unwrap();
+        let path = project.join(format!("{session}.jsonl"));
+        std::fs::write(path, text.replace(S3, &session)).unwrap();
+    }
+    assert!(folders::add(&of_the_daemon, "claude-code", &projects).unwrap());
+    let errors = home.folder().join("errors");
+    let mut limited = Command::new("sh");
+    limited
+        .args(["-c", "ulimit -n 256 && exec \"$0\" \"$@\""])
+        .arg(env!("CARGO_BIN_EXE_hive"));
+    let running = Running::start_by(limited, &of_the_daemon, &errors);
+    let deadline = Deadline::after(DAEMON_WAIT);
+    let imported = loop {
+        let log = logged(&of_the_daemon);
+        let (node, person) = home_of(&log).unzip();
+        let wanted = node.map(|node| one_pass_of(&lines, node, person).len() * TRANSCRIPTS);
+        let imported = of_the_import(&log);
+        if wanted.is_some_and(|wanted| imported.len() >= wanted) || deadline.passed() {
+            assert_eq!(Some(imported.len()), wanted, "the events of the import");
+            break imported;
+        }
+        pause(Duration::from_millis(250));
+    };
+    running.stop(&errors);
+    let sessions: std::collections::BTreeSet<&str> = imported
+        .iter()
+        .filter(|event| event["kind"] == "session.started")
+        .filter_map(|event| event["data"]["harness_id"].as_str())
+        .collect();
+    assert_eq!(sessions.len(), TRANSCRIPTS);
+    let said = std::fs::read_to_string(&errors).unwrap();
+    for word in ["passed over", "ended this look early", "open files"] {
+        assert!(!said.contains(word), "{said}");
+    }
+}
+
+/// The home of an older build whose importer took a want of open files for a refusal: it marked a
+/// transcript that it had not read and that nothing was wrong with. The daemon lets the mark go by
+/// itself and imports the transcript whole, by the times that the system really gives: the home was
+/// made and started first, the transcript was written then, and its folder was listed last. The
+/// same mark stays where the transcript was changed after that, and it is read on from its end.
+#[cfg(unix)]
+#[test]
+fn the_daemon_puts_the_home_of_an_older_build_right() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let place = Home::new("import-older").unwrap();
+    let home = place.folder().join("hive");
+    std::fs::create_dir(&home).unwrap();
+    let errors = place.folder().join("errors");
+    Running::start(&home, &errors).stop(&errors);
+    let lines = played(&place.folder().join("played"));
+    let text = String::from_utf8(lines.clone()).unwrap();
+    let project = place.folder().join("projects").join("p-1");
+    std::fs::create_dir_all(&project).unwrap();
+    let transcripts = ["1", "2"].map(|of| {
+        let session = format!("70000000-0000-4000-8000-00000000000{of}");
+        let path = project.join(format!("{session}.jsonl"));
+        std::fs::write(&path, text.replace(S3, &session)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        (session, path)
+    });
+    let changed = |path: &Path| {
+        let metadata = std::fs::metadata(path).unwrap();
+        (metadata.ctime(), metadata.ctime_nsec())
+    };
+    // The clock of the file system moves on before anything else is written.
+    let moves_on = |from: &Path| {
+        let probe = place.folder().join("probe");
+        while {
+            std::fs::write(&probe, b"").unwrap();
+            changed(&probe) <= changed(from)
+        } {}
+    };
+    let [(whole, first), (_, second)] = &transcripts;
+    moves_on(second);
+    assert!(folders::add(&home, "claude-code", project.parent().unwrap()).unwrap());
+    moves_on(second);
+    std::fs::set_permissions(second, std::fs::Permissions::from_mode(0o400)).unwrap();
+    let marked = [first, second].map(|path| {
+        let metadata = std::fs::metadata(path).unwrap();
+        format!("{}:{}", metadata.dev(), metadata.ino())
+    });
+    let memory = home.join("import").join("claude-code.memory");
+    let older = serde_json::json!({ "bindings": [], "marked": marked, "handed": [] });
+    std::fs::write(&memory, older.to_string()).unwrap();
+    std::fs::set_permissions(&memory, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let running = Running::start(&home, &errors);
+    let deadline = Deadline::after(DAEMON_WAIT);
+    let (log, read) = loop {
+        let log = logged(&home);
+        let read: BTreeMap<String, (u64, u64)> = log
+            .iter()
+            .filter(|event| event["kind"] == "import.progressed")
+            .map(|event| {
+                let count = |of: &str| event["data"][of].as_u64().unwrap();
+                let key = event["data"]["transcript"].as_str().unwrap().to_owned();
+                (key, (count("lines"), count("skipped")))
+            })
+            .collect();
+        if read.len() == transcripts.len() || deadline.passed() {
+            break (log, read);
+        }
+        pause(Duration::from_millis(250));
+    };
+    running.stop(&errors);
+    let said = std::fs::read_to_string(&errors).unwrap();
+    let all = u64::try_from(lines.iter().filter(|&&byte| byte == b'\n').count()).unwrap();
+    let skipped: Vec<u64> = transcripts
+        .iter()
+        .filter_map(|(session, _)| read.get(session))
+        .map(|(lines, skipped)| {
+            assert_eq!(*lines, all, "{said}");
+            *skipped
+        })
+        .collect();
+    let born = std::fs::metadata(&home).unwrap().created().is_ok();
+    assert_eq!(skipped, [if born { 0 } else { all }, all], "{said}");
+    let started: Vec<&str> = log
+        .iter()
+        .filter(|event| event["kind"] == "session.started")
+        .filter_map(|event| event["data"]["harness_id"].as_str())
+        .collect();
+    assert_eq!(
+        started,
+        if born {
+            vec![whole.as_str()]
+        } else {
+            Vec::new()
+        }
+    );
 }
 
 /// How far each `import.progressed` of the transcript of [`S3`] in the log read, in its order.
