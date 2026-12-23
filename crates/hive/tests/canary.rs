@@ -55,7 +55,9 @@
 //! - **The conversation of every session.** The daemon reads it from the harness's own file, where the
 //!   values stand in plain. Its page, its live stream from the first line on and `hive transcript`
 //!   hold the handle in the place of the value. Where the vault does not open, each says so and gives
-//!   no word of the conversation.
+//!   no word of the conversation. The title of a session stands in the same file, one that the harness
+//!   made and one that the session was given. Each holds a value, and the route that gives them is
+//!   asked here, once the daemon serves it.
 //!
 //! The daemons and the commands of the suite are given a user's folder of the test ([`shield`]), and
 //! the commands no program of the machine, so that neither reads what the person who runs the suite
@@ -1102,14 +1104,19 @@ impl Search<'_> {
     }
 
     /// Asks the daemon of `home` every route that reads, with each of `ids`, and looks through each
-    /// answer, but for the conversation of a session ([`Search::conversations`]). A route that is not
-    /// served stands in [`UNSERVED`], and one whose list holds nothing to search in [`EMPTY`]. It
-    /// gives what does not hold, a line for each.
+    /// answer, but for the conversation of a session and its title ([`Search::conversations`]). A route
+    /// that is not served stands in [`UNSERVED`], and one whose list holds nothing to search in
+    /// [`EMPTY`]. It gives what does not hold, a line for each.
     fn routes(&mut self, home: &Path, ids: &Ids) -> Vec<String> {
         let mut wrong = Vec::new();
-        let reads = ROUTES
-            .iter()
-            .filter(|route| route.method == Method::Get && route.resource != Resource::Transcripts);
+        let reads = ROUTES.iter().filter(|route| {
+            let of_a_conversation = match route.resource {
+                Resource::Transcripts => true,
+                Resource::Titles => ids.serves.contains(&Resource::Titles),
+                _ => false,
+            };
+            route.method == Method::Get && !of_a_conversation
+        });
         for route in reads {
             let of_the_route = format!("GET {}", route.path);
             let stands_in = |table: &[(&str, &str)]| {
@@ -1214,13 +1221,14 @@ impl Search<'_> {
 
     /// Reads the conversation of each session of `ids` as a page, as a live stream and with
     /// `hive transcript`, with the vault of `place` open and then with one that does not open, and looks
-    /// through each answer. `masked` is what the open vault leaves of the line that holds a value.
+    /// through each answer, and the titles of all of them with each. `masked` is what the open vault
+    /// leaves of the line that holds a value.
     fn conversations(&mut self, place: &Place, ids: &Ids, masked: &str) {
         let home = place.home.as_path();
         let mut asked = |target: &str| -> Value {
             let answered = answer(home, "GET", target, b"");
-            self.bytes("the head of a page of a conversation", &answered.head);
-            self.bytes("a page of a conversation", &answered.body);
+            self.bytes(&format!("the head of GET {target}"), &answered.head);
+            self.bytes(&format!("GET {target}"), &answered.body);
             assert_eq!(answered.status, 200, "GET {target}");
             serde_json::from_slice(&answered.body).expect("an answer of JSON")
         };
@@ -1274,6 +1282,22 @@ impl Search<'_> {
         for live in &mut streams {
             live.until("event: transcript_caught_up");
         }
+        let sessions: Vec<&str> = ids.named("session").iter().map(String::as_str).collect();
+        let titles = ids
+            .serves
+            .contains(&Resource::Titles)
+            .then(|| format!("/v1/titles?session={}", sessions.join(",")));
+        if let Some(titles) = &titles {
+            let titled = asked(titles);
+            let items = titled["items"].as_array().expect("the titles");
+            for by in ["given", "harness"] {
+                assert!(
+                    items.iter().any(|item| item["by"] == by
+                        && contains(item["title"].to_string().as_bytes(), masked.as_bytes())),
+                    "a title by {by} is given, with the handle of its value"
+                );
+            }
+        }
         let gives = |bytes: &Vec<u8>| contains(bytes, masked.as_bytes());
         assert!(
             pages > 0 && streams.iter().any(|live| gives(&live.came)) && printed.iter().any(gives),
@@ -1306,6 +1330,9 @@ impl Search<'_> {
                 "hive transcript gives no conversation"
             );
             printed.extend([ran.stdout, ran.stderr]);
+        }
+        if let Some(titles) = &titles {
+            assert_eq!(asked(titles)["items"], json!([]), "GET {titles}");
         }
         set(&before);
         for live in &streams {
@@ -1949,6 +1976,24 @@ fn no_planted_value_reaches_what_hive_keeps_also_after_a_forced_crash() {
     let transcript_without_grant = without_grant.end();
     until_logged(&place.home, "tool.finished", 2);
     until_logged(&place.home, "session.ended", 2);
+
+    // The harness writes the title of a session into its transcript: the name that it was given, or
+    // one that it made of its words.
+    let title = format!("Try {line}");
+    for (transcript, record) in [
+        (
+            &transcript_with_grant,
+            json!({ "type": "agent-name", "agentName": title, "sessionId": WITH_GRANT }),
+        ),
+        (
+            &transcript_without_grant,
+            json!({ "type": "ai-title", "aiTitle": title, "sessionId": WITHOUT_GRANT }),
+        ),
+    ] {
+        let mut lines = fs::read(transcript).unwrap_or_else(|why| panic!("a transcript: {why}"));
+        lines.extend_from_slice(format!("{record}\n").as_bytes());
+        fs::write(transcript, lines).unwrap_or_else(|why| panic!("a transcript: {why}"));
+    }
 
     // The transcripts that the harness wrote hold the values: the import reads them.
     for (transcript, value, who) in [
