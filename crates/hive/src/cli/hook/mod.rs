@@ -324,8 +324,18 @@ fn waited(harness: &str, body: &[u8]) -> Option<HookPoint> {
     if !(holds(b"Stop") || holds(b"Interrupt") || holds(b"SessionEnd")) {
         return None;
     }
-    let input: serde_json::Value = serde_json::from_slice(body).ok()?;
-    HookPoint::named(input.get("hook_event_name")?.as_str()?).filter(|point| point.waits())
+    let named: Named = serde_json::from_slice(body).ok()?;
+    HookPoint::named(&named.hook_event_name).filter(|point| point.waits())
+}
+
+/// The keys of an input that say which end it is and of which session. Every other key is passed
+/// over and not read, so that half of a character in what was said, which no text of Rust holds,
+/// does not hide the end.
+#[derive(serde::Deserialize)]
+struct Named {
+    hook_event_name: String,
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 /// The stamp of the input of this process: the time at which the system made it, or the clock where
@@ -479,13 +489,13 @@ fn forget_the_reading(home: &Path, body: &[u8]) {
     if !body.windows(10).any(|ten| ten == b"SessionEnd") {
         return;
     }
-    let Ok(input) = serde_json::from_slice::<serde_json::Value>(body) else {
+    let Ok(input) = serde_json::from_slice::<Named>(body) else {
         return;
     };
-    if input["hook_event_name"] == "SessionEnd"
-        && let Some(session) = input["session_id"].as_str()
+    if input.hook_event_name == "SessionEnd"
+        && let Some(session) = input.session_id
     {
-        statusline::forget(home, session);
+        statusline::forget(home, &session);
     }
 }
 

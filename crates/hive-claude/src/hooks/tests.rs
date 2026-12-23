@@ -3693,3 +3693,105 @@ fn the_adapter_answers_a_hook_of_a_tested_version_alone() {
     );
     assert!(adapter.reply(point, &refusal, None).is_empty());
 }
+
+/// Every text of an input but the name of its point, by its path as `serde_json` points to it.
+fn texts_of(value: &Value, at: &str) -> Vec<String> {
+    match value {
+        Value::String(_) if at != "/hook_event_name" => vec![at.to_owned()],
+        Value::Array(values) => (values.iter().enumerate())
+            .flat_map(|(index, value)| texts_of(value, &format!("{at}/{index}")))
+            .collect(),
+        Value::Object(fields) => (fields.iter())
+            .flat_map(|(key, value)| texts_of(value, &format!("{at}/{key}")))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Half of a character, which JavaScript writes where it cut a text, is read as U+FFFD wherever it
+/// stands: each text of an input of each point gives what the same text with that sign gives. Only
+/// what a rule judges of a call or a result keeps the half as the harness wrote it.
+#[test]
+fn half_a_character_in_any_text_of_an_input_is_read_as_the_sign_of_a_lost_one() {
+    let version = a_tested_version();
+    let observe = |input: &[u8]| {
+        let (clock, entropy) = (SimulatedClock::new(start()), SeededEntropy::new(7));
+        let cx = Cx::new(node(), &clock, &entropy, &Nothing);
+        let input = Input::new(&Source::Hook, input).with_stated(Some(&version));
+        (ClaudeCode::observing().observe(input, &cx)).expect("the adapter reads a hook")
+    };
+    let mut texts = 0;
+    for input in one_of_each() {
+        for place in texts_of(&input, "") {
+            let mut whole = input.clone();
+            let text = whole.pointer_mut(&place).expect("a text of the input");
+            *text = json!(format!("{}\u{fffd}", text.as_str().expect("a text")));
+            let whole = String::from_utf8(bytes(&whole)).expect("JSON");
+            let half = whole.replace('\u{fffd}', "\\ud83d");
+            assert!(serde_json::from_str::<Value>(&half).is_err(), "{half}");
+            let (whole, mut half) = (observe(whole.as_bytes()), observe(half.as_bytes()));
+            for asked in &mut half.asked {
+                asked.words = asked.words.replace("\\ud83d", "\u{fffd}");
+            }
+            if let Some(ask) = &mut half.ask {
+                match &mut ask.subject {
+                    Subject::ToolCall { input: said, .. }
+                    | Subject::ToolResult { output: said, .. }
+                    | Subject::Spawn { input: said, .. } => {
+                        *said = raw(&said.get().replace("\\ud83d", "\u{fffd}"));
+                    }
+                    _ => {}
+                }
+            }
+            let point = &input["hook_event_name"];
+            assert!(!half.skipped.contains(&NOT_A_HOOK), "{point} {place}");
+            assert_eq!(format!("{half:?}"), format!("{whole:?}"), "{point} {place}");
+            texts += 1;
+        }
+    }
+    assert!(texts > 100, "the inputs hold {texts} texts");
+}
+
+/// What a rule and the person see of an input with half of a character in it.
+#[test]
+fn an_input_with_half_a_character_asks_with_what_reads_of_it() {
+    let half = |input: &Value| {
+        let (clock, entropy) = (SimulatedClock::new(start()), SeededEntropy::new(7));
+        let cx = Cx::new(node(), &clock, &entropy, &Nothing);
+        let input = String::from_utf8(bytes(input)).expect("JSON");
+        let input = input.replace("HALF", "\\ud83d");
+        let version = a_tested_version();
+        let input = Input::new(&Source::Hook, input.as_bytes()).with_stated(Some(&version));
+        (ClaudeCode::observing().observe(input, &cx)).expect("the adapter reads a hook")
+    };
+    let subject = |input: &Value| half(input).ask.expect("the input asks").subject;
+    let Subject::Prompt { text, typed } = subject(&prompt_submit("Deliver it. HALF")) else {
+        panic!("a prompt");
+    };
+    assert_eq!(
+        (text.as_str(), typed),
+        ("Deliver it. \u{fffd}", Typed::Person)
+    );
+    let Subject::ToolCall { tool, .. } = subject(&pre_tool_use("BashHALF")) else {
+        panic!("a call");
+    };
+    assert_eq!(tool, external("Bash\u{fffd}"));
+    let path = json!({"file_path": "/work/shop/HALF.md"});
+    let read = with(pre_tool_use("Read"), &[("tool_input", path)]);
+    let Subject::ToolCall { input, .. } = subject(&read) else {
+        panic!("a call");
+    };
+    assert_eq!(input.get(), r#"{"file_path":"/work/shop/\ud83d.md"}"#);
+    // The person decides on the call as the harness wrote it: half of a character stays the escape,
+    // and is told from the sign of a lost one that the agent wrote.
+    for (path, words) in [
+        ("/work/HALF.md", r#"{"file_path":"/work/\ud83d.md"}"#),
+        ("/work/\u{fffd}.md", "{\"file_path\":\"/work/\u{fffd}.md\"}"),
+    ] {
+        let path = json!({ "file_path": path });
+        let request = with(permission_request("Read"), &[("tool_input", path)]);
+        let asked = half(&request).asked;
+        let asked: Vec<&str> = asked.iter().map(|asked| asked.words.as_str()).collect();
+        assert_eq!(asked, [words]);
+    }
+}
