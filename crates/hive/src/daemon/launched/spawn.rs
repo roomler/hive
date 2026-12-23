@@ -407,6 +407,10 @@ fn follow(
                         next = at.saturating_add(len).saturating_add(1);
                         spawn.took(&process, next);
                     }
+                    Tell::Held { waited } => diagnostics.say(format!(
+                        "A process outside of the launched session in {process} still held its output {} seconds after its end: what that process writes from then on is not kept.",
+                        waited / 1000
+                    )),
                     Tell::Ended { .. } => return spawn.gave(&process, from, Given::Whole),
                     Tell::Refused { why } => {
                         return gave_up(format!("its keeper refused to give the stream on: {why}"));
@@ -808,7 +812,22 @@ mod tests {
 
     use super::{Given, KeeperSpawn, Untold, answer_of, io, told};
     use crate::daemon::diagnostics::Diagnostics;
+    use crate::daemon::launched::keeper::{Tell, write_tell};
     use crate::daemon::sources::SystemClock;
+
+    /// What a keeper does not take yet is told as what may be tried again, and as nothing that may
+    /// have gone out.
+    #[test]
+    fn what_a_keeper_takes_later_is_no_refusal() {
+        let mut words = Vec::new();
+        let tell = Tell::NotYet {
+            why: "later".into(),
+        };
+        write_tell(&mut words, &tell, &[]).expect("the tell");
+        let error = told(&mut words.as_slice()).expect_err("it is not taken");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(!Untold::is(&error));
+    }
 
     /// A stream that was given whole stays so, whatever a later follower of it does, and one that
     /// is given from another byte than the first says nothing of the whole.
