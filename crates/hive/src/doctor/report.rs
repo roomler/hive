@@ -24,6 +24,8 @@ use std::fmt;
 use hive_core::place::System;
 use serde::{Deserialize, Serialize};
 
+use crate::cli::out::text::printable;
+
 /// The version of the JSON of the report.
 pub const FORMAT: u32 = 1;
 
@@ -61,6 +63,8 @@ pub enum Id {
     /// A hook goes from the harness's command to the daemon and back within the harness's bound.
     #[serde(rename = "harness.claude-code.roundtrip")]
     Roundtrip,
+    /// Each folder that is listed for the import of transcripts is there, and the importer takes it.
+    Import,
     /// The system's clock is not behind the build.
     Clock,
     /// Windows: long paths are allowed.
@@ -73,7 +77,7 @@ pub enum Id {
 
 impl Id {
     /// Every check, in the order of the table.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Binary,
         Self::Marks,
         Self::Home,
@@ -85,6 +89,7 @@ impl Id {
         Self::Harness,
         Self::Hooks,
         Self::Roundtrip,
+        Self::Import,
         Self::Clock,
         Self::LongPaths,
         Self::Proxy,
@@ -310,7 +315,8 @@ impl Report {
     }
 
     /// The text for the person: a line for each check, with its state, and its advice indented
-    /// below a finding that is not `pass`; the last line says how many warned and failed.
+    /// below a finding that is not `pass`; the last line says how many warned and failed. A sign of a
+    /// name that would move the text of the terminal is shown as its escape.
     pub fn text(&self) -> String {
         let width = self
             .checks
@@ -325,12 +331,14 @@ impl Report {
         );
         for check in &self.checks {
             let id = check.id.to_string();
-            text.push_str(&format!("{}  {id:<width$}  {}\n", check.state, check.says));
+            let says = printable(&check.says);
+            text.push_str(&format!("{}  {id:<width$}  {says}\n", check.state));
             if let Some(advice) = check
                 .advice
                 .as_deref()
                 .filter(|_| check.state != State::Pass)
             {
+                let advice = printable(advice);
                 text.push_str(&format!("      {:width$}  {advice}\n", ""));
             }
         }

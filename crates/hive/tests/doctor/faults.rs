@@ -506,7 +506,7 @@ fn mark_taken_off(clean: &mut Clean) {
 }
 
 /// Runs the commands of the advice as it words them, in the shells that a person has: on Windows
-/// PowerShell and the command prompt.
+/// PowerShell, and the command prompt where the words do not name PowerShell alone.
 fn home_of_the_user_alone(clean: &mut Clean) {
     let report = clean.report();
     let advice = report
@@ -520,6 +520,10 @@ fn home_of_the_user_alone(clean: &mut Clean) {
         .and_then(|advice| advice.split_once(", which"))
         .map(|(commands, _)| commands)
         .unwrap_or_else(|| panic!("the advice names commands: {advice}"));
+    #[cfg(windows)]
+    let (commands, both) = commands
+        .strip_suffix(" in PowerShell")
+        .map_or((commands, true), |commands| (commands, false));
     for command in commands.split(" and then ") {
         #[cfg(unix)]
         let shells = [std::process::Command::new("sh")
@@ -528,16 +532,17 @@ fn home_of_the_user_alone(clean: &mut Clean) {
         #[cfg(windows)]
         let shells = {
             use std::os::windows::process::CommandExt as _;
-            [
-                std::process::Command::new("powershell")
-                    .args(["-NoProfile", "-NonInteractive", "-Command", command])
-                    .stdout(std::process::Stdio::null())
-                    .status(),
+            let powershell = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", command])
+                .stdout(std::process::Stdio::null())
+                .status();
+            let prompt = both.then(|| {
                 std::process::Command::new("cmd")
                     .raw_arg(format!("/D /S /C \"{command}\""))
                     .stdout(std::process::Stdio::null())
-                    .status(),
-            ]
+                    .status()
+            });
+            [Some(powershell), prompt].into_iter().flatten()
         };
         for ran in shells {
             let status = ran.expect("the shell runs");

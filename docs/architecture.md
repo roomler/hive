@@ -235,7 +235,7 @@ Hive is installed for one user, with no rights of an administrator, by the binar
 
 Each part that ran is written in the record of the home, `setup/install.json`, before and after each step, and before each start file, so a setup that stopped says where, and undo takes back what the record names. A setup that stopped a running daemon and fails before the daemon runs again starts it again, through the program that is in place then. A start at logon that the user may not change, as a task of Windows that an elevated session of an older Hive registered, stops neither: setup and undo do the rest, end with a failure, and name the one command for a terminal run as administrator that takes it away. Where it is one of another user, they say whose it is and name no command. Undo keeps the home, with its database and logs, unless `--remove-home` is given. `--prefix <folder>` puts the binary and the home under one folder, as the selftest of a release does, and `--json` prints what each step did. `hive doctor` reads the record, and reads the parts of the install without changing them.
 
-The doctor fails where Claude Code is there and Hive's hooks are not, unless the record says that the person passed `--no-harness`, and says what to run. Each advice of it is one that a person can follow.
+The doctor fails where Claude Code is there and Hive's hooks are not, unless the record says that the person passed `--no-harness`, and says what to run. Each advice of it is one that a person can follow. It looks at each folder on the list of the import as the importer does, with the same judgement: where one is not there, or the importer refuses it or passes over a folder under it, the doctor warns, with why and what mends it, and never fails for it.
 
 ## 7. Surfaces
 

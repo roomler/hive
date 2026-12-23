@@ -36,6 +36,7 @@ use super::joins::{
     OsFiles, home_node, is_hive_handler, is_hive_status_line, profile_key, read_kept, read_points,
     record_folder,
 };
+use super::shell;
 
 /// The words of block B12's command, after the program.
 pub const WORDS: [&str; 2] = ["setup", "claude"];
@@ -260,9 +261,30 @@ pub fn same_profile(one: &Path, other: &Path) -> bool {
     one == other || same_file(one, other)
 }
 
-/// The words that name a profile on a line that a person types, as every shell reads them.
+/// The words that name a profile on a line that a person types ([`shell::quoted`]).
 pub fn named(profile: &Path) -> String {
-    format!(" --config-dir \"{}\"", profile.display())
+    all_named(&[profile])
+}
+
+/// [`named`] for several profiles, with the shell named once, after them all.
+fn all_named(profiles: &[&Path]) -> String {
+    let mut words = String::new();
+    let mut powershell = false;
+    for profile in profiles {
+        words.push_str(" --config-dir ");
+        match shell::quoted(profile) {
+            Some(quoted) => {
+                powershell |= quoted.powershell;
+                words.push_str(&quoted.word);
+            }
+            // No line can hold its name safely.
+            None => words.push_str("<its folder>"),
+        }
+    }
+    if powershell {
+        words.push_str(" (in PowerShell)");
+    }
+    words
 }
 
 /// What a person does where Claude Code is not there yet, for the profiles that they name, or none
@@ -283,7 +305,8 @@ pub fn first(profiles: &[PathBuf]) -> String {
     } else {
         runs.join(", ")
     };
-    let named: String = profiles.iter().map(|profile| named(profile)).collect();
+    let profiles: Vec<&Path> = profiles.iter().map(PathBuf::as_path).collect();
+    let named = all_named(&profiles);
     format!("install Claude Code, {runs}, and then run hive setup claude{named}")
 }
 

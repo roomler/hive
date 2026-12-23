@@ -45,7 +45,7 @@ pub const NAME: &str = "doctor";
 pub const ABOUT: &str = "Checks an installation and says what to fix.";
 
 /// The names of the checks, in the order of [`Id::ALL`]: the values of `--only`.
-pub const CHECKS: [&str; 15] = [
+pub const CHECKS: [&str; 16] = [
     "binary",
     "marks",
     "home",
@@ -57,6 +57,7 @@ pub const CHECKS: [&str; 15] = [
     "harness.claude-code.version",
     "harness.claude-code.hooks",
     "harness.claude-code.roundtrip",
+    "import",
     "clock",
     "long_paths",
     "proxy",
