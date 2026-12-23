@@ -247,12 +247,14 @@ impl InForce {
         &self.declared
     }
 
-    /// Whether `rule` holds in `project`: everywhere, or in it or a project above it.
+    /// Whether `rule` holds in `project`: everywhere, or in it or a project above it. A rule of a scope
+    /// that this does not know holds nowhere. The list of the rules asks this and no answer does: what a rule
+    /// asks or answers, `hive_orch::inbox::rules` decides.
     pub fn holds(&self, rule: &StandingRule, project: ProjectId) -> bool {
-        match &rule.scope {
-            Scope::Everywhere => true,
-            Scope::Projects(named) => (self.upwards(project).iter()).any(|one| named.contains(one)),
+        if let Scope::Projects(named) = &rule.scope {
+            return (self.upwards(project).iter()).any(|one| named.contains(one));
         }
+        matches!(rule.scope, Scope::Everywhere)
     }
 
     /// `project` and the projects above it, nearest first.
