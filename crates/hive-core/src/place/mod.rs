@@ -11,6 +11,8 @@
 //!   a key that the spellings of one folder share where the text can tell.
 //! - [`mounts::Mounts`] reads the mount table of a Linux node, so that one folder reached through
 //!   two bind mounts has one source.
+//! - [`reach`] says whether a path that a file names may be asked of the file system of the node: not
+//!   where its text leads to another machine.
 //! - What only the file system of the node can tell, a symbolic link, a junction, a short name of
 //!   eight and three letters, the true case of a name, a folder of a drive seen through WSL, is
 //!   told by the resolver of the ingest (`hive_store::ingest::places`), which reads the file system
@@ -59,6 +61,7 @@
 pub use crate::event::workspace::{Folder, FolderError, System};
 
 pub mod mounts;
+pub mod reach;
 
 /// The folders of the data volume of macOS that the system links to the root by a firmlink, by
 /// their path below `/System/Volumes/Data`. A folder below one of them may be spelled with
@@ -601,8 +604,9 @@ mod tests {
             })
     }
 
-    /// Any folder: as [`written`] writes it, as a system spells it, or any text.
-    fn any_folder() -> impl Strategy<Value = Folder> {
+    /// Any folder: as [`written`] writes it, as a system spells it, or any text. The tests of
+    /// [`reach`] draw it as well.
+    pub(super) fn any_folder() -> impl Strategy<Value = Folder> {
         prop_oneof![
             6 => written(),
             1 => strategy::folder(),
