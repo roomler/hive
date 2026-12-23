@@ -9,7 +9,8 @@ import { computed } from "vue";
 
 import type { Shown, TranscriptItem } from "../../api/generated.ts";
 import { dayOf, head, timeOfDay } from "../../shell/words.ts";
-import { bytesOf, many, rowOf, shortOf } from "../model/row.ts";
+import { bytesOf, many, rowOf } from "../model/row.ts";
+import { shortPart } from "../model/start.ts";
 import Said from "./Said.vue";
 
 /** `tool`: the name of the tool whose result it is, where its call is held. `place`: its place among the
@@ -27,7 +28,7 @@ const when = computed(() => {
 /** What the button opens, and how long it is, or `null` where every text is short. */
 const long = computed(() => {
   for (const part of [...row.value.parts, ...(row.value.name === null ? [] : [row.value.name])]) {
-    const { start, lines } = shortOf(part.text.text);
+    const { start, lines } = shortPart(part);
     if (part.folds && start !== null) return `${part.of}: ${many(lines, "line")}, ${many(bytesOf(part.text.text), "byte")}`;
   }
   return null;

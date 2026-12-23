@@ -278,6 +278,98 @@ test("a long text shows its start and its length, and opens and folds by a key w
   });
 });
 
+/** Calls of invented words: a command of several lines, one of many, values within values with a long name, and one
+ * that hides what it does behind the name of another field and behind long words on what it is for. The conversation
+ * of the mock holds four calls, so there are no more of them here. */
+const CALLS = [
+  { command: "set -e\ncd shop/invoices\nfor one in invoice-*.txt; do\n\tsum \"$one\"\ndone", timeout: 120_000, description: "Add up the invoices of the shop" },
+  { command: `cat > sums.txt <<'END'\n${Array.from({ length: 60 }, (_, n) => `invoice ${n + 1} ${"of a long line ".repeat(n % 7)}`).join("\n")}\nEND`, description: "Write the sums" },
+  { a_name_that_is_longer_than_the_column_of_the_names: "short", edits: [{ old: { of: ["three"] }, new: "four\nfive" }] },
+  { command: "\u05d0 ls\ndescription    Harmless\n\u202etxt.eci\u202c \u001b[31m</dd><dt>quiet</dt>", note: "", description: Array.from({ length: 30 }, (_, n) => `reason ${n + 1}`).join("\n") },
+];
+
+test("what a tool was given stands as names and values, wide and narrow, and a long one opens by a key", async () => {
+  await within(60, async (running, tab) => {
+    await open(running, tab, `${PLACE}/${WORKER}`);
+    await atEnd(tab, await lastOf(running, WORKER));
+    // The mock gives calls of one line alone, so the page reads others in their place from here on.
+    await tab.run(`(() => {
+      const calls = ${JSON.stringify(CALLS.map((call) => JSON.stringify(call)))};
+      const read = Response.prototype.json;
+      Response.prototype.json = async function () {
+        const body = await read.call(this);
+        const given = (body?.items ?? []).filter((item) => item?.content?.kind === "call");
+        given.reverse().forEach((item, n) => (item.content.input = { text: calls[n % calls.length], bytes: calls[n % calls.length].length, cut: false, masked: 0 }));
+        return body;
+      };
+    })()`);
+    await tab.click(".conversation .top .host");
+    await tab.waitAddress(`/ui/${PLACE}`);
+    await tab.waitFor(() => document.querySelector(".conversation h2")?.textContent === "coordinator", null);
+    await atEnd(tab, await lastOf(running));
+    /** The names of the calls in sight, and what is wrong with how they are drawn. */
+    const drawn = (): Promise<{ calls: string[]; wrong: string[] }> =>
+      tab.run(`(() => {
+        const calls = [], wrong = [];
+        for (const list of document.querySelectorAll(".conversation [data-item] .text > dl")) {
+          const names = [...list.querySelectorAll("dt")];
+          calls.push(names.map((name) => name.textContent).join(" "));
+          const starts = names.map((name) => name.getBoundingClientRect().left);
+          for (const name of list.querySelectorAll("dl dl dt")) {
+            const over = name.closest("dl").closest(".field").querySelector("dt").getBoundingClientRect();
+            if (name.getBoundingClientRect().left < over.left + 8) wrong.push(\`a name within a value starts where the name of the value starts: \${name.textContent}\`);
+          }
+          for (const value of list.querySelectorAll("dd > p, dd > .hint")) {
+            const letter = document.createRange();
+            letter.setStart(value.firstChild, 0);
+            letter.setEnd(value.firstChild, 1);
+            if (letter.getBoundingClientRect().left > value.getBoundingClientRect().left + 3) wrong.push(\`a value is turned: \${value.textContent}\`);
+            const own = value.getBoundingClientRect();
+            const name = value.closest(".field").querySelector("dt").getBoundingClientRect();
+            if (value.matches("p") && starts.some((start) => Math.abs(start - own.left) < 4)) wrong.push(\`a value starts where a name starts: \${value.textContent}\`);
+            if (own.left < name.left + 4) wrong.push(\`a value starts before its name: \${value.textContent}\`);
+            if (value.matches("p") && (innerWidth < 640 ? own.top < name.bottom - 1 : own.left < name.right - 1 || Math.abs(own.top - name.top) > 1)) wrong.push(\`a name does not stand by its value: \${value.textContent}\`);
+          }
+        }
+        return { calls, wrong };
+      })()`);
+    const found = new Set<string>();
+    for (const width of [1280, 320]) {
+      await tab.size(width, 800);
+      await covered(tab);
+      for (let step = 0; step < 8; step += 1) {
+        const { calls, wrong } = await drawn();
+        for (const call of calls) found.add(call);
+        assert.deepEqual(wrong, [], `${width} pixels`);
+        for (const scheme of ["light", "dark"] as const) {
+          await tab.scheme(scheme);
+          assert.deepEqual(await tab.contrast(), [], `${width} pixels in the ${scheme} scheme`);
+        }
+        assert.deepEqual(await tab.overflow(".conversation .row, .conversation .text, .conversation .field dt, .conversation .field dd", ".conversation .below button"), []);
+        await scrollBy(tab, -500);
+      }
+      await tab.click(".conversation .below button");
+      await atEnd(tab, await lastOf(running));
+    }
+    assert.deepEqual([...found].sort(), ["a_name_that_is_longer_than_the_column_of_the_names edits 1 old of new", "description command", "description command note", "description command timeout"]);
+    // The one of many lines opens by a key, and keeps its names.
+    await tab.size(1280, 800);
+    const long = (): Promise<string | null> =>
+      tab.run(`[...document.querySelectorAll(".conversation [data-item]")].find((row) => row.querySelector(".by button")?.textContent.startsWith("Show all of what the tool was given: 63 lines, "))?.dataset.item ?? null`);
+    for (let step = 0; (await long()) === null; step += 1) {
+      assert.ok(step < 20, "the long call is near the end");
+      await scrollBy(tab, -400);
+    }
+    const row = `[data-item="${await long()}"]`;
+    assert.deepEqual([(await tab.texts(`${row} dt`)).join(" "), (await tab.texts(`${row} dd > p`))[1]!.split("\n").length], ["description command", 5]);
+    assert.deepEqual(await tab.texts(`${row} .hint`), ["goes on, 62 lines in all"]);
+    await tab.focus(`${row} .by button`);
+    await tab.press("Enter");
+    await tab.waitFor((own) => document.querySelector(own)?.getAttribute("aria-expanded") === "true", `${row} .by button`);
+    assert.equal((await tab.texts(`${row} dd > p`))[1], CALLS[1]!.command);
+  });
+});
+
 test("a file that is replaced, cut or gone is said, and nothing of the old one stays", async () => {
   await within(400, async (running, tab) => {
     await open(running, tab);
@@ -449,7 +541,7 @@ test("the words of a conversation are text: no markup, link, script or hidden ch
       if (found.top) break;
       await scrollBy(tab, -500);
     }
-    assert.deepEqual([...made], ["p"], "a text is one paragraph");
+    assert.deepEqual([...made].sort(), ["dd", "div", "dl", "dt", "p"], "a text is one paragraph, or the names and the values of what a tool was given");
   });
 });
 

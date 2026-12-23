@@ -13,6 +13,7 @@
 // that this page does not know.
 
 import type { CallOutcome, CompactedBy, ImageFormat, LineUnknown, SaidBy, Shown, TranscriptItem } from "../../api/generated.ts";
+import { type Field, fieldsOf } from "./fields.ts";
 
 /** How a row is drawn beside its words. The words alone say who it is. */
 export type Tone = "person" | "caller" | "agent" | "tool" | "harness" | "unsure";
@@ -22,6 +23,8 @@ export interface Part {
   /** What it is, for a reader of the screen: `what was said`. */
   of: string;
   text: Shown;
+  /** Its fields, where it is what a tool was given and reads as such. The page draws them in place of the text. */
+  fields: Field[] | null;
   /** Whether it is shown short until the person opens it, where it is long. */
   folds: boolean;
   /** Whether it is drawn in letters of one width, as the output of a tool. */
@@ -87,7 +90,7 @@ export function many(count: number, one: string): string {
 export function rowOf(item: TranscriptItem, tool: Shown | null): Row {
   const { content } = item;
   const { who, tone } = of(SAID, item.by, { who: "Somebody whom this page does not know", tone: "unsure" as Tone });
-  const part = (text: Shown, of: string, folds: boolean, mono = false): Part => ({ of, text, folds, mono });
+  const part = (text: Shown, of: string, folds: boolean, mono = false): Part => ({ of, text, fields: null, folds, mono });
   const row = (said: string, parts: Part[], notes: string[] = [], name: Part | null = null): Row => ({
     who: said,
     tone,
@@ -103,7 +106,7 @@ export function rowOf(item: TranscriptItem, tool: Shown | null): Row {
       if (content.text == null) return row(`${who}, thinking`, [], ["The harness keeps no words of this thought."]);
       return row(`${who}, thinking`, [part(content.text, "the thought", true)]);
     case "call":
-      return row(`${who} calls a tool`, [part(content.input, "what the tool was given", true, true)], leftOut(part(content.tool, "", false)), part(content.tool, "the tool", true, true));
+      return row(`${who} calls a tool`, [{ ...part(content.input, "what the tool was given", true, true), fields: fieldsOf(content.input.text, content.input.cut) }], leftOut(part(content.tool, "", false)), part(content.tool, "the tool", true, true));
     case "result":
       return row(of(GAVE, content.outcome, "What a tool gave back: how it ended is not known"), [part(content.text, "what the tool gave back", true, true)], [], tool === null ? null : part(tool, "the tool", true, true));
     case "image":
@@ -156,18 +159,19 @@ export interface Short {
 }
 
 /** The start of a text that is shown short: its first lines, and of a long line its first characters. */
-export function shortOf(text: string): Short {
+export function shortOf(text: string, mostLines = SHORT_LINES, mostChars = SHORT_CHARS): Short {
   const body = text.endsWith("\n") ? text.slice(0, -1) : text;
   let lines = 1;
   let end = body.length;
   for (let at = body.indexOf("\n"); at !== -1; at = body.indexOf("\n", at + 1)) {
-    if (lines === SHORT_LINES) end = at;
+    if (lines === mostLines) end = at;
     lines += 1;
   }
-  if (end > SHORT_CHARS) {
-    const last = body.charCodeAt(SHORT_CHARS - 1);
+  if (end > mostChars) {
+    if (mostChars <= 0) return { start: "", lines };
+    const last = body.charCodeAt(mostChars - 1);
     // A character of two halves is never cut in two.
-    end = last >= 0xd800 && last < 0xdc00 ? SHORT_CHARS - 1 : SHORT_CHARS;
+    end = last >= 0xd800 && last < 0xdc00 ? mostChars - 1 : mostChars;
   }
   // A CR right before the LF is a part of the end of the line, which the start leaves out.
   if (body[end] === "\n" && body[end - 1] === "\r") end -= 1;
