@@ -105,6 +105,9 @@ pub enum Code {
     /// A file or a folder of a repository's `.hive/`, or `.hive/` itself, whose canonical path is
     /// not below the checkout, as through a link that points out of it. It is not read.
     LeavesCheckout,
+    /// A folder that a file names lies on another machine than the file, or names a device. It is
+    /// not asked for.
+    Elsewhere,
     /// The price table does not hold together: two prices of one key from one time, a lifetime
     /// that is none, or a table that cannot be laid over the shipped one.
     Prices,
