@@ -41,6 +41,14 @@ pub struct Ask {
     /// What the harness lets the answer do at this point. The list takes no more than the most
     /// that the point lets an answer do ([`Point::most`]), whatever this says.
     pub can: Can,
+    /// What a worker will start on by the call that passes, where that call spawns one and whoever
+    /// asks looked for it. `None` of every other ask, and of one that nobody looked for.
+    ///
+    /// The call need not say it: where it names no model, the definition of the worker's type gives
+    /// one, else the agent that spawns it. So a rule that reads the call alone misses the worker that
+    /// starts on a model by its definition. A rule that rewrites the call says what this is after it
+    /// ([`super::Rule::starts_on`]), and every later rule is given that.
+    pub starts_on: Option<StartsOn>,
 }
 
 impl Ask {
@@ -64,8 +72,47 @@ impl Ask {
             turn: None,
             subject,
             can: Can::default(),
+            starts_on: None,
         }
     }
+}
+
+/// What a worker will start on ([`Ask::starts_on`]).
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub enum StartsOn {
+    /// This model.
+    Model {
+        /// The model: by its id where it is known, and else by the name that was said of it.
+        model: DialSetting,
+        /// What says it.
+        by: SaidBy,
+    },
+    /// Nobody knows it, as where a definition does not read. It is said and never guessed: a rule
+    /// that looks for a model does not match by it, and the worker may still start on that model.
+    NotKnown,
+}
+
+impl StartsOn {
+    /// The model, where it is known.
+    pub fn model(&self) -> Option<&DialSetting> {
+        match self {
+            Self::Model { model, .. } => Some(model),
+            Self::NotKnown => None,
+        }
+    }
+}
+
+/// What says the model that a worker will start on.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[non_exhaustive]
+pub enum SaidBy {
+    /// The call that spawns it.
+    Call,
+    /// The definition of its type.
+    Definition,
+    /// The agent that spawns it, whose model a worker of no model of its own takes.
+    Agent,
 }
 
 /// Who asks.

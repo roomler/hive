@@ -5,7 +5,7 @@ use hive_core::needs::NeedsYouKind;
 use hive_core::time::Duration;
 use serde_json::value::RawValue;
 
-use super::ask::Ask;
+use super::ask::{Ask, StartsOn};
 use super::point::{Point, Runner};
 
 /// One rule of the list. It states its points, its condition and its action (in
@@ -55,6 +55,19 @@ pub trait Rule: Send + Sync {
     /// Its condition and its action: `None` where it does not match the ask, and otherwise what it
     /// asks for. It reads nothing but the ask and what it was built with.
     fn evaluate(&self, ask: &Ask) -> Option<Verdict>;
+
+    /// What a worker starts on once this rule's rewrite of the call that spawns it was applied
+    /// ([`Action::Rewrite`]), where the rule was given `ask`. `None` says that the rewrite changed
+    /// nothing of it, which is the default.
+    ///
+    /// A rule whose rewrite changes the model of a worker has to say it here, since a later rule
+    /// cannot always read it from the call: a rewrite that takes the model out of the call leaves it
+    /// to the definition of the worker's type. The list gives every later rule the ask with it
+    /// ([`Ask::starts_on`]).
+    fn starts_on(&self, ask: &Ask) -> Option<StartsOn> {
+        let _ = ask;
+        None
+    }
 }
 
 /// What a rule asks for when it matches.

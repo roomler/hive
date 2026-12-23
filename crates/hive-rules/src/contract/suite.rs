@@ -1435,6 +1435,7 @@ pub(crate) mod toy {
         }
         let by = rule.name().clone();
         let can = ask.can.and(ask.point.most());
+        let starts_on = rule.starts_on(ask);
         match action {
             Action::Allow => Ok(None),
             Action::Deny { reason } if can.refuse => Ok(Some(Go::Refused {
@@ -1454,6 +1455,7 @@ pub(crate) mod toy {
             Action::Rewrite { with } if can.rewrite => {
                 let subject = ask.subject.rewritten(with).ok_or(())?;
                 ask.subject = subject;
+                ask.starts_on = starts_on.or(ask.starts_on.take());
                 answer.rewritten = Some(with.clone());
                 Ok(None)
             }
