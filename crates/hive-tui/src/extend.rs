@@ -86,6 +86,15 @@ pub trait Panel: Send {
     /// What a key does. Esc closes every panel before it reaches this.
     fn on_key(&mut self, key: Key) -> PanelStep;
 
+    /// Hears of a key that was passed over, since the keys had not rested. Such a key does nothing by
+    /// itself, but it may be a person who corrects what the key before it chose, and who confirms what
+    /// they believe to have corrected. So a panel that holds a choice takes it back here. Gives whether
+    /// what the panel asks changed with it: it is then drawn again, and takes no key until the keys rest.
+    fn passed(&mut self, key: Key) -> bool {
+        let _ = key;
+        false
+    }
+
     /// Takes a pasted text, where the panel has a field that the person types into. A paste is no
     /// key: it neither answers nor closes a panel, and a panel with no such field passes it over.
     fn on_paste(&mut self, text: &str) {
