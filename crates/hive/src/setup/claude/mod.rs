@@ -648,7 +648,7 @@ pub fn run(
                         undid_http |= http;
                     })
                 } else if options.turn_key {
-                    rewrite(cx.files, &at, &entries).map(|_| {
+                    rewrite(cx.files, &at, &entries, output).map(|_| {
                         let _ = writeln!(
                             output,
                             "{}: Hive's hooks of the form http name the turned key",
@@ -684,7 +684,7 @@ pub fn run(
                                 record: record_folder(cx.home, &key),
                                 key: &key,
                             };
-                            rewrite(cx.files, &at, &entries_of(&key))
+                            rewrite(cx.files, &at, &entries_of(&key), output)
                         }
                     };
                     match done {
@@ -999,7 +999,9 @@ fn set_up(
     let before = files.read(file).map_err(|error| error.to_string())?;
     // A setup before by a binary with another name is known by its record alone.
     let recorded = record::read(files, folder).ok().flatten();
-    let programs = recorded.map_or_else(Vec::new, |record| record.programs());
+    let programs = recorded
+        .as_ref()
+        .map_or_else(Vec::new, entries::Record::programs);
     let programs = known(&programs, &entries.binary);
     let text = before.as_deref().unwrap_or_default();
     if entries::holds_entries(text, &programs) {
@@ -1007,6 +1009,9 @@ fn set_up(
     }
     let planned =
         entries::plan(before.as_deref(), entries).map_err(|why: SetupError| why.to_string())?;
+    if let Some(recorded) = &recorded {
+        say_line_of_before(file, recorded, &planned.record, output);
+    }
     if dry_run {
         let _ = write!(output, "{}", shown_diff(file, text, &planned.after));
         say_what_looks_alike(file, text, &programs, true, output);
@@ -1048,6 +1053,40 @@ fn set_up(
     Ok(())
 }
 
+/// Says the person's own status line where the record of an earlier setup holds it and the one that
+/// takes its place does not: that record is all that holds it, where the person took Hive's status line
+/// out by hand or wrote another command there.
+fn say_line_of_before(
+    file: &Path,
+    earlier: &entries::Record,
+    next: &entries::Record,
+    output: &mut dyn Write,
+) {
+    let now = entries::chained_command(next);
+    let Some(kept) = entries::chained_command(earlier).filter(|kept| now.as_ref() != Some(kept))
+    else {
+        return;
+    };
+    let instead = if now.is_some() {
+        "the file holds another now, which this setup keeps in its place"
+    } else {
+        "the file holds none now, so this setup keeps none"
+    };
+    let _ = writeln!(
+        output,
+        "{}: your own status line command before an earlier setup was {kept}\n{instead}; to have it back, run hive setup claude --undo for this profile, write it there, and run setup again",
+        file.display()
+    );
+}
+
+/// The command of the status line in the text of a settings file.
+fn line_of(text: &[u8]) -> Option<String> {
+    let text = text.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(text);
+    let root: serde_json::Value = serde_json::from_slice(text).ok()?;
+    let command = root.get(entries::STATUS_LINE)?.get("command")?;
+    command.as_str().map(str::to_owned)
+}
+
 /// What [`rewrite`] did.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Rewritten {
@@ -1080,7 +1119,12 @@ fn port_of(url: &str) -> &str {
 /// what undo gives, the record written anew, then the file. It writes nothing where Hive's hooks
 /// name the address and the key of `entries` already and none of them is of the type `http` at a
 /// point that a rule can close, whatever else differs in the file, and says what it wrote.
-fn rewrite(files: &dyn Files, at: &Profile<'_>, entries: &Entries) -> Result<Rewritten, String> {
+fn rewrite(
+    files: &dyn Files,
+    at: &Profile<'_>,
+    entries: &Entries,
+    output: &mut dyn Write,
+) -> Result<Rewritten, String> {
     let folder = at.record.as_path();
     let record = record::read(files, folder)
         .map_err(|error| error.to_string())?
@@ -1120,6 +1164,7 @@ fn rewrite(files: &dyn Files, at: &Profile<'_>, entries: &Entries) -> Result<Rew
             to: join(to),
         }
     };
+    say_line_of_before(at.file, &record, &planned.record, output);
     record::write_with(files, folder, &planned.record, Some(&http))
         .map_err(|why| format!("the record of setup is not written: {why}"))?;
     files::write_whole_as(
@@ -1167,6 +1212,23 @@ fn undo(
         output,
     );
     let undone = entries::undo(&now, &record).map_err(|why| why.to_string())?;
+    if let Some(own) = entries::chained_command(&record) {
+        let left = undone.as_deref().and_then(line_of);
+        let why = match &left {
+            Some(left) if *left == own => None,
+            Some(_) => Some("another command stands there now, and undo leaves it"),
+            None => {
+                Some("Hive's status line is not there any more, so undo puts none in its place")
+            }
+        };
+        if let Some(why) = why {
+            let _ = writeln!(
+                output,
+                "{}: your own status line command before setup was {own}\nit is not put back: {why}",
+                file.display()
+            );
+        }
+    }
     if dry_run {
         let _ = write!(
             output,
