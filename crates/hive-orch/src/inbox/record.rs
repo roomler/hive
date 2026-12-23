@@ -43,9 +43,10 @@
 //!
 //! An event that comes again with another text, as the call of a tool that a hook and then the
 //! stream of a launch give, takes the place of the earlier one, which the inbox finds by its id
-//! where it kept it: the calls of a turn, the decisions of a session, its turns and its ends. What
-//! waits is read from those as before. An event of an item, which Hive writes, and one that this
-//! build no longer reads, have the group of the event taken from the log again
+//! where it kept it: the calls of a turn, the decisions of a session, the reports on its requests,
+//! its turns and its ends. What waits is read from those as before. An event of an item, which Hive
+//! writes, a report that turns from a request to a decision or back, and one that this build no
+//! longer reads, have the group of the event taken from the log again
 //! ([`Parted::step_back`]): the inbox forgets every event of the group, those of items that wait
 //! too, and keeps what the events of other groups say of the same items, and what it keeps apart of
 //! a session that folded from the group as a part, whose events do not come again. Three cases are
@@ -661,10 +662,16 @@ impl Inbox {
                 keys = (event.session).and_then(|session| self.sessions_ended.get_mut(&session));
             }
             Data::PermissionDecided(decided) => {
-                let (Some(session), Some(_)) = (event.session, &decided.harness_id) else {
+                let (Some(session), Some(call)) = (event.session, &decided.harness_id) else {
                     return false;
                 };
-                self.undecide(session, event.id);
+                self.undecide(session, call, event.id);
+            }
+            Data::PermissionReported(reported) => {
+                let of_request = matches!(reported.on, ReportOn::Requested { .. });
+                if !self.unreport(event, reported.about, of_request) {
+                    return false;
+                }
             }
             _ => return false,
         }
@@ -681,8 +688,40 @@ impl Inbox {
         raises.any(|(_, event)| event.as_bytes() == id.as_bytes())
     }
 
-    /// Takes back a decision of a session, whichever call it named.
-    fn undecide(&mut self, session: SessionId, event: EventId) {
+    /// Takes back what a report said of the request `about`, where its new text says something of a
+    /// request too, and says whether nothing else is held of the report. It is about the same
+    /// event in every text, since its id is made from that event; the reports on every request of
+    /// the session are looked through only where the inbox holds none of it, as it does of a report
+    /// on a decision.
+    fn unreport(&mut self, event: &Event, about: EventId, of_request: bool) -> bool {
+        let of_it = |(_, held): &Key| *held == event.id;
+        if let Some(held) = self.reports.get_mut(&about)
+            && held.keys().any(of_it)
+        {
+            if of_request {
+                held.retain(|key, _| !of_it(key));
+            }
+            return of_request;
+        }
+        let requests = event
+            .session
+            .and_then(|session| self.of_session.get(&session));
+        let mut held = (requests.into_iter().flat_map(|of| &of.requests))
+            .filter_map(|about| self.reports.get(about))
+            .flat_map(BTreeMap::keys);
+        !held.any(of_it)
+    }
+
+    /// Takes back a decision of a session, whichever call it named. It is most often of the call
+    /// that its new text names, since its id is made from the call, and then the other calls of
+    /// the session, as many as it is long, are not looked at.
+    fn undecide(&mut self, session: SessionId, call: &ExternalId, event: EventId) {
+        let of_call = self.decisions.get_mut(&(session, call.clone()));
+        if let Some(held) = of_call.filter(|held| held.keys().any(|(_, held)| *held == event)) {
+            // The new text comes under the same call, so the call stays among those decided.
+            held.retain(|(_, held), _| *held != event);
+            return;
+        }
         let Some(of) = self.of_session.get_mut(&session) else {
             return;
         };

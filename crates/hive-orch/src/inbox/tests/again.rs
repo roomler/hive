@@ -361,6 +361,7 @@ fn each_event_comes_again(named: bool) {
         "turn.ended",
         "permission.requested",
         "permission.decided",
+        "permission.reported",
         "session.ended",
         "session.launched",
     ];
@@ -433,6 +434,66 @@ fn each_event_comes_again(named: bool) {
         daily.len(),
         "the log holds each kind of a day: {taken:?}"
     );
+}
+
+/// A report comes again as one on a request, with a body and with none, as one on a decision and as
+/// one on another request, after each other: what waits is what a rebuild gives, and a text that is
+/// on what the text before it was on reads nothing but itself.
+#[test]
+fn a_report_that_comes_again_is_taken_in_place_where_it_is_on_the_same() {
+    let request = |n: u8| request_id(1, n, 1, Some(&format!("call-{n}")));
+    let mut log = started(0, 1);
+    log.push(turn_started(1, (1, 1)));
+    for n in [1, 2] {
+        let call = format!("call-{n}");
+        log.push(called(1, n, (1, 1), Some(&call), "Bash"));
+        log.push(requested(1, n, (1, 1), Some(&call), "Bash"));
+    }
+    log.push(reported(1, request(1), (1, 1)));
+    let report: Value = serde_json::from_str(log.last().expect("a report")).expect("JSON");
+    let on = |about: EventId, on: Value| json!({"about": about, "on": on});
+    let body = || json!({"kind": "requested", "asked": BODY});
+    let none = || json!({"kind": "requested", "asked": null});
+    let decided = || json!({"kind": "decided", "scope": null});
+    let forms = [
+        (on(request(1), body()), true),
+        (on(request(1), none()), true),
+        (on(request(1), decided()), false),
+        (on(request(1), decided()), true),
+        (on(request(1), body()), true),
+        (on(request(2), body()), false),
+        (on(request(2), none()), true),
+    ];
+    let mut store = store();
+    store.append(log).expect("the log is appended");
+    let reader = store.reader();
+    let mut kept = followers(true);
+    kept.catch_up(&reader).expect("the store in memory reads");
+    for (step, (data, in_place)) in (0_i64..).zip(forms) {
+        let mut text = report.clone();
+        text["data"] = data;
+        store
+            .append(vec![
+                at_time(&text, -40 * 60_000 - step, "hive").to_string(),
+            ])
+            .expect("the text is appended");
+        let counted = Counted {
+            reader: &reader,
+            gave: Cell::default(),
+        };
+        kept.catch_up(&counted).expect("the store in memory reads");
+        as_rebuilt(
+            &kept,
+            &[],
+            &store,
+            &format!("the form {step} of the report"),
+        );
+        assert_eq!(
+            counted.gave.get().events == 1,
+            in_place,
+            "{text}: look at {AGAIN}"
+        );
+    }
 }
 
 /// The run `n` with its agent and its session.
@@ -718,11 +779,7 @@ fn the_reads_of_an_event_that_comes_again_do_not_grow_with_the_log() {
         as_rebuilt(&kept, &[], &store, &text.to_string());
         counted.gave.get()
     };
-    let by_the_group = [
-        "needs_you.raised",
-        "needs_you.answered",
-        "permission.reported",
-    ];
+    let by_the_group = ["needs_you.raised", "needs_you.answered"];
     for event in &events {
         let mut unread = event.clone();
         unread["data"]["later"] = json!(1);
