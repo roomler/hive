@@ -56,7 +56,10 @@
 //! with the input of the call as the session asked for it; an answer to a question answers only a
 //! request of the tool of questions ([`steer::QUESTION_TOOL`]). A yes to the permission of that tool
 //! would let the question go on with no answer, so it sends nothing and is refused as
-//! [`AsksAQuestion`], and the request waits on. Either closes the request it sent.
+//! [`AsksAQuestion`], and the request waits on. Either closes the request it sent. A yes of the
+//! person names the input that they were shown, and goes only to a call that waits with that very
+//! input ([`ClaudeControl::answer_permission`]): the words that they read can be those of another
+//! call, since a hook tells of the calls as well.
 //! An answer to no request that waits, one already answered, one that the session closed, or one
 //! of another session, sends nothing and is refused with [`ControlError::Gone`]: what it answers
 //! is no longer reached. Where the line of an answer does not reach the session, the request waits
@@ -355,25 +358,38 @@ impl ClaudeControl {
         }
     }
 
-    /// Gives the session of `reach` the person's `verdict` on the permission of the call `call`, as
+    /// Gives the session of `reach` what the person `judged` of the permission of the call `call`, as
     /// [`Control::steer`] does, for the record `by`: a process that was given an answer to that request
-    /// before refuses this one and names the record of the first ([`Spawn::send_by`]).
+    /// before refuses this one and names the record of the first ([`Spawn::send_by`]). A yes is given
+    /// only where the call that waits has the input that they were shown, byte for byte. It is the
+    /// one way by which the daemon gives a person's yes: that of [`Control::steer`] names no input.
     ///
     /// # Errors
     ///
-    /// Those of [`Control::steer`].
+    /// Those of [`Control::steer`], and [`ShownAnother`], with nothing sent and the request still
+    /// waiting, where the call that waits has another input.
     pub fn answer_permission(
         &self,
         reach: &Reach,
         call: &ExternalId,
-        verdict: PermissionVerdict,
+        judged: &Judged,
         tested: &Tested,
         by: &str,
     ) -> Result<(), ControlError> {
         self.given(tested)?;
         let held = self.reached(reach, tested)?;
         self.able(Some(Capability::AnswerPermission))?;
-        self.permission(&held, call, verdict, Some(by))
+        self.answer(&held, call, None, Some(by), |waiting| match judged {
+            Judged::Yes { shown } if waiting.tool != steer::QUESTION_TOOL => {
+                if shown == waiting.input.get() {
+                    Ok(steer::allow(&waiting.request, &waiting.input))
+                } else {
+                    Err(ControlError::Harness(Box::new(ShownAnother)))
+                }
+            }
+            Judged::Yes { .. } => Err(ControlError::Harness(Box::new(AsksAQuestion))),
+            Judged::No => Ok(steer::deny(&waiting.request)),
+        })
     }
 
     /// Sends the verdict on a permission that waits in the session of `held`.
@@ -382,9 +398,8 @@ impl ClaudeControl {
         held: &Held,
         call: &ExternalId,
         verdict: PermissionVerdict,
-        by: Option<&str>,
     ) -> Result<(), ControlError> {
-        self.answer(held, call, None, by, |waiting| match verdict {
+        self.answer(held, call, None, None, |waiting| match verdict {
             PermissionVerdict::Allow if waiting.tool == steer::QUESTION_TOOL => {
                 Err(ControlError::Harness(Box::new(AsksAQuestion)))
             }
@@ -523,6 +538,44 @@ fn attached(error: io::Error) -> ControlError {
         _ => harness_error(error),
     }
 }
+
+/// The person's answer to a permission ([`ClaudeControl::answer_permission`]).
+#[derive(Clone, PartialEq, Eq)]
+pub enum Judged {
+    /// A yes to the call that they were shown.
+    Yes {
+        /// The input of that call as it was shown: the words that the reader of the stream handed
+        /// over beside the request ([`hive_adapter::Asked::words`]), whole and unchanged.
+        shown: String,
+    },
+    /// A no, which grants nothing and so names nothing.
+    No,
+}
+
+impl std::fmt::Debug for Judged {
+    /// The words may hold a secret, and are not printed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Yes { shown } => write!(f, "Yes({} bytes)", shown.len()),
+            Self::No => f.write_str("No"),
+        }
+    }
+}
+
+/// The refusal of a yes to another call than the one that waits: the input that the person was
+/// shown is not, byte for byte, the one that the session asked for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ShownAnother;
+
+impl std::fmt::Display for ShownAnother {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "the person was shown another input than the one that the call which waits would run with",
+        )
+    }
+}
+
+impl std::error::Error for ShownAnother {}
 
 /// The refusal of a yes to the call by which the agent asks the person a question: the call takes
 /// the text of an answer ([`Steer::AnswerQuestion`]) or a no.
@@ -715,7 +768,7 @@ impl Control for ClaudeControl {
             Steer::Prompt { text, prompt } => steer::prompt(text, Some(prompt)),
             Steer::Interrupt => steer::interrupt(&self.request()),
             Steer::AnswerPermission { request, verdict } => {
-                return self.permission(&held, request, *verdict, None);
+                return self.permission(&held, request, *verdict);
             }
             Steer::AnswerQuestion { question, text } => {
                 return self.answer(

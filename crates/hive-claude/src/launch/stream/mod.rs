@@ -53,7 +53,7 @@
 use std::borrow::Cow;
 
 use hive_adapter::{
-    Cx, Declaration, HarnessVersion, Input, Observed, OpenCall, Seen, Skipped, Tree, Warning,
+    Asked, Cx, Declaration, HarnessVersion, Input, Observed, OpenCall, Seen, Skipped, Tree, Warning,
 };
 use hive_core::account::Limit;
 use hive_core::clock::draw;
@@ -409,7 +409,12 @@ pub fn observe(
         Line::ControlRequest(ControlRequest { request, .. })
             if request.subtype == "can_use_tool" =>
         {
-            place.asked(request.tool_name, request.tool_use_id, &mut observed);
+            // Of the line as it came: the text that a yes names again, byte for byte.
+            let words = serde_json::from_slice::<Asking>(input.bytes)
+                .ok()
+                .and_then(|asking| asking.request.input)
+                .map(|input| input.get().to_owned());
+            place.asked(request.tool_name, request.tool_use_id, words, &mut observed);
             None
         }
         Line::RateLimitEvent if place.writes::<Limit>() => {
@@ -524,8 +529,15 @@ impl Place<'_> {
         folder
     }
 
-    /// The request of the permission of a call that waits for Hive's answer.
-    fn asked(&self, tool_name: Option<String>, id: Option<String>, observed: &mut Observed) {
+    /// The request of the permission of a call that waits for Hive's answer, and beside it the
+    /// `words` of the call, so that the person is shown the call that a yes to this request grants.
+    fn asked(
+        &self,
+        tool_name: Option<String>,
+        id: Option<String>,
+        words: Option<String>,
+        observed: &mut Observed,
+    ) {
         let Some((name, open)) = self.open(tool_name, id, observed) else {
             return;
         };
@@ -538,7 +550,11 @@ impl Place<'_> {
             tool: open.tool.clone(),
         };
         let id = self.keyed::<permission::Requested>(harness_id);
-        write(observed, self.of_call(&open, id, requested.into()));
+        if write(observed, self.of_call(&open, id, requested.into())) {
+            observed
+                .asked
+                .extend(words.map(|words| Asked::new(id, words)));
+        }
     }
 
     /// Whether the declaration names the stream as the one writer of a kind with no key.

@@ -24,7 +24,8 @@ use hive_adapter::{
 use hive_claude::adapter::{declaration, harness};
 use hive_claude::launch::args::{Arg, Asked, Definition, Effect, Mode, Widening, render};
 use hive_claude::launch::control::{
-    AsksAQuestion, ClaudeControl, Definitions, Logins, Observing, Seams, repository_root, settings,
+    AsksAQuestion, ClaudeControl, Definitions, Judged, Logins, Observing, Seams, ShownAnother,
+    repository_root, settings,
 };
 use hive_claude::launch::env::{
     ANTHROPIC_CONFIG, CONFIG_DIR, EnvPlan, EnvValue, LOGINS, Login, OVERRIDES, anthropic_folder,
@@ -2653,6 +2654,58 @@ fn a_yes_to_a_question_is_refused_and_the_question_waits_on() {
         .map(|seen| sent(seen)["response"]["response"]["behavior"].clone())
         .collect();
     assert_eq!(behaviours, ["allow", "deny"]);
+}
+
+/// A yes of the person goes only to a call that waits with the input that they were shown, byte for
+/// byte: for another call of the same tool, for the same values written in another way, for a call
+/// that was asked again with another input, and for no input at all, nothing is sent and the call
+/// waits on. A no names no input.
+#[test]
+fn a_yes_grants_the_call_that_was_shown_and_no_other() {
+    let scratch = Scratch::new("control-shown");
+    let (control, spawn, tested, reach) = answering(&scratch);
+    let input = |command: &str| json!({ "command": command, "description": "Tidy up" });
+    let words = |command: &str| input(command).to_string();
+    let yes = |shown: &str| Judged::Yes {
+        shown: shown.into(),
+    };
+    let give = |call: &str, judged: &Judged| {
+        control.answer_permission(&reach, &id(call), judged, &tested, "record-1")
+    };
+    let another = |given: Result<(), ControlError>| matches!(&given, Err(ControlError::Harness(why)) if why.is::<ShownAnother>());
+    // Two calls of one tool at once, of which the first asks last.
+    spawn.write(&can_use("req-2", "Bash", "toolu_2", &input("rm -r build")));
+    spawn.write(&can_use("req-1", "Bash", "toolu_1", &input("ls")));
+    let before = spawn.seen().len();
+    let spaced = words("rm -r build").replace(':', ": ");
+    for shown in [&words("ls"), &spaced, "", "null", "{}"] {
+        assert!(
+            another(give("toolu_2", &yes(shown))),
+            "a yes to {shown} grants another call: look at answer_permission in crates/hive-claude/src/launch/control.rs"
+        );
+    }
+    // The call asks again, with another input under a new request.
+    spawn.write(&can_use("req-3", "Bash", "toolu_1", &input("ls -a")));
+    assert!(another(give("toolu_1", &yes(&words("ls")))));
+    assert_eq!(spawn.seen().len(), before, "something was sent");
+
+    give("toolu_1", &yes(&words("ls -a"))).unwrap();
+    give("toolu_2", &Judged::No).unwrap();
+    let answers: Vec<Value> = spawn.seen()[before..]
+        .iter()
+        .map(|seen| sent(seen)["response"].clone())
+        .collect();
+    let of = |at: usize| {
+        (
+            &answers[at]["request_id"],
+            &answers[at]["response"]["behavior"],
+        )
+    };
+    assert_eq!(of(0), (&json!("req-3"), &json!("allow")));
+    assert_eq!(answers[0]["response"]["updatedInput"], input("ls -a"));
+    assert_eq!(of(1), (&json!("req-2"), &json!("deny")));
+    let printed = format!("{:?}", yes("damson"));
+    assert!(!printed.contains("damson"), "{printed}");
 }
 
 /// The result of a call, its denial and the end of the turn close what waits, so that no answer
