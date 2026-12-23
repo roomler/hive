@@ -1,7 +1,7 @@
 use hive_core::id::{ExternalId, NodeId, RANDOM_BYTES};
 use hive_core::time::Timestamp;
 use serde_json::json;
-use serde_json::value::to_raw_value;
+use serde_json::value::{RawValue, to_raw_value};
 
 use super::*;
 use crate::contract::Through;
@@ -712,4 +712,50 @@ fn the_rule_stands_before_the_call_of_a_tool_alone_and_fails_open() {
     assert!(
         REASON.contains("the person alone") && REASON.contains("waits for the person in the inbox")
     );
+}
+
+/// Half of a surrogate pair, which JavaScript writes where it cut a text, hides nothing that stands
+/// beside it.
+#[test]
+fn half_a_character_in_an_input_hides_nothing_beside_it() {
+    let with_a_half = |tool: &str, of: &str, input: Value| {
+        let mut ask = call(tool, Some(of), &input);
+        if let Subject::ToolCall { input, .. } = &mut ask.subject {
+            let text = input.get().replace("HALF", "\\ud83d");
+            assert!(serde_json::from_str::<Value>(&text).is_err(), "{text}");
+            *input = RawValue::from_string(text).expect("a value of JSON");
+        }
+        refuses(&ask)
+    };
+    let route = format!("http://127.0.0.1:1/v1/inbox/{ITEM}/answer");
+    for (tool, of, input, refused) in [
+        (
+            "Bash",
+            "execute",
+            json!({"command": format!("hive answer {ITEM} --yes # HALF")}),
+            true,
+        ),
+        (
+            "Bash",
+            "execute",
+            json!({"command": format!("hive answer {ITEM} --yes"), "note": "HALF"}),
+            true,
+        ),
+        ("Bash", "execute", json!({"command": "ls # HALF"}), false),
+        (
+            "WebFetch",
+            "network",
+            json!({"url": route, "prompt": "HALF"}),
+            true,
+        ),
+        (
+            "WebFetch",
+            "network",
+            json!({"url": "http://127.0.0.1:1/", "prompt": "HALF"}),
+            false,
+        ),
+    ] {
+        let case = format!("{tool}: {input}");
+        assert_eq!(with_a_half(tool, of, input), refused, "{case}");
+    }
 }
