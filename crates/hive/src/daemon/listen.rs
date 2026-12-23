@@ -305,7 +305,8 @@
 //! budget of 20 ms and leaves the rest to the next step, is waited for outside the lock of the
 //! hub before the next step, so that the hooks go between two steps (`Hub::fold_ended`, the module
 //! doc of `hub/fold.rs`). The start makes the hub
-//! that folds (`Hub::folding`), whose projections take the log by the rebuild that folds as it goes.
+//! that folds (`Hub::folding`), whose projections take the log by the rebuild that folds as it goes,
+//! from a reader that reads the log ahead on a thread of its own (`SqliteStore::log_ahead`).
 //! A tick that folded a group comes again `AGAIN_MS`, two seconds, after it ends, and one that
 //! folded none a minute after it ends (`Hub::ticked`), so that what stands unfolded past the hold
 //! is what the hooks ended in a tick and that wait, however fast they come, as in a replay of the
@@ -5522,6 +5523,7 @@ mod tests {
             home: None,
             sanitizer: None,
             starting: None,
+            log: None,
             rules: None,
             launches: None,
             standing: Arc::default(),
