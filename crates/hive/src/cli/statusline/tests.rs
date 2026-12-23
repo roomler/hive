@@ -140,12 +140,13 @@ fn the_persons_status_line_prints_as_before() {
 fn a_down_daemon_leaves_the_status_line_as_before() {
     let line = input("0.25", 1);
     let shell = shell_here();
-    // A daemon that holds the post and never answers, so the status line waits its bound.
+    // A daemon that holds the post and never answers, so the status line waits its bound. The person
+    // has no command yet, so that no shell starts, which takes seconds on a loaded machine: the wait
+    // is that of the post alone.
     let holding = Daemon::start(None);
-    record(holding.home.folder(), persons(&shell));
     let waits = Around {
         wait: POST_MOST,
-        ..around(shell)
+        ..around(shell.clone())
     };
     let (home, held, bound) = (
         holding.home.folder().to_owned(),
@@ -156,8 +157,8 @@ fn a_down_daemon_leaves_the_status_line_as_before() {
     std::thread::spawn(move || {
         let _ = said.send(show_in(Some(&home), &held, &bound));
     });
-    // Five seconds, a channel timeout: far past the bound of the post and the start of the shell
-    // of the person's command on a loaded machine, and far below the hold of the daemon.
+    // Five seconds, a channel timeout: far past the bound of the post on a loaded machine, and far
+    // below the hold of the daemon.
     let shown = came.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| {
         panic!("the status line still waits for a daemon that holds its post: it waits {POST_MOST:?}")
     });
@@ -166,9 +167,9 @@ fn a_down_daemon_leaves_the_status_line_as_before() {
         (
             Shown {
                 posted: Posted::NotTaken,
-                ran: true
+                ran: false
             },
-            printed(&line)
+            Vec::new()
         )
     );
     assert!(
@@ -180,6 +181,19 @@ fn a_down_daemon_leaves_the_status_line_as_before() {
     assert!(
         !reading_file(holding.home.folder(), "one").exists(),
         "a reading that no daemon took is not kept"
+    );
+    // The person's command prints its line beside such a daemon, however long its shell takes.
+    let beside = Daemon::start(None);
+    record(beside.home.folder(), persons(&shell));
+    assert_eq!(
+        show_in(Some(beside.home.folder()), &line, &waits),
+        (
+            Shown {
+                posted: Posted::NotTaken,
+                ran: true
+            },
+            printed(&line)
+        )
     );
     // A daemon that refuses.
     let refusing = Daemon::start(Some(answer("503 Service Unavailable", GO_ON)));
