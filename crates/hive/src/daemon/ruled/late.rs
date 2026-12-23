@@ -2,7 +2,8 @@
 //!
 //! A busy daemon has no time left to ask, and a rule may give no answer in time (`ruled.rs`, The
 //! time of an answer). At a point that a rule closes the call is then refused, by the daemon or by
-//! its shim. At any other point it goes on, and the log holds no decision of it. The hub counts
+//! its shim, but for the end of a turn or of a sub-agent that comes after a refused one, which goes
+//! on. At any other point what passes goes on, and the log holds no decision of it. The hub counts
 //! both, each by itself, so that a person sees that rules are passed over, and that calls are
 //! refused which no rule judged. An ask at a point where no rule stands would have asked nobody,
 //! and is not counted.

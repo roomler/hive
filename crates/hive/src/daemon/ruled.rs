@@ -51,9 +51,22 @@
 //! no more time than at any other point, since the writer stands still while the list is asked, and
 //! every hook behind it waits. A rule that needs longer is not reached, and the point is refused.
 //!
-//! Of an ask that no rule answered the log says nothing where what passed went on. So the hub counts
+//! Of an ask that no rule answered the log says nothing where what passed went on, but where it is
+//! an end that is let go (below). So the hub counts
 //! every such ask by the day, those after which it went on and those after which it was refused each
 //! by itself, and the daemon writes the count into a file of the home ([`late`]).
+//!
+//! # The end that is let go
+//!
+//! A rule that fails closed at the end of a turn or of a sub-agent refuses it once where the list
+//! gives no answer. Where the harness says that an end was refused before, the daemon lets this one
+//! go, as the shim does with no daemon (`cli/hook`): otherwise an agent would work on, and spend,
+//! for as long as the rule hangs. The decision is recorded as one that the answer went on without,
+//! the daemon says so, and the ask counts among those after which it went on. The harness does not
+//! say who refused the end before, so an end is let go too where the rule itself did and gives no
+//! answer now. A refusal that a rule gives of this end is another matter, and stands ([`let_go`]).
+//!
+//! # An answer that nobody read
 //!
 //! An answer that the daemon sent in time and that nobody read is not known here: the shim may
 //! have given up while the answer was on its way, or its harness may have ended it. Only the frame
@@ -72,8 +85,8 @@
 //!
 //! Where a rule panicked or took too long, the ask is answered as each rule declared
 //! (`hive_rules::list::asker`), and a rule that fails closed leaves its decision in the log. A rule
-//! that fails open leaves none, so the daemon says it on its standard error, a line for each rule
-//! and minute at the most ([`Unasked`]). A posted hook that the full queue of the writer refuses is
+//! that fails open leaves none, so the daemon says it on its standard error, a line for each rule,
+//! each thing that became of the ask, and minute at the most ([`Unasked`]). A posted hook that the full queue of the writer refuses is
 //! read by nobody, so its point is not known and it is in no count: the daemon says it as well, once
 //! a minute at the most.
 
@@ -237,6 +250,37 @@ pub fn unasked(asker: &Asker, ask: Ask, now: Timestamp) -> Decided {
     }
 }
 
+/// Lets go the end of a turn or of a sub-agent that `decided` refuses since the list gave no answer,
+/// where `input`, a hook of `harness`, says that an end was refused before (the module doc, The end
+/// that is let go).
+pub fn let_go(decided: &mut Decided, harness: &str, input: &[u8]) {
+    let point = decided.ask.point;
+    let Asked::Unreached { answer, .. } = &mut decided.asked else {
+        return;
+    };
+    if !matches!(answer.go, Go::Refused { .. }) || !is_let_go(point, harness, input) {
+        return;
+    }
+    *answer = Answer::go_on();
+    for decision in &mut decided.decisions {
+        decision.outcome = Outcome::Unable;
+    }
+}
+
+/// Whether `input`, a hook of `harness` at `point`, is the end of a turn or of a sub-agent and says
+/// that the agent works on since a hook refused an end before. Neither the daemon nor the shim then
+/// refuses it for a rule that gave no answer.
+pub fn is_let_go(point: Point, harness: &str, input: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct End {
+        #[serde(default)]
+        stop_hook_active: bool,
+    }
+    matches!(point, Point::AgentSaysDone | Point::WorkerStopped)
+        && harness == HARNESS
+        && serde_json::from_slice::<End>(input).is_ok_and(|end| end.stop_hook_active)
+}
+
 /// What the list in force answered to an input.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Ruled {
@@ -295,11 +339,20 @@ pub struct NotReached {
     rule: Option<RuleName>,
     why: Unreached,
     point: Point,
-    /// The rule that fails closed and for which what passes is refused, if any.
-    closed: Option<RuleName>,
-    /// Whether nothing was answered, so that the shim acts alone: it refuses where a rule closes the
-    /// point.
-    is_too_late: bool,
+    then: Then,
+}
+
+/// What became of what passed a point at which no rule answered.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Then {
+    /// No rule closes the point, so it went on.
+    WentOn,
+    /// The daemon refused it for this rule, which fails closed.
+    Refused(RuleName),
+    /// The daemon answered nothing, so the shim refuses it for this rule, which fails closed.
+    LeftToTheShim(RuleName),
+    /// This rule fails closed, and an end was refused before this one, so it is let go ([`let_go`]).
+    LetGo(RuleName),
 }
 
 impl NotReached {
@@ -313,23 +366,29 @@ impl NotReached {
             rule,
             why: *why,
             point: decided.ask.point,
-            closed: match &answer.go {
-                Go::Refused { by, .. } => Some(by.clone()),
-                _ => None,
+            then: match &answer.go {
+                Go::Refused { by, .. } => Then::Refused(by.clone()),
+                // Of a list that gave no answer, only a rule whose end is let go has such a decision.
+                _ => (decided.decisions.iter())
+                    .find(|decision| decision.outcome == Outcome::Unable)
+                    .map_or(Then::WentOn, |decision| Then::LetGo(decision.rule.clone())),
             },
-            is_too_late: false,
         })
     }
 
     /// An ask at `point` that came too late for the list, and to which nothing was answered. The
-    /// rule that closes the point is `closed`.
-    pub fn too_late(point: Point, closed: Option<RuleName>) -> Self {
+    /// rule that closes the point is `closed`, and `is_let_go` says whether the shim lets the end
+    /// go all the same ([`is_let_go`]).
+    pub fn too_late(point: Point, closed: Option<RuleName>, is_let_go: bool) -> Self {
         Self {
             rule: None,
             why: Unreached::TooLong,
             point,
-            closed,
-            is_too_late: true,
+            then: match closed {
+                None => Then::WentOn,
+                Some(rule) if is_let_go => Then::LetGo(rule),
+                Some(rule) => Then::LeftToTheShim(rule),
+            },
         }
     }
 
@@ -340,10 +399,9 @@ impl NotReached {
 
     /// What became of what passed the point.
     pub fn went(&self) -> Went {
-        if self.closed.is_some() {
-            Went::Refused
-        } else {
-            Went::On
+        match self.then {
+            Then::WentOn | Then::LetGo(_) => Went::On,
+            Then::Refused(_) | Then::LeftToTheShim(_) => Went::Refused,
         }
     }
 
@@ -360,12 +418,17 @@ impl NotReached {
             Unreached::Busy => "has not come back from an ask before this one",
             Unreached::Gone => "has no thread that asks it",
         };
-        let then = match &self.closed {
-            None => "what passed went on, asked of no rule".to_owned(),
-            Some(rule) if self.is_too_late => {
+        let then = match &self.then {
+            Then::WentOn => "what passed went on, asked of no rule".to_owned(),
+            Then::Refused(rule) => {
+                format!("the rule {rule}, which fails closed, refused the point")
+            }
+            Then::LeftToTheShim(rule) => {
                 format!("its hook refuses the point for the rule {rule}, which fails closed")
             }
-            Some(rule) => format!("the rule {rule}, which fails closed, refused the point"),
+            Then::LetGo(rule) => format!(
+                "the end is let go without the rule {rule}, which fails closed, since an end was refused before"
+            ),
         };
         format!("hive daemon: {who} {what} at {point}, so {then}")
     }
@@ -374,8 +437,9 @@ impl NotReached {
 /// When each rule was last said not to be reached (the module doc).
 #[derive(Default, Debug)]
 pub struct Unasked {
-    /// By the rule, or `None` for the list.
-    rules: BTreeMap<Option<String>, Timestamp>,
+    /// By the rule, or `None` for the list, and by what became of the ask: an end that is let go
+    /// often comes soon after the one that was refused.
+    rules: BTreeMap<(Option<RuleName>, Then), Timestamp>,
     /// When a hook was last said to be refused by a full queue.
     refused: Option<Timestamp>,
 }
@@ -387,14 +451,14 @@ fn is_soon(last: Timestamp, now: Timestamp) -> bool {
 }
 
 impl Unasked {
-    /// The line that says `not` at `now`, or `None` where one said it of the same rule less than
-    /// [`SAID_EVERY_MS`] before.
+    /// The line that says `not` at `now`, or `None` where one said the same of the same rule less
+    /// than [`SAID_EVERY_MS`] before.
     pub fn line(&mut self, not: &NotReached, now: Timestamp) -> Option<String> {
-        let rule = not.rule.as_ref().map(ToString::to_string);
-        if (self.rules.get(&rule)).is_some_and(|last| is_soon(*last, now)) {
+        let said = (not.rule.clone(), not.then.clone());
+        if (self.rules.get(&said)).is_some_and(|last| is_soon(*last, now)) {
             return None;
         }
-        self.rules.insert(rule, now);
+        self.rules.insert(said, now);
         Some(not.line())
     }
 
@@ -813,8 +877,7 @@ mod tests {
             rule: rule.map(name),
             why,
             point: Point::ToolAboutToRun,
-            closed: None,
-            is_too_late: false,
+            then: Then::WentOn,
         };
         let slow = not(Some("slow"), Unreached::TooLong);
         let mut unasked = Unasked::default();
@@ -842,9 +905,9 @@ mod tests {
     #[test]
     fn a_line_of_an_ask_at_a_closed_point_says_that_it_is_refused() {
         let point = Point::ToolAboutToRun;
-        let late = NotReached::too_late(point, Some(name("slow")));
+        let late = NotReached::too_late(point, Some(name("slow")), false);
         let answered = NotReached {
-            is_too_late: false,
+            then: Then::Refused(name("slow")),
             ..late.clone()
         };
         for (not, says) in [
@@ -855,9 +918,15 @@ mod tests {
             assert!(line.contains(says) && !line.contains("went on"), "{line}");
             assert_eq!(not.went(), Went::Refused);
         }
-        let open = NotReached::too_late(point, None);
-        assert!(open.line().contains("went on"), "{}", open.line());
-        assert_eq!((open.point(), open.went()), (point, Went::On));
+        for (closed, is_let_go, says) in [
+            (None, false, "went on"),
+            (None, true, "went on"),
+            (Some(name("slow")), true, "the end is let go"),
+        ] {
+            let not = NotReached::too_late(point, closed, is_let_go);
+            assert!(not.line().contains(says), "{}", not.line());
+            assert_eq!((not.point(), not.went()), (point, Went::On));
+        }
     }
 
     #[test]
@@ -876,6 +945,58 @@ mod tests {
             None,
             "given twice"
         );
+    }
+
+    /// An end that comes after a refused one is let go where the list gave no answer. What a rule
+    /// refused itself stands, and so do every other point, the first end, and an input of another
+    /// harness, which has no such word.
+    #[test]
+    fn only_a_second_end_that_no_rule_answered_is_let_go() {
+        const AGAIN: &[u8] = br#"{"stop_hook_active":true}"#;
+        let node = hive_core::id::NodeId::new(at(0), [7; hive_core::id::RANDOM_BYTES]);
+        let decided = |point: Point, is_answered: bool| {
+            let mut ask = Ask::new(
+                point,
+                hive_rules::contract::Through::Hook,
+                at(0),
+                node,
+                Subject::Lifecycle,
+            );
+            ask.can = Can::new(true, true, true, true);
+            let mut decided = way_back::by_the_shim(ask, name("slow"), time::Duration::ZERO);
+            if is_answered {
+                decided.asked = Asked::Answered(decided.asked.answer().clone());
+                for decision in &mut decided.decisions {
+                    decision.outcome = Outcome::Applied;
+                }
+            }
+            decided
+        };
+        let ends = [Point::AgentSaysDone, Point::WorkerStopped];
+        for &point in Point::ALL {
+            for (is_answered, harness, input, may_go) in [
+                (false, HARNESS, AGAIN, true),
+                (true, HARNESS, AGAIN, false),
+                (false, "another", AGAIN, false),
+                (false, HARNESS, br#"{"stop_hook_active":false}"#, false),
+                (false, HARNESS, b"{}", false),
+                (false, HARNESS, b"no input", false),
+            ] {
+                let before = decided(point, is_answered);
+                let mut after = before.clone();
+                let_go(&mut after, harness, input);
+                let input = String::from_utf8_lossy(input);
+                if may_go && ends.contains(&point) {
+                    assert_eq!(after.asked.answer(), &Answer::go_on(), "{point:?}");
+                    assert_eq!(after.decisions[0].outcome, Outcome::Unable, "{point:?}");
+                    let not = NotReached::of(&after, None).expect("the list gave no answer");
+                    assert_eq!(not.then, Then::LetGo(name("slow")));
+                    assert_eq!(not.went(), Went::On, "it counts as passed over");
+                } else {
+                    assert_eq!(after, before, "{point:?}, {harness}: {input}");
+                }
+            }
+        }
     }
 
     /// What the frame of a hook of the spool says that its shim did.

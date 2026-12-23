@@ -3584,6 +3584,8 @@ where
                 let decided = if due.is_late(now) {
                     None
                 } else if due.left(now).is_zero() {
+                    // At a point that a rule closes nothing is left only once it is late, so this
+                    // refuses no end that would have to go ([`ruled::let_go`]).
                     let decided = ruled::unasked(rules.asker(), ask, now);
                     not_reached = NotReached::of(&decided, None);
                     Some(decided)
@@ -3592,14 +3594,16 @@ where
                         .then(|| ruled::cache_now(&lock(&followers), &ask))
                         .flatten();
                     let within = due.asks_within(hub_clock.now(), asks_within);
-                    let decided = rules.decide(ask, cache, within, hub_clock.as_ref());
+                    let mut decided = rules.decide(ask, cache, within, hub_clock.as_ref());
+                    ruled::let_go(&mut decided, &harness, &body);
                     not_reached = NotReached::of(&decided, rules.asker().last_asked());
                     // The shim gave up while the list was asked.
                     (!due.is_over(hub_clock.now())).then_some(decided)
                 };
                 if decided.is_none() {
                     too_late = true;
-                    not_reached = Some(NotReached::too_late(point, closed));
+                    let is_let_go = ruled::is_let_go(point, &harness, &body);
+                    not_reached = Some(NotReached::too_late(point, closed, is_let_go));
                 }
                 decided
             });
