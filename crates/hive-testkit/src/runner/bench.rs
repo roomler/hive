@@ -1612,11 +1612,7 @@ impl<'p> Recorder<'p> {
         let item = self
             .open_item(says)
             .ok_or_else(|| "no item is open at its place".to_owned())?;
-        let answered = needs::Answered {
-            item: item.id,
-            choice: Some(0),
-            text: None,
-        };
+        let answered = needs::Answered::new(item.id, Some(0), None);
         serde_json::to_value(&answered).map_err(|why| why.to_string())
     }
 
