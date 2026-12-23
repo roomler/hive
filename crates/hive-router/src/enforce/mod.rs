@@ -25,7 +25,8 @@
 //!   in its own file.
 //! - **The budgets** of the runs, the projects and the account of the work ([`crate::budget`]).
 //!   Where one is reached the work is refused, whatever its tier costs, and also where the router
-//!   has no tier for it: that budget is named, and what the router said beside it. Else the least
+//!   has no tier for it: that budget is named, and what the router said beside it. A worker is refused
+//!   so also where its project may not use the account that it would run on. Else the least
 //!   that is left is the budget of the router's state, and the router lowers the tier, or refuses
 //!   where none fits. An account is weighed once a decision names it, and never for a placement on another, so
 //!   the tier of a placement is the one that the budgets of its own account leave it.
@@ -131,13 +132,15 @@ pub struct Limits<'a> {
     /// What each place has spent, and what is held of it.
     pub spending: &'a dyn Spending,
     /// What a model costs, as [`crate::tiers::cost_of`] says at the time of the decision and as the
-    /// dials of the router's policy have it.
+    /// dials of the router's policy have it. A short name of which nobody can say what model it gives
+    /// costs what the caller takes for one of its family, and [`UNPRICED`] only where no model of the
+    /// family has a price.
     pub price: &'a dyn Fn(&DialSetting) -> u64,
 }
 
 impl Limits<'_> {
     /// The account of the person's list that a placement names, or `None` where no list holds it.
-    fn listed(&self, named: &AccountRef) -> Option<&Account> {
+    pub fn listed(&self, named: &AccountRef) -> Option<&Account> {
         self.accounts.iter().find(|listed| match named {
             AccountRef::Listed { account } => listed.id == *account,
             AccountRef::Fingerprint { fingerprint } => {
@@ -155,11 +158,29 @@ impl Limits<'_> {
         }
     }
 
+    /// Whether the account of a worker, which its session runs on, could be held to the lists and the
+    /// seals.
+    pub fn lists(&self, parent: Option<&AccountRef>) -> OfLists {
+        match self.line {
+            Line::Unread { .. } => OfLists::Unread,
+            Line::Read(_) if parent.is_some() || self.lets(None) => OfLists::Asked,
+            Line::Read(_) => OfLists::Unknown,
+        }
+    }
+
     /// Whether the files that read let the project use an account that a placement names, or one that
     /// is not known, which they do where no list and no seal of theirs restricts its accounts.
     fn lets(&self, named: Option<&AccountRef>) -> bool {
         let account = named.and_then(|named| self.listed(named));
         through(account, self.line.steps())
+    }
+
+    /// Whether a list or a seal of the files that read rules out the account of a worker, which its
+    /// session runs on. One that is not known is ruled out by none, and [`Self::lists`] says that nobody
+    /// could ask. A caller asks it itself for a worker whose routes nobody knows, since [`place`] is
+    /// not asked without a router.
+    pub fn rules_out(&self, parent: Option<&AccountRef>) -> bool {
+        parent.is_some() && !self.lets(parent)
     }
 
     /// The pin that gave a tier. A tier of a ladder has none: it is a retry's, which no budget
@@ -348,7 +369,8 @@ pub enum Refused {
     /// No account that the project may use can take it: the person has listed accounts and the
     /// project may use none of them, no account is known and a list or a seal restricts what the
     /// project may use, or the session that hosts the worker runs on one that the project may not
-    /// use. [`files::of_list`] names the file that rules an account out.
+    /// use. [`files::of_list`] names the file that rules an account out. A worker that a reached budget
+    /// holds is refused by that budget ([`Self::Budget`]), and never so.
     NoAccount {
         /// The account of the session that hosts the worker.
         parent: Option<AccountRef>,
@@ -435,6 +457,18 @@ fn holds(work: &Work<'_>, limits: &Limits<'_>, account: Option<AccountId>) -> Ho
         ..*work
     };
     holding(limits.budgets, &work, limits.zone, limits.spending)
+}
+
+/// The tier of work that the router places nowhere: the one that the rules gave it, or the one that
+/// failed before a retry that has none left. `None` where no node takes the work, of which the
+/// router does not say the tier: nothing of it starts anywhere, and a worker, which keeps the node of
+/// its parent, is never told so.
+pub fn tier_of(request: &Request, why: &NoPlacement) -> Option<Tier> {
+    match why {
+        NoPlacement::NoHarness { tier, .. } => Some(*tier),
+        NoPlacement::LadderDone { .. } => request.retry.as_ref().map(|retry| retry.failed),
+        NoPlacement::OverBudget | NoPlacement::NoNode | NoPlacement::UsedUp { .. } => None,
+    }
 }
 
 /// The budget that leaves too little for a price: for work that starts on a model that no rule
@@ -647,35 +681,28 @@ impl<R: Router> Question<'_, R> {
             Err(why) => why,
         };
         let mut standing = self.holding(account).standing.into_iter();
-        Err(match (standing.find(Standing::reached), self.asked(&why)) {
-            (Some(standing), Some(tier)) => Refused::Budget {
-                bound: Box::new(Bound {
-                    standing,
-                    pin: None,
-                    // More money mends the budget, and what the router said stands beside it.
-                    cure: Cure::Cap,
-                }),
-                tier,
-                router: Some(why),
-                left_out: Vec::new(),
+        Err(
+            match (
+                standing.find(Standing::reached),
+                tier_of(self.request, &why),
+            ) {
+                (Some(standing), Some(tier)) => Refused::Budget {
+                    bound: Box::new(Bound {
+                        standing,
+                        pin: None,
+                        // More money mends the budget, and what the router said stands beside it.
+                        cure: Cure::Cap,
+                    }),
+                    tier,
+                    router: Some(why),
+                    left_out: Vec::new(),
+                },
+                _ => Refused::NotPlaced {
+                    why,
+                    left_out: Vec::new(),
+                },
             },
-            _ => Refused::NotPlaced {
-                why,
-                left_out: Vec::new(),
-            },
-        })
-    }
-
-    /// The tier that work asked for which the router places nowhere: the one of the rules, or the one
-    /// that failed before a retry that has none left. `None` where no node takes the work, of which
-    /// the router does not say the tier: nothing of it starts anywhere, and a worker, which keeps
-    /// the node of its parent, is never told so.
-    fn asked(&self, why: &NoPlacement) -> Option<Tier> {
-        match why {
-            NoPlacement::NoHarness { tier, .. } => Some(*tier),
-            NoPlacement::LadderDone { .. } => self.request.retry.as_ref().map(|retry| retry.failed),
-            NoPlacement::OverBudget | NoPlacement::NoNode | NoPlacement::UsedUp { .. } => None,
-        }
+        )
     }
 
     /// What a budget makes of the tier, asked with no account, since none changes it.
@@ -823,19 +850,25 @@ impl<R: Router> Question<'_, R> {
         accounts.filter(lets).cloned().collect()
     }
 
-    /// The placement of a worker, which runs on the account of its parent's session.
+    /// The placement of a worker, which runs on the account of its parent's session. A reached budget
+    /// refuses it before the lists do: a caller that lets a worker go on where its project may not use
+    /// that account, as one at `advise` does, would else pass the cap by.
     fn worker(&self, parent: Option<&AccountRef>) -> Result<Placed, Refused> {
-        let lets = self.limits.lets(parent);
-        if !lets && parent.is_some() {
+        let answer = self.beside(parent);
+        let is_reached =
+            matches!(&answer, Err(Refused::Budget { bound, .. }) if bound.standing.reached());
+        if self.limits.rules_out(parent) && !is_reached {
             return Err(Refused::NoAccount {
                 parent: parent.cloned(),
             });
         }
-        let lists = match self.limits.line {
-            Line::Unread { .. } => OfLists::Unread,
-            Line::Read(_) if lets => OfLists::Asked,
-            Line::Read(_) => OfLists::Unknown,
-        };
+        answer
+    }
+
+    /// The placement of a worker on the account of its parent's session, whether its project may use
+    /// that account or not.
+    fn beside(&self, parent: Option<&AccountRef>) -> Result<Placed, Refused> {
+        let lists = self.limits.lists(parent);
         let account = parent.and_then(|named| self.limits.id(named));
         let tier = self.tier(account)?;
         let (holding, fit) = self.weigh(account);
@@ -1195,7 +1228,7 @@ fn listed(account: AccountId) -> AccountRef {
 }
 
 /// The account that a placement names.
-fn account_of(placement: &Placement) -> Option<&AccountRef> {
+pub fn account_of(placement: &Placement) -> Option<&AccountRef> {
     match &**placement {
         PlacementFields::Chosen { account, .. } | PlacementFields::Observed { account, .. } => {
             account.as_ref()
