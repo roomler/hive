@@ -26,7 +26,8 @@ use crate::check::checked_by;
 use crate::decider::Decider;
 use crate::event::EventId;
 use crate::handle::{Handle, SecretRef};
-use crate::id::{AgentId, RunId, define_id};
+use crate::id::{AgentId, ProjectId, RunId, define_id};
+use crate::name::RuleName;
 use crate::placement::AccountRef;
 use crate::spine::StepInstance;
 use crate::task::{ChecklistItemId, TaskId};
@@ -202,6 +203,36 @@ pub enum FailureCause {
     TemplateFailed {
         /// The use: the id of the event `template.ran`.
         ran: EventId,
+    },
+}
+
+/// Why confirmed standing rules lapsed, with the fact that the person is told of it. A leaf type.
+///
+/// Serialised with its kind: `{"kind":"taken_out"}`, `{"kind":"changed"}`,
+/// `{"kind":"project_left","project":"<id>"}` or
+/// `{"kind":"asking_rule_went","rule":"<name>","project":null}`. A kind without fields is an empty
+/// struct variant, so that it refuses an unknown field as the others do.
+#[derive(
+    Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LapseCause {
+    /// Their file declares them no more.
+    TakenOut {},
+    /// Their file declares them with other words.
+    Changed {},
+    /// A project in which they were confirmed left the tree of the projects, or its place there.
+    ProjectLeft {
+        /// The project.
+        project: ProjectId,
+    },
+    /// The installation's own file lost a rule that asks and that nobody had confirmed yet, or holds
+    /// it with other words. It had taken from them what it asks.
+    AskingRuleWent {
+        /// The rule that went.
+        rule: RuleName,
+        /// The project whose files declared it, or `None` for a rule of the installation's own.
+        project: Option<ProjectId>,
     },
 }
 
@@ -402,6 +433,11 @@ pub enum NeedsError {
     PersonOnly,
     /// An item with an agent and no run.
     NoRun,
+    /// A confirmation of the standing rules that names them by something else than the SHA-256 of
+    /// the body that spells them. Only a writer holds it.
+    NoHash,
+    /// A confirmation of the standing rules, or a lapse of some, that another source than Hive says.
+    NotHive,
 }
 
 impl fmt::Display for NeedsError {
@@ -414,6 +450,8 @@ impl fmt::Display for NeedsError {
                 "only the person answers a review, a budget, a secret, a handle or a stopped loop"
             }
             Self::NoRun => "an item with an agent has the agent's run",
+            Self::NoHash => "the standing rules are confirmed by the SHA-256 of their text",
+            Self::NotHive => "only Hive says which standing rules were confirmed and which lapsed",
         })
     }
 }

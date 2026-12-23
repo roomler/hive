@@ -1,18 +1,22 @@
 //! Generators of needs-you items and answers.
 
+use proptest::collection::btree_set;
 use proptest::option::of;
 use proptest::prelude::*;
 
 use crate::event::{EventId, needs};
+use crate::id::ProjectId;
+use crate::name::RuleName;
 use crate::needs::{
-    AnswerFields, FailureCause, NeedsYouId, NeedsYouKind, NeedsYouOption, RaisedItem,
+    AnswerFields, FailureCause, LapseCause, NeedsYouId, NeedsYouKind, NeedsYouOption, RaisedItem,
     RaisedItemFields,
 };
 use crate::task::{ChecklistItemId, TaskId};
 
 use super::event::{Generator, kind};
 use super::{
-    account_ref, body_ref, decider, handle, id, limit_window, secret_ref, step_instance, timestamp,
+    account_ref, body_ref, decider, handle, id, limit_window, name, secret_ref, step_instance,
+    timestamp,
 };
 
 /// Any cause of a failure, with its facts.
@@ -23,6 +27,17 @@ pub fn failure_cause() -> impl Strategy<Value = FailureCause> {
         (id(TaskId::new), id(ChecklistItemId::new))
             .prop_map(|(task, item)| FailureCause::CheckFailedTwice { task, item }),
         id(EventId::new).prop_map(|ran| FailureCause::TemplateFailed { ran }),
+    ]
+}
+
+/// Any cause of a lapse, with its fact.
+pub fn lapse_cause() -> impl Strategy<Value = LapseCause> {
+    prop_oneof![
+        Just(LapseCause::TakenOut {}),
+        Just(LapseCause::Changed {}),
+        id(ProjectId::new).prop_map(|project| LapseCause::ProjectLeft { project }),
+        (name::<RuleName>(), of(id(ProjectId::new)))
+            .prop_map(|(rule, project)| LapseCause::AskingRuleWent { rule, project }),
     ]
 }
 
@@ -84,18 +99,31 @@ pub(super) fn needs_kinds() -> Vec<Generator> {
         .prop_filter("an answer says nothing", |(_, choice, text)| {
             choice.is_some() || text.is_some()
         })
-        .prop_map(|(item, choice, text)| needs::Answered { item, choice, text });
+        .prop_map(|(item, choice, text)| needs::Answered::new(item, choice, text));
     let expired = id(NeedsYouId::new).prop_map(|item| needs::Expired { item });
     let withdrawn = (id(NeedsYouId::new), id(EventId::new))
         .prop_map(|(item, cause)| needs::Withdrawn { item, cause });
     let deferred = (id(NeedsYouId::new), timestamp())
         .prop_map(|(item, until)| needs::Deferred { item, until });
+    let confirmed = body_ref().prop_map(|rules| needs::RulesConfirmed { rules });
+    let rules = btree_set(name::<RuleName>(), 1..4);
+    let declared_by = of(id(ProjectId::new));
+    let lapsed = (id(EventId::new), declared_by, rules, lapse_cause()).prop_map(
+        |(confirmation, project, rules, because)| needs::RulesLapsed {
+            confirmation,
+            project,
+            rules: rules.into_iter().collect(),
+            because,
+        },
+    );
     vec![
         kind(raised),
         kind(answered),
         kind(expired),
         kind(withdrawn),
         kind(deferred),
+        kind(confirmed),
+        kind(lapsed),
     ]
 }
 

@@ -34,6 +34,8 @@ Row `kind`. The current version of each kind of the ledger of kinds, by its gold
 | `needs_you.deferred` | needs_you, version 1 | [crates/hive-core/golden/needs_you.deferred/v1.jsonl](../../crates/hive-core/golden/needs_you.deferred/v1.jsonl) | tested |
 | `needs_you.expired` | needs_you, version 1 | [crates/hive-core/golden/needs_you.expired/v1.jsonl](../../crates/hive-core/golden/needs_you.expired/v1.jsonl) | tested |
 | `needs_you.raised` | needs_you, version 1 | [crates/hive-core/golden/needs_you.raised/v1.jsonl](../../crates/hive-core/golden/needs_you.raised/v1.jsonl) | tested |
+| `needs_you.rules_confirmed` | needs_you, version 1 | [crates/hive-core/golden/needs_you.rules_confirmed/v1.jsonl](../../crates/hive-core/golden/needs_you.rules_confirmed/v1.jsonl) | tested |
+| `needs_you.rules_lapsed` | needs_you, version 1 | [crates/hive-core/golden/needs_you.rules_lapsed/v1.jsonl](../../crates/hive-core/golden/needs_you.rules_lapsed/v1.jsonl) | tested |
 | `needs_you.withdrawn` | needs_you, version 1 | [crates/hive-core/golden/needs_you.withdrawn/v1.jsonl](../../crates/hive-core/golden/needs_you.withdrawn/v1.jsonl) | tested |
 | `permission.decided` | permission, version 1 | [crates/hive-core/golden/permission.decided/v1.jsonl](../../crates/hive-core/golden/permission.decided/v1.jsonl) | tested |
 | `permission.mode_set` | permission, version 1 | [crates/hive-core/golden/permission.mode_set/v1.jsonl](../../crates/hive-core/golden/permission.mode_set/v1.jsonl) | tested |

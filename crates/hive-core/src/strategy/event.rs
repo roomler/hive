@@ -774,9 +774,10 @@ pub const ALSO_HIVE: [&str; 3] = ["agent.started", "agent.finished", "session.en
 /// The kinds that only Hive writes, by their stored names, as their doc comments and the pages
 /// say: the one place that names them. Such a kind has no key, and its events name the source
 /// `hive`. This is no check on a source when an event is made, since a source is an open name: the
-/// record of a workspace, the progress of an import, the events of a timer and the record of the
-/// definitions of a run alone hold their source in their own checks.
-pub const ONLY_HIVE: [&str; 45] = [
+/// record of a workspace, the progress of an import, the events of a timer, the record of the
+/// definitions of a run, and the confirmation and the lapse of standing rules alone hold their
+/// source in their own checks.
+pub const ONLY_HIVE: [&str; 47] = [
     "session.launched",
     "placement.decided",
     "schedule.fired",
@@ -822,6 +823,8 @@ pub const ONLY_HIVE: [&str; 45] = [
     "budget.set",
     "budget.reached",
     "budget.refused",
+    "needs_you.rules_confirmed",
+    "needs_you.rules_lapsed",
 ];
 
 /// The named sources of a harness: every named source but Hive.

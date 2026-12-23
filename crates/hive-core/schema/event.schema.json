@@ -2540,6 +2540,73 @@
         "version",
         "data"
       ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "$ref": "#/$defs/Actor"
+        },
+        "agent": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/needs_you.rules_confirmed"
+        },
+        "kind": {
+          "const": "needs_you.rules_confirmed"
+        },
+        "run": {
+          "type": "null"
+        },
+        "session": {
+          "type": "null"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "actor"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "type": "null"
+        },
+        "agent": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/needs_you.rules_lapsed"
+        },
+        "kind": {
+          "const": "needs_you.rules_lapsed"
+        },
+        "run": {
+          "type": "null"
+        },
+        "session": {
+          "type": "null"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data"
+      ]
     }
   ],
   "required": [
@@ -5253,6 +5320,88 @@
         "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
       },
       "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "LapseCause": {
+      "description": "Why confirmed standing rules lapsed, with the fact that the person is told of it. A leaf type.\n\nSerialised with its kind: `{\"kind\":\"taken_out\"}`, `{\"kind\":\"changed\"}`,\n`{\"kind\":\"project_left\",\"project\":\"<id>\"}` or\n`{\"kind\":\"asking_rule_went\",\"rule\":\"<name>\",\"project\":null}`. A kind without fields is an empty\nstruct variant, so that it refuses an unknown field as the others do.",
+      "oneOf": [
+        {
+          "description": "Their file declares them no more.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "taken_out"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Their file declares them with other words.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "changed"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "A project in which they were confirmed left the tree of the projects, or its place there.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "project_left"
+            },
+            "project": {
+              "description": "The project.",
+              "$ref": "#/$defs/ProjectId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "project"
+          ]
+        },
+        {
+          "description": "The installation's own file lost a rule that asks and that nobody had confirmed yet, or holds\nit with other words. It had taken from them what it asks.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "asking_rule_went"
+            },
+            "project": {
+              "description": "The project whose files declared it, or `None` for a rule of the installation's own.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "rule": {
+              "description": "The rule that went.",
+              "$ref": "#/$defs/RuleName"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "rule"
+          ]
+        }
+      ]
     },
     "Late": {
       "description": "How late a timer fired, and why.\n\nSerialised as `{\"by\":12731250,\"cause\":\"down\"}`, the time in milliseconds.",
@@ -9526,6 +9675,60 @@
         "kind",
         "question",
         "options"
+      ]
+    },
+    "needs_you.rules_confirmed": {
+      "description": "`needs_you.rules_confirmed`: a person confirmed the standing rules of the inbox, all of them in\ntheir order.\n\nA standing rule answers for the person, and the file that declares it lies where a session can\nwrite it. So a rule that answers is in force only as a person confirmed it. What they confirm is\nthe whole: which rules there are, what each says, in which projects each holds, and which comes\nfirst, since any of these decides what is answered. `rules` refers to the body that spells them\nso, and a reference is the hash of its body, so what was read and what was confirmed cannot\ndiffer.\n\nWho confirmed and when are the envelope's actor and time. The actor is a person: a rule, a\nschedule or an agent never confirms a rule. Hive alone writes it, so its source is `hive`: the\nevent gives a right, and no hook and no transcript may bring one. It sits at the installation\nand in no run, since no session takes part in it. A writer refuses a reference that is no\nSHA-256 of a body, as one that stands for words that were not kept: nobody could tell later what\nit confirmed. A reader keeps it, as it keeps every reference of a scheme that it does not know.\n\nHow a reader counts the confirmations:\n\n- The last one stands: the one with the later `at`, and of two at one time the one with the\n  later id. It replaces those before it, and a rule can lapse from it ([`RulesLapsed`]).\n- Only one whose `node` is the reader's own counts. The node that a rule answers on is the one\n  whose files declare it, and an event that another node forwards says nothing of these.\n- One whose body is gone, does not read, or spells something that the reader does not know\n  confirms nothing, and the one before it does not come back.\n- After an event of this kind or of [`RulesLapsed`] that a build cannot read in full, as one of\n  a later version, no rule answers until a confirmation that it reads. To pass over it would let\n  a rule answer that the event may have taken out of force.\n\nSerialised as `{\"rules\":\"sha256:...\"}`.",
+      "type": "object",
+      "properties": {
+        "rules": {
+          "description": "The rules, spelled in one body.",
+          "$ref": "#/$defs/BodyRef"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "rules"
+      ]
+    },
+    "needs_you.rules_lapsed": {
+      "description": "`needs_you.rules_lapsed`: rules of a confirmation went out of force until the next one.\n\nA rule that answers for the person is out of force as soon as its file declares it no more, or\nwith other words, and for the other causes of [`LapseCause`]. Were its old words written back,\nthe list would equal the confirmed one again, and the rule would answer with nobody asked. So\nHive writes that it lapsed: from then on it waits for the next confirmation, whatever the files\nsay. That confirmation counts anew, also where it names the same body.\n\nIt names the confirmation, and the rules with the project whose files declare them, which today\nis none, as only the installation's own file declares a rule that answers. Rules that lapsed for\ndifferent causes are in an event each. Hive alone writes it, so its source is `hive`, and nobody\nacts in it, so it names no actor. It sits at the installation, as the confirmation does.\n\nA reader that cannot read one in full does not know which rules went, so it lets none answer\nuntil a confirmation that it reads ([`RulesConfirmed`]). Serialised as\n`{\"confirmation\":\"<event id>\",\"project\":null,\"rules\":[\"tests\"],\"because\":{\"kind\":\"taken_out\"}}`.",
+      "type": "object",
+      "properties": {
+        "because": {
+          "description": "Why they lapsed.",
+          "$ref": "#/$defs/LapseCause"
+        },
+        "confirmation": {
+          "description": "The event of the confirmation, `needs_you.rules_confirmed`.",
+          "$ref": "#/$defs/EventId"
+        },
+        "project": {
+          "description": "The project whose files declare the rules, or `None` for rules of the installation's own.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rules": {
+          "description": "The rules that lapsed, one at least and each once. Each is a rule that answers. One that\nasks never lapses: it stays in force until the next confirmation, since without it another\nwould answer more.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RuleName"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "confirmation",
+        "rules",
+        "because"
       ]
     },
     "needs_you.withdrawn": {

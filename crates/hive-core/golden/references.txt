@@ -371,3 +371,10 @@ budget.refused /left_out/#/why(budget)/bound/place(account)/account(listed)/acco
 budget.refused /left_out/#/why(budget)/bound/place(project)/project ProjectId
 budget.refused /left_out/#/why(budget)/bound/place(run)/run RunId
 budget.refused /reached EventId
+needs_you.rules_confirmed /rules BodyRef label
+needs_you.rules_lapsed /because(asking_rule_went)/project ProjectId
+needs_you.rules_lapsed /because(asking_rule_went)/rule RuleName definition of a rule
+needs_you.rules_lapsed /because(project_left)/project ProjectId
+needs_you.rules_lapsed /confirmation EventId
+needs_you.rules_lapsed /project ProjectId
+needs_you.rules_lapsed /rules/# RuleName definition of a rule
