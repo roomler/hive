@@ -235,7 +235,7 @@ use hive_store::contract::{
 };
 use hive_store::ingest::attribute::{Declarations, NoDeclarations};
 use hive_store::ingest::door::Open;
-use hive_store::ingest::places::Disk;
+use hive_store::ingest::places::{self, Disk, Resolve};
 use hive_store::ingest::{Around, Given as Handed, Ingest, NotTaken, Seen as SeenSession};
 use hive_store::log::fold::{FoldedRead, Mark, Row};
 use hive_store::log::follow::{Followers, Twice};
@@ -270,7 +270,7 @@ use super::opened::Used;
 use super::parts::Serve;
 use super::paths::{Own, installation_only};
 use super::quiet::{Due, Look, Quiet, Spent};
-use super::router::{NoPolicies, Policies, Routed, Routing, Writing, decisions};
+use super::router::{Asks, NoPolicies, Policies, Routed, Routing, Writing, decisions};
 use super::ruled::late::Late;
 use super::ruled::{self, Answers, ByTheShim, Launches, NotReached, Ruled, Since, Unasked};
 use super::served::{
@@ -397,6 +397,9 @@ pub struct Hub<S: Store> {
     /// The checkouts of the registry, which add the checkout of a session that starts below one
     /// before its run is filed (`Hub::watch_checkouts`), where the daemon watches the files.
     checkouts: Option<Arc<dyn Checkouts>>,
+    /// The file system of the node, which the jobs of the ingest ask for the folder of a session: as it is
+    /// for a hook, and beside its file for what a part read out of one ([`Hub::resolve_on`]).
+    resolve: Arc<dyn Resolve>,
     /// The origin of the dev server of the web UI, in the mode of development.
     dev: Option<String>,
     /// Views that stand in for the projections.
@@ -985,7 +988,7 @@ fn write_shadow<S: Store>(
     view: Viewing<S>,
     viewed: &mut Viewed,
     writing: &Mutex<Writing>,
-    checkouts: Option<&dyn Checkouts>,
+    checkouts: Option<Asks<'_>>,
     node: NodeId,
     sources: (&dyn Clock, &dyn Entropy),
     said: &Diagnostics,
@@ -1241,15 +1244,19 @@ impl Taking {
     }
 
     /// What the ingest reads from outside the log with these: the door that each text passes,
-    /// which is open until block B30, the file system of this node, and `declarations`, the folders
-    /// that declare a project as they stood when the job was handed off.
-    fn around<'a>(&'a self, declarations: &'a dyn Declarations) -> Around<'a> {
+    /// which is open until block B30, `places`, the file system of this node, and `declarations`, the
+    /// folders that declare a project as they stood when the job was handed off.
+    fn around<'a>(
+        &'a self,
+        places: &'a dyn Resolve,
+        declarations: &'a dyn Declarations,
+    ) -> Around<'a> {
         let (clock, entropy) = self.sources();
         Around {
             clock,
             entropy,
             door: &Open,
-            places: &Disk,
+            places,
             declarations,
         }
     }
@@ -1282,26 +1289,33 @@ pub trait Checkouts: Send + Sync {
 /// those that `checkouts` gives once the checkout of the folder of each session that the log has
 /// not started, a folder of the node `node`, is a root of the registry, the last that it gives;
 /// `None` where no such session starts below a checkout. A session that the log started has its
-/// run filed already. The workspace of each folder asked is added to `asked`, so that the writer
-/// of shadow mode does not ask for it again (`router.rs`).
+/// run filed already. Where `named` is given, the sessions come out of a file: each folder is asked
+/// about as `named` resolves it, and one that does not resolve there is not asked about. The
+/// workspace of each folder is added to `asked`, so that the writer of shadow mode does not ask for
+/// it again (`router.rs`).
 fn declared_below(
     checkouts: &dyn Checkouts,
     seen: &[SeenSession],
     (tree, asked): (&Tree, &mut BTreeSet<WorkspaceId>),
     node: NodeId,
+    named: Option<&dyn Resolve>,
 ) -> Option<Arc<dyn Declarations>> {
     seen.iter()
         .filter(|seen| !tree.started(seen.session))
         .filter_map(|seen| {
             let (folder, workspace) = seen.folder.as_ref()?;
-            (*workspace == folder.workspace(node)).then(|| {
-                asked.insert(*workspace);
-                folder
-            })
+            if *workspace != folder.workspace(node) {
+                return None;
+            }
+            asked.insert(*workspace);
+            match named {
+                Some(places) => places.resolve(folder).resolved,
+                None => Some(folder.clone()),
+            }
         })
         // Every folder is asked about: the snapshot of the last answer holds every checkout added.
         .fold(None, |declared, folder| {
-            checkouts.below(folder).or(declared)
+            checkouts.below(&folder).or(declared)
         })
 }
 
@@ -1799,6 +1813,7 @@ where
                 .declarations
                 .unwrap_or_else(|| Arc::new(NoDeclarations)),
             checkouts: None,
+            resolve: Arc::new(Disk),
             dev: given.dev,
             stand_in: given.stand_in,
             routing: Routing::new(given.policies.unwrap_or_else(|| Arc::new(NoPolicies))),
@@ -2504,6 +2519,7 @@ where
         let viewed = Arc::clone(&self.viewed);
         let shadow = Arc::clone(&self.routing.shadow);
         let checkouts = self.checkouts.clone();
+        let places = Arc::clone(&self.resolve);
         let (node, said) = (self.installation.node, self.diagnostics.clone());
         let job = move |writer: &mut S, view: Viewing<S>| {
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2512,7 +2528,10 @@ where
                 view,
                 &mut viewed,
                 &shadow,
-                checkouts.as_deref(),
+                checkouts.as_deref().map(|checkouts| Asks {
+                    checkouts,
+                    places: places.as_ref(),
+                }),
                 node,
                 taking.sources(),
                 &said,
@@ -2531,6 +2550,12 @@ where
     /// the run is filed by what the files declare with it ([`Checkouts`]).
     pub fn watch_checkouts(&mut self, checkouts: Arc<dyn Checkouts>) {
         self.checkouts = Some(checkouts);
+    }
+
+    /// Resolves the folders of the sessions on `places`, and not on the file system of this node: a test
+    /// gives one that holds no folder of a machine and says what it was asked.
+    pub fn resolve_on(&mut self, places: Arc<dyn Resolve>) {
+        self.resolve = places;
     }
 
     /// The project that the folder `folder` of the node of the home declares by the folders that
@@ -3061,6 +3086,7 @@ where
             harness,
             source,
             bytes,
+            file,
             resume,
             adding,
         } = handing;
@@ -3087,6 +3113,7 @@ where
         let checkouts = self.checkouts.clone();
         let (node, person) = (self.installation.node, self.installation.person);
         let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
+        let places = Arc::clone(&self.resolve);
         let inbox = self.inbox();
         let gave: Gave = Arc::default();
         let giving = Arc::clone(&gave);
@@ -3148,6 +3175,12 @@ where
                 events.push(event);
             }
             let seen: Vec<SeenSession> = observed.seen.iter().cloned().map(seen_of).collect();
+            // What an input out of a file names is asked for beside that file alone.
+            let beside = file.as_ref().map(|file| places::Beside {
+                places: places.as_ref(),
+                file,
+            });
+            let named = beside.as_ref().map(|beside| beside as &dyn Resolve);
             // A session that starts below a checkout has the registry add the checkout before its
             // run is filed, as for a hook (`Checkouts`).
             let declarations = {
@@ -3155,11 +3188,12 @@ where
                 checkouts
                     .as_deref()
                     .and_then(|checkouts| {
-                        declared_below(checkouts, &seen, (&viewed.tree, &mut viewed.asked), node)
+                        let known = (&viewed.tree, &mut viewed.asked);
+                        declared_below(checkouts, &seen, known, node, named)
                     })
                     .unwrap_or(declarations)
             };
-            let around = taking.around(declarations.as_ref());
+            let around = taking.around(named.unwrap_or(places.as_ref()), declarations.as_ref());
             ingest
                 .take_given_of(
                     Some(&adapter.declaration().harness),
@@ -3558,6 +3592,7 @@ where
         // the system does not (`watch.rs`): the time of its stamp, or now for a hook with none.
         let fired = stamp.map_or_else(|| self.clock.now(), |stamp| stamp.at);
         let declarations = Arc::clone(&self.declarations);
+        let places = Arc::clone(&self.resolve);
         let checkouts = self.checkouts.clone();
         let (source, body) = (source.clone(), request.body.to_vec());
         let (node, person) = (self.installation.node, self.installation.person);
@@ -3808,7 +3843,7 @@ where
                         seen: Vec::new(),
                     };
                     let named = &adapter.declaration().harness;
-                    let around = taking.around(declarations.as_ref());
+                    let around = taking.around(places.as_ref(), declarations.as_ref());
                     ingest
                         .take_given_of(Some(named), handed, &viewed.tree, writer, &around)
                         .map_err(not_taken)?
@@ -3817,7 +3852,7 @@ where
                 // waits for the person, unless the shim refused it too.
                 if corrected {
                     viewed.settled.take(&events, refusal.is_some());
-                    let around = taking.around(declarations.as_ref());
+                    let around = taking.around(places.as_ref(), declarations.as_ref());
                     decided.extend(inboxed(
                         inbox.as_ref(),
                         &mut viewed,
@@ -3868,11 +3903,17 @@ where
                 checkouts
                     .as_deref()
                     .and_then(|checkouts| {
-                        declared_below(checkouts, &seen, (&viewed.tree, &mut viewed.asked), node)
+                        declared_below(
+                            checkouts,
+                            &seen,
+                            (&viewed.tree, &mut viewed.asked),
+                            node,
+                            None,
+                        )
                     })
                     .unwrap_or(declarations)
             };
-            let around = taking.around(declarations.as_ref());
+            let around = taking.around(places.as_ref(), declarations.as_ref());
             let ended = stamp.map(|stamp| ends_of(&events, stamp, &harness, &body));
             reported(inbox.as_ref(), &mut events, calls, writer)?;
             // The harness of the adapter that read the input, which a session that the batch opens
@@ -3903,7 +3944,7 @@ where
                         events: observed.events,
                         seen,
                     };
-                    let around = taking.around(declarations.as_ref());
+                    let around = taking.around(places.as_ref(), declarations.as_ref());
                     // Its changes are of this job: the record of the take holds the newest.
                     appended.extend(
                         ingest
@@ -3913,7 +3954,7 @@ where
                 }
             }
             // What the inbox raises and what falls due, after the events of the input (`inbox.rs`).
-            let around = taking.around(declarations.as_ref());
+            let around = taking.around(places.as_ref(), declarations.as_ref());
             appended.extend(inboxed(
                 inbox.as_ref(),
                 &mut viewed,
@@ -4068,6 +4109,7 @@ where
         let named: Option<HarnessName> = harness.parse().ok();
         let taking = Taking::of(None, &self.clock, &self.entropy);
         let declarations = Arc::clone(&self.declarations);
+        let places = Arc::clone(&self.resolve);
         let checkouts = self.checkouts.clone();
         let (node, person) = (self.installation.node, self.installation.person);
         let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
@@ -4126,7 +4168,13 @@ where
                 checkouts
                     .as_deref()
                     .and_then(|checkouts| {
-                        declared_below(checkouts, &seen, (&viewed.tree, &mut viewed.asked), node)
+                        declared_below(
+                            checkouts,
+                            &seen,
+                            (&viewed.tree, &mut viewed.asked),
+                            node,
+                            None,
+                        )
                     })
                     .unwrap_or(declarations)
             };
@@ -4136,7 +4184,7 @@ where
                     Handed { events, seen },
                     &viewed.tree,
                     writer,
-                    &taking.around(declarations.as_ref()),
+                    &taking.around(places.as_ref(), declarations.as_ref()),
                 )
                 .map_err(not_taken)?;
             Ok(Took::Telemetry {
@@ -4205,12 +4253,17 @@ where
         }
         let taking = Taking::of(None, &self.clock, &self.entropy);
         let declarations = Arc::clone(&self.declarations);
+        let places = Arc::clone(&self.resolve);
         let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
         let job = move |writer: &mut S, view: Viewing<S>| {
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
             viewed.catch_up(writer, view)?;
             ingest
-                .close_runs(&viewed.tree, writer, &taking.around(declarations.as_ref()))
+                .close_runs(
+                    &viewed.tree,
+                    writer,
+                    &taking.around(places.as_ref(), declarations.as_ref()),
+                )
                 .map_err(not_taken)?;
             Ok(Took::Closed)
         };
@@ -4250,6 +4303,7 @@ where
         }
         let taking = Taking::of(None, &self.clock, &self.entropy);
         let declarations = Arc::clone(&self.declarations);
+        let places = Arc::clone(&self.resolve);
         let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
         let (inbox, node) = (self.inbox(), self.installation.node);
         let (watch, settled) = (Arc::clone(&self.watch), Arc::clone(&self.watch));
@@ -4281,7 +4335,7 @@ where
                 }
                 lose
             };
-            let around = taking.around(declarations.as_ref());
+            let around = taking.around(places.as_ref(), declarations.as_ref());
             for session in lose {
                 ingest
                     .lost(session, &viewed.tree, writer, &around)
@@ -4489,11 +4543,12 @@ where
         }
         let taking = Taking::of(None, &self.clock, &self.entropy);
         let declarations = Arc::clone(&self.declarations);
+        let places = Arc::clone(&self.resolve);
         let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
         let (inbox, node) = (self.inbox(), self.installation.node);
         let watch = Arc::clone(&self.watch);
         let job = move |writer: &mut S, view: Viewing<S>| {
-            let around = taking.around(declarations.as_ref());
+            let around = taking.around(places.as_ref(), declarations.as_ref());
             let mut spent = Spent::began(around.clock.now());
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
             viewed.catch_up(writer, view)?;
@@ -4763,11 +4818,12 @@ where
         }
         let taking = Taking::of(None, &self.clock, &self.entropy);
         let declarations = Arc::clone(&self.declarations);
+        let places = Arc::clone(&self.resolve);
         let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
         let node = self.installation.node;
         let job = move |writer: &mut S, view: Viewing<S>| {
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
-            let around = taking.around(declarations.as_ref());
+            let around = taking.around(places.as_ref(), declarations.as_ref());
             inboxed(
                 Some(&inbox),
                 &mut viewed,
@@ -5763,12 +5819,15 @@ pub(crate) mod testing {
     use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
     use hive_core::id::{NodeId, PersonId, ProjectId, RunId};
     use hive_core::name::RunName;
+    use hive_core::place::links::Stands;
+    use hive_core::place::{Folder, System};
     use hive_core::time::Timestamp;
     use hive_store::contract::{
         Appended, BlobError, Blobs, Claim, Counts, Difference, Entry, MemoryReader, MemoryStore,
         Page, Passed, Position, ReadError, Reader, Scope, Store, StoreError, StoreId, Stored,
         Writer, rebuild,
     };
+    use hive_store::ingest::places::{Resolution, Resolve};
     use hive_store::ingest::{Home, Ingest};
     use hive_store::log::fold::{FoldedWrite, MemoryFolds};
     use uuid::Uuid;
@@ -5779,6 +5838,56 @@ pub(crate) mod testing {
 
     /// The port of the daemon of a test.
     pub(crate) const PORT: u16 = 4317;
+
+    /// The file system of a node of a test, of any system: every folder stands there as itself, but for
+    /// the links, each with its text, and every path that it is asked for in any way is noted. It asks
+    /// no disk, so a test gives it the folders of other machines.
+    pub(crate) struct Noted {
+        system: System,
+        links: Vec<(&'static str, &'static str)>,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl Noted {
+        pub(crate) fn new(system: System, links: &[(&'static str, &'static str)]) -> Self {
+            Self {
+                system,
+                links: links.to_vec(),
+                asked: Mutex::default(),
+            }
+        }
+
+        /// The paths that it was asked for, in their order.
+        pub(crate) fn asked(&self) -> Vec<String> {
+            (self.asked.lock().unwrap_or_else(PoisonError::into_inner)).clone()
+        }
+
+        fn note(&self, path: &str) {
+            let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+            asked.push(path.to_owned());
+        }
+    }
+
+    impl Resolve for Noted {
+        fn system(&self) -> System {
+            self.system
+        }
+
+        fn resolve(&self, folder: &Folder) -> Resolution {
+            self.note(folder.as_str());
+            Resolution {
+                resolved: Some(folder.clone()),
+                ..Resolution::default()
+            }
+        }
+
+        fn stands(&self, path: &str) -> Stands {
+            self.note(path);
+            (self.links.iter())
+                .find(|(at, _)| *at == path)
+                .map_or(Stands::Folder, |(_, text)| Stands::Link((*text).to_owned()))
+        }
+    }
 
     /// A hub of a test, with the bearer of the token of `api.json` and of the credential of a page.
     pub(crate) struct Hubbed<S: Store = MemoryStore> {
@@ -10077,6 +10186,161 @@ mod tests {
                 .iter()
                 .flat_map(|(_, tree)| tree)
                 .any(|project| project.id == id)
+        }
+
+        /// A hub on `clock` over `world` whose adapter says the folder that each input names.
+        fn reporting(clock: &Arc<SimulatedClock>, world: World) -> (Hub<MemoryStore>, String) {
+            let hubbed = super::super::testing::hub_with(7, |mut parts, token| {
+                parts.adapters = vec![Arc::new(ClaudeCode::observing())];
+                parts.clock = Arc::clone(clock) as _;
+                let given = super::super::Given {
+                    token: Some(token),
+                    world,
+                    ..super::super::Given::default()
+                };
+                Hub::with(parts, given)
+            });
+            (hubbed.hub, hubbed.token)
+        }
+
+        /// The folder that a hook reports is asked for as it is, on a share or a machine of the network
+        /// too: a program works there already.
+        #[test]
+        fn the_folder_of_a_hook_is_asked_for_as_it_is_on_a_share_too() {
+            use super::super::testing::Noted;
+            use hive_core::place::System;
+            for (system, cwd) in [
+                (System::Windows, r"\\cedar\work\shop"),
+                (System::Linux, "/net/cedar/shop"),
+            ] {
+                let clock = Arc::new(SimulatedClock::new(start()));
+                let (mut hub, bearer) = reporting(&clock, world_of(Vec::new()));
+                let places = Arc::new(Noted::new(system, &[]));
+                hub.resolve_on(Arc::clone(&places) as _);
+                let cwd_as_json = serde_json::to_string(cwd).expect("a text");
+                let hook = format!(
+                    r#"{{"hook_event_name":"SessionStart","session_id":"new","cwd":{cwd_as_json},"source":"startup"}}"#
+                );
+                post(&mut hub, &bearer, &clock, &[hook]);
+                assert_eq!(places.asked(), [cwd], "asked for once, and as it is");
+                let resolved = format!(r#""resolved":{cwd_as_json}"#);
+                let texts = texts(&hub);
+                let mut recorded = texts
+                    .iter()
+                    .filter(|text| text.contains("workspace.recorded"));
+                assert!(
+                    recorded.any(|text| text.contains(&resolved)),
+                    "{cwd} is recorded as it resolved: {texts:?}"
+                );
+            }
+        }
+
+        /// The shadow decision after a restart of a session that a hook started in a checkout whose
+        /// workspace a transcript named first, while the folder was there or (`late`) while it was not:
+        /// it is made by the files of the checkout either way. The run of the transcript was filed
+        /// before the folder came back, so there it stays with the unfiled work.
+        #[test]
+        fn a_session_in_a_folder_that_came_back_is_decided_by_its_files_after_a_restart() {
+            for late in [false, true] {
+                let home = TestHome::new("shadow-late").expect("a home of the test");
+                let clone = home.folder().join("clone");
+                let id = project_id(0x61);
+                let make = || {
+                    let hive = clone.join(".hive");
+                    std::fs::create_dir_all(&hive).expect("a checkout");
+                    let text = format!("id = \"{id}\"\nname = \"clone\"\n");
+                    std::fs::write(hive.join("project.toml"), text).expect("a file");
+                    std::fs::write(hive.join("router.toml"), "[default]\ntier = \"fast\"\n")
+                        .expect("a file");
+                };
+                if !late {
+                    make();
+                }
+                let cwd = serde_json::to_string(&clone.display().to_string()).expect("a text");
+                let clock = Arc::new(SimulatedClock::new(start()));
+                let begun = || {
+                    let world = world_of(vec![project(id, "clone", None)]);
+                    let (mut hub, bearer) = reporting(&clock, world);
+                    let ids = Home {
+                        node: hub.installation.node,
+                        person: hub.installation.person,
+                        unfiled: project_id(0x62),
+                    };
+                    let watching = crate::daemon::defined::Watching::load(
+                        &home.folder().join("hive-home"),
+                        ids,
+                        Arc::clone(&clock) as _,
+                        Arc::new(hive_registry::file::Disk),
+                        Arc::new(hive_store::ingest::places::Disk),
+                        None,
+                    );
+                    hub.watch_checkouts(watching.checkouts(None));
+                    (hub, bearer)
+                };
+                let (mut hub, bearer) = begun();
+                let line = format!(
+                    r#"{{"type":"user","uuid":"019af463-8f9b-7001-8203-040506070801","parentUuid":null,"isSidechain":false,"sessionId":"019af463-8f9b-7001-8203-040506070802","timestamp":"2029-12-31T00:00:00.000Z","cwd":{cwd},"version":"2.1.0","message":{{"role":"user","content":"go"}}}}"#
+                );
+                let beside = Folder::new(home.folder().display().to_string()).expect("a folder");
+                let (waiting, _) = hub
+                    .hand(crate::daemon::served::Handing {
+                        harness: "claude-code".to_owned(),
+                        source: hive_core::event::Source::TranscriptImport,
+                        bytes: format!("{line}\n").into_bytes(),
+                        file: Some(beside),
+                        resume: None,
+                        adding: Box::new(|_| Ok(Vec::new())),
+                    })
+                    .expect("the part is taken");
+                hub.written(waiting.kept_now()).expect("the part is kept");
+                make();
+                let hook = format!(
+                    r#"{{"hook_event_name":"SessionStart","session_id":"new","cwd":{cwd},"source":"startup"}}"#
+                );
+                post(&mut hub, &bearer, &clock, &[hook]);
+                let before = texts(&hub);
+                let events = |texts: &[String], kind: &str| -> Vec<serde_json::Value> {
+                    let read = |text: &String| {
+                        serde_json::from_str(text).expect("an event of the log reads")
+                    };
+                    let events = texts.iter().map(read);
+                    events
+                        .filter(|event: &serde_json::Value| event["kind"] == kind)
+                        .collect()
+                };
+                assert!(
+                    events(&before, "placement.decided").is_empty(),
+                    "late: {late}"
+                );
+                let runs = events(&before, "run.started");
+                let filed = |event: &serde_json::Value| {
+                    let run = runs.iter().find(|run| run["run"] == event["run"]);
+                    run.expect("its run")["data"]["project"] == id.to_string()
+                };
+
+                let (mut hub, _bearer) = begun();
+                hub.grow(before).unwrap_or_else(|_| panic!("the log grows"));
+                let waiting = hub.decide_shadow().expect("a pass");
+                let _ = hub.written(waiting.kept_now());
+                let mut made: Vec<(bool, String)> = events(&texts(&hub), "placement.decided")
+                    .iter()
+                    .map(|event| {
+                        let tier = &event["data"]["placement"]["tier"];
+                        (filed(event), tier.as_str().unwrap_or_default().to_owned())
+                    })
+                    .collect();
+                made.sort();
+                let of_the_transcript = if late {
+                    (false, "standard".to_owned())
+                } else {
+                    (true, "fast".to_owned())
+                };
+                assert_eq!(
+                    made,
+                    [of_the_transcript, (true, "fast".to_owned())],
+                    "late: {late}: whether its run is filed under the project, and its tier: look at Asks::ask in router.rs"
+                );
+            }
         }
 
         /// A scan of the definition files whose listing is held, as on a share that does not

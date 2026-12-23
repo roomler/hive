@@ -123,6 +123,7 @@ use hive_core::actor::Actor;
 use hive_core::body::BodyRef;
 use hive_core::clock::Clock;
 use hive_core::event::{Data, EventId, Source};
+use hive_core::place::Folder;
 use hive_core::time::Timestamp;
 use hive_orch::inbox::record::Inbox;
 use hive_store::contract::{
@@ -558,6 +559,11 @@ pub struct Handing {
     pub source: Source,
     /// The input.
     pub bytes: Vec<u8>,
+    /// The folder of the file out of which the part read the input, as a transcript: a folder that the
+    /// input names is asked of the file system beside it alone (`Resolve::resolve_named`), since whoever
+    /// may write the file wrote it. `None` for what a session says that runs on this node, whose
+    /// folder is asked for as it is, as that of a hook.
+    pub file: Option<Folder>,
     /// The resume of the input before it, where the adapter goes on from one.
     pub resume: Option<Resume>,
     /// What the part adds to the batch from what the adapter gave.

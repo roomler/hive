@@ -14,12 +14,13 @@
 //!   each of their profiles by its key, derived from the folder of the profile as the daemon
 //!   resolves a folder (`places`), below the person's folder where the file writes `~`, so that
 //!   the readings of the status line of a session started by hand reach the account of its
-//!   profile (block B10). A profile whose folder does not resolve on the node, or which names a
-//!   folder by `~` where the person's folder is not known, has no key, and the daemon says how
-//!   many have none. Then the context window of each model that the price table names, by which
-//!   the context of a session has its share; and the time for which a node counts as online after
-//!   its last report, which no file names (`hub::ONLINE_AFTER_REPORT_MS`). A model whose window
-//!   no table names gives its session no share, as before;
+//!   profile (block B10). A profile whose folder does not resolve on the node, or lies on another
+//!   share or machine than the home and the person's folder, or which names a folder by `~` where
+//!   the person's folder is not known, has no key, and the daemon says how many have none. Then the
+//!   context window of each model that the price table names, by which the context of a session has
+//!   its share; and the time for which a node counts as online after its last report, which no file
+//!   names (`hub::ONLINE_AFTER_REPORT_MS`). A model whose window no table names gives its session
+//!   no share, as before;
 //! - the price table: the home's laid over the shipped one (`hive_registry::kinds::prices::of`),
 //!   by which cost prices each request;
 //! - the folders that declare a project, by which the ingest files the run of a session that the
@@ -69,6 +70,17 @@
 //! checkout that takes long holds no reader of the registry and no scan. It holds its own hook and
 //! the writer of the store that runs the job of that hook, since the run is filed by what the
 //! checkout declares.
+//!
+//! # A folder that a file names
+//!
+//! A project file names the folders of its workspaces, and the accounts file those of its profiles.
+//! Whoever may write such a file could name a folder on another machine, which would then be contacted
+//! at each start, at each scan that changed a file, and in the job of a hook. So such a folder is asked
+//! for beside its file alone, by the rule of `hive_core::place::reach` and through the links on its way
+//! (`Resolve::resolve_named`). A workspace that is not asked for is declared by its spelling, and a
+//! session that starts there is filed by it where the harness spells the folder alike. A profile that
+//! is not asked for has no key, and the daemon says how many have none. A checkout that is a root
+//! already, and the folder that a hook reports, are asked for as they are.
 //!
 //! # A run keeps what it started with
 //!
@@ -183,8 +195,8 @@ impl Defined {
             world: World {
                 projects: vec![(None, projects)],
                 accounts: accounts::accounts(snapshot),
-                profiles: accounts::keys(snapshot, ids.node, person, &|folder| {
-                    places.resolve(folder).resolved
+                profiles: accounts::keys(snapshot, ids.node, person, &|profile| {
+                    of_profile(places, folder, person, profile)
                 }),
                 windows,
                 ..first_world()
@@ -289,14 +301,27 @@ pub struct Declared {
 }
 
 impl Declared {
-    /// The folders that `snapshot` declares on the node `node`, resolved and spelled on `places`.
+    /// The folders that `snapshot` declares on the node `node`, resolved and spelled on `places`. A
+    /// folder that a project file names is asked for beside the root of that file alone
+    /// (`Resolve::resolve_named`), and one that may not be asked for is declared by its spelling, as one
+    /// that is gone is.
     pub fn of(snapshot: &Snapshot, node: NodeId, places: &dyn Resolve) -> Self {
         let mut folders = BTreeMap::new();
+        let files = snapshot.all::<project::ProjectKind>().into_iter();
+        let roots: Vec<Folder> = files.filter_map(|file| root_of(&file.origin)).collect();
         for declaration in project::declarations(snapshot) {
             if declaration.node.is_some() {
                 continue;
             }
-            let resolved = places.resolve(&declaration.folder).resolved;
+            // A checkout is a root, which the registry reads already. Any other folder is one that a
+            // project file names.
+            let resolved = if roots.contains(&declaration.folder) {
+                places.resolve(&declaration.folder).resolved
+            } else {
+                named_in(snapshot, &declaration)
+                    .iter()
+                    .find_map(|file| places.resolve_named(&declaration.folder, file).resolved)
+            };
             let spelling = Spelling::of(
                 places.system(),
                 resolved.as_ref().unwrap_or(&declaration.folder),
@@ -311,6 +336,51 @@ impl Declared {
             definitions: Definitions::of(snapshot),
         }
     }
+}
+
+/// The folder of the root from which a file comes, a checkout or the home, or `None` for a file that
+/// Hive ships.
+fn root_of(origin: &Origin) -> Option<Folder> {
+    match origin {
+        Origin::Root(
+            Root::Repository(folder) | Root::Home(folder) | Root::Kept { home: folder, .. },
+        ) => folder_of(folder),
+        Origin::Shipped => None,
+    }
+}
+
+/// A folder of this node as text, or `None` where it is none.
+fn folder_of(folder: &Path) -> Option<Folder> {
+    Folder::new(folder.to_str()?).ok()
+}
+
+/// The folders of the roots whose project files name the folder of `declaration` for its project.
+fn named_in(snapshot: &Snapshot, declaration: &project::Declaration) -> Vec<Folder> {
+    let files = snapshot.all::<project::ProjectKind>().into_iter();
+    files
+        .filter(|file| {
+            let mut named = file.definition.workspaces.iter();
+            file.definition.id == declaration.project
+                && named.any(|one| one.node.is_none() && one.path == declaration.folder)
+        })
+        .filter_map(|file| root_of(&file.origin))
+        .collect()
+}
+
+/// The folder of a profile of the accounts file as `places` resolves it: the file of the home
+/// `home` names it, below the person's folder `person` where it writes `~`, so it is asked for
+/// beside these two alone (`Resolve::resolve_named`).
+fn of_profile(
+    places: &dyn Resolve,
+    home: &Path,
+    person: Option<&Path>,
+    profile: &Folder,
+) -> Option<Folder> {
+    [Some(home), person]
+        .into_iter()
+        .flatten()
+        .filter_map(folder_of)
+        .find_map(|beside| places.resolve_named(profile, &beside).resolved)
 }
 
 impl Declarations for Declared {
@@ -504,13 +574,19 @@ impl Watching {
         let snapshot = self.current();
         let lines: Vec<String> = [
             problems_line(&snapshot),
-            keyless_line(&snapshot, self.places.as_ref(), self.person.as_deref()),
+            self.keyless(&snapshot),
             self.held.clone(),
         ]
         .into_iter()
         .flatten()
         .collect();
         (!lines.is_empty()).then(|| lines.join("; "))
+    }
+
+    /// What the daemon says of the profiles that have no key ([`keyless_line`]).
+    fn keyless(&self, snapshot: &Snapshot) -> Option<String> {
+        let person = self.person.as_deref();
+        keyless_line(snapshot, &self.home, self.places.as_ref(), person)
     }
 
     /// The checkouts that sessions start in, which the hub asks before it files a run (the module
@@ -566,8 +642,7 @@ impl Watching {
         if let Some(problems) = problems_line(&snapshot) {
             line = format!("{line}; {problems}");
         }
-        if let Some(keyless) = keyless_line(&snapshot, self.places.as_ref(), self.person.as_deref())
-        {
+        if let Some(keyless) = self.keyless(&snapshot) {
             line = format!("{line}; {keyless}");
         }
         let held = held_line(&snapshot);
@@ -700,6 +775,7 @@ fn held_line(snapshot: &Snapshot) -> Option<String> {
 /// never a folder.
 fn keyless_line(
     snapshot: &Snapshot,
+    home: &Path,
     places: &dyn Resolve,
     person: Option<&Path>,
 ) -> Option<String> {
@@ -711,7 +787,7 @@ fn keyless_line(
                 profile
                     .config_dir
                     .folder(person)
-                    .and_then(|folder| places.resolve(&folder).resolved)
+                    .and_then(|folder| of_profile(places, home, person, &folder))
                     .is_none()
             })
             .count()
@@ -719,7 +795,7 @@ fn keyless_line(
     match keyless {
         0 => None,
         keyless => Some(format!(
-            "hive daemon: {keyless} profiles of the accounts file have no key, as their folder does not resolve on this node or the person's folder is not known, so the readings of their status lines reach no account"
+            "hive daemon: {keyless} profiles of the accounts file have no key, as their folder does not resolve on this node, or lies on another share or machine than the accounts file, or the person's folder is not known, so the readings of their status lines reach no account"
         )),
     }
 }
@@ -736,6 +812,7 @@ mod tests {
     use hive_testkit::runner::home::Home as TestHome;
 
     use super::*;
+    use crate::daemon::hub::testing::Noted;
 
     /// The first time of the tests.
     fn start() -> Timestamp {
@@ -1244,6 +1321,203 @@ mod tests {
                 !line.contains("profile absent") && !line.contains("profile elsewhere"),
                 "what the daemon says names no folder: {line}"
             );
+        }
+    }
+
+    /// Two projects may name one folder, from files that lie on two machines. Each names it for itself, so
+    /// the file of the one has nothing asked for on the word of the other. A file that names the folder of
+    /// another node says nothing of the folder here.
+    #[test]
+    fn a_folder_that_two_projects_name_is_named_by_the_file_of_each_for_itself() {
+        let memory = hive_registry::file::Memory::new();
+        let folder = Folder::new(r"\\birch\home\both").expect("a folder");
+        let roots = [(3, r"C:\work\shop"), (4, r"\\birch\home\shop")];
+        for (id, at) in roots {
+            memory.write(
+                &Path::new(at).join(".hive").join("project.toml"),
+                format!(
+                    "id = \"{}\"\nname = \"shop-{id}\"\n[[workspace]]\npath = '{}'\n",
+                    project_id(id),
+                    folder.as_str()
+                )
+                .as_bytes(),
+            );
+        }
+        // A second checkout of the first project names the folder of another node.
+        let second = r"\\birch\home\second";
+        memory.write(
+            &Path::new(second).join(".hive").join("project.toml"),
+            format!(
+                "id = \"{}\"\nname = \"shop-3\"\n[[workspace]]\nnode = \"birch\"\npath = '{}'\n",
+                project_id(3),
+                folder.as_str()
+            )
+            .as_bytes(),
+        );
+        let loaded = [roots[0].1, roots[1].1, second].map(|at| Root::Repository(PathBuf::from(at)));
+        let snapshot = hive_registry::registry::load(&kinds::every(), &loaded, &memory);
+        let named: BTreeMap<String, Vec<Folder>> = project::declarations(&snapshot)
+            .into_iter()
+            .filter(|one| one.node.is_none() && one.folder == folder)
+            .map(|one| (one.project.to_string(), named_in(&snapshot, &one)))
+            .collect();
+        let each = roots.map(|(id, at)| (project_id(id), vec![Folder::new(at).expect("a folder")]));
+        assert_eq!(named, BTreeMap::from(each), "look at named_in");
+    }
+
+    /// A folder that a definition names is asked for only where it lies on this node, or on the share
+    /// or the machine of the file: another is compared by its spelling, and a profile there has no key.
+    /// The links on the way are read, and none is followed to another machine.
+    #[test]
+    fn a_folder_that_a_definition_names_is_asked_for_beside_its_file_alone() {
+        /// A node with a home, the person's folder and a checkout, whose project file and accounts
+        /// file each name four folders: one on another machine, a link that leads there, a link on
+        /// this node, with the folder to which it leads, and one that lies beside the file.
+        struct Case {
+            system: System,
+            home: &'static str,
+            person: &'static str,
+            checkout: &'static str,
+            elsewhere: &'static str,
+            away: (&'static str, &'static str),
+            near: (&'static str, &'static str),
+            own: &'static str,
+        }
+        let windows = Case {
+            system: System::Windows,
+            home: r"C:\home\.hive",
+            person: r"C:\home",
+            checkout: r"C:\work\shop",
+            elsewhere: r"\\cedar\work\shop",
+            away: (r"C:\work\away", r"\\cedar\work"),
+            near: (r"C:\work\near", r"D:\near"),
+            own: r"C:\work\own",
+        };
+        let linux = Case {
+            system: System::Linux,
+            home: "/home/dev/.hive",
+            person: "/home/dev",
+            checkout: "/work/shop",
+            elsewhere: "/net/cedar/shop",
+            away: ("/work/away", "/net/cedar"),
+            near: ("/work/near", "/srv/near"),
+            own: "/work/own",
+        };
+        // The checkout and the person's folder on a share, which the files there may name.
+        let shared = Case {
+            person: r"\\birch\home\dev",
+            checkout: r"\\birch\home\shop",
+            own: r"\\birch\home\own",
+            ..windows
+        };
+        let mounted = Case {
+            person: "/net/birch/dev",
+            checkout: "/net/birch/shop",
+            own: "/net/birch/own",
+            ..linux
+        };
+        for case in [windows, linux, shared, mounted] {
+            let (shop, at) = (project_id(5), case.checkout);
+            let named = [case.elsewhere, case.away.0, case.near.0, case.own];
+            let memory = hive_registry::file::Memory::new();
+            let workspaces: String = named
+                .iter()
+                .map(|folder| format!("[[workspace]]\npath = '{folder}'\n"))
+                .collect();
+            // A project whose file the home keeps, with a folder behind the link on this node.
+            let separator = if case.system == System::Windows {
+                '\\'
+            } else {
+                '/'
+            };
+            let below = |folder: &str| format!("{folder}{separator}kept");
+            let kept = project_id(2);
+            memory.write(
+                &Path::new(case.home)
+                    .join("projects")
+                    .join("kept")
+                    .join("project.toml"),
+                format!(
+                    "id = \"{kept}\"\n[[workspace]]\npath = '{}'\n",
+                    below(case.near.0)
+                )
+                .as_bytes(),
+            );
+            memory.write(
+                &Path::new(at).join(".hive").join("project.toml"),
+                format!("id = \"{shop}\"\nname = \"shop\"\n{workspaces}").as_bytes(),
+            );
+            let profiles: String = named
+                .iter()
+                .chain(&["~/profile"])
+                .map(|folder| {
+                    format!(
+                        "[[account.profile]]\nharness = \"claude-code\"\nconfig_dir = '{folder}'\n"
+                    )
+                })
+                .collect();
+            memory.write(
+                &Path::new(case.home).join("accounts.toml"),
+                format!(
+                    "[[account]]\nid = \"{}\"\nname = \"personal-max\"\nprovider = \"anthropic\"\nkind = \"subscription\"\n{profiles}",
+                    project_id(1)
+                )
+                .as_bytes(),
+            );
+            let roots = [
+                Root::Home(PathBuf::from(case.home)),
+                Root::Repository(PathBuf::from(at)),
+            ];
+            let snapshot = hive_registry::registry::load(&kinds::every(), &roots, &memory);
+            assert_eq!(snapshot.problems(), &[], "the files of the test load");
+            let (snapshot, home) = (Arc::new(snapshot), Path::new(case.home));
+            let person = Some(Path::new(case.person));
+            let places = Noted::new(case.system, &[case.away, case.near]);
+            let defined = Defined::of(&snapshot, ids(), home, &places, person);
+
+            let spelt =
+                |folder: &str| Spelling::of(case.system, &Folder::new(folder).expect("a folder"));
+            let shop = shop.parse().expect("an id");
+            for (folder, found) in [
+                (at, Some(shop)),
+                (case.elsewhere, Some(shop)),
+                (case.away.0, Some(shop)),
+                (case.near.0, None),
+                (case.near.1, Some(shop)),
+                (case.own, Some(shop)),
+            ] {
+                let declared = defined.declarations.declared(ids().node, &spelt(folder));
+                assert_eq!(declared, found, "{folder}, declared by {at}");
+            }
+            let declared = defined
+                .declarations
+                .declared(ids().node, &spelt(&below(case.near.1)));
+            let kept = kept.parse().expect("an id");
+            assert_eq!(declared, Some(kept), "declared by a file of {}", case.home);
+            let keys = defined.world.profiles.len();
+            assert_eq!(
+                keys, 3,
+                "a link on this node, the own folder and `~` have a key: {at}"
+            );
+            let line = keyless_line(&snapshot, home, &places, person).expect("a line");
+            assert!(line.contains("2 profiles"), "{line}");
+
+            let asked = places.asked();
+            let own = [at, case.home, case.person].map(spelt);
+            for path in &asked {
+                let lies_there = own.iter().any(|own| !spelt(path).is_elsewhere(own));
+                assert!(
+                    lies_there,
+                    "{path} was asked for by a file at {at} or {}",
+                    case.home
+                );
+            }
+            for path in [case.near.1, case.own] {
+                assert!(
+                    asked.iter().any(|asked| asked == path),
+                    "{path} is asked for"
+                );
+            }
         }
     }
 

@@ -11,8 +11,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use hive_core::clock::{Clock, SimulatedClock};
 use hive_core::id::{ProjectId, RunId};
 use hive_core::name::RunName;
+use hive_core::place::{Spelling, System};
 use hive_store::contract::{Counts, Difference, MemoryStore, Page, ReadError, Stored};
 use hive_store::contract::{Position, StoreId};
+use hive_store::ingest::attribute::Declarations;
 use hive_testkit::runner::home::Home;
 use hive_testkit::runner::process::Deadline as Bound;
 use serde_json::json;
@@ -20,11 +22,12 @@ use uuid::Uuid;
 
 use super::*;
 use crate::daemon::diagnostics::Diagnostics;
-use crate::daemon::hub::testing::hub_with;
-use crate::daemon::hub::{Hub, NotWritten};
+use crate::daemon::hub::testing::{Noted, hub_with};
+use crate::daemon::hub::{Checkouts, Hub, NotWritten};
 use crate::daemon::keep::{InMemory, QUEUE_OF_JOBS};
 use crate::daemon::live::Watch;
 use crate::daemon::parts::{self, Log as _};
+use crate::daemon::router::{NoPolicies, Policies};
 use crate::daemon::served::{PartJob, QUIET, Through};
 use crate::daemon::sources::pause;
 use crate::import::folders;
@@ -184,6 +187,7 @@ fn keeper(hub: &Arc<Mutex<Hub<MemoryStore>>>, writer: &Arc<dyn Write>) -> Keeper
         known: BTreeMap::new(),
         // A home of no list, whose looks read no records; a test of the records sets its own.
         home: std::env::temp_dir().join("hive-daemon-import-no-home"),
+        beside: beside(Path::new("/home/dev/.hive")),
         names: vec!["sample-node".to_owned()],
         looks: folders::Looks::default(),
         ticks: 0,
@@ -438,6 +442,7 @@ fn a_part_whose_progress_fails_appends_nothing() {
         harness: "claude-code".to_owned(),
         source: Source::TranscriptImport,
         bytes: recorded,
+        file: None,
         resume: None,
         adding: Box::new(|_| Err(StoreError::new("the progress fails, as a test"))),
     });
@@ -447,6 +452,7 @@ fn a_part_whose_progress_fails_appends_nothing() {
         harness: "no-such-harness".to_owned(),
         source: Source::TranscriptImport,
         bytes: Vec::new(),
+        file: None,
         resume: None,
         adding: Box::new(|_| Ok(Vec::new())),
     });
@@ -454,6 +460,251 @@ fn a_part_whose_progress_fails_appends_nothing() {
         panic!("no adapter reads a harness of that name");
     };
     assert!(not.to_string().contains("no-such-harness"), "{not}");
+}
+
+/// Checkouts of a test, none of which holds a folder, which note each folder that they are asked about.
+#[derive(Default)]
+struct NoCheckouts(Mutex<Vec<String>>);
+
+impl NoCheckouts {
+    /// The folders that they were asked about, each once.
+    fn asked(&self) -> BTreeSet<String> {
+        let asked = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        asked.iter().cloned().collect()
+    }
+}
+
+impl Checkouts for NoCheckouts {
+    fn below(&self, folder: &Folder) -> Option<Arc<dyn Declarations>> {
+        let mut asked = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        asked.push(folder.as_str().to_owned());
+        None
+    }
+
+    fn policies(&self) -> Arc<dyn Policies> {
+        Arc::new(NoPolicies)
+    }
+}
+
+/// The recorded transcript with the folder `folder` in the place of each that it names.
+fn recorded_in(folder: &str) -> Vec<u8> {
+    let recorded = recorded();
+    let lines = recorded
+        .split(|&byte| byte == b'\n')
+        .filter(|line| !line.is_empty());
+    let mut told = Vec::new();
+    for line in lines {
+        let mut line: Value = serde_json::from_slice(line).expect("a line is JSON");
+        if let Some(cwd) = line.get_mut("cwd") {
+            *cwd = json!(folder);
+        }
+        told.extend(line.to_string().into_bytes());
+        told.push(b'\n');
+    }
+    told
+}
+
+/// The folders of a transcript are asked for beside the home that the daemon gives the part, which may
+/// lie on a share.
+#[test]
+fn the_keeper_asks_beside_the_home_that_the_daemon_gives() {
+    let (hub, writer) = hub();
+    let clock: Arc<dyn Clock> = lock(&hub).clock();
+    let (diagnostics, _queue) = Diagnostics::new();
+    for home in [r"\\cedar\work\dev\.hive", "/net/cedar/dev/.hive"] {
+        let with = parts::With {
+            home: Path::new(home),
+            diagnostics: &diagnostics,
+            writer: &writer,
+            clock: &clock,
+            port: PORT,
+            log: &*hub,
+            grace: WAIT,
+        };
+        let reader = hub.reader().expect("a reader");
+        let kept = Keeper::of(&with, reader, &Arc::default());
+        assert_eq!(kept.beside.as_str(), home);
+    }
+}
+
+/// The log keeps what the file system said of a folder when its workspace was recorded. The writer of
+/// shadow mode reads the way to it anew at the next start: a folder that was gone then is asked about
+/// where it is back, and one that a link has led to another machine since is not.
+#[test]
+fn a_recorded_folder_is_asked_about_by_the_way_to_it_that_stands_now() {
+    let home = r"C:\home";
+    let named = r"C:\work\shop";
+    let still = || Noted::new(System::Windows, &[]);
+    let moved = || Noted::new(System::Windows, &[(r"C:\work", r"\\cedar\work")]);
+    let near = || Noted::new(System::Windows, &[(r"C:\work", r"D:\work")]);
+    type Files = Arc<dyn hive_store::ingest::places::Resolve>;
+    let gone: Files = Arc::new(hive_store::ingest::places::Unresolved);
+    for (then, now, found) in [
+        (Arc::new(still()) as Files, still(), Some(named)),
+        (Arc::clone(&gone), still(), Some(named)),
+        (Arc::new(still()), near(), Some(r"D:\work\shop")),
+        (Arc::new(still()), moved(), None),
+        (gone, moved(), None),
+    ] {
+        let (hub, writer) = hub();
+        lock(&hub).resolve_on(then);
+        let mut kept = keeper(&hub, &writer);
+        kept.beside = beside(Path::new(home));
+        let part = importer::Part {
+            harness: "claude-code",
+            bytes: &recorded_in(named),
+            resume: None,
+        };
+        kept.take(part, Box::new(|_| None))
+            .expect("a part is taken");
+
+        let (checkouts, now) = (Arc::new(NoCheckouts::default()), Arc::new(now));
+        lock(&hub).resolve_on(Arc::clone(&now) as _);
+        lock(&hub).watch_checkouts(Arc::clone(&checkouts) as _);
+        let waiting = lock(&hub)
+            .decide_shadow()
+            .expect("the keeper takes the pass");
+        let _ = lock(&hub).written(waiting.kept_now());
+        let asked_about: BTreeSet<String> = found.into_iter().map(str::to_owned).collect();
+        assert_eq!(
+            checkouts.asked(),
+            asked_about,
+            "look at Asks::ask in router.rs"
+        );
+        let asked = now.asked();
+        assert!(
+            !asked.iter().any(|path| path.contains("cedar")),
+            "{asked:?}"
+        );
+    }
+}
+
+/// A folder that a transcript names is asked for only where it lies on this node or on the share of
+/// the home, read through the links on its way: no other is asked of the file system, nor of the
+/// registry for its checkout, by the import or by the pass of shadow mode at the next start, and the
+/// workspace is recorded by its spelling alone.
+#[test]
+fn a_folder_that_a_transcript_names_is_asked_for_beside_the_home_alone() {
+    let windows = [
+        (r"C:\work\away", r"\\cedar\work"),
+        (r"C:\work\near", r"D:\near"),
+    ];
+    let linux = [("/work/away", "/net/cedar"), ("/work/near", "/srv/near")];
+    for (system, links, home, named, found) in [
+        (
+            System::Windows,
+            windows,
+            r"C:\home",
+            r"C:\work\shop",
+            Some(r"C:\work\shop"),
+        ),
+        (
+            System::Windows,
+            windows,
+            r"C:\home",
+            r"C:\work\near\shop",
+            Some(r"D:\near\shop"),
+        ),
+        (
+            System::Windows,
+            windows,
+            r"C:\home",
+            r"\\cedar\work\shop",
+            None,
+        ),
+        (
+            System::Windows,
+            windows,
+            r"C:\home",
+            r"C:\work\away\shop",
+            None,
+        ),
+        (
+            System::Windows,
+            windows,
+            r"\\cedar\work\dev",
+            r"C:\work\away\shop",
+            Some(r"\\cedar\work\shop"),
+        ),
+        (
+            System::Windows,
+            windows,
+            r"\\cedar\home\dev",
+            r"\\cedar\work\shop",
+            None,
+        ),
+        (
+            System::Linux,
+            linux,
+            "/home/dev",
+            "/work/shop",
+            Some("/work/shop"),
+        ),
+        (
+            System::Linux,
+            linux,
+            "/home/dev",
+            "/work/near/shop",
+            Some("/srv/near/shop"),
+        ),
+        (System::Linux, linux, "/home/dev", "/net/cedar/shop", None),
+        (System::Linux, linux, "/home/dev", "/work/away/shop", None),
+    ] {
+        let places = Arc::new(Noted::new(system, &links));
+        let taken = |checkouts: Option<&Arc<NoCheckouts>>| {
+            let (hub, writer) = hub();
+            lock(&hub).resolve_on(Arc::clone(&places) as _);
+            if let Some(checkouts) = checkouts {
+                lock(&hub).watch_checkouts(Arc::clone(checkouts) as _);
+            }
+            let mut kept = keeper(&hub, &writer);
+            kept.beside = beside(Path::new(home));
+            let part = importer::Part {
+                harness: "claude-code",
+                bytes: &recorded_in(named),
+                resume: None,
+            };
+            kept.take(part, Box::new(|_| None))
+                .expect("a part is taken");
+            hub
+        };
+        let checkouts = Arc::new(NoCheckouts::default());
+        let hub = taken(Some(&checkouts));
+
+        let events = logged(&hub);
+        let mut workspaces = events
+            .iter()
+            .filter(|event| event["kind"] == "workspace.recorded")
+            .map(|event| (&event["data"]["folder"], &event["data"]["resolved"]))
+            .peekable();
+        assert!(workspaces.peek().is_some(), "the workspace is recorded");
+        for (folder, resolved) in workspaces {
+            assert_eq!(
+                (folder, resolved.as_str()),
+                (&json!(named), found),
+                "{named}, home {home}"
+            );
+        }
+        let asked_about: BTreeSet<String> = found.iter().map(|&found| found.to_owned()).collect();
+        assert_eq!(checkouts.asked(), asked_about, "{named}, home {home}");
+
+        // The pass of the next start, whose writer remembers no question.
+        let (again, hub) = (Arc::new(NoCheckouts::default()), taken(None));
+        lock(&hub).watch_checkouts(Arc::clone(&again) as _);
+        let waiting = lock(&hub)
+            .decide_shadow()
+            .expect("the keeper takes the pass");
+        let _ = lock(&hub).written(waiting.kept_now());
+        assert_eq!(again.asked(), asked_about, "{named}, home {home}");
+
+        let spelt = |folder: &str| Spelling::of(system, &Folder::new(folder).expect("a folder"));
+        for asked in places.asked() {
+            assert!(
+                !spelt(&asked).is_elsewhere(&spelt(home)),
+                "{asked} was asked for {named}, home {home}"
+            );
+        }
+    }
 }
 
 /// Once the daemon stops, the keeper refuses each part of lines, so that a tick under way ends,

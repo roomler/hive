@@ -3175,6 +3175,7 @@ fn a_late_event_writes_no_second_start(late: Late) {
                         harness: "claude-code".to_owned(),
                         source: Source::TranscriptImport,
                         bytes: transcript_of(named),
+                        file: None,
                         resume: None,
                         adding: Box::new(|_| Ok(Vec::new())),
                     })

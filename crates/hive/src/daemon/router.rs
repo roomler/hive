@@ -42,11 +42,14 @@
 //! daemon (`Checkouts::below`): so a session that starts below a checkout, a worker in it, and a
 //! session that the start decides after a restart, before any hook made that checkout a root of
 //! the registry again, are each decided by the files of that checkout and never by a part of the
-//! files. The policies and the writer's memory are kept under one lock ([`Writing`]), so a new
-//! snapshot, which makes the writer forget its refusals and the sessions that had no policy (D16
-//! of B19), cannot come between the policies by which a job decides and what it keeps. Where the
-//! ledger holds a subject with more than one shadow decision, which no writer writes, the daemon
-//! says how many in its log ([`Ledger::twice`]), once each time the count rises.
+//! files. The log names the folder, and a transcript may have named it before, so the writer reads
+//! the way to it anew, and asks for no folder on another machine: beside itself where the folder
+//! resolved when it was recorded, and on this node alone where it did not ([`Asks`]). The policies
+//! and the writer's memory are kept under one lock ([`Writing`]), so a new snapshot, which makes
+//! the writer forget its refusals and the sessions that had no policy (D16 of B19), cannot come
+//! between the policies by which a job decides and what it keeps. Where the ledger holds a subject
+//! with more than one shadow decision, which no writer writes, the daemon says how many in its log
+//! ([`Ledger::twice`]), once each time the count rises.
 //! - **The drift** judges each request by the spellings of the models that the build ships
 //!   ([`files::spellings`]).
 //! - **A sum past what the API holds** refuses the list with `500 internal`, as the cost refuses a
@@ -70,8 +73,10 @@ use hive_router::shadow::drift::Spellings;
 use hive_router::shadow::ledger::{Ledger, Subject};
 use hive_router::shadow::writer::Shadow;
 use hive_store::contract::StoreError;
+use hive_store::ingest::places::Resolve;
 use hive_store::projections::cost::Cost;
 use hive_store::projections::tree::Tree;
+use hive_store::projections::tree::places::Place;
 
 use super::hub::Checkouts;
 use crate::cli::router::view::view_of;
@@ -209,6 +214,31 @@ impl Policies for NoPolicies {
     }
 }
 
+/// The registry, as the writer of shadow mode asks it for the checkout of a workspace on the word of the
+/// log.
+#[derive(Clone, Copy)]
+pub struct Asks<'a> {
+    /// The checkouts of the registry.
+    pub checkouts: &'a dyn Checkouts,
+    /// The file system of the node.
+    pub places: &'a dyn Resolve,
+}
+
+impl Asks<'_> {
+    /// Asks for the checkout that holds the folder of `place`, which becomes a root of the registry
+    /// where one does. The log names the folder, so it is asked for through the links on its way as they
+    /// are now: beside itself where it resolved when it was recorded, and otherwise on this node alone,
+    /// since it was gone then, or a transcript named it.
+    fn ask(&self, place: &Place) {
+        let here = Folder::new(".").expect("a folder");
+        let beside = if place.resolved { &place.folder } else { &here };
+        let said = self.places.resolve_named(&place.folder, beside);
+        if let Some(folder) = said.resolved {
+            self.checkouts.below(&folder);
+        }
+    }
+}
+
 /// The texts of the shadow decisions of every subject that came to wait in `ledger` since the
 /// writer of `writing` last decided, or that it is to ask again, and that it does not refuse, each
 /// under an id made from `clock` and `entropy`, on the node `node`. The checkout of a session's
@@ -229,7 +259,7 @@ pub fn decisions(
     writing: &mut Writing,
     ledger: &mut Ledger,
     (tree, asked): (&Tree, &mut BTreeSet<WorkspaceId>),
-    checkouts: Option<&dyn Checkouts>,
+    checkouts: Option<Asks<'_>>,
     node: NodeId,
     (clock, entropy): (&dyn Clock, &dyn Entropy),
 ) -> Result<(Vec<String>, Vec<ShadowEvent>), StoreError> {
@@ -237,18 +267,20 @@ pub fn decisions(
     let decided = shadow.decide(ledger, &mut |facts| {
         let workspace = facts.found.workspace();
         let place = tree.place(workspace).filter(|place| place.node == node);
-        let Some(checkouts) = checkouts else {
+        let Some(recorded) = checkouts else {
             let checkout = place.and_then(|place| place.checkout);
             return policies.policy(facts, checkout.as_ref());
         };
         if let Some(place) = &place
             && asked.insert(workspace)
         {
-            // The checkout that holds the folder becomes a root of the registry, where one does.
-            checkouts.below(&place.folder);
+            recorded.ask(place);
         }
         let checkout = place.and_then(|place| place.checkout);
-        checkouts.policies().policy(facts, checkout.as_ref())
+        recorded
+            .checkouts
+            .policies()
+            .policy(facts, checkout.as_ref())
     });
     let texts = decided
         .iter()
