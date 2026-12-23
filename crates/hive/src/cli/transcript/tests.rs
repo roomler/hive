@@ -372,175 +372,38 @@ fn served() -> Fake {
 
 const SESSION: &str = "019af463-8f9b-7004-8203-040506070809";
 
-/// The id of the session `n` of these tests: they differ at both ends.
-fn id_of(n: u16) -> String {
-    format!(
-        "{n:08x}-8f9b-7000-8203-0405{:08x}",
-        0xa000_0000 + u32::from(n)
-    )
-}
-
-/// A daemon that holds the sessions `(n, run, state)`, the newest first, and refuses each conversation.
-/// The harness calls the session `n` `harness-n`.
-fn holding(sessions: &[(u16, u16, &str)]) -> Fake {
-    let items = sessions.iter().map(|(n, run, state)| {
-        let mut view = fake::session(*n, (*run, 700 + *n), state, None, None);
-        view["session"]["id"] = Json::from(id_of(*n));
-        view["session"]["harness_id"] = Json::from(format!("harness-{n}"));
-        view
-    });
-    served()
+/// The session of the command is the one that every command takes for the word (`look::named`), and no
+/// conversation is asked for where a word names none.
+#[test]
+fn a_session_is_named_as_for_every_command() {
+    let id = "5d20f6a1-8f9b-7000-8203-04059c41be07";
+    let mut view = fake::session(1, (12, 701), "running", None, None);
+    view["session"]["id"] = Json::from(id);
+    let api = served()
         .with("/v1/runs", fake::page(Json::from(Vec::<Json>::new())))
-        .with("/v1/sessions", fake::page(items.collect()))
-        .refusing("/v1/transcripts", 404, "not_found")
-}
-
-/// The conversation that `hive transcript <word>` asks `api` for.
-fn asked_for(api: &Fake, word: &str) -> Option<String> {
-    let before = api.asked().len();
-    let (code, text, errors) = ran(api, &["transcript", word], None);
+        .with("/v1/sessions", fake::page(Json::from(vec![view])))
+        .refusing("/v1/transcripts", 404, "not_found");
+    let conversations = |api: &Fake| {
+        let asked = api.asked();
+        let of = |target: &String| target.starts_with(&format!("/v1/transcripts/{id}?"));
+        (
+            asked.iter().filter(|target| of(target)).count(),
+            asked
+                .iter()
+                .filter(|target| target.starts_with("/v1/transcripts"))
+                .count(),
+        )
+    };
+    let (code, text, errors) = ran(&api, &["transcript", "9c41be07"], None);
     assert_eq!((code, text.as_str()), (Code::NotThere, ""), "{errors}");
-    api.asked()[before..]
-        .iter()
-        .find_map(|target| target.strip_prefix("/v1/transcripts/"))
-        .map(|rest| rest.split('?').next().unwrap_or(rest).to_owned())
-}
-
-#[test]
-fn a_session_is_named_by_what_the_surfaces_show_of_it() {
-    let api = holding(&[(3, 11, "running"), (2, 12, "idle"), (1, 13, "ended")]).with(
-        "/v1/runs?name=session-of-two&",
-        fake::page(Json::from(vec![run(12)])),
-    );
-    let second = id_of(2);
-    for word in [
-        second.as_str(),
-        &second[28..],
-        &second[20..],
-        &second[..8],
-        &second[..23],
-        &second[28..].to_ascii_uppercase(),
-        "session-of-two",
-        "harness-2",
-    ] {
-        assert_eq!(
-            asked_for(&api, word).as_deref(),
-            Some(second.as_str()),
-            "{word}"
-        );
-    }
-    // One that is named whole is asked for as it is, and no list is.
-    let api = holding(&[]);
-    assert_eq!(asked_for(&api, &second), Some(second));
+    assert_eq!(conversations(&api), (1, 1));
+    let (code, text, errors) = ran(&api, &["transcript", "9c41be08"], None);
+    assert_eq!((code, text.as_str()), (Code::NotThere, ""), "{errors}");
     assert!(
-        api.asked()
-            .iter()
-            .all(|target| !target.starts_with("/v1/sessions") && !target.starts_with("/v1/runs"))
+        errors.starts_with("hive transcript: No session is \"9c41be08\"."),
+        "{errors}"
     );
-}
-
-/// A run `n`, as a list of runs gives it.
-fn run(n: u16) -> Json {
-    fake::run_view(n, "session-of-two", "shop", 5, (0, 0), 1, 0, None)
-}
-
-#[test]
-fn a_word_that_names_no_session_is_said_in_one_line_about_that_word() {
-    let api = holding(&[(3, 11, "running"), (2, 12, "idle")]);
-    let second = id_of(2);
-    for word in [
-        "",
-        &second[29..],
-        &second[..7],
-        "8f9b-7000-8203",
-        "session-of-two",
-        "harness",
-        "a word\u{1b}[2J",
-    ] {
-        let (code, text, errors) = ran(&api, &["transcript", word], None);
-        assert_eq!(
-            (code, text.as_str()),
-            (Code::NotThere, ""),
-            "{word:?}: {errors}"
-        );
-        assert_eq!(
-            errors,
-            format!(
-                "hive transcript: No session is \"{}\". It takes the id of a session, its last 8 characters or more, or the name of its run, as hive sessions lists it.\n",
-                printable(word)
-            )
-        );
-    }
-    assert!(
-        api.asked()
-            .iter()
-            .all(|target| !target.starts_with("/v1/transcripts"))
-    );
-    // A word that no run can have as its name names none, and any other refusal is the daemon's.
-    let refused = |error: &str, status: u16| {
-        holding(&[(3, 11, "running")]).refusing("/v1/runs", status, error)
-    };
-    let (code, _, errors) = ran(&refused("bad_parameter", 400), &["transcript", "a b"], None);
-    assert_eq!(code, Code::NotThere, "{errors}");
-    let (code, _, errors) = ran(&refused("internal", 500), &["transcript", "a b"], None);
-    assert_eq!(code, Code::Failed, "{errors}");
-    assert!(errors.contains("500 internal"), "{errors}");
-}
-
-#[test]
-fn a_word_that_fits_several_sessions_lists_them_and_takes_none() {
-    let api = holding(&[(3, 12, "running"), (2, 12, "ended"), (1, 13, "ended")]).with(
-        "/v1/runs?name=session-of-two&",
-        fake::page(Json::from(vec![run(12)])),
-    );
-    let (code, text, errors) = ran(&api, &["transcript", "session-of-two"], None);
-    assert_eq!((code, text.as_str()), (Code::Words, ""), "{errors}");
-    let lines: Vec<&str> = errors.lines().collect();
-    assert_eq!(
-        lines[0],
-        "hive transcript: \"session-of-two\" fits 2 sessions, and none is taken. Name one by its id:"
-    );
-    assert_eq!(lines.len(), 3, "{errors}");
-    for (line, n, state) in [(lines[1], 3, "running"), (lines[2], 2, "ended")] {
-        assert!(
-            line.starts_with(&format!("  {}  g1, {state} since 20", id_of(n))),
-            "{line}"
-        );
-    }
-    assert!(
-        api.asked()
-            .iter()
-            .all(|target| !target.starts_with("/v1/transcripts"))
-    );
-    let many: Vec<_> = (0..25).map(|n| (n, 12, "ended")).collect();
-    let api = holding(&many).with(
-        "/v1/runs?name=session-of-two&",
-        fake::page(Json::from(vec![run(12)])),
-    );
-    let (_, _, errors) = ran(&api, &["transcript", "session-of-two"], None);
-    assert_eq!(errors.lines().count(), 22, "{errors}");
-    assert!(errors.ends_with("\n  and 5 more.\n"), "{errors}");
-}
-
-/// A home may hold more sessions than a page, and one that fits on a later page fits as well.
-#[test]
-fn every_page_of_the_sessions_is_looked_through() {
-    let first = |n: u16| {
-        let mut view = fake::session(n, (12, 700), "ended", None, None);
-        view["session"]["id"] = Json::from(id_of(n));
-        view
-    };
-    let mut page = fake::page(Json::from(vec![first(3)]));
-    page["next"] = Json::from("page-2");
-    let api = holding(&[(2, 12, "ended")])
-        .with("/v1/sessions?limit=1000", page)
-        .with(
-            "/v1/sessions?limit=1000&next=page-2",
-            fake::page(Json::from(vec![first(2)])),
-        );
-    for n in [3, 2] {
-        assert_eq!(asked_for(&api, &id_of(n)[28..]), Some(id_of(n)));
-    }
+    assert_eq!(conversations(&api), (1, 1));
 }
 
 /// The same conversation by the whole id and by a part of it, from a server. The ids of the golden
