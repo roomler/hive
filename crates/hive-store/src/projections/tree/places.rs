@@ -194,6 +194,16 @@ impl Places {
         kept.take(Reverse((at, session)), id);
     }
 
+    /// Whether the earliest start at a workspace is known.
+    pub fn knows(&self, workspace: WorkspaceId) -> bool {
+        self.first.get(&workspace).is_none_or(Top::known)
+    }
+
+    /// Whether the earliest start at every workspace is known.
+    pub fn known(&self) -> bool {
+        self.first.values().all(Top::known)
+    }
+
     /// The workspaces of which a start that is kept is of one of these events.
     pub fn started_by(&self, ids: &BTreeSet<Uuid>) -> Vec<WorkspaceId> {
         (self.first.iter())

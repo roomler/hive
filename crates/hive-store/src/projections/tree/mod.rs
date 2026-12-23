@@ -19,8 +19,9 @@
 //! generation of a session is its place among the sessions of its agent, by their starts and then
 //! by their ids, so the contract's count of an agent's generations as its sessions holds.
 //!
-//! The tree takes no event in place of an earlier one of its id: a fact once taken is not taken
-//! back, so [`catch_up`](crate::contract::catch_up) rebuilds the tree where an event comes again.
+//! A follower that names no group, [`catch_up`](crate::contract::catch_up), rebuilds the tree where
+//! an event comes again. One that takes an event again by its group ([`crate::log::follow`]) does
+//! not: see the last point of the list below.
 //!
 //! A fact makes again only what rests on it: the records of the session, the agent and the run
 //! that it names, and of those that a join links to them. The tree keeps the runs and the agents
@@ -190,14 +191,20 @@
 //! - **The fold** ([`fold`]): the tree names the groups of runs that ended before a time, and the
 //!   tree, the activity and the decisions forget a group and take it back from the log, so that
 //!   memory holds what stands and the world, never the log.
-//! - **An event that comes again** with another text ([`crate::log::follow`]): the tree takes one
-//!   that is no start, no end and no report in place, since it changes only when its session last
-//!   went on, of which it keeps the few latest with their events ([`top`]), and it takes the
-//!   record of a workspace in place. For any other it steps back from the group of the event and
-//!   takes that group's events again.
+//! - **An event that comes again** with another text ([`crate::log::follow`]): the hook, the
+//!   telemetry and the transcript of a session give the same events all day long, so the tree takes
+//!   each kind that more than one of them gives in place, and what that costs does not grow with
+//!   the length of the run. A start and an end of an agent or of a session takes the place of what
+//!   the earlier text stated, since the tree keeps a few of the facts beside the one that stands
+//!   ([`facts`]), and a report that of the earlier report. Any other event changes only when its
+//!   session last went on, of which the tree keeps the few latest with their events ([`top`]). It
+//!   takes the record of a workspace in place too. For an event of a kind that one source alone
+//!   writes, and where what it keeps does not say what stands, it steps back from the group of the
+//!   event and takes that group's events again.
 
 pub mod activity;
 pub mod decisions;
+mod facts;
 pub mod fold;
 mod numbers;
 pub mod places;
@@ -220,6 +227,7 @@ use hive_core::time::{Duration, Timestamp};
 use uuid::Uuid;
 
 use self::activity::{Activity, Ends, Idle, Online, State, StateAt};
+use self::facts::Facts;
 use self::fold::Named;
 use self::numbers::{Numbering, Numbers, Start};
 use self::places::{Place, Places};
@@ -276,15 +284,6 @@ pub struct AgentNode {
 /// and then its id. It is the point of the event.
 type Said = (Timestamp, Uuid);
 
-/// Which of two events of one fact stands.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Stands {
-    /// The earlier: the start of a run, of an agent or of a session.
-    Earlier,
-    /// The later: the end of a run, of an agent or of a session.
-    Later,
-}
-
 /// The two sorts of the end of a session: an end that says how the session ended, and the end
 /// `lost`, which Hive presumes where nothing says it. The first stands over the second.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -332,11 +331,13 @@ pub struct Tree {
     /// Every end of each run: a close that no longer follows the end of its root agent gives way
     /// to an earlier end ([`Tree::run_end`]).
     run_ends: Map<RunId, BTreeMap<Said, RunEnd>>,
-    agent_starts: Map<AgentId, (Said, AgentFields)>,
-    agent_ends: Map<AgentId, (Said, AgentEnd)>,
-    session_starts: Map<SessionId, (Said, SessionStart)>,
+    /// The starts and the ends of the agents and of the sessions, of each the one that stands and a
+    /// few of the others ([`facts`]).
+    agent_starts: Facts<AgentId, AgentFields>,
+    agent_ends: Facts<AgentId, AgentEnd>,
+    session_starts: Facts<SessionId, SessionStart>,
     /// The ends of each session, the later of each sort.
-    session_ends: Map<(SessionId, Sort), (Said, SessionEnd)>,
+    session_ends: Facts<(SessionId, Sort), SessionEnd>,
     /// What Hive said of each session that it launched: the session it continues and the cause of
     /// the rotation, the earlier of two.
     launched: Map<SessionId, (Said, session::Launched)>,
@@ -366,6 +367,9 @@ pub struct Tree {
     /// ([`fold::Named`]). So a session whose start never comes folds with its run, and a piece of a
     /// group that shares an event with the rest of it does not fold without it ([`fold`]).
     named: Map<Named, BTreeSet<Named>>,
+    /// The events that noted something in `named` by their data which their id does not say, by the
+    /// session, the agent or the run of each ([`fold::Odd`]).
+    odd: fold::Odd,
     /// The session of each event of a kind that a report of a source can be about, by the id of the
     /// event.
     occurred: Map<Uuid, SessionId>,
@@ -931,7 +935,7 @@ impl Tree {
             end: None,
         });
         if let Ok(run) = run
-            && keep(&mut self.runs, id, said, run, Stands::Earlier)
+            && keep(&mut self.runs, id, said, run)
         {
             dirty.runs.insert(id);
         }
@@ -944,30 +948,52 @@ impl Tree {
         data: &agent::Started,
         dirty: &mut Dirty,
     ) {
-        let (Some(run), Some(id)) = (event.run, event.agent) else {
+        let Some(fields) = started_as(event, data) else {
             return;
         };
-        let fields = AgentFields {
-            id,
-            run,
-            parent: data.parent,
-            step: data.step.clone(),
-            template: data.template.clone(),
-            name: data.name.clone(),
-            role: data.role.clone(),
-            hosting: data.hosting,
-            end: None,
+        let id = fields.id;
+        let before = self.names_of_start(id);
+        if self.agent_starts.take(id, said, fields) {
+            self.agent_stands(id, before, dirty);
+        }
+    }
+
+    /// Takes the start of an agent that comes again in place of the earlier one of its event, and
+    /// says whether the start that stands then is known.
+    fn agent_started_again(
+        &mut self,
+        said: Said,
+        event: &Event,
+        data: &agent::Started,
+        dirty: &mut Dirty,
+    ) -> bool {
+        let Some(fields) = started_as(event, data) else {
+            return false;
         };
-        if Agent::new(fields.clone()).is_err() {
-            return;
+        let id = fields.id;
+        let before = self.names_of_start(id);
+        if !(self.agent_starts).take_back(id, said.1, Some((said, &fields))) {
+            return false;
         }
-        let before = self
-            .agent_starts
-            .get(&id)
-            .map(|(_, fields)| (fields.run, fields.parent));
-        if !keep(&mut self.agent_starts, id, said, fields, Stands::Earlier) {
-            return;
-        }
+        self.agent_starts.take(id, said, fields);
+        self.agent_stands(id, before, dirty);
+        true
+    }
+
+    /// The run and the parent that the start of an agent that stands names.
+    fn names_of_start(&self, id: AgentId) -> Option<(RunId, Option<AgentId>)> {
+        let (_, fields) = self.agent_starts.get(&id)?;
+        Some((fields.run, fields.parent))
+    }
+
+    /// Puts the start of an agent that stands now in place of one that named `before`, in what the
+    /// facts name, and marks what rests on it.
+    fn agent_stands(
+        &mut self,
+        id: AgentId,
+        before: Option<(RunId, Option<AgentId>)>,
+        dirty: &mut Dirty,
+    ) {
         if let Some((run, parent)) = before {
             drop_from(&mut self.named_in, run, &id);
             if let Some(parent) = parent {
@@ -975,12 +1001,14 @@ impl Tree {
             }
             dirty.runs.insert(run);
         }
-        self.named_in.entry(run).or_default().insert(id);
-        if let Some(parent) = data.parent {
-            self.children.entry(parent).or_default().insert(id);
+        if let Some((run, parent)) = self.names_of_start(id) {
+            self.named_in.entry(run).or_default().insert(id);
+            if let Some(parent) = parent {
+                self.children.entry(parent).or_default().insert(id);
+            }
+            dirty.runs.insert(run);
         }
         dirty.agents.insert(id);
-        dirty.runs.insert(run);
         // A session under the agent absorbs the run around it into the run that the start names.
         dirty.around.extend(
             self.of_agent
@@ -1024,26 +1052,8 @@ impl Tree {
         met: bool,
         dirty: &mut Dirty,
     ) {
-        let (Some(agent), Some(id)) = (event.agent, event.session) else {
+        let Some((id, start)) = opened_as(event, data, met) else {
             return;
-        };
-        let placement = Placement::new(PlacementFields::Observed {
-            harness: data.harness.clone(),
-            node: event.node,
-            workspace: data.workspace,
-            model: None,
-            effort: None,
-            account: None,
-        });
-        let Ok(placement) = placement else {
-            return;
-        };
-        let start = SessionStart {
-            agent,
-            harness: data.harness.clone(),
-            harness_id: data.harness_id.clone(),
-            placement,
-            met,
         };
         let wanted = self.wants_of(id);
         let before = self.session_starts.get(&id).cloned();
@@ -1057,21 +1067,87 @@ impl Tree {
             self.places.start(data.workspace, event.at, id, said.1);
         }
         let moved = self.places.place(data.workspace) != shown;
-        let stands = match &before {
-            None => true,
-            Some((held, kept)) => match (kept.met, met) {
-                (false, true) => false,
-                (true, false) => true,
-                _ => said < *held,
-            },
-        };
-        if !stands {
-            if moved {
-                self.touch_place(data.workspace, dirty);
-            }
-            return;
+        if self.session_starts.take(id, said, start) {
+            self.session_stands(id, before, wanted, dirty);
         }
-        self.session_starts.insert(id, (said, start));
+        if moved {
+            self.touch_place(data.workspace, dirty);
+        }
+    }
+
+    /// Takes the start of a session that comes again in place of the earlier one of its event, and
+    /// what it says of the world: the start at its workspace, and the name of its harness. Says
+    /// whether what the tree then holds is known.
+    fn session_started_again(
+        &mut self,
+        said: Said,
+        event: &Event,
+        data: &session::Started,
+        dirty: &mut Dirty,
+    ) -> bool {
+        let Some((id, start)) = opened_as(event, data, false) else {
+            return false;
+        };
+        let wanted = self.wants_of(id);
+        let before = self.session_starts.get(&id).cloned();
+        let mut places = self.places.started_by(&BTreeSet::from([said.1]));
+        places.retain(|workspace| *workspace != data.workspace);
+        let shown: Vec<_> = (places.iter().copied())
+            .chain([data.workspace])
+            .map(|workspace| (workspace, self.places.place(workspace)))
+            .collect();
+        self.places.start(data.workspace, event.at, id, said.1);
+        let mut known = self.places.knows(data.workspace);
+        for workspace in places {
+            known &= self.places.take_back(workspace, &BTreeSet::from([said.1]));
+        }
+        self.names_harness(&data.harness, said.1);
+        for (harness, named) in &mut self.harnesses {
+            if *harness != data.harness {
+                named.take_back(said.1);
+                known &= named.known();
+            }
+        }
+        self.harnesses.retain(|_, named| !named.is_empty());
+        if !(known && (self.session_starts).take_back(id, said.1, Some((said, &start)))) {
+            return false;
+        }
+        self.session_starts.take(id, said, start);
+        self.session_stands(id, before, wanted, dirty);
+        // A session that continues another stands under an agent that its start does not name, and
+        // stands there still where only its folder or its harness is another.
+        dirty.records.insert(id);
+        for (workspace, shown) in shown {
+            if self.places.place(workspace) != shown {
+                self.touch_place(workspace, dirty);
+            }
+        }
+        true
+    }
+
+    /// Notes that an event of a session named a harness.
+    fn names_harness(&mut self, harness: &HarnessName, id: Uuid) {
+        match self.harnesses.get_mut(harness) {
+            Some(named) => named.take((), id),
+            None => {
+                let named = self.harnesses.entry(harness.clone()).or_default();
+                named.take((), id);
+            }
+        }
+    }
+
+    /// Puts the start of a session that stands now in place of `before`, in what the facts name,
+    /// and marks what rests on it. `wanted` is what the lineage of the session named before.
+    fn session_stands(
+        &mut self,
+        id: SessionId,
+        before: Option<(Said, SessionStart)>,
+        wanted: Vec<(HarnessName, ExternalId)>,
+        dirty: &mut Dirty,
+    ) {
+        let Some(((at, _), start)) = self.session_starts.get(&id).cloned() else {
+            return;
+        };
         if let Some(((at, _), before)) = &before {
             let workspace = before.placement.workspace();
             let placed = self.placed.get(&id).is_some_and(|placed| {
@@ -1102,19 +1178,18 @@ impl Tree {
             dirty.firsts.insert(before.agent);
             dirty.agents.insert(before.agent);
         }
-        self.own.entry(agent).or_default().insert((event.at, id));
-        self.named_at.entry(data.workspace).or_default().insert(id);
-        if moved {
-            self.touch_place(data.workspace, dirty);
-        }
-        if let Some(harness_id) = &data.harness_id {
+        let agent = start.agent;
+        self.own.entry(agent).or_default().insert((at, id));
+        let workspace = start.placement.workspace();
+        self.named_at.entry(workspace).or_default().insert(id);
+        if let Some(harness_id) = &start.harness_id {
             self.by_harness
-                .entry(data.harness.clone())
+                .entry(start.harness.clone())
                 .or_default()
                 .entry(harness_id.clone())
                 .or_default()
-                .insert((event.at, id));
-            self.wanting(&data.harness, harness_id, dirty);
+                .insert((at, id));
+            self.wanting(&start.harness, harness_id, dirty);
         }
         self.opened.insert(RunId::derived(id), id);
         self.set_wants(id, wanted);
@@ -1133,6 +1208,71 @@ impl Tree {
         dirty
             .joins
             .extend(self.wants.get(&key).into_iter().flatten().copied());
+    }
+
+    /// Notes the run that the end of an agent names.
+    fn names_end(&mut self, agent: AgentId, run: Option<RunId>) {
+        if let Some(run) = run {
+            self.ends_in.entry(run).or_default().insert(agent);
+            self.ended_in.entry(agent).or_default().insert(run);
+        }
+    }
+
+    /// Takes an event that makes a record and comes again in place of the earlier text of its id,
+    /// where both are of one kind, of one run, one agent and one session: a start or an end of an
+    /// agent or of a session, or a report on the start of one. The tree finds what the earlier text
+    /// stated by the id of the event among the facts of what its envelope names. Says whether what
+    /// it then holds is known: it is not for an event of another kind, nor where the facts that are
+    /// kept beside the one that stands ran out ([`facts`]).
+    fn fact_again(&mut self, event: &Event, id: Uuid) -> bool {
+        let said = (event.at, id);
+        let mut dirty = Dirty::default();
+        let known = match &event.data {
+            Data::AgentStarted(data) => self.agent_started_again(said, event, data, &mut dirty),
+            Data::AgentFinished(data) => {
+                let Some(agent) = event.agent else {
+                    return false;
+                };
+                self.names_end(agent, event.run);
+                let end = finished_as(event, data);
+                dirty.agents.insert(self.joined(agent));
+                let known = (self.agent_ends).take_back(agent, id, Some((said, &end)));
+                self.agent_ends.take(agent, said, end);
+                known
+            }
+            Data::SessionStarted(data) => self.session_started_again(said, event, data, &mut dirty),
+            Data::SessionEnded(data) => {
+                let Some(session) = event.session else {
+                    return false;
+                };
+                let (sort, end) = ended_as(event, data);
+                let mut known = true;
+                for of in [Sort::Known, Sort::Lost] {
+                    let next = (of == sort).then_some((said, &end));
+                    known &= self.session_ends.take_back((session, of), id, next);
+                }
+                self.session_ends.take((session, sort), said, end);
+                self.touch(session, &mut dirty);
+                known
+            }
+            Data::SessionReported(data) => {
+                let Some(session) = event.session else {
+                    return false;
+                };
+                let wanted = self.wants_of(session);
+                if let Some(reports) = self.reports.get_mut(&session) {
+                    reports.retain(|(_, _, _, held), _| *held != id);
+                }
+                self.set_wants(session, wanted);
+                self.session_reported(said, event, data, &mut dirty);
+                true
+            }
+            _ => false,
+        };
+        if known {
+            self.settle(dirty);
+        }
+        known
     }
 
     /// Takes an end of a run. Every end is kept, and the one that stands is read from them all
@@ -1164,13 +1304,7 @@ impl Tree {
         let Some(session) = event.session else {
             return;
         };
-        if keep(
-            &mut self.launched,
-            session,
-            said,
-            data.clone(),
-            Stands::Earlier,
-        ) {
+        if keep(&mut self.launched, session, said, data.clone()) {
             self.touch(session, dirty);
         }
     }
@@ -1406,6 +1540,8 @@ impl Tree {
                 self.touch_place(workspace, dirty);
             }
         }
+        // A start that came again and did not find a place among those kept is of none by now.
+        known &= self.places.known();
         for named in self.harnesses.values_mut() {
             ids.iter().for_each(|id| named.take_back(*id));
             known &= named.known();
@@ -2426,19 +2562,71 @@ fn source_rank(source: &Source) -> (u8, String) {
     }
 }
 
-/// Keeps the event of a fact that stands, of the one held and the one given, and says whether the
-/// given one stands now.
-fn keep<K: Ord, T>(
-    facts: &mut BTreeMap<K, (Said, T)>,
-    key: K,
-    said: Said,
-    fact: T,
-    stands: Stands,
-) -> bool {
-    let held = facts.get(&key).is_some_and(|(held, _)| match stands {
-        Stands::Earlier => *held <= said,
-        Stands::Later => *held >= said,
+/// What the start of an agent says of it, where it breaks no rule of an agent.
+fn started_as(event: &Event, data: &agent::Started) -> Option<AgentFields> {
+    let fields = AgentFields {
+        id: event.agent?,
+        run: event.run?,
+        parent: data.parent,
+        step: data.step.clone(),
+        template: data.template.clone(),
+        name: data.name.clone(),
+        role: data.role.clone(),
+        hosting: data.hosting,
+        end: None,
+    };
+    Agent::new(fields.clone()).ok().map(|_| fields)
+}
+
+/// What the end of an agent says of it.
+fn finished_as(event: &Event, data: &agent::Finished) -> AgentEnd {
+    AgentEnd {
+        at: event.at,
+        outcome: data.outcome,
+    }
+}
+
+/// What the start of a session says of it, or a meeting of it where `met`.
+fn opened_as(
+    event: &Event,
+    data: &session::Started,
+    met: bool,
+) -> Option<(SessionId, SessionStart)> {
+    let placement = Placement::new(PlacementFields::Observed {
+        harness: data.harness.clone(),
+        node: event.node,
+        workspace: data.workspace,
+        model: None,
+        effort: None,
+        account: None,
     });
+    let start = SessionStart {
+        agent: event.agent?,
+        harness: data.harness.clone(),
+        harness_id: data.harness_id.clone(),
+        placement: placement.ok()?,
+        met,
+    };
+    Some((event.session?, start))
+}
+
+/// What the end of a session says of it, and its sort.
+fn ended_as(event: &Event, data: &session::Ended) -> (Sort, SessionEnd) {
+    let sort = match data.cause {
+        EndCause::Lost {} => Sort::Lost,
+        _ => Sort::Known,
+    };
+    let end = SessionEnd {
+        at: event.at,
+        cause: data.cause,
+    };
+    (sort, end)
+}
+
+/// Keeps the earlier event of a fact, of the one held and the one given, and says whether the
+/// given one stands now.
+fn keep<K: Ord, T>(facts: &mut BTreeMap<K, (Said, T)>, key: K, said: Said, fact: T) -> bool {
+    let held = facts.get(&key).is_some_and(|(held, _)| *held <= said);
     if !held {
         facts.insert(key, (said, fact));
     }
@@ -2477,34 +2665,19 @@ impl Projection for Tree {
         let said = (event.at, stored.event.id());
         let mut dirty = Dirty::default();
         self.take_going_on(event, said.1, &mut dirty);
-        let harness = match &event.data {
-            Data::SessionStarted(data) => Some(&data.harness),
-            Data::SessionMet(data) => Some(&data.harness),
-            _ => None,
-        };
-        if let Some(harness) = harness {
-            match self.harnesses.get_mut(harness) {
-                Some(named) => named.take((), said.1),
-                None => {
-                    let named = self.harnesses.entry(harness.clone()).or_default();
-                    named.take((), said.1);
-                }
-            }
+        match &event.data {
+            Data::SessionStarted(data) => self.names_harness(&data.harness, said.1),
+            Data::SessionMet(data) => self.names_harness(&data.harness, said.1),
+            _ => {}
         }
         match &event.data {
             Data::RunStarted(data) => self.run_started(said, event, data, &mut dirty),
             Data::AgentStarted(data) => self.agent_started(said, event, data, &mut dirty),
             Data::AgentFinished(data) => {
                 if let Some(agent) = event.agent {
-                    if let Some(run) = event.run {
-                        self.ends_in.entry(run).or_default().insert(agent);
-                        self.ended_in.entry(agent).or_default().insert(run);
-                    }
-                    let end = AgentEnd {
-                        at: event.at,
-                        outcome: data.outcome,
-                    };
-                    if keep(&mut self.agent_ends, agent, said, end, Stands::Later) {
+                    self.names_end(agent, event.run);
+                    let end = finished_as(event, data);
+                    if self.agent_ends.take(agent, said, end) {
                         dirty.agents.insert(self.joined(agent));
                     }
                 }
@@ -2513,21 +2686,8 @@ impl Projection for Tree {
             Data::SessionMet(data) => self.session_met(said, event, data, &mut dirty),
             Data::SessionEnded(data) => {
                 if let Some(session) = event.session {
-                    let end = SessionEnd {
-                        at: event.at,
-                        cause: data.cause,
-                    };
-                    let sort = match data.cause {
-                        EndCause::Lost {} => Sort::Lost,
-                        _ => Sort::Known,
-                    };
-                    if keep(
-                        &mut self.session_ends,
-                        (session, sort),
-                        said,
-                        end,
-                        Stands::Later,
-                    ) {
+                    let (sort, end) = ended_as(event, data);
+                    if self.session_ends.take((session, sort), said, end) {
                         self.touch(session, &mut dirty);
                     }
                 }
@@ -4873,7 +5033,7 @@ mod tests {
             agents.entry(*into).or_default().insert(*from);
         }
         let mut named: BTreeMap<WorkspaceId, BTreeSet<SessionId>> = BTreeMap::new();
-        for (session, (_, start)) in &tree.session_starts {
+        for (session, (_, start)) in tree.session_starts.iter() {
             named
                 .entry(start.placement.workspace())
                 .or_default()

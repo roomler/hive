@@ -267,6 +267,34 @@ pub fn rank(kind: &str) -> u8 {
     }
 }
 
+/// Takes out the move that an event gave, whose new text states the time `near`. The two texts of an
+/// event state times close to each other, so it is looked for from there on to both sides, past a
+/// few moves and not through all of a long session. Only where the earlier text moved nothing are
+/// all of them looked at.
+fn move_back(moves: &mut BTreeSet<Move>, near: Timestamp, id: Uuid) {
+    let from = Move {
+        at: near,
+        rank: 0,
+        id: Uuid::nil(),
+        what: What::Started,
+        call: None,
+    };
+    let mut before = moves.range(..&from).rev();
+    let mut after = moves.range(&from..);
+    let found = loop {
+        let next = [before.next(), after.next()];
+        if next == [None, None] {
+            break None;
+        }
+        if let Some(moved) = (next.into_iter().flatten()).find(|moved| moved.id == id) {
+            break Some(moved.clone());
+        }
+    };
+    if let Some(moved) = found {
+        moves.remove(&moved);
+    }
+}
+
 /// The moves of a session in the order of the module doc: by time, then by the rank of the kind and
 /// the id, with a decision of a permission moved to just after the last request of its harness id
 /// at its time.
@@ -503,7 +531,8 @@ impl Activity {
     /// same kind, the same run and the same session, and says whether what it then holds is
     /// known. It is not where the new text is one that this build does not read, since another
     /// event may name the session or not, nor where the events kept of a node or a question ran
-    /// out. It walks the moves of the session, the questions and the loose answers in memory.
+    /// out. It looks for the earlier move of the session near the time of the new one, and walks the
+    /// questions and the loose answers in memory.
     pub(super) fn take_again(&mut self, stored: &Stored) -> bool {
         let ReadEvent::Read(event) = &stored.event else {
             return false;
@@ -521,7 +550,7 @@ impl Activity {
         if let Some(session) = event.session.filter(|_| moves)
             && let Some(moves) = self.moves.get_mut(&session)
         {
-            moves.retain(|moved| moved.id != id);
+            move_back(moves, event.at, id);
             if moves.is_empty() {
                 self.moves.remove(&session);
             }

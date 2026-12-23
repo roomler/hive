@@ -14,12 +14,12 @@ use crate::log::follow::counted::Counted;
 const AGAIN: &str = "takes_again and step_back in crates/hive-store/src/projections/tree/fold.rs";
 
 /// A text as JSON.
-fn value(text: &str) -> Value {
+pub(super) fn value(text: &str) -> Value {
     serde_json::from_str(text).expect("a text of the log is JSON")
 }
 
 /// The time that a text states, moved by some milliseconds.
-fn moved(at: &Value, millis: i64) -> Value {
+pub(super) fn moved(at: &Value, millis: i64) -> Value {
     let at: Timestamp = (at.as_str().and_then(|at| at.parse().ok())).expect("a text states a time");
     let at = Timestamp::from_unix_millis(at.unix_millis() + millis).expect("a time");
     json!(at.to_string())
@@ -95,7 +95,7 @@ fn forms(texts: &[Value], of: usize) -> Vec<(&'static str, Value)> {
 }
 
 /// Holds projections equal to a rebuild from the start of the log.
-fn as_rebuilt(kept: &Followers, reader: &dyn Reader, when: &dyn Fn() -> String) {
+pub(super) fn as_rebuilt(kept: &Followers, reader: &dyn Reader, when: &dyn Fn() -> String) {
     let mut rebuilt = followers(true);
     rebuilt.rebuild(reader).expect("the store in memory reads");
     let differs = kept.differs(&rebuilt);
@@ -193,7 +193,7 @@ fn an_event_of_a_golden_log_that_comes_again_leaves_what_a_rebuild_gives() {
 /// with their turns, their ends, their reports and the closes of their runs; a run that Hive made
 /// ([`made`]) whose lead is continued; an item that both sessions raise as a question, answered in
 /// a session, in another and at no run; the records of two workspaces; and two nodes that report.
-fn world() -> Vec<Value> {
+pub(super) fn world() -> Vec<Value> {
     let mut log = Log::new();
     let first = log.by_hand_in(10, "first", workspace(1));
     log.record(5, workspace(1), ("/place", "/place"));
