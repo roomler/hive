@@ -191,6 +191,10 @@ fn install_starts_the_daemon_and_a_scenario_runs_through_the_command_line() {
     let stopped = run(home.folder(), &["daemon", "stop"]);
     assert_eq!(stopped.code(), Some(0), "{stopped:?}");
     assert!(!held(home.folder()), "no daemon runs before the logon");
+    assert!(
+        !stopped.output.contains("hive daemon uninstall ends that"),
+        "a stop that stopped the daemon says nothing of another: {stopped:?}"
+    );
     let none = run(home.folder(), &["daemon", "stop"]);
     assert!(
         none.code() == Some(0) && none.output.contains("hive daemon uninstall ends that"),
@@ -460,8 +464,9 @@ fn what_the_task_scheduler_starts_again_is_measured() {
     ));
     for (case, runs) in cases {
         let found = runs.join().unwrap_or_else(|why| {
-            let why = why.downcast_ref::<String>().cloned();
-            format!("not measured: {}", why.unwrap_or_default())
+            let plain = why.downcast_ref::<&str>().copied();
+            let why = why.downcast_ref::<String>().map(String::as_str);
+            format!("not measured: {}", why.or(plain).unwrap_or("no word"))
         });
         // The handle itself, since what a test that passes prints by a macro is not shown.
         let _ = writeln!(std::io::stderr(), "MEASURED-TASK {case}: {found}");

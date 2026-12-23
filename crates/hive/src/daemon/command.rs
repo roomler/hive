@@ -50,6 +50,8 @@
 //!
 //! `start` waits on where the daemon that it started ended since the home is held: one that is busy
 //! or stops may hold it, and the command ends once a daemon answers, or once its own time is over.
+//! Where the one that held it is gone meanwhile and left the home free, `start` starts one more,
+//! once.
 //!
 //! `stop` that finds no daemon says it where the home has an entry of `install`, since the system
 //! may start a daemon that failed again later.
@@ -491,6 +493,8 @@ enum Waited<T> {
     Ended(Option<i32>),
     /// That process ended since another holds the home, and no daemon answered after it.
     Held,
+    /// That process ended since another held the home, which nobody holds any more.
+    Free,
     /// The system did not say whether that process runs.
     Unknown(io::Error),
     /// It did not answer, and said nothing for [`WAIT_MOST`].
@@ -560,6 +564,7 @@ impl Watch {
 /// A process that ended with 0 before the daemon answered found the home held by another daemon
 /// (`listen.rs`, The start), so the command waits for that one. So it does where the process ended
 /// with another code and `held` says that the home is held: the daemon that holds it may be busy.
+/// Once it is held no more, and no daemon says that it starts, there is none to wait for.
 fn awaited<T>(
     seen: &mut Watch,
     word: &mut dyn FnMut() -> Option<Word>,
@@ -581,7 +586,11 @@ fn awaited<T>(
         if let (Some(said), Some(word)) = (said, &stands) {
             say(said, word);
         }
-        if !another {
+        if another {
+            if stands.is_none() && !held() {
+                return Waited::Free;
+            }
+        } else {
             match ended() {
                 Ok(Some(code)) if code == Some(0) || held() => another = true,
                 Ok(Some(code)) => return Waited::Ended(code),
@@ -650,9 +659,23 @@ fn unanswered(which: &str, seen: &Watch, runs: impl FnOnce(&Word) -> bool) -> St
     }
 }
 
+/// Starts the daemon of the home detached, or says why it did not start.
+fn spawned(home: &Path, errors: &mut dyn Write) -> Option<Spawned> {
+    let spawned = program().and_then(|program| spawn_detached(&program, home));
+    spawned
+        .map_err(|error| {
+            let _ = writeln!(
+                errors,
+                "hive daemon start: the daemon did not start: {error}"
+            );
+        })
+        .ok()
+}
+
 /// `hive daemon start`: done where the daemon of the home answers already, and else once the one
 /// that it starts detached answers ([`awaited`]). Where a daemon of the home says that it starts,
-/// it starts none, and waits for that one.
+/// it starts none, and waits for that one. Where the one that it started ended for a home that
+/// another held and that is free now, as beside a daemon that was in its stop, it starts one more.
 fn start(home: &Path, output: &mut dyn Write, errors: &mut dyn Write) -> ExitCode {
     if let Some((_, installation)) = answering(home) {
         let _ = writeln!(
@@ -663,29 +686,42 @@ fn start(home: &Path, output: &mut dyn Write, errors: &mut dyn Write) -> ExitCod
         );
         return ExitCode::SUCCESS;
     }
-    let mut spawned = None;
+    let held = || HomeLock::probe(home).unwrap_or(false);
+    // The one that holds the home now may be gone as the daemon that the command starts ends for it.
+    let mut beside = held();
+    let mut own = None;
     if starting::word(home).is_none() {
-        match program().and_then(|program| spawn_detached(&program, home)) {
-            Ok(started) => spawned = Some(started),
-            Err(error) => {
-                let _ = writeln!(
-                    errors,
-                    "hive daemon start: the daemon did not start: {error}"
-                );
-                return ExitCode::FAILURE;
-            }
+        own = spawned(home, errors);
+        if own.is_none() {
+            return ExitCode::FAILURE;
         }
     }
-    let mut seen = Watch::default();
-    let waited = awaited(
-        &mut seen,
-        &mut || starting::word(home),
-        &mut || answering(home),
-        &mut || spawned.as_mut().map_or(Ok(None), Spawned::ended),
-        &mut || HomeLock::probe(home).unwrap_or(false),
-        &mut |said, word| say_that_it_starts(output, home, said, word),
-        &mut || pause(LOOK_PAUSE),
-    );
+    let mut more = true;
+    let (seen, waited) = loop {
+        let mut seen = Watch::default();
+        let waited = awaited(
+            &mut seen,
+            &mut || starting::word(home),
+            &mut || answering(home),
+            &mut || own.as_mut().map_or(Ok(None), Spawned::ended),
+            &mut || held(),
+            &mut |said, word| say_that_it_starts(output, home, said, word),
+            &mut || pause(LOOK_PAUSE),
+        );
+        let free = match waited {
+            Waited::Free => true,
+            Waited::Ended(_) => beside && !held(),
+            _ => false,
+        };
+        if !free || !more {
+            break (seen, waited);
+        }
+        (more, beside) = (false, false);
+        own = spawned(home, errors);
+        if own.is_none() {
+            return ExitCode::FAILURE;
+        }
+    };
     match waited {
         Waited::Answered((_, installation)) => {
             let _ = writeln!(
@@ -694,7 +730,7 @@ fn start(home: &Path, output: &mut dyn Write, errors: &mut dyn Write) -> ExitCod
                 home.display(),
                 named(home, &installation)
             );
-            if spawned.is_some_and(|spawned| !spawned.broke_away) {
+            if own.is_some_and(|own| !own.broke_away) {
                 let _ = writeln!(
                     output,
                     "hive daemon: the job of this command line lets no process leave it, so the daemon ends when the job does"
@@ -721,6 +757,13 @@ fn start(home: &Path, output: &mut dyn Write, errors: &mut dyn Write) -> ExitCod
                 log_end(home)
             );
         }
+        Waited::Free => {
+            let _ = writeln!(
+                errors,
+                "hive daemon start: another process held the home twice as a daemon started, and nobody holds it now: run it again. The end of the log:\n{}",
+                log_end(home)
+            );
+        }
         Waited::Unknown(error) => {
             let _ = writeln!(
                 errors,
@@ -728,12 +771,12 @@ fn start(home: &Path, output: &mut dyn Write, errors: &mut dyn Write) -> ExitCod
             );
         }
         Waited::Silent => {
-            let (which, left) = spawned.map_or_else(
+            let (which, left) = own.map_or_else(
                 || ("the daemon".to_owned(), String::new()),
-                |spawned| {
+                |own| {
                     (
-                        format!("the daemon, the process {},", spawned.process),
-                        format!(" The process {} is left running.", spawned.process),
+                        format!("the daemon, the process {},", own.process),
+                        format!(" The process {} is left running.", own.process),
                     )
                 },
             );
@@ -938,16 +981,18 @@ mod tests {
         answers: Option<u128>,
         ends: Option<(u128, i32)>,
     ) -> (Waited<()>, u128, Vec<(Said, Word)>) {
-        waited_beside(starts, answers, ends, false)
+        // A process that ended with 0 ended beside a daemon that serves the home.
+        let held = ends.is_some_and(|(_, code)| code == 0);
+        waited_beside(starts, answers, ends, if held { u128::MAX } else { 0 })
     }
 
-    /// What a wait did as [`waited`] says it, with another process that holds the home where `held`
-    /// says so.
+    /// What a wait did as [`waited`] says it, with another process that holds the home for the first
+    /// `held` looks.
     fn waited_beside(
         starts: u128,
         answers: Option<u128>,
         ends: Option<(u128, i32)>,
-        held: bool,
+        held: u128,
     ) -> (Waited<()>, u128, Vec<(Said, Word)>) {
         let look = std::cell::Cell::new(0_u128);
         let mut said = Vec::new();
@@ -960,7 +1005,7 @@ mod tests {
                     .filter(|(at, _)| look.get() >= *at)
                     .map(|(_, code)| Some(code)))
             },
-            &mut || held,
+            &mut || look.get() < held,
             &mut |what, word| said.push((what, *word)),
             &mut || look.set(look.get() + 1),
         );
@@ -1014,12 +1059,27 @@ mod tests {
     #[test]
     fn a_process_that_failed_beside_a_busy_daemon_does_not_end_the_wait() {
         let last = looks() - 1;
-        let (ended, pauses, _) = waited_beside(0, Some(last), Some((7, 1)), true);
+        let (ended, pauses, _) = waited_beside(0, Some(last), Some((7, 1)), u128::MAX);
         assert!(matches!(ended, Waited::Answered(())), "{ended:?}");
         assert_eq!(pauses, last);
-        let (ended, pauses, _) = waited_beside(0, None, Some((7, 1)), true);
+        let (ended, pauses, _) = waited_beside(0, None, Some((7, 1)), u128::MAX);
         assert!(matches!(ended, Waited::Held), "{ended:?}");
         assert_eq!(pauses, looks());
+    }
+
+    /// A home that the other let go of is free, with whatever code the process of the command ended,
+    /// and the command waits no longer for a daemon that is gone. One that says that it starts is
+    /// waited for, whether its lock is seen or not.
+    #[test]
+    fn a_home_that_the_other_let_go_of_is_free() {
+        for code in [0, 1] {
+            let (ended, pauses, _) = waited_beside(0, None, Some((7, code)), 20);
+            assert!(matches!(ended, Waited::Free), "{ended:?}");
+            assert_eq!(pauses, 20);
+        }
+        let (ended, pauses, _) = waited_beside(30, Some(40), Some((7, 0)), 0);
+        assert!(matches!(ended, Waited::Free), "{ended:?}");
+        assert_eq!(pauses, 30, "once the word is gone");
     }
 
     /// A stop that found no daemon says that one may come again where the home has an entry, and
