@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::{Canary, Found, MARKER};
+use super::{CUT, Canary, Found, MARKER};
 
 /// `bytes` in base64 with its padding (RFC 4648), in the standard alphabet or that for URLs.
 fn base64_whole(bytes: &[u8], for_urls: bool) -> Vec<u8> {
@@ -139,6 +139,7 @@ fn a_planted_value_is_found_in_every_form() {
             form: "plain",
             place: "a stream".to_owned(),
             at: 4,
+            long: MARKER.len() + 24,
         }]
     );
     let shown = format!("{found:?} {canary:?}");
@@ -155,6 +156,53 @@ fn a_planted_value_is_found_in_every_form() {
         .collect();
     assert_eq!(found, [(0, 26), (1, 65)]);
     assert!(canary.search("nothing", b"").is_empty());
+}
+
+/// How a test writes bytes in one form.
+type Encoder = fn(&[u8]) -> Vec<u8>;
+
+/// A line or a name that holds so many characters and no more cuts a value. It is found from its
+/// first [`CUT`] bytes on, in each form, whether it was cut before it was encoded or after.
+#[test]
+fn a_value_that_was_cut_is_found_from_its_marker_and_eight_characters_on() {
+    let canary = Canary::new(31, 2);
+    let value = &canary.values()[1];
+    let whole = value.len();
+    let encoders: [(&str, Encoder); 6] = [
+        ("plain", <[u8]>::to_vec),
+        ("base64", |bytes| base64_whole(bytes, false)),
+        ("hex", |bytes| hex_whole(bytes, false)),
+        ("hex", |bytes| hex_whole(bytes, true)),
+        ("url", |bytes| url_all(bytes, true)),
+        ("url", |bytes| url_all(bytes, false)),
+    ];
+    for (form, encode) in encoders {
+        for before in 0..3 {
+            let lead = &b"key: "[..before];
+            for kept in CUT..whole {
+                let cut = encode(&[lead, &value[..kept]].concat());
+                // The characters of base64 that hold a bit of the last byte alone are left off.
+                let mut after = encode(&[lead, value.as_slice()].concat());
+                after.truncate(cut.iter().take_while(|byte| **byte != b'=').count());
+                for text in [cut, after] {
+                    let found = canary.search("a line", &text);
+                    assert!(
+                        found.len() == 1 && found[0].value == 1 && found[0].form == form,
+                        "{kept} bytes as {form} after {before}: {found:?}"
+                    );
+                    let shown = canary.redacted(&text);
+                    assert!(
+                        shown.contains(&format!("<value 1, {form}>")) && shown.len() < 40,
+                        "{kept} bytes as {form} after {before} are put out of sight"
+                    );
+                }
+            }
+        }
+    }
+    let less = &value[..CUT - 1];
+    assert!(canary.search("a line", less).is_empty());
+    let long = canary.search("a line", &value[..CUT])[0].long;
+    assert_eq!(long, CUT, "what stands there of a value that was cut");
 }
 
 #[test]

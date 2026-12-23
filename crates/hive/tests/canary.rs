@@ -37,6 +37,33 @@
 //! and the `query_source` of a request of telemetry, and as a parameter that a route refuses and
 //! quotes back to its own sender, which is the one answer that is not searched.
 //!
+//! Whatever gives an answer out of what Hive keeps is asked at the end, by the two tables that name
+//! it, so that a new one is searched or the suite fails:
+//!
+//! - **Every route that reads** (`ROUTES` of `hive-api`), with the ids of the suite's own runs,
+//!   agents, sessions, items, events and handles, head and body. The live stream is read from the
+//!   first event on, and stays open while one more session puts its value into a call that it asks the
+//!   person for, into the words of a task of its list and into its status line. A route that the
+//!   daemon may not serve yet stands in [`UNSERVED`] with its reason, and is searched as the others
+//!   are once it is served. A list without an item shows nothing of a leak, so each holds one, or
+//!   stands in [`EMPTY`] with its reason. The home names an account for that.
+//! - **Every command of `hive` that reads** (`COMMANDS` of `cli/mod.rs`), its two outputs, and again
+//!   with `--json` where it has that. A look reads, and is run as it is. [`FORMS`] says of each form of
+//!   every other command what it is run with, or why it is not: it writes, starts a daemon, or draws
+//!   on a terminal. A row may stand there before its command does. What the hooks of the sessions
+//!   print is read from the files in which the harness writes how each of its hooks ended.
+//! - **The conversation of every session.** The daemon reads it from the harness's own file, where the
+//!   values stand in plain. Its page, its live stream from the first line on and `hive transcript`
+//!   hold the handle in the place of the value. Where the vault does not open, each says so and gives
+//!   no word of the conversation.
+//!
+//! The daemons and the commands of the suite are given a user's folder of the test ([`shield`]), and
+//! the commands no program of the machine, so that neither reads what the person who runs the suite
+//! has.
+//!
+//! A value that was cut is found as well, from its marker and eight characters on
+//! (`Canary::search`).
+//!
 //! Two shorter tests hold what a daemon leaves behind that ends while it holds a value itself:
 //!
 //! - **A kill while it takes a value.** Hooks of a call whose output is the value come to the
@@ -55,27 +82,41 @@
 //! A dump of the memory of a crashed process is the system's own to make: neither test makes one,
 //! and UTF-16, in which such a dump may hold a text, is not among the forms that the search knows.
 //!
-//! Nothing that Hive keeps holds either value or the token of the grant, in any form that the kit
-//! searches (`Canary::search`): no file of the home, once the daemon is killed and once it stopped
-//! (the store, the log, every event in it, the spool, the import's progress, the vault's own files,
-//! the logs of the home), no answer of the API (every event, the installation, the secrets), no
-//! line of the standard error of either daemon (where a panic would be reported, which is the crash
-//! report of the daemon), no output of a command, and no post of the export. While no daemon runs,
-//! the hooks of the session wait in the spool as the harness gave them (`spool.rs`, The appended
-//! file), so the search at the crash leaves the spool out, and the search after the drain does
-//! not. That window is accepted (decision T191): what the spool keeps, and what its drain sets
-//! aside, is readable by its owner alone on the three systems, which the suite holds by the judge
-//! of the vault (`vault/files.rs`). A hook that the daemon refuses is set aside in the folder of
-//! the unread as the harness gave it, with no end, before any sanitizer reads it: the test that
-//! holds it free of a value waits, ignored, for a later change of B30. The suite also holds that the values reached what it searches: the transcripts of the
-//! harness hold them, the spool held the hooks, the log holds the end of each call, and the
-//! answer of the receiver of telemetry was a success.
+//! So nothing that the suite searches holds either value or the token of the grant, in any form
+//! that the kit searches (`Canary::search`): no file of the home and no name of one, once the
+//! daemon is killed and once it stopped (the store, the log, every event in it, the spool, the
+//! import's progress, the vault's own files, the logs of the home), no file of the user's folder,
+//! no answer of the API to a request that reads, no line of the standard error of either daemon
+//! (where a panic would be reported, which is the crash report of the daemon), no output of a
+//! command or a hook, and no post of the export. While no daemon runs, the hooks of the session
+//! wait in the spool as the harness gave them (`spool.rs`, The appended file), so the search at the
+//! crash leaves the spool out, and the search after the drain does not. That window is accepted
+//! (decision T191): what the spool keeps, and what its drain sets aside, is readable by its owner
+//! alone on the three systems, which the suite holds by the judge of the vault (`vault/files.rs`).
+//! A hook that the daemon refuses is set aside in the folder of the unread as the harness gave it,
+//! with no end, before any sanitizer reads it: the test that holds it free of a value waits,
+//! ignored, for a later change of B30. The suite also holds that the values reached what it
+//! searches: the transcripts of the harness hold them, the spool held the hooks, the log holds the
+//! end of each call, and the answer of the receiver of telemetry was a success.
 //!
 //! No test calls a model or a network, and the values and the token are invented. No assertion
 //! prints a value or a token: a place is named by its file, and a found value by its number and
-//! its form, and the output of a command or a daemon that an assertion shows has every value and
-//! the token put out of sight. The token is searched in every form of the values.
+//! its form, and the output of a command or a daemon and the target of a request that an assertion
+//! shows have every value and the token put out of sight. The token is searched in every form of the
+//! values, whole or cut.
+//!
+//! # What the suite does not hold
+//!
+//! - **A value that the harness gives as a name**, as the folder of a session, a model, a tool or a
+//!   skill: Hive writes it as that name today. Ticket #30 mends it, and each step adds its door here.
+//!   A value that JSON writes with an escape comes with it.
+//! - **What is asked in another way**: a path of the daemon outside `/v1`, the answer to a request
+//!   that writes, but for those that the suite sends itself, and an answer that says what is wrong
+//!   with a request.
+//! - **What a search of bytes does not see**: a text in UTF-16, the rows that the store compresses
+//!   once their run is folded, and the arguments and the environment of a process that Hive starts.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead as _, BufReader, Read as _, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -86,6 +127,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use hive::cli::words::{Command as Form, Kind, Run as Runs, Value as Takes};
+use hive::cli::{COMMANDS, detect, secrets};
 use hive::daemon::ends::FOLDER as ENDS;
 use hive::daemon::home::{HOME_VAR, others_may_write, read_api_file};
 use hive::daemon::hub::HOOK_MOST;
@@ -96,7 +139,9 @@ use hive::daemon::spool::waiting;
 use hive::daemon::taken::TAKEN;
 use hive::vault::By;
 use hive::vault::files::HomeFiles;
-use hive_claude::setup::{Entries, Form, plan};
+use hive_api::contract::resource::Resource;
+use hive_api::contract::routes::{Answer, Method, ROUTES};
+use hive_claude::setup::{Entries, Form as Written, plan};
 use hive_core::handle::Handle;
 use hive_core::id::{AgentId, ProjectId, RunId, SessionId};
 use hive_core::time::Timestamp;
@@ -137,6 +182,161 @@ const WITHOUT_GRANT: &str = "019af463-8f9b-7005-8203-0a0b0c0d0e02";
 /// The harness's id of a session that runs after the telemetry is posted, with no value.
 const AFTER_TELEMETRY: &str = "019af463-8f9b-7005-8203-0a0b0c0d0e03";
 
+/// The harness's id of the session that asks the person for a call that holds a value.
+const ASKS: &str = "019af463-8f9b-7005-8203-0a0b0c0d0e04";
+
+/// What the call of [`ASKS`] writes, as its case gives it.
+const CASE_NOTE: &str = "A note on the orders.";
+
+/// The routes that read and that the daemon may not serve yet, by their ids, each with the reason. One
+/// that it serves is searched as every other route is.
+const UNSERVED: &[(&str, &str)] = &[
+    ("inbox.list", NO_INBOX),
+    ("inbox.rules", NO_INBOX),
+    ("inbox.rules.declared", NO_INBOX),
+    ("inbox.get", NO_INBOX),
+    ("inbox.words", NO_INBOX),
+];
+
+/// Why no item of the inbox is searched. Once the daemon raises one for the call of [`ASKS`], it is
+/// asked for by the routes and by `hive answer`.
+const NO_INBOX: &str = "no daemon of this build raises an item";
+
+/// The routes whose list may hold no item, by their ids, each with the reason. Every other list that
+/// is served holds one, but for those of [`UNSERVED`].
+const EMPTY: &[(&str, &str)] = &[(
+    "findings.list",
+    "the daemon of this build runs no pass of the analyser",
+)];
+
+/// What the suite does with one form of a command of `hive`.
+enum Asks {
+    /// It reads: it is run with each of these lines, in which `{run}` stands for each run of the
+    /// suite in turn, and so on ([`Ids`]).
+    With(&'static [&'static str]),
+    /// It reads what this resource gives: it is run as [`Asks::With`] says once the daemon serves that.
+    Once(Resource, &'static [&'static str]),
+    /// It is not run, for this reason.
+    Left(&'static str),
+}
+
+/// The forms of the commands of `hive` ([`forms`]), and what the suite does with each. A look that needs
+/// no word stands here only where more than its name is run.
+const FORMS: &[(&str, Asks)] = &[
+    ("tree", Asks::With(&["tree {run}", "tree {run} --mermaid"])),
+    ("why", Asks::With(&["why {session}"])),
+    (
+        "cost",
+        Asks::With(&[
+            "cost",
+            "cost --by project,run,agent,session,tier,role,account,node,model,harness,day",
+        ]),
+    ),
+    // With `--follow` it does not end: [`Place::followed`].
+    ("events", Asks::With(&["events --limit 1000"])),
+    ("secrets [list]", Asks::With(&["secrets", "secrets list"])),
+    ("secrets add", Asks::Left(WRITES_THE_VAULT)),
+    ("secrets rotated", Asks::Left(WRITES_THE_VAULT)),
+    ("secrets scope", Asks::Left(WRITES_THE_VAULT)),
+    ("secrets remove", Asks::Left(WRITES_THE_VAULT)),
+    ("secrets check", Asks::With(&["secrets check"])),
+    (
+        "secrets helper",
+        Asks::Left("it gives a session with a grant the value, which the suite holds by itself"),
+    ),
+    ("steer stop", Asks::Left("it stops a session")),
+    ("steer pause", Asks::Left("it interrupts a turn")),
+    ("answer", Asks::Once(Resource::Inbox, &["answer {item}"])),
+    (
+        "transcript",
+        Asks::Left("the suite runs it beside the routes of the conversation"),
+    ),
+    (
+        "daemon",
+        Asks::Left("it is the daemon, whose errors the suite searches"),
+    ),
+    ("daemon start", Asks::Left("it starts a daemon")),
+    ("daemon stop", Asks::Left("it stops the daemon")),
+    ("daemon restart", Asks::Left("it starts a daemon")),
+    ("daemon status", Asks::With(&["daemon status"])),
+    (
+        "daemon install",
+        Asks::Left("it writes the entries of the start at logon"),
+    ),
+    (
+        "daemon uninstall",
+        Asks::Left("it writes the entries of the start at logon"),
+    ),
+    (
+        "tui",
+        Asks::Left("it draws on a terminal what the routes give, which the suite searches"),
+    ),
+    ("open", Asks::With(&["open --print"])),
+    (
+        "router report",
+        Asks::With(&[
+            "router report",
+            "router report --by rule",
+            "router report --by role",
+            "router report --by project",
+            "router report --by session",
+        ]),
+    ),
+    ("detect <run>", Asks::With(&["detect {run} --all"])),
+    ("detect rate", Asks::Left("it writes a rating")),
+    ("detect ratings", Asks::With(&["detect ratings"])),
+    ("rules", Asks::With(&["rules"])),
+    ("check", Asks::With(&["check"])),
+    ("db check", Asks::With(&["db check"])),
+    (
+        "db backup",
+        Asks::Left("it writes a copy of the store, which the suite searches in the home"),
+    ),
+    (
+        "import transcripts",
+        Asks::With(&["import transcripts {projects} --no-wait"]),
+    ),
+    ("import check", Asks::With(&["import check {projects}"])),
+    ("completions bash", Asks::With(&["completions bash"])),
+    ("completions zsh", Asks::With(&["completions zsh"])),
+    ("completions fish", Asks::With(&["completions fish"])),
+    (
+        "completions powershell",
+        Asks::With(&["completions powershell"]),
+    ),
+    (
+        "hook",
+        Asks::Left("the sessions run it, and the suite searches what the harness writes of each"),
+    ),
+    (
+        "statusline",
+        Asks::Left("the suite runs it with a reading of a session that stands"),
+    ),
+    ("setup", Asks::Left(WRITES_THE_SETTINGS)),
+    ("setup claude", Asks::Left(WRITES_THE_SETTINGS)),
+    (
+        "selftest",
+        Asks::Left("it sets up a whole Hive and starts its daemon"),
+    ),
+    (
+        "telemetry headers",
+        Asks::With(&["telemetry headers --port {port}"]),
+    ),
+    ("doctor", Asks::With(&["doctor"])),
+];
+
+/// The accounts of the home of the suite.
+const ACCOUNTS: &str = "[[account]]
+id = \"019af463-8f9b-7001-8203-0a0b0c0d0e01\"
+name = \"shop-subscription\"
+provider = \"anthropic\"
+kind = \"subscription\"
+";
+
+const WRITES_THE_VAULT: &str =
+    "it writes the vault, and the suite searches what the two adds print";
+const WRITES_THE_SETTINGS: &str = "it writes the settings of the person";
+
 /// The command and the output of the call of the case, as the case gives them.
 const CASE_COMMAND: &str = "cargo test";
 const CASE_OUTPUT: &str = "test result: ok";
@@ -171,6 +371,16 @@ fn hive() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_hive"))
 }
 
+/// Gives `command` a user's folder of the test under `root`, and no profile of a harness, so that it
+/// reads nothing that the person who runs the suite has.
+fn shield(command: &mut Command, root: &Path) {
+    let user = root.join("user");
+    command
+        .env("HOME", &user)
+        .env("USERPROFILE", &user)
+        .env_remove("CLAUDE_CONFIG_DIR");
+}
+
 /// The folders of the suite, in one folder of the kit that goes with the test.
 struct Place {
     _made: Home,
@@ -190,12 +400,24 @@ impl Place {
         let home = root.join("home");
         let projects = root.join("projects");
         let work = root.join("work").join("shop");
-        for folder in [&home, &projects, &work] {
+        for folder in [
+            &home,
+            &projects,
+            &work,
+            &root.join("user"),
+            &root.join("no-programs"),
+        ] {
             fs::create_dir_all(folder).unwrap_or_else(|why| panic!("a folder is made: {why}"));
         }
         // No store of the system: every value goes into the encrypted file of the vault.
-        fs::write(home.join("vault.toml"), "system = \"none\"\n")
-            .unwrap_or_else(|why| panic!("vault.toml is written: {why}"));
+        // The account is the item of the list of the accounts.
+        for (file, text) in [
+            (home.join("vault.toml"), "system = \"none\"\n"),
+            (home.join("accounts.toml"), ACCOUNTS),
+        ] {
+            fs::write(&file, text)
+                .unwrap_or_else(|why| panic!("{} is written: {why}", file.display()));
+        }
         Self {
             _made: made,
             root,
@@ -205,15 +427,17 @@ impl Place {
         }
     }
 
+    /// The folder of the configuration of the harness for the session `id`.
+    fn profile(&self, id: &str) -> PathBuf {
+        self.root.join(format!("profile-{id}"))
+    }
+
     /// `hive <words>` in the home of the place, with `input` on its standard input and the
     /// variables of `env` beside those of the test, but no token of a grant unless `env` names
     /// one.
     fn run(&self, words: &[&str], input: &[u8], env: &[(&str, &str)]) -> Output {
-        let mut command = Command::new(hive());
+        let mut command = self.command(words);
         command
-            .args(words)
-            .env(HOME_VAR, &self.home)
-            .env_remove(GRANT_VAR)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -230,6 +454,55 @@ impl Place {
         child
             .wait_with_output()
             .unwrap_or_else(|why| panic!("the binary ends: {why}"))
+    }
+
+    /// `hive <words>` in the home of the place and in its workspace, shielded ([`shield`]), with no
+    /// program of the machine on its path and no token of a grant.
+    fn command(&self, words: &[&str]) -> Command {
+        let mut command = Command::new(hive());
+        shield(&mut command, &self.root);
+        command
+            .args(words)
+            .current_dir(&self.work)
+            .env("PATH", self.root.join("no-programs"))
+            .env(HOME_VAR, &self.home)
+            .env_remove(GRANT_VAR);
+        command
+    }
+
+    /// The two outputs of `hive <words>`, a command that goes on until it is stopped, once its
+    /// standard output holds `lines` lines: the test then ends the one process that it started.
+    fn followed(&self, words: &[&str], lines: usize) -> (Vec<u8>, Vec<u8>) {
+        let [output, errors] = ["followed.out", "followed.err"].map(|name| self.root.join(name));
+        let file = |path: &Path| {
+            File::create(path).unwrap_or_else(|why| panic!("{}: {why}", path.display()))
+        };
+        let mut child = self
+            .command(words)
+            .stdin(Stdio::null())
+            .stdout(file(&output))
+            .stderr(file(&errors))
+            .spawn()
+            .unwrap_or_else(|why| panic!("the binary runs: {why}"));
+        let read = |path: &Path| fs::read(path).unwrap_or_default();
+        let deadline = Deadline::after(WAIT);
+        let (printed, came) = loop {
+            let printed = read(&output);
+            let came = printed.iter().filter(|byte| **byte == b'\n').count();
+            let goes_on = matches!(child.try_wait(), Ok(None));
+            if came >= lines || !goes_on || deadline.passed() {
+                break (printed, came);
+            }
+            pause(TICK);
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            came >= lines,
+            "hive {words:?} printed {came} of {lines} lines within {WAIT:?}; its standard error:\n{}",
+            shown(&read(&errors))
+        );
+        (printed, read(&errors))
     }
 }
 
@@ -257,6 +530,7 @@ impl Running {
     fn served(mut daemon: Command, place: &Place, name: &str, before: Option<&str>) -> Self {
         let errors = place.root.join(name);
         let err = File::create(&errors).unwrap_or_else(|why| panic!("{name} is made: {why}"));
+        shield(&mut daemon, &place.root);
         let child = daemon
             .env(HOME_VAR, &place.home)
             .env_remove(GRANT_VAR)
@@ -342,13 +616,14 @@ impl Drop for Running {
     }
 }
 
-/// The status and the body of the answer of the daemon of `home` to a request with the token of
-/// its `api.json`.
-fn ask(home: &Path, method: &str, target: &str, body: &[u8]) -> (u16, Vec<u8>) {
+/// The connection on which the daemon of `home` was sent a request with the token of its
+/// `api.json`.
+fn sent(home: &Path, method: &str, target: &str, body: &[u8]) -> TcpStream {
     let api = read_api_file(home).unwrap_or_else(|why| panic!("api.json reads: {why}"));
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, api.port));
+    let named = shown(target.as_bytes());
     let mut stream = TcpStream::connect_timeout(&address, WAIT)
-        .unwrap_or_else(|why| panic!("{method} {target}: no connection: {why}"));
+        .unwrap_or_else(|why| panic!("{method} {named}: no connection: {why}"));
     stream
         .set_read_timeout(Some(WAIT))
         .and_then(|()| stream.set_write_timeout(Some(WAIT)))
@@ -361,21 +636,228 @@ fn ask(home: &Path, method: &str, target: &str, body: &[u8]) -> (u16, Vec<u8>) {
     stream
         .write_all(head.as_bytes())
         .and_then(|()| stream.write_all(body))
-        .unwrap_or_else(|why| panic!("{method} {target}: not sent: {why}"));
+        .unwrap_or_else(|why| panic!("{method} {named}: not sent: {why}"));
+    stream
+}
+
+/// The answer of the daemon to one request.
+struct Answered {
+    status: u16,
+    /// The status line and the headers.
+    head: Vec<u8>,
+    body: Vec<u8>,
+}
+
+/// The status and the body of the answer of the daemon of `home` to a request ([`answer`]).
+fn ask(home: &Path, method: &str, target: &str, body: &[u8]) -> (u16, Vec<u8>) {
+    let Answered { status, body, .. } = answer(home, method, target, body);
+    (status, body)
+}
+
+/// The answer of the daemon of `home` to a request ([`sent`]).
+fn answer(home: &Path, method: &str, target: &str, body: &[u8]) -> Answered {
+    let mut stream = sent(home, method, target, body);
+    let named = shown(target.as_bytes());
     let mut answer = Vec::new();
     stream
         .read_to_end(&mut answer)
-        .unwrap_or_else(|why| panic!("{method} {target}: no whole answer: {why}"));
+        .unwrap_or_else(|why| panic!("{method} {named}: no whole answer: {why}"));
     let split = answer
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
-        .unwrap_or_else(|| panic!("{method} {target}: no head"));
-    let status = String::from_utf8_lossy(&answer[..split])
+        .unwrap_or_else(|| panic!("{method} {named}: no head"));
+    let body = answer.split_off(split + 4);
+    Answered {
+        status: status(&answer),
+        head: answer,
+        body,
+    }
+}
+
+/// The status of the head of an answer.
+fn status(head: &[u8]) -> u16 {
+    String::from_utf8_lossy(head)
         .split(' ')
         .nth(1)
         .and_then(|code| code.parse().ok())
-        .unwrap_or_else(|| panic!("{method} {target}: no status"));
-    (status, answer[split + 4..].to_vec())
+        .expect("the head of an answer names a status")
+}
+
+/// A live stream of the daemon, read as it comes.
+struct Live {
+    target: String,
+    reader: BufReader<TcpStream>,
+    status: u16,
+    head: Vec<u8>,
+    /// What came of its body, without the sizes of its chunks, so that no value is cut by one.
+    came: Vec<u8>,
+    /// How much of it came before the test last waited for a word.
+    waited: usize,
+}
+
+impl Live {
+    /// Opens the stream `target` of the daemon of `home`, and reads the head of its answer.
+    fn open(home: &Path, target: &str) -> Self {
+        let mut reader = BufReader::new(sent(home, "GET", target, b""));
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let read = reader
+                .read_until(b'\n', &mut head)
+                .unwrap_or_else(|why| panic!("GET {target}: no head: {why}"));
+            assert!(read > 0, "GET {target}: the connection ended in its head");
+        }
+        Self {
+            target: target.to_owned(),
+            reader,
+            status: status(&head),
+            head,
+            came: Vec::new(),
+            waited: 0,
+        }
+    }
+
+    /// Reads on, within [`WAIT`], until what came since the word waited for before holds `word`.
+    fn until(&mut self, word: &str) {
+        let target = &self.target;
+        let head = String::from_utf8_lossy(&self.head).to_ascii_lowercase();
+        assert!(
+            self.status == 200 && head.contains("transfer-encoding: chunked"),
+            "GET {target} is a stream in chunks: {}",
+            self.status
+        );
+        let deadline = Deadline::after(WAIT);
+        while !contains(&self.came[self.waited..], word.as_bytes()) {
+            assert!(
+                !deadline.passed(),
+                "GET {target} gives {word} within {WAIT:?}"
+            );
+            let mut size = String::new();
+            self.reader
+                .read_line(&mut size)
+                .unwrap_or_else(|why| panic!("GET {target}: no chunk before {word}: {why}"));
+            let size = usize::from_str_radix(size.trim(), 16)
+                .unwrap_or_else(|why| panic!("GET {target}: the size of a chunk: {why}"));
+            assert!(size > 0, "GET {target} ended before {word}");
+            let mut chunk = vec![0; size + 2];
+            self.reader
+                .read_exact(&mut chunk)
+                .unwrap_or_else(|why| panic!("GET {target}: half a chunk: {why}"));
+            self.came.extend_from_slice(&chunk[..size]);
+        }
+        self.waited = self.came.len();
+    }
+}
+
+/// What the routes and the commands that read are asked for: the ids of the suite's own runs, agents
+/// and so on, by the names that stand in braces in a path and in [`FORMS`].
+struct Ids {
+    /// The resources that the daemon serves, as it says itself.
+    serves: BTreeSet<Resource>,
+    of: BTreeMap<&'static str, BTreeSet<String>>,
+}
+
+impl Ids {
+    /// The ids that stand in the events `logged`, and the handles, the folder of the transcripts and
+    /// the port of the suite. The use of the grant names a run, an agent and a session that the test
+    /// made up for it ([`use_of`]), and of those the daemon knows nothing more.
+    fn of(place: &Place, logged: &[Value]) -> Self {
+        let named = |name: &str| -> BTreeSet<String> {
+            logged
+                .iter()
+                .filter(|event| name == "id" || event["kind"] != "secret.used")
+                .filter_map(|event| event[name].as_str().map(str::to_owned))
+                .collect()
+        };
+        let api = read_api_file(&place.home).unwrap_or_else(|why| panic!("api.json: {why}"));
+        let told = |target: &str| -> Value {
+            let (status, body) = ask(&place.home, "GET", target, b"");
+            assert_eq!(status, 200, "GET {target}");
+            serde_json::from_slice(&body).expect("an answer of JSON")
+        };
+        let serves: BTreeSet<Resource> =
+            serde_json::from_value(told("/v1/installation")["serves"].clone())
+                .expect("the resources of the installation");
+        let items = if serves.contains(&Resource::Inbox) {
+            let inbox = told("/v1/inbox?limit=1000");
+            let items = inbox["items"].as_array().expect("the items of the inbox");
+            let id = |item: &Value| item["item"].as_str().map(str::to_owned);
+            items.iter().filter_map(id).collect()
+        } else {
+            BTreeSet::new()
+        };
+        let of = BTreeMap::from([
+            ("run", named("run")),
+            ("agent", named("agent")),
+            ("session", named("session")),
+            ("event", named("id")),
+            ("item", items),
+            ("handle", [GRANTED, PASTED].map(segment).into()),
+            ("projects", [place.projects.display().to_string()].into()),
+            ("port", [api.port.to_string()].into()),
+        ]);
+        Self { serves, of }
+    }
+
+    /// Every value of `name`, of which the suite has one at least.
+    fn named(&self, name: &str) -> &BTreeSet<String> {
+        self.of
+            .get(name)
+            .filter(|values| !values.is_empty())
+            .unwrap_or_else(|| panic!("the suite has a value for {{{name}}}"))
+    }
+
+    /// `line`, whose parts `between` stands between, once for each value of the names in braces.
+    fn filled(&self, line: &str, between: char) -> Vec<Vec<String>> {
+        line.split(between).fold(vec![Vec::new()], |lines, part| {
+            let values: BTreeSet<String> = part
+                .strip_prefix('{')
+                .and_then(|part| part.strip_suffix('}'))
+                .map_or_else(|| [part.to_owned()].into(), |name| self.named(name).clone());
+            lines
+                .iter()
+                .flat_map(|line| {
+                    values
+                        .iter()
+                        .map(move |value| [line.as_slice(), std::slice::from_ref(value)].concat())
+                })
+                .collect()
+        })
+    }
+}
+
+/// Every form in which a command of `commands` is run, by its words after `before`, with its row of the
+/// table. A command that takes one of a few words first has a form for each, and one that reads its
+/// own words has those of its usage.
+fn forms(commands: &'static [Form], before: &str) -> Vec<(String, &'static Form)> {
+    let mut found = Vec::new();
+    for command in commands {
+        let name = format!("{before}{}", command.name);
+        let usage = match name.as_str() {
+            "detect" => Some(detect::USAGE),
+            "secrets" => Some(secrets::words::USAGE),
+            _ => None,
+        };
+        let first = command.words.iter().find(|word| word.name.starts_with('<'));
+        if let Some(usage) = usage {
+            let start = format!("hive {name} ");
+            found.extend(
+                usage
+                    .split(&start)
+                    .skip(1)
+                    .filter_map(|form| form.split_whitespace().next())
+                    .map(|word| (format!("{name} {word}"), command)),
+            );
+        } else if let Some((first, Takes::OneOf(words))) = first.map(|first| (first, first.value)) {
+            if !first.required {
+                found.push((name.clone(), command));
+            }
+            found.extend(words.iter().map(|word| (format!("{name} {word}"), command)));
+        } else if !matches!(command.run, Runs::Group) {
+            found.push((name.clone(), command));
+        }
+        found.extend(forms(command.subcommands, &format!("{name} ")));
+    }
+    found
 }
 
 /// Where the hooks of a test reach the daemon of a home.
@@ -607,11 +1089,243 @@ impl Search<'_> {
         self.searched += 1;
         let found = self.canary.search(place, bytes);
         assert!(found.is_empty(), "a planted value was found: {found:?}");
-        for (form, encoded) in forms_of(self.token.as_bytes()) {
+        for (form, encoded) in forms_of(beginning(&self.token)) {
             assert!(
                 !contains(bytes, &encoded),
                 "the token of the grant was found in {place}, {form}"
             );
+        }
+    }
+
+    /// Asks the daemon of `home` every route that reads, with each of `ids`, and looks through each
+    /// answer, but for the conversation of a session ([`Search::conversations`]). A route that is not
+    /// served stands in [`UNSERVED`], and one whose list holds nothing to search in [`EMPTY`]. It
+    /// gives what does not hold, a line for each.
+    fn routes(&mut self, home: &Path, ids: &Ids) -> Vec<String> {
+        let mut wrong = Vec::new();
+        let reads = ROUTES
+            .iter()
+            .filter(|route| route.method == Method::Get && route.resource != Resource::Transcripts);
+        for route in reads {
+            let of_the_route = format!("GET {}", route.path);
+            let stands_in = |table: &[(&str, &str)]| {
+                table
+                    .iter()
+                    .any(|(id, why)| *id == route.id && !why.is_empty())
+            };
+            let coming = stands_in(UNSERVED);
+            let (paths, status) = if coming && !ids.serves.contains(&route.resource) {
+                (vec![route.example_path()], 501)
+            } else {
+                let paths = ids.filled(route.path, '/');
+                (paths.iter().map(|parts| parts.join("/")).collect(), 200)
+            };
+            for mut target in paths {
+                if route.query.params.iter().any(|param| param.name == "limit") {
+                    target.push_str("?limit=200");
+                }
+                // The live stream of the events is read while they come, before this.
+                let answered = if matches!(route.answer, Answer::Stream(_)) {
+                    let live = Live::open(home, &target);
+                    Answered {
+                        status: live.status,
+                        head: live.head,
+                        body: live.came,
+                    }
+                } else {
+                    answer(home, "GET", &target, b"")
+                };
+                self.bytes(&format!("the head of {of_the_route}"), &answered.head);
+                self.bytes(&of_the_route, &answered.body);
+                if answered.status != status {
+                    wrong.push(format!(
+                        "GET {target} answers {} and not {status}",
+                        answered.status
+                    ));
+                }
+                let page: Value = serde_json::from_slice(&answered.body).unwrap_or_default();
+                if !page["next"].is_null() && route.id != "events.list" {
+                    wrong.push(format!("{of_the_route} has a further page, not searched"));
+                }
+                let nothing = |list: &str| page[list].as_array().is_some_and(Vec::is_empty);
+                if (nothing("items") || nothing("rows")) && !coming && !stands_in(EMPTY) {
+                    wrong.push(format!(
+                        "{of_the_route} gives a list without an item, which shows nothing"
+                    ));
+                }
+            }
+        }
+        wrong
+    }
+
+    /// Runs every command of `hive` that reads in `place`, with each of `ids`, and looks through its
+    /// two outputs, as [`FORMS`] says. It gives what does not hold, a line for each.
+    fn commands(&mut self, place: &Place, ids: &Ids) -> Vec<String> {
+        let mut wrong = Vec::new();
+        for (form, command) in forms(COMMANDS, "") {
+            let json = command.all_words().any(|word| word.name == "--json");
+            let itself = [form.as_str()];
+            let needs = command.words.iter().any(|word| word.required);
+            let lines: &[&str] = match FORMS.iter().find(|(name, _)| *name == form) {
+                Some((_, Asks::With(lines))) => lines,
+                Some((_, Asks::Once(resource, lines))) if ids.serves.contains(resource) => lines,
+                Some((_, Asks::Once(..))) => continue,
+                Some((_, Asks::Left(why))) if !why.is_empty() => continue,
+                None if command.kind == Kind::Look && !needs => &itself,
+                _ => {
+                    wrong.push(format!(
+                        "hive {form} is new: FORMS says how the suite runs it, or why it does not"
+                    ));
+                    continue;
+                }
+            };
+            for line in lines.iter().flat_map(|line| ids.filled(line, ' ')) {
+                let words: Vec<&str> = line.iter().map(String::as_str).collect();
+                let clashes = command.clashes.iter().any(|(one, other)| {
+                    (*one == "--json" && words.contains(other))
+                        || (*other == "--json" && words.contains(one))
+                });
+                let as_json = [words.as_slice(), &["--json"]].concat();
+                let as_json = (json && !clashes).then_some(as_json);
+                for words in [Some(words), as_json].into_iter().flatten() {
+                    let ran = place.run(&words, b"", &[]);
+                    self.bytes(&format!("the output of hive {form}"), &ran.stdout);
+                    self.bytes(&format!("the errors of hive {form}"), &ran.stderr);
+                    // The doctor ends with 1 where a check fails, as here, where nothing is set up.
+                    let code = ran.status.code();
+                    let ended = code == Some(0) || (form == "doctor" && code == Some(1));
+                    if !ended || ran.stdout.is_empty() {
+                        wrong.push(format!(
+                            "hive {} ends with {code:?} and prints {} bytes: {}",
+                            words.join(" "),
+                            ran.stdout.len(),
+                            shown(&ran.stderr)
+                        ));
+                    }
+                }
+            }
+        }
+        wrong
+    }
+
+    /// Reads the conversation of each session of `ids` as a page, as a live stream and with
+    /// `hive transcript`, with the vault of `place` open and then with one that does not open, and looks
+    /// through each answer. `masked` is what the open vault leaves of the line that holds a value.
+    fn conversations(&mut self, place: &Place, ids: &Ids, masked: &str) {
+        let home = place.home.as_path();
+        let mut asked = |target: &str| -> Value {
+            let answered = answer(home, "GET", target, b"");
+            self.bytes("the head of a page of a conversation", &answered.head);
+            self.bytes("a page of a conversation", &answered.body);
+            assert_eq!(answered.status, 200, "GET {target}");
+            serde_json::from_slice(&answered.body).expect("an answer of JSON")
+        };
+        let mut streams = Vec::new();
+        let mut from_the_first = Vec::new();
+        let mut printed = Vec::new();
+        let mut pages = 0;
+        for session in ids.named("session") {
+            let target = format!("/v1/transcripts/{session}");
+            let deadline = Deadline::after(WAIT);
+            let whole = loop {
+                let whole = asked(&format!("{target}?limit=200"));
+                if whole["unread"].is_null() {
+                    break whole;
+                }
+                assert!(
+                    !deadline.passed(),
+                    "the conversation of {session} is found within {WAIT:?}"
+                );
+                pause(TICK);
+            };
+            pages += usize::from(contains(whole.to_string().as_bytes(), masked.as_bytes()));
+            // The stream goes on after a cursor: that of the end of the page of the first line.
+            let mut first = asked(&format!("{target}?limit=1"));
+            while let Some(older) = first["older"].as_str() {
+                first = asked(&format!("{target}?limit=1&before={older}"));
+            }
+            let from = first["newer"].as_str().expect("the end of the first page");
+            let stream = format!("{target}/live?after={from}");
+            streams.push(Live::open(home, &stream));
+            from_the_first.push((session, stream));
+            let items = whole["items"].as_array().map_or(0, Vec::len);
+            for more in [&[][..], &["--json"]] {
+                let words = [
+                    &["transcript", session.as_str(), "--limit", "200"][..],
+                    more,
+                ]
+                .concat();
+                let ran = place.run(&words, b"", &[]);
+                assert!(
+                    ran.status.success(),
+                    "hive transcript: {}",
+                    shown(&ran.stderr)
+                );
+                printed.extend([ran.stdout, ran.stderr]);
+                let words = [words.as_slice(), &["--follow"]].concat();
+                let (output, errors) = place.followed(&words, items);
+                printed.extend([output, errors]);
+            }
+        }
+        for live in &mut streams {
+            live.until("event: transcript_caught_up");
+        }
+        let gives = |bytes: &Vec<u8>| contains(bytes, masked.as_bytes());
+        assert!(
+            pages > 0 && streams.iter().any(|live| gives(&live.came)) && printed.iter().any(gives),
+            "a page, a stream and the command give the line of the value with its handle"
+        );
+
+        // The settings of the vault do not read, so the vault does not open.
+        let settings = home.join("vault.toml");
+        let before = fs::read(&settings).unwrap_or_else(|why| panic!("vault.toml reads: {why}"));
+        let set = |bytes: &[u8]| {
+            fs::write(&settings, bytes)
+                .unwrap_or_else(|why| panic!("vault.toml is written: {why}"));
+        };
+        set(b"this is no setting\n");
+        for (session, stream) in from_the_first {
+            let target = format!("/v1/transcripts/{session}");
+            let closed = asked(&format!("{target}?limit=200"));
+            assert_eq!(closed["unread"]["why"], "unmasked", "GET {target}");
+            assert_eq!(closed["items"], json!([]), "GET {target}");
+            let mut live = Live::open(home, &stream);
+            live.until("event: transcript_unread");
+            assert!(
+                !contains(&live.came, b"event: transcript_appended"),
+                "GET {target}/live gives no line"
+            );
+            streams.push(live);
+            let ran = place.run(&["transcript", session.as_str()], b"", &[]);
+            assert!(
+                !ran.status.success(),
+                "hive transcript gives no conversation"
+            );
+            printed.extend([ran.stdout, ran.stderr]);
+        }
+        set(&before);
+        for live in &streams {
+            self.bytes("the head of the stream of a conversation", &live.head);
+            self.bytes("the stream of a conversation", &live.came);
+        }
+        for bytes in &printed {
+            self.bytes("an output of hive transcript", bytes);
+        }
+    }
+
+    /// Looks through what the harness wrote of the sessions `ids`: how each hook ended, with what it
+    /// printed.
+    fn harness(&mut self, place: &Place, ids: &[&str]) {
+        for id in ids {
+            let profile = place.profile(id);
+            let written = debug_file(&profile, id);
+            let hooks =
+                fs::read(&written).unwrap_or_else(|why| panic!("{}: {why}", written.display()));
+            assert!(
+                contains(&hooks, b"finished with status 0; stdout: "),
+                "the harness wrote what the hooks of {id} printed"
+            );
+            self.tree(&profile, &[]);
         }
     }
 
@@ -640,9 +1354,16 @@ impl Search<'_> {
         }
     }
 
-    /// Looks for every value in every form, and for the token, in every file under `root` but
-    /// those of `allowed`.
+    /// Looks for every value in every form, and for the token, in the name and the bytes of every
+    /// file under `root` but those of `allowed`, and in the names of its folders.
     fn tree(&mut self, root: &Path, allowed: &[PathBuf]) {
+        // The names come first: what is found in a file is told by the name of the file.
+        for path in folders(root).into_iter().chain(files(root)) {
+            if !allowed.iter().any(|allowed| path.starts_with(allowed)) {
+                let name = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
+                self.bytes("the name of a file or a folder", name.as_bytes());
+            }
+        }
         let found = self
             .canary
             .search_tree(root, allowed)
@@ -654,7 +1375,7 @@ impl Search<'_> {
             }
             self.searched += 1;
             let bytes = fs::read(&file).unwrap_or_else(|why| panic!("{}: {why}", file.display()));
-            for (form, encoded) in forms_of(self.token.as_bytes()) {
+            for (form, encoded) in forms_of(beginning(&self.token)) {
                 assert!(
                     !contains(&bytes, &encoded),
                     "the token of the grant was found in {}, {form}",
@@ -665,6 +1386,12 @@ impl Search<'_> {
     }
 }
 
+/// As much of the beginning of a token as tells it from every other text, so that one that was cut is
+/// found: each form of it begins the same form of the whole token.
+fn beginning(token: &str) -> &[u8] {
+    &token.as_bytes()[..token.len().min(16)]
+}
+
 /// The token of the grant of the suite, once it is made, for [`shown`].
 static TOKEN: OnceLock<String> = OnceLock::new();
 
@@ -673,11 +1400,13 @@ static TOKEN: OnceLock<String> = OnceLock::new();
 fn shown(bytes: &[u8]) -> String {
     let mut text = Canary::new(191, 1).redacted(Canary::new(180, 2).redacted(bytes).as_bytes());
     if let Some(token) = TOKEN.get() {
-        for (form, encoded) in forms_of(token.as_bytes()) {
-            text = text.replace(
-                String::from_utf8_lossy(&encoded).as_ref(),
-                &format!("<the token, {form}>"),
-            );
+        for part in [token.as_bytes(), beginning(token)] {
+            for (form, encoded) in forms_of(part) {
+                text = text.replace(
+                    String::from_utf8_lossy(&encoded).as_ref(),
+                    &format!("<the token, {form}>"),
+                );
+            }
         }
     }
     text
@@ -825,9 +1554,14 @@ fn request(stream: &TcpStream) -> Option<Vec<u8>> {
     Some(whole)
 }
 
-/// A session of the fake harness: the case `allowed-by-hook` of Claude Code, its hooks those that
-/// setup writes for the home, its environment `env`, its transcript under the folder that the
-/// importer follows.
+/// The file in which the harness writes how each hook of the session `id` ended.
+fn debug_file(profile: &Path, id: &str) -> PathBuf {
+    profile.join("debug").join(format!("{id}.txt"))
+}
+
+/// A session of the fake harness: a case of Claude Code, `allowed-by-hook` but for [`ASKS`], its
+/// hooks those that setup writes for the home, its environment `env`, its transcript under the
+/// folder that the importer follows.
 struct Session {
     beats: Vec<Beat>,
     hooks: Hooks,
@@ -837,13 +1571,18 @@ struct Session {
 
 impl Session {
     fn new(place: &Place, id: &str, env: &[(&str, &str)]) -> Self {
-        let config = place.root.join(format!("profile-{id}"));
+        Self::of(place, id, Case::AllowedByHook, env)
+    }
+
+    /// A session that plays `case`.
+    fn of(place: &Place, id: &str, case: Case, env: &[(&str, &str)]) -> Self {
+        let config = place.profile(id);
         fs::create_dir_all(&config).unwrap_or_else(|why| panic!("the profile is made: {why}"));
         let entries = Entries {
             binary: hive().display().to_string(),
             status_line: format!("{} statusline --profile canary", hive().display()),
             home: Some(place.home.display().to_string()),
-            form: Form::Command,
+            form: Written::Command,
         };
         let planned =
             plan(None, &entries).unwrap_or_else(|why| panic!("setup plans the hooks: {why:?}"));
@@ -851,7 +1590,7 @@ impl Session {
             .unwrap_or_else(|why| panic!("settings.json is written: {why}"));
         let mut settings =
             Settings::of(&config).unwrap_or_else(|why| panic!("the settings read: {why}"));
-        // The status line is no door of this suite: it runs no part of the case.
+        // No case of the suite updates its status line: the suite runs that command itself.
         settings.status_line = None;
         // The harness ends a hook of `SessionEnd` that names no time of its own after 1.5 seconds,
         // and a shim that starts later on a loaded runner would then leave the session without its
@@ -871,11 +1610,11 @@ impl Session {
         let cwd = place.work.display().to_string();
         let mut run = Run::at(id, Start::New, false, &cwd, &config.display().to_string());
         run.transcript = transcript_in(&place.projects, &run.cwd, id);
-        let log = Log::at(config.join("debug").join(format!("{id}.txt")));
+        let log = Log::at(debug_file(&config, id));
         let transcripts = Transcripts::new(log.clone(), true, &run);
         let hooks = Hooks::new(settings, &run.cwd, run.headless, log);
         Self {
-            beats: Case::AllowedByHook.beats(&run),
+            beats: case.beats(&run),
             hooks,
             transcripts,
             transcript: PathBuf::from(&run.transcript),
@@ -899,6 +1638,27 @@ impl Session {
             }
         }
         assert!(planted > 0, "the case holds `{from}`");
+    }
+
+    /// Fires the hook after a call of `TaskCreate`, which put a task of these words into the list of
+    /// the session, in the turn that runs.
+    fn keeps_a_task(&mut self, words: &str) {
+        let after = self.before("PostToolUse");
+        let mut fired = self.beats[after]
+            .fired()
+            .iter()
+            .find(|fired| fired.point == "PostToolUse")
+            .expect("the point of the beat")
+            .clone();
+        let task = json!({ "subject": words, "description": words });
+        let mut input: Value = serde_json::from_str(&fired.input).expect("an input of JSON");
+        input["tool_name"] = json!("TaskCreate");
+        input["tool_use_id"] = json!("toolu_canary_task");
+        input["tool_response"] = json!({ "task": { "id": "1", "subject": words } });
+        input["tool_input"] = task;
+        fired.matched = Some("TaskCreate".to_owned());
+        fired.input = input.to_string();
+        self.hooks.fire(&fired);
     }
 
     /// Whether a beat still to come holds the point `point`.
@@ -996,6 +1756,43 @@ fn telemetry(session: &str, prompt: &str, unknown: &str) -> String {
         ]),
     ] }] }] })
     .to_string()
+}
+
+/// The runs of the status line of the session `id`, whose reading holds `words` where the person
+/// names the session and a style. The command waits a moment for the daemon and no longer, and a
+/// reading that the daemon did not take is gone, so it runs until the log holds one, as the harness
+/// runs it at each update.
+fn reading(place: &Place, id: &str, words: &str) -> Vec<Output> {
+    let input = json!({
+        "session_id": id,
+        "session_name": words,
+        "cwd": place.work.display().to_string(),
+        "version": "2.1.347",
+        "output_style": { "name": words },
+        "model": { "id": "an-invented-model", "display_name": words },
+        "cost": { "total_cost_usd": 0.25 },
+    })
+    .to_string();
+    let deadline = Deadline::after(WAIT);
+    let mut runs = Vec::new();
+    while count(&events(&place.home).0, "session.status_read") == 0 {
+        assert!(
+            !deadline.passed(),
+            "the daemon takes a reading of the status line within {WAIT:?}"
+        );
+        let ran = place.run(
+            &["statusline", "--profile", "canary"],
+            input.as_bytes(),
+            &[],
+        );
+        assert!(
+            ran.status.success(),
+            "the status line never fails the harness"
+        );
+        runs.push(ran);
+        pause(TICK);
+    }
+    runs
 }
 
 /// The text of a value, which a canary value always is.
@@ -1215,6 +2012,37 @@ fn no_planted_value_reaches_what_hive_keeps_also_after_a_forced_crash() {
     drop(after_telemetry.end());
     until_logged(&place.home, "session.ended", 3);
 
+    // The live stream gives what the log holds after its first event, and then each event as it
+    // comes: those of a session that asks the person for a call which writes the value.
+    let (status, first_event) = ask(&place.home, "GET", "/v1/events?limit=1", b"");
+    assert_eq!(status, 200, "the first event of the log");
+    let first_event: Value = serde_json::from_slice(&first_event).expect("a page of one event");
+    let from = first_event["items"][0]["cursor"]
+        .as_str()
+        .expect("the cursor of the first event")
+        .to_owned();
+    let mut live = Live::open(&place.home, &format!("/v1/events/live?after={from}"));
+    live.until("event: caught_up");
+    assert!(
+        contains(&live.came, b"session.ended"),
+        "the stream gives what the log held"
+    );
+    let mut asks = Session::of(&place, ASKS, Case::Allowed, &[]);
+    asks.plant(CASE_NOTE, &format!("The key is {line}."));
+    let answered = asks.before("PostToolUse");
+    asks.play(answered);
+    live.until("permission.requested");
+    asks.keeps_a_task(&format!("Try {line}"));
+    live.until("task.created");
+    for ran in reading(&place, ASKS, &line) {
+        said.push(("the output of the status line".to_owned(), ran.stdout));
+        said.push(("the errors of the status line".to_owned(), ran.stderr));
+    }
+    live.until("session.status_read");
+    search.bytes("the head of the live stream", &live.head);
+    search.bytes("the live stream", &live.came);
+    drop(live);
+
     let (logged, pages) = events(&place.home);
     assert_eq!(count(&logged, "secret.stored"), 2, "two values stored");
     assert_eq!(count(&logged, "secret.used"), 1, "one use, by the grant");
@@ -1223,28 +2051,25 @@ fn no_planted_value_reaches_what_hive_keeps_also_after_a_forced_crash() {
         "the import read the transcripts"
     );
     said.push(("every event of the log".to_owned(), pages));
-    let (status, installation) = ask(&place.home, "GET", "/v1/installation", b"");
-    assert_eq!(status, 200);
-    let serves: Value = serde_json::from_slice(&installation).expect("the installation");
+    let ids = Ids::of(&place, &logged);
     assert!(
-        serves["serves"]
-            .as_array()
-            .is_some_and(|serves| serves.iter().any(|resource| resource == "secrets")),
+        ids.serves.contains(&Resource::Secrets),
         "GET /v1/installation names secrets"
     );
-    said.push(("the installation".to_owned(), installation));
-    for target in [
-        "/v1/secrets".to_owned(),
-        format!("/v1/secrets/{}", segment(GRANTED)),
-        format!("/v1/secrets/{}", segment(PASTED)),
-    ] {
-        let (status, body) = ask(&place.home, "GET", &target, b"");
-        assert_eq!(status, 200, "GET {target}");
-        said.push((format!("GET {target}"), body));
+    let mut wrong = search.routes(&place.home, &ids);
+    wrong.extend(search.commands(&place, &ids));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    for more in [&[][..], &["--json"]] {
+        let words = [&["events", "--follow", "--after", &from][..], more].concat();
+        let (output, errors) = place.followed(&words, logged.len() - 1);
+        search.bytes("the output of hive events --follow", &output);
+        search.bytes("the errors of hive events --follow", &errors);
     }
-    let listed = place.run(&["secrets"], b"", &[]);
-    assert!(listed.status.success(), "hive secrets lists the handles");
-    said.push(("the list of the handles".to_owned(), listed.stdout));
+    drop(asks.end());
+    // The daemon gives a conversation to no process of a session that runs, and the test is one while
+    // it plays a session.
+    until_logged(&place.home, "session.ended", 4);
+    search.conversations(&place, &ids, &format!("TRACKER_API_KEY={PASTED}"));
 
     // The export sends the runs of the log to the collector.
     let runs: Vec<String> = logged
@@ -1283,6 +2108,8 @@ fn no_planted_value_reaches_what_hive_keeps_also_after_a_forced_crash() {
         search.bytes(place, bytes);
     }
     search.tree(&place.home, &[]);
+    search.tree(&place.root.join("user"), &[]);
+    search.harness(&place, &[WITH_GRANT, WITHOUT_GRANT, AFTER_TELEMETRY, ASKS]);
     owners_alone(&place.home.join("spool"));
     assert!(search.searched > 10, "the suite searched its places");
 }
@@ -1673,6 +2500,25 @@ fn the_search_of_the_suite_names_the_place_of_a_value() {
         search.bytes("a place with the token in hex", &encoded);
     }));
     assert!(failed.is_err(), "the token is found in another form");
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        search.bytes("a line that cut the token", b"an-invented-token-of");
+    }));
+    assert!(failed.is_err(), "a token that was cut is found");
+    let made = Home::new("canary-names").unwrap_or_else(|why| panic!("a folder: {why}"));
+    let named = made.folder().join(text(&canary.values()[0]));
+    fs::write(&named, b"nothing here").unwrap_or_else(|why| panic!("a file: {why}"));
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        search.tree(made.folder(), &[]);
+    }));
+    let words = failed.expect_err("a value in the name of a file is found");
+    let words = words
+        .downcast_ref::<String>()
+        .expect("the words of a panic");
+    assert!(
+        words.contains("the name of a file")
+            && canary.search("the words", words.as_bytes()).is_empty(),
+        "a value in the name of a file is told without it"
+    );
     let shown = canary.redacted(&planted);
     assert!(
         canary.search("the words", shown.as_bytes()).is_empty()
