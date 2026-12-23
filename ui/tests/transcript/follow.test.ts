@@ -341,14 +341,14 @@ test("of too many items the oldest go, and come again with the page before what 
   await streams[0]!.give(caughtUp("9010.a"));
   let last = 9_010;
   while (talk.held.end - talk.held.first <= HELD_MOST) {
-    talk.bounds(null);
+    talk.bounds(true, null);
     await streams[0]!.give(appended(`${last + 30}.a`, last + 1, last + 30, 1));
     last += 30;
   }
   assert.deepEqual([ids()[0], talk.older.value], [8_991, "none"], "nothing goes up to the bound");
-  talk.bounds(talk.held.first + 5);
+  talk.bounds(true, talk.held.first + 5);
   assert.equal(ids()[0], 8_991, "nor what holds the focus, or stands after it");
-  talk.bounds(null);
+  talk.bounds(true, null);
   const left = ids();
   assert.ok(left.length >= HELD_KEPT && left.length < HELD_KEPT + 100, `${left.length} are left`);
   assert.deepEqual([left.at(-1), talk.older.value, talk.passed.value], [last, "some", left.length / 30], "and the records before them are counted no more");
@@ -380,12 +380,97 @@ test("after the oldest items went, the records that are not shown are counted on
   assert.equal(talk.passed.value, 20);
   // What holds the focus is the item 41: the lines from there on stay, and the records before it go.
   const last = await grows(81);
-  talk.bounds(talk.held.numberOf("41.0")!);
+  talk.bounds(true, talk.held.numberOf("41.0")!);
   assert.deepEqual([ids()[0], talk.passed.value], [41, 10], "those among the lines that are left");
   await talk.loadOlder();
   assert.deepEqual([ids()[0], talk.passed.value], [21, 20], "those that came again, once");
-  talk.bounds(talk.held.numberOf("61.0")!);
+  talk.bounds(true, talk.held.numberOf("61.0")!);
   assert.deepEqual([ids()[0], talk.passed.value, ids().at(-1)], [61, 10, last], "the records of the newest page stand after its first item");
+});
+
+/** A conversation of more items than the bound, whose first part is the page of the items 101 to 110. */
+async function tooMany(first: Partial<TranscriptPage> = {}) {
+  const one = running(page(lines(101, 110), { newer: "110.a", older: "100.a", ...first }));
+  await settle();
+  await one.streams[0]!.give(caughtUp("110.a"));
+  for (let last = 110; one.talk.held.end - one.talk.held.first <= HELD_MOST + 100; last += 500) await one.streams[0]!.give(appended(`${last + 500}.a`, last + 1, last + 500));
+  return one;
+}
+
+test("nothing goes while the person reads further up, however much comes, and it goes once they are at the end again", async () => {
+  const { talk, ids } = await tooMany();
+  talk.bounds(false, null);
+  assert.equal(ids()[0], 101);
+  talk.bounds(true, null);
+  assert.ok(ids()[0]! > 101);
+});
+
+test("nothing goes while a page of older lines is on its way, which stands before the first that is held", async () => {
+  const { talk, server, ids } = await tooMany();
+  let answer: (page: TranscriptPage) => void = () => {};
+  server.pages.set("100.a", new Promise<TranscriptPage>((done) => (answer = done)));
+  const loads = talk.loadOlder();
+  talk.bounds(true, null);
+  assert.equal(ids()[0], 101);
+  answer(page(lines(91, 100), { older: "90.a" }));
+  await loads;
+  assert.deepEqual(ids().slice(0, 11), Array.from({ length: 11 }, (_, n) => 91 + n));
+});
+
+test("once the oldest items went, the lines before are there to load, and nothing of them is said to be held back", async () => {
+  const { talk } = await tooMany({ older: null, held_back: { why: "refused", says: "Another account could write them." } });
+  assert.deepEqual([talk.older.value, talk.heldBack.value], ["none", "Another account could write them."]);
+  talk.bounds(true, null);
+  assert.deepEqual([talk.older.value, talk.heldBack.value], ["some", null]);
+});
+
+test("the lines before the newest page are asked for with its own cursor, also once what was loaded before it went", async () => {
+  const { talk, server, asked, ids } = await tooMany();
+  server.pages.set("100.a", page(lines(91, 100), { older: "90.a" }));
+  await talk.loadOlder();
+  talk.bounds(true, talk.held.numberOf("101.0")!);
+  assert.equal(ids()[0], 101);
+  await talk.loadOlder();
+  assert.deepEqual([asked, ids()[0]], [[null, "100.a", "100.a"], 91]);
+});
+
+test("records that come before any item is held are counted with the lines before them, and go with those", async () => {
+  // The page and a frame after it hold records alone, and no line before them can be loaded yet.
+  const { talk, streams, server } = running(page([], { newer: "110.a", older: "100.a", passed: 2 }));
+  server.pages.set("100.a", new Unreached("no answer"));
+  await settle();
+  await streams[0]!.give(caughtUp("110.a"), { kind: "appended", data: { cursor: "113.a", items: [], passed: 3 } });
+  for (let last = 113; talk.held.end - talk.held.first <= HELD_MOST; last += 500) await streams[0]!.give(appended(`${last + 500}.a`, last + 1, last + 500));
+  const first = talk.held.first;
+  server.pages.set("100.a", page(lines(91, 100), { older: "90.a" }));
+  server.pages.set("90.a", page(lines(81, 90), { older: "80.a" }));
+  await talk.loadOlder();
+  await talk.loadOlder();
+  // The five stand after the item 100: they stay where the items from 91 on do, and go with them.
+  talk.bounds(true, talk.held.numberOf("91.0")!);
+  assert.deepEqual([talk.held.at(talk.held.first).id, talk.passed.value], ["91.0", 5]);
+  talk.bounds(true, first);
+  assert.deepEqual([talk.held.first, talk.passed.value], [first, 0]);
+});
+
+test("records that wait for the item before them are forgotten where the oldest items go", async () => {
+  const { talk, streams, server, ids } = await tooMany();
+  // A page of records alone, and then no answer: no item before them is held.
+  server.pages.set("100.a", page([], { older: "90.a", passed: 4 }));
+  server.pages.set("90.a", new Unreached("no answer"));
+  await talk.loadOlder();
+  assert.deepEqual([talk.older.value, talk.passed.value], ["failed", 4]);
+  talk.bounds(true, null);
+  assert.equal(talk.passed.value, 0);
+  // Two pages of lines come before what is left, and the first of them stays where the oldest go once more.
+  const first = ids()[0]!;
+  server.pages.set(`${first - 1}.a`, page(lines(first - 10, first - 1), { older: "x.a" }));
+  server.pages.set("x.a", page(lines(first - 20, first - 11), { older: "y.a" }));
+  await talk.loadOlder();
+  await talk.loadOlder();
+  for (let last = ids().at(-1)!; talk.held.end - talk.held.first <= HELD_MOST; last += 500) await streams[0]!.give(appended(`${last + 500}.a`, last + 1, last + 500));
+  talk.bounds(true, talk.held.numberOf(`${first - 10}.0`)!);
+  assert.deepEqual([ids()[0], talk.passed.value], [first - 10, 0]);
 });
 
 test("an answer that comes after the view closed is taken by nobody, and opens no stream", async () => {
@@ -466,21 +551,29 @@ test("a file that is found while the stream is broken is read when the new strea
   assert.deepEqual([ids(), talk.unread.value], [[1, 2, 3], null]);
 });
 
-test("a server that has no place for the stream is asked again, and a refused cursor starts anew", async () => {
-  const { clock, talk, streams, server, asked } = running(page(lines(1, 2), { newer: "2.a" }));
+test("a server that has no place for the stream is asked again, and one that refuses it is not: the list stays, and the reason is said", async () => {
+  const { clock, talk, streams, server, asked, ids } = running(page(lines(1, 2), { newer: "2.a" }));
   server.refuses = refused(503, "busy");
   await settle();
   assert.equal(talk.stream.value, "busy");
   clock.move(RETRY_MS);
   await settle();
   assert.deepEqual([talk.stream.value, asked.length], ["busy", 1]);
-  server.refuses = refused(400, "cursor_malformed");
+  server.refuses = new Refused(400, { error: "cursor_malformed", message: "The cursor \u{202e} does not read." } as ConstructorParameters<typeof Refused>[1]);
   clock.move(RETRY_MS);
   await settle();
+  const { tries } = server;
   server.refuses = null;
-  clock.move(RETRY_MS);
+  clock.move(10 * RETRY_MOST_MS);
   await settle();
-  assert.deepEqual([asked.length, streams.length], [2, 1]);
+  assert.deepEqual([talk.stream.value, talk.refused.value, server.tries, asked.length], ["refused", "The cursor \\u{202e} does not read", tries, 1]);
+  assert.deepEqual([ids(), talk.held.epoch], [[1, 2], 1]);
+  // A page that was hidden and is shown asks again, after what it holds.
+  talk.pause();
+  talk.resume();
+  await settle();
+  await streams[0]!.give(caughtUp("2.a"));
+  assert.deepEqual([streams[0]!.asked.after, talk.stream.value, talk.refused.value, asked.length], ["2.a", "live", null, 1]);
 });
 
 test("a daemon that does not answer is asked again, a session that is not there is not, and an ended credential ends all", async () => {
@@ -564,6 +657,20 @@ test("a page that is hidden and shown while the page of a reset is on its way go
   one.talk.resume();
   await settle();
   await goesOn(one, [7, 8]);
+});
+
+test("a hidden page whose newest page fails asks for nothing until it is shown", async () => {
+  const one = running(new Unreached("no answer"));
+  one.talk.pause();
+  await settle();
+  assert.equal(one.asked.length, 1);
+  one.clock.move(10 * RETRY_MOST_MS);
+  await settle();
+  assert.equal(one.asked.length, 1);
+  one.server.pages.set(null, page(lines(1, 2), { newer: "2.a" }));
+  one.talk.resume();
+  await settle();
+  await goesOn(one, [1, 2]);
 });
 
 test("a page that is hidden while the file is read again reads it when it is shown", async () => {

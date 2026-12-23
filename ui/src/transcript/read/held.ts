@@ -17,7 +17,8 @@ export class Held {
   #items: TranscriptItem[] = [];
   /** The number of each item, by its id. */
   #numbers = new Map<string, number>();
-  /** The tool of each call, by the harness's id of the call, which its result names. */
+  /** The tool of each call, by the harness's id of the call, which its result names. It stays after its call
+   * was dropped, until the result is dropped as well. */
   #tools = new Map<string, Shown>();
   #first = 0;
   #epoch = 0;
@@ -99,7 +100,7 @@ export class Held {
     for (const item of this.#items.splice(0, first - this.#first)) {
       this.#numbers.delete(item.id);
       const { content } = item;
-      if (content.kind === "call" && content.call != null) this.#tools.delete(content.call);
+      if (content.kind === "result" && content.call != null) this.#tools.delete(content.call);
     }
     this.#first = first;
   }

@@ -29,6 +29,10 @@ const CALLED = 24;
 const OTHER = "29b4d07a-4aec-8a94-8749-7e4d612211c5";
 const PLACE = `transcript/${SESSION}`;
 
+/** What WebKit reports as an error of the page, and is none: the page measures its rows before a frame is drawn,
+ * and what that changed is measured with the next frame. No other word of the browser is passed over. */
+const NOTICE = "ResizeObserver loop completed with undelivered notifications.";
+
 /** A mock whose conversations hold `lines` lines, and a tab of a browser of the engine, both ended when
  * `body` ends or fails. At the end the page asked nobody else, failed in no script, and broke no rule of its
  * policy. */
@@ -42,7 +46,7 @@ async function within(lines: number, body: (running: Server, tab: Tab, browser: 
       await tab.size(1280, 800);
       await body(running, tab, browser);
       assert.deepEqual(tab.refused(), [], "the page asked another origin");
-      assert.deepEqual(tab.errors(), [], "a script of the page failed");
+      assert.deepEqual(tab.errors().filter((error) => error !== NOTICE), [], "a script of the page failed");
       assert.deepEqual(tab.violations(), [], "the page broke its policy");
       assert.deepEqual(browser.leaks(), [], "a request reached the network past the loopback");
     } finally {
@@ -494,6 +498,40 @@ test("a line that comes to a conversation of thousands draws that line, and no m
     }
     const { added, removed } = await tab.run<{ added: number; removed: number }>("window.counted");
     assert.ok(added <= 14 * 3 && removed <= 14 * 6, `14 lines drew ${added} rows and took ${removed} away`);
+  });
+});
+
+test("a person who reads further up loses no line however much comes, and the oldest go once they are at the end again", async () => {
+  await within(60, async (running, tab) => {
+    await open(running, tab);
+    await atEnd(tab, await lastOf(running));
+    await live(tab);
+    await tab.wait(".conversation .about .of");
+    for (let step = 0; step < 3; step += 1) {
+      await tell(running, "append 1500");
+      await atEnd(tab, await lastOf(running));
+    }
+    await scrollBy(tab, -1_500);
+    await scrollBy(tab, -40);
+    const before = await seen(tab);
+    const place = (id: string): Promise<number> => tab.run<number>(`Number(document.querySelector('.conversation [data-item="${id}"]').getAttribute("aria-posinset"))`);
+    const stood = await place(before.first);
+    let come = 0;
+    for (let step = 0; step < 2; step += 1) {
+      await tell(running, "append 1500");
+      await tab.waitFor((come) => Number(document.querySelector(".conversation .below [role=status]")!.textContent!.replaceAll(",", "").split(" ")[0]) > come, come + 1_000);
+      come = Number((await tab.texts(".conversation .below [role=status]"))[0]!.replaceAll(",", "").split(" ")[0]);
+    }
+    const after = await seen(tab);
+    assert.deepEqual([after.first, await place(after.first)], [before.first, stood], "the line that is read, with as many before it");
+    assert.ok(Math.abs(after.at - before.at) <= 1, `the row moved from ${before.at} to ${after.at}`);
+    await tab.focus(".conversation .below button");
+    await tab.press("Enter");
+    await tell(running, "append 1");
+    const last = await lastOf(running);
+    await atEnd(tab, last);
+    // The line that was told last may hold no item, and then its frame comes after the end is reached.
+    await tab.waitFor(() => Number([...document.querySelectorAll(".conversation [data-item]")].at(-1)!.getAttribute("aria-posinset")) <= 5_000, null);
   });
 });
 
