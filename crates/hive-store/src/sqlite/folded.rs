@@ -572,6 +572,17 @@ fn folded(connection: &Connection) -> Result<Vec<FoldedAt>, StoreError> {
     all(connection, FOLDED, [], folded_at)
 }
 
+/// [`FoldedRead::folded_under`] on a connection.
+fn folded_under(connection: &Connection, mark: &Mark) -> Result<Vec<RunId>, StoreError> {
+    let Some(number) = number_of(connection, mark)? else {
+        return Ok(Vec::new());
+    };
+    all(connection, GROUPS_OF_MARK, [number], |row| {
+        id_of(Some(row.get(0).map_err(StoreError::new)?), "group")?
+            .ok_or_else(|| StoreError::new("a folded group names no run"))
+    })
+}
+
 /// The statement of [`keys`]: each key of the table of the keys once, in one pass over the key of
 /// the table, which holds them in their order, so that nothing is sorted.
 const KEYS_IN_ORDER: &str = "SELECT DISTINCT key FROM folded_keys ORDER BY key";
@@ -630,6 +641,10 @@ macro_rules! folded_read {
                 self.reading(folded)
             }
 
+            fn folded_under(&self, mark: &Mark) -> Result<Vec<RunId>, StoreError> {
+                self.reading(|connection| folded_under(connection, mark))
+            }
+
             fn keys(&self, each: &mut dyn FnMut(Key)) -> Result<(), StoreError> {
                 self.reading(|connection| keys(connection, each))
             }
@@ -669,8 +684,10 @@ const GROUP_GONE: &str = "DELETE FROM folded_groups WHERE mark = ?1 AND \"group\
 /// The marks under which a group is folded, by the index of the groups by the group.
 const MARKS_OF_GROUP: &str = "SELECT mark FROM folded_groups WHERE \"group\" = ?1";
 
-/// The groups folded under a mark, by the key of the groups.
-const GROUPS_OF_MARK: &str = "SELECT \"group\" FROM folded_groups WHERE mark = ?1";
+/// The groups folded under a mark, by the key of the groups, which holds them in this order, so
+/// that nothing is sorted.
+const GROUPS_OF_MARK: &str =
+    "SELECT \"group\" FROM folded_groups WHERE mark = ?1 ORDER BY \"group\"";
 
 /// The number of a mark, which a mark that no group was written under takes.
 const MARK: &str = "INSERT INTO folded_marks (mark) VALUES (?1) ON CONFLICT (mark) DO NOTHING";

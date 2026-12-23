@@ -281,6 +281,41 @@ fn a_reader_and_a_pinned_reader_read_the_rows_that_the_writer_committed() {
     store.close().expect("the store closes");
 }
 
+/// The list of the groups of one mark holds those of no other mark, in the order of the runs, on
+/// SQLite as in memory, whose list is the one by default.
+#[test]
+fn the_groups_of_a_mark_are_those_of_no_other() {
+    let home = Home::new("folded-under").expect("a home of the kit");
+    let mut store = open_with(&home, schema::MIGRATIONS)
+        .expect("the store opens")
+        .store;
+    let at = crate::contract::Position::new(store.reader().store(), NonZeroU64::MIN, 1);
+    let folded: Vec<Folded> = [
+        ("build-1", 3),
+        ("build-2", 2),
+        ("build-1", 1),
+        ("build-2", 3),
+    ]
+    .into_iter()
+    .map(|(build, n)| Folded {
+        group: Group::of(run(n)),
+        mark: mark(build),
+        at,
+        rows: Vec::new(),
+    })
+    .collect();
+    let mut memory = MemoryFolds::default();
+    let both: [&mut dyn FoldedWrite; 2] = [&mut store, &mut memory];
+    for rows in both {
+        rows.fold(&folded).expect("the groups fold");
+        let under = |build: &str| rows.folded_under(&mark(build)).expect("the groups read");
+        assert_eq!(under("build-1"), [run(1), run(3)]);
+        assert_eq!(under("build-2"), [run(2), run(3)]);
+        assert_eq!(under("build-3"), []);
+    }
+    store.close().expect("the store closes");
+}
+
 /// A pinned reader reads the rows as they stood at its making while the writer writes the group
 /// again under a new mark and drops the old one: every old row, in pages, and nothing of the new.
 #[test]
@@ -1163,9 +1198,9 @@ fn each_removal_of_the_rows_of_a_group_reads_the_index_of_a_group() {
             assert!(plan.iter().any(|found| found == step), "{sql}: {plan:?}");
         }
         assert!(
-            plan.iter()
-                .all(|step| !step.starts_with("SCAN")
-                    && !step.contains("folded_rows USING PRIMARY KEY")),
+            plan.iter().all(|step| !step.starts_with("SCAN")
+                && !step.contains("TEMP B-TREE")
+                && !step.contains("folded_rows USING PRIMARY KEY")),
             "{sql}: {plan:?}"
         );
     }

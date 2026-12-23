@@ -17,8 +17,8 @@ use super::*;
 use crate::contract::{MemoryStore, StoreId, Writer};
 use crate::log::fold::Key;
 use crate::log::fold::play::{
-    self, Bench, Ends, LOOKED, Sessions, again, answers, event, fold_at, folding, followers,
-    golden_logs, latest, play, session_answers, short_hold,
+    self, Bench, Ends, LOOKED, Sessions, again, answers, answers_with_sessions, event, fold_at,
+    folding, followers, golden_logs, latest, play, session_answers, short_hold,
 };
 use crate::log::fold::tests::{at, id, mark, run, session};
 use crate::log::fold::{Folded, MemoryFolds, RECORDS, durable, record_key};
@@ -721,35 +721,41 @@ fn a_restart_keeps_the_rows_that_hold_and_writes_again_those_that_do_not() {
         "the rows of the old mark stand as they were"
     );
 
-    // Rows of a group of the mark that hold run 2, at a change past the log: they go, and the
-    // group of run 2 is written in their place.
-    bench
-        .folds()
-        .unfold_under(&one, &[run(2)])
-        .expect("the rows go");
-    let mut other = Group::of(run(5));
-    other.runs.insert(run(2));
+    // Rows of a group of the mark that hold the answers of run 2, at a change past the log,
+    // whether a key of run 2 finds them or none: they go, and the group of run 2 is written in
+    // their place.
     let far = Position::new(reader.store(), NonZeroU64::new(1_000).expect("not zero"), 0);
-    let mut answer = answers(&rebuilt, &Group::of(run(2))).expect("answers");
-    answer.extend(answers(&rebuilt, &Group::of(run(5))).expect("answers"));
-    bench
-        .folds()
-        .fold(&[Folded {
-            group: other,
-            mark: one,
-            at: far,
-            rows: answer,
-        }])
-        .expect("the stale group is written");
-    let (_, done) = restart(&mut bench, &one);
-    assert_eq!((done.written, done.kept), (1, 1));
-    assert_eq!(
-        bench.folds().group_under(&one, run(5)).expect("reads"),
-        None
-    );
+    for finds in [true, false] {
+        bench
+            .folds()
+            .unfold_under(&one, &[run(2)])
+            .expect("the rows go");
+        let mut other = Group::of(run(5));
+        if finds {
+            other.runs.insert(run(2));
+        }
+        let mut answer = answers(&rebuilt, &Group::of(run(2))).expect("answers");
+        answer.extend(answers(&rebuilt, &Group::of(run(5))).expect("answers"));
+        bench
+            .folds()
+            .fold(&[Folded {
+                group: other,
+                mark: one,
+                at: far,
+                rows: answer,
+            }])
+            .expect("the stale group is written");
+        let (_, done) = restart(&mut bench, &one);
+        assert_eq!((done.written, done.kept), (1, 1), "a key finds it: {finds}");
+        assert_eq!(
+            bench.folds().group_under(&one, run(5)).expect("reads"),
+            None
+        );
+    }
 
-    // Rows of another group at a position past the log, under both marks: a restart under the
-    // new mark removes them under that mark alone.
+    // Rows of another group at a position past the log, under both marks, that a key of run 2 finds
+    // and that hold none of its answers: a restart under the new mark removes them under that mark
+    // alone, and keeps the rows of run 2.
     let mut other = Group::of(run(5));
     other.runs.insert(run(2));
     for mark in [one, two] {
@@ -767,7 +773,7 @@ fn a_restart_keeps_the_rows_that_hold_and_writes_again_those_that_do_not() {
     let mut old = bench.1.clone();
     old.drop_mark(&two).expect("drops");
     let (_, done) = restart(&mut bench, &two);
-    assert_eq!((done.written, done.kept), (1, 1));
+    assert_eq!((done.written, done.kept), (0, 2));
     assert_eq!(
         bench.folds().group_under(&two, run(5)).expect("reads"),
         None
@@ -785,9 +791,27 @@ fn a_restart_keeps_the_rows_that_hold_and_writes_again_those_that_do_not() {
 /// group as the new build folded it, whole, and nothing of it is lost. In the one play the old
 /// group holds a session that stands for the new build, in the other it is a part of the group that
 /// the new build folded. Each play runs with either mark first in the order of the store, since a
-/// key finds the groups of both.
+/// key finds the groups of both, and over each way to the rows of a new mark ([`Anew`]).
 #[test]
 fn a_late_event_after_an_update_brings_back_the_group_of_the_new_build() {
+    let ways = [Anew::Folds, Anew::Whole, Anew::Same];
+    for way in ways {
+        late_event_after_an_update(way);
+    }
+}
+
+/// How projections come to fold under a new mark.
+#[derive(Clone, Copy, Debug)]
+enum Anew {
+    /// New ones take the log and fold as they go.
+    Folds,
+    /// New ones take the whole log, and fold after it.
+    Whole,
+    /// Those that folded under the old mark take the log again and fold as they go.
+    Same,
+}
+
+fn late_event_after_an_update(way: Anew) {
     let step =
         |n, hour, of, by| event(n, at(0, hour), Some(run(of)), Some(session(by)), "toy.step");
     let ended = |n, of| event(n, at(0, 12), Some(run(of)), None, "toy.ended");
@@ -798,7 +822,7 @@ fn a_late_event_after_an_update_brings_back_the_group_of_the_new_build() {
         let builds = [mark("build-1"), mark("build-2")];
         for (old, new) in [(builds[0], builds[1]), (builds[1], builds[0])] {
             let note = format!(
-                "from run {was} to run {is}, the old mark first: {}",
+                "{way:?}, from run {was} to run {is}, the old mark first: {}",
                 old < new
             );
             let mut bench = (store(93), MemoryFolds::default());
@@ -808,11 +832,25 @@ fn a_late_event_after_an_update_brings_back_the_group_of_the_new_build() {
             } else {
                 bench.push(vec![step(4, 10, 2, 3)]);
             }
-            restart(&mut bench, &old);
+            let (mut kept, _) = restart(&mut bench, &old);
             // The old build stopped before it took the event 2 again, or does not read what the
             // new one reads there.
             bench.push(vec![moved(is)]);
-            let (mut kept, _) = restart(&mut bench, &new);
+            let (reader, clock) = (bench.log(), SimulatedClock::new(at(3, 0)));
+            let (reader, mut hold) = (reader.as_ref(), folding());
+            match way {
+                Anew::Folds => kept = restart(&mut bench, &new).0,
+                Anew::Whole => {
+                    kept = followers(true);
+                    kept.rebuild(reader).expect("the store in memory reads");
+                    kept.fold(&clock, &mut hold, &new, reader, bench.folds(), answers)
+                        .expect("the fold writes");
+                }
+                Anew::Same => {
+                    kept.rebuild_folded(reader, &clock, &mut hold, &new, bench.folds(), answers)
+                        .expect("the rebuild folds");
+                }
+            }
             let of_new = bench.folds().group_under(&new, run(1)).expect("reads");
             let of_old = bench.folds().group_under(&old, run(1)).expect("reads");
             assert!(of_new.is_some() && of_old != of_new, "{note}: {of_old:?}");
@@ -824,16 +862,13 @@ fn a_late_event_after_an_update_brings_back_the_group_of_the_new_build() {
                 Some(session(late)),
                 "toy.step",
             )]);
-            let reader = bench.log();
             let caught = kept
-                .catch_up_folded(reader.as_ref(), bench.folds())
+                .catch_up_folded(reader, bench.folds())
                 .expect("the store in memory reads");
             bench.folds().unfold(&caught.back).expect("the rows go");
             assert!(kept.holds(&Key::Run(run(1))), "{note}: the run 1 is lost");
             let mut plain = followers(true);
-            plain
-                .rebuild(reader.as_ref())
-                .expect("the store in memory reads");
+            plain.rebuild(reader).expect("the store in memory reads");
             same_as_never_folded(&kept, bench.folds(), &new, plain, &answers, &note);
         }
     }
@@ -845,8 +880,8 @@ fn a_late_event_after_an_update_brings_back_the_group_of_the_new_build() {
 /// rows, which go, so that no row keeps what moved: the group is written again where it still
 /// ended, and stands where the event that moved was its end. It holds whether the event named the
 /// run and the session, the session alone or the run alone. A pass
-/// that reads the whole log in one page meets no event as one that came again, and holds the same
-/// by the rows that it compares.
+/// that reads the whole log in one page meets no event as one that came again
+/// ([`a_restart_writes_again_a_group_that_an_event_left_at_every_size_of_a_page`]).
 #[test]
 fn a_restart_over_rows_that_an_event_left_finds_them_through_its_earlier_place() {
     let one = mark("build-1");
@@ -891,6 +926,144 @@ fn a_restart_over_rows_that_an_event_left_finds_them_through_its_earlier_place()
             &answers,
             &format!("a restart after event {n} moved"),
         );
+    }
+}
+
+/// An event of the run of [`left`] that came again, with the run and the session that it names then.
+type Moved = (u64, Option<u64>, Option<u64>);
+
+/// A run of five events that folded, in a store with its rows: two of the run and its session, two
+/// of the run alone and one of the session alone. The log went on elsewhere past the hold, and those
+/// of `moved` came again elsewhere after that, so that a start in small pages has the run ended
+/// before it reads them.
+fn left(moved: &[Moved]) -> (MemoryStore, MemoryFolds) {
+    let mut bench = (store(91), MemoryFolds::default());
+    bench.push(vec![
+        event(1, at(0, 9), Some(run(1)), Some(session(1)), "toy.step"),
+        event(2, at(0, 10), Some(run(1)), Some(session(1)), "toy.step"),
+        event(3, at(0, 11), Some(run(1)), None, "toy.ended"),
+        event(4, at(0, 10), Some(run(1)), None, "toy.step"),
+        event(5, at(0, 10), None, Some(session(1)), "toy.step"),
+    ]);
+    let reader = bench.log();
+    let mut kept = followers(true);
+    kept.catch_up_folded(reader.as_ref(), bench.folds())
+        .expect("the projections catch up");
+    let folded = fold_at(&mut kept, &mut bench, &mut folding(), at(1, 12));
+    assert_eq!(folded, [run(1)]);
+    let elsewhere = (Some(run(8)), Some(session(8)));
+    bench.push(vec![event(
+        8,
+        at(2, 0),
+        elsewhere.0,
+        elsewhere.1,
+        "toy.step",
+    )]);
+    for (n, to, of) in moved {
+        bench.push(vec![again(*n, at(0, 10), to.map(run), of.map(session))]);
+    }
+    bench
+}
+
+/// A run of five events folded, and one or more of them came again elsewhere before the daemon
+/// stopped, which had not taken them: in another run and session, in another session of the run, in
+/// another run and the session of before, or at no run and no session. The start writes the group
+/// again without what left it, or removes its rows where every event left it, whatever the size of
+/// the pages in which it reads the log: in one page no event comes again, and the notices of what
+/// left the run and the session say it. Of an event that named the run alone only the run says it,
+/// and of one that named the session alone only the session. A further start keeps the rows, also
+/// where the run had ended on an earlier page than the one on which the event came again.
+#[test]
+fn a_restart_writes_again_a_group_that_an_event_left_at_every_size_of_a_page() {
+    let one = mark("build-1");
+    let mut plays: Vec<Vec<Moved>> = Vec::new();
+    for (to, of) in [
+        (Some(9), Some(9)),
+        (Some(1), Some(9)),
+        (Some(9), Some(1)),
+        (None, None),
+    ] {
+        let there = |n| (n, to, of);
+        plays.extend((1..=5).map(|n| vec![there(n)]));
+        plays.push((1..=5).map(there).collect());
+    }
+    plays.push(vec![(4, Some(9), None)]);
+    plays.push(vec![(5, None, Some(9))]);
+    for size in [1, 512] {
+        for moved in &plays {
+            let mut bench = left(moved);
+            let reader = bench.log();
+            let page = NonZeroUsize::new(size).expect("a page holds an event");
+            for start in ["the first start", "a further start"] {
+                let mut rebuilt = followers(true).in_pages(page);
+                let done = rebuilt
+                    .rebuild_folded(
+                        reader.as_ref(),
+                        &SimulatedClock::new(at(3, 0)),
+                        &mut folding(),
+                        &one,
+                        bench.folds(),
+                        answers_with_sessions,
+                    )
+                    .expect("the rebuild folds");
+                let when = format!("events {moved:?}, in pages of {size}, {start}");
+                if start == "a further start" {
+                    assert_eq!(done.written, 0, "{when}: what holds is kept");
+                }
+                let mut plain = followers(true);
+                plain
+                    .rebuild(reader.as_ref())
+                    .expect("the store in memory reads");
+                same_as_never_folded(
+                    &rebuilt,
+                    bench.folds(),
+                    &one,
+                    plain,
+                    &answers_with_sessions,
+                    &when,
+                );
+            }
+        }
+    }
+}
+
+/// An event left a folded group, and the answers of the group fail in the start that would write it
+/// again: the group stands, and the rows of before go, so that no answer reads them.
+#[test]
+fn the_old_rows_of_a_group_go_where_the_start_cannot_write_it_again() {
+    let one = mark("build-1");
+    for size in [1, 512] {
+        let mut bench = left(&[(2, Some(9), Some(9))]);
+        let reader = bench.log();
+        let page = NonZeroUsize::new(size).expect("a page holds an event");
+        let mut rebuilt = followers(true).in_pages(page);
+        let done = rebuilt
+            .rebuild_folded(
+                reader.as_ref(),
+                &SimulatedClock::new(at(3, 0)),
+                &mut folding(),
+                &one,
+                bench.folds(),
+                |followers, group| {
+                    if group.runs.contains(&run(1)) {
+                        return Err(StoreError::new("the answers fail"));
+                    }
+                    answers(followers, group)
+                },
+            )
+            .expect("the rebuild goes on");
+        assert_eq!(done.failed.len(), 1, "in pages of {size}: {done:?}");
+        let rows = bench.folds().folded().expect("the rows read");
+        assert!(
+            rows.iter().all(|rows| rows.group != run(1)),
+            "in pages of {size}: the rows of before the event left stay"
+        );
+        let mut plain = followers(true);
+        plain
+            .rebuild(reader.as_ref())
+            .expect("the store in memory reads");
+        let when = format!("a group that fails, in pages of {size}");
+        same_as_never_folded(&rebuilt, bench.folds(), &one, plain, &answers, &when);
     }
 }
 

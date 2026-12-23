@@ -78,8 +78,9 @@ pub struct Refolded {
 }
 
 /// The state of a pass beside the projections. It holds the groups that wait, those met with rows
-/// that the pass has not passed, and those that failed: each a group that stands, so it
-/// grows with what stands and never with the log.
+/// that the pass has not passed, and those that failed: each a group that stands, so they grow with
+/// what stands and never with the log. Of the groups that it wrote or kept it holds ids alone, in
+/// `folded`, `parts` and `whole`, which grow with the groups of the log.
 struct Pass<'a> {
     /// The mark of the rows.
     mark: &'a Mark,
@@ -99,6 +100,9 @@ struct Pass<'a> {
     met: BTreeMap<RunId, u64>,
     /// The groups whose answers failed, or whose write the store refused, with the error.
     failed: BTreeMap<RunId, StoreError>,
+    /// The groups that the pass wrote or kept, by the run that names each: the rows of the mark
+    /// that hold another group at its end are of none that the log holds.
+    folded: BTreeSet<RunId>,
     /// The parts that the pass kept, by the agent that each is of.
     parts: BTreeMap<AgentId, BTreeSet<RunId>>,
     /// The agents of the groups that the pass wrote or kept and that did not come back since.
@@ -124,6 +128,7 @@ impl<'a> Pass<'a> {
             due: Due::until(before),
             met: BTreeMap::new(),
             failed: BTreeMap::new(),
+            folded: BTreeSet::new(),
             parts: BTreeMap::new(),
             whole: BTreeSet::new(),
             written: 0,
@@ -138,6 +143,7 @@ impl<'a> Pass<'a> {
         self.waits.remove(&group.run);
         self.met.remove(&group.run);
         self.failed.remove(&group.run);
+        self.folded.insert(group.run);
         self.whole.extend(group.agents.iter().copied());
         self.due.folded(group);
     }
@@ -173,6 +179,15 @@ impl<'a> Pass<'a> {
             looks.extend(self.wakes.pop_first().map(|(_, key)| key));
         }
         looks
+    }
+
+    /// The groups of the rows of the mark that the pass neither wrote nor kept, but those of the
+    /// runs given.
+    fn of_no_group(&self, but: &BTreeSet<RunId>) -> Result<Vec<RunId>, StoreError> {
+        let rows = self.store.folded_under(self.mark)?.into_iter();
+        Ok(rows
+            .filter(|run| !self.folded.contains(run) && !but.contains(run))
+            .collect())
     }
 
     /// Removes the rows of groups under the mark.
@@ -230,11 +245,17 @@ fn known(reader: &dyn Reader, rows: &FoldedAt) -> Result<bool, StoreError> {
     }
 }
 
-/// Whether the log holds an event of a run or of a session of a group after the change of its
-/// rows, which the rows do not hold. A position that the store no longer knows counts as one. The
-/// notice that an event left the group counts as none: where the rows held that event, the event
-/// that came again finds them by the run or the session at which the log held it before
-/// (`found_by`), and the net takes the rows away.
+/// Whether the log changed a run or a session of a group after the change of its rows: an event
+/// of it that the rows do not hold, or one that left it, which the rows may hold. The net finds the
+/// rows that an event left by the place at which the log held it before (`found_by`), but only
+/// where the pass had passed that place at its last page: an event whose two places lie in one page
+/// is no event that comes again, and the notice that it left is all that says so. A position that
+/// the store no longer knows counts as a change.
+///
+/// Such a notice makes a start write a group again once, and not at each start. A store gives it
+/// only for an event that the scope held at or before the position read from, so where a pass wrote
+/// the rows before it, the event comes again on a later page, and the net brings the group back to
+/// be written after it.
 fn follows(reader: &dyn Reader, group: &Group, rows: &FoldedAt) -> Result<bool, StoreError> {
     let from = Position::new(reader.store(), rows.change, rows.check);
     let runs = group.runs.iter().map(|run| Scope::Run(*run));
@@ -250,7 +271,7 @@ fn follows(reader: &dyn Reader, group: &Group, rows: &FoldedAt) -> Result<bool, 
                 Err(ReadError::Stale(_)) => return Ok(true),
                 Err(ReadError::Store(error)) => return Err(error),
             };
-            if page.entries.iter().any(|entry| entry.event().is_some()) {
+            if !page.entries.is_empty() {
                 return Ok(true);
             }
             match page.until {
@@ -458,7 +479,8 @@ impl Followers {
     /// (`Parted::folded`). Then the rows met that the pass has passed go, of groups that did not
     /// fold and had not ended before the hold by the hub's clock at the call: a group that had
     /// folds on a later page, and keeps its rows where they hold it. On the last page nothing
-    /// waits, and every row met that did not fold goes.
+    /// waits, and the rows of each group that the pass neither wrote nor kept go, met or not: no
+    /// key finds those of a group whose every event left it.
     fn fold_page(
         &mut self,
         reader: &dyn Reader,
@@ -479,17 +501,22 @@ impl Followers {
         } else {
             self.ended_among(&looks, before)
         };
-        // Each group with whether its rows may be kept.
-        let mut next: VecDeque<(Group, bool)> = ended.into_iter().map(|g| (g, true)).collect();
+        if last {
+            // Rows of no group of the log may hold an answer of a group that folds now.
+            let ended = ended.iter().map(|group| group.run).collect();
+            let gone = pass.of_no_group(&ended)?;
+            pass.unfold(&gone)?;
+        }
+        let mut next = VecDeque::from(ended);
         loop {
-            let Some((group, may_stay)) = next.pop_front() else {
+            let Some(group) = next.pop_front() else {
                 // The parts of a rest that did not fold are the last of the pass.
                 let left = if last { pass.left() } else { Vec::new() };
                 if left.is_empty() {
                     break;
                 }
                 let back = self.parts_back(reader, pass, &left, until)?;
-                next.extend(back.into_iter().map(|part| (part, false)));
+                next.extend(back);
                 continue;
             };
             if pass.waits.contains_key(&group.run) || pass.failed.contains_key(&group.run) {
@@ -512,8 +539,7 @@ impl Followers {
                     stale.push(other.group);
                 }
             }
-            if may_stay
-                && let Some(own) = held.own
+            if let Some(own) = held.own
                 && own.change.get() <= until
                 && stale.is_empty()
                 && pass.store.group_under(pass.mark, group.run)?.as_ref() == Some(&group)
@@ -542,9 +568,9 @@ impl Followers {
                 .collect();
             if !kept.is_empty() {
                 let back = self.parts_back(reader, pass, &kept, until)?;
-                next.push_front((group, false));
+                next.push_front(group);
                 for part in back.into_iter().rev() {
-                    next.push_front((part, false));
+                    next.push_front(part);
                 }
                 continue;
             }
@@ -569,13 +595,15 @@ impl Followers {
         self.end_fold();
         let mut passed = BTreeSet::new();
         let mut keys = BTreeSet::new();
-        for (run, change) in &pass.met {
-            if last || (*change <= until && !pass.waits.contains_key(run)) {
-                passed.insert(*run);
-                keys.insert(Key::Run(*run));
+        if last {
+            passed.extend(pass.of_no_group(&BTreeSet::new())?);
+        } else {
+            for (run, change) in &pass.met {
+                if *change <= until && !pass.waits.contains_key(run) {
+                    passed.insert(*run);
+                    keys.insert(Key::Run(*run));
+                }
             }
-        }
-        if !last {
             for spared in self.ended_among(&keys, pass.before) {
                 passed.remove(&spared.run);
             }

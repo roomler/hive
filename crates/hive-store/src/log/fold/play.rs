@@ -709,6 +709,27 @@ fn answers_of(toy: &Toy, group: &Group) -> Vec<Row> {
         .collect()
 }
 
+/// [`answers`], and one row of the family `sessions` for each session of the group, so that an
+/// event that names a session alone is in an answer too.
+pub(crate) fn answers_with_sessions(
+    followers: &Followers,
+    group: &Group,
+) -> Result<Vec<Row>, StoreError> {
+    let toy = followers.get::<Toy>().expect("the stand-in is followed");
+    let mut rows = answers_of(toy, group);
+    rows.extend(group.sessions.iter().map(|session| {
+        let held = toy.sessions.get(session);
+        let place = Place {
+            at: held.and_then(|(_, last)| *last),
+            id: Uuid::from_bytes(*session.as_bytes()),
+        };
+        let mut row = Row::new("sessions", Key::Session(*session).text(), place);
+        row.data = Some(format!("{held:?}"));
+        row
+    }));
+    Ok(rows)
+}
+
 /// Folds at a time of the hub's clock, and gives the runs that folded.
 pub(crate) fn fold_at(
     followers: &mut Followers,

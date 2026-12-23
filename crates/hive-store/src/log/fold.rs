@@ -778,6 +778,18 @@ pub trait FoldedRead {
     /// Every folded group, under each mark, in the order of the mark and the run.
     fn folded(&self) -> Result<Vec<FoldedAt>, StoreError>;
 
+    /// The run of each group folded under one mark, in the order of the run. The default reads the
+    /// groups of every mark ([`FoldedRead::folded`]); the store on SQLite reads those of the mark
+    /// alone, so a list does not grow with the marks of earlier builds.
+    fn folded_under(&self, mark: &Mark) -> Result<Vec<RunId>, StoreError> {
+        let mut groups: Vec<RunId> = (self.folded()?.into_iter())
+            .filter(|at| at.mark == *mark)
+            .map(|at| at.group)
+            .collect();
+        groups.sort_unstable();
+        Ok(groups)
+    }
+
     /// Each key that finds a folded group under any mark, once, in the order of its text, given to
     /// `each` as it is read: what a screen of the keys in memory is built from, in one read of the
     /// keys rather than one read for each group. A key whose text names nothing is an error. The
