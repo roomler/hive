@@ -804,6 +804,34 @@ fn every_character_of_the_words_is_drawn_whatever_the_columns_that_it_takes() {
     }
 }
 
+/// A terminal may draw a letter of ambiguous width, as a Greek one or the sign of a degree, in two
+/// columns. The rows leave room for it, so that no terminal pushes the end of one out of sight.
+#[test]
+fn a_letter_that_a_terminal_may_draw_wide_has_the_room_for_it() {
+    for (part, wide) in [
+        ("\u{3b1}", 2),
+        ("\u{416}", 2),
+        ("a\u{b0}", 3),
+        ("\u{6f22}", 2),
+    ] {
+        for room in 8..60 {
+            let mut lines = Vec::new();
+            set_in(&mut lines, "", &part.repeat(200), room, LINES_MOST);
+            for line in &lines {
+                let past = line.chars().filter(|letter| !letter.is_ascii()).count();
+                let most = line.chars().count() + past;
+                assert!(most <= usize::from(room), "{part:?} in {room}: {line:?}");
+            }
+            let first = lines[0].chars().skip(MARK.len()).count();
+            let within = usize::from(room) - MARK.len();
+            assert!(
+                first * wide + 2 * wide > within * part.chars().count(),
+                "{part:?} in {room}"
+            );
+        }
+    }
+}
+
 /// Two commands that differ in a blank or in the end of a line never give the same rows, wherever
 /// the window breaks them.
 #[test]
