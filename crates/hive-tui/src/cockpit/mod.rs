@@ -70,7 +70,9 @@
 //!   of them were on a frame, and holds back its answers itself ([`crate::extend::Panel::moves`]). The
 //!   wait begins again at the end of the frame with which it has shown them all, so that no key that
 //!   was typed ahead of the last line answers it. A key that is passed over does nothing by itself, but
-//!   the panel hears of it ([`crate::extend::Panel::passed`]), as it may correct a choice.
+//!   the panel hears of it ([`crate::extend::Panel::passed`]), as it may correct a choice, and
+//!   it hears of a paste that it does not take as text in the same way. A key that has no name
+//!   ([`Key::Other`]) is a key to a panel as any other is, and does nothing on the page.
 //! - **The narrowing.** A new choice makes everything stale, connects the stream again after the
 //!   load of the new choice, and is remembered by the binary for the next start. A load that was
 //!   under way for the choice before is passed over.
@@ -455,11 +457,14 @@ impl Cockpit {
         let back = self.set_back(now);
         match input {
             Input::Key(key, read) => self.key(key, read, now, &mut effects),
-            Input::Paste(text) => {
-                if self.view.on_paste(&text) == Step::Redraw {
+            Input::Paste(text) => match self.view.on_paste(&text) {
+                Step::Settle => {
+                    self.rest = Rest::Undrawn;
                     draw(&mut effects);
                 }
-            }
+                Step::Redraw => draw(&mut effects),
+                _ => {}
+            },
             Input::Resize { .. } => {
                 if self.rest != Rest::NotAsked {
                     self.rest = Rest::Undrawn;
@@ -715,8 +720,13 @@ impl Cockpit {
         matches!(self.view.overlay, Some(Overlay::Panel(_)))
     }
 
-    /// A key: the view says what it does. Before the first page only quitting does anything.
+    /// A key: the view says what it does. Before the first page only quitting does anything. A key that
+    /// has no name does nothing on the page, not even to the words that stand there, and only a panel
+    /// hears of it.
     fn key(&mut self, key: Key, read: Timestamp, now: Timestamp, effects: &mut Vec<Effect>) {
+        if key == Key::Other && !self.asks() {
+            return;
+        }
         if self.page.is_none() {
             if keys::command(key, self.view.picking()) == Some(Command::Quit) {
                 effects.push(Effect::Quit);
@@ -1390,8 +1400,9 @@ mod tests {
             }
         }
 
-        fn on_paste(&mut self, text: &str) {
+        fn on_paste(&mut self, text: &str) -> bool {
             self.0.push_str(text);
+            true
         }
     }
 
@@ -1502,6 +1513,7 @@ mod tests {
             (None, true),
             (Some(Key::Char('j')), true),
             (Some(Key::Char('2')), false),
+            (Some(Key::Other), false),
         ] {
             let mut cockpit = asking();
             typed(&mut cockpit, Key::Char('t'), at(0));
@@ -1554,6 +1566,44 @@ mod tests {
             Key::Enter,
             at(1_001 + SETTLE_MS)
         )));
+    }
+
+    #[test]
+    fn a_paste_that_a_question_does_not_take_as_text_takes_its_choice_back() {
+        for text in ["2", "yes\r\n", ""] {
+            for after in [1, SETTLE_MS, 9_000] {
+                let mut cockpit = asking();
+                typed(&mut cockpit, Key::Char('t'), at(0));
+                typed(&mut cockpit, Key::Char('1'), at(SETTLE_MS));
+                let pasted = SETTLE_MS + after;
+                let effects = cockpit.on(Input::Paste(text.to_owned()), at(pasted));
+                assert_eq!(effects, [Effect::Draw]);
+                // The keys rest anew from the frame after it, and Enter then confirms nothing.
+                assert!(matches!(cockpit.rest, Rest::Undrawn));
+                cockpit.drawn(at(pasted), WHOLE);
+                for more in [1, 1 + SETTLE_MS] {
+                    let effects = typed(&mut cockpit, Key::Enter, at(pasted + more));
+                    assert!(!asks(&effects), "{text:?} {after} {more}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_with_no_name_does_nothing_on_the_page_and_leaves_a_question() {
+        let mut cockpit = asking();
+        typed(&mut cockpit, Key::Char('w'), at(0));
+        assert!(cockpit.shown(&[]).outcome.is_some());
+        assert_eq!(typed(&mut cockpit, Key::Other, at(1_000)), []);
+        assert!(
+            cockpit.shown(&[]).outcome.is_some(),
+            "the words stand until a key that does something"
+        );
+        typed(&mut cockpit, Key::Char('z'), at(2_000));
+        assert!(cockpit.asks());
+        let effects = typed(&mut cockpit, Key::Other, at(2_000 + SETTLE_MS));
+        assert!(!asks(&effects) && !cockpit.asks());
+        assert!(!asks(&typed(&mut cockpit, Key::Enter, at(9_000))));
     }
 
     #[test]

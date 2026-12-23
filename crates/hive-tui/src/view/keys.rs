@@ -40,6 +40,9 @@ pub enum Key {
     Char(char),
     /// A character with Control held: `Ctrl('c')`.
     Ctrl(char),
+    /// Any other key: Backspace, Delete, a function key, a letter with Alt. Nothing is bound to it, and
+    /// the page passes over it. A panel hears of it, since to a question it is another key.
+    Other,
 }
 
 /// A key and what it does, for the key line at the bottom of the screen.
@@ -197,7 +200,7 @@ pub enum Command {
 }
 
 /// The command of a key, or `None` for a key that the view does not bind, which goes to the
-/// extensions ([`crate::extend`]). `picking` is whether the picker of projects is open, where the
+/// extensions ([`crate::extend`]), but for [`Key::Other`], which stops at the cockpit. `picking` is whether the picker of projects is open, where the
 /// space bar and `a` choose.
 ///
 /// Every command has a key that a terminal sends as one byte that starts no other key's sequence:
@@ -331,6 +334,7 @@ mod tests {
             Key::PageDown,
             Key::Home,
             Key::End,
+            Key::Other,
         ]);
         keys
     }
