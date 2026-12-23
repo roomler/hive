@@ -2,12 +2,13 @@
 //!
 //! Each goes in this order, and each step that fails ends the command before the next:
 //!
-//! 1. The id of the session reads, or the words are wrong (code 2).
-//! 2. The daemon of the home is found and its installation read, as a look opens
+//! 1. The daemon of the home is found and its installation read, as a look opens
 //!    (`crate::cli::look::Look::open`): no daemon ends the command with 3, a daemon of another major
 //!    version with 5, before anything is asked of the person.
 //!    A daemon of a later revision is said on the standard error, and an answer of it that does not
 //!    read ends with 5.
+//! 2. The word names one session, as it does for every command (`crate::cli::look::named`): a word
+//!    that names none ends the command with 4, and one that fits several lists them and ends with 2.
 //! 3. A stop asks once more, unless `--yes` gives the answer: the question goes to the standard
 //!    error, and one line of the standard input answers it. `y` or `yes`, in any case, stops; any
 //!    other line, and an input that ends or fails before the end of a line, leaves the session as
@@ -32,8 +33,7 @@ use crate::cli::client::{
     Answered, Api, Client, Commanded, NoPort, NotTheDaemon, NothingListens, Silent, WAIT,
 };
 use crate::cli::code::Code;
-use crate::cli::look::{self, Fault, Look};
-use crate::cli::out::text::printable;
+use crate::cli::look::{self, Fault, Look, named};
 use crate::cli::words::Call;
 
 /// An action on one session.
@@ -111,47 +111,29 @@ impl Daemon for Client {
 
 /// Runs `action` with the words of `call`, against the daemon of its home.
 pub fn run(call: &mut Call<'_, '_>, action: Action) -> Code {
-    let Some(session) = session_of(call) else {
-        return Code::Words;
-    };
     match Client::find(call.home) {
-        Ok(client) => act(call, &client, action, session),
+        Ok(client) => act(call, &client, action),
         Err(error) => call.fault(&look::found(call.home, &error)),
     }
 }
 
-/// The session of the words, or `None` once the command said that it does not read.
-pub fn session_of(call: &mut Call<'_, '_>) -> Option<SessionId> {
-    let word = call.parsed.one("<session>").unwrap_or_default();
-    match word.parse::<SessionId>() {
-        Ok(session) => Some(session),
-        Err(_) => {
-            let command = call.command();
-            let _ = writeln!(
-                call.errors,
-                "{command}: \"{}\" is no id of a session: hive sessions --json gives them.",
-                printable(word)
-            );
-            None
-        }
-    }
-}
-
-/// Runs `action` on `session` against `daemon`: the look, the question of a stop, the command.
-pub fn act(
-    call: &mut Call<'_, '_>,
-    daemon: &dyn Daemon,
-    action: Action,
-    session: SessionId,
-) -> Code {
-    let newer = match Look::open(daemon, None) {
-        Ok(look) => look.newer(),
+/// Runs `action` against `daemon` on the session of the words: the look, the session, the question of
+/// a stop, the command.
+pub fn act(call: &mut Call<'_, '_>, daemon: &dyn Daemon, action: Action) -> Code {
+    let look = match Look::open(daemon, None) {
+        Ok(look) => look,
         Err(fault) => return call.fault(&fault),
     };
+    let newer = look.newer();
     if let Some(newer) = &newer {
         let command = call.command();
         let _ = writeln!(call.errors, "{command}: {newer}");
     }
+    let word = call.parsed.one("<session>").unwrap_or_default();
+    let session = match named::session(&look, word) {
+        Ok(session) => session,
+        Err(not) => return not.said(call),
+    };
     if action.asks() && !call.parsed.flag("--yes") && !confirmed(call, session) {
         let command = call.command();
         let _ = writeln!(call.errors, "{command}: {KEPT}");
