@@ -906,6 +906,7 @@ fn forget(folder: &Path, ending: &Ending) {
 /// When the line that begins at byte `at` of the stream in the session's `folder` came, by the clock
 /// of the keeper that wrote it; none where no time is kept for it. Of two times kept for one byte
 /// the last one counts, since a keeper that was killed can leave a time whose line it did not write.
+/// One without its line end was cut as it was written, and is no time.
 pub fn arrived(folder: &Path, at: u64) -> io::Result<Option<Timestamp>> {
     let file = match File::open(folder.join(ARRIVED)) {
         Ok(file) => file,
@@ -913,9 +914,14 @@ pub fn arrived(folder: &Path, at: u64) -> io::Result<Option<Timestamp>> {
         Err(error) => return Err(error),
     };
     let mut found = None;
-    for line in BufReader::new(file).lines() {
-        let line = line?;
-        if let Some((begins, came)) = line.split_once(' ')
+    let mut file = BufReader::new(file);
+    let mut line = Vec::new();
+    while file.read_until(b'\n', &mut line)? > 0 {
+        let bytes = std::mem::take(&mut line);
+        // A line that is no text says no time, and takes none from the others.
+        if let Some((begins, came)) = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|text| text.strip_suffix('\n')?.split_once(' '))
             && begins.parse() == Ok(at)
         {
             found = came
@@ -2157,6 +2163,24 @@ mod tests {
         (keep, reach)
     }
 
+    /// A time that cannot be kept ends no session: the line is kept, whole, and has no time.
+    #[test]
+    fn a_time_that_cannot_be_kept_loses_no_line() {
+        let home = hive_testkit::runner::home::Home::new("keeper-untimed").expect("a folder");
+        let folder = home.folder();
+        let (keep, _) = kept(folder, None);
+        let before = fs::read(folder.join(STREAM)).expect("the stream");
+        // A file that is open for reading alone takes no write on any system.
+        lock(&keep.state).arrivals = File::open(folder.join(ARRIVED)).expect("the times");
+        keep.append(b"{\"n\":2}")
+            .expect("the line is kept without its time");
+        keep.append(b"{\"n\":3}").expect("and so is the next");
+        let stream = fs::read(folder.join(STREAM)).expect("the stream");
+        assert_eq!(stream[before.len()..], *b"{\"n\":2}\n{\"n\":3}\n");
+        let begins = u64::try_from(before.len()).expect("a place");
+        assert_eq!(arrived(folder, begins).expect("the times"), None);
+    }
+
     /// The time of a line is the one at which the keeper wrote it, whenever it is asked. A line with
     /// no time has none, and so has one whose time a killed keeper cut; a time without its line gives
     /// way to that of the line which begins there after all.
@@ -2180,12 +2204,23 @@ mod tests {
         let later = came.unix_millis() + 5;
         fs::write(
             folder.join(ARRIVED),
-            format!("8 {}\n8 {later}\n16 \n17 soon\n18", came.unix_millis()),
+            format!(
+                "8 {}\n8 {later}\n16 \n17 soon\n18\n19 {later}",
+                came.unix_millis()
+            ),
         )
         .expect("the times");
         let at = |byte| arrived(folder, byte).expect("the times");
         assert_eq!(at(8).map(Timestamp::unix_millis), Some(later));
-        assert_eq!([at(16), at(17), at(18)], [None; 3]);
+        assert_eq!([at(16), at(17), at(18), at(19)], [None; 4]);
+        let odd = [
+            b"\xff\n".as_slice(),
+            format!("8 {later}\n9 \u{fffd}\n").as_bytes(),
+        ]
+        .concat();
+        fs::write(folder.join(ARRIVED), odd).expect("the times");
+        let came = arrived(folder, 8).expect("a line that is no text is none");
+        assert_eq!(came.map(Timestamp::unix_millis), Some(later));
     }
 
     /// What the keeper tells next on `connection`, within five seconds.

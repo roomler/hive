@@ -8,7 +8,8 @@ use hive_core::account::Limit;
 use hive_core::clock::{SeededEntropy, SimulatedClock};
 use hive_core::event::{Data, EventId, KindName, Source, permission, session, tool};
 use hive_core::id::{
-    AccountFingerprint, AgentId, ExternalId, NodeId, RANDOM_BYTES, RunId, SessionId, TurnId,
+    AccountFingerprint, AgentId, ExternalId, NodeId, RANDOM_BYTES, ReportedName, RunId, SessionId,
+    TurnId,
 };
 use hive_core::placement::AccountRef;
 use hive_core::spine::EndCause;
@@ -17,8 +18,8 @@ use proptest::prelude::*;
 use serde_json::{Value, json};
 
 use super::{
-    ANOTHER_SESSION, NO_CALL, NOT_A_LINE, NOT_OPEN, Waiting, Waits, init_version, limits, observe,
-    waits,
+    ANOTHER_SESSION, NO_CALL, NO_TYPE, NOT_A_LINE, NOT_OPEN, Waiting, Waits, init_version, limits,
+    observe, waits,
 };
 use crate::adapter::{declaration, harness};
 
@@ -515,28 +516,56 @@ fn a_line_that_is_not_json_is_skipped() {
 }
 
 #[test]
-fn the_lines_that_the_hooks_say_give_nothing() {
+fn the_lines_that_the_hooks_say_give_no_event_and_are_named_as_not_read() {
     let known = Launched::holding(vec![(CALL, "Bash")]);
-    for line in [
-        json!({ "type": "assistant", "session_id": SESSION, "parent_tool_use_id": null,
+    for (line, name) in [
+        (
+            json!({ "type": "assistant", "session_id": SESSION, "parent_tool_use_id": null,
             "message": { "id": "msg_01", "content": [{ "type": "tool_use", "id": CALL, "name": "Bash" }] } }),
-        json!({ "type": "user", "session_id": SESSION, "parent_tool_use_id": null,
+            "assistant",
+        ),
+        (
+            json!({ "type": "user", "session_id": SESSION, "parent_tool_use_id": null,
             "message": { "content": [{ "type": "tool_result", "tool_use_id": CALL }] } }),
-        json!({ "type": "result", "subtype": "success", "session_id": SESSION }),
-        json!({ "type": "control_response", "response": { "subtype": "success" } }),
-        json!({ "type": "system", "subtype": "compact_boundary", "session_id": SESSION }),
-        json!({ "type": "control_request", "request_id": "r1", "request": { "subtype": "hook_callback" } }),
-        json!({ "type": "a_type_of_a_later_release" }),
+            "user",
+        ),
+        (
+            json!({ "type": "result", "subtype": "success", "session_id": SESSION }),
+            "result/success",
+        ),
+        (
+            json!({ "type": "control_response", "response": { "subtype": "success" } }),
+            "control_response",
+        ),
+        (
+            json!({ "type": "system", "subtype": "compact_boundary", "session_id": SESSION }),
+            "system/compact_boundary",
+        ),
+        (
+            json!({ "type": "control_request", "request_id": "r1", "request": { "subtype": "hook_callback" } }),
+            "control_request/hook_callback",
+        ),
+        (
+            json!({ "type": "a_type_of_a_later_release" }),
+            "a_type_of_a_later_release",
+        ),
     ] {
         let observed = observed(&line, &known);
         assert_eq!(observed.events, [], "{line}");
-        assert_eq!(observed.skipped, [], "{line}");
+        let point = ReportedName::from_reported(name).expect("a name");
+        assert_eq!(
+            observed.skipped,
+            [Skipped::PointNotRead { point }],
+            "{line}"
+        );
     }
+    let nameless = observed(&json!({ "type": " " }), &known);
+    assert_eq!(nameless.skipped, [NO_TYPE]);
 }
 
 /// A limit in the stream is the account's that Hive gave the session, where the declaration names
 /// the stream as its writer. Where Hive knows no account the line gives no event and no error, and
-/// where another source is the writer the line gives nothing, as each line that is another's to say.
+/// where another source is the writer the line is named as not read.
 #[test]
 fn a_limit_is_written_for_the_account_of_the_session_by_its_one_writer() {
     let account = AccountRef::Fingerprint {
@@ -587,7 +616,9 @@ fn a_limit_is_written_for_the_account_of_the_session_by_its_one_writer() {
     for source in [None, Some(Source::StatusLine)] {
         let observed = observed_as(&written_by(source), &line, &placed, Some(TESTED));
         assert_eq!(observed.events, []);
-        assert_eq!(observed.skipped, []);
+        let point = ReportedName::from_reported("rate_limit_event")
+            .unwrap_or_else(|| panic!("the type is a name"));
+        assert_eq!(observed.skipped, [Skipped::PointNotRead { point }]);
     }
 }
 
@@ -602,7 +633,7 @@ proptest! {
 
 #[test]
 fn a_skip_names_what_it_could_not_read() {
-    for skipped in [NOT_A_LINE, ANOTHER_SESSION, NOT_OPEN, NO_CALL] {
+    for skipped in [NOT_A_LINE, ANOTHER_SESSION, NOT_OPEN, NO_CALL, NO_TYPE] {
         let Skipped::Unreadable { what } = skipped else {
             panic!("an unreadable line: {skipped:?}");
         };

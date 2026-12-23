@@ -13,8 +13,29 @@
 //! | `control_response` `success` with the `behavior` `deny` and a `message`, under that `request_id` | a no to that permission |
 //! | the yes to the `can_use_tool` of the tool `AskUserQuestion`, whose `updatedInput` adds `answers`, the text by each question | the answer to a question that the agent asked |
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use hive_adapter::{AdapterLevel, Capability};
 use hive_core::id::ExternalId;
 use serde_json::{Map, Value, json};
+
+/// What the adapter declares of a session that Hive launched, beside [`crate::versions`]: its
+/// stream says what it does, it takes the id that Hive gives it, and it takes from outside a
+/// follow-up prompt, an interrupt, and the answer to a permission and to a question. That a turn
+/// takes a steer in its middle is not declared until a live run shows it.
+pub fn capabilities() -> BTreeMap<Capability, BTreeSet<AdapterLevel>> {
+    [
+        Capability::EventStream,
+        Capability::TakesSessionId,
+        Capability::FollowUp,
+        Capability::Interrupt,
+        Capability::AnswerPermission,
+        Capability::AnswerQuestion,
+    ]
+    .into_iter()
+    .map(|capability| (capability, BTreeSet::from([AdapterLevel::Exec])))
+    .collect()
+}
 
 /// The subtype of the request to interrupt the turn.
 pub const INTERRUPT: &str = "interrupt";
@@ -105,6 +126,29 @@ mod tests {
     fn read(line: &str) -> Value {
         assert!(!line.contains('\n'), "a line holds no line feed: {line:?}");
         serde_json::from_str(line).unwrap_or_else(|error| panic!("{line:?}: {error}"))
+    }
+
+    /// What is declared of a session that Hive launched is what a line of this module or its
+    /// start gives it, each at the level of a program that Hive runs. A steer in the middle of a
+    /// turn is not among it.
+    #[test]
+    fn what_a_launched_session_takes_is_declared_and_a_steer_in_a_turn_is_not() {
+        let declared = capabilities();
+        for capability in [
+            Capability::EventStream,
+            Capability::TakesSessionId,
+            Capability::FollowUp,
+            Capability::Interrupt,
+            Capability::AnswerPermission,
+            Capability::AnswerQuestion,
+        ] {
+            assert_eq!(
+                declared.get(&capability),
+                Some(&BTreeSet::from([AdapterLevel::Exec])),
+                "{capability:?}"
+            );
+        }
+        assert_eq!(declared.len(), 6, "{declared:?}");
     }
 
     /// A prompt is one line of the role `user` whose content is the text as it is, with its line
