@@ -1,0 +1,146 @@
+// Where the person reads in a conversation, and which of its rows are drawn for it.
+//
+// The page itself scrolls, so its own keys and the wheel move through the conversation, and nothing here
+// takes a key. Only the rows within a window's height of the window are drawn, and the room of the others
+// is kept by their heights (`./heights.ts`).
+//
+// - **At the end it follows.** While the end of the page is in sight, a line that comes moves the page on to
+//   the new end. The first move up that leaves it stops that, and a move that reaches it begins it again. So no
+//   line ever pulls a person down who has begun to scroll up.
+// - **Elsewhere it stands still.** The row at the top of the window, and how far into it the window
+//   starts, is the place of the person. Whatever comes above or below it, and whatever turns out higher
+//   than it was taken to be, the page is moved so that this row stays where it was.
+//
+// A move of the page that this module made brings an event of the scroll as well, which is told from the
+// person's by the place that it set.
+
+import { Heights } from "./heights.ts";
+
+/** What the reading needs of the window. All in pixels. */
+export interface Port {
+  /** How far the page is scrolled down. */
+  scrolled(): number;
+  /** How much of the page lies below the window. */
+  below(): number;
+  /** The height of the window. */
+  height(): number;
+  /** Where the list starts, from the top of the window: negative once it was scrolled past. */
+  start(): number;
+  /** Scrolls to `y`, at once. */
+  to(y: number): void;
+}
+
+/** The rows that are drawn: from the number `from` to before `to`. */
+export interface Drawn {
+  from: number;
+  to: number;
+}
+
+/** How near to the end, in pixels, counts as the end. A page may end at a part of a pixel. */
+const NEAR = 2;
+
+export class Reading {
+  readonly heights: Heights;
+  /** Whether the page follows the end of the conversation. */
+  follows = true;
+  /** How many rows came at the end since the page last followed it. */
+  below = 0;
+  drawn: Drawn = { from: 0, to: 0 };
+  /** The row at the top of the window, and how far below its start the window starts. */
+  #at = { row: 0, into: 0 };
+  /** Where the page stood when it was looked at last. */
+  #last = 0;
+
+  constructor(heights = new Heights()) {
+    this.heights = heights;
+  }
+
+  /** Begins at the end of `count` rows from the number `first`. */
+  begin(first: number, count: number): void {
+    this.heights.begin(first, count);
+    this.follows = true;
+    this.below = 0;
+  }
+
+  /** Takes the rows that came: those before the first and those after the last. */
+  grew(first: number, end: number): void {
+    this.heights.prepend(this.heights.first - first);
+    const more = end - this.heights.end;
+    this.heights.append(more);
+    if (!this.follows) this.below += more;
+  }
+
+  /** Takes a row that came between two others, with the number `row`. The person stays at the row where they were. */
+  inserted(row: number): void {
+    this.heights.insert(row);
+    if (row <= this.#at.row) this.#at = { ...this.#at, row: this.#at.row + 1 };
+  }
+
+  /** The page was scrolled, or its window changed. Gives whether the person moved it. */
+  scrolled(port: Port): boolean {
+    const y = port.scrolled();
+    const [last, moved] = [this.#last, Math.abs(y - this.#last) >= 1];
+    this.#last = y;
+    if (moved) {
+      if (port.below() <= NEAR) this.follows = true;
+      else if (y < last) this.follows = false;
+      if (this.follows) this.below = 0;
+      this.#keep(port);
+    }
+    this.look(port);
+    return moved;
+  }
+
+  /** Chooses the rows that are drawn, for where the window stands now. */
+  look(port: Port): void {
+    if (this.heights.end === this.heights.first) {
+      this.drawn = { from: this.heights.first, to: this.heights.first };
+      return;
+    }
+    const height = port.height();
+    // Where the page follows, its end is where it will stand, wherever it stands before the move.
+    const top = this.follows ? Math.max(0, this.heights.top(this.heights.end) - height) : -port.start();
+    this.drawn = { from: this.heights.rowAt(top - height), to: this.heights.rowAt(top + 2 * height) + 1 };
+  }
+
+  /** Moves the page to where the person reads, after the rows were drawn or changed their heights. */
+  settle(port: Port): void {
+    const wanted = this.follows ? port.scrolled() + port.below() : port.scrolled() + port.start() + this.#place();
+    if (Math.abs(wanted - port.scrolled()) >= 1) port.to(wanted);
+    this.#last = port.scrolled();
+    // A page whose end is in sight has nothing below it to be pulled to. Whether it is in sight is known only
+    // once the rows down to the end were measured: before that they may be taken to be lower than they are.
+    if (port.below() <= NEAR && this.drawn.to === this.heights.end) this.toEnd();
+    this.look(port);
+  }
+
+  /** Goes to the end, and follows it. */
+  toEnd(): void {
+    this.follows = true;
+    this.below = 0;
+  }
+
+  /** Stays where the window stands now, as for a text at the end that the person opens to read. */
+  stay(port: Port): void {
+    this.follows = false;
+    this.#keep(port);
+  }
+
+  /** Goes to the start of a row, where it starts above the window: as one that was folded. */
+  toRow(row: number): void {
+    if (this.#at.row === row && this.#at.into > 0) this.#at = { row, into: 0 };
+  }
+
+  /** The place of the person, from the start of the list. The window may start above the list. */
+  #place(): number {
+    const { row, into } = this.#at;
+    return this.heights.top(row) + (into < 0 ? into : Math.min(into, Math.max(0, this.heights.height(row) - 1)));
+  }
+
+  #keep(port: Port): void {
+    if (this.heights.end === this.heights.first) return;
+    const y = -port.start();
+    const row = this.heights.rowAt(y);
+    this.#at = { row, into: y - this.heights.top(row) };
+  }
+}

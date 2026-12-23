@@ -1,0 +1,559 @@
+// The browser flows of a conversation, run by `just ui-ends <engine>` against the mock
+// (`../../kit/ends/servers.ts`), which serves a conversation of invented words for every session and writes
+// lines to it as the flow tells it. A flow that the engine cannot run is a failure, never a test passed over.
+//
+// The flows compare the page with the API, which they ask themselves, and wait for a state of the page
+// within the bound of the kit, never for a span of time. They hold what only a browser does: which rows are
+// drawn, where the page stands when lines come above and below the window, that the texts are text, the
+// keys, the address in the history, contrast in both schemes and the tree of roles and names.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import type { TranscriptItem, TranscriptPage } from "../../../src/api/generated.ts";
+import { type Browser, engineOf, type Tab } from "../../kit/ends/driver.ts";
+import { launch } from "../../kit/ends/playwright.ts";
+import { mock, opening, type Server } from "../../kit/ends/servers.ts";
+
+const ENGINE = engineOf(process.env.HIVE_ENGINE);
+
+/** The golden log, its session, and the in-session worker of that session. */
+const LOG = "permission";
+const SESSION = "01b8fb63-5000-7f9b-adae-6f4c57a82ac2";
+const WORKER = "f0effb3a-735d-8322-a018-9cba1664632c";
+/** How many events of the log are released: up to its checkpoint in which the person is asked. */
+const RELEASED = 21;
+/** The event with which the worker begins a call, before the one that ends it. */
+const CALLED = 24;
+/** Another session of the run, in which the worker was not started. */
+const OTHER = "29b4d07a-4aec-8a94-8749-7e4d612211c5";
+const PLACE = `transcript/${SESSION}`;
+
+/** A mock whose conversations hold `lines` lines, and a tab of a browser of the engine, both ended when
+ * `body` ends or fails. At the end the page asked nobody else, failed in no script, and broke no rule of its
+ * policy. */
+async function within(lines: number, body: (running: Server, tab: Tab, browser: Browser) => Promise<void>): Promise<void> {
+  const running = await mock(LOG, undefined, ["--transcripts", String(lines)]);
+  try {
+    await running.release?.(RELEASED);
+    const browser = await launch(ENGINE);
+    try {
+      const tab = await browser.tab(running.origin);
+      await tab.size(1280, 800);
+      await body(running, tab, browser);
+      assert.deepEqual(tab.refused(), [], "the page asked another origin");
+      assert.deepEqual(tab.errors(), [], "a script of the page failed");
+      assert.deepEqual(tab.violations(), [], "the page broke its policy");
+      assert.deepEqual(browser.leaks(), [], "a request reached the network past the loopback");
+    } finally {
+      await browser.close();
+    }
+  } finally {
+    await running.stop();
+  }
+}
+
+/** Opens a place of the page with a new code, as `hive open` does. */
+const open = async (running: Server, tab: Tab, place = PLACE): Promise<void> => tab.goto(opening(place, await running.code()));
+
+/** The newest items of a conversation, as the API gives them: those of the newest page that holds one. */
+async function newest(running: Server, agent: string | null = null): Promise<TranscriptItem[]> {
+  for (let before: string | null = null; ; ) {
+    const asked: string = `/v1/transcripts/${SESSION}?limit=20${agent === null ? "" : `&agent=${agent}`}${before === null ? "" : `&before=${encodeURIComponent(before)}`}`;
+    const page = (await running.ask(asked)) as TranscriptPage;
+    if (page.items.length > 0 || page.older == null) return page.items;
+    before = page.older;
+  }
+}
+const lastOf = async (running: Server, agent: string | null = null): Promise<string> => (await newest(running, agent)).at(-1)!.id;
+
+/** Tells the mock a line. */
+async function tell(running: Server, line: string): Promise<void> {
+  if (running.tell === undefined) throw new Error("this flow drives a conversation, which only the mock does");
+  await running.tell(line);
+}
+
+/** The ids of every item of a conversation, in the order of the file, by every page that the API gives. */
+async function everyOf(running: Server): Promise<string[]> {
+  const ids: string[] = [];
+  for (let before: string | null = null; ; ) {
+    const page: TranscriptPage = (await running.ask(`/v1/transcripts/${SESSION}?limit=200${before === null ? "" : `&before=${encodeURIComponent(before)}`}`)) as TranscriptPage;
+    ids.unshift(...page.items.map((item) => item.id));
+    if (page.older == null) return ids;
+    before = page.older;
+  }
+}
+
+/** What the window shows of the list. */
+interface Seen {
+  /** The items drawn, in their order. */
+  drawn: string[];
+  /** The first item of which a part is in sight, and where it starts, from the top of the window. */
+  first: string;
+  at: number;
+  /** How much of the page lies below the window. */
+  below: number;
+  scrolled: number;
+}
+const SEEN = `(() => {
+  const rows = [...document.querySelectorAll(".conversation [data-item]")];
+  const top = document.querySelector(".conversation .top").getBoundingClientRect().bottom;
+  const first = rows.find((row) => row.getBoundingClientRect().bottom > top + 1);
+  return { drawn: rows.map((row) => row.dataset.item), first: first.dataset.item, at: first.getBoundingClientRect().top,
+    below: document.documentElement.scrollHeight - innerHeight - scrollY, scrolled: scrollY };
+})()`;
+const seen = (tab: Tab): Promise<Seen> => tab.run<Seen>(SEEN);
+
+/** Waits until the item is drawn and the end of the page is in sight. */
+const atEnd = (tab: Tab, id: string): Promise<void> =>
+  tab.waitFor((id) => {
+    const rows = [...document.querySelectorAll<HTMLElement>(".conversation [data-item]")];
+    return rows.at(-1)?.dataset.item === id && document.documentElement.scrollHeight - innerHeight - scrollY <= 2;
+  }, id);
+
+/** Waits until the stream has caught up: what the mock gives to open streams alone reaches the page from then on. */
+const live = (tab: Tab): Promise<void> => tab.waitFor(() => document.querySelector(".conversation .stream")?.textContent === "New lines come by themselves.", null);
+
+/** Scrolls by `by` pixels as a turn of the wheel does, whose frame is drawn before the next one, and waits
+ * until rows are drawn from the top of the window to its foot. */
+async function scrollBy(tab: Tab, by: number): Promise<void> {
+  await tab.run(`new Promise((done) => { window.scrollBy(0, ${by}); requestAnimationFrame(() => requestAnimationFrame(() => done(null))); })`);
+  await covered(tab);
+}
+const covered = (tab: Tab): Promise<void> =>
+  tab.waitFor(() => {
+    const list = document.querySelector(".conversation [role=feed]")!.getBoundingClientRect();
+    const rows = [...document.querySelectorAll(".conversation [data-item]")].map((row) => row.getBoundingClientRect());
+    const [top, bottom] = [Math.max(0, list.top), Math.min(innerHeight, list.bottom)];
+    return rows.some((row) => row.top <= top + 1) && rows.some((row) => row.bottom >= bottom - 1);
+  }, null);
+
+/** Asks for the lines before, where the page stands at its top. It looks and presses in one step: a page of
+ * lines that comes between the two moves the page away from the button. */
+const asksOlder = (tab: Tab): Promise<void> =>
+  tab.run(`(() => {
+    const button = document.querySelector(".conversation .start button");
+    if (scrollY === 0 && button?.getAttribute("aria-disabled") === "false") button.click();
+  })()`);
+
+/** Goes up from `first`, the first item that is held, until lines before it are drawn. One press at the top is not
+ * enough: rows that are measured there and a header that comes late move the page off its top. */
+async function goesBefore(tab: Tab, first: string): Promise<void> {
+  for (let step = 0; (await seen(tab)).drawn[0] === first; step += 1) {
+    assert.ok(step < 400, `lines come before ${first}`);
+    await asksOlder(tab);
+    await scrollBy(tab, -700);
+  }
+}
+
+/** Hides the page or shows it, as the browser does with a tab that is left and taken again. */
+const turn = (tab: Tab, hidden: boolean): Promise<void> =>
+  tab.run(`(() => {
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => ${hidden} });
+    document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
+  })()`);
+
+test("a conversation opens at its end, and new lines come by themselves and stay in sight", async () => {
+  await within(400, async (running, tab) => {
+    await open(running, tab);
+    await atEnd(tab, await lastOf(running));
+    await live(tab);
+    for (const more of [1, 6, 14]) {
+      await tell(running, `append ${more}`);
+      await atEnd(tab, await lastOf(running));
+    }
+    const items = await newest(running);
+    const drawn = (await seen(tab)).drawn;
+    const from = items.findIndex((item) => item.id === drawn[0]);
+    assert.deepEqual(drawn.slice(from < 0 ? -items.length : 0), items.slice(Math.max(0, from)).map((item) => item.id), "each item once, in the order of the file");
+    const words = [...items].reverse().find((item) => item.content.kind === "words" && item.by === "person" && !item.content.text.cut);
+    if (words !== undefined && drawn.includes(words.id)) {
+      assert.deepEqual(await tab.texts(`[data-item="${words.id}"] .who`), ["You"]);
+    }
+  });
+});
+
+test("a person who scrolled up is not pulled down, is told of what came, and goes to the end with one key", async () => {
+  await within(400, async (running, tab) => {
+    await open(running, tab);
+    await atEnd(tab, await lastOf(running));
+    // The line that says whose conversation it is comes after the items. It stands above them, and between
+    // its coming and the next frame, in which the page makes up for it, a look finds each row lower.
+    await tab.wait(".conversation .about .of");
+    await scrollBy(tab, -1_500);
+    await scrollBy(tab, -40);
+    const before = await seen(tab);
+    await tell(running, "append 5");
+    await tab.waitFor(() => /^\d+ new items? below\.$/.test(document.querySelector(".conversation .below [role=status]")!.textContent!), null);
+    const after = await seen(tab);
+    assert.equal(after.first, before.first);
+    assert.ok(Math.abs(after.at - before.at) <= 1, `the row moved from ${before.at} to ${after.at}`);
+    await tab.focus(".conversation .below button");
+    await tab.press("Enter");
+    await atEnd(tab, await lastOf(running));
+    assert.deepEqual(await tab.texts(".conversation .below [role=status]"), [""]);
+    await tell(running, "append 1");
+    await atEnd(tab, await lastOf(running));
+  });
+});
+
+test("older lines come above without moving what is read, up to the first line", async () => {
+  await within(180, async (running, tab) => {
+    await open(running, tab);
+    await atEnd(tab, await lastOf(running));
+    const every = await everyOf(running);
+    const met = new Set<string>();
+    let steps = 0;
+    for (let at = await seen(tab); !(await tab.run<boolean>(`document.querySelector(".conversation .start").textContent.includes("The conversation starts here.")`)) || at.scrolled > 0; at = await seen(tab)) {
+      assert.ok((steps += 1) < 400, `the start is reached, and not still at ${at.first}`);
+      // At the top of the page the lines before come by the button.
+      await asksOlder(tab);
+      await scrollBy(tab, -700);
+      const now = await seen(tab);
+      assert.ok(every.indexOf(now.first) <= every.indexOf(at.first), `the page goes up and does not jump down: ${at.first} to ${now.first}`);
+      for (const id of now.drawn) met.add(id);
+    }
+    const { drawn } = await seen(tab);
+    assert.deepEqual(drawn, every.slice(0, drawn.length), "the first items, in the order of the file");
+    assert.deepEqual(every.filter((id) => !met.has(id) && !drawn.includes(id)), [], "every item was drawn on the way");
+    assert.deepEqual(await tab.texts(".conversation .start button"), [], "there is nothing more to ask for");
+  });
+});
+
+test("a long text shows its start and its length, and opens and folds by a key where it stands", async () => {
+  await within(400, async (running, tab) => {
+    await open(running, tab);
+    await atEnd(tab, await lastOf(running));
+    const button = ".conversation [data-item] .by button";
+    for (let step = 0; (await tab.texts(button)).length === 0; step += 1) {
+      assert.ok(step < 20, "a long result is near the end");
+      await scrollBy(tab, -600);
+    }
+    const id = await tab.run<string>(`document.querySelector('${button}').closest("[data-item]").dataset.item`);
+    const own = `[data-item="${id}"] .by button`;
+    const text = `[data-item="${id}"] > .text:not(.name) p`;
+    assert.match((await tab.texts(own))[0]!, /^Show all of .*: [\d,]+ lines?, [\d,]+ bytes?$/);
+    const folded = (await tab.texts(text))[0]!;
+    await tab.focus(own);
+    // WebKit brings what holds the focus into sight a moment later.
+    await tab.waitFor((own) => {
+      const { top, bottom } = document.querySelector(own)!.getBoundingClientRect();
+      return top >= document.querySelector(".conversation .top")!.getBoundingClientRect().bottom - 1 && bottom <= document.querySelector(".conversation .foot")!.getBoundingClientRect().top + 1;
+    }, own);
+    await tab.press("Enter");
+    await tab.waitFor((own) => document.querySelector(own)?.getAttribute("aria-expanded") === "true", own);
+    const whole = (await tab.texts(text))[0]!;
+    assert.ok(whole.length > folded.length && whole.startsWith(folded), "the start stays the start");
+    await covered(tab);
+    await tab.press("Enter");
+    await tab.waitFor((own) => document.querySelector(own)?.getAttribute("aria-expanded") === "false", own);
+    assert.equal((await tab.texts(text))[0], folded);
+    const place = await tab.run<{ bar: number; top: number; focused: boolean; height: number }>(`(() => {
+      const own = document.querySelector('${own}');
+      return { bar: document.querySelector(".conversation .top").getBoundingClientRect().bottom, top: own.getBoundingClientRect().top, focused: document.activeElement === own, height: innerHeight };
+    })()`);
+    assert.ok(place.focused && place.top >= place.bar - 1 && place.top < place.height, `the button is in sight and holds the focus: ${JSON.stringify(place)}`);
+    // Far away from the row, on either side of it, it stays drawn and holds the focus.
+    const far = (way: "above" | "below"): Promise<boolean> =>
+      tab.run<boolean>(`(() => {
+        const row = document.querySelector('[data-item="${id}"]');
+        const { top, bottom } = row.getBoundingClientRect();
+        if (document.activeElement !== row.querySelector(".by button")) throw new Error("the focus is lost");
+        return ${way === "below" ? "top > 3 * innerHeight && row.previousElementSibling.className === 'room'" : "bottom < -2 * innerHeight && row.nextElementSibling.className === 'room'"};
+      })()`);
+    for (let step = 0; !(await far("below")); step += 1) {
+      assert.ok(step < 40, "the window stands far above the row");
+      await asksOlder(tab);
+      await scrollBy(tab, -2_000);
+    }
+    for (let step = 0; !(await far("above")); step += 1) {
+      assert.ok(step < 80, "the window stands far below the row");
+      await tell(running, "append 5");
+      await scrollBy(tab, 2_000);
+    }
+  });
+});
+
+test("a file that is replaced, cut or gone is said, and nothing of the old one stays", async () => {
+  await within(400, async (running, tab) => {
+    await open(running, tab);
+    await atEnd(tab, await lastOf(running));
+    // A file that is longer than the place of the page in the last one: a shorter one looks as if it was cut.
+    await tell(running, "replace 420");
+    await atEnd(tab, await lastOf(running));
+    assert.match((await tab.texts(".conversation > .problem"))[0]!, /is another one now/);
+    await tell(running, "cut 9");
+    await atEnd(tab, await lastOf(running));
+    assert.match((await tab.texts(".conversation > .problem"))[0]!, /The harness cut the file/);
+    assert.ok((await seen(tab)).drawn.every((id) => Number.parseInt(id, 10) <= 9));
+    await tell(running, "unread gone");
+    await tab.wait(".conversation .unread");
+    const says = ((await running.ask(`/v1/transcripts/${SESSION}`)) as TranscriptPage).unread!.says;
+    assert.ok((await tab.texts(".conversation .unread"))[0]!.startsWith(says), "the server's words");
+    await tab.reload();
+    await tab.wait(".conversation .unread");
+    assert.deepEqual(await tab.texts(".conversation .unread"), [says]);
+    assert.deepEqual(await tab.texts(".conversation [data-item]"), []);
+    await tell(running, "unread none");
+    await atEnd(tab, await lastOf(running));
+    assert.deepEqual(await tab.texts(".conversation .unread"), []);
+  });
+});
+
+/** The words of each item drawn, by its id. */
+const wordsOf = async (tab: Tab): Promise<Map<string, string>> =>
+  new Map(await tab.run<[string, string][]>(`[...document.querySelectorAll(".conversation [data-item]")].map((row) => [row.dataset.item, [...row.querySelectorAll(".text p")].map((one) => one.textContent).join("|")])`));
+
+test("an item that comes again is drawn in its later state where it stood, and one of the same id in another file or session never shows the first", async () => {
+  await within(30, async (running, tab) => {
+    await open(running, tab);
+    await atEnd(tab, await lastOf(running));
+    await live(tab);
+    const first = await wordsOf(tab);
+    const line = 21;
+    await tell(running, `again ${line}`);
+    await tab.waitFor(([id, was]) => {
+      const now = [...document.querySelectorAll(`[data-item="${id}"] .text p`)].map((one) => one.textContent).join("|");
+      return now !== "" && now !== was;
+    }, [`${line}.0`, first.get(`${line}.0`)!] as const);
+    const again = await wordsOf(tab);
+    assert.deepEqual([...again.keys()], [...first.keys()], "it stands where it stood");
+    assert.deepEqual([...again].filter(([id, text]) => first.get(id) !== text).map(([id]) => id), [`${line}.0`]);
+    const mine = "18.0";
+    await tell(running, "replace 30");
+    await tab.wait(".conversation > .problem");
+    await tab.waitFor(([id, was]) => document.querySelector(`[data-item="${id}"] .text p`)?.textContent !== was, [mine, first.get(mine)!] as const);
+    const replaced = await wordsOf(tab);
+    assert.notEqual(replaced.get(mine), first.get(mine));
+    await tab.goto(`/ui/${PLACE}/${WORKER}`);
+    await atEnd(tab, await lastOf(running, WORKER));
+    assert.ok(![replaced.get(mine), first.get(mine)].includes((await wordsOf(tab)).get(mine)), "the words of another conversation");
+  });
+});
+
+test("an item that comes again and is older than what the page holds is not put at its end, and comes with its page", async () => {
+  await within(130, async (running, tab) => {
+    await open(running, tab);
+    const last = await lastOf(running);
+    await atEnd(tab, last);
+    await live(tab);
+    await tell(running, "again 1");
+    await tell(running, "append 1");
+    await tab.waitFor((last) => [...document.querySelectorAll<HTMLElement>(".conversation [data-item]")].at(-1)?.dataset.item !== last, last);
+    const { drawn } = await seen(tab);
+    assert.ok(!drawn.includes("1.0"), `it stands among ${drawn.join(" ")}`);
+    assert.equal(drawn.at(-1), await lastOf(running));
+  });
+});
+
+test("a line that is still written, lines that are held back and a page with no item are said, and the lines before such a page come", async () => {
+  await within(160, async (running, tab) => {
+    await open(running, tab);
+    await atEnd(tab, await lastOf(running));
+    const top = async (says: string): Promise<void> => {
+      for (let step = 0; !(await tab.run<string>(`document.querySelector(".conversation .start").textContent`)).includes(says); step += 1) {
+        assert.ok(step < 200, `the start says: ${says}`);
+        await scrollBy(tab, -700);
+        await asksOlder(tab);
+      }
+    };
+    await top("The conversation starts here.");
+    assert.ok((await seen(tab)).drawn[0] !== undefined);
+    await tell(running, "hold-back 40");
+    await tab.reload();
+    await atEnd(tab, await lastOf(running));
+    let says: string | null = null;
+    for (let before: string | null = null; says === null; ) {
+      const page: TranscriptPage = (await running.ask(`/v1/transcripts/${SESSION}?limit=200${before === null ? "" : `&before=${encodeURIComponent(before)}`}`)) as TranscriptPage;
+      says = page.held_back?.says ?? null;
+      before = page.older ?? null;
+      assert.ok(says !== null || before !== null, "the lines before are held back");
+    }
+    await top(says);
+    await tell(running, "begin 57");
+    await tab.reload();
+    await tab.waitFor(() => document.querySelector(".conversation .writing")?.textContent === "The harness is writing a line: 57 bytes so far. It is shown once it is whole.", null);
+  });
+});
+
+test("a worker shows its own conversation, a reload keeps the address, and the way back leads where the person was", async () => {
+  await within(60, async (running, tab) => {
+    await open(running, tab, `${PLACE}/${WORKER}`);
+    await atEnd(tab, await lastOf(running, WORKER));
+    await tab.waitFor(() => document.querySelector(".conversation .top h2")?.textContent === "developer", null);
+    await tab.reload();
+    await atEnd(tab, await lastOf(running, WORKER));
+    assert.equal(await tab.address(), `/ui/${PLACE}/${WORKER}`);
+    await tab.click(".conversation .top .host");
+    await tab.waitAddress(`/ui/${PLACE}`);
+    await tab.waitFor(() => document.querySelector(".conversation h2")?.textContent === "coordinator", null);
+    await atEnd(tab, await lastOf(running));
+    await tab.reload();
+    await tab.wait(".conversation .top .back");
+    assert.deepEqual(await tab.texts(".conversation .back"), ["Back to where you were"]);
+    await tab.click(".conversation .back");
+    await tab.waitAddress(`/ui/${PLACE}/${WORKER}`);
+    assert.deepEqual(await tab.texts(".conversation .back"), ["To the start of Hive"]);
+    await tab.goto("/ui/transcript/nobody");
+    await tab.waitFor(() => (document.querySelector(".conversation .problem")?.textContent ?? "").startsWith("The address names no conversation."), null);
+  });
+});
+
+test("a worker of another session than the one asked for is said as that and not as a fault, and a session that is not there is one", async () => {
+  await within(60, async (running, tab) => {
+    await open(running, tab, `transcript/${OTHER}/${WORKER}`);
+    await tab.waitFor(() => document.querySelector(".conversation > .nothing")?.textContent === "This worker belongs to an earlier session of its host, whose conversation is not shown yet.", null);
+    assert.deepEqual(await tab.texts(".conversation .problem"), []);
+    await tab.goto(`/ui/transcript/${WORKER}`);
+    await tab.waitFor(() => document.querySelector(".conversation > .problem")?.textContent === "Hive holds no such session, or no such worker in it.", null);
+  });
+});
+
+test("the foot says which tool runs and since when, and it is no line of the conversation", async () => {
+  await within(60, async (running, tab) => {
+    const now = (text: string): Promise<void> => tab.waitFor((text) => (document.querySelector(".conversation .now")?.textContent ?? "").trim().startsWith(text), text);
+    await open(running, tab, `${PLACE}/${WORKER}`);
+    await now("The worker runs, and none of its tools does");
+    const before = (await seen(tab)).drawn.at(-1);
+    await running.release?.(CALLED);
+    await now("A tool runs Bash since ");
+    assert.equal((await seen(tab)).drawn.at(-1), before, "nothing new was written");
+    await running.release?.(CALLED + 3);
+    await now("The worker runs, and none of its tools does");
+  });
+});
+
+test("the words of a conversation are text: no markup, link, script or hidden character of one reaches the page", async () => {
+  await within(60, async (running, tab) => {
+    await open(running, tab);
+    await atEnd(tab, await lastOf(running));
+    const made = new Set<string>();
+    for (;;) {
+      const found = await tab.run<{ tags: string[]; hidden: string[]; outside: string[]; top: boolean }>(`(() => {
+        const texts = [...document.querySelectorAll(".conversation [data-item] .text")];
+        const hidden = /[\\u0000-\\u0008\\u000b-\\u001f\\u007f-\\u009f\\u200b-\\u200f\\u202a-\\u202e\\u2060-\\u2069\\ufeff]/;
+        return { tags: texts.flatMap((text) => [...text.querySelectorAll("*")].map((one) => one.localName)),
+          hidden: texts.filter((text) => hidden.test(text.textContent)).map((text) => text.textContent),
+          outside: texts.filter((text) => { const own = text.getBoundingClientRect(); const row = text.closest("[data-item]").getBoundingClientRect(); return own.left < row.left - 1 || own.right > row.right + 1; }).map((text) => text.textContent),
+          top: scrollY === 0 };
+      })()`);
+      for (const tag of found.tags) made.add(tag);
+      assert.deepEqual([found.hidden, found.outside], [[], []]);
+      if (found.top) break;
+      await scrollBy(tab, -500);
+    }
+    assert.deepEqual([...made], ["p"], "a text is one paragraph");
+  });
+});
+
+test("a line that comes to a conversation of thousands draws that line, and no more rows than the window needs", async () => {
+  await within(9_000, async (running, tab) => {
+    await open(running, tab);
+    await atEnd(tab, await lastOf(running));
+    // From the end straight to the top, where what stands there stays: nothing comes above it by itself.
+    const asked = (): number => tab.requests().filter((sent) => sent.target.includes("before=")).length;
+    assert.equal(asked(), 0);
+    // Whose conversation it is comes in a request of its own, and stands above the list.
+    await tab.wait(".conversation .of");
+    await scrollBy(tab, -1_000_000);
+    assert.deepEqual([asked(), (await seen(tab)).scrolled], [0, 0]);
+    // Up through the pages until the page holds thousands of items, and to the end again.
+    let held = 0;
+    for (let step = 0; held < 3_000; step += 1) {
+      assert.ok(step < 400, `the page holds ${held} items`);
+      await tab.run("window.scrollTo(0, 0)");
+      await covered(tab);
+      const before = (await seen(tab)).drawn[0]!;
+      await tab.click(".conversation .start button");
+      await tab.waitFor((before) => document.querySelector<HTMLElement>(".conversation [data-item]")!.dataset.item !== before, before);
+      const { drawn } = await seen(tab);
+      assert.ok(drawn.length <= 80, `${drawn.length} rows are drawn`);
+      held = 9_000 - Number.parseInt(drawn[0]!, 10);
+    }
+    await tab.click(".conversation .below button");
+    await atEnd(tab, await lastOf(running));
+    const count = `(() => {
+      const list = document.querySelector(".conversation [role=feed]");
+      window.counted = { added: 0, removed: 0 };
+      new MutationObserver((records) => {
+        for (const record of records) {
+          window.counted.added += [...record.addedNodes].filter((one) => one.dataset?.item !== undefined).length;
+          window.counted.removed += [...record.removedNodes].filter((one) => one.dataset?.item !== undefined).length;
+        }
+      }).observe(list, { childList: true });
+      return list.children.length;
+    })()`;
+    const rows = await tab.run<number>(count);
+    assert.ok(rows <= 80, `${rows} pieces are drawn`);
+    for (let line = 0; line < 14; line += 1) {
+      await tell(running, "append 1");
+      await atEnd(tab, await lastOf(running));
+    }
+    const { added, removed } = await tab.run<{ added: number; removed: number }>("window.counted");
+    assert.ok(added <= 14 * 3 && removed <= 14 * 6, `14 lines drew ${added} rows and took ${removed} away`);
+  });
+});
+
+test("the view keeps its contrast in both schemes, stays in a narrow window, and gives a reader a feed of named items", async () => {
+  await within(60, async (running, tab) => {
+    await open(running, tab);
+    await atEnd(tab, await lastOf(running));
+    const checks = async (name: string): Promise<void> => {
+      for (const scheme of ["light", "dark"] as const) {
+        await tab.scheme(scheme);
+        assert.deepEqual(await tab.contrast(), [], `${name} in the ${scheme} scheme`);
+      }
+      assert.deepEqual(await tab.overflow(".conversation .row", ".conversation .below button"), [], name);
+    };
+    for (const width of [1280, 320]) {
+      await tab.size(width, 800);
+      await covered(tab);
+      await checks(`${width} pixels`);
+      for (let step = 0; step < 6; step += 1) {
+        await scrollBy(tab, -700);
+        await checks(`${width} pixels, step ${step}`);
+      }
+      await tab.click(".conversation .below button");
+      await atEnd(tab, await lastOf(running));
+    }
+    await tab.size(1280, 800);
+    const tree = await tab.aria(".conversation");
+    assert.ok(tree.includes('feed "What was said, oldest first"'), tree);
+    assert.ok(tree.includes("article \""), tree);
+  });
+});
+
+test("a page that is hidden gives its connections back at once, so that another conversation and the Cockpit go on, and it goes on itself when it is shown", async () => {
+  await within(400, async (running, tab, browser) => {
+    const tabs: Tab[] = [tab];
+    await open(running, tab);
+    const last = await lastOf(running);
+    for (let n = 1; n < 3; n += 1) {
+      const before = tabs.at(-1)!;
+      await atEnd(before, last);
+      await live(before);
+      await turn(before, true);
+      await before.waitFor(() => document.querySelector(".conversation .stream")?.textContent === "Paused while the page is hidden.", null);
+      tabs.push(await browser.tab(running.origin));
+      await tabs[n]!.goto(`/ui/${PLACE}`);
+    }
+    const third = tabs[2]!;
+    await atEnd(third, last);
+    await live(third);
+    await scrollBy(third, -1_000_000);
+    const { drawn } = await seen(third);
+    await goesBefore(third, drawn[0]!);
+    const cockpit = await browser.tab(running.origin);
+    await cockpit.goto("/ui/cockpit");
+    await cockpit.wait(".panel.runs tbody tr");
+    await cockpit.close();
+    // What was written while the page was hidden comes when it is shown, once.
+    await tell(running, "append 3");
+    await turn(tab, false);
+    await atEnd(tab, await lastOf(running));
+    await live(tab);
+    const ids = (await seen(tab)).drawn;
+    assert.equal(new Set(ids).size, ids.length);
+    for (const one of tabs.slice(1)) await one.close();
+  });
+});

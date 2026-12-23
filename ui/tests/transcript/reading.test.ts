@@ -1,0 +1,208 @@
+// Where the person reads, on a page of the test's own whose rows have heights that the list learns only as
+// they are drawn: it follows at the end, stands still anywhere else, and draws the rows near the window.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { type Port, Reading } from "../../src/transcript/list/reading.ts";
+
+const WINDOW = 600;
+/** What stands above and below the list on the page. */
+const ABOVE = 200;
+const UNDER = 50;
+
+/** A page that holds the list, and the person who scrolls it. */
+class Page implements Port {
+  readonly reading = new Reading();
+  y = 0;
+  first = 0;
+  end = 0;
+  /** The true height of a row. */
+  readonly truth = (row: number): number => this.changed.get(row) ?? 40 + ((row * 37) & 127);
+  readonly changed = new Map<number, number>();
+  /** The rows whose true heights stand on the page. */
+  readonly #drawn = new Set<number>();
+
+  constructor(count: number) {
+    this.end = count;
+    this.reading.begin(0, count);
+    this.reading.look(this);
+    this.draw();
+  }
+
+  #total(): number {
+    return ABOVE + this.reading.heights.top(this.reading.heights.end) + UNDER;
+  }
+  /** A page that turned lower than the window stands is moved up by the browser. */
+  scrolled = (): number => (this.y = Math.max(0, Math.min(this.y, this.#total() - WINDOW)));
+  below = (): number => Math.max(0, this.#total() - WINDOW - this.y);
+  height = (): number => WINDOW;
+  start = (): number => ABOVE - this.y;
+  to = (y: number): void => {
+    this.y = Math.max(0, Math.min(y, this.#total() - WINDOW));
+  };
+
+  /** Draws the rows that the reading chose, until the same rows stay, as the list does. */
+  draw(): void {
+    for (let turn = 0; turn < 6; turn += 1) {
+      const { from, to } = this.reading.drawn;
+      this.#drawn.clear();
+      for (let row = from; row < to; row += 1) {
+        this.reading.heights.set(row, this.truth(row));
+        this.#drawn.add(row);
+      }
+      this.reading.settle(this);
+      if (this.reading.drawn.from === from && this.reading.drawn.to === to) return;
+    }
+  }
+
+  /** The person scrolls by `by`. */
+  scroll(by: number): void {
+    this.to(this.y + by);
+    this.reading.scrolled(this);
+    this.draw();
+  }
+
+  /** Lines come: `older` at the start and `newer` at the end. */
+  comes(older: number, newer: number): void {
+    this.first -= older;
+    this.end += newer;
+    this.reading.grew(this.first, this.end);
+    this.reading.look(this);
+    this.draw();
+  }
+
+  /** Where a row stands in the window. */
+  place(row: number): number {
+    return ABOVE + this.reading.heights.top(row) - this.y;
+  }
+
+  /** Whether each row that the window shows is drawn. */
+  whole(): boolean {
+    for (let row = this.first; row < this.end; row += 1) {
+      const at = this.place(row);
+      if (at < WINDOW && at + this.reading.heights.height(row) > 0 && !this.#drawn.has(row)) return false;
+    }
+    return true;
+  }
+}
+
+test("it opens at the end, and a line that comes moves it on to the new end", () => {
+  const page = new Page(3_000);
+  assert.equal(page.below(), 0);
+  assert.ok(page.whole());
+  for (let n = 0; n < 5; n += 1) {
+    page.comes(0, 1);
+    assert.equal(page.below(), 0, "the end stays in sight");
+    assert.equal(page.reading.below, 0);
+  }
+});
+
+test("a person who scrolled up is not pulled down by a line that comes, and is told how many came", () => {
+  const page = new Page(3_000);
+  page.scroll(-3);
+  const y = page.y;
+  page.comes(0, 2);
+  page.comes(0, 1);
+  assert.equal(page.y, y, "a move of three pixels is enough");
+  assert.equal(page.reading.below, 3);
+  page.scroll(page.below());
+  assert.equal(page.reading.below, 0, "the end was reached");
+  page.comes(0, 1);
+  assert.equal(page.below(), 0, "and is followed again");
+});
+
+test("the row under the eye stays where it is while older lines come above it and the rows turn out higher or lower", () => {
+  const page = new Page(200);
+  page.scroll(-6_000);
+  for (let n = 0; n < 4; n += 1) {
+    const row = page.reading.heights.rowAt(page.y - ABOVE);
+    const at = page.place(row);
+    page.comes(50, 1);
+    assert.ok(Math.abs(page.place(row) - at) < 1, `row ${row} stood at ${at} and stands at ${page.place(row)}`);
+    page.changed.set(row - 1, 900 + n);
+    page.draw();
+    assert.ok(Math.abs(page.place(row) - at) < 1, "a row above it grew");
+    assert.ok(page.whole());
+    page.scroll(-700);
+  }
+});
+
+test("the row under the eye stays where it is while a row comes between two others, above it or below it", () => {
+  const page = new Page(300);
+  page.scroll(-6_000);
+  const { from, to } = page.reading.drawn;
+  const was = page.place(from + 5);
+  const between = (row: number): void => {
+    page.end += 1;
+    page.reading.inserted(row);
+  };
+  // The true heights go by the number, so the rows after the one that comes keep theirs by what was measured.
+  const heights = Array.from({ length: to - from }, (_, n) => page.reading.heights.height(from + n));
+  between(from + 2);
+  for (const [n, height] of heights.entries()) assert.equal(page.reading.heights.height(from + n + (n < 2 ? 0 : 1)), height);
+  page.reading.settle(page);
+  assert.equal(page.place(from + 6), was);
+  between(to + 3);
+  page.reading.settle(page);
+  assert.equal(page.place(from + 6), was);
+  assert.equal(page.reading.follows, false);
+});
+
+test("only the rows within a window of the window are drawn, wherever it stands and however many there are", () => {
+  for (const count of [500, 20_000]) {
+    const page = new Page(count);
+    for (const by of [0, -5_000, -20_000, 9_000]) {
+      page.scroll(by);
+      const { from, to } = page.reading.drawn;
+      assert.ok(page.whole());
+      assert.ok(to - from <= (3 * WINDOW) / 40 + 2, `${to - from} rows of ${count}`);
+    }
+  }
+});
+
+test("a text at the end that is opened is read from its start, and one that is folded gives its room back", () => {
+  const page = new Page(100);
+  const row = page.end - 1;
+  const at = page.place(row);
+  page.reading.stay(page);
+  page.changed.set(row, 5_000);
+  page.draw();
+  assert.ok(Math.abs(page.place(row) - at) < 1, "the end is not followed into the text");
+  page.scroll(2_000);
+  page.reading.toRow(row);
+  page.changed.set(row, 90);
+  page.draw();
+  assert.ok(page.place(row) >= -1 && page.place(row) < WINDOW, "the row is in sight");
+});
+
+test("an end that is in sight only while the rows after are taken to be lower than they are is not followed", () => {
+  const reading = new Reading();
+  reading.begin(0, 6);
+  let y = 0;
+  const total = (): number => reading.heights.top(6);
+  const port: Port = { scrolled: () => y, below: () => Math.max(0, total() - WINDOW - y), height: () => WINDOW, start: () => -y, to: (to) => void (y = to) };
+  reading.stay(port);
+  reading.drawn = { from: 0, to: 1 };
+  assert.equal(port.below(), 0, "six rows that nobody measured are lower than the window");
+  reading.settle(port);
+  assert.deepEqual([reading.follows, reading.drawn], [false, { from: 0, to: 6 }]);
+  for (let row = 0; row < 6; row += 1) reading.heights.set(row, 300);
+  reading.settle(port);
+  assert.deepEqual([reading.follows, y], [false, 0]);
+});
+
+test("the button goes to the end, and a page that holds less than a window follows as well", () => {
+  const page = new Page(3_000);
+  page.scroll(-40_000);
+  page.comes(0, 7);
+  page.reading.toEnd();
+  page.reading.look(page);
+  page.draw();
+  assert.deepEqual([page.below(), page.reading.below], [0, 0]);
+  const short = new Page(1);
+  short.reading.stay(short);
+  short.draw();
+  short.comes(0, 40);
+  assert.equal(short.below(), 0, "nothing was below it");
+});
