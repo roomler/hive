@@ -241,6 +241,31 @@ impl Parted for Toy {
         }
     }
 
+    /// The runs and the sessions that the events link to a run or a session, through as many
+    /// events as it takes.
+    fn standing(&self, key: &Key) -> Option<Group> {
+        if !self.holds(key) {
+            return None;
+        }
+        let mut group = Group::of(self.runs.keys().next().copied()?);
+        group.runs.clear();
+        group.add(key.clone());
+        loop {
+            let held = group.clone();
+            for (run, track) in &self.runs {
+                if group.runs.contains(run) || !track.sessions.is_disjoint(&group.sessions) {
+                    group.runs.insert(*run);
+                    group.sessions.extend(&track.sessions);
+                }
+            }
+            if group == held {
+                break;
+            }
+        }
+        group.run = group.runs.first().copied().unwrap_or(group.run);
+        Some(group)
+    }
+
     fn names(&self, event: &Stored) -> Vec<Key> {
         let continues =
             toy_harness(event, "continues").map(|(harness, id)| Key::Harness(harness, id));
@@ -248,6 +273,11 @@ impl Parted for Toy {
             .and_then(|id| Uuid::try_parse(&id).ok())
             .map(Key::Event);
         continues.into_iter().chain(about).collect()
+    }
+
+    fn step_back(&mut self, group: &Group, _: &BTreeSet<Uuid>) -> bool {
+        self.forget(group);
+        true
     }
 }
 
@@ -389,6 +419,11 @@ impl Parted for Seen {
     fn holds(&self, key: &Key) -> bool {
         matches!(key, Key::Session(session) if self.0.contains_key(session))
     }
+
+    fn step_back(&mut self, group: &Group, _: &BTreeSet<Uuid>) -> bool {
+        self.forget(group);
+        true
+    }
 }
 
 /// A parted stand-in that counts what it is given for each session, so that an event given twice
@@ -428,6 +463,56 @@ impl Parted for Tally {
 
     fn holds(&self, key: &Key) -> bool {
         matches!(key, Key::Session(session) if self.0.contains_key(session))
+    }
+
+    fn step_back(&mut self, group: &Group, _: &BTreeSet<Uuid>) -> bool {
+        self.forget(group);
+        true
+    }
+}
+
+/// A parted stand-in that reads one kind: how many steps each session took. It cannot take an
+/// event that comes again in place.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub(crate) struct Steps(BTreeMap<SessionId, u64>);
+
+impl Projection for Steps {
+    fn name(&self) -> &'static str {
+        "steps"
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn reads(&self) -> Reads {
+        Reads::Kinds(&["toy.step"])
+    }
+
+    fn apply(&mut self, event: &Stored) {
+        if let Some(session) = event.stated.session {
+            *self.0.entry(session).or_default() += 1;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl Parted for Steps {
+    fn forget(&mut self, group: &Group) {
+        self.0
+            .retain(|session, _| !group.sessions.contains(session));
+    }
+
+    fn holds(&self, key: &Key) -> bool {
+        matches!(key, Key::Session(session) if self.0.contains_key(session))
+    }
+
+    fn step_back(&mut self, group: &Group, _: &BTreeSet<Uuid>) -> bool {
+        self.forget(group);
+        true
     }
 }
 
@@ -1274,10 +1359,11 @@ fn folded_play(seed: u64) -> ((MemoryStore, MemoryFolds), Followers) {
     (bench, followers)
 }
 
-/// A parted projection that cannot take an event that comes again in place is rebuilt with every
-/// other parted one, on the plain catch-up as on the catch-up with the net, and a rebuild of one
-/// parted projection by its name rebuilds them all: none holds a group that another forgot, and
-/// none is given an event twice.
+/// A parted projection that can take an event that comes again neither in place nor by its group is
+/// rebuilt with every other parted one on the plain catch-up, which has no rows to say what folded,
+/// and a rebuild of one parted projection by its name rebuilds them all. On the catch-up with the
+/// net it is rebuilt without the others and forgets the folded group again. So none holds a group
+/// that another forgot, and none is given an event twice.
 #[test]
 fn a_parted_projection_is_never_rebuilt_alone() {
     for way in ["catch_up", "catch_up_folded", "rebuild_one"] {
@@ -1288,8 +1374,9 @@ fn a_parted_projection_is_never_rebuilt_alone() {
                 .rebuild_one("seen", reader.as_ref())
                 .expect("the projection rebuilds");
         } else {
-            // An event of run 3, which stands, comes again: the tally cannot take it in place.
-            bench.push(vec![again(4, at(0, 9), Some(run(3)), Some(session(3)))]);
+            // An event of run 3, which stands, comes again at no run and no session, so that no
+            // group can be taken again for it, and the tally cannot take it in place.
+            bench.push(vec![again(4, at(0, 9), None, None)]);
             if way == "catch_up" {
                 followers
                     .catch_up(reader.as_ref())
@@ -1298,12 +1385,11 @@ fn a_parted_projection_is_never_rebuilt_alone() {
                 let caught = followers
                     .catch_up_folded(reader.as_ref(), bench.folds())
                     .expect("the projections catch up");
-                assert_eq!(
-                    caught.back,
-                    [run(1)],
-                    "no folded group is named, but the rebuild brought back the one folded"
-                );
-                bench.folds().unfold(&caught.back).expect("the rows go");
+                assert_eq!(caught.back, [], "the event names no folded group");
+                assert!(!holds(&followers, 1), "the folded group stays folded");
+                followers
+                    .back(reader.as_ref(), bench.folds(), &[Key::Run(run(1))])
+                    .expect("the group comes back");
             }
         }
         same_as_never_folded(&followers, &bench, way);

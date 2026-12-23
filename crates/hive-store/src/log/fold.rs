@@ -38,8 +38,14 @@
 //!   of the group comes to the group of the event it is about. The rows of a group brought back
 //!   stay until the caller removes them once it stands in memory, and a read takes a group from
 //!   memory where memory holds it. A group that stands while its rows
-//!   stayed, as after a start, is never brought back again: its events would be given twice. A
-//!   parted projection is never rebuilt alone: where one must be rebuilt, every parted one is.
+//!   stayed, as after a start, is never brought back again: its events would be given twice. Where a
+//!   parted projection is rebuilt and what is folded is not known, or it keeps a record of a folded
+//!   group, every parted one is rebuilt with it, and every folded group comes back.
+//! - **An event that comes again** in a group that stands costs that group at most
+//!   (`super::follow`, `follow/again.rs`): a projection takes it in place where it can prove what
+//!   it then holds ([`Parted::takes_again`]), and otherwise steps back from the group and takes
+//!   its events again ([`Parted::standing`], [`Parted::step_back`]). Where the whole log is read
+//!   for it, each group that was folded before is forgotten again after.
 //! - **A part and a record.** A group holds its parts apart from its agent and run record: a
 //!   projection may give a session that ended past the hold as a group of its own, a part, while
 //!   the agent, the run or the lineage that it is of stands, and keep a small record of what
@@ -69,7 +75,7 @@ use hive_core::time::{Duration, Timestamp};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
-use crate::contract::{Position, StoreError, Stored};
+use crate::contract::{Part, Position, StoreError, Stored};
 
 /// How far the hub's clock moves between two folds that a batch runs, one hour, so that a
 /// simulated week folds as a real one does.
@@ -255,6 +261,50 @@ impl Group {
     }
 }
 
+/// What the store knows of the earlier texts of the id of an event that comes again
+/// ([`Parted::takes_again`]).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Before {
+    /// The parts in which two texts of the id ever differed (`Reader::difference`).
+    parts: BTreeSet<Part>,
+    /// The run and the session that each earlier text stated (`Reader::earlier`), where the store
+    /// gives them.
+    places: Option<Vec<(Option<RunId>, Option<SessionId>)>>,
+}
+
+impl Before {
+    /// What the record of the differences and the earlier places of an id say.
+    pub fn new(
+        parts: BTreeSet<Part>,
+        places: Option<Vec<(Option<RunId>, Option<SessionId>)>>,
+    ) -> Self {
+        Self { parts, places }
+    }
+
+    /// Whether every text of the id stated one kind.
+    pub fn same_kind(&self) -> bool {
+        !self.parts.contains(&Part::Kind)
+    }
+
+    /// Whether every text of the id stated one run, one agent, one session and one turn, or left
+    /// out the same of them.
+    pub fn same_tree(&self) -> bool {
+        !self.parts.contains(&Part::Tree)
+    }
+
+    /// Whether every text of the id stated one node.
+    pub fn same_node(&self) -> bool {
+        !self.parts.contains(&Part::Node)
+    }
+
+    /// The run and the session that each earlier text stated, or `None` where the store does not
+    /// give them. The data and the actor of two texts are not told here: two texts of two
+    /// versions, one of which this build does not read, are not compared in them.
+    pub fn places(&self) -> Option<&[(Option<RunId>, Option<SessionId>)]> {
+        self.places.as_deref()
+    }
+}
+
 /// The part of a projection that parts its state by group, beside its `Projection`. It reads no
 /// clock and does no I/O: the time before which a group may fold comes from the hub.
 pub trait Parted {
@@ -286,7 +336,9 @@ pub trait Parted {
     fn forget(&mut self, group: &Group);
 
     /// The end of a fold. Every fold gives it once, after the groups that it forgot, whether or
-    /// not a group folded, and so does a rebuild that folds after each page: the projection
+    /// not a group folded, and so does a rebuild that folds after each page, and a catch-up in which
+    /// the projection took the whole log for an event that came again and then forgot what is
+    /// folded (`super::follow`): the projection
     /// forgets here what it holds of no group and no longer needs, so that its memory stays
     /// bounded where no group folds, as in a home where nothing runs. A fold whose read fails
     /// gives no end, and the next fold gives it. What it forgets is needed neither at the point of
@@ -350,6 +402,46 @@ pub trait Parted {
     fn apart(&self, group: &Group) -> Option<AgentId> {
         let _ = group;
         None
+    }
+
+    /// Takes an event that comes again in place of the earlier event of its id, told what the store
+    /// knows of the earlier texts of the id, and says whether it did: it says so only where what it
+    /// holds after it is what a rebuild from the start gives, whatever the earlier text said. It
+    /// is given every such event of a kind that it reads, and every one whose id was ever of
+    /// another kind. It may never have taken the earlier event, as for `Projection::replace`: a
+    /// group that came back for the event was read below its new position, where the log holds the
+    /// id no more. So it takes back what it holds of the id, if anything, and never what the
+    /// earlier text would have given. Where it says `false`, it may have let go of what it held of
+    /// the id, and the framework asks `Projection::replace`, and takes the group of the event again
+    /// or rebuilds it (`super::follow`, an event that comes again). `false` by default.
+    fn takes_again(&mut self, event: &Stored, before: &Before) -> bool {
+        let _ = (event, before);
+        false
+    }
+
+    /// The group in memory that a run or a session is of, whole: every run, agent and session that
+    /// what it holds links to it, so that the events of its runs and its sessions give again all
+    /// that it holds of any of them. It names no run and no session of a group or a part that
+    /// folded, whose events would come back into memory beside its rows. Only the projection that
+    /// names groups gives one, and by default none is given.
+    fn standing(&self, key: &Key) -> Option<Group> {
+        let _ = key;
+        None
+    }
+
+    /// Steps back from a group that stands, whose events come again next: it forgets what the
+    /// events of the runs and the sessions of the group gave, also what it keeps of the world by
+    /// an event of `again`, the ids of which another text came, and it keeps what the parts of the
+    /// group left to it as they folded. It says whether what it holds once it took those events
+    /// again is what a rebuild from the start gives; where it is not, the projection is rebuilt
+    /// from the whole log. No end of a bring-back need follow ([`Parted::back_ended`]).
+    ///
+    /// `false` by default. Where a projection keeps nothing but what the events that name a run or
+    /// a session of a group gave of that group, and no record of it ([`Parted::record`]), it
+    /// forgets the group as at a fold ([`Parted::forget`]) and says `true`.
+    fn step_back(&mut self, group: &Group, again: &BTreeSet<Uuid>) -> bool {
+        let _ = (group, again);
+        false
     }
 
     /// Takes back the record that it kept of a group ([`Parted::record`]), before the group's own

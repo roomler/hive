@@ -373,6 +373,16 @@ impl Parted for Durable {
         }
         Ok(())
     }
+
+    /// A group with a record is left to the whole log: what its parts left to it comes with none
+    /// of its events.
+    fn step_back(&mut self, group: &Group, _: &BTreeSet<Uuid>) -> bool {
+        let gives = self.record(group).is_none();
+        if gives {
+            self.forget(group);
+        }
+        gives
+    }
 }
 
 /// The answers of a group of the stand-in: a row of `spells` for each of its sessions, of `spans`

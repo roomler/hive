@@ -6,7 +6,7 @@ mod parts;
 
 use core::cell::Cell;
 use core::num::{NonZeroU64, NonZeroUsize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
 use hive_core::id::{AgentId, RunId};
@@ -42,7 +42,7 @@ fn sessions_followers(page: usize) -> Followers {
 /// The projections that `make` gives, given the events of the log up to the change `until`: a
 /// set that never folds, at the position of a step.
 fn never_folded(reader: &dyn Reader, make: &dyn Fn() -> Followers, until: u64) -> Followers {
-    let (mut followers, mut alone) = (make(), BTreeSet::new());
+    let mut followers = make();
     let mut after: Option<Position> = None;
     'read: loop {
         let page = reader
@@ -52,7 +52,7 @@ fn never_folded(reader: &dyn Reader, make: &dyn Fn() -> Followers, until: u64) -
             if event.position.change().get() > until {
                 break 'read;
             }
-            followers.give(event, false, &mut alone);
+            followers.give(event);
             followers.at = Some(event.position);
         }
         after = page.until.or(after);
