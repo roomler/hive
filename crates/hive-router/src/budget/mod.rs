@@ -9,15 +9,17 @@
 //! (`hive_store::projections::cost::day`).
 //!
 //! What a place spent is the API-equivalent money of its requests of known cost, and beside it the
-//! count of its requests of unknown cost ([`Spent`]). An unknown cost is never counted as nothing:
-//! where the count is not 0 the money is the least that was spent, and whoever shows it says "at
-//! least". A budget refuses nothing on account of the count, since nobody knows what those requests
-//! cost. The enforcement raises one item for the person per place and day, or per run, that names
-//! their models and their count.
+//! count of its requests of unknown cost and an estimate of what they cost ([`Spent`]). An unknown
+//! cost is never counted as nothing: where the count is not 0 the money is the least that was spent,
+//! and whoever shows it says so, with the estimate beside it and named as one. A cap is compared with
+//! the two together ([`Spent::weighs`]), so a model that no price table names yet passes no cap. How
+//! those requests are weighed is said in [`weigh`]. A request whose tokens nobody knows weighs nothing
+//! and stands in the count alone. The enforcement raises one item for the person per place and day, or
+//! per run, that names their models and their count.
 //!
-//! What is left of a budget is its cap less what its place spent and what is held of it, and
-//! nothing once the two have reached the cap ([`Standing::left`]). The least that is left of the
-//! budgets that hold a piece of work is what the router weighs as the budget of its state
+//! What is left of a budget is its cap less what its place spent, the estimate with it, and less what
+//! is held of it, and nothing once these have reached the cap ([`Standing::left`]). The least that is
+//! left of the budgets that hold a piece of work is what the router weighs as the budget of its state
 //! ([`left`], `State::budget`). A dial costs what one million output tokens of its model cost, in
 //! the same micro-dollars, so a tier fits where that much is left, the router lowers a tier that
 //! does not fit, and where no tier fits it places nothing (`NoPlacement::OverBudget`). Which budget
@@ -56,8 +58,8 @@
 //!
 //! A place may still spend more than its cap, by at most what the work that runs already and the
 //! work that was placed before the cap was reached may still spend, and what its requests of unknown
-//! cost cost. One start alone can pass the cap too, since a dial is the price of one million output
-//! tokens and no cap on what the work spends.
+//! cost cost more than they were weighed at. One start alone can pass the cap too, since a dial is the
+//! price of one million output tokens and no cap on what the work spends.
 //!
 //! **The account comes last.** The router chooses the account of a launch, and may choose another
 //! for a rotation, so its budget cannot be weighed before the router is asked. The caller, which is
@@ -80,8 +82,11 @@
 
 use hive_core::cost::{Count, MAX_EXACT, Money};
 use hive_core::id::{AccountId, ProjectId, RunId};
+use hive_core::placement::DialSetting;
 use hive_core::time::Timestamp;
 use hive_store::projections::cost::day::{Day, Zone};
+
+pub mod weigh;
 
 /// Where a budget stands.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -154,14 +159,18 @@ pub fn line(run: RunId, above: &dyn Fn(RunId) -> Above) -> (Vec<RunId>, bool) {
     }
 }
 
-/// What a place has spent: the money of its requests of known cost, and how many of its requests
-/// have none.
+/// What a place has spent: the money of its requests of known cost, how many of its requests have
+/// none, and what those are taken to have cost.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Spent {
     /// The sum of the requests whose cost is known.
     pub money: Money,
     /// The requests whose cost is not known, 0 where each has a price.
     pub unpriced: Count,
+    /// What those requests are taken to have cost where a cap is compared, by their tokens
+    /// ([`weigh::Rates`]): nothing where the tokens of none are known. It is no cost, and never stands
+    /// in one sum with [`Self::money`] in what is shown or recorded.
+    pub estimate: Money,
 }
 
 impl Spent {
@@ -169,11 +178,18 @@ impl Spent {
     pub const NONE: Self = Self {
         money: Money::ZERO,
         unpriced: Count::ZERO,
+        estimate: Money::ZERO,
     };
 
     /// Whether the money is all that was spent. Where it is not, it is the least that was.
     pub fn is_whole(&self) -> bool {
         self.unpriced == Count::ZERO
+    }
+
+    /// What a cap is compared with, in micro-dollars: the money, and the estimate of the requests of
+    /// unknown cost.
+    pub fn weighs(&self) -> u64 {
+        self.money.micros().saturating_add(self.estimate.micros())
     }
 }
 
@@ -241,6 +257,20 @@ pub trait Spending {
     /// doc, what is held), each piece once. It is held of the budget of whatever day asks, since
     /// that work spends once it starts.
     fn held(&self, place: Place, at: Timestamp) -> Option<Held>;
+    /// The models of the requests of unknown cost of a place, over a run or on a day, that the price
+    /// table has no price for now, each once and in their order.
+    fn unpriced(&self, place: Place, day: Option<Day>) -> Vec<Unpriced>;
+}
+
+/// A model whose requests stand in a budget and have no price: a price for it takes the place of their
+/// estimate.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Unpriced {
+    /// The model, or `None` where the requests name none.
+    pub model: Option<DialSetting>,
+    /// The model by whose prices they are estimated ([`weigh::Rates::by`]), or `None` where nobody knows
+    /// any price.
+    pub by: Option<DialSetting>,
 }
 
 /// A budget that holds a piece of work, with the day that the work counts on where it is a budget
@@ -258,9 +288,9 @@ pub struct Standing {
 }
 
 impl Standing {
-    /// What is left of the budget, in micro-dollars: its cap less the money known to be spent and
-    /// what is held, and nothing once the two have reached the cap. Where the spend is not whole
-    /// ([`Spent::is_whole`]), it is the most that may be left.
+    /// What is left of the budget, in micro-dollars: its cap less what its place spent, as a cap is
+    /// compared with it ([`Spent::weighs`]), and less what is held, and nothing once the two have
+    /// reached the cap.
     pub fn left(&self) -> u64 {
         let held = self.held.map_or(0, |held| held.money.micros());
         self.unspent().saturating_sub(held)
@@ -268,16 +298,13 @@ impl Standing {
 
     /// What would be left were nothing held, in micro-dollars.
     pub fn unspent(&self) -> u64 {
-        self.budget
-            .cap
-            .micros()
-            .saturating_sub(self.spent.money.micros())
+        self.budget.cap.micros().saturating_sub(self.spent.weighs())
     }
 
-    /// Whether the money known to be spent has reached the cap. The requests of unknown cost never
-    /// reach it by themselves, and neither does what is held.
+    /// Whether what was spent has reached the cap, by the money that is known and the estimate of the
+    /// rest. What is held never reaches it.
     pub fn reached(&self) -> bool {
-        self.spent.money >= self.budget.cap
+        self.spent.weighs() >= self.budget.cap.micros()
     }
 }
 
@@ -443,7 +470,7 @@ mod tests {
     fn spent(text: &str) -> Spent {
         Spent {
             money: dollars(text),
-            unpriced: Count::ZERO,
+            ..Spent::NONE
         }
     }
 
@@ -472,6 +499,10 @@ mod tests {
 
         fn held(&self, place: Place, at: Timestamp) -> Option<Held> {
             held(self.held.get(&place)?.iter().copied(), at)
+        }
+
+        fn unpriced(&self, _: Place, _: Option<Day>) -> Vec<Unpriced> {
+            Vec::new()
         }
     }
 
@@ -893,8 +924,8 @@ mod tests {
     }
 
     #[test]
-    fn requests_of_unknown_cost_are_counted_and_refuse_nothing() {
-        let of = |unpriced: u64| {
+    fn requests_of_unknown_cost_reach_a_cap_by_their_estimate_alone() {
+        let of = |unpriced: u64, estimate: &str| {
             let mut book = Book::default();
             let count = Count::new(unpriced).unwrap_or_else(|error| panic!("{error:?}"));
             book.runs.insert(
@@ -902,6 +933,7 @@ mod tests {
                 Spent {
                     money: dollars("10"),
                     unpriced: count,
+                    estimate: dollars(estimate),
                 },
             );
             let budgets = [budget(Place::Run(run(1)), "250")];
@@ -914,12 +946,23 @@ mod tests {
             };
             holding(&budgets, &work, &Zone::utc(), &book).standing[0]
         };
-        let (known, some) = (of(0), of(4_000));
+        let (known, some) = (of(0, "0"), of(4_000, "0"));
         assert!(known.spent.is_whole());
         assert_eq!(some.spent.unpriced.get(), 4_000);
         assert!(!some.spent.is_whole(), "10 dollars are the least spent");
         assert_eq!((some.left(), some.reached()), (240_000_000, false));
-        assert_eq!(some.left(), known.left());
+        assert_eq!(some.left(), known.left(), "nobody knows their tokens");
+        // The estimate stands beside the money and is taken off the cap with it.
+        let weighed = of(4_000, "30");
+        assert_eq!(weighed.spent.money, dollars("10"));
+        assert_eq!((weighed.left(), weighed.reached()), (210_000_000, false));
+        for (estimate, left, reached) in
+            [("239.999999", 1, false), ("240", 0, true), ("900", 0, true)]
+        {
+            let standing = of(4_000, estimate);
+            let got = (standing.left(), standing.reached());
+            assert_eq!(got, (left, reached), "{estimate}");
+        }
     }
 
     #[test]

@@ -23,7 +23,7 @@ use hive_core::time::Timestamp;
 use hive_registry::file::{FilePath, Files, Item, Memory, Root, Stamp, Standing};
 use hive_registry::kinds::every;
 use hive_registry::registry::{Origin, Registry, Snapshot};
-use hive_router::budget::{Held, Place, Spending, Spent, Work};
+use hive_router::budget::{Held, Place, Spending, Spent, Unpriced, Work};
 use hive_router::contract::{
     AccountState, Dial, For, Headroom, NodeState, Policy, Request, Router, Share, State,
 };
@@ -181,6 +181,10 @@ impl Spending for Spends {
 
     fn held(&self, _: Place, _: Timestamp) -> Option<Held> {
         None
+    }
+
+    fn unpriced(&self, _: Place, _: Option<Day>) -> Vec<Unpriced> {
+        Vec::new()
     }
 }
 

@@ -6,10 +6,10 @@
 
 use std::cell::Cell;
 
-use hive_core::cost::{Count, Money};
+use hive_core::cost::Money;
 use hive_core::id::{AccountId, ProjectId, RANDOM_BYTES, RunId};
 use hive_core::time::Timestamp;
-use hive_router::budget::{Budget, Held, Place, Spending, Spent, Work, holding};
+use hive_router::budget::{Budget, Held, Place, Spending, Spent, Unpriced, Work, holding};
 use hive_store::projections::cost::day::{Day, Zone};
 
 fn at() -> Timestamp {
@@ -29,7 +29,7 @@ impl Turning {
         let turned = self.0.replace(true);
         Spent {
             money: if turned { dollars(25) } else { Money::ZERO },
-            unpriced: Count::ZERO,
+            ..Spent::NONE
         }
     }
 }
@@ -53,6 +53,10 @@ impl Spending for Turning {
             money: dollars(25),
             since: at,
         })
+    }
+
+    fn unpriced(&self, _: Place, _: Option<Day>) -> Vec<Unpriced> {
+        Vec::new()
     }
 }
 
