@@ -17,6 +17,20 @@
 //! | `system`, `stop_hook_summary` | what the hooks said at the end of a turn, or passed where they said nothing |
 //! | `attachment`, `queued_command` | the words that reached the agent while its turn ran |
 //! | a record of [`PASSED`], [`PASSED_ATTACHMENTS`] or `system` `turn_duration` | passed |
+//! | a record that no recording holds, by the two rules below | passed |
+//!
+//! A release of the harness brings records of its own that no recording holds yet. Two rules tell
+//! them from what was said, and what neither tells is not known and is said to be so:
+//!
+//! - **What was said stands in the chain of the conversation.** Each such line of the recordings has
+//!   an id and names the line before it, and no other record does either. So a line of a type of its
+//!   own that has neither, and no message and no content, is a record of the harness's own
+//!   ([`CHAIN`]).
+//! - **An attachment is what the harness lays into the context beside the messages**, so one that is
+//!   not known is the harness's own as well, unless its name says that it may hold what somebody gave,
+//!   as a file, an image or a prompt ([`GIVEN`]).
+//!
+//! The census of the importer goes by no such rule: it names each shape that no recording holds.
 //!
 //! Each value is taken from the text of the line alone, so that one which does not read, as a text
 //! that the harness cut within a surrogate pair, takes no other part of the line with it, and the
@@ -112,6 +126,18 @@ pub const PASSED_ATTACHMENTS: &[(&str, &str)] = &[
     ("total_tokens_reminder", "the tokens used so far"),
 ];
 
+/// The fields of a line that was said, or that holds something which was. A record of a type that no
+/// recording holds is the harness's own where it has none of them.
+pub const CHAIN: &[&str] = &["uuid", "parentUuid", "message", "content", "attachment"];
+
+/// What the name of a kind of attachment holds where the attachment may be what somebody gave: the
+/// person, another agent, or a hook of the person's. One that no recording holds is not known then,
+/// and never passed over.
+pub const GIVEN: &[&str] = &[
+    "audio", "command", "director", "document", "file", "folder", "hook", "image", "link", "mail",
+    "mention", "message", "paste", "pdf", "prompt", "resource", "select", "url",
+];
+
 /// How many parts a line may hold. The recordings hold two at the most, and what a line gives stays
 /// near its own size in memory where it holds no more of them than this. A line of more is not
 /// known.
@@ -158,6 +184,7 @@ const READ: &[&str] = &[
     "tool_use_id",
     "trigger",
     "type",
+    "uuid",
 ];
 
 /// The fields of an object that are read, each as its text in the line. One that stands twice counts
@@ -266,6 +293,9 @@ pub fn read(line: &[u8], whose: Whose) -> Line {
         "assistant" => assistant(&fields, whose),
         "user" => user(&fields, whose),
         "attachment" => attachment(&fields),
+        _ if is_name(&kind) && CHAIN.iter().all(|field| fields.get(field).is_none()) => {
+            Some(Line::Passed)
+        }
         _ => None,
     };
     read.unwrap_or_else(|| Line::Unknown {
@@ -285,8 +315,13 @@ fn second(fields: &Fields<'_>, kind: &str) -> Option<String> {
         "system" => string(fields, "subtype"),
         _ => None,
     }?;
+    is_name(&second).then_some(second)
+}
+
+/// Whether `word` is a plain name, as the harness gives one to a type.
+fn is_name(word: &str) -> bool {
     let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte);
-    ((1..=64).contains(&second.len()) && second.bytes().all(plain)).then_some(second)
+    (1..=64).contains(&word.len()) && word.bytes().all(plain)
 }
 
 /// What was said in a line, and by whom, with the time and the request that the line states. `None`
@@ -565,7 +600,9 @@ fn attachment(fields: &Fields<'_>) -> Option<Line> {
         return Some(Line::Passed);
     }
     if kind != "queued_command" {
-        return None;
+        let name = kind.to_ascii_lowercase();
+        let own = is_name(&name) && !GIVEN.iter().any(|word| name.contains(word));
+        return own.then_some(Line::Passed);
     }
     // A prompt that came while a turn ran has no `user` line: this one alone says it. It is given
     // as the agent got it, and who gave it is not read.
