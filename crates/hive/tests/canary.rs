@@ -30,6 +30,13 @@
 //! prompts logged, so the receiver of telemetry is given the value as well. The export of
 //! telemetry runs to a collector of the test on the loopback address.
 //!
+//! The daemon keeps the input of a hook that ended a turn until its session ends (`ends.rs`), and
+//! says of some words of a sender that it does not know them (`skips.rs`). So the last words of the
+//! model in the second session hold its value, and the record of the ends is searched while that
+//! session stands. The value then comes as the name of a point of a hook, as the name of an event
+//! and the `query_source` of a request of telemetry, and as a parameter that a route refuses and
+//! quotes back to its own sender, which is the one answer that is not searched.
+//!
 //! Two shorter tests hold what a daemon leaves behind that ends while it holds a value itself:
 //!
 //! - **A kill while it takes a value.** Hooks of a call whose output is the value come to the
@@ -79,12 +86,14 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use hive::daemon::ends::FOLDER as ENDS;
 use hive::daemon::home::{HOME_VAR, others_may_write, read_api_file};
 use hive::daemon::hub::HOOK_MOST;
 use hive::daemon::kept::listen_on;
 use hive::daemon::listen::{self, Config};
 use hive::daemon::sources::{SystemClock, SystemEntropy, pause};
 use hive::daemon::spool::waiting;
+use hive::daemon::taken::TAKEN;
 use hive::vault::By;
 use hive::vault::files::HomeFiles;
 use hive_claude::setup::{Entries, Form, plan};
@@ -131,6 +140,9 @@ const AFTER_TELEMETRY: &str = "019af463-8f9b-7005-8203-0a0b0c0d0e03";
 /// The command and the output of the call of the case, as the case gives them.
 const CASE_COMMAND: &str = "cargo test";
 const CASE_OUTPUT: &str = "test result: ok";
+
+/// The last words of the model in the case.
+const CASE_LAST: &str = "Done.";
 
 /// The prompt of the case.
 const CASE_PROMPT: &str = "Run the tests of the shop.";
@@ -603,6 +615,31 @@ impl Search<'_> {
         }
     }
 
+    /// Waits until the record of the ends in `home` holds an end of the session `id`, and looks for
+    /// every value in every form, and for the token, in what it holds. A file of another session may
+    /// go while it looks, as that session ended.
+    fn kept_end(&mut self, home: &Path, id: &str) {
+        let folder = home.join(TAKEN).join(ENDS);
+        let deadline = Deadline::after(WAIT);
+        loop {
+            let kept: Vec<Vec<u8>> = files(&folder)
+                .iter()
+                .filter_map(|file| fs::read(file).ok())
+                .collect();
+            for end in &kept {
+                self.bytes("the record of the ends of turns", end);
+            }
+            if kept.iter().any(|end| contains(end, id.as_bytes())) {
+                return;
+            }
+            assert!(
+                !deadline.passed(),
+                "the record of the ends holds the end of a turn within {WAIT:?}"
+            );
+            pause(TICK);
+        }
+    }
+
     /// Looks for every value in every form, and for the token, in every file under `root` but
     /// those of `allowed`.
     fn tree(&mut self, root: &Path, allowed: &[PathBuf]) {
@@ -922,8 +959,9 @@ fn use_of(node: hive_core::id::NodeId) -> UseOf {
 }
 
 /// The telemetry of a session as Claude Code posts it where the text of its prompts is logged
-/// (`OTEL_LOG_USER_PROMPTS`): the prompt, and the result of its call.
-fn telemetry(session: &str, prompt: &str) -> String {
+/// (`OTEL_LOG_USER_PROMPTS`): the prompt, and the result of its call. With them come an event and
+/// the source of a request that the adapter does not know, each by the name `unknown`.
+fn telemetry(session: &str, prompt: &str, unknown: &str) -> String {
     let nanos = 1_893_456_100_u64 * 1_000_000_000;
     let text = |key: &str, value: &str| json!({ "key": key, "value": { "stringValue": value } });
     let record = |attributes: Vec<Value>| json!({ "timeUnixNano": nanos.to_string(), "attributes": attributes });
@@ -943,6 +981,18 @@ fn telemetry(session: &str, prompt: &str) -> String {
             text("tool_name", "Bash"),
             text("success", "true"),
             text("duration_ms", "12"),
+        ]),
+        record(vec![
+            text("event.name", unknown),
+            text("session.id", session),
+        ]),
+        record(vec![
+            text("event.name", "api_request"),
+            text("session.id", session),
+            text("prompt.id", &prompt_id),
+            text("request_id", "canary-request"),
+            text("query_source", unknown),
+            text("model", "a-model"),
         ]),
     ] }] }] })
     .to_string()
@@ -1090,6 +1140,11 @@ fn no_planted_value_reaches_what_hive_keeps_also_after_a_forced_crash() {
     without_grant.plant(CASE_PROMPT, &prompt);
     without_grant.plant(CASE_COMMAND, "cat .env");
     without_grant.plant(CASE_OUTPUT, &line);
+    without_grant.plant(CASE_LAST, &format!("The key is {line}."));
+    // Its turn ends with the value in the last words of the model, and the session goes on.
+    let last = without_grant.before("SessionEnd");
+    without_grant.play(last);
+    search.kept_end(&place.home, WITHOUT_GRANT);
     let transcript_without_grant = without_grant.end();
     until_logged(&place.home, "tool.finished", 2);
     until_logged(&place.home, "session.ended", 2);
@@ -1128,13 +1183,32 @@ fn no_planted_value_reaches_what_hive_keeps_also_after_a_forced_crash() {
         &place.home,
         "POST",
         "/telemetry/claude-code/v1/logs",
-        telemetry(WITHOUT_GRANT, &prompt).as_bytes(),
+        telemetry(WITHOUT_GRANT, &prompt, &pasted).as_bytes(),
     );
     assert!(
         (200..300).contains(&status),
         "the receiver of telemetry takes the logs: {status}"
     );
     said.push(("the answer of the receiver of telemetry".to_owned(), body));
+    // The value as a word that the daemon does not know: the point of a hook, and a parameter that
+    // a route quotes back to its own sender alone.
+    let unknown = json!({ "hook_event_name": pasted, "session_id": WITHOUT_GRANT }).to_string();
+    let hooked = place.run(&["hook", "claude-code"], unknown.as_bytes(), &[]);
+    said.push((
+        "the output of a hook at an unknown point".to_owned(),
+        hooked.stdout,
+    ));
+    said.push((
+        "the errors of a hook at an unknown point".to_owned(),
+        hooked.stderr,
+    ));
+    let (status, _) = ask(
+        &place.home,
+        "GET",
+        &format!("/v1/events?after={}%20", segment(&pasted)),
+        b"",
+    );
+    assert!((400..500).contains(&status), "no event has such an id");
     // A session after the telemetry, whose run the export sends after the receiver took the
     // prompt, so that what the export sends after it is searched as well.
     let after_telemetry = Session::new(&place, AFTER_TELEMETRY, &[]);
@@ -1192,10 +1266,18 @@ fn no_planted_value_reaches_what_hive_keeps_also_after_a_forced_crash() {
     }
 
     second.stop();
-    search.bytes(
-        "the errors of the daemon started again",
-        second.said().as_bytes(),
-    );
+    let errors = second.said();
+    search.bytes("the errors of the daemon started again", errors.as_bytes());
+    for unknown in [
+        "does not read its point, which is none that Hive knows",
+        "does not read an event, which is none that Hive knows",
+        "holds requests of a query_source that the adapter does not know",
+    ] {
+        assert!(
+            errors.contains(unknown),
+            "the daemon says that a word came that it does not know: {unknown}"
+        );
+    }
     search.bytes("what the export sent", &collector.taken());
     for (place, bytes) in &said {
         search.bytes(place, bytes);
