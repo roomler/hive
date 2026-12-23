@@ -62,6 +62,8 @@ test("export-214 at its last checkpoint: every panel shows the figures of the an
     {
       id: "01b8eef3-1bc0-70d5-85e9-7d3ce5fec033",
       item: "01b8eef3-1bc0-70d5-85e9-7d3ce5fec033",
+      state: "open",
+      waits: true,
       session: "01b8eec3-8040-74d5-907d-13a4b93e5f9f",
       worker: null,
       number: 1,

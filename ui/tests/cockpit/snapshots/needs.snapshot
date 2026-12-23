@@ -19,9 +19,9 @@ exports[`the panel draws the items with their numbers, and a session that no ite
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
 <p class="label">then</p>
 <p class="missing">what the agent then does is missing</p></li></ol></div>
-<p class="alarm unseen">Words of this item are missing here. Do not answer before you have read the whole.</p><i data-part="actions" name="Hive" run>session null, item 01b8eef3-1bc0-70d5-85e9-000000000007</i></li>
+<p class="alarm unseen">Words of this item are missing here. Do not answer before you have read the whole.</p><i data-part="actions" state="open" name="Hive" run>session null, item 01b8eef3-1bc0-70d5-85e9-000000000007</i></li>
 <li data-id="01b8eef3-1bc0-70d5-85e9-000000000002" value="2" class=""><span class="who">reviewer</span> <span class="name">shop-backend/export-214</span> <span class="alarm">question 4m</span> <span class="note">put aside until 22:34</span><div class="said">
 <p class="missing">what it asks is missing</p></div>
-<p class="alarm unseen">Words of this item are missing here. Read the whole where it was asked, in the session itself, before you answer.</p><i data-part="actions" name="reviewer" run="shop-backend/export-214">session 01b8eec3-8040-74d5-907d-13a4b93e5f9f, item 01b8eef3-1bc0-70d5-85e9-000000000002</i></li>
+<p class="alarm unseen">Words of this item are missing here. Read the whole where it was asked, in the session itself, before you answer.</p><i data-part="actions" state="open" name="reviewer" run="shop-backend/export-214">session 01b8eec3-8040-74d5-907d-13a4b93e5f9f, item 01b8eef3-1bc0-70d5-85e9-000000000002</i></li>
 <li data-id="01b8eea8-0900-7994-acb0-bafeb1bbe6ac" class="unnumbered"><span class="who">coordinator</span> <span class="name">shop-backend/export-214</span> <span class="alarm">idle for you 2m</span> <span class="elsewhere">cannot be answered here</span><i data-part="actions" name="coordinator" run="shop-backend/export-214">session 01b8eea8-0900-7994-acb0-bafeb1bbe6ac, item null</i></li></ol></section>
 `;

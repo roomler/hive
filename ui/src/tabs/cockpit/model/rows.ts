@@ -9,6 +9,7 @@
 // the block that brings it: budgets (B36), plans (B45), the progress of tasks (`tasks` is null in
 // phase 1), the name of a workspace (B43). An observed placement has no tier, and the row shows its model in the place of the tier.
 
+import type { ItemState } from "../../../api/generated.ts";
 import type { RunTone } from "../../../shell/words.ts";
 
 /** The head of the page. */
@@ -30,6 +31,12 @@ export interface NeedRow {
   id: string;
   /** The item of the inbox, or nothing for a session that no item names. */
   item: string | null;
+  /** Where the item stands, as the API says it, or nothing for a session that no item names. */
+  state: ItemState | null;
+  /** Whether it waits for the person: a session that waits, an item that is open or that a rule took,
+   * and one in a state that this page does not know, which may. A row that does not is no alarm, and
+   * the count of the panel leaves it out. */
+  waits: boolean;
   /** The session that waits, or nothing for an item of no session, such as a plan, and for one whose
    * session ended, as a failure, on which no part can act. */
   session: string | null;
@@ -58,7 +65,8 @@ export interface NeedRow {
   /** What its next message costs once the cache is cold: `$4.10`. */
   coldStart: string | null;
   /** What more an item says, each in a few words: `3 blocked`, `a late answer costs $4.10`, `put
-   * aside until 22:15`, `answered by the rule late-yes`. */
+   * aside until 22:15`, `answered by the rule late-yes`. Of an item that waits no more it is what
+   * became of it alone: `answered`. */
   notes: string[];
   /** The words of the item, or nothing for a session that no item names. */
   said: SaidRow | null;

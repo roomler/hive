@@ -7,9 +7,10 @@ in a box of its own, and what Hive says of them, the number of an option, the re
 answer in force, stands outside every box. Where words are missing or were cut, the row says so before
 the parts, in which the person answers. Where the API cut a list, the
 count says `+` and the foot says that there are more. Where the read of the inbox failed, the panel
-says so and never that nothing needs the person. A part beside a row is given the session, the `id`,
-and the item, each where the row has one, with the agent, the run and the node by which the person tells
-the session from another. -->
+says so and never that nothing needs the person. An item that waits no more says what became of it, is
+no alarm and is left out of the count. A part beside a row is given the session, the `id`, and the item
+with its state, each where the row has one, with the agent, the run and the node by which the person
+tells the session from another. -->
 <script setup lang="ts">
 import type { CockpitPart } from "../parts.ts";
 import { ELSEWHERE, INBOX_UNREAD, MORE_ITEMS, MORE_NEEDS, type NeedRow, NO_QUESTION, NO_TEXT, NO_THEN } from "../model/rows.ts";
@@ -20,12 +21,12 @@ defineProps<{ rows: NeedRow[]; more: boolean; unread: boolean; parts: CockpitPar
 
 <template>
   <section aria-labelledby="needs-title" class="panel needs">
-    <h2 id="needs-title">Needs you ({{ rows.length }}{{ more ? "+" : "" }})</h2>
+    <h2 id="needs-title">Needs you ({{ rows.filter((row) => row.waits).length }}{{ more ? "+" : "" }})</h2>
     <p v-if="unread" class="alarm" role="status">{{ INBOX_UNREAD }}</p>
     <p v-if="rows.length === 0 && !unread" class="empty">Nothing needs you.</p>
     <ol v-else-if="rows.length > 0">
       <li v-for="row in rows" :key="row.id" :data-id="row.id" :value="row.item === null ? undefined : (row.number ?? undefined)" :class="row.number === null ? 'unnumbered' : undefined">
-        <span class="who">{{ row.agent }}</span> <template v-if="row.run !== ''"><span class="name">{{ row.run }}</span>{{ " " }}</template><span class="alarm">{{ row.what }} {{ row.since }}</span>
+        <span class="who">{{ row.agent }}</span> <template v-if="row.run !== ''"><span class="name">{{ row.run }}</span>{{ " " }}</template><span :class="row.waits ? 'alarm' : undefined">{{ row.what }} {{ row.since }}</span>
         <template v-if="row.cache !== null">{{ " " }}<span>{{ row.cache === "cold" ? "cache cold" : `cold in ${row.cache}` }}</span></template>
         <template v-if="row.coldStart !== null">{{ " " }}<span>cold start {{ row.coldStart }}</span></template>
         <template v-for="note in row.notes" :key="note">{{ " " }}<span class="note">{{ note }}</span></template>
@@ -43,7 +44,7 @@ defineProps<{ rows: NeedRow[]; more: boolean; unread: boolean; parts: CockpitPar
           <template v-if="row.said.answer !== null"><p class="label">answered</p><Words :text="row.said.answer" of="the answer in force" /></template>
         </div>
         <p v-if="row.unseen.length > 0" class="alarm unseen">{{ row.unseen.join(" ") }}</p>
-        <template v-for="part in parts" :key="part.name"><component :is="part.component" :data-part="part.name" v-if="part.place === 'row'" :id="row.session" :item="row.item" :worker="row.worker" :name="row.agent" :run="row.run" :node="row.node" /></template>
+        <template v-for="part in parts" :key="part.name"><component :is="part.component" :data-part="part.name" v-if="part.place === 'row'" :id="row.session" :item="row.item" :state="row.state" :worker="row.worker" :name="row.agent" :run="row.run" :node="row.node" /></template>
       </li>
     </ol>
     <p v-if="more" class="more">{{ rows.some((row) => row.item !== null) ? MORE_ITEMS : MORE_NEEDS }}</p>
