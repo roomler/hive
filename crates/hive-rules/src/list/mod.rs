@@ -54,6 +54,8 @@ pub struct Ordered {
     on: BTreeMap<Point, Vec<usize>>,
     /// What each point does when the list cannot be asked.
     unreachables: Unreachables,
+    /// The names of the rules of the file that read what a worker starts on.
+    read_starts_on: BTreeSet<RuleName>,
 }
 
 impl Ordered {
@@ -90,7 +92,26 @@ impl Ordered {
             from,
             on,
             unreachables,
+            read_starts_on: BTreeSet::new(),
         })
+    }
+
+    /// This list, of which these rules read what a worker starts on
+    /// ([`defined::Defined::reads_starts_on`]).
+    #[must_use]
+    pub fn reading_starts_on(mut self, rules: impl IntoIterator<Item = RuleName>) -> Self {
+        self.read_starts_on.extend(rules);
+        self
+    }
+
+    /// The names of the rules on `point` that read what a worker starts on, in the order in which they
+    /// are asked. Whoever makes the ask looks for the model only where there is one, since it may
+    /// stand in files, and names these rules where nobody knows it: none of them matched by it, and
+    /// nothing else tells.
+    pub fn read_starts_on(&self, point: Point) -> impl Iterator<Item = &RuleName> {
+        let places = self.on.get(&point).map_or(&[][..], Vec::as_slice);
+        let names = places.iter().map(|&at| self.rules[at].name());
+        names.filter(|name| self.read_starts_on.contains(name))
     }
 
     /// Every rule with where it comes from, in the order in which it is asked.

@@ -135,11 +135,16 @@ pub fn make(
 ) -> Result<Ordered, Refused> {
     let built_in = order::built_in(&definitions.settings, handles);
     let mut file: Vec<Arc<dyn Rule>> = Vec::with_capacity(definitions.rules.len());
+    let mut read_starts_on = Vec::new();
     for definition in &definitions.rules {
         let rule = Defined::new(definition.clone()).map_err(Refused::Definition)?;
+        if rule.reads_starts_on() {
+            read_starts_on.push(rule.name().clone());
+        }
         file.push(Arc::new(rule));
     }
     let list = Ordered::of(sanitizer, built_in, file).map_err(Refused::List)?;
+    let list = list.reading_starts_on(read_starts_on);
     guard(&list, handles.profiles.as_ref())?;
     Ok(list)
 }

@@ -202,6 +202,34 @@ fn the_built_in_rules_stand_before_the_rules_of_the_file() {
     );
 }
 
+/// The daemon looks for the model of a worker only where a rule of the file reads it: one that looks for
+/// a text in the input and does not allow, at the point of the call.
+#[test]
+fn the_list_names_the_rules_of_the_file_that_read_what_a_worker_starts_on() {
+    let at = [Point::ToolAboutToRun];
+    let of = |rule: &str, at: &[Point], texts: &[&str]| {
+        let mut definition = deny(rule, at, Unreachable::Open);
+        definition.when.input = texts.iter().map(|text| (*text).to_owned()).collect();
+        definition
+    };
+    let mut allows = of("allows", &at, &["model-a"]);
+    allows.act = Act::Allow;
+    let definitions = Definitions {
+        settings: Settings::default(),
+        rules: vec![
+            of("first", &at, &["model-a"]),
+            of("no-text", &at, &[]),
+            allows,
+            of("a-result", &[Point::ToolResultBack], &["model-a"]),
+            of("second", &at, &["model-b"]),
+        ],
+    };
+    let list = make(SanitizerRules::of_this_build(), &definitions, &handles())
+        .unwrap_or_else(|error| panic!("the list is made: {error}"));
+    let read = list.read_starts_on(Point::ToolAboutToRun);
+    assert_eq!(read.collect::<Vec<_>>(), [&name("first"), &name("second")]);
+}
+
 #[test]
 fn a_definition_that_puts_an_agent_on_a_hot_point_is_refused_by_name() {
     for &point in Point::ALL {

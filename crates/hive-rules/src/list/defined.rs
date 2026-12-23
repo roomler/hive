@@ -214,8 +214,14 @@ impl Defined {
     fn names_the_model(&self, ask: &Ask) -> bool {
         let model = ask.starts_on.as_ref().and_then(StartsOn::model);
         let texts = &self.definition.when.input;
-        self.definition.act != Act::Allow
+        self.reads_starts_on()
             && model.is_some_and(|model| texts.iter().any(|text| model.as_str().contains(text)))
+    }
+
+    /// Whether the rule looks for a text in the model that a worker starts on: one with texts of the
+    /// input that does not allow (the module doc).
+    pub fn reads_starts_on(&self) -> bool {
+        self.definition.act != Act::Allow && !self.definition.when.input.is_empty()
     }
 }
 
@@ -607,9 +613,11 @@ mod tests {
         assert!(allows.holds(&named));
         named.starts_on = Some(StartsOn::NotKnown);
         assert!(allows.holds(&named));
-        // A rule with no text says nothing of a model.
+        // A rule with no text says nothing of a model, so it reads none, as one that allows.
         let any = rule(When::default(), deny());
         assert!(any.holds(&spawns(None)));
+        assert!(rule(when("Agent"), deny()).reads_starts_on());
+        assert!(!any.reads_starts_on() && !allows.reads_starts_on());
     }
 
     #[test]
