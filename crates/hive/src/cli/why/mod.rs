@@ -50,6 +50,9 @@
 //! hold. Where a decision set the record of the host, its values are no report of what the host runs
 //! with, and none is shown.
 //!
+//! The session is named as for every command (`look::named`): by its id, by the characters of it that
+//! the surfaces show, or by the name of its run.
+//!
 //! `--limit` and `--next` page as the API does, and the last line names the session with the
 //! `--next` of the page after it. With `--json` it prints the page of `GET /v1/placements` as the
 //! daemon gave it, and asks nothing for the names. A session that the daemon does not have ends the
@@ -73,7 +76,7 @@ use hive_core::time::Timestamp;
 
 use super::code::Code;
 use super::events::short;
-use super::look::{Fault, Look};
+use super::look::{Fault, Look, named};
 use super::out::figure;
 use super::out::text::{Align, Column, Table, WIDTH, cut, printable};
 use super::runs::PAGE;
@@ -90,10 +93,10 @@ pub const COMMAND: Command = Command {
     words: &[
         Word {
             name: "<session>",
-            value: Value::Id("session"),
+            value: Value::Session,
             many: false,
             required: false,
-            about: "The session, by its id: that of the newest decision where none is given.",
+            about: "The session, by its id or the name of its run: that of the newest decision where none is given.",
         },
         PAGE[0],
         PAGE[1],
@@ -777,8 +780,12 @@ fn run(call: &mut Call<'_, '_>) -> Code {
     let (Some(look), parsed) = (call.look, call.parsed) else {
         return Code::Failed;
     };
-    let mut session: Option<String> = parsed.one("<session>").map(str::to_owned);
-    if session.is_none() {
+    let session = if let Some(word) = parsed.one("<session>") {
+        match named::session(look, word) {
+            Ok(named) => Some(named),
+            Err(not) => return not.said(call),
+        }
+    } else {
         let newest = look.get::<PlacementPage>(
             "placements.list",
             "/v1/placements",
@@ -789,14 +796,14 @@ fn run(call: &mut Call<'_, '_>) -> Code {
                 let Some(view) = page.typed.items.first() else {
                     return call.show(&page.raw, |_| no_decision(look, None));
                 };
-                session = Some(view.session.to_string());
+                Some(view.session)
             }
             Err(fault) => return call.fault(&fault),
         }
-    }
+    };
     let mut params: Vec<(&str, String)> = Vec::new();
-    if let Some(session) = &session {
-        params.push(("session", session.clone()));
+    if let Some(session) = session {
+        params.push(("session", session.to_string()));
     }
     for (word, param) in [("--limit", "limit"), ("--next", "next")] {
         if let Some(value) = parsed.one(word) {
@@ -807,12 +814,11 @@ fn run(call: &mut Call<'_, '_>) -> Code {
         Ok(page) => page,
         Err(fault) => return call.fault(&fault),
     };
-    let id = session.and_then(|text| text.parse::<SessionId>().ok());
     // The list answers an id that the daemon does not have as one with no decision.
     if page.typed.items.is_empty()
-        && let Some(id) = id
+        && let Some(session) = session
         && let Err(fault) =
-            look.get::<One<SessionView>>("sessions.get", &format!("/v1/sessions/{id}"), &[])
+            look.get::<One<SessionView>>("sessions.get", &format!("/v1/sessions/{session}"), &[])
     {
         return call.fault(&fault);
     }
@@ -820,7 +826,7 @@ fn run(call: &mut Call<'_, '_>) -> Code {
         return super::out::shown(call.out.json(&page.raw));
     }
     if page.typed.items.is_empty() {
-        return super::out::shown(call.out.text(&no_decision(look, id)));
+        return super::out::shown(call.out.text(&no_decision(look, session)));
     }
     let read = match Read::of(look, &page.typed.items) {
         Ok(read) => read,
@@ -2021,6 +2027,34 @@ mod tests {
                 format!("/v1/placements?session={}", session()),
             ]
         );
+    }
+
+    /// The word names the session that it names for every command (`look::named`), and no decision is
+    /// asked for where it names none.
+    #[test]
+    fn a_session_is_named_as_for_every_command() {
+        let id = "5d20f6a1-8f9b-7000-8203-04059c41be07";
+        let mut view = fake::session(1, (12, 701), "running", None, None);
+        view["session"]["id"] = json!(id);
+        let daemon = daemon(json!([]))
+            .with("/v1/runs?name=", fake::page(json!([])))
+            .with(&format!("/v1/sessions/{id}"), fake::one(view.clone()))
+            .with("/v1/sessions?", fake::page(json!([view])));
+        let (code, output, errors) = ran(&daemon, &["why", "9c41be07"]);
+        assert_eq!((code, errors.as_str()), (Code::Done, ""));
+        assert_eq!(
+            output,
+            format!("No decision of the router is recorded for the session {id}.\n")
+        );
+        let decisions = [format!("/v1/placements?session={id}")];
+        assert_eq!(asked(&daemon), decisions);
+        let (code, output, errors) = ran(&daemon, &["why", "9c41be08"]);
+        assert_eq!((code, output.as_str()), (Code::NotThere, ""));
+        assert!(
+            errors.starts_with("hive why: No session is \"9c41be08\"."),
+            "{errors}"
+        );
+        assert_eq!(asked(&daemon), decisions);
     }
 
     #[test]
