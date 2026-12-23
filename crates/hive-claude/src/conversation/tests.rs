@@ -668,6 +668,74 @@ fn a_new_attachment_is_the_harness_s_own_unless_its_name_says_that_somebody_gave
     }
 }
 
+/// Of what somebody may have given the harness keeps what it told the agent, as that a file changed.
+#[test]
+fn a_new_attachment_that_somebody_gave_is_what_the_harness_told_the_agent_of_it() {
+    let told = json!([{"content": "The file barn.txt changed."}, {"content": "It has 7 lines."}]);
+    for kind in ["edited_text_file", "hook_additional_context", "a_new_image"] {
+        let line = with(attachment_line(kind), "rendered", told.clone());
+        assert_eq!(
+            read_value(&line, Whose::Session),
+            items_by(
+                By::Harness,
+                [
+                    words("The file barn.txt changed."),
+                    words("It has 7 lines.")
+                ]
+            ),
+            "{kind}"
+        );
+        // Where the line keeps no words of it, it is said to be not known.
+        for rendered in [
+            json!([]),
+            json!("a text"),
+            json!([{"content": 7}]),
+            Value::Null,
+        ] {
+            assert_eq!(
+                read_value(&with(line.clone(), "rendered", rendered), Whose::Session),
+                unknown(&format!("attachment:{kind}"))
+            );
+        }
+    }
+    // What the harness lays into the context by itself stays its own, whatever it told the agent.
+    let own = with(attachment_line("a_new_reminder"), "rendered", told.clone());
+    assert_eq!(read_value(&own, Whose::Session), Line::Passed);
+    // And a kind that is no plain name is passed over nowhere.
+    let odd = with(attachment_line("two words"), "rendered", told);
+    assert!(matches!(read_value(&odd, Whose::Session), Line::Items(_)));
+}
+
+/// A `system` line is the harness's word to the person, so its text is given whatever it is about.
+#[test]
+fn a_new_system_line_with_a_text_is_words_of_the_harness() {
+    for kind in ["away_summary", "a_new_notice", "two words"] {
+        let line = with(system_line(kind), "content", json!("The barn was counted."));
+        for whose in [Whose::Session, Whose::Worker] {
+            assert_eq!(
+                read_value(&line, whose),
+                items_by(By::Harness, [words("The barn was counted.")]),
+                "{kind}"
+            );
+        }
+    }
+    for content in [
+        Value::Null,
+        json!(""),
+        json!(7),
+        json!(["a"]),
+        json!({"text": "a"}),
+    ] {
+        assert_eq!(
+            read_value(
+                &with(system_line("a_new_notice"), "content", content),
+                Whose::Session
+            ),
+            unknown("system:a_new_notice")
+        );
+    }
+}
+
 /// The record names the account and its organisation, so it gives nothing in any form, not even a
 /// line that is not known.
 #[test]
