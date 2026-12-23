@@ -15,7 +15,9 @@
 //! | `system`, `compact_boundary` | the compaction, with what started it |
 //! | `system`, `local_command` | what a command printed, of the harness, or the command as it was typed, of nobody named |
 //! | `system`, `stop_hook_summary` | what the hooks said at the end of a turn, or passed where they said nothing |
+//! | `system` of a subtype that no recording holds, with a text | the text, as words of the harness |
 //! | `attachment`, `queued_command` | the words that reached the agent while its turn ran |
+//! | `attachment` that somebody may have given, by the second rule below | what the harness told the agent of it, as words of the harness |
 //! | a record of [`PASSED`], [`PASSED_ATTACHMENTS`] or `system` `turn_duration` | passed |
 //! | a record that no recording holds, by the two rules below | passed |
 //!
@@ -28,7 +30,8 @@
 //!   ([`CHAIN`]).
 //! - **An attachment is what the harness lays into the context beside the messages**, so one that is
 //!   not known is the harness's own as well, unless its name says that it may hold what somebody gave,
-//!   as a file, an image or a prompt ([`GIVEN`]).
+//!   as a file, an image or a prompt ([`GIVEN`]). Of such a one the harness keeps what it told the
+//!   agent, and that is given. Where it keeps nothing of it, the line is not known.
 //!
 //! The census of the importer goes by no such rule: it names each shape that no recording holds.
 //!
@@ -131,8 +134,8 @@ pub const PASSED_ATTACHMENTS: &[(&str, &str)] = &[
 pub const CHAIN: &[&str] = &["uuid", "parentUuid", "message", "content", "attachment"];
 
 /// What the name of a kind of attachment holds where the attachment may be what somebody gave: the
-/// person, another agent, or a hook of the person's. One that no recording holds is not known then,
-/// and never passed over.
+/// person, another agent, or a hook of the person's. One that no recording holds is never passed over
+/// then.
 pub const GIVEN: &[&str] = &[
     "audio", "command", "director", "document", "file", "folder", "hook", "image", "link", "mail",
     "mention", "message", "paste", "pdf", "prompt", "resource", "select", "url",
@@ -589,7 +592,11 @@ fn system(fields: &Fields<'_>) -> Option<Line> {
         }
         // How long a turn took.
         "turn_duration" => return Some(Line::Passed),
-        _ => return None,
+        // A line of this type is the harness's word to the person, whatever it is about.
+        _ => {
+            let text = string(fields, "content").filter(|text| !text.is_empty())?;
+            vec![What::Words(Raw::new(text))]
+        }
     };
     items(fields, said.into_iter().map(|what| (by, what)).collect())
 }
@@ -599,13 +606,18 @@ fn attachment(fields: &Fields<'_>) -> Option<Line> {
     if PASSED_ATTACHMENTS.iter().any(|(passed, _)| *passed == kind) {
         return Some(Line::Passed);
     }
-    if kind != "queued_command" {
-        let name = kind.to_ascii_lowercase();
-        let own = is_name(&name) && !GIVEN.iter().any(|word| name.contains(word));
-        return own.then_some(Line::Passed);
-    }
     // A prompt that came while a turn ran has no `user` line: this one alone says it. It is given
-    // as the agent got it, and who gave it is not read.
+    // as the agent got it, and who gave it is not read. Of any other that somebody may have given it
+    // is the harness that tells the agent, in words of its own.
+    let by = if kind == "queued_command" {
+        By::Unstated
+    } else {
+        let name = kind.to_ascii_lowercase();
+        if is_name(&name) && !GIVEN.iter().any(|word| name.contains(word)) {
+            return Some(Line::Passed);
+        }
+        By::Harness
+    };
     let Parts(rendered) = value(fields.get("rendered")?.get())?;
     let said = rendered
         .into_iter()
@@ -613,7 +625,7 @@ fn attachment(fields: &Fields<'_>) -> Option<Line> {
             let what = value::<Fields<'_>>(part.get())
                 .and_then(|part| string(&part, "content"))
                 .map_or_else(|| unknown(None, part), |text| What::Words(Raw::new(text)));
-            (By::Unstated, what)
+            (by, what)
         })
         .collect();
     items(fields, said)
