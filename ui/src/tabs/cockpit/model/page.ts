@@ -23,6 +23,7 @@ import type {
   SessionView,
   Words,
 } from "../../../api/generated.ts";
+import { visible } from "../../../shell/visible.ts";
 import { accountName, agentState, cacheWords, countdown, dayOf, head, money, percent, runState, since, span, timeOfDay } from "../../../shell/words.ts";
 import { endedToday, holdsNothing, type Loaded } from "../load.ts";
 import {
@@ -276,14 +277,10 @@ function itemOf(loaded: Loaded, item: InboxItemView, seen: Seen): NeedRow {
   };
 }
 
-/** What a character of an agent's words may not do: act as a control character, turn the direction
- * of the text around it, or stand unseen, as the fillers that are drawn as a blank do. */
-const UNSEEN = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}\u2800]/gu;
-
-/** The text of `words` with every such character but a new line and a tab written as its escape, as
- * `\u{1b}`, as the terminal writes it. */
+/** The text of `words` with every character that hides or turns the text around it written as its
+ * escape (`../../../shell/visible.ts`). */
 export function plain(words: Words): string {
-  return words.text.replace(/\r\n/g, "\n").replace(UNSEEN, (one) => (one === "\n" || one === "\t" ? one : `\\u{${one.codePointAt(0)!.toString(16)}}`));
+  return visible(words.text);
 }
 
 /** The words of an item. An API that gives none leaves every one out, and the options keep their

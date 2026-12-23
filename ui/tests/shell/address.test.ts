@@ -105,6 +105,8 @@ test("the other parameters of a query are passed over", () => {
 /** A window of the test's own: the entries of its history, and where it stands among them. */
 class Window implements Place {
   entries: string[];
+  /** The data of each entry, as the history of a browser keeps it. */
+  data: unknown[] = [null];
   at = 0;
   #moves = new Set<() => void>();
 
@@ -118,15 +120,20 @@ class Window implements Place {
     return at === -1 ? { pathname: url, search: "" } : { pathname: url.slice(0, at), search: url.slice(at) };
   }
 
-  history = {
-    pushState: (_data: unknown, _unused: string, url: string) => {
-      this.entries = [...this.entries.slice(0, this.at + 1), url];
-      this.at += 1;
+  history = ((window: Window) => ({
+    get state(): unknown {
+      return structuredClone(window.data[window.at]);
     },
-    replaceState: (_data: unknown, _unused: string, url: string) => {
-      this.entries[this.at] = url;
+    pushState(data: unknown, _unused: string, url: string): void {
+      window.entries = [...window.entries.slice(0, window.at + 1), url];
+      window.data = [...window.data.slice(0, window.at + 1), structuredClone(data)];
+      window.at += 1;
     },
-  };
+    replaceState(data: unknown, _unused: string, url: string): void {
+      window.entries[window.at] = url;
+      window.data[window.at] = structuredClone(data);
+    },
+  }))(this);
 
   onMove(run: () => void): () => void {
     this.#moves.add(run);

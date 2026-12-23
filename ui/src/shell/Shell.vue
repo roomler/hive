@@ -1,6 +1,7 @@
 <!-- The shell: the head with the project filter, the links of the tabs that are built, the tab of
 the address under its title, and a line that says how live the page is. The head always names the
-choice of projects, so that a narrowed view is never taken for the whole.
+choice of projects, so that a narrowed view is never taken for the whole. Where the address names a
+view that is no tab ([`./views.ts`]), it stands in the place of the tab, and no link is the current one.
 
 Accessibility: the skip link comes first, and the order of the focus is the order of reading. The
 links of the tabs are links, and the current one says so to a reader (`aria-current`) and to the
@@ -17,9 +18,12 @@ import Filter from "./filter/Filter.vue";
 import type { LiveState } from "./live/store.ts";
 import type { Router } from "./router.ts";
 import { collect, shown, type TabEntry } from "./tabs.ts";
+import { collectViews, type ViewEntry, VIEWS, viewsOf } from "./views.ts";
 
 /** Every tab that is built, found by its folder. */
 const TABS = collect(import.meta.glob<{ tab: TabEntry }>("../tabs/*/tab.ts", { eager: true }));
+/** Every view that is built, found by its folder. */
+const BUILT = collectViews(import.meta.glob<{ view: ViewEntry }>("../*/view.ts", { eager: true }), TABS);
 
 /** What the status line says of the live stream. */
 const LIVE: Record<LiveState, string> = {
@@ -37,7 +41,9 @@ const props = defineProps<{ shell: Shell; router: Router; notice: string }>();
 provide(SHELL, props.shell);
 
 const tabs = computed(() => shown(TABS, props.shell.installation.value.serves));
-const current = computed(() => tabs.value.find((tab) => tab.name === props.router.address.value.tab) ?? null);
+const views = computed(() => shown(BUILT, props.shell.installation.value.serves));
+provide(VIEWS, viewsOf(props.router, props.shell.chosen, views));
+const current = computed(() => [...tabs.value, ...views.value].find((one) => one.name === props.router.address.value.tab) ?? null);
 const view = computed(() => (current.value === null ? null : defineAsyncComponent(current.value.load)));
 const said = computed(() => [props.notice, LIVE[props.shell.live.state.value]].filter((text) => text !== "").join(". "));
 
@@ -47,10 +53,10 @@ const title = ref<HTMLElement | null>(null);
 // A root address, or one that names a tab that is not shown, stands for the start of the first tab
 // shown.
 watch(
-  [tabs, () => props.router.address.value],
-  ([list, address]) => {
+  [tabs, current, () => props.router.address.value],
+  ([list, one, address]) => {
     const first = list[0];
-    if (first !== undefined && !list.some((tab) => tab.name === address.tab)) {
+    if (first !== undefined && one === null) {
       props.router.go(toTab(address, first.name), true);
     }
   },

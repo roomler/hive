@@ -57,6 +57,16 @@ test("the credential goes in Authorization alone, and the request that redeems a
   assert.equal(redeem.init.body, JSON.stringify({ code: "c1" }), "the code is in the body of the one request that redeems it");
 });
 
+test("the stream of a conversation is asked as that of the events is, with the id of the last frame on a reconnect", async () => {
+  const { api, sent } = client(() => answer(200, {}));
+  const { signal } = new AbortController();
+  await api.stream("transcripts.live", { values: { session: "s 1" }, query: { agent: "a1", after: "9.c" } }, null, signal);
+  await api.stream("transcripts.live", { values: { session: "s 1" }, query: { agent: "a1" } }, "12.d", signal);
+  assert.deepEqual(sent.map((one) => one.target), ["/v1/transcripts/s%201/live?agent=a1&after=9.c", "/v1/transcripts/s%201/live?agent=a1"]);
+  assert.deepEqual(sent.map((one) => new Headers(one.init.headers).get("Last-Event-ID")), [null, "12.d"]);
+  assert.ok(sent.every((one) => new Headers(one.init.headers).get("Authorization") === "Bearer t1" && one.init.signal === signal));
+});
+
 test("a reconnect of the stream names the id of the last frame taken", async () => {
   const { api, sent } = client(() => answer(200, {}));
   const signal = new AbortController().signal;

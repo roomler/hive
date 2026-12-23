@@ -41,7 +41,7 @@ export function collect(modules: Record<string, { tab: TabEntry }>): TabEntry[] 
   return tabs;
 }
 
-/** The tabs that the daemon serves every resource of. */
-export function shown(tabs: TabEntry[], serves: readonly Resource[]): TabEntry[] {
+/** The tabs, or the views, that the daemon serves every resource of. */
+export function shown<E extends { needs: Resource[] }>(tabs: readonly E[], serves: readonly Resource[]): E[] {
   return tabs.filter((tab) => tab.needs.every((resource) => serves.includes(resource)));
 }
