@@ -1,13 +1,22 @@
 <!-- The timeline of the sessions of one agent (`../model/inside.ts`): a drawing for the eye alone,
 one bar for each session with the cause of the rotation that started it and a mark at each
 compaction, and beside it a table of the generations and a list of the compactions, which say the
-same to a reader and hold the figures. The class of a live bar is `bar-live`, since the theme's
+same to a reader and hold the figures. Where the daemon serves conversations, each session of the table
+has the link to its own. The class of a live bar is `bar-live`, since the theme's
 `.live` is the status line of the shell. -->
 <script setup lang="ts">
+import { computed } from "vue";
+
+import { useViews } from "../../../shell/views.ts";
+import Door from "../../../transcript/Door.vue";
+import { view as conversation } from "../../../transcript/view.ts";
 import type { Timeline } from "../model/inside.ts";
 import { generationTitle } from "../model/strip.ts";
 
 defineProps<{ timeline: Timeline; name: string; hosted: boolean }>();
+
+const views = useViews();
+const opens = computed(() => views?.shows(conversation.name) === true);
 </script>
 
 <template>
@@ -50,6 +59,7 @@ defineProps<{ timeline: Timeline; name: string; hosted: boolean }>();
               <th scope="col">Context</th>
               <th scope="col">Requests</th>
               <th scope="col">Cost</th>
+              <th v-if="opens" scope="col">Conversation</th>
             </tr>
           </thead>
           <tbody>
@@ -67,6 +77,7 @@ defineProps<{ timeline: Timeline; name: string; hosted: boolean }>();
               <td>{{ row.context }}</td>
               <td>{{ row.requests }}</td>
               <td>{{ row.cost }}</td>
+              <td v-if="opens"><Door :whose="{ session: row.id, agent: null }" :of="`${row.generation} of ${name}`" /></td>
             </tr>
           </tbody>
         </table>
