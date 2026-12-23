@@ -87,6 +87,7 @@ pub mod record;
 pub mod registry;
 #[cfg(windows)]
 pub mod remove;
+pub mod serving;
 pub mod session;
 pub(crate) mod shell;
 pub mod steps;

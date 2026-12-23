@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use hive::setup::harness::{Again, Look, Profile};
 use hive::setup::layout::Layout;
 use hive::setup::record::{FileDone, HarnessDone, LogonDone, PathDone, Record};
-use hive::setup::steps::{Found, Options, Outcome, Plan, State, Step, next_of_the_harness, plan};
+use hive::setup::serving::Serving;
+use hive::setup::steps::{
+    Found, Options, Outcome, Plan, State, Step, last_words, next_of_the_harness, plan,
+};
 use hive_core::place::System;
 use hive_testkit::runner::home::Home;
 
@@ -48,6 +51,8 @@ fn found(installed: bool) -> Found {
         away: Vec::new(),
         gone: Vec::new(),
         wrong: Vec::new(),
+        serving: Serving::Not { before: false },
+        first: None,
         entry: None,
         stale: Vec::new(),
         lines_kept: Vec::new(),
@@ -207,7 +212,8 @@ fn an_upgrade_stops_the_daemon_through_the_installed_binary_before_it_replaces_i
         [
             Step::Guard,
             Step::StopDaemon {
-                program: program.clone()
+                program: program.clone(),
+                other: None
             },
             Step::PlaceBinary {
                 source: found.this.clone(),
@@ -225,6 +231,91 @@ fn an_upgrade_stops_the_daemon_through_the_installed_binary_before_it_replaces_i
             .any(|step| matches!(step, Step::StopDaemon { .. })),
         "setup run again from the installed binary does not stop its daemon"
     );
+}
+
+/// The daemon that setup finds goes on only where it runs the program at setup's place, in this
+/// build: `daemon start` starts none beside it.
+#[test]
+fn a_daemon_of_another_program_is_stopped_before_anything_is_placed() {
+    let stops = |found: &Found| {
+        let steps = plan(&Options::default(), found).steps;
+        assert_eq!(steps[0], Step::Guard);
+        match &steps[1] {
+            Step::StopDaemon { program, other } => Some((program.clone(), other.clone())),
+            _ => None,
+        }
+    };
+    let other = full(&["work", "elsewhere", "hive"]);
+    let mut first = found(false);
+    for (serving, stopped) in [
+        (Serving::Not { before: true }, None),
+        (Serving::Other(other.clone()), Some(Some(other.clone()))),
+        (Serving::Unknown, Some(None)),
+    ] {
+        first.serving = serving;
+        let expected = stopped.map(|other| (first.this.clone(), other));
+        assert_eq!(stops(&first), expected, "none is installed yet");
+    }
+    let mut again = found(true);
+    again.this = again.layout.program();
+    again.this_is_installed = true;
+    for (serving, stopped) in [
+        (Serving::Ours, None),
+        (Serving::Unknown, None),
+        (Serving::Other(other.clone()), Some(Some(other.clone()))),
+    ] {
+        again.serving = serving;
+        let expected = stopped.map(|other| (again.layout.program(), other));
+        assert_eq!(stops(&again), expected, "setup again from its place");
+    }
+    let undo = Options {
+        undo: true,
+        ..Options::default()
+    };
+    let steps = plan(&undo, &again).steps;
+    assert!(
+        !steps
+            .iter()
+            .any(|step| matches!(step, Step::StopDaemon { .. })),
+        "undo has a step of its own"
+    );
+}
+
+/// Setup ends with what no step says: a page from before needs a new code where the daemon is
+/// another one now, and which other program a terminal finds first.
+#[test]
+fn the_last_words_name_the_page_and_the_other_program() {
+    let options = Options::default();
+    let mut found = found(true);
+    let code = |found: &Found| {
+        let says = last_words(&options, found);
+        says.iter().any(|says| {
+            says.contains("asks for a new code")
+                && says.contains(" open")
+                && says.contains("HIVE_HOME")
+        })
+    };
+    for (serving, this_is_installed, anew) in [
+        (Serving::Not { before: false }, true, false),
+        (Serving::Not { before: true }, true, true),
+        (Serving::Ours, true, false),
+        (Serving::Ours, false, true),
+        (Serving::Other(full(&["work", "elsewhere"])), true, true),
+    ] {
+        found.this_is_installed = this_is_installed;
+        found.serving = serving;
+        assert_eq!(code(&found), anew, "{:?}", found.serving);
+    }
+    found.serving = Serving::Ours;
+    found.this_is_installed = true;
+    assert!(last_words(&options, &found).is_empty());
+    let first = full(&["work", "elsewhere", "hive"]);
+    found.first = Some(first.clone());
+    let says = last_words(&options, &found);
+    assert_eq!(says.len(), 1, "{says:?}");
+    for part in [first, found.layout.program(), found.layout.bin.clone()] {
+        assert!(says[0].contains(&part.display().to_string()), "{says:?}");
+    }
 }
 
 #[test]
