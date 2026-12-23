@@ -322,14 +322,16 @@ impl KnownSessions for Unknown {
     }
 }
 
-/// The context of the tests: a clock that stands, entropy of a seed, and nothing known but the
-/// account of each session, where one is given.
+/// The context of the tests: a clock that stands, entropy of a seed that each observation has of its
+/// own, as each draw of a daemon is new, and nothing known but the account of each session, where one
+/// is given.
 struct Standing(Option<AccountRef>);
 
 impl Observing for Standing {
     fn with(&self, observe: &mut dyn FnMut(&Cx<'_>)) {
         let clock = SimulatedClock::new(at());
-        let entropy = SeededEntropy::new(7);
+        static SEEDS: AtomicU64 = AtomicU64::new(1);
+        let entropy = SeededEntropy::new(SEEDS.fetch_add(1, Ordering::SeqCst));
         observe(&Cx::new(
             NodeId::new(at(), [7; RANDOM_BYTES]),
             &clock,
@@ -3688,6 +3690,13 @@ fn a_limit_in_the_stream_is_taken_once_for_the_account_that_the_session_was_plac
     let folder = kept_folders(home.folder())
         .remove(&session)
         .expect("the launched session is kept for the next start");
+    // The part keeps that it took a limit a moment after the intake has it.
+    daemon.within("that the limit was taken is kept", || {
+        std::fs::read(folder.join(LIMITS))
+            .ok()
+            .and_then(|kept| serde_json::from_slice::<serde_json::Value>(&kept).ok())
+            .is_some_and(|kept| kept["taken"].as_u64() > Some(0))
+    });
     drop(launched);
     let limits = taken.limited(session);
     assert!(
@@ -3917,6 +3926,174 @@ fn limits_knowing(home: &Home, account: Option<AccountRef>) -> Arc<Taken> {
     daemon.start(&mut launched);
     daemon.within("each stream is given", || launched.held().is_empty());
     taken
+}
+
+/// The ids and the shares of the limits that the intake took, as the store orders them: by their
+/// times, and those of one time by their ids.
+fn in_order(taken: &Taken) -> Vec<(EventId, u32)> {
+    let all = taken.0.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut limits: Vec<_> = all
+        .values()
+        .flatten()
+        .flat_map(|(_, observed)| &observed.events)
+        .filter_map(|event| match &event.data {
+            Data::AccountLimitObserved(limit) => Some((event.at, event.id, limit.used.parts())),
+            _ => None,
+        })
+        .collect();
+    limits.sort_unstable();
+    limits.into_iter().map(|(_, id, used)| (id, used)).collect()
+}
+
+/// A limit whose taking was not kept is given again, and the store takes it for the first.
+#[test]
+fn a_limit_that_is_given_a_second_time_has_the_id_of_the_first() {
+    let given = |name| {
+        let home = Home::new(name).expect("a folder");
+        let came = Some(at().unix_millis() - 1_000);
+        let lines = [0.4, 0.9].map(|share| (limit_line("allowed", share, 3_600), came));
+        gone_with(&home, 1, &lines);
+        in_order(&limits_knowing(&home, None))
+    };
+    let first = given("launched-part-limit-first");
+    assert_eq!(first.len(), 2);
+    assert_eq!(
+        first,
+        given("launched-part-limit-second"),
+        "one reading has two ids: look at limit in crates/hive-claude/src/launch/control.rs"
+    );
+}
+
+/// An intake that took a limit and does not return until it is let go: what a daemon that is killed
+/// between the taking of a limit and the keeping of its place leaves.
+#[derive(Default)]
+struct Hangs {
+    taken: Taken,
+    go: AtomicBool,
+}
+
+impl Intake for Hangs {
+    fn take(&self, session: SessionId, observed: Observed) -> io::Result<()> {
+        self.taken.take(session, observed)?;
+        let (_open, pause) = mpsc::channel::<()>();
+        while !self.taken.limited(session).is_empty() && !self.go.load(Ordering::SeqCst) {
+            let _ = pause.recv_timeout(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+}
+
+/// The next part starts after the intake took a limit and before its place is kept. It gives the
+/// limit again, and the store holds one reading.
+#[test]
+fn a_part_that_starts_before_a_limit_is_kept_as_taken_gives_the_store_one_reading() {
+    let home = Home::new("launched-part-limit-gap").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let mut steps = turns(1);
+    steps.insert(
+        1,
+        Step::Limit {
+            window: "five_hour".into(),
+            used_percent: 87,
+            resets_at_ms: 60_000,
+        },
+    );
+    let daemon = Daemon::new(home.folder()).with_kit(&kit, steps);
+    let hangs = Arc::new(Hangs::default());
+    let intake = Arc::clone(&hangs) as Arc<dyn Intake>;
+    let mut launched = part_into(home.folder(), &kit, intake, 60_000);
+    daemon.start(&mut launched);
+    let session = daemon
+        .ask(
+            &launched,
+            "sessions.launch",
+            None,
+            &launch_body("Pick the apples."),
+        )
+        .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status))
+        .expect("a launch names its session");
+    daemon.within("the limit is taken", || {
+        !hangs.taken.limited(session).is_empty()
+    });
+    drop(launched);
+    let taken = Arc::new(Taken::default());
+    let mut next = part(every_seam(home.folder()), &kit, &taken);
+    daemon.start(&mut next);
+    daemon.within(
+        "the limit is given again: this test no longer starts a part in the gap",
+        || !taken.limited(session).is_empty(),
+    );
+    drop(next);
+    hangs.go.store(true, Ordering::SeqCst);
+
+    let mut store = MemoryStore::new(StoreId::new(hive_core::clock::Draw::given(
+        at(),
+        [11; RANDOM_BYTES],
+    )));
+    for taken in [&hangs.taken, &*taken] {
+        assert_eq!(taken.limited(session), [(placed_account(), at())]);
+        store
+            .append(limits_as_text(taken))
+            .expect("the store takes them");
+    }
+    assert_eq!(
+        events(&store.reader()).len(),
+        1,
+        "one reading is held twice: look at limit in crates/hive-claude/src/launch/control.rs"
+    );
+}
+
+/// The events of the limits that the intake took, as the store takes them.
+fn limits_as_text(taken: &Taken) -> Vec<String> {
+    let all = taken.0.lock().unwrap_or_else(PoisonError::into_inner);
+    all.values()
+        .flatten()
+        .flat_map(|(_, observed)| &observed.events)
+        .filter(|event| matches!(event.data, Data::AccountLimitObserved(_)))
+        .map(|event| serde_json::to_string(event).expect("an event as JSON"))
+        .collect()
+}
+
+/// Of two limits of one window that came at one time, the one of the later line of a stream is the
+/// later one, whatever its share, and of two sessions the one with the larger share.
+#[test]
+fn two_limits_of_one_time_are_ordered_by_their_place_or_by_their_share() {
+    let line = |share| {
+        (
+            limit_line("allowed", share, 3_600),
+            Some(at().unix_millis() - 1_000),
+        )
+    };
+    let home = Home::new("launched-part-limit-one-time").expect("a folder");
+    gone_with(&home, 1, &[line(0.9), line(0.4), line(0.4), line(0.6)]);
+    let limits = in_order(&limits_knowing(&home, None));
+    let shares: Vec<u32> = limits.iter().map(|(_, used)| *used).collect();
+    assert_eq!(
+        shares,
+        [900_000, 400_000, 400_000, 600_000],
+        "look at limit in crates/hive-claude/src/launch/control.rs"
+    );
+    assert!(
+        limits.windows(2).all(|pair| pair[0].0 < pair[1].0),
+        "two limits of one time have no order: {limits:?}"
+    );
+    for (first, second) in [(0.4, 0.9), (0.9, 0.4)] {
+        let home = Home::new("launched-part-limit-larger").expect("a folder");
+        // The line of the smaller share stands later in its stream.
+        let earlier = || (serde_json::json!({ "type": "system" }), None);
+        for (n, share) in [(1, first), (2, second)] {
+            let lines = [earlier(), line(share)];
+            gone_with(&home, n, &lines[usize::from(share > 0.5)..]);
+        }
+        let limits = in_order(&limits_knowing(&home, None));
+        let shares: Vec<u32> = limits.iter().map(|(_, used)| *used).collect();
+        assert_eq!(
+            shares,
+            [400_000, 900_000],
+            "the larger share does not stand: look at id in crates/hive-claude/src/launch/stream/limits.rs"
+        );
+    }
 }
 
 /// Of three sessions that the part holds at once, each limit is of the account of its own session,

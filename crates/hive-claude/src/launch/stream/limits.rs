@@ -20,6 +20,9 @@
 //! gives none of a window that was reset since ([`WAS_RESET`]), nor one whose line came at a time
 //! that nobody kept ([`NO_TIME`]), but for a refusal whose reset is ahead.
 //!
+//! Of two readings of one window the later one counts. The ids of two that came at one time order
+//! them ([`id`]).
+//!
 //! The line names no account. It is the one that Hive gave the session
 //! ([`hive_adapter::Known::account`]), and where Hive knows none the line gives no event. The
 //! stream writes the kind only where the declaration names it as the writer
@@ -28,6 +31,7 @@
 use hive_adapter::Skipped;
 use hive_core::account::{Limit, LimitWindow, Share};
 use hive_core::cost::Money;
+use hive_core::event::EventId;
 use hive_core::id::ExternalId;
 use hive_core::placement::AccountRef;
 use hive_core::time::Timestamp;
@@ -111,6 +115,24 @@ pub fn read(line: &[u8], account: Option<AccountRef>) -> Result<Limit, Skipped> 
     })
 }
 
+/// The id of a reading at `at`, which the store takes for the later of two of one time where it is
+/// the greater one: the one of the larger `share`, in parts per million, and of two with one share
+/// the one whose line `begins` later in its stream, up to its first 4 GiB. The rest tells apart
+/// what the reading is `of`, its session, account and window. Nothing of it is drawn, so a reading
+/// that is given a second time with its time has the same id, and the store keeps it once.
+pub fn id(at: Timestamp, share: u32, begins: u64, of: &str) -> EventId {
+    // FNV-1a, whose result is the same in every build.
+    let hash = of.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    let rest_of = (hash ^ (hash >> 32)) & 0x3f_ffff;
+    let begins = begins.min(u64::from(u32::MAX));
+    let [_, _, first, second] = (share >> 8).to_be_bytes();
+    let rest = (u64::from(share & 0xff) << 54) | (begins << 22) | rest_of;
+    let [a, b, c, d, e, f, g, h] = rest.to_be_bytes();
+    EventId::new(at, [first, second, a, b, c, d, e, f, g, h])
+}
+
 /// Whether `line` tells of a request that the provider refused, since the window is used up.
 pub fn refused(line: &[u8]) -> bool {
     serde_json::from_slice::<Told<'_>>(line)
@@ -163,6 +185,34 @@ mod tests {
             fingerprint: AccountFingerprint::try_from(String::from("3f9a0c12b7e4d561"))
                 .expect("a fingerprint"),
         }
+    }
+
+    /// Whatever was drawn, the share decides before the place, and each bit of either counts.
+    #[test]
+    fn the_ids_of_two_readings_of_one_time_order_them_by_share_and_then_by_place() {
+        let at = Timestamp::from_unix_millis(1_790_000_000_000).expect("a time");
+        let ordered = [
+            (0, 0),
+            (0, u64::from(u32::MAX)),
+            (1, 0),
+            (255, 9),
+            (256, 8),
+            (999_999, 8),
+            (1_000_000, 0),
+            (1_000_000, 1),
+            (1_000_000, 1 << 31),
+        ];
+        for pair in ordered.windows(2) {
+            for (one, other) in [("one", "other"), ("other", "one")] {
+                let low = id(at, pair[0].0, pair[0].1, one);
+                let high = id(at, pair[1].0, pair[1].1, other);
+                assert!(low < high, "{pair:?}: {low} is not before {high}");
+                assert_eq!(high.made_at(), Some(at));
+            }
+        }
+        let [one, other] = ["one", "other"].map(|of| id(at, 7, 7, of));
+        assert_ne!(one, other, "two sessions may tell one reading at one time");
+        assert_eq!(one, id(at, 7, 7, "one"), "one reading has two ids");
     }
 
     fn told(info: &Value) -> Result<Limit, Skipped> {
