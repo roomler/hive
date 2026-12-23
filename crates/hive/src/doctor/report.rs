@@ -46,6 +46,8 @@ pub enum Id {
     Database,
     /// The folder of the bodies lists, and each entry in it reads.
     Bodies,
+    /// No hook lies aside in the spool that the daemon could not read.
+    Spool,
     /// The vault gives the values by which Hive masks what it stores.
     Vault,
     /// The daemon of the home answers with the proof of its nonce, and is of this build.
@@ -82,12 +84,13 @@ pub enum Id {
 
 impl Id {
     /// Every check, in the order of the table.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Binary,
         Self::Marks,
         Self::Home,
         Self::Database,
         Self::Bodies,
+        Self::Spool,
         Self::Vault,
         Self::Daemon,
         Self::Logon,

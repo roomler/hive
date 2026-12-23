@@ -45,12 +45,13 @@ pub const NAME: &str = "doctor";
 pub const ABOUT: &str = "Checks an installation and says what to fix.";
 
 /// The names of the checks, in the order of [`Id::ALL`]: the values of `--only`.
-pub const CHECKS: [&str; 18] = [
+pub const CHECKS: [&str; 19] = [
     "binary",
     "marks",
     "home",
     "database",
     "bodies",
+    "spool",
     "vault",
     "daemon",
     "logon",
