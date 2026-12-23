@@ -223,7 +223,7 @@ fn program_of(process: u32) -> Option<PathBuf> {
 }
 
 /// Ends the process of this id, a daemon of a home of the test.
-fn end_process(process: u32) {
+pub(crate) fn end_process(process: u32) {
     let id = process.to_string();
     #[cfg(windows)]
     let ended = Command::new("taskkill").args(["/PID", &id, "/F"]).output();
