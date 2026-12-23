@@ -16,7 +16,8 @@
 //!   `409 command_conflict` ([`ErrorCode::CommandConflict`](crate::contract::error::ErrorCode::CommandConflict)). So a client that lost an answer sends the command again and nothing
 //!   happens twice.
 //! - A command that the server takes is answered `202` with [`Accepted`]: the event that records
-//!   it, and the cursor after which that event appears on the live stream. A command that a check
+//!   it, and the cursor after which that event appears on the live stream. The command that sets a
+//!   budget says more beside it ([`crate::contract::budgets`]). A command that a check
 //!   before writing refuses, such as an answer that does not fit its question, is
 //!   `422 command_refused`, with the rule in the message.
 //! - The codes `command_conflict` and `command_refused` and the answer `202`
@@ -25,7 +26,7 @@
 //!   `other`. The first commands are those of `secrets` ([`crate::contract::secrets`]),
 //!   in revision 10, and those of a session ([`crate::contract::launch`]), in revision 12.
 //! - Beside the two routes of the door, only a command takes a `POST`, and a route is a command
-//!   where it answers `202` ([`crate::contract::routes::Answer::Accepted`]). Every other `POST`
+//!   where it answers `202` ([`crate::contract::routes::Answer::is_command`]). Every other `POST`
 //!   is `405`, or `501` under a reserved resource and for a command of a resource that the server
 //!   does not serve yet ([`crate::contract::door::Reached::Refused`]). A command of a session
 //!   is `422 command_refused` at the door while the setting steer is off.

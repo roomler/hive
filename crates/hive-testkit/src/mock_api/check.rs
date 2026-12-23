@@ -94,16 +94,18 @@
 //! `Options::without`, by which a test of this module shows the check a server that is not built
 //! that far. Of the resources of a later phase whose routes are built behind the switch of their
 //! phase, it serves the inbox (`LATER` of `serve.rs`) and not `secrets`, as a server with that
-//! switch on that is built as far as the inbox, so the check asks the inbox as any resource that
-//! a server names and holds the routes of `secrets` to `501 not_built` on it. The same holds for
-//! `transcripts`, unless the mock was started with conversations (`Options::transcripts`): the seed
-//! log holds none, so the check asks their door, their paths and their refusals on a server that
-//! names them, and the tests of each server hold their answers.
+//! switch on that is built as far as the inbox, so the check asks the inbox as any resource that a
+//! server names and holds the routes of `secrets` to `501 not_built` on it. The same holds for
+//! `transcripts` and `budgets`, unless the mock was started with them (`Options::transcripts`,
+//! `Options::budgets`): the seed log holds no conversation, and a command that sets a budget would
+//! write, so the check asks their door, their paths and their refusals on a server that names them,
+//! and the tests of each server hold their answers.
 //!
 //! A server built further than the mock names a resource of a later phase that the mock leaves
-//! out, as `secrets` once the daemon serves the vault. The example of `installation.get` lets it
-//! name such a resource beside those of the example, each in the order of the contract
-//! ([`Resource::ALL`]), and no resource of phase 1, reserved or unknown that the example has not.
+//! out, as `secrets` once the daemon serves the vault, and `budgets` once it sets one. The example
+//! of `installation.get` lets it name such a resource beside those of the example, each in the order
+//! of the contract ([`Resource::ALL`]), and no resource of phase 1, reserved or unknown that the
+//! example has not.
 //! The example of each of its routes holds only that the mock does not serve it, `501 not_built`,
 //! so it holds nothing of that server and is not asked: a command of it would write to the log,
 //! which the check reads as still. The door, the paths and the refusals ask its routes as those of
@@ -160,7 +162,7 @@
 //!
 //! # The connections of a run
 //!
-//! A run asks 10,913 requests and streams of the mock, which names no conversations, and 10,926 of
+//! A run asks 10,988 requests and streams of the mock, which names no conversations, and 11,001 of
 //! a server that names them. It asks its requests over a connection that it keeps while the server
 //! keeps it (the module doc of `client.rs`, The connection that a check keeps), and opens a
 //! connection of its own for each stream, for each request whose case frames its body itself, for
@@ -185,7 +187,7 @@
 //! the conversations.
 //!
 //! Each bound stands a route above the count of a server that names the conversations. The first,
-//! 11,052, stands 126 above 10,926: a list that pages and narrows asks about as many as the route
+//! 11,127, stands 126 above 11,001: a list that pages and narrows asks about as many as the route
 //! of the router, which asks 126 by a count of the requests of a run on its path and on the paths
 //! near it, 21 of them pages of the walks of its narrowed lists. The second, 2,282, stands the same
 //! 126 above 2,156: a route opens at most one connection for each request that it asks, where each
@@ -200,7 +202,8 @@
 //! raised the two counts by 917 and 205. The two routes of the conversations raised the two bounds
 //! by 163 and 2, what a run asks and opens of a server that names them. Of one that does not, as
 //! the mock without them, it asks 150. The decision of a launch at the level advise, with the budget
-//! and the lists that held it, raised the two counts by 123 and 40.
+//! and the lists that held it, raised the two counts by 123 and 40. The command that sets a budget,
+//! of which the mock serves nothing, raised the first by 75.
 //!
 //! # The place of an ended stream
 //!
@@ -254,6 +257,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use hive_api::contract::budgets::BudgetAccepted;
 use hive_api::contract::command::{Accepted, COMMAND};
 use hive_api::contract::cost::CostTable;
 use hive_api::contract::door::{self, CodeView, Credential, Token};
@@ -269,7 +273,7 @@ use hive_api::contract::live::{
 use hive_api::contract::proof::{NONCE, Nonce, PROOF, ProofKey};
 use hive_api::contract::resource::Resource;
 use hive_api::contract::router::{RouterSessionPage, RouterSessionView};
-use hive_api::contract::routes::{Answer as RouteAnswer, Method, ROUTES, Route};
+use hive_api::contract::routes::{Method, ROUTES, Route};
 use hive_api::contract::secrets::{SecretOne, SecretPage};
 use hive_api::contract::tasks::{TaskPage, TaskView};
 use hive_api::contract::transcripts::{TranscriptFrame, TranscriptPage};
@@ -294,7 +298,7 @@ const UNKNOWN_CURSOR: &str = "check-unknown.0";
 /// connections of a run"): one for each request and stream, which a server that keeps no
 /// connection takes. It stands a route above what a run asks of the mock, and each route that the
 /// check gains raises it by what that route asks.
-pub const RUN_CONNECTIONS_MOST: u64 = 11_052;
+pub const RUN_CONNECTIONS_MOST: u64 = 11_127;
 
 /// The most connections that one run of the check opens against a server of the seed log that
 /// keeps the contract and keeps a connection wherever a request lets it, as the mock does,
@@ -2125,7 +2129,7 @@ impl Check {
         let mut passing = self.passing();
         if ROUTES
             .iter()
-            .any(|known| known.id == route && matches!(known.answer, RouteAnswer::Accepted))
+            .any(|known| known.id == route && known.answer.is_command())
         {
             passing.push((COMMAND, example_command(route)));
         }
@@ -2929,6 +2933,7 @@ pub fn held_to_route(example: &Example) -> Result<(), String> {
         "cost.get" => through::<CostTable>(&body),
         "secrets.list" => through::<SecretPage>(&body),
         "secrets.get" => through::<SecretOne>(&body),
+        "budgets.set" => through::<BudgetAccepted>(&body),
         "secrets.store"
         | "secrets.rotated"
         | "secrets.scope"
@@ -3287,6 +3292,18 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
             post(
                 &format!("/v1/secrets/{handle}/use"),
                 Some(serde_json::json!({ "grant": "invented-grant" })),
+            ),
+        ),
+        // The budgets, which the mock does not serve either.
+        (
+            "budgets.set",
+            post(
+                "/v1/budgets",
+                Some(serde_json::json!({
+                    "place": { "kind": "run", "run": run("ep-7") },
+                    "cap": 250_000_000,
+                    "unit": "money",
+                })),
             ),
         ),
         ("codes.make", post("/v1/codes", None)),
@@ -3659,7 +3676,7 @@ mod tests {
         );
         assert_eq!(
             asked.unserved,
-            BTreeSet::from(["router", "secrets", "transcripts"]),
+            BTreeSet::from(["router", "secrets", "transcripts", "budgets"]),
             "the check says which resources it left out, by their names, so that the test of a server holds them to those that it is not built for yet (Asked::unserved)"
         );
     }
@@ -3677,7 +3694,7 @@ mod tests {
             "the check fails the mock that serves the conversations:\n{}",
             listed(&failures)
         );
-        assert_eq!(asked.unserved, BTreeSet::from(["secrets"]));
+        assert_eq!(asked.unserved, BTreeSet::from(["secrets", "budgets"]));
         for (route, param) in [
             ("transcripts.get", "agent"),
             ("transcripts.get", "before"),
@@ -3694,6 +3711,94 @@ mod tests {
                 "the check asks {route} no value of {param} that does not read"
             );
         }
+    }
+
+    /// A server that takes the command that sets a budget, beside the conversations, asks the most of a
+    /// run: the bounds hold it as well.
+    #[test]
+    fn the_check_passes_a_server_that_sets_budgets_and_asks_what_it_refuses() {
+        let api = super::super::serve::tests::start_with(|options| {
+            options.transcripts = Some(130);
+            options.budgets = true;
+        });
+        let (failures, asked) = run_asking(
+            &api.address().to_string(),
+            api.token().as_str(),
+            &api.proof().text(),
+        );
+        assert!(
+            failures.is_empty(),
+            "the check fails the mock that sets budgets:\n{}",
+            listed(&failures)
+        );
+        assert_eq!(asked.unserved, BTreeSet::from(["secrets"]));
+        let opened = api.accepted();
+        assert!(
+            asked.sent <= RUN_CONNECTIONS_MOST + asked.again
+                && opened <= KEPT_RUN_CONNECTIONS_MOST + asked.again,
+            "a run sends {} and opens {opened} against a server that names the conversations and the budgets",
+            asked.sent
+        );
+        // The mock takes the command of the example and writes nothing. It answers the same id alike,
+        // and takes no other body under it.
+        let mut body = requests()
+            .into_iter()
+            .find(|(route, _)| *route == "budgets.set")
+            .and_then(|(_, request)| request.body)
+            .expect("the example of the command has a body");
+        let mut check = Check::new(&api.address().to_string(), api.token().as_str());
+        let mut headers = check.passing();
+        headers.push((COMMAND, example_command("budgets.set")));
+        let mut set = |body: &Value| {
+            let body = body.to_string();
+            let place = "a budget that the mock takes";
+            let answer = check.ask(place, "POST", "/v1/budgets", &headers, body.as_bytes());
+            let answer = answer.expect("the mock answers the command");
+            let text = String::from_utf8(answer.body).expect("the answer is text");
+            (answer.status, text)
+        };
+        let (status, first) = set(&body);
+        assert_eq!(status, 202, "{first}");
+        let read: BudgetAccepted =
+            serde_json::from_str(&first).expect("the answer reads as its type");
+        assert_eq!((read.binds, read.unweighed), (Vec::new(), Vec::new()));
+        assert_eq!(set(&body), (202, first));
+        body["cap"] = Value::Null;
+        assert_eq!(set(&body).0, 409);
+    }
+
+    /// A server that passes says nothing of a refusal that the check does not ask. One that does not
+    /// serve the budgets answers each of them otherwise, so the check names every one that it asks.
+    #[test]
+    fn the_check_asks_each_refusal_of_a_budget() {
+        let api = super::super::serve::tests::start_with(|_| {});
+        let mut check = Check::new(&api.address().to_string(), api.token().as_str());
+        let whole = check
+            .whole()
+            .unwrap_or_else(|| panic!("the mock gives its whole log: {:?}", check.failures));
+        assert!(check.failures.is_empty(), "{}", listed(&check.failures));
+        check.budget_commands(&whole);
+        let mut asked: Vec<&str> = check
+            .failures
+            .iter()
+            .filter_map(|failure| failure.place.split_once(", on budgets.set"))
+            .map(|(name, _)| name)
+            .collect();
+        asked.dedup();
+        assert_eq!(
+            asked,
+            [
+                "a budget as the list of its values",
+                "a budget that does not say its cap",
+                "a budget that counts what no budget does",
+                "a budget that does not say what it counts",
+                "a budget of a place that names nothing, run",
+                "a budget of a place that names nothing, project",
+                "a budget of a place that names nothing, account",
+            ],
+            "{}",
+            listed(&check.failures)
+        );
     }
 
     #[test]
@@ -4038,12 +4143,18 @@ mod tests {
             .collect();
         let left_out: BTreeSet<&str> = ROUTES
             .iter()
-            .filter(|route| matches!(route.resource, Resource::Secrets | Resource::Transcripts))
+            .filter(|route| {
+                let of = route.resource;
+                matches!(
+                    of,
+                    Resource::Secrets | Resource::Transcripts | Resource::Budgets
+                )
+            })
             .map(|route| route.id)
             .collect();
         assert_eq!(
             left, left_out,
-            "the examples that the mock answers 501 not_built are those of secrets and transcripts, which it leaves out"
+            "the examples that the mock answers 501 not_built are those of secrets, transcripts and budgets, which it leaves out"
         );
     }
 

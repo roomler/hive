@@ -228,6 +228,7 @@ fn answered(route: &Route, generator: &mut SchemaGenerator) -> (String, Value) {
     let answer = match route.answer {
         Answer::Json(schema) | Answer::Created(schema) => body(route, generator, schema),
         Answer::Accepted => body(route, generator, schema::<Accepted>),
+        Answer::AcceptedWith(schema) => body(route, generator, schema),
         Answer::Stream(frames) => {
             let frames: Vec<Value> = frames
                 .iter()
@@ -347,7 +348,7 @@ fn parameters(route: &Route, generator: &mut SchemaGenerator) -> Vec<Value> {
             "schema": made(generator, cursor),
         }));
     }
-    if matches!(route.answer, Answer::Accepted) {
+    if route.answer.is_command() {
         parameters.push(json!({
             "name": COMMAND,
             "in": "header",
@@ -1147,7 +1148,7 @@ pub(crate) mod tests {
                 .iter()
                 .filter(|parameter| parameter["name"] == COMMAND)
                 .collect();
-            if matches!(route.answer, Answer::Accepted) {
+            if route.answer.is_command() {
                 assert_eq!(
                     commands,
                     [&json!({
@@ -1161,10 +1162,14 @@ pub(crate) mod tests {
                     route.id
                 );
                 let answer = &operation["responses"]["202"];
+                let of = match route.id {
+                    "budgets.set" => "BudgetAccepted",
+                    _ => "Accepted",
+                };
                 assert_eq!(
                     answer["content"]["application/json"]["schema"]["$ref"],
-                    "#/components/schemas/Accepted",
-                    "the command {} is answered 202 with Accepted",
+                    format!("#/components/schemas/{of}"),
+                    "the command {} is answered 202 with {of}",
                     route.id
                 );
                 assert!(

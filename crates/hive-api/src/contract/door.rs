@@ -740,10 +740,19 @@ pub fn headers(status: u16, allow: &[Method]) -> Vec<(&'static str, String)> {
 }
 
 /// The body of a route that takes one, read as `T`: `413 body_too_large` past [`BODY_MOST`], and
-/// `400 bad_body` for one that does not read as `T`, a field that it does not know among them.
+/// `400 bad_body` for one that does not read as `T`, a field that it does not know among them. A body
+/// is one JSON object. A reader of Rust takes the list of its values in their order as well, and no
+/// client may set a thing by the place at which a value stands.
 pub fn read_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, Problem> {
     if body.len() > BODY_MOST {
         return Err(too_large());
+    }
+    let first = body.iter().find(|byte| !byte.is_ascii_whitespace());
+    if first.is_some_and(|first| *first != b'{') {
+        return Err(Problem::new(
+            ErrorCode::BadBody,
+            "The body of this route is one JSON object.",
+        ));
     }
     serde_json::from_slice(body).map_err(|why| {
         Problem::new(
@@ -1145,9 +1154,16 @@ pub fn table(under: &Under<'_>) -> Vec<Case> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use hive_core::id::PersonId;
 
     use super::*;
+    use crate::contract::budgets::BudgetBody;
+    use crate::contract::inbox::{AnswerRequest, ConfirmRulesRequest, DeferRequest};
+    use crate::contract::launch::{LaunchBody, PromptBody};
+    use crate::contract::routes::ROUTES;
+    use crate::contract::secrets::{RotatedBody, ScopeBody, StoreBody, UseBody};
 
     const PORT: u16 = 47123;
     const DEV: &str = "http://localhost:5173";
@@ -1895,6 +1911,115 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Holds that a body reads as `T`, and that the list of its values, which reads as `T` too, is no
+    /// body.
+    fn an_object_alone<T: DeserializeOwned>(id: &str, body: &str, list: &str) {
+        for body in [body.to_owned(), format!(" \r\n\t{body}\n")] {
+            let read = read_body::<T>(body.as_bytes()).map(|_| ());
+            assert_eq!(read, Ok(()), "{id}: {body}");
+        }
+        assert!(serde_json::from_str::<T>(list).is_ok(), "{id}: {list}");
+        for list in [list.to_owned(), format!(" \r\n\t{list}")] {
+            let refused = read_body::<T>(list.as_bytes()).map(|_| ());
+            let refused = refused.map_err(|why| why.error);
+            assert_eq!(refused, Err(ErrorCode::BadBody), "{id}: {list}");
+        }
+    }
+
+    #[test]
+    fn the_body_of_every_route_that_takes_one_is_an_object_and_no_list_of_its_values() {
+        const ID: &str = "019af463-8f9b-7001-8203-040506070809";
+        const AT: &str = "2026-12-06T11:00:00.000Z";
+        let every = r#"{"kind":"every"}"#;
+        let scope = format!(r#"{{"projects":{every},"roles":{every},"nodes":{every}}}"#);
+        let run = format!(r#"{{"kind":"run","run":"{ID}"}}"#);
+        let rules = format!("sha256:{}", "0".repeat(64));
+        let code = Code::from_bytes([3; 32]);
+        let code = code.as_str();
+        type Held = fn(&str, &str, &str);
+        let rows: [(&str, Held, String, String); 11] = [
+            (
+                "sessions.launch",
+                an_object_alone::<LaunchBody>,
+                format!(r#"{{"project":"{ID}","brief":"x"}}"#),
+                format!(r#"["{ID}",null,null,"x"]"#),
+            ),
+            (
+                "sessions.prompt",
+                an_object_alone::<PromptBody>,
+                r#"{"text":"x"}"#.to_owned(),
+                r#"["x"]"#.to_owned(),
+            ),
+            (
+                "secrets.store",
+                an_object_alone::<StoreBody>,
+                format!(
+                    r#"{{"handle":"vault:client/reports-db","backend":"file","delivery":"helper","scope":{scope},"guard":"guarded"}}"#
+                ),
+                format!(r#"["vault:client/reports-db","file","helper",{scope},"guarded"]"#),
+            ),
+            (
+                "secrets.rotated",
+                an_object_alone::<RotatedBody>,
+                r#"{"guard":"guarded"}"#.to_owned(),
+                r#"["guarded"]"#.to_owned(),
+            ),
+            (
+                "secrets.scope",
+                an_object_alone::<ScopeBody>,
+                format!(r#"{{"scope":{scope}}}"#),
+                format!("[{scope}]"),
+            ),
+            (
+                "secrets.use",
+                an_object_alone::<UseBody>,
+                r#"{"grant":"invented-grant"}"#.to_owned(),
+                r#"["invented-grant"]"#.to_owned(),
+            ),
+            (
+                "inbox.rules.confirm",
+                an_object_alone::<ConfirmRulesRequest>,
+                format!(r#"{{"rules":"{rules}"}}"#),
+                format!(r#"["{rules}"]"#),
+            ),
+            // The empty list reads as an answer that says nothing, and `[0]` as the first option.
+            (
+                "inbox.answer",
+                an_object_alone::<AnswerRequest>,
+                r#"{"choice":0}"#.to_owned(),
+                "[0]".to_owned(),
+            ),
+            (
+                "inbox.defer",
+                an_object_alone::<DeferRequest>,
+                format!(r#"{{"until":"{AT}"}}"#),
+                format!(r#"["{AT}"]"#),
+            ),
+            (
+                "budgets.set",
+                an_object_alone::<BudgetBody>,
+                format!(r#"{{"place":{run},"cap":null,"unit":"money"}}"#),
+                format!(r#"[{run},null,"money"]"#),
+            ),
+            (
+                "open.redeem",
+                an_object_alone::<OpenRequest>,
+                format!(r#"{{"code":"{code}"}}"#),
+                format!(r#"["{code}"]"#),
+            ),
+        ];
+        for (id, held, body, list) in &rows {
+            held(id, body, list);
+        }
+        let asked: BTreeSet<&str> = rows.iter().map(|(id, ..)| *id).collect();
+        let take: BTreeSet<&str> = ROUTES
+            .iter()
+            .filter(|route| route.request.is_some())
+            .map(|route| route.id)
+            .collect();
+        assert_eq!(asked, take, "every route that takes a body is asked here");
     }
 
     #[test]

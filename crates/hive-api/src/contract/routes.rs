@@ -23,12 +23,12 @@
 //!    `cursor_malformed` for a cursor.
 //! 4. The body, by [`read_body`] for a route with a request and by [`no_body`] for one without:
 //!    `413 body_too_large` past [`BODY_MOST`](super::door::BODY_MOST) bytes, `400 bad_body` for one
-//!    that does not read.
+//!    that does not read, or that is no JSON object.
 //! 5. The route itself, such as `404 not_found` for an id that names nothing.
 //!
 //! A method other than `GET` and `POST`, `HEAD` and `OPTIONS` among them, never reaches this
 //! order: the door refuses it after the credential, on any path, with `405` and `Allow: GET, POST`
-//! ([`admit`]). Only the two routes of the door and the commands ([`Answer::Accepted`]) take a
+//! ([`admit`]). Only the two routes of the door and the commands ([`Answer::is_command`]) take a
 //! `POST`. A `405` always names in `Allow` the
 //! methods that its path takes, and only the path of a route is answered `405` by this order.
 //!
@@ -41,6 +41,7 @@ use core::str::FromStr;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 
+use super::budgets::{BudgetAccepted, BudgetBody};
 use super::cost::CostTable;
 use super::door::{CodeView, Credential, OpenRequest};
 use super::error::{ErrorCode, Problem};
@@ -110,9 +111,11 @@ pub enum Answer {
     /// `201` with a JSON body of this schema.
     Created(SchemaFn),
     /// `202` with a JSON body of [`Accepted`](crate::contract::command::Accepted): a command that
-    /// the server took, answered once what it wrote is kept. Every command answers with that body,
-    /// so the variant names no schema of its own.
+    /// the server took, answered once what it wrote is kept. The variant names no schema of its own.
     Accepted,
+    /// `202` with a JSON body of this schema: a command whose answer says more than what every
+    /// command is answered with, which it holds whole.
+    AcceptedWith(SchemaFn),
     /// `200` with the frames of `text/event-stream`, the data of each of these kinds a JSON body
     /// of its schema ([`crate::contract::live`]).
     Stream(&'static [FrameKind]),
@@ -124,14 +127,21 @@ impl Answer {
         match self {
             Self::Json(_) | Self::Stream(_) => 200,
             Self::Created(_) => 201,
-            Self::Accepted => 202,
+            Self::Accepted | Self::AcceptedWith(_) => 202,
         }
+    }
+
+    /// Whether a route that is answered so is a command ([`crate::contract::command`]).
+    pub fn is_command(self) -> bool {
+        matches!(self, Self::Accepted | Self::AcceptedWith(_))
     }
 
     /// The schemas of what a client reads of it: the body, or the data of each kind of frame.
     pub fn schemas(self) -> Vec<SchemaFn> {
         match self {
-            Self::Json(schema) | Self::Created(schema) => vec![schema],
+            Self::Json(schema) | Self::Created(schema) | Self::AcceptedWith(schema) => {
+                vec![schema]
+            }
             Self::Accepted => vec![schema::<crate::contract::command::Accepted>],
             Self::Stream(frames) => frames.iter().map(|frame| frame.data).collect(),
         }
@@ -286,8 +296,8 @@ const COMMAND: &[ErrorCode] = &[
     ErrorCode::CommandConflict,
     ErrorCode::CommandRefused,
 ];
-/// What a command on one thing, a handle, an item or a session, can be refused with: those of
-/// every command, and a path that names nothing.
+/// What a command on one thing, a handle, an item, a session or the place of a budget, can be
+/// refused with: those of every command, and a path or a place that names nothing.
 const COMMAND_ON_ONE: &[ErrorCode] = &[
     ErrorCode::BadParameter,
     ErrorCode::NotFound,
@@ -867,6 +877,19 @@ pub const ROUTES: &[Route] = &[
         summary: "The live stream of the conversation of a session of this node: the lines after a cursor, and then each line as the harness writes it. A request of which the server can tell that a process of a session sent it is refused 403 origin_refused.",
     },
     Route {
+        id: "budgets.set",
+        method: Method::Post,
+        path: "/v1/budgets",
+        resource: Resource::Budgets,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<NoQuery>(),
+        request: Some(schema::<BudgetBody>),
+        answer: Answer::AcceptedWith(schema::<BudgetAccepted>),
+        errors: COMMAND_ON_ONE,
+        summary: "Sets the budget of a run, a project or an account, changes its cap or takes it away, and records it as budget.set. It replaces no other cap, so the answer names every other one that holds all the work of the place, whatever is left of it, with where it stands, and says what could not be asked for one. A cap that holds a part of that work alone is not named and may still refuse that part. The last command holds. Only the person sets a budget: a command that a process of a session sends is refused, 422 command_refused.",
+    },
+    Route {
         id: "codes.make",
         method: Method::Post,
         path: "/v1/codes",
@@ -1082,13 +1105,14 @@ mod tests {
         ("inbox.defer", "POST", "/v1/inbox/{item}/defer"),
         ("transcripts.get", "GET", "/v1/transcripts/{session}"),
         ("transcripts.live", "GET", "/v1/transcripts/{session}/live"),
+        ("budgets.set", "POST", "/v1/budgets"),
         ("codes.make", "POST", "/v1/codes"),
         ("open.redeem", "POST", "/v1/open"),
     ];
 
     /// The routes that take a `POST`: the commands of a session, behind the setting steer, the
-    /// commands of the vault and of the inbox, behind the switch of phase 2, and the two of the
-    /// door.
+    /// commands of the vault, of the budgets and of the inbox, behind the switch of phase 2, and the
+    /// two of the door.
     const POSTS: &[&str] = &[
         "sessions.launch",
         "sessions.prompt",
@@ -1102,6 +1126,7 @@ mod tests {
         "inbox.rules.confirm",
         "inbox.answer",
         "inbox.defer",
+        "budgets.set",
         "codes.make",
         "open.redeem",
     ];
@@ -1451,7 +1476,7 @@ mod tests {
                 route.id,
                 route.answer.status()
             );
-            let command = matches!(route.answer, Answer::Accepted);
+            let command = route.answer.is_command();
             assert_eq!(
                 command,
                 route.method == Method::Post && !DOOR.contains(&route.id),
