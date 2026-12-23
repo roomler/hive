@@ -375,8 +375,9 @@ pub fn moved_project(server: &dyn Grows, bounds: Bounds) -> Vec<Failure> {
 /// A client that takes no frame is cut off, and its cursor still holds.
 ///
 /// It opens a stream with a receive buffer of 64 KiB, reads it to its `caught_up`, and then takes
-/// nothing while it releases events until they hold [`FILLS`] bytes, and for
-/// [`Bounds::read_ms`] after. Read again, the stream gives what its buffers held and ends: the
+/// nothing while it releases events until they hold [`FILLS`] bytes, and after that until the server
+/// says that it cut its clients off ([`Grows::cut_off`]), or for [`Bounds::read_ms`] where the
+/// server does not say it. Read again, the stream gives what its buffers held and ends: the
 /// server cut it off. A new stream with the cursor of the last frame that the client took, in
 /// [`LAST_EVENT_ID`], gives as its backlog what a list after that cursor gives.
 pub fn slow_client_cut_off(server: &dyn Grows, bounds: Bounds) -> Vec<Failure> {
@@ -403,8 +404,12 @@ pub fn slow_client_cut_off(server: &dyn Grows, bounds: Bounds) -> Vec<Failure> {
             newest = now;
             stride = (stride * 2).min(STRIDE_MOST);
         }
-        // The client takes nothing for the cut-off of the server and half as much again.
-        client::pause(case.read);
+        // The client takes nothing until the server cut it off, or else for the cut-off of the
+        // server and half as much again.
+        let told = server.cut_off();
+        if !told {
+            client::pause(case.read);
+        }
         let (mut taken, mut bound) = (0_usize, Bound::new(case.read));
         loop {
             match stalled.next(&bound) {
@@ -424,8 +429,13 @@ pub fn slow_client_cut_off(server: &dyn Grows, bounds: Bounds) -> Vec<Failure> {
                 Next::Stop(Stop::Ended(_)) => break,
                 Next::Stop(Stop::Waited) => {
                     return Err(format!(
-                        "a client that took no frame while {events} events of {volume} bytes were released, and for {} ms after, was not cut off: read again, its stream gave {taken} events and then nothing for {} ms, and stayed open. A server cuts off a client that takes no frame for its cut-off",
-                        case.bounds.read_ms, case.bounds.read_ms
+                        "a client that took no frame while {events} events of {volume} bytes were released, and {} after, was not cut off: read again, its stream gave {taken} events and then nothing for {} ms, and stayed open. A server cuts off a client that takes no frame for its cut-off",
+                        if told {
+                            "until its server said that it cut it off".to_owned()
+                        } else {
+                            format!("for {} ms", case.bounds.read_ms)
+                        },
+                        case.bounds.read_ms
                     ));
                 }
                 Next::Stop(stop) => {
@@ -1688,6 +1698,78 @@ mod tests {
         assert!(
             mock.released() > log.log.len() - BULK,
             "the case released events of the bulk"
+        );
+    }
+
+    /// The mock as a server that says when it cut its clients off, with what it had released each
+    /// time that a case asked.
+    struct Tells {
+        mock: Mock,
+        asked: mpsc::Sender<u32>,
+    }
+
+    impl Server for Tells {
+        fn address(&self) -> SocketAddr {
+            self.mock.address()
+        }
+
+        fn token(&self) -> String {
+            self.mock.token()
+        }
+
+        fn home(&self) -> &Path {
+            self.mock.home()
+        }
+    }
+
+    impl Grows for Tells {
+        fn released(&self) -> u32 {
+            self.mock.released()
+        }
+
+        fn release_to(&self, count: u32) {
+            self.mock.release_to(count);
+        }
+
+        fn cut_off(&self) -> bool {
+            let _ = self.asked.send(self.mock.released());
+            let within = Deadline::after(ENDS_WITHIN);
+            while self.mock.api.streams() > 0 && !within.passed() {
+                std::thread::yield_now();
+            }
+            self.mock.api.streams() == 0
+        }
+    }
+
+    /// The case of the cut-off does not pause where its server says that it cut its clients off: it
+    /// asks once, after its last release, and then reads. The bound of a read, for which it would
+    /// pause, is an hour here, so a case that pauses does not end within the test.
+    #[test]
+    fn a_case_does_not_pause_where_its_server_says_that_it_cut_its_clients_off() {
+        const HOUR_MS: u64 = 3_600_000;
+        let log = live_log(BULK);
+        let (asked, asks) = mpsc::channel();
+        let server = Tells {
+            mock: mock_on(&log.folder, |_| {}),
+            asked,
+        };
+        let (gave, ended) = mpsc::channel();
+        std::thread::spawn(move || {
+            let bounds = Bounds {
+                read_ms: HOUR_MS,
+                case_ms: HOUR_MS,
+            };
+            let failures = slow_client_cut_off(&server, bounds);
+            let _ = gave.send((failures, server.released()));
+        });
+        let (failures, released) = ended
+            .recv_timeout(THREAD_ENDS_WITHIN)
+            .expect("the case ends, and does not pause for its read of an hour");
+        passes(&failures, "slow_client_cut_off");
+        assert_eq!(
+            asks.try_iter().collect::<Vec<_>>(),
+            [released],
+            "the case asks its server once, after its last release"
         );
     }
 
