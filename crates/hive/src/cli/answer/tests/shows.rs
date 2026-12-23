@@ -255,7 +255,7 @@ fn a_text_that_was_cut_says_so_at_its_place_and_before_the_question() {
         "{shown}"
     );
     assert!(
-        shown.ends_with("Words of this item are cut: only their first 2048 bytes are shown.\nThe whole is read in the session that asks.\n"),
+        shown.ends_with("Words of this item are cut: only their start is shown.\nThe whole is read in the session that asks.\n"),
         "{shown}"
     );
 }

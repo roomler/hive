@@ -21,7 +21,7 @@
 
 use std::fmt::Write as _;
 
-use hive_api::contract::inbox::{InboxItemView, ItemState, WORDS_MOST, WayView, Words};
+use hive_api::contract::inbox::{InboxItemView, ItemState, WayView, Words};
 use hive_core::decider::Decider;
 use hive_core::needs::NeedsYouKind;
 use hive_core::time::Timestamp;
@@ -125,10 +125,7 @@ impl Shown {
             text.push_str("Words of this item are missing: the daemon does not hold them.\n");
         }
         if self.cut {
-            let _ = writeln!(
-                text,
-                "Words of this item are cut: only their first {WORDS_MOST} bytes are shown."
-            );
+            text.push_str("Words of this item are cut: only their start is shown.\n");
         }
         if (self.missing || self.cut) && item.session.is_some() {
             text.push_str("The whole is read in the session that asks.\n");

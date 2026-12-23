@@ -38,8 +38,11 @@
 //! while the item was read, sends nothing. An answer that refuses a call or puts the item aside
 //! grants nothing, so none of this holds it back.
 //!
-//! A permission whose question or options are missing or cut is not granted at all, asked or not: it
-//! can be refused, and the person allows it in the session itself ([`says`]).
+//! The item gives the start of each of its texts. Where one of them goes on, the command reads the
+//! words of the item whole, `GET /v1/inbox/<item>/words`, and shows and answers those
+//! ([`to_the_end`]). A permission whose question or options are missing or cut after that is not
+//! granted at all, asked or not: it can be refused, and the person allows it in the session itself
+//! ([`says`]).
 //!
 //! Where the home is not the one that a person has by default, the command names it right before the
 //! question, so that a person with two of them sees which Hive takes the answer.
@@ -77,7 +80,10 @@ use std::path::{Path, PathBuf};
 
 use hive_api::contract::command::Accepted;
 use hive_api::contract::error::{ErrorCode, Problem};
-use hive_api::contract::inbox::{AnswerRequest, DeferRequest, InboxItemView, InboxPage, ItemState};
+use hive_api::contract::inbox::{
+    AnswerRequest, DeferRequest, InboxItemView, InboxPage, ItemState, ItemWords, Said,
+    Words as Text,
+};
 use hive_api::contract::query::Paging;
 use hive_api::contract::resource::Resource;
 use hive_api::contract::views::{One, RunTree};
@@ -350,6 +356,57 @@ fn names(look: &Look<'_>, item: &InboxItemView) -> Result<Names, Fault> {
     Ok(names)
 }
 
+/// Whether `whole` is the text `part` of an item to its end: the same, or going on where that was cut.
+fn goes_on(part: Option<&Text>, whole: Option<&Text>) -> bool {
+    match (part, whole) {
+        (Some(part), Some(whole)) if part.cut => whole.text.starts_with(&part.text),
+        (part, whole) => part == whole,
+    }
+}
+
+/// The texts of the question and of the options of an item, in their places.
+fn texts(said: &Said) -> Vec<Option<&Text>> {
+    let mut texts = vec![said.question.as_ref()];
+    for option in &said.options {
+        texts.extend([option.text.as_ref(), option.then.as_ref()]);
+    }
+    texts
+}
+
+/// `item` with its words to their end, where the daemon cut one of them in the item. Words that are
+/// not those of the item, only longer, are not taken: the item then keeps its own, which say that
+/// they are cut. It keeps them too where the daemon does not give the words, as one of an earlier
+/// revision, which has no such route.
+fn to_the_end(look: &Look<'_>, mut item: InboxItemView) -> InboxItemView {
+    let Some(said) = &mut item.said else {
+        return item;
+    };
+    let mut all = texts(said);
+    all.push(said.answer.as_ref());
+    if !all.into_iter().flatten().any(|words| words.cut) {
+        return item;
+    }
+    let path = format!("/v1/inbox/{}/words", item.item);
+    let Ok(read) = look.get::<One<ItemWords>>("inbox.words", &path, &[]) else {
+        return item;
+    };
+    let Some(mut whole) = read.typed.item.said else {
+        return item;
+    };
+    let same = read.typed.item.item == item.item
+        && whole.options.len() == said.options.len()
+        && (texts(said).into_iter().zip(texts(&whole))).all(|(part, whole)| goes_on(part, whole));
+    if same {
+        // The answer in force may be another by now. The item then keeps the words of the one that
+        // it names, which the daemon holds the answer of the person against.
+        if !goes_on(said.answer.as_ref(), whole.answer.as_ref()) {
+            whole.answer = said.answer.take();
+        }
+        *said = whole;
+    }
+    item
+}
+
 /// Why `item` takes no answer and no deferral any more, or `None` where it waits.
 fn closed(item: &InboxItemView) -> Option<String> {
     let why = match item.state {
@@ -427,7 +484,8 @@ fn act(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> Code {
         Ok(read) => read,
         Err(fault) => return call.fault(&fault),
     };
-    let (item, at) = (&read.typed.item, read.typed.at);
+    let (item, at) = (to_the_end(&look, read.typed.item), read.typed.at);
+    let item = &item;
     let names = match names(&look, item) {
         Ok(names) => names,
         Err(fault) => return call.fault(&fault),
