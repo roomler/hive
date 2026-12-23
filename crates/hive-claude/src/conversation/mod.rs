@@ -49,8 +49,12 @@ use serde::de::{Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 
+mod title;
+
 #[cfg(test)]
 mod tests;
+
+pub use title::{Title, title};
 
 /// The types of the harness's own records, each with the reason why it is passed over: nobody said
 /// it, or another line says it.

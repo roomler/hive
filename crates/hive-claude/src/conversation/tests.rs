@@ -1372,7 +1372,7 @@ fn the_order_of_the_fields_says_nothing_and_a_time_that_is_none_is_no_time() {
 }
 
 /// The transcript of each recording, by its path under `fixtures/transcripts/`.
-static RECORDINGS: LazyLock<BTreeMap<PathBuf, Vec<u8>>> = LazyLock::new(|| {
+pub(super) static RECORDINGS: LazyLock<BTreeMap<PathBuf, Vec<u8>>> = LazyLock::new(|| {
     fn walk(root: &Path, folder: &Path, found: &mut BTreeMap<PathBuf, Vec<u8>>) {
         for entry in std::fs::read_dir(folder).unwrap() {
             let path = entry.unwrap().path();

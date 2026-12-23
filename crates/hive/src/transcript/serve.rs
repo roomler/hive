@@ -1,4 +1,5 @@
-//! The routes of `transcripts`, and the part of the daemon that holds what they read with.
+//! The routes of `transcripts` and of `titles`, and the part of the daemon that holds what they read
+//! with.
 //!
 //! # Where each step runs
 //!
@@ -10,7 +11,7 @@
 //!
 //! # Who may read
 //!
-//! The person. Both routes are named in [`Serve::the_persons`], so the hub refuses a request that
+//! The person. The routes are named in [`Serve::the_persons`], so the hub refuses a request that
 //! comes from a process of a session before the work begins (`daemon/inbox/sender.rs`).
 //!
 //! # A worker of another session
@@ -19,6 +20,12 @@
 //! in which of the sessions of that agent, so one that started before the session began or after it
 //! ended is answered `404` where the session holds no transcript of it. Where it holds one, the
 //! transcript decides, and not the times, which two sources may have written.
+//!
+//! # The titles
+//!
+//! They are asked for together, so the accounts of the system are asked about once for all of a
+//! request, while each file and each folder over it is judged as it is opened. One that cannot be read
+//! has no entry and no reason: the conversation says why.
 //!
 //! # What is held
 //!
@@ -34,10 +41,14 @@ use hive_api::contract::cursor::TranscriptCursor;
 use hive_api::contract::door::{Reached, no_body};
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::live::start_after;
-use hive_api::contract::query::{FromPairs, TranscriptLiveQuery, TranscriptQuery, split};
+use hive_api::contract::query::{
+    FromPairs, TitlesQuery, TranscriptLiveQuery, TranscriptQuery, split,
+};
 use hive_api::contract::resource::Resource;
 use hive_api::contract::routes::path_value;
-use hive_api::contract::transcripts::{TranscriptFrame, TranscriptPage, UnreadWhy};
+use hive_api::contract::transcripts::{
+    SessionTitle, TitlePage, TitledBy, TranscriptFrame, TranscriptPage, UnreadWhy,
+};
 use hive_api::server::{Answer, Asking, State, json, problem};
 use hive_core::clock::Clock;
 use hive_core::id::{AgentId, NodeId, SessionId};
@@ -50,6 +61,7 @@ use super::guard::Guard;
 use super::page::{Page, Reads, page};
 use super::show::counted;
 use super::tail::{EVERY, Next, Reader, Tails, Viewer};
+use super::title::{ReadsTitles, title};
 use super::{BOUNDS, unread};
 use crate::daemon::parts::{Part, Serve, With};
 use crate::daemon::served::{Aside, Beside, Frames, Next as Turn, Reply, Serving};
@@ -68,7 +80,7 @@ pub struct Open {
     guard: Arc<Guard>,
     tails: Tails,
     /// What reads the lines of each harness, by its name.
-    readers: Vec<(&'static str, ReadsLines)>,
+    readers: Vec<(&'static str, ReadsLines, ReadsTitles)>,
     /// The clock of the daemon.
     clock: Arc<dyn Clock>,
 }
@@ -103,7 +115,7 @@ impl Open {
     pub fn new(
         shelf: Arc<dyn Shelf>,
         guard: Guard,
-        readers: Vec<(&'static str, ReadsLines)>,
+        readers: Vec<(&'static str, ReadsLines, ReadsTitles)>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         let guard = Arc::new(guard);
@@ -165,7 +177,7 @@ impl Open {
             return Asked::Never(UnreadWhy::OtherNode);
         }
         let harness = session.placement.harness().as_str();
-        let Some((_, reads)) = self.readers.iter().find(|(name, _)| *name == harness) else {
+        let Some((_, reads, _)) = self.readers.iter().find(|(name, ..)| *name == harness) else {
             return Asked::Never(UnreadWhy::NoReader);
         };
         match &session.harness_id {
@@ -224,6 +236,50 @@ impl Open {
             }
         }
         Err(Not::Unread(UnreadWhy::Other))
+    }
+
+    /// The transcripts of `sessions` that may hold a title, each with what reads it, in their order. A
+    /// session that the views do not hold is none of them.
+    fn titled(
+        &self,
+        state: &State<'_>,
+        sessions: &[SessionId],
+    ) -> Result<Vec<(Key, ReadsTitles)>, Problem> {
+        let mut titled = Vec::new();
+        for session in sessions {
+            let Some(view) = state.views.session(*session)? else {
+                continue;
+            };
+            let harness = view.session.placement.harness().as_str();
+            let reads = self.readers.iter().find(|(name, ..)| *name == harness);
+            if let Some((.., reads)) = reads
+                && let Asked::Of(key, _) = self.of(&view.session, None, state.installation.node)
+            {
+                titled.push((key, *reads));
+            }
+        }
+        Ok(titled)
+    }
+
+    /// The titles that `titled` hold now.
+    fn titles(&self, titled: &[(Key, ReadsTitles)]) -> TitlePage {
+        let looks = Looks::default();
+        // While the vault gives no matcher, no file is opened.
+        let masks = self.guard.masks();
+        let of = |(key, reads): &(Key, ReadsTitles)| {
+            let masks = masks.as_deref()?;
+            let look = self.shelf.open(key, &looks).ok()?;
+            let (title, by) = title(&look, *reads, masks).ok()??;
+            Some(SessionTitle {
+                session: key.session,
+                title,
+                by,
+            })
+        };
+        TitlePage {
+            at: self.clock.now(),
+            items: titled.iter().filter_map(of).collect(),
+        }
     }
 
     /// The frames of what `asked` names, after the cursor `after`.
@@ -359,9 +415,19 @@ impl Part for TranscriptPart {
         let open = Open::new(
             Arc::new(super::shelf::Imported::new(with.home)),
             Guard::new(with.home),
-            vec![(hive_claude::adapter::HARNESS, |line, whose| {
-                Some(hive_claude::conversation::read(line, whose))
-            })],
+            vec![(
+                hive_claude::adapter::HARNESS,
+                |line, whose| Some(hive_claude::conversation::read(line, whose)),
+                |line| {
+                    let title = hive_claude::conversation::title(line)?;
+                    let by = if title.given {
+                        TitledBy::Given
+                    } else {
+                        TitledBy::Harness
+                    };
+                    Some((title.text, by))
+                },
+            )],
             Arc::clone(with.clock),
         );
         hold(node, Arc::new(open));
@@ -393,7 +459,7 @@ fn let_go(node: NodeId) {
     });
 }
 
-/// The routes of `transcripts`, over what the part of the daemon holds for its node.
+/// The routes of `transcripts` and `titles`, over what the part of the daemon holds for its node.
 #[derive(Default)]
 pub struct TranscriptServe;
 
@@ -415,6 +481,28 @@ impl TranscriptServe {
             } => return Err(problem(&refused, &allow)),
         };
         let refused = |refused: Problem| problem(&refused, &[]);
+        let node = serving.state.installation.node;
+        let open = || {
+            let held = lock(&OPEN);
+            let open = held.iter().find(|(of, _)| *of == node);
+            open.map(|(_, open)| Arc::clone(open)).ok_or_else(|| {
+                refused(Problem::new(
+                    ErrorCode::Internal,
+                    "This daemon reads no conversations: the part that does has not started.",
+                ))
+            })
+        };
+        if route.id == "titles.list" {
+            let query: TitlesQuery = read(asking.query).map_err(refused)?;
+            no_body(asking.body).map_err(refused)?;
+            let open = open()?;
+            let titled = open
+                .titled(serving.state, &query.sessions)
+                .map_err(refused)?;
+            return Ok(Reply::Aside(Aside::new(move || {
+                Beside::Whole(json(200, &open.titles(&titled)))
+            })));
+        }
         let session: SessionId =
             path_value(&params, "session").map_err(|bad| refused(bad.problem()))?;
         let read = match route.id {
@@ -427,21 +515,10 @@ impl TranscriptServe {
         }
         .map_err(refused)?;
         no_body(asking.body).map_err(refused)?;
-        let state = serving.state;
-        let node = state.installation.node;
-        let Some(open) = lock(&OPEN)
-            .iter()
-            .find(|(of, _)| *of == node)
-            .map(|(_, open)| Arc::clone(open))
-        else {
-            return Err(refused(Problem::new(
-                ErrorCode::Internal,
-                "This daemon reads no conversations: the part that does has not started.",
-            )));
-        };
+        let open = open()?;
         let (Route::Page(TranscriptQuery { agent, .. }) | Route::Live(agent, _)) = &read;
         let agent = *agent;
-        let (asked, ran_apart) = open.asked(state, session, agent).map_err(refused)?;
+        let (asked, ran_apart) = open.asked(serving.state, session, agent).map_err(refused)?;
         Ok(Reply::Aside(Aside::new(move || {
             if ran_apart && open.knows_none(&asked) {
                 return Beside::Whole(problem(&not_found(WORKER), &[]));
@@ -520,11 +597,14 @@ fn paged(
 
 impl Serve for TranscriptServe {
     fn resources(&self) -> &'static [Resource] {
-        &[Resource::Transcripts]
+        &[Resource::Transcripts, Resource::Titles]
     }
 
     fn the_persons(&self, route: &str) -> bool {
-        matches!(route, "transcripts.get" | "transcripts.live")
+        matches!(
+            route,
+            "transcripts.get" | "transcripts.live" | "titles.list"
+        )
     }
 
     fn answer(&self, asking: Asking<'_>, serving: &Serving<'_>) -> Reply {
@@ -536,13 +616,17 @@ impl Serve for TranscriptServe {
 mod tests {
     use std::path::Path;
 
+    use hive_adapter::Raw;
     use hive_api::contract::routes::ROUTES;
+    use hive_api::contract::views::{Page as Listed, SessionView};
     use hive_core::clock::SimulatedClock;
     use hive_core::id::ExternalId;
     use hive_core::time::Duration;
 
-    use super::super::file::{Glance, Look};
+    use super::super::file::{Bytes, Glance, Look};
     use super::*;
+    use crate::daemon::hub::testing::{Hubbed, PORT, hub_with};
+    use crate::daemon::hub::{Hub, Request, Served};
     use crate::vault::NotOpened;
 
     /// A shelf that is never opened, since nothing asks for a file.
@@ -570,7 +654,7 @@ mod tests {
         Open::new(
             Arc::new(shelf),
             Guard::opening(Path::new("no-home"), |_| Ok(None)),
-            vec![("one-harness", |_, _| None)],
+            vec![("one-harness", |_, _| None, |_| None)],
             Arc::new(clock),
         )
     }
@@ -666,9 +750,9 @@ mod tests {
     fn no_page_is_read_while_the_vault_gives_no_matcher() {
         let guard = Guard::opening(Path::new("no-home"), |_| Err(NotOpened::NoIds));
         // The guard looks at the files of the vault first, and this folder holds none.
-        let reads: ReadsLines = |_, _| None;
+        let reads: (_, ReadsLines, ReadsTitles) = ("one-harness", |_, _| None, |_| None);
         let clock = Arc::new(SimulatedClock::new(Timestamp::MIN));
-        let open = Open::new(Arc::new(Closed), guard, vec![("one-harness", reads)], clock);
+        let open = Open::new(Arc::new(Closed), guard, vec![reads], clock);
         let here: NodeId = HERE.parse().expect("the id of a node");
         let asked = open.of(&session("one-harness", HERE, Some("a-name")), None, here);
         let query = TranscriptQuery {
@@ -714,6 +798,162 @@ mod tests {
         };
         assert_eq!(read(), "2030-01-07T09:00:00.000Z");
         assert_eq!(read(), "2030-01-07T09:01:00.000Z");
+    }
+
+    /// The files of some sessions, by what the harness calls each, and how often one was opened.
+    #[derive(Default)]
+    struct Files {
+        held: Vec<(&'static str, &'static str)>,
+        opened: Mutex<usize>,
+    }
+
+    impl Shelf for Files {
+        fn open<'a>(&self, key: &Key, _: &'a Looks) -> Result<Look<'a>, UnreadWhy> {
+            *lock(&self.opened) += 1;
+            let named = |(name, _): &&(&str, &str)| *name == key.harness_id.as_str();
+            let (_, text) = self.held.iter().find(named).ok_or(UnreadWhy::NoneListed)?;
+            Ok(Look {
+                file: Box::new(Text(text)),
+                from: 0,
+            })
+        }
+
+        fn glance(&self, _: &Key) -> Option<Glance> {
+            None
+        }
+    }
+
+    /// The bytes of an open file of these.
+    struct Text(&'static str);
+
+    impl Bytes for Text {
+        fn length(&self) -> Result<u64, UnreadWhy> {
+            Ok(self.0.len() as u64)
+        }
+
+        fn read_at(&self, at: u64, most: usize) -> Result<Vec<u8>, UnreadWhy> {
+            let at = usize::try_from(at).expect("an offset");
+            Ok(self.0.bytes().skip(at).take(most).collect())
+        }
+    }
+
+    /// What the harness calls the sessions of [`three_sessions`].
+    const NAMES: [&str; 3] = ["gone", "one", "two"];
+
+    /// A hub with the ids that the seed `seed` draws, which answers for the conversations, and its
+    /// node.
+    fn hub_of(seed: u64) -> (Hubbed, NodeId) {
+        let mut node = None;
+        let mut hubbed = hub_with(seed, |parts, _| {
+            node = Some(parts.installation.node);
+            Hub::new(parts)
+        });
+        hubbed.hub.serving_resource(Box::new(TranscriptServe));
+        (hubbed, node.expect("the node of the hub"))
+    }
+
+    /// Three sessions that start on `hubbed`: their ids, in the order of [`NAMES`].
+    fn three_sessions(hubbed: &mut Hubbed) -> [SessionId; 3] {
+        let bearer = hubbed.token.clone();
+        for name in NAMES {
+            let hook = serde_json::json!({
+                "hook_event_name": "SessionStart",
+                "session_id": name,
+                "cwd": "/work/shop",
+                "source": "startup",
+            });
+            let hook = hook.to_string();
+            let taken = hubbed.ask("POST", "/hooks/claude-code", &bearer, &[], hook.as_bytes());
+            assert_eq!(taken.status, 200, "{name}");
+        }
+        let listed = hubbed.ask("GET", "/v1/sessions", &bearer, &[], b"");
+        let listed: Listed<SessionView> =
+            serde_json::from_slice(&listed.body).expect("the sessions");
+        NAMES.map(|name| {
+            let mut sessions = listed.items.iter().map(|view| &view.session);
+            let named = |session: &&Session| {
+                (session.harness_id.as_ref()).is_some_and(|given| given.as_str() == name)
+            };
+            sessions.find(named).expect("a session").id
+        })
+    }
+
+    /// The titles that `hubbed`, of the node `here`, gives over `files` of the sessions `of`, which it
+    /// knows: each with its session.
+    fn titles_of(
+        files: &Arc<Files>,
+        (hubbed, here): &mut (Hubbed, NodeId),
+        of: [SessionId; 3],
+    ) -> Vec<(SessionId, String)> {
+        let reads: ReadsTitles = |line| {
+            let text = std::str::from_utf8(line).ok()?;
+            Some((Raw::new(text), TitledBy::Harness))
+        };
+        let open = Open::new(
+            Arc::clone(files) as Arc<dyn Shelf>,
+            Guard::opening(Path::new("no-home"), |_| Ok(None)),
+            vec![("claude-code", |_, _| None, reads)],
+            Arc::new(SimulatedClock::new(Timestamp::MIN)),
+        );
+        hold(*here, Arc::new(open));
+        let bearer = hubbed.token.clone();
+        for session in of {
+            let known = hubbed.ask("GET", &format!("/v1/sessions/{session}"), &bearer, &[], b"");
+            assert_eq!(known.status, 200, "the hub knows the session");
+        }
+        let host = format!("127.0.0.1:{PORT}");
+        let served = hubbed.hub.serve(&Request {
+            method: "GET",
+            path: "/v1/titles",
+            query: &format!("session={},{},{}", of[0], of[1], of[2]),
+            headers: &[("Host", &host), ("Authorization", &bearer)],
+            body: b"",
+        });
+        // The hub is free again before a file is opened.
+        assert_eq!(*lock(&files.opened), 0);
+        let Served::Aside(aside, _) = served else {
+            panic!("the titles are read beside the lock of the hub");
+        };
+        let Beside::Whole(answer) = aside.work() else {
+            panic!("the titles are an answer whole");
+        };
+        let_go(*here);
+        let page: TitlePage = serde_json::from_slice(&answer.body).expect("a page of titles");
+        let title = |item: SessionTitle| (item.session, item.title.text);
+        page.items.into_iter().map(title).collect()
+    }
+
+    #[test]
+    fn each_session_has_its_own_title_and_one_that_does_not_open_takes_none_away() {
+        let mut hub = hub_of(1329);
+        let of = three_sessions(&mut hub.0);
+        let files = Arc::new(Files {
+            held: vec![("one", "The barn\n"), ("two", "The orchard\n")],
+            ..Files::default()
+        });
+        assert_eq!(
+            titles_of(&files, &mut hub, of),
+            [
+                (of[1], "The barn".to_owned()),
+                (of[2], "The orchard".to_owned())
+            ]
+        );
+        assert_eq!(*lock(&files.opened), 3);
+    }
+
+    #[test]
+    fn no_file_is_opened_for_the_title_of_a_session_of_another_node() {
+        let (mut there, _) = hub_of(1330);
+        let of = three_sessions(&mut there);
+        let mut here = hub_of(1331);
+        let grown = here.0.hub.grow(there.texts());
+        assert!(grown.is_ok(), "the log of the other node is taken in");
+        let files = Arc::new(Files {
+            held: NAMES.map(|name| (name, "The barn\n")).to_vec(),
+            ..Files::default()
+        });
+        assert_eq!(titles_of(&files, &mut here, of), []);
+        assert_eq!(*lock(&files.opened), 0);
     }
 
     #[test]
@@ -805,10 +1045,10 @@ mod tests {
     fn every_route_of_a_conversation_is_the_persons() {
         let routes: Vec<&str> = ROUTES
             .iter()
-            .filter(|route| route.resource == Resource::Transcripts)
+            .filter(|route| TranscriptServe.resources().contains(&route.resource))
             .map(|route| route.id)
             .collect();
-        assert_eq!(routes.len(), 2, "{routes:?}");
+        assert_eq!(routes.len(), 3, "{routes:?}");
         for route in routes {
             assert!(TranscriptServe.the_persons(route), "{route}");
         }

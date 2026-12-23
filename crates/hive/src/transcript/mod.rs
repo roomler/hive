@@ -15,6 +15,7 @@
 //! | [`show`] | a line as the items of the contract |
 //! | [`page`] | the newest items, or those before a cursor |
 //! | [`tail`] | the live end, looked at once for all its viewers |
+//! | [`title`] | the title of a session, from the end of its file |
 //! | [`unread`] | what is said where there is nothing to read |
 
 use hive_api::contract::query::TranscriptQuery;
@@ -32,6 +33,7 @@ pub mod serve;
 pub mod shelf;
 pub mod show;
 pub mod tail;
+pub mod title;
 pub mod unread;
 
 #[cfg(test)]

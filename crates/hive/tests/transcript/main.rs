@@ -17,9 +17,12 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use hive::daemon::home::HOME_VAR;
-use hive_api::contract::transcripts::{UnreadWhy, VIEWERS_MOST};
+use hive_api::contract::transcripts::{SessionTitle, TitlePage, TitledBy, UnreadWhy, VIEWERS_MOST};
+use serde_json::json;
 
-use kit::{Serving, Transcripts, append, home, line, of_the_worker, starts_the_worker, words};
+use kit::{
+    SESSION, Serving, Transcripts, append, home, line, of_the_worker, starts_the_worker, words,
+};
 
 /// The first lines of the invented session: a question and its answer.
 fn began() -> String {
@@ -397,6 +400,43 @@ fn a_value_of_the_vault_is_masked_on_the_page_and_on_the_stream() {
     let said = "vault:shop/early or vault:shop/late";
     assert_eq!(live.until(said).0, [said]);
     drop(live);
+    daemon.stop();
+}
+
+/// The title of a session as the transcript holds it, for the person alone, and none that is made up.
+#[test]
+fn a_session_is_given_its_title_and_a_later_one_as_the_harness_writes_it() {
+    let named = |kind: &str, field: &str, title: &str| {
+        let mut line = json!({ "type": kind, "sessionId": SESSION });
+        line[field] = json!(title);
+        format!("{line}\n")
+    };
+    let transcripts = Transcripts::of("titled-projects", &began());
+    let home = home("titled", &transcripts);
+    let daemon = Serving::start(home.folder(), 13);
+    let session = daemon.session();
+    let stranger = "019af463-8f9b-7fff-8203-040506070809";
+    let titles = || {
+        let (status, page) = daemon.get(&format!("/v1/titles?session={stranger},{session}"));
+        assert_eq!(status, 200, "{page}");
+        let page: TitlePage = serde_json::from_value(page).expect("a page of titles");
+        let title = |item: &SessionTitle| {
+            assert_eq!(item.session.to_string(), session);
+            (item.title.text.clone(), item.by)
+        };
+        page.items.iter().map(title).collect::<Vec<_>>()
+    };
+    // The session is known, and its transcript holds no title yet.
+    daemon.read(&session);
+    assert_eq!(titles(), []);
+    for (kind, field, title, by) in [
+        ("ai-title", "aiTitle", "Count the fruit", TitledBy::Harness),
+        ("ai-title", "aiTitle", "Count the pears", TitledBy::Harness),
+        ("agent-name", "agentName", "The orchard", TitledBy::Given),
+    ] {
+        transcripts.append(&named(kind, field, title));
+        assert_eq!(titles(), [(title.to_owned(), by)]);
+    }
     daemon.stop();
 }
 
