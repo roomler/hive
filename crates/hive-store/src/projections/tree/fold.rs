@@ -1465,6 +1465,20 @@ impl Parted for Tree {
         self.ended_through(held.cloned(), before)
     }
 
+    /// Of a session that folds as a part, the agent that it stands under, and of the group of an
+    /// agent that holds a session outside it, that agent. The times and the costs keep nothing of
+    /// what a folded session leaves to its agent and to its run. A worker in a run of its own is a
+    /// part too, and needs none of this: its lead answers for nothing of it.
+    fn apart(&self, group: &Group) -> Option<AgentId> {
+        let under = |session| self.stands.get(session).map(|(_, agent)| *agent);
+        let outside = |agent: &AgentId| {
+            (self.sessions(*agent).iter()).any(|session| !group.sessions.contains(&session.id))
+        };
+        (group.sessions.iter().filter_map(under))
+            .find(|agent| !group.agents.contains(agent))
+            .or_else(|| (group.agents.iter().copied()).find(outside))
+    }
+
     /// Forgets every fact of the group and what the tree made of them, and keeps the earliest
     /// start of its sessions at each workspace. A session that folds as a part leaves its count,
     /// its life and its end to the agent that it stood under, and itself to each session that

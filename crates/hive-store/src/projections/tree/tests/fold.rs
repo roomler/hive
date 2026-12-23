@@ -20,6 +20,15 @@ use crate::projections::tree::decisions::Decisions;
 
 mod cut;
 mod share;
+mod start;
+
+/// The versions of the tree since a daemon folds by it, each with what changed in the rows that a
+/// fold of an earlier build wrote. Two changes that each raise the version by one write two reasons
+/// here at one place, so that they do not merge into one raise.
+const RAISES: [(u32, &str); 2] = [
+    (4, "a part shares no event with the rest of its group"),
+    (5, "the rows of a part are kept only with those of its rest"),
+];
 
 /// Where the fold of the tree is made.
 const FOLD: &str = "crates/hive-store/src/projections/tree/fold.rs";
@@ -488,6 +497,16 @@ fn every_answer_at_each_checkpoint_of_a_golden_log_is_that_of_projections_that_n
         folded > 0 && back > 0,
         "the golden logs fold groups ({folded}) and bring some back ({back})"
     );
+}
+
+#[test]
+fn each_raise_of_the_version_of_the_tree_says_why() {
+    let raised = RAISES.map(|(version, _)| version);
+    assert!(
+        raised.windows(2).all(|pair| pair[1] == pair[0] + 1),
+        "{raised:?}"
+    );
+    assert_eq!(raised.last(), Some(&Tree::default().version()));
 }
 
 /// Takes a log in the golden form in batches as a hub takes them, with every group that ended
