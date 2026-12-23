@@ -13,7 +13,9 @@ use hive::cli::client::Client;
 use hive::daemon::home::{HOME_VAR, read_api_file};
 use hive::daemon::sources::pause;
 use hive::import::follow::{self, Bounds, Files, Followed, Head, Look};
-use hive::import::importer::{HEAD_TICKS, Importer, Keep, PROGRESS_TICKS, Part, Progressing};
+use hive::import::importer::{
+    HEAD_TICKS, Importer, Keep, PARTS_MOST, PROGRESS_TICKS, Part, Progressing,
+};
 use hive::import::progress::{Looked, Progress, Progressed, Summary};
 use hive::import::{background, command, folders};
 use hive_adapter::{Adapter as _, Cx, Input, Known, Observed, Resume, Tree};
@@ -1111,14 +1113,16 @@ fn the_importer_writes_progress_once_a_minute_and_at_its_stop() {
     }
     let bodies = |kept: &mut Kept| kept.stored("import.progressed").unwrap().len() as u64;
     assert_eq!(bodies(&mut kept), 3, "one progress a minute, not {ticks}");
-    for _ in 0..2 * PROGRESS_TICKS {
-        importer.tick(&mut kept);
-    }
+    importer.tick(&mut kept);
     assert_eq!(
         bodies(&mut kept),
         4,
-        "the progress that waited, once it is due, and no other"
+        "the progress that waited, at the first tick with nothing new"
     );
+    for _ in 0..2 * PROGRESS_TICKS {
+        importer.tick(&mut kept);
+    }
+    assert_eq!(bodies(&mut kept), 4, "and no other");
     assert!(importer.stop(&mut kept).said.is_empty());
     assert_eq!(
         bodies(&mut kept),
@@ -1144,6 +1148,167 @@ fn the_importer_writes_progress_once_a_minute_and_at_its_stop() {
     let started = Importer::start(home.folder(), "claude-code", read_as_new, &mut kept).unwrap();
     assert_eq!(started.progressed(), importer.progressed());
     assert_eq!(started.progressed().0[key].lines, ticks + 3);
+}
+
+/// How many lines of each transcript the log says are read, by its last progress, and how many
+/// progresses it holds.
+fn lines_in_the_log(kept: &mut Kept) -> (BTreeMap<String, u64>, usize) {
+    let bodies = kept.stored("import.progressed").unwrap();
+    let lines = bodies
+        .iter()
+        .map(|body| {
+            let key = body["transcript"].as_str().unwrap().to_owned();
+            (key, body["lines"].as_u64().unwrap())
+        })
+        .collect();
+    (lines, bodies.len())
+}
+
+/// An import of many transcripts shows as done when it is done: the tick after the one that read
+/// each to its end writes the progress of each that the log holds behind, and not a minute later.
+/// Each transcript has one progress more for it at most, and one whose first part held all of it
+/// none. A transcript that a tick leaves with parts to read waits, as it is not at its end.
+#[test]
+fn an_import_shows_as_done_a_tick_after_it_is_done() {
+    let home = Home::new("import-progress-done").unwrap();
+    let projects = home.folder().join("projects");
+    assert!(folders::add(home.folder(), "claude-code", &projects).unwrap());
+    let part = follow::PART_LINES_MOST as u64;
+    let longest = part * PARTS_MOST as u64 + 1;
+    let of = |n: u64| match n {
+        0 => longest,
+        n if n.is_multiple_of(4) => part,
+        n => part * (n % 4) + 1,
+    };
+    let whole: BTreeMap<String, u64> = (0..24)
+        .map(|n| {
+            let key = format!("60000000-0000-4000-8000-0000000000{n:02}");
+            let path = projects.join("p-one").join(format!("{key}.jsonl"));
+            append(&path, &key, &mut (0, None), of(n), true);
+            (key, of(n))
+        })
+        .collect();
+    let mut kept = Kept::default();
+    let mut importer =
+        Importer::start(home.folder(), "claude-code", read_as_new, &mut kept).unwrap();
+    importer.tick(&mut kept);
+    let (logged, written) = lines_in_the_log(&mut kept);
+    assert_eq!(written, 24, "the first part of each carries its progress");
+    assert!(logged.values().all(|lines| *lines == part), "{logged:?}");
+    // All but the longest are read, and its last line is read now.
+    assert_eq!(importer.tick(&mut kept).parts, 1);
+    let (mut logged, written) = lines_in_the_log(&mut kept);
+    let longest_key = whole.keys().next().unwrap();
+    assert_eq!(logged.insert(longest_key.clone(), longest), Some(part));
+    assert_eq!(logged, whole);
+    let one_part = whole.values().filter(|lines| **lines == part).count();
+    assert_eq!(written, 24 + 24 - one_part - 1);
+    assert_eq!(importer.tick(&mut kept).parts, 0);
+    assert_eq!(
+        lines_in_the_log(&mut kept),
+        (whole.clone(), 24 + 24 - one_part)
+    );
+    for _ in 0..2 * PROGRESS_TICKS {
+        importer.tick(&mut kept);
+    }
+    assert_eq!(lines_in_the_log(&mut kept), (whole, 24 + 24 - one_part));
+}
+
+/// A transcript that grows on every other tick finds a tick with nothing new after each: the
+/// progress does not wait for its minute at the first of them alone, so that a session at work adds
+/// one event a minute to the log, and one more.
+#[test]
+fn a_transcript_that_grows_now_and_then_does_not_wait_for_its_minute_once() {
+    let home = Home::new("import-progress-once").unwrap();
+    let projects = home.folder().join("projects");
+    let (path, key) = transcript_files(&projects)[0].clone();
+    assert!(folders::add(home.folder(), "claude-code", &projects).unwrap());
+    let mut kept = Kept::default();
+    let mut importer =
+        Importer::start(home.folder(), "claude-code", read_as_new, &mut kept).unwrap();
+    let mut written = (0, None);
+    let mut held = Vec::new();
+    for tick in 0..10 * PROGRESS_TICKS {
+        if tick.is_multiple_of(2) {
+            append(&path, key, &mut written, 1, true);
+        }
+        importer.tick(&mut kept);
+        held.push(lines_in_the_log(&mut kept).1);
+    }
+    // The first part, the first tick with nothing new after a part that carried none, and then each
+    // minute.
+    assert_eq!(held[..4], [1, 1, 1, 2]);
+    assert_eq!(held.last(), Some(&11), "{held:?}");
+}
+
+/// A transcript that ends in a line longer than a part with no end yet is not at its end, though no
+/// tick reads a part of it: its progress waits for its minute, and what follows once the line ended
+/// does not.
+#[test]
+fn a_transcript_with_a_long_line_that_has_no_end_yet_waits_for_its_minute() {
+    let home = Home::new("import-progress-unended").unwrap();
+    let projects = home.folder().join("projects");
+    let (path, key) = transcript_files(&projects)[0].clone();
+    assert!(folders::add(home.folder(), "claude-code", &projects).unwrap());
+    let part = follow::PART_LINES_MOST as u64;
+    append(&path, key, &mut (0, None), part + 1, true);
+    let long = line(key, part + 1);
+    let (start, end) = long.split_at(long.len() - 2);
+    let add = |text: &str| {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+    };
+    add(&format!(
+        "{{\"long\":\"{}\",{}",
+        "x".repeat(follow::PART_MOST),
+        &start[1..]
+    ));
+    let mut kept = Kept::default();
+    let mut importer =
+        Importer::start(home.folder(), "claude-code", read_as_new, &mut kept).unwrap();
+    assert_eq!(importer.tick(&mut kept).parts, 2);
+    for _ in 1..PROGRESS_TICKS {
+        assert_eq!(importer.tick(&mut kept).parts, 0);
+        assert_eq!(lines_in_the_log(&mut kept).1, 1);
+    }
+    importer.tick(&mut kept);
+    let lines = |n| BTreeMap::from([(key.to_owned(), n)]);
+    assert_eq!(lines_in_the_log(&mut kept), (lines(part + 1), 2));
+    add(end);
+    assert_eq!(importer.tick(&mut kept).parts, 1);
+    assert_eq!(lines_in_the_log(&mut kept), (lines(part + 1), 2));
+    importer.tick(&mut kept);
+    assert_eq!(lines_in_the_log(&mut kept), (lines(part + 2), 3));
+}
+
+/// A keeper that refuses the progress of a transcript at its end did not take it: the next tick
+/// gives it again, and once it is taken no tick does.
+#[test]
+fn a_progress_at_the_end_that_the_keeper_refuses_is_given_again() {
+    let home = Home::new("import-progress-refused").unwrap();
+    let projects = home.folder().join("projects");
+    let (path, key) = transcript_files(&projects)[0].clone();
+    assert!(folders::add(home.folder(), "claude-code", &projects).unwrap());
+    let lines = follow::PART_LINES_MOST as u64 + 1;
+    append(&path, key, &mut (0, None), lines, true);
+    let mut kept = Kept::default();
+    let mut importer =
+        Importer::start(home.folder(), "claude-code", read_as_new, &mut kept).unwrap();
+    assert_eq!(importer.tick(&mut kept).parts, 2);
+    kept.stops_after = Some(2);
+    for _ in 0..2 {
+        importer.tick(&mut kept);
+        assert_eq!(lines_in_the_log(&mut kept).1, 1);
+    }
+    kept.stops_after = None;
+    for _ in 0..2 {
+        importer.tick(&mut kept);
+        let whole = BTreeMap::from([(key.to_owned(), lines)]);
+        assert_eq!(lines_in_the_log(&mut kept), (whole, 2));
+    }
 }
 
 /// D31, finding N3 of the narrow check of B13, and D36, finding L3 of the second. The importer
