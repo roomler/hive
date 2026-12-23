@@ -42,7 +42,6 @@ use crate::rules::daemon::Rules;
 use crate::rules::fallback::CLOSED_WAIT;
 use crate::rules::ids::RuleEntropy;
 use crate::rules::making::{Definitions, NoProfiles};
-use crate::rules::order::Settings;
 use crate::rules::table::{self, Table};
 
 /// The bound of an ask in the tests: long enough for a cold thread of the asker on a loaded
@@ -1536,16 +1535,9 @@ fn a_scheduled_prompt_into_a_large_cold_session_is_held() {
     };
     let guarded = |label: &str, written: Option<u64>| {
         let home = Home::new(label).expect("a home of the test");
-        let rules = ruled(
-            &home,
-            Definitions {
-                settings: Settings {
-                    cache_guard: Some(GuardSettings { large: 100_000 }),
-                },
-                ..Definitions::default()
-            },
-        );
-        let mut hub = native(Some(rules));
+        let mut definitions = Definitions::default();
+        definitions.settings.cache_guard = Some(GuardSettings { large: 100_000 });
+        let mut hub = native(Some(ruled(&home, definitions)));
         let start = hook(0, None, Moment::After, Step::Start { resumed_from: None });
         hub.posted(1, &start);
         let begins = Step::Prompt {
