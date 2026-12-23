@@ -68,6 +68,8 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 180
     steps:
+      - name: When the job began
+        run: echo "HOLD_JOB_BEGAN=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -83,6 +85,8 @@ jobs:
           mkdir -p nightly-out
           for s in $SWITCHES; do export "${s?}"; done
           export HIVE_PROBE_LOG="$(cygpath -m "$PWD")/nightly-out/probe.log" HIVE_SOAK_SCALE=81
+          # Plan 4 keeps clear of the load that this machine has one and two hours after the start of a job.
+          if [ "${HIVE_PROBE_PLAN:-}" = 4 ]; then export HIVE_PROBE_WAY="$(cygpath -m "$PWD")/nightly-out/way.txt" HIVE_PROBE_FROM_WALL=$((HOLD_JOB_BEGAN + 62 * 60)); fi
           echo "switches $SWITCHES" | tee nightly-out/cell.txt
           MSYS2_ARG_CONV_EXCL='*' typeperf -si 10 -f CSV -o nightly-out/system.csv -y '\Memory\Available MBytes' '\Memory\Modified Page List Bytes' '\Memory\Cache Bytes' '\PhysicalDisk(_Total)\Avg. Disk sec/Write' '\PhysicalDisk(_Total)\Avg. Disk sec/Read' '\PhysicalDisk(_Total)\Disk Write Bytes/sec' '\PhysicalDisk(_Total)\Disk Read Bytes/sec' '\PhysicalDisk(_Total)\Disk Writes/sec' '\PhysicalDisk(_Total)\Disk Reads/sec' '\PhysicalDisk(_Total)\Current Disk Queue Length' '\Processor(_Total)\% Processor Time' '\Process(hive)\% Processor Time' '\Process(hive)\Working Set' '\Process(hive)\Private Bytes' > nightly-out/typeperf.txt 2>&1 &
           timeout "${MINUTES}m" cargo test --release -p hive --test soak -- --ignored --exact --nocapture a_busy_week_through_a_real_daemon_stays_level 2>&1 | tee nightly-out/week.txt

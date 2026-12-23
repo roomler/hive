@@ -1069,6 +1069,11 @@ fn play(daemon: &impl Under, week: Week, steps: u32, print: &mut dyn FnMut(&Meas
                     let mut posted = Posted::default();
                     for hook in hooks {
                         let stamp = stamp_of(&hook);
+                        let (_sent, waited) = waits::gate();
+                        if waited {
+                            // The daemon closes a connection that says nothing for a while.
+                            kept = Kept::open(address, &token);
+                        }
                         if waits::spools() {
                             let spooled = spool::keep(&home, HARNESS, &stamp, hook.input.as_bytes(), &spool::BOUND);
                             assert!(matches!(spooled, Ok(spool::Kept::File(_))), "{spooled:?}");
@@ -2701,6 +2706,9 @@ mod waits {
         if switch("HIVE_PROBE_PLAN") == Some(3) {
             return 10;
         }
+        if switch("HIVE_PROBE_PLAN") == Some(4) {
+            return RATE.load(Ordering::SeqCst);
+        }
         RATES.iter().rev().find(|(from, _)| *from <= since).map_or(0, |(_, rate)| *rate)
     }
     /// Whether the next hook goes into the spool, as where the daemon is down.
@@ -2714,12 +2722,97 @@ mod waits {
             }
             return round > 0 && SPOOL.load(Ordering::SeqCst) > 0 && SPOOL.fetch_sub(1, Ordering::SeqCst) > 0;
         }
-        let due = switch("HIVE_PROBE_PLAN") != Some(2) && since().is_some_and(|since| since >= RATES[2].0);
+        let due = !matches!(switch("HIVE_PROBE_PLAN"), Some(2 | 4)) && since().is_some_and(|since| since >= RATES[2].0);
         if !due {
             return false;
         }
         let _ = SPOOL.compare_exchange(-1, SPOOLED, Ordering::SeqCst, Ordering::SeqCst);
         SPOOL.load(Ordering::SeqCst) > 0 && SPOOL.fetch_sub(1, Ordering::SeqCst) > 0
+    }
+    /// Plan 4: eight turns of four minutes, whole and parts in turn, four at 50 hooks a second and
+    /// four at 10. Between two turns nothing is sent until the last sync of the turn before has
+    /// ended and 60 s have passed, so no minute holds what another way left behind.
+    static RATE: AtomicU64 = AtomicU64::new(0);
+    static STANDS: AtomicBool = AtomicBool::new(false);
+    static SENT: AtomicI64 = AtomicI64::new(0);
+    /// The turn and its way, for the lines of the waits.
+    static TURN: Mutex<(u64, &str)> = Mutex::new((0, "none"));
+    const TURNS: u64 = 8;
+    const LASTS: Duration = Duration::from_secs(240);
+    const QUIET: f64 = 60.0;
+    pub struct Sent;
+    impl Drop for Sent {
+        fn drop(&mut self) {
+            SENT.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    /// Holds a hook back while nothing is to be sent.
+    pub fn gate() -> (Sent, bool) {
+        let mut waited = false;
+        loop {
+            SENT.fetch_add(1, Ordering::SeqCst);
+            if !STANDS.load(Ordering::SeqCst) {
+                return (Sent, waited);
+            }
+            SENT.fetch_sub(1, Ordering::SeqCst);
+            waited = true;
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    fn wall() -> f64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64()
+    }
+    /// The seconds of the wall at which the last sync of the daemon ended, and up to which its log
+    /// is written.
+    fn synced(log: &Path) -> (f64, f64) {
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        let at = |line: &str| line.split(' ').nth(1).and_then(|at| at.parse::<f64>().ok());
+        let began = text.lines().find_map(|line| line.split_once("WALL ")?.1.trim().parse::<f64>().ok()).unwrap_or(0.0);
+        let last = text.lines().rev().find(|line| line.contains(" SYNC ")).and_then(at).unwrap_or(0.0);
+        let to = text.lines().rev().find_map(|line| line.strip_prefix("STAT {\"at\":")?.split([',', '}']).next()?.parse::<f64>().ok()).unwrap_or(0.0);
+        (began + last, began + to)
+    }
+    fn conduct() {
+        let log = PathBuf::from(std::env::var_os("HIVE_PROBE_LOG").expect("the log of the probe"));
+        let file = PathBuf::from(std::env::var_os("HIVE_PROBE_WAY").expect("the file of the way"));
+        // Nothing was sent for a minute too, so that no two turns share a minute of the wall.
+        let quiet = |what: &str, ended: f64| loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let (last, to) = synced(&log);
+            if SENT.load(Ordering::SeqCst) == 0
+                && to - last >= QUIET
+                && wall() - last >= QUIET
+                && wall() - ended >= QUIET
+            {
+                println!("QUIET {what} at={:.0} last_sync={last:.0} log_to={to:.0}", wall());
+                return;
+            }
+        };
+        let from = switch("HIVE_PROBE_FROM_WALL").unwrap_or(0) as f64;
+        quiet("before the first turn", 0.0);
+        while wall() < from {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        let parts_first = switch("HIVE_PROBE_PARTS_FIRST") == Some(1);
+        for turn in 0..TURNS {
+            let way = if (turn % 2 == 0) == parts_first { "parts" } else { "whole" };
+            let rate = if turn < TURNS / 2 { 50 } else { 10 };
+            std::fs::write(&file, way).unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+            *TURN.lock().unwrap() = (turn + 1, way);
+            RATE.store(rate, Ordering::SeqCst);
+            println!("TURN {} begins way={way} rate={rate} at={:.0}", turn + 1, wall());
+            STANDS.store(false, Ordering::SeqCst);
+            std::thread::sleep(switch("HIVE_PROBE_LASTS").map_or(LASTS, Duration::from_secs));
+            STANDS.store(true, Ordering::SeqCst);
+            let ended = wall();
+            println!("TURN {} ends at={ended:.0}", turn + 1);
+            quiet(&format!("after turn {}", turn + 1), ended);
+        }
+        // The last minute is said, and the log of the daemon is written, before the end.
+        std::thread::sleep(Duration::from_secs(65));
+        println!("PLAYED all {TURNS} turns");
+        std::process::exit(0);
     }
     /// Keeps a wait, and where the posting is slow holds the connection for its part of the rate.
     pub fn note(took: Duration) {
@@ -2733,7 +2826,12 @@ mod waits {
     pub fn step(step: u32) {
         STEP.store(u64::from(step), Ordering::Relaxed);
         if switch("HIVE_PROBE_PACE_FROM").is_some_and(|from| u64::from(step) >= from) {
-            BEGAN.lock().unwrap().get_or_insert_with(Instant::now);
+            let mut began = BEGAN.lock().unwrap();
+            if began.is_none() && switch("HIVE_PROBE_PLAN") == Some(4) {
+                STANDS.store(true, Ordering::SeqCst);
+                std::thread::spawn(conduct);
+            }
+            began.get_or_insert_with(Instant::now);
         }
     }
     pub fn say(home: &Path) {
@@ -2787,8 +2885,9 @@ mod waits {
                 let over = |ms: u32| took.iter().filter(|took| **took > ms).count();
                 let left = (SPOOL.load(Ordering::SeqCst) >= 0)
                     .then(|| super::spool::waiting(&home).map_or(-1, |hooks| hooks.len() as i64));
+                let (turn, way) = *TURN.lock().unwrap();
                 println!(
-                    "WAITS wall={ended} minute={minute} step={} rate={} n={} p50={} p99={} p999={} max={} over1s={} over5s={} spool={left:?}",
+                    "WAITS turn={turn} way={way} wall={ended} minute={minute} step={} rate={} n={} p50={} p99={} p999={} max={} over1s={} over5s={} spool={left:?}",
                     STEP.load(Ordering::Relaxed), rate(), took.len(), at(0.5), at(0.99), at(0.999), at(1.0), over(1_000), over(5_000)
                 );
             }

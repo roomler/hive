@@ -624,6 +624,18 @@ static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Whether the store runs as it is in this turn. With `HIVE_PROBE_TURNS` it changes between that and
 /// the way of the switches, on one machine, by the clock of the wall, which the test reads as well.
 pub fn as_it_is() -> bool {
+    // The way that the test wrote into a file of its own, read at most five times a second.
+    static FILE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    static SAID: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    if let Some(file) = FILE.get_or_init(|| std::env::var_os("HIVE_PROBE_WAY").map(Into::into)) {
+        let mut said = SAID.lock().unwrap();
+        if let Some((_, way)) = said.filter(|(at, _)| at.elapsed() < Duration::from_millis(200)) {
+            return way;
+        }
+        let way = std::fs::read_to_string(file).map_or(true, |text| text.trim() != "parts");
+        *said = Some((Instant::now(), way));
+        return way;
+    }
     static TURNS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let turns = *TURNS.get_or_init(|| switch("HIVE_PROBE_TURNS").unwrap_or(0));
     turns > 0 && (wall() / 60 / turns) % 2 == 0
