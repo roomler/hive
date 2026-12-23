@@ -8,20 +8,21 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use hive_adapter::Adapter;
+use hive_adapter::{Adapter, Asked};
 use hive_claude::adapter::ClaudeCode;
 use hive_core::actor::Actor;
 use hive_core::body::BodyRef;
 use hive_core::clock::{Clock, SimulatedClock};
 use hive_core::event::needs::Answered;
+use hive_core::event::permission::Requested;
 use hive_core::event::tool::ToolClass;
-use hive_core::event::{Data, Event, EventFields, EventId, Source};
-use hive_core::id::{ProjectId, RANDOM_BYTES, RunId};
+use hive_core::event::{Data, Event, EventFields, EventId, EventKey, KindName, Source};
+use hive_core::id::{ExternalId, ProjectId, RANDOM_BYTES, RunId};
 use hive_core::needs::{NeedsYouId, NeedsYouKind, NeedsYouOption, RaisedItem, RaisedItemFields};
 use hive_core::spine::{Project, ProjectFields};
 use hive_core::time::{Duration, Timestamp};
 use hive_store::blobs::clean::{Clean, Says};
-use hive_store::contract::{Blobs, Checked, Sanitizer};
+use hive_store::contract::{Blobs, Checked, Sanitizer, StoreError};
 use serde_json::Value;
 
 use super::asked::{Launched, WHY, WITHIN, one_rule};
@@ -30,8 +31,9 @@ use super::testing::{Hubbed, PORT, hub_with};
 use super::{Given, Hub, Request, Served};
 use crate::cli::hook::{ANSWER_WAIT, HARNESS_VERSION};
 use crate::daemon::harness::Role;
+use crate::daemon::inbox::held::Holds;
 use crate::daemon::inbox::refused::Settled;
-use crate::daemon::inbox::{InForce, WITHHELD, asked};
+use crate::daemon::inbox::{InForce, WITHHELD, asked, reports};
 use crate::daemon::ruled::Since;
 use crate::daemon::served::Handing;
 use crate::daemon::sources::{Process, Seen, Shown};
@@ -261,7 +263,7 @@ fn words() -> Vec<String> {
     };
     let [_, (deny, then)] = PERMISSION_OPTIONS;
     vec![
-        asked(&question, None).text,
+        asked(&question, None, None).text,
         deny.to_owned(),
         then.to_owned(),
     ]
@@ -1631,6 +1633,212 @@ fn a_request_that_a_rule_refuses_raises_no_item() {
         post_stating(&mut hubbed, 40, 5, "PreToolUse", more, tested);
         assert_eq!(raised(&hubbed), raises, "{case}, after a start");
     }
+}
+
+/// The item of a request says which rule holds the call and why, whether the rule held the call as it
+/// was about to run or the request itself. A call that no rule holds has no such words, and neither
+/// has one that a daemon held before its start, which knows no reason. The log holds the reason of
+/// none.
+#[test]
+fn the_item_of_a_held_call_says_which_rule_holds_it_and_why() {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let why = "the person looks at each command";
+    let asks = "A session asks for the permission to use the tool";
+    let held = format!("The rule ruled leaves the call to you, for this reason: {why}");
+    for (case, point, tool, again, words, question) in [
+        (
+            "the call",
+            Point::ToolAboutToRun,
+            "Bash",
+            false,
+            Some("{}"),
+            format!("{asks} Bash.\n{held}\nThis is the call:\n{{}}"),
+        ),
+        (
+            "the call without its words",
+            Point::ToolAboutToRun,
+            "Bash",
+            false,
+            None,
+            format!(
+                "{asks} Bash. Hive does not hold what it would do with the tool, so it can be refused here and not allowed: read it, and allow it, in the session itself.\n{held}"
+            ),
+        ),
+        (
+            "the request",
+            Point::PermissionRequested,
+            "Bash",
+            false,
+            Some("{}"),
+            format!("{asks} Bash.\n{held}\nThis is the call:\n{{}}"),
+        ),
+        (
+            "another tool",
+            Point::ToolAboutToRun,
+            "Read",
+            false,
+            Some("{}"),
+            format!("{asks} Read, for this call:\n{{}}"),
+        ),
+        (
+            "after a start",
+            Point::ToolAboutToRun,
+            "Bash",
+            true,
+            Some("{}"),
+            format!("{asks} Bash, for this call:\n{{}}"),
+        ),
+    ] {
+        let home = Home::new("inbox-held").expect("a home of the test");
+        let sanitizer: Arc<dyn Sanitizer> = Arc::new(Clean);
+        let (mut hubbed, _) = hubbed_of(Arc::new(ClaudeCode::observing()), true, Some(sanitizer));
+        let act = Act::Hold {
+            reason: why.to_owned(),
+        };
+        let rules = one_rule(&home, "ruled", point, Some("Bash"), act);
+        hubbed.hub.ruled_by(rules, WITHIN);
+        hubbed.hub.launched_by(Launched::with("s1", tested));
+        let start = r#","source":"startup""#;
+        post_stating(&mut hubbed, 0, 1, "SessionStart", start, tested);
+        let call = format!(r#","tool_name":"{tool}","tool_use_id":"toolu_01","tool_input":{{}}"#);
+        post_stating(&mut hubbed, 10, 2, "PreToolUse", &call, tested);
+        if again {
+            super::lock(&hubbed.hub.viewed).holds = Holds::default();
+        }
+        if point == Point::ToolAboutToRun {
+            asked_on_the_stream(&mut hubbed, 0, words);
+        } else {
+            let request = format!(r#","tool_name":"{tool}","tool_input":{{}}"#);
+            post_stating(&mut hubbed, 20, 3, "PermissionRequest", &request, tested);
+        }
+        let more = r#","tool_name":"Glob","tool_use_id":"toolu_02","tool_input":{}"#;
+        post_stating(&mut hubbed, 30, 4, "PreToolUse", more, tested);
+        let raised = of_kind(&hubbed, "needs_you.raised");
+        assert_eq!(raised.len(), 1, "{case}");
+        for text in hubbed.texts() {
+            assert!(!text.contains(why), "{case}: {text}");
+        }
+        let shown = references(&raised[0]);
+        let store = hubbed.hub.into_store().expect("the store");
+        let body = store.get(&shown[0]).expect("a body");
+        assert_eq!(String::from_utf8(body).expect("words"), question, "{case}");
+    }
+}
+
+/// Two calls wait at once and both are asked for. Each question says the reason of its own call or
+/// none, in whatever order they came. A hook's request names no call, so a hold of the request
+/// itself reaches its item, and a hold of the call alone does not.
+#[test]
+fn each_question_says_the_reason_of_its_own_call_or_none() {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let (run, ask) = (Point::ToolAboutToRun, Point::PermissionRequested);
+    let why = "the person looks at each command";
+    for (at, streamed, calls, order, says) in [
+        (run, true, ["Bash", "Read"], [1, 0], [false, true]),
+        (run, true, ["Read", "Bash"], [0, 1], [false, true]),
+        (run, true, ["Read", "Bash"], [1, 0], [true, false]),
+        (run, true, ["Bash", "Bash"], [0, 1], [true, true]),
+        (ask, false, ["Bash", "Read"], [0, 1], [true, false]),
+        (ask, false, ["Read", "Bash"], [0, 1], [false, true]),
+        (run, false, ["Bash", "Read"], [0, 1], [false, false]),
+    ] {
+        let case = format!("{at:?}, on the stream: {streamed}, {calls:?} {order:?}");
+        let home = Home::new("inbox-held-two").expect("a home of the test");
+        let sanitizer: Arc<dyn Sanitizer> = Arc::new(Clean);
+        let (mut hubbed, _) = hubbed_of(Arc::new(ClaudeCode::observing()), true, Some(sanitizer));
+        let act = Act::Hold {
+            reason: why.to_owned(),
+        };
+        let rules = one_rule(&home, "ruled", at, Some("Bash"), act);
+        hubbed.hub.ruled_by(rules, WITHIN);
+        hubbed.hub.launched_by(Launched::with("s1", tested));
+        let start = r#","source":"startup""#;
+        post_stating(&mut hubbed, 0, 1, "SessionStart", start, tested);
+        for (n, tool) in (2_u8..).zip(calls) {
+            let call =
+                format!(r#","tool_name":"{tool}","tool_use_id":"toolu_0{n}","tool_input":{{}}"#);
+            post_stating(
+                &mut hubbed,
+                10 + u64::from(n),
+                n,
+                "PreToolUse",
+                &call,
+                tested,
+            );
+        }
+        for (n, of) in (10_u8..).zip(order) {
+            if streamed {
+                asked_on_the_stream(&mut hubbed, of, Some("{}"));
+            } else {
+                let request = format!(r#","tool_name":"{}","tool_input":{{}}"#, calls[of]);
+                let ms = 20 + u64::from(n);
+                post_stating(&mut hubbed, ms, n, "PermissionRequest", &request, tested);
+            }
+        }
+        let more = r#","tool_name":"Glob","tool_use_id":"toolu_09","tool_input":{}"#;
+        post_stating(&mut hubbed, 40, 20, "PreToolUse", more, tested);
+        let requested = of_kind(&hubbed, "permission.requested");
+        let raised = of_kind(&hubbed, "needs_you.raised");
+        assert_eq!((requested.len(), raised.len()), (2, 2), "{case}");
+        let store = hubbed.hub.into_store().expect("the store");
+        for (request, says) in requested.iter().zip(says) {
+            let named = !request["data"]["harness_id"].is_null();
+            assert_eq!(named, streamed, "{case}: whether it names its call");
+            let item = (raised.iter())
+                .find(|raised| raised["data"]["kind"]["request"] == request["id"])
+                .unwrap_or_else(|| panic!("{case}: an item of each request"));
+            let question = store.get(&references(item)[0]).expect("a body");
+            let question = String::from_utf8(question).expect("words");
+            assert_eq!(question.contains(why), says, "{case}: {question}");
+        }
+    }
+}
+
+/// The stream of the session asks for the permission of the call `of` of the log, which its request
+/// names, and gives the words of the call where `words` holds them, which are reported on the request
+/// as those of any request are. The item is raised in the next job.
+fn asked_on_the_stream(hubbed: &mut Hubbed, of: usize, words: Option<&str>) {
+    fn read<T: serde::de::DeserializeOwned>(value: &Value) -> T {
+        serde_json::from_value(value.clone()).expect("it reads")
+    }
+    let called = of_kind(hubbed, "tool.called").swap_remove(of);
+    let (session, call): (_, ExternalId) = (
+        read(&called["session"]),
+        read(&called["data"]["harness_id"]),
+    );
+    let id = EventId::derived(&EventKey {
+        session,
+        kind: KindName::of::<Requested>(),
+        harness_id: call.clone(),
+    });
+    let request = Event::new(EventFields {
+        id,
+        at: read(&called["at"]),
+        node: hubbed.hub.installation.node,
+        source: Source::LaunchStream,
+        run: read(&called["run"]),
+        agent: read(&called["agent"]),
+        session: Some(session),
+        turn: read(&called["turn"]),
+        actor: None,
+        data: Data::PermissionRequested(Requested {
+            harness_id: Some(call),
+            tool: read(&called["data"]["tool"]),
+            class: read(&called["data"]["class"]),
+        }),
+    });
+    let mut events = vec![request.expect("an event")];
+    let words = words.map(|words| Asked::new(id, words.to_owned()));
+    let passed = events.clone();
+    let reported = hubbed.hub.on_the_writer(move |writer| {
+        reports(&passed, words.into_iter().collect(), writer, &Clean).map_err(StoreError::new)
+    });
+    events.extend(reported.expect("the words are kept"));
+    let texts = events
+        .iter()
+        .map(|event| serde_json::to_string(event).expect("a text"));
+    let grown = hubbed.hub.grow(texts.collect());
+    grown.expect("the log grows");
 }
 
 /// Posts the hook as [`post`] does, stating the version `version` of its harness.

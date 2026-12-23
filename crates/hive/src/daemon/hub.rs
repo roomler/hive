@@ -257,6 +257,7 @@ use super::ends::{Ends, Gone, KeptEnd};
 use super::findings::{Found as Findings, Recorded};
 use super::holder::Whose;
 use super::hook_key::{self, Ask as KeyAsk, Judged, Keys, NotGiven, gone_on};
+use super::inbox::held::Holds;
 use super::inbox::refused::{self, Settled};
 use super::inbox::sender::{self, Persons};
 use super::inbox::{self as items, InForce, Unwritten};
@@ -748,6 +749,8 @@ struct Viewed {
     inbox: Inbox,
     /// Which of the open requests of the inbox a rule refused (`inbox/refused.rs`).
     settled: Settled,
+    /// The calls that a rule holds of late, with its reason (`inbox/held.rs`).
+    holds: Holds,
     /// The position of the four.
     at: Option<Position>,
     /// The workspaces whose checkout the writer asked the registry for, in this run of the daemon
@@ -790,6 +793,7 @@ impl Viewed {
             ledger: one_of::<ShadowLedger>(followers).clone(),
             inbox: one_of::<Inbox>(followers).clone(),
             settled: Settled::default(),
+            holds: Holds::default(),
             at: followers.at().copied(),
             asked: BTreeSet::new(),
             twice: 0,
@@ -1365,8 +1369,14 @@ fn inboxed<S: Store>(
         });
         found
     })?;
-    let raised =
-        items::raises(&viewed.inbox, &viewed.settled, writer, &words).map_err(unwritten)?;
+    let raised = items::raises(
+        &viewed.inbox,
+        &viewed.settled,
+        &viewed.holds,
+        writer,
+        &words,
+    )
+    .map_err(unwritten)?;
     // The inbox hands the ingest no harness, here and for what it writes below: what it writes
     // names sessions and runs that the log already holds, so its batches open no run and meet no
     // session (`session.met`), and no adapter or receiver read them.
@@ -3647,6 +3657,10 @@ where
                     .map_or_else(RuleAnswer::go_on, |decided| decided.asked.answer().clone()),
                 decides: !decisions.is_empty(),
             });
+            // The harness asks the person about a call only where it takes a hold.
+            if ask.as_ref().is_some_and(|ask| ask.can.hold) {
+                viewed.holds.take(&events, &ruled.answer.go);
+            }
             let answered = stamp.filter(|_| asked).map(|stamp| (stamp, ruled.clone()));
             // What the shim did of a hook of the spool, with ids apart from those of a daemon that
             // decided on the same input too late.

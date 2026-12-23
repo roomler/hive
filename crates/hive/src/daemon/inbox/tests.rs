@@ -6,19 +6,25 @@ use hive_adapter::Asked;
 use hive_core::body::BodyRef;
 use hive_core::clock::{Draw, SeededEntropy, SimulatedClock};
 use hive_core::event::{
-    Data, Event, EventFields, EventId, KindName, ReportKey, Source, permission,
+    Data, Event, EventFields, EventId, EventKey, KindName, ReportKey, Source, permission, tool,
 };
 use hive_core::id::{AgentId, ExternalId, NodeId, RANDOM_BYTES, RunId, SessionId, TurnId};
+use hive_core::needs::{NeedsYouId, NeedsYouKind};
 use hive_core::time::Timestamp;
 use hive_orch::inbox::record::Inbox;
+use hive_orch::inbox::source::{Id, Raise};
+use hive_rules::contract::Go;
 use hive_store::blobs::clean::{Clean, Says};
 use hive_store::contract::{
     BlobError, Blobs, Checked, MemoryStore, NoSanitizer, Passed, Sanitizer, Store as _, StoreId,
     Writer as _, catch_up,
 };
 
+use super::held::{Hold, Holds, MOST};
 use super::refused::Settled;
-use super::{Around, START_MOST, WHOLE_MOST, WITHHELD, Words, raises, reports, withheld};
+use super::{
+    Around, Question, START_MOST, WHOLE_MOST, WITHHELD, Words, asked, raises, reports, withheld,
+};
 
 /// Bodies in memory, which keep every byte that they were given, as a store does.
 #[derive(Default)]
@@ -121,8 +127,14 @@ fn raised_of(
         sanitizer,
     };
     let inbox = requested(asked.as_ref());
-    let events =
-        raises(&inbox, &Settled::default(), &mut kept, &around).expect("the item is raised");
+    let events = raises(
+        &inbox,
+        &Settled::default(),
+        &Holds::default(),
+        &mut kept,
+        &around,
+    )
+    .expect("the item is raised");
     let [event] = events.as_slice() else {
         panic!("one request raises one item: {events:?}");
     };
@@ -263,6 +275,35 @@ fn a_call_too_long_to_be_shown_to_its_end_can_be_refused_alone() {
     );
 }
 
+/// The question of a call that a rule holds names the rule and its reason before the call, whether it
+/// shows the call or not, and the reason counts among what the API gives of one text.
+#[test]
+fn the_question_of_a_held_call_says_why_before_the_call() {
+    let question = Question::Permission {
+        tool: ExternalId::from_reported("Bash").expect("a name of a tool"),
+        asked: None,
+    };
+    let hold = Hold {
+        rule: "ask-first".parse().expect("a name of a rule"),
+        reason: "the person says".to_owned(),
+    };
+    let held = "The rule ask-first leaves the call to you, for this reason: the person says";
+    let asks = |call: Option<&str>| asked(&question, call, Some(&hold));
+    let tool = "A session asks for the permission to use the tool Bash";
+    let whole = asks(Some("ls"));
+    let expected = format!("{tool}.\n{held}\nThis is the call:\nls");
+    assert_eq!((whole.text, whole.shown), (expected.clone(), true));
+    let none = asks(None);
+    assert!(none.text.ends_with(&format!("\n{held}")), "{}", none.text);
+    assert!(!none.shown);
+
+    let room = WHOLE_MOST - (expected.len() - "ls".len());
+    assert!(asks(Some(&"a".repeat(room))).shown, "it fits");
+    let long = asks(Some(&"a".repeat(room + 1)));
+    let start = format!("\n{held}\nThe call begins:\n{}", "a".repeat(START_MOST));
+    assert!(!long.shown && long.text.ends_with(&start));
+}
+
 #[test]
 fn words_that_no_sanitizer_passed_reach_no_store() {
     let mut kept = Kept::default();
@@ -300,4 +341,52 @@ fn two_withheld_references_differ_and_follow_the_entropy() {
         withheld(&entropy).expect("a reference"),
     );
     assert_ne!(one, two);
+}
+
+/// The holds of late are the last [`MOST`]: one more, and the oldest is gone, and no other.
+#[test]
+fn of_the_holds_the_oldest_goes_first() {
+    let call = |n: usize| ExternalId::from_reported(&format!("toolu_{n}")).expect("an id");
+    let mut holds = Holds::default();
+    let session = SessionId::new(at(0), [1; RANDOM_BYTES]);
+    for n in 0..=MOST {
+        let id = EventId::derived(&EventKey {
+            session,
+            kind: KindName::of::<tool::Called>(),
+            harness_id: call(n),
+        });
+        let called = tool::Called {
+            harness_id: Some(call(n)),
+            tool: ExternalId::from_reported("Bash").expect("a tool"),
+            class: None,
+        };
+        let called = event(id, 0, Data::ToolCalled(called));
+        assert_eq!(called.session, Some(session));
+        let go = Go::Held {
+            by: "ask-first".parse().expect("a name of a rule"),
+            reason: format!("the reason {n}"),
+            item: None,
+        };
+        holds.take(&[called], &go);
+    }
+    let reason = |n: usize| {
+        let raise = Raise {
+            id: Id::Derived(NeedsYouId::derived(session, &call(n))),
+            kind: NeedsYouKind::Permission {
+                request: EventId::new(at(1), [8; RANDOM_BYTES]),
+            },
+            question: Question::Done,
+            options: Vec::new(),
+            recommended: None,
+            deadline: None,
+            run: None,
+            agent: None,
+            session: Some(session),
+            turn: None,
+        };
+        holds.of(&raise).map(|hold| hold.reason.clone())
+    };
+    let said = [0, 1, MOST].map(reason);
+    let of = |n: usize| Some(format!("the reason {n}"));
+    assert_eq!(said, [None, of(1), of(MOST)]);
 }
