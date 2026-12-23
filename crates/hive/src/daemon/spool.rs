@@ -16,17 +16,21 @@
 //! Each bit of the flags that this build knows names a field, and the fields stand after the flags
 //! in the order of their bits, each as the length of its text in one byte and that text, in UTF-8,
 //! of one byte at least and [`FIELD_MOST`] at most ([`Note`]). [`CLOSED`] names the rule that
-//! closed the point of the hook while the shim reached no daemon: the shim answered the hook as the
-//! rule fails closed, and the field is there for the daemon to record that the answer did not
-//! reach it, which a later change of block B28 does. [`STATED`] names the version of the harness
-//! that the hook stated. A frame without either holds no field, and its flags are [`NO_FLAGS`], as
-//! the frames of earlier builds are. A field holds no control character: the mark holds three
-//! (`\r`, `\n` and `\x1a`), so no field can hold a mark, and a frame cut short after a field
-//! never reads as a frame hidden in that field (the review of #583, F1). A frame whose field does
-//! not read, as one that runs past the frame, one that is empty, one that is no UTF-8 and one that
-//! holds a control character, is refused for what it holds as well. The stamp draws the ids of a
-//! hook taken from the spool as it would have drawn them when it ran (`stamp.rs`), and names its
-//! input, which the daemon takes once (`taken.rs`).
+//! closed the point of the hook: no daemon answered the shim in time, and it answered the harness
+//! as that rule fails closed. The job of the hub records that decision as the shim's once a pass
+//! hands it the hook (`hub.rs`, The rules). [`STATED`] names the version of the harness that the
+//! hook stated. [`WAITED`] says how long the shim waited for the daemon before it answered, in
+//! whole milliseconds, as a decimal number without a sign or a leading zero. [`LET_GO`] names the
+//! rule that closed the point where the shim let the harness go on all the same, since the harness
+//! had been refused that end before, and the job records that as well. A frame without any of
+//! them holds no field, and its flags are [`NO_FLAGS`], as the frames of earlier builds are. A
+//! field holds no control character: the mark holds three (`\r`, `\n` and `\x1a`), so no field can
+//! hold a mark, and a frame cut short after a field never reads as a frame hidden in that field
+//! (the review of #583, F1). A frame whose field does not read, as one that runs past the frame,
+//! one that is empty, one that is no UTF-8 and one that holds a control character, is refused for
+//! what it holds as well. The stamp draws the ids of a hook taken from the spool as it would have
+//! drawn them when it ran (`stamp.rs`), and names its input, which the daemon takes once
+//! (`taken.rs`).
 //!
 //! A writer opens the file to read and to append, and creates it for its user alone where it is not
 //! there. It takes the shared lock of the file ([`locked`]), and checks that its handle is still
@@ -214,6 +218,8 @@ use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
+use hive_core::time::Duration;
+
 use super::home::{
     append_own, create_own_to_rename, make_own_folder, open_own, read_own, write_own,
 };
@@ -257,17 +263,25 @@ pub const CLOSED: u8 = 1;
 /// ([`Note::stated`]).
 pub const STATED: u8 = 1 << 1;
 
-/// The bits of the flags of a frame that this build knows, [`CLOSED`] and [`STATED`]. A frame with
-/// any other bit is refused for what it holds ([`read`]): a pass or a handing sets it aside and
-/// hands it to no keeper, so that a daemon of this build hands on no frame that a later build wrote
-/// with a bit whose meaning it does not know.
-pub const KNOWN_FLAGS: u8 = CLOSED | STATED;
+/// The bit of the flags of a frame that holds how long the shim waited for the daemon before it
+/// answered its hook ([`Note::waited`]).
+pub const WAITED: u8 = 1 << 2;
+
+/// The bit of the flags of a frame that holds the name of the rule that closed the point of its
+/// hook where the shim let the harness go on all the same ([`Note::let_go`]).
+pub const LET_GO: u8 = 1 << 3;
+
+/// The bits of the flags of a frame that this build knows, [`CLOSED`], [`STATED`], [`WAITED`] and
+/// [`LET_GO`]. A frame with any other bit is refused for what it holds ([`read`]): a pass or a handing sets it
+/// aside and hands it to no keeper, so that a daemon of this build hands on no frame that a later
+/// build wrote with a bit whose meaning it does not know.
+pub const KNOWN_FLAGS: u8 = CLOSED | STATED | WAITED | LET_GO;
 
 /// The most bytes of the text of a field of a frame.
 pub const FIELD_MOST: usize = 255;
 
 /// The most bytes of the fields of a frame: one of each bit that this build knows.
-const FIELDS_MOST: usize = 2 * (1 + FIELD_MOST);
+const FIELDS_MOST: usize = 3 * (1 + FIELD_MOST);
 
 /// The most bytes of a body that a drain reads: the bound of the input of a hook.
 const SPOOLED_MOST: usize = super::hub::HOOK_MOST;
@@ -332,14 +346,20 @@ pub enum Kept {
 }
 
 /// What the frame of a hook says beside its body, in the fields that its flags name (the module
-/// doc, The appended file). A hook of a file of the form of earlier builds says neither.
+/// doc, The appended file). A hook of a file of the form of earlier builds says nothing.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Note {
-    /// The name of the rule that closed the point of the hook while the shim reached no daemon, so
-    /// that the shim answered the hook as the rule fails closed ([`CLOSED`]).
+    /// The name of the rule that closed the point of the hook, where no daemon answered the shim in
+    /// time, so that the shim answered the harness as the rule fails closed ([`CLOSED`]).
     pub closed: Option<String>,
     /// The version of the harness that the hook stated ([`STATED`]).
     pub stated: Option<String>,
+    /// How long the shim waited for the daemon before it answered the harness ([`WAITED`]).
+    pub waited: Option<Duration>,
+    /// The name of the rule that closed the point of the hook, where the shim let the harness go on
+    /// all the same: the end of a turn that was refused before ([`LET_GO`]). It stands in place of
+    /// [`Note::closed`].
+    pub let_go: Option<String>,
 }
 
 impl Note {
@@ -352,7 +372,13 @@ impl Note {
     fn framed(&self) -> io::Result<(u8, Vec<u8>)> {
         let mut flags = NO_FLAGS;
         let mut fields = Vec::new();
-        for (bit, text) in [(CLOSED, &self.closed), (STATED, &self.stated)] {
+        let waited = self.waited.map(|waited| waited.as_millis().to_string());
+        for (bit, text) in [
+            (CLOSED, &self.closed),
+            (STATED, &self.stated),
+            (WAITED, &waited),
+            (LET_GO, &self.let_go),
+        ] {
             let Some(text) = text else { continue };
             let Some(said) = u8::try_from(text.len()).ok().filter(|said| *said > 0) else {
                 return Err(io::Error::new(
@@ -379,14 +405,20 @@ impl Note {
     /// The note of the fields that `flags` name at the start of `rest`, the bytes of a frame after
     /// its flags, and the body after them. `None` where the flags hold a bit that this build does
     /// not know, or a field does not read: it runs past the frame, is empty, is no UTF-8, or holds
-    /// a control character.
+    /// a control character, or the wait of the shim is not the number that a frame says it by.
     fn read(flags: u8, rest: &[u8]) -> Option<(Self, &[u8])> {
         if flags & !KNOWN_FLAGS != 0 {
             return None;
         }
         let mut note = Self::default();
         let mut rest = rest;
-        for (bit, field) in [(CLOSED, &mut note.closed), (STATED, &mut note.stated)] {
+        let mut waited = None;
+        for (bit, field) in [
+            (CLOSED, &mut note.closed),
+            (STATED, &mut note.stated),
+            (WAITED, &mut waited),
+            (LET_GO, &mut note.let_go),
+        ] {
             if flags & bit == 0 {
                 continue;
             }
@@ -401,6 +433,13 @@ impl Note {
             }
             *field = Some(text.to_owned());
             rest = &after[said..];
+        }
+        if let Some(text) = waited {
+            let wait = Duration::from_millis(text.parse().ok()?).ok()?;
+            if wait.as_millis().to_string() != text {
+                return None;
+            }
+            note.waited = Some(wait);
         }
         Some((note, rest))
     }
@@ -4394,22 +4433,34 @@ mod tests {
         );
     }
 
-    /// What the frame of a hook says beside its body reads back as it was kept (the module doc,
-    /// The appended file): the rule that closed its point, the version that it stated, both and
-    /// neither, each beside the body that it was kept with, which is handed as it was given. A note
-    /// that says nothing makes the frame of earlier builds, whose flags are [`NO_FLAGS`].
+    /// What the frame of a hook says beside its body reads back as it was kept (the module doc, The
+    /// appended file): the rule that closed its point, the version that it stated, the wait of the
+    /// shim, all and none, each beside the body that it was kept with, which is handed as it was
+    /// given. A note that says nothing makes the frame of earlier builds, whose flags are
+    /// [`NO_FLAGS`].
     #[test]
     fn a_note_of_the_frame_reads_back_beside_its_body() {
         let home = Home::new("spool-note").expect("a home of the test");
         let note = |closed: Option<&str>, stated: Option<&str>| Note {
             closed: closed.map(str::to_owned),
             stated: stated.map(str::to_owned),
+            ..Note::default()
+        };
+        let waited = |note: Note, millis: u64| Note {
+            waited: Some(hive_core::time::Duration::from_millis(millis).expect("a wait")),
+            ..note
         };
         let notes = [
             note(None, None),
             note(Some("no-push-to-main"), None),
             note(None, Some("2.1.300")),
             note(Some("prüfung-der-wabe"), Some("2.1.300")),
+            waited(note(None, None), 0),
+            waited(note(Some("no-push-to-main"), Some("2.1.300")), 251),
+            Note {
+                let_go: Some("ends-with-tests".to_owned()),
+                ..waited(note(None, Some("2.1.300")), 251)
+            },
         ];
         for (n, note) in (1_u8..).zip(&notes) {
             match keep_noted(
@@ -4449,7 +4500,7 @@ mod tests {
             handed, kept,
             "each hook is handed with its note and its body"
         );
-        assert_eq!((drained.taken, drained.unread), (4, 0));
+        assert_eq!((drained.taken, drained.unread), (7, 0));
         assert_eq!(
             noted(&stamp(1), &Note::default(), &even(1)).expect("a frame"),
             framed(&stamp(1), NO_FLAGS, &even(1)).expect("a frame"),
@@ -4459,8 +4510,31 @@ mod tests {
             |note: &Note| frames_of(&noted(&stamp(1), note, &even(1)).expect("a frame")).0[0].flags;
         assert_eq!(
             notes.iter().map(flags).collect::<Vec<_>>(),
-            [NO_FLAGS, CLOSED, STATED, CLOSED | STATED]
+            [
+                NO_FLAGS,
+                CLOSED,
+                STATED,
+                CLOSED | STATED,
+                WAITED,
+                CLOSED | STATED | WAITED,
+                STATED | WAITED | LET_GO
+            ]
         );
+        for wrong in [
+            "",
+            "007",
+            "+7",
+            "-7",
+            "7 ",
+            "7.5",
+            "ms",
+            "99999999999999999999",
+        ] {
+            let mut rest = vec![u8::try_from(wrong.len()).expect("a field's length")];
+            rest.extend_from_slice(wrong.as_bytes());
+            rest.extend_from_slice(b"{}");
+            assert_eq!(Note::read(WAITED, &rest), None, "{wrong:?} is no wait");
+        }
     }
 
     /// A frame whose field does not read is refused for what it holds, as one with a flag that this
@@ -4534,6 +4608,7 @@ mod tests {
         let longest = Note {
             closed: Some("r".repeat(FIELD_MOST)),
             stated: Some("9".repeat(FIELD_MOST)),
+            ..Note::default()
         };
         let body = vec![b'x'; SPOOLED_MOST];
         let frame = noted(&stamp(1), &longest, &body).expect("a frame of the longest fields");
@@ -4550,7 +4625,11 @@ mod tests {
             (Some("r".repeat(FIELD_MOST + 1)), None),
             (None, Some("9".repeat(FIELD_MOST + 1))),
         ] {
-            let note = Note { closed, stated };
+            let note = Note {
+                closed,
+                stated,
+                ..Note::default()
+            };
             assert_eq!(
                 noted(&stamp(1), &note, b"{}")
                     .map_err(|error| error.kind())
@@ -4605,7 +4684,7 @@ mod tests {
         ] {
             let note = Note {
                 closed: Some(closed),
-                stated: None,
+                ..Note::default()
             };
             assert_eq!(
                 noted(&stamp(1), &note, b"{}")
@@ -4692,7 +4771,7 @@ mod tests {
             Some((
                 Note {
                     closed: Some("r".to_owned()),
-                    stated: None
+                    ..Note::default()
                 },
                 &b"{}"[..]
             ))
@@ -4707,6 +4786,8 @@ mod tests {
         let note = |n: u8| Note {
             closed: Some(format!("rule-{n}")),
             stated: Some(format!("2.1.{n}")),
+            waited: hive_core::time::Duration::from_millis(u64::from(n)).ok(),
+            let_go: None,
         };
         for n in 1..=3 {
             keep_noted(

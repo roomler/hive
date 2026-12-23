@@ -26,14 +26,16 @@ use serde_json::Value;
 
 use super::asked::{Launched, WHY, WITHIN, one_rule};
 use super::closer::Closer;
-use super::testing::{Hubbed, hub_with};
-use super::{Given, Hub};
-use crate::cli::hook::HARNESS_VERSION;
+use super::testing::{Hubbed, PORT, hub_with};
+use super::{Given, Hub, Request, Served};
+use crate::cli::hook::{ANSWER_WAIT, HARNESS_VERSION};
 use crate::daemon::harness::Role;
 use crate::daemon::inbox::refused::Settled;
 use crate::daemon::inbox::{InForce, WITHHELD, asked};
+use crate::daemon::ruled::Since;
 use crate::daemon::served::Handing;
 use crate::daemon::sources::{Process, Seen, Shown};
+use crate::daemon::spool::Note;
 use crate::daemon::stamp::STAMP;
 use crate::daemon::watch::{HARNESS_PROCESS, Processes};
 use hive_orch::inbox::item::State;
@@ -1519,4 +1521,268 @@ fn post_stating(hubbed: &mut Hubbed, ms: u64, seed: u8, point: &str, more: &str,
     let path = "/hooks/claude-code";
     let answer = hubbed.ask("POST", path, &token, &headers, input.as_bytes());
     assert_eq!(answer.status, 200, "{input}");
+}
+
+/// The refusal of a permission that did not reach the harness in time leaves the request to the
+/// person: the hook comes from the spool, and its item is raised. Where the shim refused the
+/// request itself, by the rule that closed its point, there is no item, also where no daemon took
+/// the hook before. A start of the daemon after it knows each from the log.
+#[test]
+fn a_refusal_that_did_not_reach_the_harness_leaves_the_request_to_the_person() {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let closed = Some("ruled".to_owned());
+    for (case, posted, closed, raises) in [
+        ("the shim let it go on", true, None, 1),
+        ("the shim refused it too", true, closed.clone(), 0),
+        ("the shim alone refused it", false, closed, 0),
+    ] {
+        let home = Home::new("inbox-late").expect("a home of the test");
+        let (mut hubbed, _) = hubbed_of(Arc::new(ClaudeCode::observing()), true, None);
+        let act = Act::Deny {
+            reason: "no command runs in the test".to_owned(),
+        };
+        let rules = one_rule(
+            &home,
+            "ruled",
+            Point::PermissionRequested,
+            Some("Bash"),
+            act,
+        );
+        hubbed.hub.ruled_by(rules, WITHIN);
+        hubbed.hub.launched_by(Launched::with("s1", tested));
+        let start = r#","source":"startup""#;
+        post_stating(&mut hubbed, 0, 1, "SessionStart", start, tested);
+        let more = r#","tool_name":"Bash","tool_input":{}"#;
+        if posted {
+            post_stating(&mut hubbed, 20, 3, "PermissionRequest", more, tested);
+            assert_eq!(of_kind(&hubbed, "needs_you.raised").len(), 0, "{case}");
+        }
+        let note = Note {
+            closed,
+            stated: Some(tested.to_owned()),
+            waited: Some(Duration::from_millis(30).expect("a wait")),
+            ..Note::default()
+        };
+        spool(&mut hubbed, 20, 3, "PermissionRequest", more, &note);
+        let raised = |hubbed: &Hubbed| of_kind(hubbed, "needs_you.raised").len();
+        assert_eq!(of_kind(&hubbed, "permission.requested").len(), 1, "{case}");
+        assert_eq!(raised(&hubbed), raises, "{case}");
+        super::lock(&hubbed.hub.viewed).settled = Settled::default();
+        let next = r#","tool_name":"Glob","tool_use_id":"toolu_03","tool_input":{}"#;
+        post_stating(&mut hubbed, 40, 5, "PreToolUse", next, tested);
+        assert_eq!(raised(&hubbed), raises, "{case}, after a start");
+    }
+}
+
+/// A daemon that took the request too late raises its item where no rule of it refused: it asked
+/// none in the time that was left, or a rule held the request, or none matched. Where the shim had
+/// refused the request by the rule that closed its point, the job that takes the hook from the
+/// spool withdraws the item, with the decision of the shim as the cause. The item is about the
+/// request that the log holds. A second pass, a hook after it and a start of the daemon write
+/// nothing more of it.
+#[test]
+fn the_item_of_a_request_that_the_shim_refused_is_withdrawn() {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let reason = || "the person says".to_owned();
+    let (deny, hold) = (
+        Act::Deny { reason: reason() },
+        Act::Hold { reason: reason() },
+    );
+    for (case, tool, act, late) in [
+        ("not asked in the time", "Bash", deny.clone(), true),
+        ("held", "Bash", hold, false),
+        ("of another tool", "Read", deny, false),
+    ] {
+        let home = Home::new("inbox-shim").expect("a home of the test");
+        let (mut hubbed, _) = hubbed_of(Arc::new(ClaudeCode::observing()), true, None);
+        let rules = one_rule(&home, "ruled", Point::PermissionRequested, Some(tool), act);
+        hubbed.hub.ruled_by(rules, WITHIN);
+        hubbed.hub.launched_by(Launched::with("s1", tested));
+        let start = r#","source":"startup""#;
+        post_stating(&mut hubbed, 0, 1, "SessionStart", start, tested);
+        let more = r#","tool_name":"Bash","tool_input":{}"#;
+        if late {
+            post_late(&mut hubbed, 20, 3, "PermissionRequest", more, tested);
+        } else {
+            post_stating(&mut hubbed, 20, 3, "PermissionRequest", more, tested);
+        }
+        let raised = of_kind(&hubbed, "needs_you.raised");
+        let requested = of_kind(&hubbed, "permission.requested");
+        let ([raised], [requested]) = (&raised[..], &requested[..]) else {
+            panic!("{case}: one request and its item: {raised:?}");
+        };
+        assert_eq!(raised["data"]["kind"]["request"], requested["id"], "{case}");
+        // What stands in the session differs once the hook comes from the spool.
+        let next = r#","tool_name":"Glob","tool_use_id":"toolu_02","tool_input":{}"#;
+        post_stating(&mut hubbed, 30, 4, "PreToolUse", next, tested);
+        assert_eq!(of_kind(&hubbed, "needs_you.withdrawn").len(), 0, "{case}");
+        let note = Note {
+            closed: Some("closes".to_owned()),
+            stated: Some(tested.to_owned()),
+            waited: Some(Duration::from_millis(30).expect("a wait")),
+            ..Note::default()
+        };
+        for pass in ["the first pass", "a second pass"] {
+            spool(&mut hubbed, 20, 3, "PermissionRequest", more, &note);
+            let decided = of_kind(&hubbed, "rule.decided");
+            let by_the_shim: Vec<_> = (decided.iter())
+                .filter(|event| event["data"]["rule"] == "closes")
+                .collect();
+            let withdrawn = of_kind(&hubbed, "needs_you.withdrawn");
+            let ([withdrawn], [decided]) = (&withdrawn[..], &by_the_shim[..]) else {
+                panic!("{case}, {pass}: one withdrawal: {withdrawn:?}");
+            };
+            assert_eq!(withdrawn["data"]["item"], raised["data"]["id"], "{case}");
+            assert_eq!(withdrawn["data"]["cause"], decided["id"], "{case}");
+        }
+        super::lock(&hubbed.hub.viewed).settled = Settled::default();
+        let next = r#","tool_name":"Glob","tool_use_id":"toolu_03","tool_input":{}"#;
+        post_stating(&mut hubbed, 40, 5, "PreToolUse", next, tested);
+        for (kind, holds) in [
+            ("permission.requested", 1),
+            ("needs_you.raised", 1),
+            ("needs_you.withdrawn", 1),
+        ] {
+            assert_eq!(of_kind(&hubbed, kind).len(), holds, "{case}: {kind}");
+        }
+    }
+}
+
+/// What the shim refused is withdrawn before anything falls due: an item about the request whose
+/// deadline passed meanwhile does not expire. The standing rules come after what falls due
+/// ([`an_item_whose_deadline_passed_expires_and_no_rule_takes_it`]), and none of them answers a
+/// permission.
+#[test]
+fn an_item_of_a_request_that_the_shim_refused_is_withdrawn_before_it_expires() {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let (mut hubbed, clock) = hubbed_of(Arc::new(ClaudeCode::observing()), true, None);
+    hubbed.hub.launched_by(Launched::with("s1", tested));
+    let start = r#","source":"startup""#;
+    post_stating(&mut hubbed, 0, 1, "SessionStart", start, tested);
+    let more = r#","tool_name":"Bash","tool_input":{}"#;
+    post_stating(&mut hubbed, 20, 3, "PermissionRequest", more, tested);
+    let requested = of_kind(&hubbed, "permission.requested");
+    let request = requested[0]["id"].as_str().expect("an id");
+    let kind = NeedsYouKind::Permission {
+        request: request.parse().expect("an id"),
+    };
+    let deadline = Some(ms(40 * 60_000));
+    let (text, item) = recommending_as(kind, &hubbed, &clock, None, deadline);
+    hubbed.hub.grow(vec![text]).expect("the log grows");
+    clock.advance(ms(50 * 60_000));
+    let note = Note {
+        closed: Some("closes".to_owned()),
+        stated: Some(tested.to_owned()),
+        ..Note::default()
+    };
+    spool(&mut hubbed, 20, 3, "PermissionRequest", more, &note);
+    let withdrawn = of_kind(&hubbed, "needs_you.withdrawn");
+    let item = serde_json::to_value(item).expect("an id");
+    assert_eq!(withdrawn.len(), 2, "that of the daemon and this one");
+    assert!(withdrawn.iter().any(|event| event["data"]["item"] == item));
+    assert!(of_kind(&hubbed, "needs_you.expired").is_empty());
+}
+
+/// With the setting off no item is raised while the refusal of a late daemon is taken back. Once
+/// it is on, after a start of the daemon, the log tells that the refusal did not stand, far behind
+/// it, and the item is raised. It tells as well that the shim refused the request itself.
+#[test]
+fn a_refusal_that_was_taken_back_with_the_setting_off_raises_its_item_once_it_is_on() {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    for (closed, raises) in [(None, 1), (Some("closes".to_owned()), 0)] {
+        let home = Home::new("inbox-off").expect("a home of the test");
+        let (mut hubbed, _) = hubbed_of(Arc::new(ClaudeCode::observing()), false, None);
+        let act = Act::Deny {
+            reason: "no command runs in the test".to_owned(),
+        };
+        let at = Point::PermissionRequested;
+        hubbed
+            .hub
+            .ruled_by(one_rule(&home, "ruled", at, Some("Bash"), act), WITHIN);
+        hubbed.hub.launched_by(Launched::with("s1", tested));
+        let start = r#","source":"startup""#;
+        post_stating(&mut hubbed, 0, 1, "SessionStart", start, tested);
+        let more = r#","tool_name":"Bash","tool_input":{}"#;
+        post_stating(&mut hubbed, 20, 3, "PermissionRequest", more, tested);
+        let next = r#","tool_name":"Glob","tool_use_id":"toolu_02","tool_input":{}"#;
+        post_stating(&mut hubbed, 30, 4, "PreToolUse", next, tested);
+        let note = Note {
+            closed: closed.clone(),
+            stated: Some(tested.to_owned()),
+            waited: Some(Duration::from_millis(30).expect("a wait")),
+            ..Note::default()
+        };
+        spool(&mut hubbed, 20, 3, "PermissionRequest", more, &note);
+        assert_eq!(of_kind(&hubbed, "needs_you.raised").len(), 0, "it is off");
+        hubbed.hub.door.steer = true;
+        super::lock(&hubbed.hub.viewed).settled = Settled::default();
+        let next = r#","tool_name":"Glob","tool_use_id":"toolu_03","tool_input":{}"#;
+        post_stating(&mut hubbed, 40, 5, "PreToolUse", next, tested);
+        let raised = of_kind(&hubbed, "needs_you.raised").len();
+        assert_eq!(raised, raises, "{closed:?}");
+    }
+}
+
+/// Posts the hook as [`post_stating`] does, so long after it came that no answer reaches its shim.
+fn post_late(hubbed: &mut Hubbed, ms: u64, seed: u8, point: &str, more: &str, version: &str) {
+    let input = format!(
+        r#"{{"hook_event_name":"{point}","session_id":"s1","prompt_id":"p1","cwd":"/work/shop"{more}}}"#
+    );
+    let stamp = format!("{}.{}", T0 + ms, format!("{seed:02x}").repeat(16));
+    let host = format!("127.0.0.1:{PORT}");
+    let ago = i64::try_from((ANSWER_WAIT * 2 / 3).as_millis()).expect("a time");
+    let now = hubbed.hub.clock.now().unix_millis();
+    let since = Since {
+        at: Timestamp::from_unix_millis(now - ago).expect("a time"),
+        most: WITHIN,
+    };
+    let served = hubbed.hub.serve_since(
+        &Request {
+            method: "POST",
+            path: "/hooks/claude-code",
+            query: "",
+            headers: &[
+                ("Host", &host),
+                ("Authorization", &hubbed.token),
+                (STAMP, &stamp),
+                (HARNESS_VERSION, version),
+            ],
+            body: input.as_bytes(),
+        },
+        since,
+    );
+    let Served::Waits(waiting) = served else {
+        panic!("a hook is a job of the hub");
+    };
+    let kept = waiting.kept_now();
+    assert_eq!(hubbed.hub.answer_kept(kept).status, 503, "{input}");
+}
+
+/// Hands the hook that [`post_stating`] would post to the hub as one of the spool, whose frame says
+/// `note`.
+fn spool(hubbed: &mut Hubbed, ms: u64, seed: u8, point: &str, more: &str, note: &Note) {
+    let input = format!(
+        r#"{{"hook_event_name":"{point}","session_id":"s1","prompt_id":"p1","cwd":"/work/shop"{more}}}"#
+    );
+    let stamp = format!("{}.{}", T0 + ms, format!("{seed:02x}").repeat(16));
+    let host = format!("127.0.0.1:{PORT}");
+    let served = hubbed.hub.serve_spooled(
+        &Request {
+            method: "POST",
+            path: "/hooks/claude-code",
+            query: "",
+            headers: &[
+                ("Host", &host),
+                ("Authorization", &hubbed.token),
+                (STAMP, &stamp),
+            ],
+            body: input.as_bytes(),
+        },
+        note,
+    );
+    let Served::Waits(waiting) = served else {
+        panic!("a hook of the spool is a job of the hub");
+    };
+    let kept = waiting.kept_now();
+    assert_eq!(hubbed.hub.answer_kept(kept).status, 200, "{input}");
 }
