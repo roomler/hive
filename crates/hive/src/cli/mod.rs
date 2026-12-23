@@ -106,6 +106,7 @@ pub const COMMANDS: &[Command] = &[
     secrets::COMMAND,
     steer::COMMAND,
     answer::COMMAND,
+    transcript::COMMAND,
     DAEMON,
     TUI,
     OPEN,

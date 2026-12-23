@@ -1,1 +1,11 @@
-//! Not built yet. `plan/owners.toml` names the block that fills this module in.
+//! The conversation of a session, read live (block B69): what both surfaces of the terminal share,
+//! the view of `hive tui` and the command `hive transcript`.
+//!
+//! - [`pages`]: the pages of a conversation, joined to one piece of it.
+//! - [`stream`]: the frames of the live stream of a conversation, for the reader of a connection.
+//! - [`words`]: what Hive says of an item, in words that hold nothing of the conversation, and the
+//!   text of the item apart from them.
+
+pub mod pages;
+pub mod stream;
+pub mod words;
