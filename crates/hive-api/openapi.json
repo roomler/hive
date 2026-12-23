@@ -1582,6 +1582,32 @@
         ],
         "type": "object"
       },
+      "ConfirmRulesRequest": {
+        "additionalProperties": false,
+        "description": "The body of `POST /v1/inbox/rules/confirm`.",
+        "properties": {
+          "rules": {
+            "$ref": "#/components/schemas/BodyRef",
+            "description": "The hash of what the person was shown, [`DeclaredRules::declared`]. Where the files declare\nsomething else by now it is `409 command_conflict`."
+          },
+          "seen": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EventId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The event of the confirmation against which the person was shown the differences, the one in\nforce as the client read them, or `null` where nobody had confirmed any rules. A confirmation\ngiven since is `409 command_conflict`."
+          }
+        },
+        "required": [
+          "rules"
+        ],
+        "type": "object"
+      },
       "ContextView": {
         "description": "The context of a session.",
         "properties": {
@@ -2232,6 +2258,221 @@
             "type": "object"
           }
         ]
+      },
+      "DeclaredProject": {
+        "description": "A project of the declared rules, against the confirmation in force: each entry of\n[`DeclaredRules::projects`].",
+        "properties": {
+          "claimed_by": {
+            "description": "A file from elsewhere that claims the id, the path or a folder of this project, or `null` where\nnone does. The server cannot tell then whose the project is, so no rule answers in it or in one\nunder it until the person takes the claim out of that file. It is no part of what is confirmed,\nso it does not change the hash.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hidden_signs": {
+            "description": "Whether one of the texts of `says` holds a sign that a screen does not show, as\n[`DeclaredRule::hidden_signs`] says it of a rule: its path, the path or the node of one of its\nfolders, or the repository or the checkout of one. It says nothing of `was`, nor does a\n[`GoneProject`] of its own, so a client looks through those texts itself.",
+            "type": "boolean"
+          },
+          "new": {
+            "description": "Whether the confirmation in force holds no project of this id.",
+            "type": "boolean"
+          },
+          "not_loaded": {
+            "description": "A folder of the project that stood as the rules were confirmed and that does not load now, as\none that is gone, whose disk is not there or whose project file does not read. Or a file of the\nproject that does not read, as that of a project that the server's home keeps, which has no folder\nhere. `null` where each loads, and where nobody confirmed any rules. No rule answers in the project\nor in one under it until the folder or the file loads again. The person brings back a folder that\nis gone, or confirms the rules again, which leaves it out. A file that does not read has to be\nmended first: until then the rules cannot be confirmed either ([`RulesRefused::Unread`]). It is no\npart of what is confirmed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "says": {
+            "$ref": "#/components/schemas/RuleProject",
+            "description": "What it is, as the canonical form spells it."
+          },
+          "was": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuleProject"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the project of this id was in the confirmation in force, where it was something else, and\n`null` where it was the same or stands in none."
+          }
+        },
+        "required": [
+          "says",
+          "new",
+          "hidden_signs"
+        ],
+        "type": "object"
+      },
+      "DeclaredRule": {
+        "description": "A standing rule that a definition file declares: each entry of [`DeclaredRules::rules`].",
+        "properties": {
+          "hidden_signs": {
+            "description": "Whether one of the texts of `says` holds a control character, a mark of direction or a character\nwithout width: its file, a path that it names, a class, a pattern or a kind. Such a text looks\nlike another one where a screen acts on the sign or shows nothing, so a client shows the sign and\nsays that there is one. It says nothing of `was` or of a rule of [`DeclaredRules::gone`], so a\nclient looks through those texts itself. It is no part of what is confirmed.",
+            "type": "boolean"
+          },
+          "in_force": {
+            "description": "Whether it is in force: a rule that asks as soon as it is declared, and one that answers as far\nas the confirmation in force holds it, and in no project that [`DeclaredProject::claimed_by`] or\n[`DeclaredProject::not_loaded`] stops.",
+            "type": "boolean"
+          },
+          "lapsed": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuleLapse"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why a rule that answers and that was confirmed waits for the next confirmation, also where\nit says again what was confirmed, and `null` for every other one."
+          },
+          "line": {
+            "description": "The line of its file at which it stands, from 1, or `null` for a confirmed rule whose file the\nserver did not read since its start.",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "moved": {
+            "description": "Whether it stands at another place among the rules that were confirmed: one of the fewest\nthat leave the others in their order.",
+            "type": "boolean"
+          },
+          "new": {
+            "description": "Whether the confirmation in force holds no rule of this file and this name.",
+            "type": "boolean"
+          },
+          "says": {
+            "$ref": "#/components/schemas/SpelledRule",
+            "description": "What it says, as the canonical form spells it."
+          },
+          "was": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SpelledRule"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the rule of this file and this name says in the confirmation in force, where it says\nsomething else there, and `null` where it says the same or stands in none."
+          }
+        },
+        "required": [
+          "says",
+          "in_force",
+          "new",
+          "moved",
+          "hidden_signs"
+        ],
+        "type": "object"
+      },
+      "DeclaredRules": {
+        "description": "The standing rules as the definition files declare them now, against those that a person\nconfirmed last: `GET /v1/inbox/rules/declared`.",
+        "properties": {
+          "confirmed": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RulesConfirmation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The confirmation in force, or `null` where nobody confirmed any rules."
+          },
+          "declared": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BodyRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What `inbox.rules.confirm` takes: `sha256:` and the hash of the canonical form of the rules.\n`null` where `refused` says why nobody can confirm them.\n\nThe form is one line of JSON in UTF-8 with no whitespace outside its texts, in which only a\nquotation mark, a backslash and the control characters below U+0020 are escaped, as\n`JSON.stringify` of ECMAScript writes them. It holds `form`, `version`, `projects` and `rules`, in\nthis order: the mark `hive.standing_rules`, the version of the form, and the member `says` of each\nentry of `projects` and of `rules` of this answer, in its order. No member is left out, and one\nthat is `null` is written so. Their order is:\n\n- a project: `project`, `path`, `parent`, `folders`; a folder: `node`, `folder`, `stands`,\n  `repository`; in `repository` `common` and then `checkout`;\n- a rule: `rule`, `file`, `project`, `names`, `holds_in`, `does`; in `holds_in` `kind` and then\n  `projects`; in `does` `kind` and then `classes`, `patterns`, `also` of `yes`, `kinds`, `after` of\n  `recommended`, and `classes`, `patterns`, `consequences` of `ask`.\n\nThe hash of this form, with one rule of each kind, is\n`sha256:dcb0690a13d4cf22788753b0bcea6030874eef491626f5b62f6c4f3eaf65708d`:\n\n`{\"form\":\"hive.standing_rules\",\"version\":1,\"projects\":[{\"project\":\"019af463-8f9b-7003-8203-040506070809\",\"path\":\"clients\",\"parent\":null,\"folders\":[]},{\"project\":\"019af463-8f9b-7001-8203-040506070809\",\"path\":\"clients/acme\",\"parent\":\"019af463-8f9b-7003-8203-040506070809\",\"folders\":[{\"node\":null,\"folder\":\"/srv/work/acme\",\"stands\":true,\"repository\":null},{\"node\":\"laptop\",\"folder\":\"C:\\\\work\\\\acme\",\"stands\":false,\"repository\":null}]},{\"project\":\"019af463-8f9b-7002-8203-040506070809\",\"path\":\"clients/acme/shop\",\"parent\":\"019af463-8f9b-7001-8203-040506070809\",\"folders\":[{\"node\":null,\"folder\":\"/srv/work/shop\",\"stands\":true,\"repository\":{\"common\":\"/srv/work/shop.git\",\"checkout\":\"/srv/work/shop\"}}]}],\"rules\":[{\"rule\":\"tests\",\"file\":\"/srv/hive/inbox.toml\",\"project\":null,\"names\":[\"clients/acme\",\"clients/new\"],\"holds_in\":{\"kind\":\"projects\",\"projects\":[\"019af463-8f9b-7001-8203-040506070809\",\"019af463-8f9b-7002-8203-040506070809\"]},\"does\":{\"kind\":\"yes\",\"classes\":[\"execute\"],\"patterns\":[\"cargo test*\"],\"also\":[\"publishes\"]}},{\"rule\":\"after-half-an-hour\",\"file\":\"/srv/hive/inbox.toml\",\"project\":null,\"names\":[],\"holds_in\":{\"kind\":\"everywhere\"},\"does\":{\"kind\":\"recommended\",\"kinds\":[\"question\",\"limit\"],\"after\":1800000}},{\"rule\":\"never-quietly\",\"file\":\"/srv/work/shop/.hive/inbox.toml\",\"project\":\"019af463-8f9b-7002-8203-040506070809\",\"names\":[],\"holds_in\":{\"kind\":\"projects\",\"projects\":[\"019af463-8f9b-7002-8203-040506070809\"]},\"does\":{\"kind\":\"ask\",\"classes\":[\"connector:tracker\"],\"patterns\":[\"*--force*\"],\"consequences\":[\"merges\",\"deletes\"]}}]}`"
+          },
+          "gone": {
+            "description": "Each rule that the confirmation in force holds and that stands among the rules no more, in\nthe order in which it was confirmed. One that answered is out of force already, and one that\nasks stays in force until the next confirmation.",
+            "items": {
+              "$ref": "#/components/schemas/SpelledRule"
+            },
+            "type": "array"
+          },
+          "gone_projects": {
+            "description": "Each project of the confirmation in force that `projects` does not hold any more, in the order\nof its form: one that no declared rule brings into it now, and one that the server does not know\nany more. No rule answers in one.",
+            "items": {
+              "$ref": "#/components/schemas/GoneProject"
+            },
+            "type": "array"
+          },
+          "projects": {
+            "description": "Each project in which one of the declared rules holds, each with a folder in or below a\nfolder of one of those, and each above any of these, in the order of their paths by their\nbytes, as [`SpelledRules::projects`] says. None where `refused` says that the server does\nnot give them.",
+            "items": {
+              "$ref": "#/components/schemas/DeclaredProject"
+            },
+            "type": "array"
+          },
+          "refused": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RulesRefused"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why nobody can confirm the declared rules as they stand, or `null` where a person can."
+          },
+          "rules": {
+            "description": "Every declared rule, in the order in which the server asks them. A rule of a file whose\nproject the server leaves out, as one that two files claim, is not among them: it holds in\nno project, and every folder of that project asks. None where `refused` says that the server\ndoes not give them.",
+            "items": {
+              "$ref": "#/components/schemas/DeclaredRule"
+            },
+            "type": "array"
+          },
+          "version": {
+            "description": "The version of the canonical form, 1 today. A client makes the form in the version that it\nknows. Where this is another one it sends no confirmation, and says that it is too old for these\nrules.",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "projects",
+          "rules",
+          "gone_projects",
+          "gone"
+        ],
+        "type": "object"
+      },
+      "DeclaredRulesOne": {
+        "description": "One thing. Serialised as `{\"cursor\":\"...\",\"at\":\"...\",\"item\":{...}}`.",
+        "properties": {
+          "at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When the server made the answer."
+          },
+          "cursor": {
+            "$ref": "#/components/schemas/Cursor",
+            "description": "The cursor of the last event that the answer reflects."
+          },
+          "item": {
+            "$ref": "#/components/schemas/DeclaredRules",
+            "description": "The thing."
+          }
+        },
+        "required": [
+          "cursor",
+          "at",
+          "item"
+        ],
+        "type": "object"
       },
       "DeferRequest": {
         "additionalProperties": false,
@@ -3289,6 +3530,33 @@
         "maximum": 4294967295,
         "minimum": 1,
         "type": "integer"
+      },
+      "GoneProject": {
+        "description": "A project that was confirmed and in which no declared rule holds now, or that the server does not\nknow any more: each entry of [`DeclaredRules::gone_projects`].",
+        "properties": {
+          "claimed_by": {
+            "description": "The file that claims it, as [`DeclaredProject::claimed_by`] says.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "not_loaded": {
+            "description": "A folder or a file of it that does not load, as [`DeclaredProject::not_loaded`] says.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "was": {
+            "$ref": "#/components/schemas/RuleProject",
+            "description": "What it was in the confirmation in force."
+          }
+        },
+        "required": [
+          "was"
+        ],
+        "type": "object"
       },
       "Guard": {
         "description": "Whether the sanitizer guards the value of a handle (`docs/concepts/sanitizer.md`, known values).\n\nSerialised as `\"guarded\"` or `\"too_short\"`.",
@@ -6349,6 +6617,274 @@
         ],
         "type": "object"
       },
+      "RuleConsequence": {
+        "description": "What a call may do that no standing rule allows unless it names it. Serialised as its name.",
+        "oneOf": [
+          {
+            "const": "publishes",
+            "description": "It sends work out: a push, a publish of a package, a release.",
+            "type": "string"
+          },
+          {
+            "const": "merges",
+            "description": "It merges a branch or a pull request.",
+            "type": "string"
+          },
+          {
+            "const": "deletes",
+            "description": "It deletes files, branches or anything else.",
+            "type": "string"
+          },
+          {
+            "const": "other",
+            "description": "A consequence that this build does not know, from a later revision.",
+            "type": "string"
+          }
+        ]
+      },
+      "RuleDoes": {
+        "description": "What a standing rule does. Two forms answer for the person, and one asks.",
+        "oneOf": [
+          {
+            "description": "Says yes to a permission.",
+            "properties": {
+              "also": {
+                "description": "The consequences that it allows, which no rule allows without naming them.",
+                "items": {
+                  "$ref": "#/components/schemas/RuleConsequence"
+                },
+                "type": "array"
+              },
+              "classes": {
+                "description": "The classes of the tools whose calls it allows.",
+                "items": {
+                  "$ref": "#/components/schemas/ToolClass"
+                },
+                "type": "array"
+              },
+              "kind": {
+                "const": "yes",
+                "type": "string"
+              },
+              "patterns": {
+                "description": "The patterns of what a call asks that it allows. A list with none allows every call of its\nclasses.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "classes",
+              "patterns",
+              "also"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Takes the recommendation of an item after a wait.",
+            "properties": {
+              "after": {
+                "$ref": "#/components/schemas/Duration",
+                "description": "The wait from the raise."
+              },
+              "kind": {
+                "const": "recommended",
+                "type": "string"
+              },
+              "kinds": {
+                "description": "The kinds of the items, by their names.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "kinds",
+              "after"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Always asks the person, whatever another rule says.",
+            "properties": {
+              "classes": {
+                "description": "The classes of the tools, or none for every class.",
+                "items": {
+                  "$ref": "#/components/schemas/ToolClass"
+                },
+                "type": "array"
+              },
+              "consequences": {
+                "description": "The consequences.",
+                "items": {
+                  "$ref": "#/components/schemas/RuleConsequence"
+                },
+                "type": "array"
+              },
+              "kind": {
+                "const": "ask",
+                "type": "string"
+              },
+              "patterns": {
+                "description": "The patterns of what a call asks, or none for every call.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "classes",
+              "patterns",
+              "consequences"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Something that this build does not know, from a later revision.",
+            "properties": {
+              "kind": {
+                "const": "other",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "RuleFolder": {
+        "description": "A folder of a project in which standing rules answer once they are confirmed for it.",
+        "properties": {
+          "folder": {
+            "description": "Its path as the system of the node resolves it, through every link, junction and short name. Of\none that does not stand, and of one on another node, it is the path that the file gives.",
+            "type": "string"
+          },
+          "node": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LandscapeName"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The node, by the name that the project file gives, or `null` for the node of the server."
+          },
+          "repository": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuleRepository"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The git repository of which it lies in a checkout. `null` for a folder that holds its repository\nitself, as most do, and for one in none, one that does not stand and one on another node."
+          },
+          "stands": {
+            "description": "Whether a folder stands there, as far as the server can tell: `false` for one on another node.\nNo rule answers in one that did not stand as the rules were confirmed.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "folder",
+          "stands"
+        ],
+        "type": "object"
+      },
+      "RuleLapse": {
+        "description": "Why a confirmed standing rule that answers waits for the next confirmation. It lapsed, so that\nnobody brings back what the person took out by writing it again.",
+        "oneOf": [
+          {
+            "description": "Its file declared it no more.",
+            "properties": {
+              "kind": {
+                "const": "taken_out",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Its file declared it with other words.",
+            "properties": {
+              "kind": {
+                "const": "changed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A project in which it was confirmed left the tree of the projects, or its place there.",
+            "properties": {
+              "kind": {
+                "const": "project_left",
+                "type": "string"
+              },
+              "path": {
+                "description": "The path that it had when the rule was confirmed.",
+                "type": "string"
+              },
+              "project": {
+                "$ref": "#/components/schemas/ProjectId",
+                "description": "The project."
+              }
+            },
+            "required": [
+              "kind",
+              "project",
+              "path"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The installation's file lost a rule that asks and that nobody had confirmed yet, or holds it\nwith other words. It had taken from this one what it asks.",
+            "properties": {
+              "kind": {
+                "const": "asking_rule_went",
+                "type": "string"
+              },
+              "rule": {
+                "$ref": "#/components/schemas/RuleName",
+                "description": "The rule that went."
+              }
+            },
+            "required": [
+              "kind",
+              "rule"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A cause that this build does not know, from a later revision.",
+            "properties": {
+              "kind": {
+                "const": "other",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "RuleName": {
         "description": "The name of a rule that acts without a person: a rule of the router, a loop, a rule of a\nworkflow, a standing rule of the inbox, an interceptor rule, or a project's rule for ticket\nevents. It is unique within the project whose files declare the rule, and among the\ninstallation's own rules, so an actor that is a rule names that project beside it, or none\nfor one of the installation's own ([`Actor`](crate::actor::Actor)). In a run that project is\nthe run's or an ancestor of it, since a rule of a parent acts in the runs of its children.",
         "maxLength": 64,
@@ -6358,6 +6894,113 @@
         },
         "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
         "type": "string"
+      },
+      "RuleProject": {
+        "description": "A project of the list that stands beside the standing rules.",
+        "properties": {
+          "folders": {
+            "description": "Its folders: those in which its project file stands, and those that such a file names. One\nin a git worktree that stands with another of them is not listed. They stand in the order of\ntheir paths by their bytes, those of this node first and those of another by its name. A\nfolder stands with one project alone: with the one whose project file stands in it, and\nwhere none does, with the one to which the server files it, by all files together. Another\none whose file names it too stands in the list without it, if need be with no folder, and\nclaims it ([`DeclaredProject::claimed_by`]). A folder that is not listed, since it lies in a\nworktree and stands with another of its project, is listed with no other project either.",
+            "items": {
+              "$ref": "#/components/schemas/RuleFolder"
+            },
+            "type": "array"
+          },
+          "parent": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The project under which it stands, or `null` at the top. It stands in the same list."
+          },
+          "path": {
+            "description": "Its names from the root down, joined by `/`. The last is its own.",
+            "type": "string"
+          },
+          "project": {
+            "$ref": "#/components/schemas/ProjectId",
+            "description": "The project."
+          }
+        },
+        "required": [
+          "project",
+          "path",
+          "folders"
+        ],
+        "type": "object"
+      },
+      "RuleReach": {
+        "description": "Where a standing rule holds. Every rule says it, also one of a project's own file.",
+        "oneOf": [
+          {
+            "description": "In every project of the list that stands beside the rules. A rule that answers does so there and\nnowhere else; one that asks holds in every other project and folder as well.",
+            "properties": {
+              "kind": {
+                "const": "everywhere",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "In these projects: each that the rule names, or whose file declares it, and each under one of\nthem.",
+            "properties": {
+              "kind": {
+                "const": "projects",
+                "type": "string"
+              },
+              "projects": {
+                "description": "Their ids, in the order of that list.",
+                "items": {
+                  "$ref": "#/components/schemas/ProjectId"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "projects"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Something that this build does not know, from a later revision.",
+            "properties": {
+              "kind": {
+                "const": "other",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "RuleRepository": {
+        "description": "The git repository of a folder that does not hold it itself: a folder in a worktree, or one further\ndown in a checkout. By it the server knows the same place in the other worktrees. Both paths are as\nthe system resolves them.",
+        "properties": {
+          "checkout": {
+            "description": "The checkout in which the folder lies: the one that holds the repository, or a worktree where the\nworktree names the repository and the repository names the worktree.",
+            "type": "string"
+          },
+          "common": {
+            "description": "The folder in which git keeps the repository, which all its worktrees have in common.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "common",
+          "checkout"
+        ],
+        "type": "object"
       },
       "RuleTakes": {
         "description": "A standing rule that will take the recommendation of an item, and when.",
@@ -6472,6 +7115,106 @@
           "items"
         ],
         "type": "object"
+      },
+      "RulesConfirmation": {
+        "description": "A confirmation of the standing rules by a person.",
+        "properties": {
+          "at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When it was given."
+          },
+          "event": {
+            "$ref": "#/components/schemas/EventId",
+            "description": "The event that records it."
+          },
+          "rules": {
+            "$ref": "#/components/schemas/BodyRef",
+            "description": "What was confirmed: the hash of the canonical form of the rules then. It may be of an earlier\nversion of the form, so what differs is said by the projects and the rules and never by this\nhash alone."
+          }
+        },
+        "required": [
+          "event",
+          "at",
+          "rules"
+        ],
+        "type": "object"
+      },
+      "RulesRefused": {
+        "description": "Why nobody can confirm the declared rules as they stand. Serialised with its `kind`.",
+        "oneOf": [
+          {
+            "description": "Their canonical form is longer than 65,536 bytes, so the server gives neither the rules nor the\nprojects.",
+            "properties": {
+              "bytes": {
+                "description": "How many bytes the form has.",
+                "maximum": 4294967295,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "file": {
+                "description": "The file whose rules take the most of them.",
+                "type": "string"
+              },
+              "kind": {
+                "const": "too_long",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "bytes",
+              "file"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The sanitizer of the server does not pass them as they are, as where a pattern holds a\nsecret, or the server has none that passes a text. It gives neither the rules nor the projects.",
+            "properties": {
+              "kind": {
+                "const": "not_passed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A file that may declare rules or a project does not load, so nobody knows all of them. The person\nmends it, or takes it away, before they can confirm.",
+            "properties": {
+              "files": {
+                "description": "The files, in the order of their paths.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "kind": {
+                "const": "unread",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "files"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A reason that this build does not know, from a later revision.",
+            "properties": {
+              "kind": {
+                "const": "other",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "Run": {
         "additionalProperties": false,
@@ -7668,6 +8411,53 @@
         "minLength": 1,
         "pattern": "^[a-z][a-z0-9_]*$",
         "type": "string"
+      },
+      "SpelledRule": {
+        "description": "One standing rule, as [`SpelledRules`] spells it. A rule is known by its file and its name: two\ncheckouts of one project may each declare a rule of one name.",
+        "properties": {
+          "does": {
+            "$ref": "#/components/schemas/RuleDoes",
+            "description": "What it does. Its classes and its kinds stand each once, in the order in which its file first\ngives them, and its patterns as its file gives them. Its consequences stand each once, in the\norder `publishes`, `merges`, `deletes`."
+          },
+          "file": {
+            "description": "The file that declares it, by its path on the node of the server.",
+            "type": "string"
+          },
+          "holds_in": {
+            "$ref": "#/components/schemas/RuleReach",
+            "description": "Where it holds."
+          },
+          "names": {
+            "description": "The paths of the projects that its file names, each once and in the order of their bytes. None\nfor a rule that names no project. One at which no project stands is among them, and a surface\nshows it as one: the rule holds in no project there, and in one that comes to stand there only\nonce the person confirms it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "project": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The project whose file declares it, one of the list that stands beside the rules, or `null` for a\nrule of the installation's file."
+          },
+          "rule": {
+            "$ref": "#/components/schemas/RuleName",
+            "description": "Its name."
+          }
+        },
+        "required": [
+          "rule",
+          "file",
+          "names",
+          "holds_in",
+          "does"
+        ],
+        "type": "object"
       },
       "StepInstance": {
         "additionalProperties": false,
@@ -9108,7 +9898,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.17.0"
+    "version": "1.18.0"
   },
   "openapi": "3.1.1",
   "paths": {
@@ -12876,6 +13666,563 @@
           }
         ],
         "summary": "The standing rules in force, the installation's first and then those of each project's file, each with the items it answered or will take.",
+        "tags": [
+          "inbox"
+        ],
+        "x-hive-credential": "any"
+      }
+    },
+    "/v1/inbox/rules/confirm": {
+      "post": {
+        "operationId": "inbox.rules.confirm",
+        "parameters": [
+          {
+            "description": "The id of the command: a UUID of version 7 that the client makes once for the command and sends again with the same command. The same id again gives the same answer, and the same id with another body is 409 command_conflict.",
+            "in": "header",
+            "name": "Hive-Command",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfirmRulesRequest"
+              }
+            }
+          },
+          "description": "One JSON object of at most 16384 bytes, read strictly.",
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accepted"
+                }
+              }
+            },
+            "description": "Confirms the declared standing rules as a whole, by the hash that the person was shown, so that those that answer come into force. Where the files declare something else by now, or the person confirmed since, it is 409 command_conflict. It is the person's alone, as an answer is.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: bad_parameter, bad_body. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "bad_parameter",
+              "bad_body"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: token_missing, token_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "token_missing",
+              "token_refused"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: host_refused, origin_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "host_refused",
+              "origin_refused"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_found. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_found"
+            ]
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
+            "headers": {
+              "Allow": {
+                "$ref": "#/components/headers/Allow"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "method_not_allowed"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: command_conflict. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "command_conflict"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: body_too_large. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "body_too_large"
+            ]
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: command_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "command_refused"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: internal. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
+            ]
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Confirms the declared standing rules as a whole, by the hash that the person was shown, so that those that answer come into force. Where the files declare something else by now, or the person confirmed since, it is 409 command_conflict. It is the person's alone, as an answer is.",
+        "tags": [
+          "inbox"
+        ],
+        "x-hive-credential": "any"
+      }
+    },
+    "/v1/inbox/rules/declared": {
+      "get": {
+        "operationId": "inbox.rules.declared",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeclaredRulesOne"
+                }
+              }
+            },
+            "description": "The standing rules as the definition files declare them now, with the projects and the folders in which they hold: each with its whole form, where it stands, whether it is in force, why it lapsed and what differs from what a person confirmed last, and with the hash that inbox.rules.confirm takes.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: bad_parameter, bad_body. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "bad_parameter",
+              "bad_body"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: token_missing, token_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "token_missing",
+              "token_refused"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: host_refused, origin_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "host_refused",
+              "origin_refused"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_found. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_found"
+            ]
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
+            "headers": {
+              "Allow": {
+                "$ref": "#/components/headers/Allow"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "method_not_allowed"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: body_too_large. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "body_too_large"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: internal. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
+            ]
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "The standing rules as the definition files declare them now, with the projects and the folders in which they hold: each with its whole form, where it stands, whether it is in force, why it lapsed and what differs from what a person confirmed last, and with the hash that inbox.rules.confirm takes.",
         "tags": [
           "inbox"
         ],

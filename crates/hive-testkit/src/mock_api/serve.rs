@@ -97,7 +97,7 @@ use hive_api::contract::door::{
 };
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::findings::FindingView;
-use hive_api::contract::inbox::{InboxItemView, RuleView};
+use hive_api::contract::inbox::{ConfirmRulesRequest, InboxItemView, RuleView};
 use hive_api::contract::live::{
     ALIVE_AFTER_MS, CONTENT_TYPE, CUT_OFF_MS, CaughtUp, EventItem, EventPage, Frame, Narrowing,
     Reset, ResetReason, STREAMS_MOST, start_after,
@@ -1442,6 +1442,11 @@ impl Shared {
                 let set = expand(query.project.as_ref(), views)?;
                 json(200, &self.whole::<RuleView>(checkpoint, set, Vec::new()))
             }
+            "inbox.rules.declared" => {
+                ask.query::<NoQuery>()?;
+                ask.no_body()?;
+                json(200, &one(&cursor, now, inbox::declared(&views.projects)))
+            }
             "inbox.get" | "inbox.words" => {
                 let id: NeedsYouId =
                     path_value(&ask.params, "item").map_err(|why| why.problem())?;
@@ -1457,15 +1462,17 @@ impl Shared {
                 }
                 json(200, &one(&cursor, now, view))
             }
-            "inbox.answer" | "inbox.defer" => {
-                let id: NeedsYouId =
-                    path_value(&ask.params, "item").map_err(|why| why.problem())?;
+            "inbox.answer" | "inbox.defer" | "inbox.rules.confirm" => {
+                let id: Option<NeedsYouId> = match ask.route.id {
+                    "inbox.rules.confirm" => None,
+                    _ => Some(path_value(&ask.params, "item").map_err(|why| why.problem())?),
+                };
                 ask.query::<NoQuery>()?;
                 let bytes = ask.body.bytes();
-                let command = if ask.route.id == "inbox.answer" {
-                    inbox::Command::Answer(read_body(&bytes)?)
-                } else {
-                    inbox::Command::Defer(read_body(&bytes)?)
+                let command = match ask.route.id {
+                    "inbox.answer" => Ok(inbox::Command::Answer(read_body(&bytes)?)),
+                    "inbox.defer" => Ok(inbox::Command::Defer(read_body(&bytes)?)),
+                    _ => Err(read_body::<ConfirmRulesRequest>(&bytes)?),
                 };
                 let commanded = ask
                     .headers
@@ -1478,15 +1485,24 @@ impl Shared {
                             "A command carries the header Hive-Command: a UUID of version 7 that its client made for it.",
                         )
                     })?;
-                let items = self.inbox(checkpoint);
-                let item = items
-                    .iter()
-                    .find(|view| view.item == id)
-                    .ok_or_else(|| not_found("item"))?;
+                let refusal = match &command {
+                    Ok(command) => {
+                        let items = self.inbox(checkpoint);
+                        let item = items
+                            .iter()
+                            .find(|view| Some(view.item) == id)
+                            .ok_or_else(|| not_found("item"))?;
+                        inbox::refused(item, command, actor.as_ref(), now)
+                    }
+                    Err(request) => {
+                        let declared = inbox::declared(&views.projects);
+                        inbox::not_confirmed(request, &declared, actor.as_ref())
+                    }
+                };
                 let asked = [
                     ask.route.id.as_bytes(),
                     b"\n",
-                    id.to_string().as_bytes(),
+                    id.map(|id| id.to_string()).unwrap_or_default().as_bytes(),
                     b"\n",
                     &bytes,
                 ]
@@ -1499,7 +1515,7 @@ impl Shared {
                         "The id of this command names another command: make a new id for a new command.",
                     )),
                     None => {
-                        let decided = match inbox::refused(item, &command, actor.as_ref(), now) {
+                        let decided = match refusal {
                             Some(problem) => Err(problem),
                             None => {
                                 let event: EventId =

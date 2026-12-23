@@ -45,7 +45,10 @@ use super::cost::CostTable;
 use super::door::{CodeView, Credential, OpenRequest};
 use super::error::{ErrorCode, Problem};
 use super::findings::FindingPage;
-use super::inbox::{AnswerRequest, DeferRequest, InboxItemView, InboxPage, ItemWords, RulePage};
+use super::inbox::{
+    AnswerRequest, ConfirmRulesRequest, DeclaredRules, DeferRequest, InboxItemView, InboxPage,
+    ItemWords, RulePage,
+};
 use super::launch::{LaunchBody, PromptBody};
 use super::live::{EventItem, EventPage, FRAMES, FrameKind};
 use super::query::{
@@ -749,6 +752,32 @@ pub const ROUTES: &[Route] = &[
         summary: "The standing rules in force, the installation's first and then those of each project's file, each with the items it answered or will take.",
     },
     Route {
+        id: "inbox.rules.declared",
+        method: Method::Get,
+        path: "/v1/inbox/rules/declared",
+        resource: Resource::Inbox,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<NoQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<One<DeclaredRules>>),
+        errors: &[ErrorCode::BadParameter],
+        summary: "The standing rules as the definition files declare them now, with the projects and the folders in which they hold: each with its whole form, where it stands, whether it is in force, why it lapsed and what differs from what a person confirmed last, and with the hash that inbox.rules.confirm takes.",
+    },
+    Route {
+        id: "inbox.rules.confirm",
+        method: Method::Post,
+        path: "/v1/inbox/rules/confirm",
+        resource: Resource::Inbox,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<NoQuery>(),
+        request: Some(schema::<ConfirmRulesRequest>),
+        answer: Answer::Accepted,
+        errors: COMMAND,
+        summary: "Confirms the declared standing rules as a whole, by the hash that the person was shown, so that those that answer come into force. Where the files declare something else by now, or the person confirmed since, it is 409 command_conflict. It is the person's alone, as an answer is.",
+    },
+    Route {
         id: "inbox.get",
         method: Method::Get,
         path: "/v1/inbox/{item}",
@@ -1045,6 +1074,8 @@ mod tests {
         ("secrets.use", "POST", "/v1/secrets/{handle}/use"),
         ("inbox.list", "GET", "/v1/inbox"),
         ("inbox.rules", "GET", "/v1/inbox/rules"),
+        ("inbox.rules.declared", "GET", "/v1/inbox/rules/declared"),
+        ("inbox.rules.confirm", "POST", "/v1/inbox/rules/confirm"),
         ("inbox.get", "GET", "/v1/inbox/{item}"),
         ("inbox.words", "GET", "/v1/inbox/{item}/words"),
         ("inbox.answer", "POST", "/v1/inbox/{item}/answer"),
@@ -1068,6 +1099,7 @@ mod tests {
         "secrets.scope",
         "secrets.remove",
         "secrets.use",
+        "inbox.rules.confirm",
         "inbox.answer",
         "inbox.defer",
         "codes.make",

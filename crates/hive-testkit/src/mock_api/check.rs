@@ -160,7 +160,7 @@
 //!
 //! # The connections of a run
 //!
-//! A run asks 10,759 requests and streams of the mock, which names no conversations, and 10,772 of
+//! A run asks 10,913 requests and streams of the mock, which names no conversations, and 10,926 of
 //! a server that names them. It asks its requests over a connection that it keeps while the server
 //! keeps it (the module doc of `client.rs`, The connection that a check keeps), and opens a
 //! connection of its own for each stream, for each request whose case frames its body itself, for
@@ -181,14 +181,14 @@
 //! takes. The test of the mock holds what a run sends to it ([`Asked::sent`]) to this bound, as it
 //! holds what a run opens to the next. Against a server that keeps a connection wherever a request
 //! lets it, as the mock does, it opens at most [`KEPT_RUN_CONNECTIONS_MOST`], and one more for each
-//! stream that it asks again. Against the mock it opens 2,152, and 2,154 against a server that names
+//! stream that it asks again. Against the mock it opens 2,154, and 2,156 against a server that names
 //! the conversations.
 //!
 //! Each bound stands a route above the count of a server that names the conversations. The first,
-//! 10,898, stands 126 above 10,772: a list that pages and narrows asks about as many as the route
+//! 11,052, stands 126 above 10,926: a list that pages and narrows asks about as many as the route
 //! of the router, which asks 126 by a count of the requests of a run on its path and on the paths
-//! near it, 21 of them pages of the walks of its narrowed lists. The second, 2,280, stands the same
-//! 126 above 2,154: a route opens at most one connection for each request that it asks, where each
+//! near it, 21 of them pages of the walks of its narrowed lists. The second, 2,282, stands the same
+//! 126 above 2,156: a route opens at most one connection for each request that it asks, where each
 //! of its answers ends its connection, though the route of the router opens 1 against the mock. The
 //! route of the findings asks 111 and opens 1, and the route of the tasks asks 149 and opens 1, by
 //! what each adds to the counts of a run, on a seed log that holds no finding and no task, so that
@@ -259,7 +259,9 @@ use hive_api::contract::cost::CostTable;
 use hive_api::contract::door::{self, CodeView, Credential, Token};
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::findings::{FindingPage, FindingView};
-use hive_api::contract::inbox::{InboxItemView, InboxPage, ItemWords, RulePage};
+use hive_api::contract::inbox::{
+    DeclaredRules, InboxItemView, InboxPage, ItemWords, RulePage, RulesRefused, SpelledRules,
+};
 use hive_api::contract::live::{
     self as live, CONTENT_TYPE, CaughtUp, EventItem, EventPage, Frame, LAST_EVENT_ID, Reset,
     ResetReason, STREAMS_MOST,
@@ -292,14 +294,14 @@ const UNKNOWN_CURSOR: &str = "check-unknown.0";
 /// connections of a run"): one for each request and stream, which a server that keeps no
 /// connection takes. It stands a route above what a run asks of the mock, and each route that the
 /// check gains raises it by what that route asks.
-pub const RUN_CONNECTIONS_MOST: u64 = 10_898;
+pub const RUN_CONNECTIONS_MOST: u64 = 11_052;
 
 /// The most connections that one run of the check opens against a server of the seed log that
 /// keeps the contract and keeps a connection wherever a request lets it, as the mock does,
 /// besides those that ask for a stream again (the module doc, "The connections of a run"). It
 /// stands a route above what a run opens against the mock, and each route that the check gains
 /// raises it by what that route opens.
-pub const KEPT_RUN_CONNECTIONS_MOST: u64 = 2_280;
+pub const KEPT_RUN_CONNECTIONS_MOST: u64 = 2_282;
 
 /// How long one run of [`run`] or [`run_asking`] asks: ten minutes, where a run against the mock
 /// takes seconds. When it runs out, the check asks nothing more and stops with what it found and a
@@ -2045,6 +2047,7 @@ impl Check {
                     let want = match example.route.as_str() {
                         "installation.get" => serving(&example.answer.body, &body),
                         "router.sessions" => router::made(&example.answer.body, &body),
+                        "inbox.rules.declared" => hashed(&example.answer.body, &body),
                         _ => example.answer.body.clone(),
                     };
                     if let Err(why) = same(&want, &body, whole, "") {
@@ -2750,6 +2753,87 @@ fn serving(example: &Value, got: &Value) -> Value {
     want
 }
 
+/// The answer of the example of `inbox.rules.declared` as a server gives it that declares the rules
+/// of its own files: the rules that `got` gives, named by the hash of what it gives. A person
+/// confirms by that hash, so a server that names other rules by it than those that it gives has them
+/// confirm what they were not shown. Where the rules are too long, or the sanitizer does not pass them,
+/// it gives neither them nor the projects. A rule and a project that hold a sign which a screen does not
+/// show say so. Where nobody confirmed any, each rule and each project is new, a rule that answers is
+/// not in force, and no folder is missed.
+///
+/// The answer does not show whether the server leaves out a project with a folder in or below a folder
+/// of one that it gives, so the check cannot hold it to that ([`SpelledRules::projects`]).
+fn hashed(example: &Value, got: &Value) -> Value {
+    let mut want = example.clone();
+    if let Ok(read) = serde_json::from_value::<DeclaredRules>(got["item"].clone()) {
+        let rules = read.spelled();
+        // A list that no client reads whole, as one whose projects are out of order, has no hash.
+        let hash = SpelledRules::read(&rules.text()).map(|rules| rules.reference());
+        let hash = hash.map_or_else(
+            || "no canonical form".to_owned(),
+            |hash| hash.as_str().to_owned(),
+        );
+        let declared = read.refused.is_none().then_some(hash);
+        want["item"] = got["item"].clone();
+        want["item"]["declared"] = serde_json::json!(declared);
+        want["item"]["version"] = serde_json::json!(rules.version);
+        for list in ["projects", "rules"] {
+            for one in want["item"][list].as_array_mut().into_iter().flatten() {
+                if hides(&one["says"]) {
+                    one["hidden_signs"] = serde_json::json!(true);
+                }
+            }
+        }
+        if read.confirmed.is_none() {
+            unconfirmed(&mut want["item"], &read);
+        }
+        if let Some(RulesRefused::TooLong { .. } | RulesRefused::NotPassed {}) = read.refused {
+            want["item"]["projects"] = serde_json::json!([]);
+            want["item"]["rules"] = serde_json::json!([]);
+        }
+    }
+    want
+}
+
+/// Whether a text of `value` holds a sign that a screen does not show, of those that the contract
+/// names: a control character, a mark of direction or a character without width. A server may know
+/// more of them than stand here.
+fn hides(value: &Value) -> bool {
+    let sign = |one: char| {
+        let without_width = matches!(one, '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}');
+        let of_direction = matches!(
+            one,
+            '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        );
+        one.is_control() || without_width || of_direction
+    };
+    match value {
+        Value::String(text) => text.chars().any(sign),
+        Value::Array(values) => values.iter().any(hides),
+        Value::Object(members) => members.values().any(hides),
+        _ => false,
+    }
+}
+
+/// What the answer `read` says of its rules and projects where nobody confirmed any, in `want`.
+fn unconfirmed(want: &mut Value, read: &DeclaredRules) {
+    want["gone"] = serde_json::json!([]);
+    want["gone_projects"] = serde_json::json!([]);
+    for at in 0..read.projects.len() {
+        want["projects"][at]["was"] = Value::Null;
+        want["projects"][at]["new"] = serde_json::json!(true);
+        want["projects"][at]["not_loaded"] = Value::Null;
+    }
+    for (at, rule) in read.rules.iter().enumerate() {
+        let want = &mut want["rules"][at];
+        want["was"] = Value::Null;
+        want["lapsed"] = Value::Null;
+        want["new"] = serde_json::json!(true);
+        want["moved"] = serde_json::json!(false);
+        want["in_force"] = serde_json::json!(!rule.says.does.answers());
+    }
+}
+
 /// Whether the answer of an example is that of a resource that the mock leaves out:
 /// `501 not_built`.
 fn mock_leaves_out(answer: &ExampleAnswer) -> bool {
@@ -2845,12 +2929,19 @@ pub fn held_to_route(example: &Example) -> Result<(), String> {
         "cost.get" => through::<CostTable>(&body),
         "secrets.list" => through::<SecretPage>(&body),
         "secrets.get" => through::<SecretOne>(&body),
-        "secrets.store" | "secrets.rotated" | "secrets.scope" | "secrets.remove"
-        | "secrets.use" | "inbox.answer" | "inbox.defer" => through::<Accepted>(&body),
+        "secrets.store"
+        | "secrets.rotated"
+        | "secrets.scope"
+        | "secrets.remove"
+        | "secrets.use"
+        | "inbox.answer"
+        | "inbox.defer"
+        | "inbox.rules.confirm" => through::<Accepted>(&body),
         "inbox.list" => through::<InboxPage>(&body),
         "inbox.get" => through::<One<InboxItemView>>(&body),
         "inbox.words" => through::<One<ItemWords>>(&body),
         "inbox.rules" => through::<RulePage>(&body),
+        "inbox.rules.declared" => through::<One<DeclaredRules>>(&body),
         "transcripts.get" => through::<TranscriptPage>(&body),
         "transcripts.live" => {
             let frames = body
@@ -3010,6 +3101,11 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
         })
         .map(|view| view.item.to_string())
         .unwrap_or_default();
+    // The hash of the rules that the mock declares, which a confirmation of them names.
+    let declared = seed_log().ok().and_then(|log| {
+        let last = log.views.checkpoints.last()?;
+        super::serve::inbox::declared(&last.views.projects).declared
+    });
     let post = |target: &str, body: Option<Value>| ExampleRequest {
         method: "POST".to_owned(),
         target: target.to_owned(),
@@ -3197,6 +3293,19 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
         (
             "open.redeem",
             post("/v1/open", Some(serde_json::json!({ "code": "$drawn" }))),
+        ),
+        // The standing rules that the files of the mock declare, and a confirmation of them, which
+        // it takes.
+        (
+            "inbox.rules.declared",
+            get("/v1/inbox/rules/declared".to_owned()),
+        ),
+        (
+            "inbox.rules.confirm",
+            post(
+                "/v1/inbox/rules/confirm",
+                Some(serde_json::json!({ "rules": declared, "seen": null })),
+            ),
         ),
     ]
 }
@@ -3698,6 +3807,192 @@ mod tests {
                 "a server that names its resources {why} is not what the example holds"
             );
         }
+    }
+
+    #[test]
+    fn the_declared_rules_of_a_server_are_named_by_the_hash_of_those_that_it_gives() {
+        let read = read_examples(&examples()).expect("the examples read");
+        let of_route = |(_, example): &&(PathBuf, Example)| example.route == "inbox.rules.declared";
+        let example = &read
+            .iter()
+            .find(of_route)
+            .expect("an example")
+            .1
+            .answer
+            .body;
+        assert_eq!(&hashed(example, example), example, "the mock's own");
+        let mut elsewhere = example.clone();
+        elsewhere["item"]["projects"][0]["says"]["folders"][0]["folder"] =
+            serde_json::json!("/srv/elsewhere");
+        assert_ne!(
+            hashed(example, &elsewhere),
+            elsewhere,
+            "another folder under the same hash"
+        );
+        let mut swapped = example.clone();
+        let projects = swapped["item"]["projects"].as_array_mut();
+        projects.expect("the projects").reverse();
+        let read: DeclaredRules =
+            serde_json::from_value(swapped["item"].clone()).expect("the answer reads");
+        swapped["item"]["declared"] = serde_json::json!(read.spelled().reference());
+        assert_ne!(
+            hashed(example, &swapped),
+            swapped,
+            "projects that are not in the order of their paths, by the hash of that"
+        );
+        // A server that makes the form in a version that this build does not know says nothing of what
+        // it declares to a client of this one.
+        let mut later = example.clone();
+        later["item"]["version"] = serde_json::json!(2);
+        assert_ne!(
+            hashed(example, &later),
+            later,
+            "a later version of the form"
+        );
+        // Nobody confirmed any rule of the mock.
+        assert_eq!(example["item"]["confirmed"], Value::Null);
+        let rule = example["item"]["rules"][0]["says"].clone();
+        let project = example["item"]["projects"][0]["says"].clone();
+        let lapsed = serde_json::json!({ "kind": "changed" });
+        for (list, member, said) in [
+            ("rules", "in_force", serde_json::json!(true)),
+            ("rules", "lapsed", lapsed),
+            ("rules", "new", serde_json::json!(false)),
+            ("rules", "moved", serde_json::json!(true)),
+            ("rules", "was", rule),
+            ("projects", "new", serde_json::json!(false)),
+            ("projects", "was", project),
+            ("projects", "not_loaded", serde_json::json!("/srv/work")),
+        ] {
+            let mut says = example.clone();
+            says["item"][list][0][member] = said;
+            assert_ne!(
+                hashed(example, &says),
+                says,
+                "{member} of the {list} speaks of a confirmation that nobody gave"
+            );
+        }
+        // Each text of a rule and of a project counts, and a server that says of one that it holds such
+        // a sign may know more signs than the check.
+        let hidden = |list: &str, member: &str, sign: &str, said: bool| {
+            let mut says = example.clone();
+            let one = &mut says["item"][list][0];
+            one["says"][member] = match member {
+                "names" => serde_json::json!([format!("shop{sign}")]),
+                "folders" => serde_json::json!([{
+                    "node": null,
+                    "folder": "/srv/shop",
+                    "stands": true,
+                    "repository": { "common": format!("/srv/sh{sign}op.git"), "checkout": "/srv/shop" },
+                }]),
+                _ => serde_json::json!(format!("/srv/sh{sign}op")),
+            };
+            one["hidden_signs"] = serde_json::json!(said);
+            let read: DeclaredRules =
+                serde_json::from_value(says["item"].clone()).expect("the answer reads");
+            says["item"]["declared"] = serde_json::json!(read.spelled().reference());
+            hashed(example, &says) == says
+        };
+        for (list, member) in [
+            ("rules", "file"),
+            ("rules", "names"),
+            ("projects", "folders"),
+        ] {
+            for sign in ["\u{202e}", "\u{200b}", "\u{1b}", "\u{feff}", "\u{2067}"] {
+                assert!(hidden(list, member, sign, true), "{member} {sign:?}, said");
+                assert!(
+                    !hidden(list, member, sign, false),
+                    "{member} {sign:?}, unsaid"
+                );
+            }
+            assert!(
+                hidden(list, member, "", false),
+                "{member} with no such sign"
+            );
+            assert!(
+                hidden(list, member, "", true),
+                "{member} with a sign of the server's"
+            );
+        }
+        for (list, was) in [
+            ("gone", example["item"]["rules"][0]["says"].clone()),
+            (
+                "gone_projects",
+                serde_json::json!({
+                    "was": example["item"]["projects"][0]["says"],
+                    "claimed_by": null,
+                    "not_loaded": null,
+                }),
+            ),
+        ] {
+            let mut says = example.clone();
+            says["item"][list] = serde_json::json!([was]);
+            assert_ne!(
+                hashed(example, &says),
+                says,
+                "{list} speaks of a confirmation that nobody gave"
+            );
+        }
+        // A rule that asks is in force as soon as it is declared.
+        let mut asks = example.clone();
+        asks["item"]["rules"][0]["says"]["does"] = serde_json::json!({
+            "kind": "ask", "classes": [], "patterns": [], "consequences": ["merges"],
+        });
+        asks["item"]["rules"][0]["in_force"] = serde_json::json!(true);
+        let read: DeclaredRules =
+            serde_json::from_value(asks["item"].clone()).expect("the answer reads");
+        asks["item"]["declared"] = serde_json::json!(read.spelled().reference());
+        assert_eq!(hashed(example, &asks), asks, "a rule that asks is in force");
+        asks["item"]["rules"][0]["in_force"] = serde_json::json!(false);
+        assert_ne!(hashed(example, &asks), asks, "a rule that asks is not");
+        // What the server says that it does not give stands in no answer.
+        let file = "/srv/hive/inbox.toml";
+        for (refused, given) in [
+            (
+                serde_json::json!({ "kind": "too_long", "bytes": 70_000, "file": file }),
+                false,
+            ),
+            (serde_json::json!({ "kind": "not_passed" }), false),
+            (
+                serde_json::json!({ "kind": "unread", "files": [file] }),
+                true,
+            ),
+        ] {
+            for list in ["rules", "projects"] {
+                let mut says = example.clone();
+                says["item"]["refused"] = refused.clone();
+                says["item"]["declared"] = Value::Null;
+                says["item"][list] = serde_json::json!([]);
+                assert_eq!(
+                    hashed(example, &says) == says,
+                    given,
+                    "{refused}, no {list}"
+                );
+            }
+        }
+        let mut none = example.clone();
+        none["item"]["rules"] = serde_json::json!([]);
+        assert_ne!(
+            hashed(example, &none),
+            none,
+            "other rules under the same hash"
+        );
+        none["item"]["projects"] = serde_json::json!([]);
+        let nothing = SpelledRules::new(Vec::new(), Vec::new());
+        none["item"]["declared"] = serde_json::json!(nothing.reference());
+        assert_eq!(hashed(example, &none), none, "no rule, by the hash of none");
+        none["item"]["refused"] = serde_json::json!({ "kind": "not_passed" });
+        assert_ne!(
+            hashed(example, &none),
+            none,
+            "a hash where nobody can confirm"
+        );
+        none["item"]["declared"] = Value::Null;
+        assert_eq!(
+            hashed(example, &none),
+            none,
+            "no hash where nobody can confirm"
+        );
     }
 
     #[test]

@@ -42,6 +42,7 @@ fn fitting(route: &str) -> String {
     match route {
         "inbox.answer" => r#"{"choice":0}"#,
         "inbox.defer" => r#"{"until":"2026-12-06T11:00:00.000Z"}"#,
+        "inbox.rules.confirm" => OTHER_RULES,
         "secrets.rotated" => r#"{"guard":"guarded"}"#,
         "secrets.scope" => {
             r#"{"scope":{"projects":{"kind":"every"},"roles":{"kind":"every"},"nodes":{"kind":"every"}}}"#
@@ -51,6 +52,9 @@ fn fitting(route: &str) -> String {
     }
     .to_owned()
 }
+
+/// A confirmation of standing rules that no file declares.
+const OTHER_RULES: &str = r#"{"rules":"sha256:0000000000000000000000000000000000000000000000000000000000000000","seen":null}"#;
 
 /// An id of the form of every id of the API that the seed log holds nowhere.
 const UNKNOWN_ID: &str = "019af463-8f9b-7abc-8abc-0123456789ab";
@@ -812,7 +816,8 @@ impl Check {
     /// mock would take under a new id, `409` as well; a command without the header
     /// `Hive-Command`, `400 bad_parameter`; an answer that says nothing, an answer that chooses an
     /// option that the item does not offer, an answer to a closed item, and a putting aside until a
-    /// time that has passed, each `422 command_refused`. A refused command runs nothing, so the
+    /// time that has passed, each `422 command_refused`; and a confirmation of standing rules that no
+    /// file declares, `409`. A refused command runs nothing, so the
     /// items stand after them as before.
     pub(super) fn inbox_commands(&mut self, whole: &Whole) {
         let place = "the commands of the inbox";
@@ -887,6 +892,14 @@ impl Check {
                 Some("019af463-8f9b-7c04-8abc-0123456789ab"),
                 serde_json::json!({ "until": "2026-12-06T09:00:00.000Z" }),
                 ErrorCode::CommandRefused,
+            ),
+            (
+                "a confirmation of standing rules that no file declares",
+                "inbox.rules.confirm",
+                item,
+                Some("019af463-8f9b-7c07-8abc-0123456789ab"),
+                serde_json::from_str(OTHER_RULES).unwrap_or_default(),
+                ErrorCode::CommandConflict,
             ),
         ];
         for (name, id, on, command, body, code) in cases {
