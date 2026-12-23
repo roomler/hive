@@ -27,22 +27,20 @@
 //!   to write.
 //! - **A writer that never pauses.** Beside a writer that commits without a pause, no pass copies
 //!   the whole journal, and it never starts again: B14's probe saw it grow past 100 MiB in ten
-//!   seconds of a thousand hooks a second. From [`MOST`] frames on, the writer copies the rest
-//!   itself after a group, once the callers of the group are answered, and the next group starts
-//!   the journal again. The checkpointer is not woken then, so that the writer finds the lock of
-//!   the checkpoint free. Where a pass still holds it, SQLite refuses the writer's checkpoint at
-//!   once, and where the checkpointer syncs the file, the writer does not copy (# A sync of the
-//!   file): it tries again after its next group. So only a stream of commits that never pauses
-//!   waits for a checkpoint, once every [`MOST`] frames, for the frames since the last pass and the
-//!   pages that they changed. The daemon at the rate of a node pauses long before.
-//! - **The bound of the journal.** The bound is in time, and a cap in frames stands behind it. Past
-//!   [`MOST`] frames the writer copies after the first group at whose end no checkpoint of a pass
-//!   and no sync of the file of the checkpointer runs, and it wakes the checkpointer no more, so at
-//!   the most the pass that runs, one pass that was wanted before, and their syncs of the file come
-//!   before its copy. The journal holds [`MOST`] frames and what the groups add in that time, which
-//!   is that of the disk: in the bench of the store on Windows, with no cap, it reached 51,207
-//!   frames, about 200 MiB, where a sync of the file took 1,296 ms, and under WSL 11,011 frames.
-//!   From [`CAP`] frames on, the writer waits for them instead (# The cap of the journal).
+//!   seconds of a thousand hooks a second. So from [`MOST`] frames on the writer pauses: after a
+//!   group, once the callers of the group are answered, it asks for a pass and waits for its end
+//!   (# A wait for a pass). That pass finds no commit beside it, copies the journal whole and syncs
+//!   the file, and the next group starts the journal again.
+//! - **The bound of the wait.** The writer never copies the journal itself while its checkpointer
+//!   runs, and it waits for no copy and no sync of the file longer than [`HOLD`] after a group. What
+//!   is left to copy may take the disk far longer, and the journal grows meanwhile, past [`CAP`] and
+//!   up to [`LAST`] frames. It is the wait after a group that is bound, and nothing else: a job that
+//!   the writer runs beside a pass or a sync of the file may still take as long as the disk holds
+//!   it.
+//! - **A store that goes quiet.** A pass that leaves [`MOST`] frames or more with a part that is not
+//!   copied is followed by another one, with no group that asks for it, so that a long journal is
+//!   copied whole where no group comes any more, and [`Depth`] says so. A pass that could copy
+//!   nothing more, as beside a read held open, is followed by none: the next group asks again.
 //! - **The file of the journal.** A start of the journal from its beginning does not shrink its
 //!   file. At the first commit after a start, the writer cuts a file that is longer than [`LIMIT`]
 //!   bytes back to that length (`journal_size_limit`), so the file comes back after a stream or a
@@ -75,8 +73,8 @@
 //! No checkpoint copies a page over one that an open read still needs from the file, and the
 //! journal starts again only where nothing reads it. While a read stays open, the journal grows by
 //! what the writer commits, and nothing bounds it but the end of the read: past [`MOST`] the writer
-//! copies what the read lets it copy, which costs nothing once that is done, and past [`CAP`] it
-//! waits for a pass that runs before each such copy. Each call of a reader
+//! waits for a pass that copies what the read lets it copy, which costs nothing once that is done,
+//! and past [`CAP`] it does so after every group. Each call of a reader
 //! of the store is one transaction, and the read held for long is that of a pinned reader, for the
 //! time of a rebuild. Once the read ends, the next checkpoint copies the rest, the next group
 //! starts the journal again, and its file is cut back to [`LIMIT`] bytes.
@@ -92,49 +90,52 @@
 //! (`checkpoint_fullfsync`). It runs on the checkpointer's thread, after the checkpoint and outside
 //! its lock, and a commit takes no lock that it holds.
 //!
-//! It runs at once with neither the writer's own copy nor the syncer's sync of the journal. The
-//! writer's own copy syncs the same file, and its sync would wait for the pages that the
-//! checkpointer's has on their way to the disk, with the next job of the queue behind it: so the
-//! writer copies nothing while the checkpointer syncs the file, and tries again after its next
-//! group, as SQLite refuses its copy while a pass holds the lock of the checkpoint. And the
-//! syncer's sync of the journal and the checkpointer's sync of the file wait for each other: a disk
-//! that one of them keeps busy makes the other as slow, and on Windows a slow sync of the journal
+//! It never runs at once with the syncer's sync of the journal. The two wait for each other on the
+//! disk: one that keeps it busy makes the other as slow, and on Windows a slow sync of the journal
 //! holds the commits beside it (`syncer`, # A commit beside a sync). In the bench of the store on
 //! Windows with 2 clients, in eight runs of each, the syncer's longest sync of a run was 836 ms at
 //! the median with the two at once, 579 ms with them apart, and 405 ms where the checkpointer
 //! synced no file: apart, the syncer's sync is shorter than at once, and not as short as with no
-//! sync of the file.
+//! sync of the file. So the checkpointer takes the lock of the syncs, which the syncer holds
+//! through its sync, and lets it go after its own. The writer takes no such lock, and the
+//! checkpointer holds no lock of SQLite while it waits for it, as its checkpoint ended, so no wait
+//! closes a circle.
 //!
-//! The checkpointer takes the lock of the syncs, which the syncer holds through its sync, before
-//! its lock of the file, which the writer's copy tries, and lets them go after its sync. Below the
-//! cap the writer only tries its lock and waits for neither, and at the cap it waits for the pass
-//! that runs, with no lock of SQLite held, as its group is committed (# The cap of the journal); the
-//! syncer holds the lock of the syncs alone and waits for neither of the two; and the checkpointer
-//! holds no lock of SQLite while it waits, as its checkpoint ended. So no wait closes a circle, and
-//! no thread waits for one that waits for it. While the checkpointer waits for a sync of the syncer
-//! it holds nothing that the writer tries, so the writer copies at its most all the same.
+//! # A wait for a pass
 //!
-//! # The cap of the journal
+//! The writer waits for the first pass that begins after its group, with no lock of SQLite held, as
+//! its group is committed. The hooks behind it wait with it. It wakes the syncer before it waits, so
+//! that what it answered as written is synced meanwhile, and not after the wait.
 //!
-//! From [`CAP`] frames on, the writer copies the rest of the journal itself after every group and
-//! waits for its copy, as it did before the checkpointer synced the file: it waits for the pass of
-//! the checkpointer that runs, with its sync of the file and that sync's wait for a sync of the
-//! syncer, lets no other pass begin until its copy ends, and copies, so that SQLite refuses no part
-//! of the copy. Where no read holds the journal, the copy is whole and the next group starts the
-//! journal again, so the journal never holds more than [`CAP`] frames and a group. The end of the
-//! thread of the checkpointer, however it ends, leaves no pass running, so that the writer never
-//! waits for a pass of a thread that panicked inside it.
+//! - **From [`MOST`] frames on** it waits after a group at whose end no pass runs and none is wanted.
+//!   Where the pass takes longer than [`HOLD`], the writer goes on, and waits for no other while
+//!   that one runs: a pass that takes long holds one group. A pass that follows another by itself
+//!   counts as none here, since it may have begun before the group: the writer asks for the one
+//!   after it.
+//! - **From [`CAP`] frames on** it waits after every group, so that the groups come no faster than
+//!   one in [`HOLD`] until a pass copied the journal whole. The groups of that time are few, so each
+//!   pass has less to copy than the one before, and the last of them ends within a wait.
+//! - **From [`LAST`] frames on** it waits however long the pass takes (# The last bound).
 //!
-//! The cap is a backstop, fitted to the bench of the store so that it bites rarely. On Windows, with
-//! no cap, the journal passed 40,000 frames in 2 of 16 runs of three simulated days of the change,
-//! at 46,001 and 51,207 frames with 16 clients, and in 1 of 16 where the checkpointer synced the
-//! file beside the syncer's sync, at 40,186 frames with 2. The streams of the bench wrote 21,000 to
-//! 48,000 frames a second, so the frames from [`MOST`] to [`CAP`] are 0.6 to 1.4 s of a disk that
-//! holds back the writer's copy. In six later runs with the cap the journal held at the most 11,122
-//! frames, and the cap bit in none. Where it bites, the hooks behind the writer wait for the rest
-//! of the pass: with a cap of 11,000 frames, which the bench set so that it bit, the writer waited
-//! up to 1,349 ms there, beside a sync of the file of 1,445 ms, and the slowest hook of that run
-//! took 1,355 ms.
+//! Before this bound the writer copied the rest of the journal itself from [`MOST`] frames on, and
+//! at the cap it waited for the pass that ran before its copy. Both waits were as long as the disk
+//! took. In a simulated week of a million events on a hosted Windows runner, whose disk gave about
+//! 490 writes a second, the sync of the file took 3 to 9 s on average and up to 31 s, the writer
+//! waited for it for up to 31 s at the cap, its own copies took up to 31 s, and the slowest hook
+//! took 46 s.
+//!
+//! Where no checkpointer runs, as where its thread did not start or ended, or where its pass ran no
+//! checkpoint, the writer copies the rest itself from [`MOST`] frames on, in one copy that nothing
+//! bounds: the journal is copied then, however slowly.
+//!
+//! # The last bound
+//!
+//! From [`LAST`] frames on, about 320 MiB, the writer waits for its pass without a bound, so that a
+//! disk that keeps no pace with one group in [`HOLD`] does not fill with the journal. Where no read
+//! holds the journal, the pass finds no commit beside it and copies the journal whole, so the
+//! journal never holds more than [`LAST`] frames and a group. At one group in [`HOLD`], the frames
+//! from [`CAP`] to [`LAST`] are minutes of a disk that ends no pass. [`Depth`] says how long the
+//! journal is, so that the daemon says where it reached this bound.
 //!
 //! # The close, and a crash
 //!
@@ -149,19 +150,21 @@
 //! page that the file may lack, the next opening reads it as SQLite's recovery finds it, and the
 //! next checkpoint copies again what a pass that was cut short had copied.
 //!
-//! A start after a crash reads the whole journal, and the writer's first group after it copies all
-//! of it again: what a checkpoint copied is known only to the index of the journal, which the
-//! opening makes anew. In the bench of the store, with a journal at the cap, 157 MiB beside a
-//! database of 24 MiB, the opening with its check took 147 to 155 ms on Windows and 71 to 91 ms
-//! under WSL, the first hook was answered within 1 ms, and the writer's first copy took 75 to
-//! 111 ms on Windows in 5 of 6 rounds and 1,313 ms in one, and 36 to 38 ms under WSL: far within
-//! the 15 s that `hive daemon start` waits for the daemon to answer.
+//! A start after a crash reads the whole journal, and the first group after it has all of it copied
+//! again: what a checkpoint copied is known only to the index of the journal, which the opening
+//! makes anew. In the bench of the store, six rounds beside a database of 24 MiB on machines that
+//! built beside it, the opening with its check took 258 to 419 ms on Windows and 108 to 219 ms on
+//! Linux with a journal of [`CAP`] frames, 157 MiB, and 476 to 772 ms and 194 to 315 ms with one of
+//! [`LAST`] frames, 314 MiB: far within the 15 s that `hive daemon start` waits for the daemon to
+//! answer. The first hook was answered within 57 ms, before the copy. The second waited behind it
+//! for 117 to 749 ms at [`CAP`] and for 270 ms to 1.3 s at [`LAST`], where the wait has no bound.
 
 use core::fmt;
 use core::time::Duration;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use rusqlite::{Connection, OpenFlags};
@@ -170,15 +173,20 @@ use rusqlite::{Connection, OpenFlags};
 /// would copy it inside a commit, about 4 MiB of pages of 4 KiB.
 pub(super) const AFTER: u32 = 1_000;
 
-/// The frames of the journal from which the writer copies the rest itself: ten times [`AFTER`],
-/// about 40 MiB of pages of 4 KiB.
+/// The frames of the journal from which the writer waits, for up to [`HOLD`], for a pass that copies
+/// it whole: ten times [`AFTER`], about 40 MiB of pages of 4 KiB.
 pub(super) const MOST: u32 = 10 * AFTER;
 
-/// The frames of the journal from which the writer waits for its own copy: four times [`MOST`],
-/// about 160 MiB of frames of pages of 4 KiB. Past it the writer waits for a pass of the
-/// checkpointer that runs, with its sync of the file, and copies the rest itself before its next
-/// group (# The cap of the journal).
+/// The frames of the journal from which the writer waits so after every group: four times [`MOST`],
+/// about 160 MiB of frames of pages of 4 KiB (# A wait for a pass).
 pub(super) const CAP: u32 = 4 * MOST;
+
+/// The frames of the journal from which the writer waits for a pass however long it takes: twice
+/// [`CAP`], about 320 MiB of frames of pages of 4 KiB (# The last bound).
+pub(super) const LAST: u32 = 2 * CAP;
+
+/// The longest that the writer waits for a pass after a group, below [`LAST`].
+pub(super) const HOLD: Duration = Duration::from_secs(1);
 
 /// The bytes to which the writer cuts the file of the journal at the first commit after a start,
 /// where the file is longer: about twice [`AFTER`] frames of pages of 4 KiB.
@@ -238,13 +246,13 @@ impl Drop for Meeting {
     }
 }
 
-/// The frames of the journal from which it is copied: by the checkpointer from `after`, and by the
-/// writer from `most`. A test gives smaller ones.
+/// The frames of the journal from which the checkpointer copies it, `after`, and from which the
+/// writer waits for it, `most`. A test gives smaller ones.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Bounds {
     /// The frames from which the writer wakes the checkpointer.
     pub(super) after: u32,
-    /// The frames from which the writer copies the rest itself.
+    /// The frames from which the writer waits for a pass that copies the journal whole.
     pub(super) most: u32,
 }
 
@@ -254,6 +262,57 @@ impl Bounds {
         after: AFTER,
         most: MOST,
     };
+}
+
+/// How long the journal of a store is, as the last group of its writer or the last pass of the
+/// checkpointer left it, which stays readable beside the writer: what gives way to the hooks, as the
+/// fold of the daemon does, reads it before it hands the writer more.
+#[derive(Clone, Default, Debug)]
+pub struct Depth(Arc<Long>);
+
+/// What a [`Depth`] keeps.
+#[derive(Default, Debug)]
+struct Long {
+    /// The frames of the journal, or none where a checkpoint copied it whole.
+    frames: AtomicU32,
+    /// Whether it reached [`LAST`] frames since [`Depth::reached_last`] was asked last.
+    last: AtomicBool,
+}
+
+impl Depth {
+    /// Keeps that nothing waits for a copy: the last pass could copy nothing more, as beside a read
+    /// held open, and none follows it before the next group.
+    fn rests(&self) {
+        self.0.frames.store(0, Ordering::Relaxed);
+    }
+
+    /// The frames that it keeps.
+    #[cfg(test)]
+    pub(super) fn frames(&self) -> u32 {
+        self.0.frames.load(Ordering::Relaxed)
+    }
+
+    /// Keeps how long `journal` is: nothing, where a checkpoint copied it whole.
+    fn keep(&self, journal: Journal) {
+        let long = if journal.behind() { journal.frames } else { 0 };
+        self.0.frames.store(long, Ordering::Relaxed);
+        if long >= LAST {
+            self.0.last.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the journal is long: at [`MOST`] frames or more, with a part that no checkpoint copied
+    /// and that one is about to copy.
+    pub fn is_long(&self) -> bool {
+        self.0.frames.load(Ordering::Relaxed) >= MOST
+    }
+
+    /// Whether the journal reached its last bound, [`LAST`] frames, where a group waits for a copy
+    /// however long it takes (# The last bound), since this was asked last: a copy that ended
+    /// meanwhile hides no wait from who says it.
+    pub fn reached_last(&self) -> bool {
+        self.0.last.swap(false, Ordering::Relaxed)
+    }
 }
 
 /// How long the journal is, and how much of it a checkpoint copied, in frames.
@@ -309,9 +368,16 @@ pub(super) struct Checkpoints {
     synced: bool,
     /// The bounds of the journal.
     bounds: Bounds,
-    /// The frames of the journal from which the writer waits for its own copy, [`CAP`] but for a
-    /// test.
+    /// The frames of the journal from which the writer waits for a pass after every group, [`CAP`]
+    /// but for a test.
     cap: u32,
+    /// The frames of the journal from which it waits for a pass however long it takes, [`LAST`] but
+    /// for a test.
+    last_bound: u32,
+    /// The longest that it waits below them, [`HOLD`] but for a test.
+    hold: Duration,
+    /// How long the journal is, for what reads it beside the writer.
+    depth: Depth,
     /// What the checkpointer and the writer share.
     shared: Arc<Shared>,
     /// The lock that the syncer holds through its sync of the journal, and the checkpointer through
@@ -320,7 +386,7 @@ pub(super) struct Checkpoints {
     /// The thread of the checkpointer, once it started.
     thread: Option<JoinHandle<()>>,
     /// Whether the thread was started, or its start tried and failed: a store whose checkpointer
-    /// did not start keeps its journal to [`Bounds::most`] by the writer alone.
+    /// did not start keeps its journal to [`Bounds::most`] by the writer's own copies.
     started: bool,
     /// The frames that the journal held after the last group, by which the writer knows that it
     /// started again.
@@ -334,27 +400,24 @@ pub(super) struct Checkpoints {
     /// What the writer did after each group, which a test reads ([`After`]).
     #[cfg(test)]
     afters: Vec<After>,
-    /// What a test runs at each step of the writer at the cap ([`AtCap`]).
+    /// What a test runs at each step of a wait of the writer for a pass ([`Awaits`]).
     #[cfg(test)]
-    at_cap: Option<Arc<dyn Fn(AtCap) + Send + Sync>>,
+    awaits: Option<Arc<dyn Fn(Awaits) + Send + Sync>>,
 }
 
-/// A step of the writer at the cap, which a test hears, in this order for each copy at the cap.
+/// A step of the writer that waits for a pass, which a test hears.
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum AtCap {
-    /// The writer came to the cap after a group, where a pass of the checkpointer ran or not.
-    Came {
-        /// Whether a pass ran then.
-        passing: bool,
+pub(super) enum Awaits {
+    /// The writer waits, for up to [`HOLD`] or without a bound.
+    Begins {
+        /// Whether the wait is without a bound.
+        unbounded: bool,
     },
-    /// The writer waits for the pass that runs, with no lock of SQLite held: told once for each
-    /// copy at the cap, before its first wait.
-    Waits,
-    /// The writer copies the rest of the journal, and lets no pass begin until its copy ends.
-    Copies {
-        /// Whether a pass runs as the copy begins, which a writer that waits for it never finds.
-        passing: bool,
+    /// The wait ended.
+    Ends {
+        /// Whether the pass ended, or the bound of the wait.
+        passed: bool,
     },
 }
 
@@ -364,11 +427,11 @@ pub(super) enum AtCap {
 pub(super) struct After {
     /// The frames that the journal held after the group.
     pub(super) frames: u32,
-    /// Whether the writer ran its own copy after the group, which SQLite refuses while a pass runs.
+    /// Whether the writer ran its own copy after the group, as it does with no checkpointer.
     pub(super) copied: bool,
-    /// Whether the writer came to the cap after the group, where it waits for a pass that runs
-    /// before its copy.
-    pub(super) capped: bool,
+    /// Whether the writer waited for a pass after the group, and whether that pass ended within
+    /// the wait.
+    pub(super) waited: Option<bool>,
     /// The passes that the checkpointer had ended by then.
     pub(super) passes: u64,
     /// The times that the writer had woken the checkpointer by then.
@@ -393,12 +456,6 @@ struct Shared {
     state: Mutex<State>,
     /// Told of every change of the state.
     changed: Condvar,
-    /// Held while the database file is synced outside SQLite's lock of the checkpoint: by the
-    /// checkpointer through its sync of the file after a pass, which waits for it, and by the
-    /// writer through its own copy below the cap, which never waits for it and copies after a
-    /// later group instead (# A sync of the file). At the cap the writer takes no such lock: it
-    /// waits for the pass that runs, its sync of the file with it (# The cap of the journal).
-    file: Mutex<()>,
 }
 
 impl Shared {
@@ -417,12 +474,19 @@ struct State {
     wanted: bool,
     /// The store closes: the checkpointer ends after the pass that it is in.
     stop: bool,
+    /// The last pass left a long journal that is not copied whole, so another one follows it, with no
+    /// group that asks for it (the module doc, A store that goes quiet).
+    again: bool,
     /// Whether a pass runs.
     passing: bool,
-    /// The writer copies the journal at the cap: no pass begins meanwhile.
-    copying: bool,
+    /// Whether the pass that runs follows another one by itself.
+    own: bool,
     /// The passes that ended.
     passes: u64,
+    /// Whether SQLite ran the checkpoint of the last pass that ended.
+    ran: bool,
+    /// The thread of the checkpointer ended, however it did: no pass runs any more.
+    ended: bool,
     /// Whether the checkpointer leaves the sync of the file to SQLite, which the bench compares.
     #[cfg(test)]
     no_file_sync: bool,
@@ -445,6 +509,9 @@ impl Checkpoints {
             synced,
             bounds: Bounds::STORE,
             cap: CAP,
+            last_bound: LAST,
+            hold: HOLD,
+            depth: Depth::default(),
             shared: Arc::default(),
             flushes,
             thread: None,
@@ -456,18 +523,24 @@ impl Checkpoints {
             #[cfg(test)]
             afters: Vec::new(),
             #[cfg(test)]
-            at_cap: None,
+            awaits: None,
         }
+    }
+
+    /// How long the journal is, for what reads it beside the writer.
+    pub(super) fn depth(&self) -> Depth {
+        self.depth.clone()
     }
 
     /// What the writer does after a group, once the callers of the group are answered, on its
     /// connection with no transaction open: it reads the journal, wakes the checkpointer each time
     /// that the journal grew by [`Bounds::after`] frames since the last wake and a part of it is
-    /// not copied, and copies the rest itself where it passed [`Bounds::most`]. It copies nothing
-    /// while the checkpointer syncs the file, and tries again after its next group. An error of
-    /// either is no error of the group, which is done: the journal holds what it wrote, and the
-    /// next group reads the journal again.
-    pub(super) fn after_group(&mut self, connection: &Connection) {
+    /// not copied, and from [`Bounds::most`] frames on waits for a pass that copies the journal whole
+    /// (the module doc, # A wait for a pass). An error of either is no error of the group, which is
+    /// done: the journal holds what it wrote, and the next group reads the journal again.
+    ///
+    /// `waits` runs before the writer waits for a pass: it wakes the syncer.
+    pub(super) fn after_group(&mut self, connection: &Connection, waits: impl FnOnce()) {
         let Ok(Some(journal)) = Journal::of(connection) else {
             return;
         };
@@ -476,49 +549,93 @@ impl Checkpoints {
             self.woke = 0;
         }
         self.last = journal.frames;
+        self.depth.keep(journal);
         #[cfg(test)]
         self.afters.push(After {
             frames: journal.frames,
             copied: false,
-            capped: false,
+            waited: None,
             passes: self.shared.lock().passes,
             wakes: self.wakes,
         });
         if !journal.behind() {
             self.woke = 0;
-            return;
-        }
-        if journal.frames >= self.cap {
-            // Past the cap the writer waits for its copy (# The cap of the journal).
-            #[cfg(test)]
-            let span = super::bench::span();
-            self.hold_off();
-            #[cfg(test)]
-            {
-                super::bench::noted(super::bench::Noted::CapWait, span, journal.frames);
-                if let Some(after) = self.afters.last_mut() {
-                    after.capped = true;
-                }
-            }
-            self.copy(connection, journal);
-            self.let_pass();
         } else if journal.frames >= self.bounds.most {
-            // A copy beside the checkpointer's sync of the file would wait for it in its own sync.
-            let shared = Arc::clone(&self.shared);
-            let _file = match shared.file.try_lock() {
-                Ok(file) => file,
-                Err(TryLockError::Poisoned(file)) => file.into_inner(),
-                Err(TryLockError::WouldBlock) => return,
-            };
-            self.copy(connection, journal);
+            self.past_most(connection, journal, waits);
         } else if journal.frames.saturating_sub(self.woke) >= self.bounds.after {
             self.woke = journal.frames;
             self.wake();
         }
     }
 
-    /// The writer's own copy of the rest of the journal, which held `journal` after the group: a
-    /// passive checkpoint on its connection, which SQLite refuses at once while a pass runs.
+    /// What the writer does after a group where the journal passed [`Bounds::most`]: it asks for a
+    /// pass and waits for its end, for up to [`HOLD`], so that the pass finds no commit beside it,
+    /// copies the journal whole and syncs the file, and the next group starts the journal again.
+    /// Below the cap it goes on at once where a pass that a group asked for runs or is wanted
+    /// already, so that a pass that takes long holds one group. It copies the journal itself where no checkpointer runs, or its
+    /// pass ran no checkpoint.
+    fn past_most(&mut self, connection: &Connection, journal: Journal, waits: impl FnOnce()) {
+        if journal.frames < self.cap {
+            let state = self.shared.lock();
+            if !state.ended && (state.wanted || (state.passing && !state.own)) {
+                return;
+            }
+        }
+        waits();
+        self.woke = journal.frames;
+        let bound = (journal.frames < self.last_bound).then_some(self.hold);
+        #[cfg(test)]
+        let span = super::bench::span();
+        let awaited = self.wake().and_then(|next| self.await_pass(next, bound));
+        #[cfg(test)]
+        {
+            super::bench::noted(super::bench::Noted::CapWait, span, journal.frames);
+            if let Some(after) = self.afters.last_mut() {
+                after.waited = awaited.map(|awaited| awaited != Awaited::Over);
+            }
+        }
+        if awaited.is_none_or(|awaited| awaited == Awaited::NotRun) {
+            self.copy(connection, journal);
+        }
+    }
+
+    /// Waits until the pass `next` of the checkpointer ended, for up to `bound` where one is given,
+    /// with no lock of SQLite held. It is `None` where the thread of the checkpointer ended.
+    fn await_pass(&self, next: u64, bound: Option<Duration>) -> Option<Awaited> {
+        #[cfg(test)]
+        self.told(Awaits::Begins {
+            unbounded: bound.is_none(),
+        });
+        let runs = |state: &mut State| state.passes < next && !state.ended;
+        let state = self.shared.lock();
+        let changed = &self.shared.changed;
+        let state = match bound {
+            Some(bound) => {
+                (changed.wait_timeout_while(state, bound, runs))
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
+            }
+            None => (changed.wait_while(state, runs)).unwrap_or_else(PoisonError::into_inner),
+        };
+        let awaited = match &*state {
+            State { passes, ran, .. } if *passes >= next => Some(match ran {
+                true => Awaited::Ran,
+                false => Awaited::NotRun,
+            }),
+            State { ended: true, .. } => None,
+            _ => Some(Awaited::Over),
+        };
+        drop(state);
+        #[cfg(test)]
+        self.told(Awaits::Ends {
+            passed: awaited.is_some_and(|awaited| awaited != Awaited::Over),
+        });
+        awaited
+    }
+
+    /// The writer's own copy of the rest of the journal, which held `journal` after the group, where
+    /// no checkpointer copies it: a passive checkpoint on its connection, which SQLite refuses at
+    /// once while another connection runs one.
     #[cfg_attr(
         not(test),
         expect(unused_variables, reason = "the journal before the copy is a test's")
@@ -550,43 +667,6 @@ impl Checkpoints {
         }
     }
 
-    /// Waits for the pass of the checkpointer that runs, with its sync of the file, and lets no
-    /// other begin until [`Self::let_pass`], so that the writer's copy at the cap waits for them
-    /// and SQLite refuses no part of it (# The cap of the journal). A pass that waits for a sync of
-    /// the syncer holds the writer that long too; the syncer waits for neither.
-    fn hold_off(&self) {
-        let state = self.shared.lock();
-        #[cfg(test)]
-        let mut first = {
-            self.told(AtCap::Came {
-                passing: state.passing,
-            });
-            true
-        };
-        let mut state = self
-            .shared
-            .changed
-            .wait_while(state, |state| {
-                #[cfg(test)]
-                if state.passing && core::mem::take(&mut first) {
-                    self.told(AtCap::Waits);
-                }
-                state.passing
-            })
-            .unwrap_or_else(PoisonError::into_inner);
-        state.copying = true;
-        #[cfg(test)]
-        self.told(AtCap::Copies {
-            passing: state.passing,
-        });
-    }
-
-    /// Lets the checkpointer begin a pass again, once the writer's copy at the cap ended.
-    fn let_pass(&self) {
-        self.shared.lock().copying = false;
-        self.shared.changed.notify_all();
-    }
-
     /// Turns off the sync of the checkpoints, for a test whose writer syncs nothing either. It
     /// holds for a checkpointer that starts after it.
     #[cfg(test)]
@@ -594,9 +674,10 @@ impl Checkpoints {
         self.synced = false;
     }
 
-    /// Wakes the checkpointer, and starts it the first time. It never waits: the lock of the state
-    /// is held by the checkpointer only to read and set the state, never through a pass.
-    fn wake(&mut self) {
+    /// Wakes the checkpointer, and starts it the first time, and gives the number of the pass that
+    /// begins after this, or `None` where no thread runs. It never waits: the lock of the state is
+    /// held by the checkpointer only to read and set the state, never through a pass.
+    fn wake(&mut self) -> Option<u64> {
         #[cfg(test)]
         {
             self.wakes += 1;
@@ -607,16 +688,32 @@ impl Checkpoints {
                 self.file.clone(),
                 self.synced,
                 Arc::clone(&self.shared),
-                Arc::clone(&self.flushes),
+                (Arc::clone(&self.flushes), self.depth.clone()),
+                self.bounds.most,
             )
             .ok();
         }
-        if self.thread.is_none() {
-            return;
-        }
-        self.shared.lock().wanted = true;
+        self.thread.as_ref()?;
+        let next = {
+            let mut state = self.shared.lock();
+            state.wanted = true;
+            state.passes + u64::from(state.passing) + 1
+        };
         self.shared.changed.notify_all();
+        Some(next)
     }
+}
+
+/// How a wait of the writer for a pass ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Awaited {
+    /// The pass ended, and SQLite ran its checkpoint.
+    Ran,
+    /// The pass ended, and SQLite ran no checkpoint: its connection did not open, or another
+    /// program was inside one.
+    NotRun,
+    /// The bound of the wait came first.
+    Over,
 }
 
 impl Drop for Checkpoints {
@@ -636,25 +733,32 @@ fn start(
     file: PathBuf,
     synced: bool,
     shared: Arc<Shared>,
-    flushes: Arc<Mutex<()>>,
+    (flushes, depth): (Arc<Mutex<()>>, Depth),
+    most: u32,
 ) -> io::Result<JoinHandle<()>> {
     std::thread::Builder::new()
         .name("hive-store-checkpoint".to_owned())
-        .spawn(move || work(&file, synced, &shared, &flushes))
+        .spawn(move || work(&file, synced, &shared, (&flushes, &depth), most))
 }
 
-/// The loop of the checkpointer: a pass after each wake, until the store closes. Its connection
+/// The loop of the checkpointer: a pass after each wake, and after a pass that left `most` frames or
+/// more with a part that it could still copy, until the store closes. Its connection
 /// opens at its first pass, on this thread, and closes as the thread ends. A connection that does
 /// not open is opened again at the next pass; a pass that fails leaves the journal to the next one,
 /// and to the writer from [`Bounds::most`].
-fn work(file: &Path, synced: bool, shared: &Shared, flushes: &Mutex<()>) {
+fn work(
+    file: &Path,
+    synced: bool,
+    shared: &Shared,
+    (flushes, depth): (&Mutex<()>, &Depth),
+    most: u32,
+) {
     let _ended = Ended(shared);
     let mut connection: Option<Connection> = None;
     loop {
         {
             let mut state = shared.lock();
-            // While the writer copies at the cap, a pass that is wanted waits for its end.
-            while (!state.wanted || state.copying) && !state.stop {
+            while !state.wanted && !state.again && !state.stop {
                 state = shared
                     .changed
                     .wait(state)
@@ -663,7 +767,8 @@ fn work(file: &Path, synced: bool, shared: &Shared, flushes: &Mutex<()>) {
             if state.stop {
                 break;
             }
-            state.wanted = false;
+            state.own = !state.wanted;
+            (state.wanted, state.again) = (false, false);
             state.passing = true;
         }
         #[cfg(test)]
@@ -680,27 +785,49 @@ fn work(file: &Path, synced: bool, shared: &Shared, flushes: &Mutex<()>) {
             let through = None;
             connection = own(file, synced, through).ok();
         }
+        let (mut ran, mut again) = (false, false);
         if let Some(open) = &connection {
             // The bench runs the checkpoints as main ran them, with no sync of the file.
             #[cfg(test)]
             let synced = synced && !shared.lock().no_file_sync;
-            pass(open, synced, &shared.file, flushes);
+            let before = Journal::of(open).ok().flatten();
+            ran = pass(open, synced, flushes);
+            // No group may come after this pass, so it says itself how long the journal is.
+            let left = Journal::of(open).ok().flatten();
+            let went = before.zip(left).is_some_and(|(before, left)| {
+                left.copied > before.copied || left.frames < before.frames
+            });
+            match left {
+                Some(left) if went || !left.behind() => {
+                    depth.keep(left);
+                    again = left.behind() && left.frames >= most;
+                }
+                _ => depth.rests(),
+            }
+        } else {
+            depth.rests();
         }
         let mut state = shared.lock();
         state.passing = false;
+        state.again = again;
         state.passes += 1;
+        state.ran = ran;
         drop(state);
         shared.changed.notify_all();
     }
 }
 
 /// What the end of the thread of the checkpointer leaves: no pass runs, however it ended. A thread
-/// that panicked inside a pass would otherwise hold the writer at the cap for good.
+/// that panicked inside a pass would otherwise hold the writer that waits for it.
 struct Ended<'a>(&'a Shared);
 
 impl Drop for Ended<'_> {
     fn drop(&mut self) {
-        self.0.lock().passing = false;
+        {
+            let mut state = self.0.lock();
+            state.passing = false;
+            state.ended = true;
+        }
         self.0.changed.notify_all();
     }
 }
@@ -708,11 +835,11 @@ impl Drop for Ended<'_> {
 /// One pass of the checkpointer on its connection: a passive checkpoint, and where it copied a part
 /// of the journal and not all of it, a sync of the database file, which SQLite runs only after a
 /// checkpoint that copied the journal whole. The sync takes the lock of the syncs, `flushes`, so
-/// that the syncer does not sync the journal meanwhile, and then `syncing`, so that the writer
-/// copies nothing meanwhile. A sync that fails leaves the pages that it did not put on the disk to
+/// that the syncer does not sync the journal meanwhile. It gives whether SQLite ran the checkpoint.
+/// A sync that fails leaves the pages that it did not put on the disk to
 /// the next sync of the file, SQLite's before the journal starts again among them, which says the
 /// failure where the file lost them (# A sync of the file).
-fn pass(connection: &Connection, synced: bool, syncing: &Mutex<()>, flushes: &Mutex<()>) {
+fn pass(connection: &Connection, synced: bool, flushes: &Mutex<()>) -> bool {
     let before = Journal::of(connection).ok().flatten();
     #[cfg(test)]
     let span = super::bench::span();
@@ -724,30 +851,30 @@ fn pass(connection: &Connection, synced: bool, syncing: &Mutex<()>, flushes: &Mu
         after.map_or(0, |journal| journal.frames),
     );
     let Some(after) = after else {
-        return;
+        return false;
     };
     // A pass says the journal as it stood when the pass began, which it copied whole; the journal
     // as it stands now says whether a commit came before the pass's end, so that SQLite did not
     // sync the file.
     let now = Journal::of(connection).ok().flatten();
     if before.is_some_and(|before| after.copied <= before.copied) {
-        return;
+        return true;
     }
     point!(JournalCopied);
     if !synced || now.is_none_or(|now| !now.behind()) {
-        return;
+        return true;
     }
     let apart = flushes.lock().unwrap_or_else(PoisonError::into_inner);
-    let held = syncing.lock().unwrap_or_else(PoisonError::into_inner);
     #[cfg(test)]
     let span = super::bench::span();
     let synced = file::sync(connection);
-    drop((held, apart));
+    drop(apart);
     if synced.is_ok() {
         point!(FileSynced);
     }
     #[cfg(test)]
     super::bench::noted(super::bench::Noted::FileSync, span, after.copied);
+    true
 }
 
 /// The sync of the database file of a connection, through the file that SQLite holds open for it.
@@ -846,22 +973,33 @@ impl Checkpoints {
         self.bounds = bounds;
     }
 
-    /// Sets the frames of the journal from which the writer waits for its own copy.
-    pub(super) fn cap(&mut self, cap: u32) {
-        self.cap = cap;
+    /// Sets the frames of the journal from which the writer waits for a pass after every group, and
+    /// those from which it waits however long the pass takes.
+    pub(super) fn cap(&mut self, cap: u32, last: u32) {
+        (self.cap, self.last_bound) = (cap, last);
     }
 
-    /// Runs `at_cap` at each step of the writer at the cap ([`AtCap`]), on its thread and under the
-    /// lock of the state, so that it must not wait: as the writer comes to the cap, as it waits for
-    /// the pass that runs, and as it copies.
-    pub(super) fn at_cap(&mut self, at_cap: impl Fn(AtCap) + Send + Sync + 'static) {
-        self.at_cap = Some(Arc::new(at_cap));
+    /// Leaves the store without a checkpointer, as where its thread does not start, so that the
+    /// writer copies the journal itself.
+    pub(super) fn alone(&mut self) {
+        self.started = true;
     }
 
-    /// Runs what the test set to run at a step of the writer at the cap.
-    fn told(&self, at: AtCap) {
-        if let Some(at_cap) = &self.at_cap {
-            at_cap(at);
+    /// Sets the longest that the writer waits for a pass: none, so that no test waits for real
+    /// time where a pass is held, or far past what a pass takes.
+    pub(super) fn holds(&mut self, hold: Duration) {
+        self.hold = hold;
+    }
+
+    /// Runs `awaits` at each step of a wait of the writer for a pass ([`Awaits`]), on its thread.
+    pub(super) fn awaits(&mut self, awaits: impl Fn(Awaits) + Send + Sync + 'static) {
+        self.awaits = Some(Arc::new(awaits));
+    }
+
+    /// Runs what the test set to run at a step of a wait.
+    fn told(&self, step: Awaits) {
+        if let Some(awaits) = &self.awaits {
+            awaits(step);
         }
     }
 
@@ -919,7 +1057,7 @@ impl Checkpoints {
         self.shared.lock().passing
     }
 
-    /// Waits until no pass is wanted and none runs, within `wait`, a bound far past what a pass
+    /// Waits until no pass is wanted, follows or runs, within `wait`, a bound far past what a pass
     /// takes, and fails the test past it.
     pub(super) fn settled(&self, wait: Duration) {
         settled(&self.shared, wait);
@@ -933,25 +1071,66 @@ impl Checkpoints {
     }
 }
 
-/// Waits until no pass of the checkpointer is wanted and none runs, within `wait`, and fails the
-/// test past it.
+/// Waits until no pass of the checkpointer is wanted, follows another or runs, within `wait`, and
+/// fails the test past it.
 #[cfg(test)]
 fn settled(shared: &Shared, wait: Duration) {
     let state = shared.lock();
     let (state, waited) = shared
         .changed
-        .wait_timeout_while(state, wait, |state| state.wanted || state.passing)
+        .wait_timeout_while(state, wait, |state| {
+            state.wanted || state.again || state.passing
+        })
         .unwrap_or_else(PoisonError::into_inner);
     assert!(
         !waited.timed_out(),
-        "the checkpointer settles within {wait:?}: a pass is wanted ({}) or runs ({})",
+        "the checkpointer settles within {wait:?}: a pass is wanted ({}), follows ({}) or runs ({})",
         state.wanted,
+        state.again,
         state.passing
     );
 }
 
 #[cfg(test)]
 mod tests {
+    /// A journal is long from [`super::MOST`] frames on while a part of it is not copied, and that it
+    /// reached [`super::LAST`] is told once, whatever a pass copied since.
+    #[test]
+    fn a_depth_tells_a_long_journal_and_once_that_it_reached_the_last_bound() {
+        use super::{Depth, Journal, LAST, MOST};
+        let (depth, copied) = (Depth::default(), 0);
+        let beside = depth.clone();
+        for (frames, long) in [(MOST - 1, false), (MOST, true), (LAST - 1, true)] {
+            depth.keep(Journal { frames, copied });
+            assert_eq!(beside.is_long(), long, "{frames} frames");
+        }
+        assert!(!beside.reached_last(), "below the last bound");
+        depth.keep(Journal {
+            frames: LAST,
+            copied,
+        });
+        depth.keep(Journal {
+            frames: LAST,
+            copied: LAST,
+        });
+        assert!(!beside.is_long(), "a pass copied it whole");
+        assert!(beside.reached_last(), "it reached the last bound before");
+        assert!(!beside.reached_last(), "told once");
+    }
+
+    /// A store waits a second at the most for a pass, and from 80,000 frames on without a bound.
+    #[test]
+    fn a_store_waits_for_a_pass_for_a_second_at_the_most_below_its_last_bound() {
+        let (_home, store) = opened("checkpoint-bounds");
+        let checkpoints = &store.checkpoints;
+        assert_eq!(
+            (checkpoints.hold, checkpoints.cap, checkpoints.last_bound),
+            (Duration::from_secs(1), 40_000, 80_000)
+        );
+        assert_eq!(checkpoints.bounds, Bounds::STORE);
+        store.close().expect("the store closes");
+    }
+
     use core::cell::{Cell, RefCell};
     use core::ffi::c_int;
     use core::num::NonZeroUsize;
@@ -1141,30 +1320,23 @@ mod tests {
         store.close().expect("the store closes");
     }
 
-    /// D33.3 of B14: beside a stream of groups that never pauses, a pass never copies the journal
-    /// whole, which the test stands for by holding the checkpointer inside its first pass for the
-    /// whole stream. The writer copies the rest itself from its bound `most`, so the journal and
-    /// its file never hold more than that bound and a group.
+    /// D33.3 of B14: where no checkpointer runs, as where its thread does not start, the writer copies
+    /// the rest itself from its bound `most`, so beside a stream of groups that never pauses the
+    /// journal and its file never hold more than that bound and a group.
     #[test]
-    fn a_stream_that_never_pauses_holds_the_journal_within_its_bound() {
+    fn a_store_without_a_checkpointer_holds_the_journal_within_its_bound() {
         let (home, mut store) = opened("checkpoint-stream");
         let bounds = Bounds {
             after: 32,
             most: 128,
         };
         store.checkpoints.bound(bounds);
-        let (release, enters) = held(&store);
+        store.checkpoints.alone();
         let mut seen = Seen::default();
         for n in 0..3_000 {
             seen.after(appended(&mut store, n));
         }
-        enters
-            .recv_timeout(WAIT)
-            .expect("the checkpointer was woken, and held inside its pass");
-        assert!(
-            store.checkpoints.passing() && store.checkpoints.passes() == 0,
-            "the checkpointer was inside its first pass for the whole stream"
-        );
+        assert_eq!(store.checkpoints.passes(), 0, "no checkpointer ran");
         assert!(
             seen.starts >= 10,
             "the writer copied the journal and it started again many times: {seen:?}"
@@ -1181,7 +1353,6 @@ mod tests {
             "the file of the journal is {} bytes, at most {most}",
             journal_file(&home)
         );
-        drop(release);
         store.close().expect("the store closes");
     }
 
@@ -1294,6 +1465,7 @@ mod tests {
             most: 128,
         };
         store.checkpoints.bound(bounds);
+        store.checkpoints.holds(WAIT);
         for n in 0..4 {
             appended(&mut store, n);
         }
@@ -1631,6 +1803,7 @@ mod tests {
             after: 32,
             most: 128,
         });
+        store.checkpoints.holds(WAIT);
         let (log, running) =
             Log::start(store, NonZeroUsize::new(64).expect("not 0")).expect("the writer starts");
         let (answer, answers) = channel();
@@ -1681,6 +1854,7 @@ mod tests {
             after: 32,
             most: 128,
         });
+        store.checkpoints.holds(WAIT);
         for n in EVENTS..EVENTS + 500 {
             appended(&mut store, n);
         }

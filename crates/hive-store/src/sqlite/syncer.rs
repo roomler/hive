@@ -51,7 +51,7 @@
 //! the syncer's or the one that a checkpoint runs before it copies, waits for about the rest of it,
 //! and a flush that the disk makes slow makes the commits beside it as slow. In the bench of the
 //! store on Windows, the hooks answered after more than 100 ms waited for the writer's own copy of
-//! the journal, or for a commit that met a sync of the syncer or a pass of the checkpointer, up to
+//! the journal, which it ran then, or for a commit that met a sync of the syncer or a pass of the checkpointer, up to
 //! 922 ms beside a sync of 927 ms, and in an hour of a stalling disk for commits that met neither
 //! as well. No flush of Windows spares the commit. A journal opened to write through to the disk is
 //! not held by a flush beside it, but each of its writes of four frames took 0.10 ms at the median
@@ -178,6 +178,10 @@ struct State {
     /// The passes of the syncer that ended, which a test counts.
     #[cfg(test)]
     passes: u64,
+    /// What a test runs on the thread of the syncer once it is asked for a pass, before the pass
+    /// takes the last commit: a hold there is a syncer that begins late.
+    #[cfg(test)]
+    begins: Option<Arc<dyn Fn() + Send + Sync>>,
     /// What a test runs at each pass of the syncer, before its sync, on the thread of the syncer:
     /// it may hold the pass, and an error fails the sync.
     #[cfg(test)]
@@ -536,6 +540,12 @@ fn work(journal: &Path, synced: bool, shared: &Shared, flushes: &Mutex<()>) {
                     .wait(state)
                     .unwrap_or_else(PoisonError::into_inner);
             }
+            #[cfg(test)]
+            if let Some(begins) = state.begins.clone() {
+                drop(state);
+                begins();
+                state = shared.lock();
+            }
             let last = state.stop;
             if last && (state.committed <= state.through || state.failed.is_some()) {
                 break;
@@ -671,6 +681,12 @@ impl Syncer {
         self.shared.lock().seam = Some(Arc::new(seam));
     }
 
+    /// Runs `begins` on the thread of the syncer once it is asked for a pass, before the pass takes
+    /// the last commit: it may hold the pass, which then covers what the writer commits meanwhile.
+    pub(super) fn begins(&self, begins: impl Fn() + Send + Sync + 'static) {
+        self.shared.lock().begins = Some(Arc::new(begins));
+    }
+
     /// Runs `at_lock` at each sync of the syncer as it comes to the lock of the syncs, on the
     /// thread of the syncer, with whether a sync of the database file holds the lock then.
     pub(super) fn at_lock(&self, at_lock: impl Fn(bool) + Send + Sync + 'static) {
@@ -719,19 +735,26 @@ impl Syncs {
         );
     }
 
-    /// Waits until the writer woke the syncer `wakes` times, within `wait`, a bound far past what
-    /// it takes, and fails the test past it.
-    pub(crate) fn woken(&self, wakes: u64, wait: core::time::Duration) {
+    /// Waits until the writer woke the syncer `wakes` times or the store is synced through its last
+    /// commit, within `wait`, a bound far past what it takes, and fails the test past it. A pass
+    /// that an earlier group asked for and that began late covers the last commit too, and the
+    /// writer has nothing to wake the syncer for then ([`Syncer::behind`]).
+    pub(crate) fn woken_or_synced(&self, wakes: u64, wait: core::time::Duration) {
         let state = self.shared.lock();
         let (state, waited) = self
             .shared
             .changed
-            .wait_timeout_while(state, wait, |state| state.wakes < wakes)
+            .wait_timeout_while(state, wait, |state| {
+                state.wakes < wakes && state.through < state.committed
+            })
             .unwrap_or_else(PoisonError::into_inner);
         assert!(
             !waited.timed_out(),
-            "the writer wakes the syncer {wakes} times within {wait:?}, and it woke it {}",
-            state.wakes
+            "the writer wakes the syncer {wakes} times within {wait:?}, and it woke it {}, with the \
+             commit {} synced of {}",
+            state.wakes,
+            state.through,
+            state.committed
         );
     }
 
