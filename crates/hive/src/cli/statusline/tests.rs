@@ -40,6 +40,7 @@ fn around(shell: Shell) -> Around {
         }),
         wait: crate::cli::hook::tests::HEARD_WITHIN,
         hold: Hold::OnceMade,
+        within: false,
     }
 }
 
@@ -334,6 +335,28 @@ fn with_no_home_nothing_is_posted_and_nothing_printed() {
         ExitCode::SUCCESS
     );
     assert_eq!(output, Vec::<u8>::new());
+}
+
+/// A status line that runs inside another one leaves the person's command, the reading and the
+/// print to that one.
+#[test]
+fn a_status_line_inside_another_runs_posts_and_prints_nothing() {
+    let home = Home::new("status").expect("a home of the test");
+    record(home.folder(), "echo the-persons-line");
+    let within = Around {
+        within: true,
+        ..around(shell_here())
+    };
+    assert_eq!(
+        show_in(Some(home.folder()), &input("0.25", 1), &within),
+        (
+            Shown {
+                posted: Posted::Within,
+                ran: false
+            },
+            Vec::new()
+        )
+    );
 }
 
 #[test]

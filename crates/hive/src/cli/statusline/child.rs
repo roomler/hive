@@ -27,7 +27,7 @@ use std::io::{self, Read as _, Write as _};
 use std::process::{Child, Stdio};
 use std::thread::{self, JoinHandle};
 
-use super::{Hold, Shell, command};
+use super::{Hold, Shell, WITHIN, command};
 
 /// The person's command, running.
 pub(super) struct Running {
@@ -58,6 +58,7 @@ impl Running {
     ) -> io::Result<Self> {
         let mut command = command(shell, text);
         command
+            .env(WITHIN, "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
