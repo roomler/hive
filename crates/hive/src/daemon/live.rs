@@ -1674,12 +1674,13 @@ mod tests {
     }
 
     /// The cut-off of the daemon in the test of a client that takes nothing: that of the test of
-    /// the kit on the mock, so that the bounds of the kit's case hold for it.
+    /// the kit on the mock.
     const CUT_OFF: Duration = Duration::from_millis(1000);
 
-    /// The bounds of the kit's case: a read waits for the cut-off and half as much again.
+    /// The bounds of the kit's case, which no read of a daemon that answers reaches: those of a test
+    /// that hangs. The case does not pause for them, since [`Grown`] says when the cut-off came.
     const CASE: CaseBounds = CaseBounds {
-        read_ms: 1500,
+        read_ms: WAIT.as_millis() as u64,
         case_ms: 120_000,
     };
 
@@ -1692,28 +1693,38 @@ mod tests {
         /// real clock, which the kit's deadline reads: the waits of a stream are a condition that
         /// it signals.
         fn settle(&self, newest: Option<Position>, bound: Duration) {
+            self.until(|at| *at == At::Waits(newest), bound);
+        }
+
+        /// Waits until every open stream has ended, within `bound` as [`Waits::settle`] does, and
+        /// says whether they have.
+        fn ended(&self, bound: Duration) -> bool {
+            self.until(|_| false, bound)
+        }
+
+        /// Waits until every open stream stands as `stands` asks, or has ended, within `bound`, and
+        /// says whether it is so.
+        fn until(&self, stands: impl Fn(&At) -> bool, bound: Duration) -> bool {
             let deadline = hive_testkit::runner::process::Deadline::after(bound);
             let mut streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
-            while !streams.at.values().all(|at| *at == At::Waits(newest)) && !deadline.passed() {
+            while !streams.at.values().all(&stands) && !deadline.passed() {
                 streams = self
                     .changed
                     .wait_timeout(streams, deadline.left())
                     .unwrap_or_else(PoisonError::into_inner)
                     .0;
             }
+            streams.at.values().all(stands)
         }
     }
 
     /// A daemon of a test as a server whose log the test grows by hand: each release appends the
     /// next texts of a golden log on the writer of its store, as the ingest appends a batch, and
     /// wakes the streams. A release returns once every open stream waits at the newest position,
-    /// or has ended, as the kit's `Grows::release_to` says, or after [`SETTLE`]. A stream waits
-    /// there once it gave its connection every frame of the release, and a write of the connection
-    /// that waits for its client began to wait before then, so the cut-off ends it within the pause
-    /// of the case after its last release, the cut-off and half as much again. A release that
-    /// returned at once raced that pause: on a busy machine the stream still read the log when the
-    /// pause began, its write began to wait late in it, and the client read again before the
-    /// cut-off. It stops when it is dropped, and its home goes after it.
+    /// or has ended, as the kit's `Grows::release_to` says, or after [`SETTLE`]. It says
+    /// when the cut-off ended every stream ([`Grows::cut_off`]), so that the case reads again then,
+    /// however late the cut-off comes on a busy machine. It stops when it is dropped, and its home
+    /// goes after it.
     struct Grown {
         address: SocketAddr,
         token: String,
@@ -1793,6 +1804,14 @@ mod tests {
             *released = to;
             // Outside the lock of the hub, by which the streams judge what they read.
             waits.settle(newest, SETTLE);
+        }
+
+        fn cut_off(&self) -> bool {
+            let (waits, _) = {
+                let hub = self.hub.lock().unwrap_or_else(PoisonError::into_inner);
+                hub.stream_waits()
+            };
+            waits.ended(SETTLE)
         }
     }
 
