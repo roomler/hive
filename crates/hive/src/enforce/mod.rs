@@ -23,10 +23,14 @@
 //! It fails open: where Hive cannot be reached the worker starts as the coordinator asked, as the
 //! page of the interceptor says of a rule that saves money.
 //!
-//! **What it does not read.** Claude Code starts workers in other ways than by a call of [`SPAWNS`]: a
-//! call of `Workflow` starts as many as its script asks for, a skill may run in a worker of its own, and
-//! a message wakes a worker that had finished. No such worker is placed here, and none is stopped by a
-//! reached budget (`docs/concepts/router.md` says what holds for each).
+//! **A call that runs a script** ([`SCRIPT`]) starts as many workers as the script asks for, each with
+//! no call of its own. A reached budget refuses the call, and an account that the project may not use
+//! refuses it or is said, as for a worker. Nothing else becomes of the call: no worker of it is placed
+//! here.
+//!
+//! **What it does not read.** Claude Code starts workers in other ways as well: a skill may run in a
+//! worker of its own, and a message wakes a worker that had finished. No such worker is placed here, and
+//! none is stopped by a reached budget (`docs/concepts/router.md` says what holds for each).
 
 use std::fmt;
 use std::sync::Arc;
@@ -51,6 +55,9 @@ pub const NAME: &str = "router";
 /// The tools whose call spawns a worker, as Claude Code names them: the second is the name that
 /// versions before it gave the tool.
 pub const SPAWNS: [&str; 2] = ["Agent", "Task"];
+
+/// The tool whose call runs a script that starts workers, as Claude Code names it.
+pub const SCRIPT: &str = "Workflow";
 
 /// The member of the call that names the worker's model.
 const MODEL: &str = "model";
@@ -80,6 +87,9 @@ pub struct Spawn {
     pub model: Option<String>,
     /// The effort that the call names.
     pub effort: Option<String>,
+    /// Whether the call runs a script that starts workers ([`SCRIPT`]). It names no type, no model and
+    /// no effort, and nothing but a refusal and an advice can become of it.
+    pub script: bool,
 }
 
 /// The type of a worker, as its call names it.
@@ -189,23 +199,32 @@ impl Rule for SpawnRule {
         let Subject::ToolCall { tool, input, .. } = &ask.subject else {
             return None;
         };
-        if !SPAWNS.contains(&tool.as_str()) {
+        let script = tool.as_str() == SCRIPT;
+        if !script && !SPAWNS.contains(&tool.as_str()) {
             return None;
         }
         // What is no object is no call of the tool, and the harness refuses it.
         let call: Call = serde_json::from_str(input.get()).ok()?;
+        let own = |member: Option<String>| member.filter(|_| !script);
         let becomes = self.spawns.becomes(&Spawn {
             session: ask.session?,
             agent: ask.agent,
             at: ask.at,
             level: self.level,
-            of: call.kind(),
-            model: call.said(MODEL),
-            effort: call.said(EFFORT),
+            of: if script {
+                WorkerType::Plain
+            } else {
+                call.kind()
+            },
+            model: own(call.said(MODEL)),
+            effort: own(call.said(EFFORT)),
+            script,
         })?;
         let action = match becomes {
             Becomes::Refused(reason) => Action::Deny { reason },
             Becomes::Advised(text) => Action::AddContext { text },
+            // The members of a script are none of a worker.
+            _ if script => return None,
             Becomes::Defined => call.with(None, None)?,
             Becomes::Dial { model, effort } => call.with(Some(&model), effort.as_deref())?,
         };

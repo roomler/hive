@@ -60,6 +60,10 @@
 //!   the same, and so do the lists and the seals of the accounts, which stand in another file: no file
 //!   of routes that does not read is a way past a cap or a list. The log records no refusal of such a
 //!   worker, since a refusal names the tier of the work.
+//! - **A call that runs a script** starts workers that make no call of their own, so nothing places them
+//!   and nothing is held for them. A reached budget refuses the call at both levels, with the tier that a
+//!   worker of no type gets here. An account that the project may not use refuses it at `enforce` and is
+//!   said at `advise`, as for a worker. In every other case the call goes on as it is.
 //! - **What is held for the worker** goes with the answer ([`Outcome::hold`]): the caller takes it in
 //!   the step that asked, in each budget that holds the work ([`Outcome::holding`]).
 //! - **Which worker a decision is of** is known once the call of the spawn has its result, which names
@@ -132,6 +136,8 @@ pub struct Known<'a> {
     pub defined: Option<Defined<'a>>,
     /// The type of the worker, as its call names it.
     pub of: &'a WorkerType,
+    /// Whether the call runs a script that starts workers ([`super::SCRIPT`]).
+    pub script: bool,
     /// The model that the worker starts on where the call stays as it is: the one that the call
     /// names, or else the one of its definition or of its parent, and of a fork always the one of its
     /// parent. Of a type that does not read it is the one that the call names, where it names one. A
@@ -211,11 +217,16 @@ pub fn outcome(known: &Known<'_>) -> Option<Outcome> {
         lists: known.limits.lists(parent),
     };
     let Some(router) = known.router else {
-        return Some(asked.no_routes(parent));
+        let held = asked.held(parent, None);
+        return held.or_else(|| (!known.script).then(|| asked.no_routes()));
     };
     // A worker takes its parent's account and node, so the state holds neither.
     let state = State::new(known.at, known.harnesses, &[], &[]);
-    match place(router, known.request, &state, known.work, known.limits) {
+    let placed = place(router, known.request, &state, known.work, known.limits);
+    if known.script {
+        return asked.held(parent, tier_given(known.request, &placed));
+    }
+    match placed {
         Ok(placed) => asked.placed(&placed),
         Err(Refused::Budget {
             bound,
@@ -231,6 +242,19 @@ pub fn outcome(known: &Known<'_>) -> Option<Outcome> {
         // A worker is refused by no file that does not read, and names the account of its parent
         // where one is known.
         Err(Refused::NoAccount { parent: None } | Refused::Unread { .. } | Refused::ByHand) => None,
+    }
+}
+
+/// The tier that the rules gave the work, before a budget lowered it, where they gave it one.
+fn tier_given(request: &Request, placed: &Result<Placed, Refused>) -> Option<Tier> {
+    match placed {
+        Ok(placed) => {
+            let chosen = placed.decision.chosen();
+            Some(chosen.reason.downgraded_from.unwrap_or(chosen.tier))
+        }
+        Err(Refused::Budget { tier, .. } | Refused::Held { tier, .. }) => Some(*tier),
+        Err(Refused::NotPlaced { why, .. }) => tier_of(request, why),
+        Err(Refused::NoAccount { .. } | Refused::Unread { .. } | Refused::ByHand) => None,
     }
 }
 
@@ -254,7 +278,8 @@ enum Starts {
 
 impl Starts {
     fn of(known: &Known<'_>) -> Self {
-        let Some(asked) = known.asked else {
+        // The workers of a script start on models that it names itself.
+        let Some(asked) = known.asked.filter(|_| !known.script) else {
             return Self::Unknown;
         };
         if !NAMES.contains(&asked.as_str()) {
@@ -543,24 +568,33 @@ impl Asks<'_> {
         }
     }
 
-    /// The outcome of a worker of whose project nobody knows the routes. It is held to what the router
-    /// would have held it to: a reached budget first, then the lists and the seals of the accounts. No
-    /// tier is known then, so no record says that a budget refused it.
-    fn no_routes(&self, parent: Option<&AccountRef>) -> Outcome {
-        let reached = self.holding.standing.iter().find(|one| one.reached());
-        if let Some(standing) = reached {
-            let bound = Bound {
-                standing: *standing,
-                pin: None,
-                cure: Cure::Cap,
-            };
-            return self.refuses(&bound, None, &[]);
-        }
-        if let Some(parent) = parent
-            && self.known.limits.rules_out(Some(parent))
-        {
-            return self.not_allowed(parent, Some(Record::NoRoutes));
-        }
+    /// The refusal of work that a reached budget holds, whatever it costs, or `None` where no budget is
+    /// reached. `tier` is the one that the rules gave it: without one no record says that the budget
+    /// refused it.
+    fn reached(&self, tier: Option<Tier>) -> Option<Outcome> {
+        let mut standing = self.holding.standing.iter();
+        let bound = Bound {
+            standing: *standing.find(|one| one.reached())?,
+            pin: None,
+            cure: Cure::Cap,
+        };
+        Some(self.refuses(&bound, tier, &[]))
+    }
+
+    /// What holds work that no router places, for the same reasons and in the same order as work that
+    /// one does: a reached budget, then the lists and the seals of the accounts. `None` where neither
+    /// does.
+    fn held(&self, parent: Option<&AccountRef>, tier: Option<Tier>) -> Option<Outcome> {
+        self.reached(tier).or_else(|| {
+            let known = self.known;
+            let parent = parent.filter(|one| known.limits.rules_out(Some(one)))?;
+            let record = known.router.is_none().then_some(Record::NoRoutes);
+            Some(self.not_allowed(parent, record))
+        })
+    }
+
+    /// The outcome of a worker of whose project nobody knows the routes, where nothing else holds it.
+    fn no_routes(&self) -> Outcome {
         let text = "The router places this worker nowhere, so it starts as it was asked for: a file of routes that its project is placed by does not read.";
         self.goes_on(text.to_owned(), Some(Record::NoRoutes), None, None)
     }
