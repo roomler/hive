@@ -481,6 +481,12 @@ fn of_the_database(name: &str) -> bool {
     rest.is_empty() || name == sqlite::LOCK || before(rest)
 }
 
+/// Whether a name of the store is that of a copy before a migration, or of a file beside one.
+fn is_a_copy(name: &str) -> bool {
+    name.strip_prefix(sqlite::FILE)
+        .is_some_and(|rest| rest.starts_with(".before-"))
+}
+
 /// `name` without the ending of a file beside its place.
 fn unmoved(name: &str) -> &str {
     name.strip_suffix(".new").unwrap_or(name)
@@ -574,7 +580,8 @@ fn is_empty_file(path: &Path) -> bool {
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Unproven {
     /// Files that Hive would write over, and that undo would take for its own. Setup refuses a
-    /// folder that holds one. Empty folders and an empty lock are nothing to lose.
+    /// folder that holds one. Empty folders, an empty lock and a database that holds nothing are
+    /// nothing to lose.
     pub strangers: Vec<PathBuf>,
     /// What an earlier Hive left ([`told`]). Setup goes on in the folder, and the daemon takes the
     /// inputs that wait there.
@@ -815,6 +822,8 @@ struct Walk<'a> {
     /// alone says so of the database.
     database: bool,
     by_journal: bool,
+    /// Whether the database holds nothing yet, so that it and its journals are nothing to lose.
+    blank: bool,
     ids: bool,
     taken: Taken,
     /// What stands under a name of the list, but for the folders that the list goes into, empty
@@ -834,13 +843,16 @@ impl<'a> Walk<'a> {
 
     fn over(home: &'a Path, root: PathBuf, program: &'a Path, removes: Option<Before<'a>>) -> Self {
         let database = root.join(sqlite::FILE);
+        let blank = guard::holds_nothing(&database);
         let mut walk = Self {
             home,
-            // A database that is gone, or that never got a byte, disowns nothing.
+            // A database that is gone, or in which nothing was ever written, disowns nothing.
             database: fs::symlink_metadata(&database).is_err()
                 || is_empty_file(&database)
+                || blank
                 || guard::is_of_hive(&database),
             by_journal: guard::by_journal(&database),
+            blank,
             ids: holds_ids(&root),
             root,
             program: program.strip_prefix(home).ok(),
@@ -937,6 +949,10 @@ impl<'a> Walk<'a> {
             // A link there goes, as one in the place of any folder of Hive's.
             Some(What::AnyFolder(_)) => !kind.is_symlink(),
             Some(What::Lock) => is_empty_file(&path) || is_empty_folder(&path),
+            Some(What::Database | What::Journal) if self.blank && kind.is_file() => true,
+            Some(What::OfDatabase) if self.blank && kind.is_file() => {
+                !compared(at.as_os_str()).is_some_and(|name| is_a_copy(&name))
+            }
             Some(_) => is_empty_folder(&path),
             None => true,
         };

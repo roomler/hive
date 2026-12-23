@@ -22,11 +22,15 @@
 //! and say why: nothing then shows that no newer Hive wrote it, and an older binary put in its
 //! place could not be taken back.
 //!
+//! A database that holds nothing passes as well ([`holds_nothing`]). A first start makes the file,
+//! and writes the id of Hive with the tables in one transaction after it, so a kill between the two
+//! leaves a database without an id, a version or a table, and the store makes its tables in it.
+//!
 //! The daemon refuses such a file as well, at its opening (block B08). This guard is what keeps
 //! the newer binary in place, so that the person still has the Hive that reads their database.
 
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read as _};
+use std::io::{BufReader, ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 
 use hive_store::sqlite::FILE;
@@ -45,6 +49,13 @@ const APPLICATION: usize = 68;
 
 /// The ending of the journal of write-ahead beside a database.
 const JOURNAL: &str = "-wal";
+
+/// The ending of the journal of a rollback, which SQLite keeps until a database is one of write-ahead.
+const ROLLBACK: &str = "-journal";
+
+/// The first bytes of the journal of a rollback. The size of the database before the change, in
+/// pages, stands at byte 16.
+const ROLLBACK_MARK: &[u8] = &[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
 
 /// What the guard found.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -65,6 +76,7 @@ pub fn judge(home: &Path) -> Guarded {
     let found = match fs::symlink_metadata(&file) {
         Err(error) if error.kind() == ErrorKind::NotFound => return Guarded::Pass,
         Err(error) => Err(format!("it cannot be looked at: {error}")),
+        Ok(_) if holds_nothing(&file) => return Guarded::Pass,
         // A link is read through the store's check, as the check reads it: SQLite on Linux and
         // macOS keeps the journal beside the file that the link leads to, where the guard does
         // not look.
@@ -129,11 +141,59 @@ pub fn by_journal(file: &Path) -> bool {
         && is_of_hive(file)
 }
 
+/// Whether `file` is a database in which nothing was ever committed: a file of no bytes, or of one
+/// page that has the mark of SQLite, no application id, no user version and no entry in the list of
+/// the tables, while no journal beside it holds a change that SQLite would bring back. A link, and
+/// what does not read, may hold something.
+pub fn holds_nothing(file: &Path) -> bool {
+    let page = match fs::symlink_metadata(file) {
+        Ok(found) if found.is_file() && found.len() == 0 => true,
+        Ok(found) if found.is_file() && found.len() <= 65536 => {
+            fs::read(file).is_ok_and(|page| is_empty_page(&page))
+        }
+        _ => false,
+    };
+    page && in_frames(&journal_of(file), |frame| frame[4..8] != [0; 4])
+        .map_or_else(|error| error.kind() == ErrorKind::NotFound, |found| !found)
+        && rolls_nothing_back(&beside(file, ROLLBACK))
+}
+
+/// Whether `page` is the whole of a database without a table.
+fn is_empty_page(page: &[u8]) -> bool {
+    // The header of 100 bytes, and the kind of the page, a leaf of a table, with its count of cells.
+    if page.len() < 512 || !page.starts_with(MARK) {
+        return false;
+    }
+    let size = match u16::from_be_bytes([page[16], page[17]]) {
+        1 => 65536,
+        size => usize::from(size),
+    };
+    page.len() == size
+        && page[USER_VERSION..USER_VERSION + 4] == [0; 4]
+        && application(page) == Some(0)
+        && page[100] == 13
+        && page[103..105] == [0; 2]
+}
+
+/// Whether the journal of a rollback holds no page of the database before the change: it is missing,
+/// has no whole header or not the mark that a synced one has, or the database had no page then.
+fn rolls_nothing_back(journal: &Path) -> bool {
+    let mut header = [0_u8; 20];
+    match File::open(journal).and_then(|mut journal| journal.read_exact(&mut header)) {
+        Ok(()) => !header.starts_with(ROLLBACK_MARK) || header[16..20] == [0; 4],
+        Err(error) => matches!(error.kind(), ErrorKind::NotFound | ErrorKind::UnexpectedEof),
+    }
+}
+
 /// The journal of write-ahead beside `file`.
 fn journal_of(file: &Path) -> PathBuf {
-    let mut journal = file.as_os_str().to_owned();
-    journal.push(JOURNAL);
-    PathBuf::from(journal)
+    beside(file, JOURNAL)
+}
+
+fn beside(file: &Path, ending: &str) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(ending);
+    PathBuf::from(name)
 }
 
 /// Whether `journal` is one of write-ahead that holds the first page of a database of Hive.
@@ -147,26 +207,44 @@ fn application(page: &[u8]) -> Option<i32> {
     Some(i32::from_be_bytes(id.try_into().ok()?))
 }
 
-/// Whether a journal holds a first page with the application id of Hive. The journal
-/// begins with a header of 32 bytes, with the size of a page at byte 8, and holds one frame after
-/// the other: 24 bytes, with the number of the page first, and the page.
+/// Whether a journal holds a first page with the application id of Hive.
 fn in_journal(journal: &Path) -> std::io::Result<bool> {
-    let mut journal = File::open(journal)?;
+    in_frames(journal, |frame| {
+        frame.starts_with(&[0, 0, 0, 1])
+            && application(&frame[24..]) == Some(schema::APPLICATION_ID)
+    })
+}
+
+/// Whether `one` holds for a whole frame of a journal of write-ahead. The journal begins with a
+/// header of 32 bytes, with the size of a page at byte 8, and holds one frame after the other: 24
+/// bytes, with the number of the page first, then the size of the database in pages where the frame
+/// ends a commit and else 0, and the page. A journal whose header states no size of a page is an
+/// error, as one that does not read.
+fn in_frames(journal: &Path, one: impl Fn(&[u8]) -> bool) -> std::io::Result<bool> {
+    let mut journal = BufReader::new(File::open(journal)?);
     let mut header = [0_u8; 32];
-    journal.read_exact(&mut header)?;
-    let size = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
-    if !(512..=65536).contains(&size) || !size.is_power_of_two() {
+    if !whole(&mut journal, &mut header)? {
         return Ok(false);
     }
+    let size = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+    if !(512..=65536).contains(&size) || !size.is_power_of_two() {
+        return Err(ErrorKind::InvalidData.into());
+    }
     let mut frame = vec![0_u8; 24 + size as usize];
-    loop {
-        // The end of the journal is an error, which says that no such page came.
-        journal.read_exact(&mut frame)?;
-        if frame.starts_with(&[0, 0, 0, 1])
-            && application(&frame[24..]) == Some(schema::APPLICATION_ID)
-        {
+    while whole(&mut journal, &mut frame)? {
+        if one(&frame) {
             return Ok(true);
         }
+    }
+    Ok(false)
+}
+
+/// Fills `bytes` from `file`, or says that it ends before.
+fn whole(file: &mut impl std::io::Read, bytes: &mut [u8]) -> std::io::Result<bool> {
+    match file.read_exact(bytes) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -200,6 +278,102 @@ fn from_header(file: &Path) -> Result<u32, String> {
     let version = i32::from_be_bytes(version);
     u32::try_from(version)
         .map_err(|_| format!("its header states the version {version}, which no Hive writes"))
+}
+
+/// What a first start of a daemon has of its store in the home at each moment between the making of
+/// the file and the commit that writes the id, and right after that commit, for the tests.
+#[cfg(test)]
+pub mod moments {
+    use std::fs;
+    use std::path::Path;
+    use std::sync::OnceLock;
+
+    use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
+    use hive_core::time::Timestamp;
+    use hive_store::sqlite::local::Roots;
+    use hive_store::sqlite::moving::Pause;
+    use hive_store::sqlite::{FILE, LOCK, SqliteStore};
+    use hive_testkit::runner::home::Home;
+
+    use super::{JOURNAL, ROLLBACK, ROLLBACK_MARK, beside, journal_of};
+
+    /// The database of a store that never came to a checkpoint, and its journal of write-ahead.
+    pub fn never_closed() -> &'static (Vec<u8>, Vec<u8>) {
+        static MADE: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+        MADE.get_or_init(|| {
+            let home = Home::new("setup-guard-moments").expect("a folder of the test");
+            let made = draw(&SimulatedClock::new(Timestamp::MIN), &SeededEntropy::new(6))
+                .expect("a seeded source never fails");
+            let store = SqliteStore::open(home.folder(), made, &Roots::default(), Pause::none())
+                .unwrap_or_else(|error| panic!("the store opens: {error}"))
+                .store;
+            let file = home.folder().join(FILE);
+            let read = |file: &Path| fs::read(file).expect("it reads");
+            let both = (read(&file), read(&journal_of(&file)));
+            store.close().expect("the store closes");
+            both
+        })
+    }
+
+    /// Where the frame that ends the first commit ends in the journal of [`never_closed`].
+    pub fn first_commit() -> usize {
+        let (page, journal) = never_closed();
+        let frame = 24 + page.len();
+        let ends = |at: &usize| journal[at + 4..at + 8] != [0; 4];
+        let at = (32..journal.len() - frame + 1).step_by(frame).find(ends);
+        at.expect("a commit") + frame
+    }
+
+    /// The journal of a rollback of a database that had `pages` before the change.
+    pub fn rollback(pages: u32) -> Vec<u8> {
+        let mut journal = ROLLBACK_MARK.to_vec();
+        journal.extend([0; 8]);
+        journal.extend(pages.to_be_bytes());
+        journal.extend([0, 0, 2, 0, 0, 0, 16, 0]);
+        journal.resize(512, 0);
+        journal
+    }
+
+    /// The files at each moment, by name. At the last alone the id is committed.
+    pub fn all() -> Vec<Vec<(String, Vec<u8>)>> {
+        let (page, journal) = never_closed();
+        let commit = first_commit();
+        let frame = 24 + page.len();
+        let of = |database: &[u8], beside: &[(&str, &[u8])]| {
+            let mut files = vec![
+                (LOCK.to_owned(), Vec::new()),
+                (FILE.to_owned(), database.to_vec()),
+            ];
+            files.extend(
+                beside
+                    .iter()
+                    .map(|(end, bytes)| (format!("{FILE}{end}"), bytes.to_vec())),
+            );
+            files
+        };
+        let mut all = vec![
+            of(b"", &[]),
+            of(b"", &[(ROLLBACK, b"")]),
+            of(b"", &[(ROLLBACK, &rollback(0))]),
+            of(page, &[(ROLLBACK, &rollback(0))]),
+            of(page, &[]),
+        ];
+        let index = [0; 32768];
+        for end in [0, 32, 32 + 30, 32 + frame, commit / 2, commit - 1, commit] {
+            all.push(of(page, &[(JOURNAL, &journal[..end]), ("-shm", &index)]));
+        }
+        all
+    }
+
+    /// Puts the files of a moment into `home`, and takes away those of another.
+    pub fn put(home: &Path, moment: &[(String, Vec<u8>)]) {
+        for ending in [JOURNAL, ROLLBACK, "-shm"] {
+            let _ = fs::remove_file(beside(&home.join(FILE), ending));
+        }
+        for (name, bytes) in moment {
+            fs::write(home.join(name), bytes).expect("a file of the store");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -365,6 +539,92 @@ mod tests {
         );
     }
 
+    /// Between the making of the file and the commit of the id, a database holds nothing: setup goes on,
+    /// and the store makes its tables in it.
+    #[test]
+    fn a_database_that_a_killed_first_start_left_is_gone_on_with_from_every_moment() {
+        let all = moments::all();
+        for (at, moment) in all.iter().enumerate() {
+            let home = Home::new("setup-guard-killed").expect("a folder of the test");
+            let file = home.folder().join(FILE);
+            moments::put(home.folder(), moment);
+            assert_eq!(holds_nothing(&file), at + 1 < all.len(), "moment {at}");
+            assert_eq!(judge(home.folder()), Guarded::Pass, "moment {at}");
+            store_in(home.folder());
+            assert!(is_of_hive(&file) && !holds_nothing(&file), "moment {at}");
+        }
+        // Wherever the journal is cut before the commit is whole.
+        let home = Home::new("setup-guard-cut").expect("a folder of the test");
+        let file = home.folder().join(FILE);
+        let (page, journal) = moments::never_closed();
+        fs::write(&file, page).expect("the first page");
+        for end in (0..moments::first_commit()).step_by(1021) {
+            fs::write(journal_of(&file), &journal[..end]).expect("a journal that is cut");
+            assert!(holds_nothing(&file), "cut at {end}");
+        }
+    }
+
+    /// What may hold something of a person: another id, a version, a table, a second page, a commit in
+    /// the journal, a page that a rollback brings back, and what does not read as a database.
+    #[test]
+    fn a_database_that_may_hold_something_is_not_taken_for_one_that_holds_nothing() {
+        let home = Home::new("setup-guard-something").expect("a folder of the test");
+        let file = home.folder().join(FILE);
+        let (page, journal) = moments::never_closed();
+        let with = |at: usize, byte: u8| {
+            let mut page = page.clone();
+            page[at] = byte;
+            page
+        };
+        let twice = [&page[..], &page[..]].concat();
+        for (why, bytes) in [
+            ("another id", with(APPLICATION + 3, 1)),
+            ("a version", with(USER_VERSION + 3, 1)),
+            ("a table", with(104, 1)),
+            ("many tables", with(100, 5)),
+            ("no mark", with(0, b'x')),
+            ("a second page", twice),
+            ("half a page", page[..page.len() / 2].to_vec()),
+            ("a text", b"a text".to_vec()),
+        ] {
+            fs::write(&file, bytes).expect("a database");
+            assert!(!holds_nothing(&file), "{why}");
+        }
+        fs::write(&file, page).expect("a database");
+        assert!(holds_nothing(&file));
+        // The journal of another program, whose first page has no id.
+        let mut theirs = journal[..moments::first_commit()].to_vec();
+        theirs[32 + 24 + APPLICATION..][..4].copy_from_slice(&[0; 4]);
+        for (why, ending, bytes) in [
+            ("a commit", JOURNAL, theirs),
+            (
+                "a journal that states no size of a page",
+                JOURNAL,
+                vec![0; 64],
+            ),
+            ("a page to bring back", ROLLBACK, moments::rollback(1)),
+        ] {
+            for database in [&page[..], b""] {
+                fs::write(&file, database).expect("a database");
+                fs::write(beside(&file, ending), &bytes).expect("a journal");
+                assert!(!holds_nothing(&file), "{why}");
+            }
+            fs::remove_file(beside(&file, ending)).expect("the journal goes");
+        }
+        fs::remove_file(&file).expect("the file goes");
+        assert!(!holds_nothing(&file), "no file");
+        fs::create_dir(&file).expect("a folder");
+        assert!(!holds_nothing(&file), "a folder");
+        #[cfg(unix)]
+        {
+            let there = home.folder().join("theirs");
+            fs::write(&there, page).expect("a database");
+            fs::remove_dir(&file).expect("the folder goes");
+            std::os::unix::fs::symlink(&there, &file).expect("a link");
+            assert!(!holds_nothing(&file), "a link");
+        }
+    }
+
     /// Makes in `folder` a store whose journal holds a newer version than its header: the file
     /// and the journal of a store that is held open, copied as the daemon leaves them, with
     /// `newer` written into the last image of the first page in the journal and the frames sealed
@@ -377,11 +637,6 @@ mod tests {
             .expect("a seeded source never fails");
         let opened = SqliteStore::open(&live, made, &Roots::default(), Pause::none())
             .unwrap_or_else(|error| panic!("the store opens: {error}"));
-        let beside = |file: &Path, ending: &str| {
-            let mut name = file.as_os_str().to_owned();
-            name.push(ending);
-            PathBuf::from(name)
-        };
         let file = folder.join(FILE);
         fs::copy(live.join(FILE), &file).expect("the file is copied");
         fs::copy(beside(&live.join(FILE), JOURNAL), beside(&file, JOURNAL))

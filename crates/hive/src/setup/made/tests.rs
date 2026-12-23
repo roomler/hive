@@ -1,11 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
-use hive_core::time::Timestamp;
-use hive_store::sqlite::SqliteStore;
-use hive_store::sqlite::local::Roots;
-use hive_store::sqlite::moving::Pause;
 use hive_store::sqlite::schema::APPLICATION_ID;
 use hive_testkit::runner::home::Home;
 
@@ -233,17 +228,10 @@ fn strangers(home: &Path) -> Vec<PathBuf> {
 }
 
 /// Puts a store that was never closed into the home: its journal alone says that it is Hive's.
-fn never_closed(test: &Home, home: &Path) {
-    let open = test.folder().join("open");
-    let made = draw(&SimulatedClock::new(Timestamp::MIN), &SeededEntropy::new(6))
-        .expect("a seeded source never fails");
-    let store = SqliteStore::open(&open, made, &Roots::default(), Pause::none())
-        .expect("the store opens")
-        .store;
-    for name in ["hive.db", "hive.db-wal"] {
-        fs::copy(open.join(name), home.join(name)).expect("it is copied as it stands");
-    }
-    store.close().expect("the store closes");
+fn never_closed(home: &Path) {
+    let (database, journal) = guard::moments::never_closed();
+    fs::write(home.join("hive.db"), database).expect("the database");
+    fs::write(home.join("hive.db-wal"), journal).expect("its journal");
 }
 
 /// The files of `paths` in `home`, each with what Hive writes there or with a text of its own.
@@ -771,15 +759,47 @@ fn a_database_and_ids_that_are_not_hives_stay_and_make_no_home() {
     assert!(!home.exists());
     fs::create_dir(&home).expect("the folder again");
     fs::write(home.join("hive.db"), "").expect("a database without a byte");
-    assert!(!holds_hive(&home));
+    assert!(!guard::is_of_hive(&home.join("hive.db")));
+    assert!(holds_hive(&home), "as an empty folder");
+}
+
+/// The database of a first start that was killed before the id of Hive stood in it is nothing to lose:
+/// undo takes it, with the ids or alone, and setup goes on over it. What a person put beside it stays.
+#[test]
+fn a_database_in_which_nothing_was_written_yet_goes() {
+    for (at, moment) in guard::moments::all().iter().enumerate() {
+        for made in [
+            &["ids.json", "daemon.lock", "letter.txt"][..],
+            &["letter.txt"],
+            &[],
+        ] {
+            let (_test, home) = home_of("setup-made-blank", made);
+            guard::moments::put(&home, moment);
+            assert_eq!(
+                unproven(&home),
+                Unproven::default(),
+                "moment {at}, {made:?}"
+            );
+            take(&home, elsewhere()).expect("nothing holds it up");
+            let stays = made.contains(&"letter.txt");
+            assert_eq!(home.exists(), stays, "moment {at}, {made:?}");
+            if stays {
+                assert_eq!(files_in(&home), ["letter.txt"], "moment {at}, {made:?}");
+            }
+        }
+    }
+    // A copy before a migration holds what a database held.
+    let (_test, home) = home_of("setup-made-blank-copy", &["hive.db.before-7-1893"]);
+    guard::moments::put(&home, &guard::moments::all()[4]);
+    assert_eq!(below(&strangers(&home)), ["hive.db.before-7-1893"]);
 }
 
 /// A store that was never closed, as one whose daemon was killed, says in its journal alone that it
 /// is Hive's.
 #[test]
 fn a_store_that_was_never_closed_is_hives_by_its_journal() {
-    let (test, home) = home_of("setup-made-journal", &[]);
-    never_closed(&test, &home);
+    let (_test, home) = home_of("setup-made-journal", &[]);
+    never_closed(&home);
     let database = fs::read(home.join("hive.db")).expect("it reads");
     assert_eq!(database[68..72], [0; 4], "the header holds no id yet");
     assert!(holds_hive(&home));
@@ -1114,6 +1134,53 @@ fn a_link_is_told_by_no_bytes() {
     link_to_folder(&logs, &home.join("logs"));
     assert_eq!(below(&strangers(&home)), ["logs"]);
     assert!(!holds_hive(&home));
+
+    // Also in the place of a folder of any name.
+    let (test, home) = home_of("setup-made-any-link", &[]);
+    let theirs = test.folder().join("theirs");
+    fill(&theirs, &["letter.txt"]);
+    fs::create_dir_all(home.join("vault/files")).expect("a folder of Hive's");
+    assert!(holds_hive(&home));
+    link_to_folder(&theirs, &home.join("vault/files/client"));
+    assert_eq!(below(&strangers(&home)), ["vault/files/client"]);
+    assert!(!holds_hive(&home));
+}
+
+/// A folder of the list that does not read may hold anything, so it makes no home of Hive.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_does_not_read_makes_no_home() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_test, home) = home_of("setup-made-unread", &["logs/daemon.log"]);
+    let may = |mode| {
+        fs::set_permissions(home.join("logs"), fs::Permissions::from_mode(mode))
+            .expect("the rights are set");
+    };
+    assert!(holds_hive(&home));
+    may(0o000);
+    // The rights hold back no root.
+    let reads = fs::read_dir(home.join("logs")).is_ok();
+    let holds = holds_hive(&home);
+    may(0o755);
+    assert_eq!(holds, reads);
+}
+
+/// A line with the signs of a stamp that is none is a person's.
+#[test]
+fn a_stamp_that_does_not_read_is_none() {
+    let stamp = "1893456000000.0123456789abcdef0123456789abcdef";
+    assert!(Stamp::parse(stamp).is_ok());
+    assert!(told::stamps(format!("{stamp}\n{stamp} 12\n").as_bytes()));
+    for theirs in ["abc\n", "abc 12\n", "1893456000000\n", "abc 12"] {
+        assert!(!told::stamps(theirs.as_bytes()), "{theirs:?}");
+    }
+}
+
+/// The hash of a reading has 64 digits at the most.
+#[test]
+fn a_text_that_is_longer_than_a_hash_is_none() {
+    assert!(told::hash("a".repeat(64).as_bytes()));
+    assert!(!told::hash("a".repeat(65).as_bytes()));
 }
 
 /// The rule over all of it: wherever a removal ends, before any one of its entries, the next setup is
@@ -1140,10 +1207,10 @@ fn wherever_a_removal_ends_the_next_setup_and_the_next_undo_go_through() {
         ("told", told, false),
     ] {
         for theirs in [&[][..], THEIRS] {
-            let (test, home) = home_of(&format!("setup-made-ends-{word}"), &made);
+            let (_test, home) = home_of(&format!("setup-made-ends-{word}"), &made);
             letters(&home, theirs);
             if by_journal {
-                never_closed(&test, &home);
+                never_closed(&home);
             }
             let stays = look(&home, elsewhere()).stays;
             let ends = Cell::new(0);
@@ -1179,8 +1246,8 @@ fn a_database_that_does_not_go_keeps_what_says_whose_it_is() {
         &["ids.json", "logs/daemon.log", "setup/install.json"][..],
         &[],
     ] {
-        let (test, home) = home_of("setup-made-held-database", made);
-        never_closed(&test, &home);
+        let (_test, home) = home_of("setup-made-held-database", made);
+        never_closed(&home);
         let error = take_with(&home, elsewhere(), &|path| {
             if path.ends_with("hive.db") {
                 return Err(io::Error::other("another program holds it"));
