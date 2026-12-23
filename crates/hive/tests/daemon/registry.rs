@@ -38,6 +38,7 @@ use hive_core::place::{Folder, Spelling};
 use hive_core::plan::DefinitionVersion;
 use hive_core::time::Timestamp;
 use hive_registry::version::{SCAN_EVERY_MS, version_of};
+use hive_rules::list::Origin;
 use hive_store::contract::Writer as _;
 use hive_store::ingest::places::{Disk, Resolve as _};
 use hive_store::sqlite::SqliteStore;
@@ -924,8 +925,16 @@ fn a_rule(name: &str) -> String {
     )
 }
 
+/// Whether a rule of the name `rule` that comes `from` there is one that the tests here weigh: a rule
+/// of the file, the one that holds what a refused file would decide, and the one that keeps the
+/// answers the person's. The list may hold more that are built into Hive.
+fn weighed(rule: &str, from: &Origin) -> bool {
+    let built_in = [hive::rules::start::HELD, hive_rules::guard::answers::NAME];
+    *from == Origin::File || built_in.contains(&rule)
+}
+
 impl Serving {
-    /// The names of the rules of the list in force, in their order.
+    /// The names of the rules of the list in force, in their order ([`weighed`]).
     fn in_force(&self) -> Vec<String> {
         let rules = self
             .hub
@@ -935,16 +944,19 @@ impl Serving {
             .expect("the daemon keeps the rules of its home");
         let list = rules.asker().in_force();
         list.rules()
+            .filter(|(rule, from)| weighed(rule.name().as_str(), from))
             .map(|(rule, _)| rule.name().as_str().to_owned())
             .collect()
     }
 
-    /// The names of the rules of the table that the home holds for the shim, in their order.
+    /// The names of the rules of the table that the home holds for the shim, in their order
+    /// ([`weighed`]).
     fn published(&self) -> Vec<String> {
         hive::rules::table::read(self.home.folder())
             .expect("the daemon published the table of its rules")
             .rules
             .iter()
+            .filter(|row| weighed(row.name.as_str(), &row.from))
             .map(|row| row.name.as_str().to_owned())
             .collect()
     }
