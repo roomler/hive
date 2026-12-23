@@ -5,6 +5,9 @@
 //! [cache_guard]
 //! large = 150000
 //!
+//! [router]
+//! level = "advise"
+//!
 //! [[rule]]
 //! name = "no-force-push"
 //! at = ["tool.before_call"]
@@ -23,9 +26,12 @@
 //! ```
 //!
 //! `[cache_guard]` switches the cache guard on, with the tokens of context from which a session is
-//! large. Each `[[rule]]` is a rule of the list, asked in the order of the file after the rules of
-//! the sanitizer and those built into Hive. The daemon and `hive rules` make the list of the
-//! definition (`crates/hive/src/rules/`), and the list says a refusal with the name of the rule.
+//! large. `[router]` says what the router does at a placement: `shadow` records it and changes
+//! nothing, which is so without the table too, `advise` shows it to the coordinator, and `enforce`
+//! applies it (`docs/concepts/router.md`). Each `[[rule]]` is a rule of the list, asked in the
+//! order of the file after the rules of the sanitizer and those built into Hive. The daemon and
+//! `hive rules` make the list of the definition (`crates/hive/src/rules/`), and the list says a
+//! refusal with the name of the rule.
 //!
 //! # Rules of one file
 //!
@@ -35,7 +41,8 @@
 //!   `[cache_guard]` stands, the name of the guard, [`GUARD_NAME`], is taken too, and the name of
 //!   the rule that keeps the answers to the inbox with the person, [`ANSWERS_NAME`], is taken in
 //!   every file, since the daemon switches that rule on and no line of the file does:
-//!   `duplicate_name` at the rule that has it.
+//!   `duplicate_name` at the rule that has it. So is the name of the router's rule,
+//!   [`ROUTER_NAME`], where `[router]` stands.
 //! - `at` names one point at least, and each point is one of [`POINTS`]: `wrong_value` at the
 //!   point otherwise, with the points listed.
 //! - `do` is `allow`, `deny` with a `reason`, `hold` with a `reason`, `add_context` with a `text`,
@@ -63,12 +70,19 @@
 //! template on a point that may not run it, `reports = true` beside `unreachable = "closed"`, a
 //! name given twice or that of a rule built into Hive, and a limit too large for a time.
 
+use std::borrow::Cow;
+use std::fmt;
+use std::marker::PhantomData;
+
+use hive_core::event::placement::Level;
 use hive_core::event::template::Point;
 use hive_core::event::tool::ToolClass;
 use hive_core::name::{HarnessName, RuleName, TemplateName};
 use hive_core::time::Duration;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use schemars::{JsonSchema, Schema, SchemaGenerator};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::file::Scope;
 use crate::format::Format;
@@ -93,6 +107,10 @@ pub const GUARD_NAME: &str = "cache-guard";
 /// The name of the rule built into Hive that keeps the answers to the items of the inbox with the
 /// person. A copy of the rules' `guard::answers::NAME`.
 pub const ANSWERS_NAME: &str = "answers-are-the-persons";
+
+/// The name of the router's rule among the rules of the list. A copy of the one of `hive`,
+/// `enforce::NAME`.
+pub const ROUTER_NAME: &str = "router";
 
 /// How long a point waits for its answer, as the rules' `Wait` says it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -194,6 +212,14 @@ impl Kind for RulesKind {
                         "each rule has a name of its own, and the rule built into Hive that keeps the answers to the inbox with the person has `{ANSWERS_NAME}`"
                     ),
                 ));
+            } else if fields.router.is_some() && entry.name.as_str() == ROUTER_NAME {
+                problems.push(file.problem(
+                    &Places::key(&at, "name"),
+                    Code::DuplicateName,
+                    format!(
+                        "each rule has a name of its own, and the router's, whose level `[router]` says, has `{ROUTER_NAME}`"
+                    ),
+                ));
             }
             if let Some(rule) = rule_of(entry, &at, file, &mut problems) {
                 rules.push(rule);
@@ -201,7 +227,8 @@ impl Kind for RulesKind {
         }
         if problems.is_empty() {
             Ok(RulesDefinition {
-                cache_guard: fields.cache_guard,
+                cache_guard: fields.cache_guard.map(|Table(guard)| guard),
+                router: fields.router.map(|Table(router)| router),
                 rules,
             })
         } else {
@@ -215,10 +242,57 @@ impl Kind for RulesKind {
 #[serde(deny_unknown_fields)]
 pub struct RulesFile {
     /// The settings of the cache guard, which is on where the table stands.
-    pub cache_guard: Option<CacheGuardEntry>,
+    pub cache_guard: Option<Table<CacheGuardEntry>>,
+    /// What the router does at a placement, which it only records where no table stands.
+    pub router: Option<Table<RouterEntry>>,
     /// The rules, in the order in which the list asks them.
     #[serde(default, rename = "rule")]
     pub rules: Vec<RuleEntry>,
+}
+
+/// A table of the file, written as a table alone. A struct of `serde` reads from a list as well, its
+/// keys in their order, which the schema refuses and nobody means.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[serde(transparent)]
+pub struct Table<T>(pub T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Table<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Keys<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Keys<T> {
+            type Value = T;
+
+            fn expecting(&self, to: &mut fmt::Formatter<'_>) -> fmt::Result {
+                to.write_str("a table")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, keys: A) -> Result<T, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(keys))
+            }
+        }
+
+        deserializer.deserialize_map(Keys(PhantomData)).map(Self)
+    }
+}
+
+/// The schema of what the table holds, which takes a table alone.
+impl<T: JsonSchema> JsonSchema for Table<T> {
+    fn inline_schema() -> bool {
+        T::inline_schema()
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        T::schema_name()
+    }
+
+    fn schema_id() -> Cow<'static, str> {
+        T::schema_id()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        T::json_schema(generator)
+    }
 }
 
 /// The settings of the cache guard as they are written.
@@ -227,6 +301,14 @@ pub struct RulesFile {
 pub struct CacheGuardEntry {
     /// The tokens of context from which a session is large.
     pub large: u64,
+}
+
+/// What the router does at a placement, as it is written.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RouterEntry {
+    /// `shadow`, `advise` or `enforce`.
+    pub level: Level,
 }
 
 /// One rule as it is written.
@@ -336,6 +418,8 @@ pub enum Typed {
 pub struct RulesDefinition {
     /// The settings of the cache guard, where it is on.
     pub cache_guard: Option<CacheGuardEntry>,
+    /// What the router does at a placement, where the file says it.
+    pub router: Option<RouterEntry>,
     /// The rules, in the order of the file.
     pub rules: Vec<RuleDefinition>,
 }

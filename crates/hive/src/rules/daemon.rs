@@ -51,6 +51,7 @@ use super::making::{Definitions, Profiles, put_in_force};
 use super::order::Handles;
 use super::start::{self, Started};
 use super::table::{self, Table};
+use crate::enforce::{NoSpawns, Spawns};
 
 /// The rules that the daemon keeps (the module doc). The hub takes the file again through it, and
 /// the job of each hook asks through it on the writer's thread, so it is shared, and what changes
@@ -86,7 +87,8 @@ impl Rules {
     /// Makes the list in force at the start of the daemon of `home` from the file as the registry
     /// read it, `read`, with the profiles of Hive's setups that a list may not close a point of,
     /// `profiles`, and says what came of it. `takes_answers` says whether the daemon takes the
-    /// person's answers to the items of the inbox (`Handles::takes_answers`).
+    /// person's answers to the items of the inbox (`Handles::takes_answers`). The router leaves
+    /// every spawn of a worker as it is ([`Rules::start_with`]).
     ///
     /// # Errors
     ///
@@ -97,11 +99,28 @@ impl Rules {
         profiles: Arc<dyn Profiles>,
         takes_answers: bool,
     ) -> io::Result<(Self, Vec<String>)> {
+        Self::start_with(home, read, profiles, takes_answers, Arc::new(NoSpawns))
+    }
+
+    /// The start of [`Rules::start`], where `spawns` says what becomes of a worker that a session is
+    /// about to spawn, as far as the file has the router change one (`Handles::spawns`).
+    ///
+    /// # Errors
+    ///
+    /// Where the thread of the asker does not start.
+    pub fn start_with(
+        home: &Path,
+        read: Result<Definitions, Unread>,
+        profiles: Arc<dyn Profiles>,
+        takes_answers: bool,
+        spawns: Arc<dyn Spawns>,
+    ) -> io::Result<(Self, Vec<String>)> {
         let caches = Arc::new(Caches::default());
         let handles = Handles {
             caches: Arc::clone(&caches) as Arc<dyn CacheClocks>,
             profiles,
             takes_answers,
+            spawns,
         };
         let definitions = read.as_ref().ok().cloned();
         let (asker, started) = start::start(home, SanitizerRules::of_this_build(), read, &handles)?;

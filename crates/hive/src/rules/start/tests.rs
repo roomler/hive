@@ -1,4 +1,5 @@
 use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
+use hive_core::event::placement::Level;
 use hive_core::id::NodeId;
 use hive_core::time::Timestamp;
 use hive_rules::contract::{Can, Go, RuleList as _, Subject, Through};
@@ -49,6 +50,7 @@ fn refused_file() -> Definitions {
     Definitions {
         settings: Settings {
             cache_guard: Some(GuardSettings { large: 100_000 }),
+            ..Settings::default()
         },
         rules: vec![
             deny(
@@ -106,6 +108,39 @@ fn a_start_whose_file_makes_a_list_puts_that_list_in_force() {
         go_at(&asker, Point::ToolAboutToRun),
         Go::Refused { by, .. } if by == name("no-force-push")
     ));
+}
+
+/// A refused file whose router advises or enforces holds each call of a tool at the start, where its
+/// rule would stand, though no other rule of the file is there. At shadow there is no such rule.
+#[test]
+fn a_refused_file_with_the_router_holds_the_calls_of_tools_at_the_start() {
+    for (router, held) in [
+        (None, false),
+        (Some(Level::Shadow), false),
+        (Some(Level::Advise), true),
+        (Some(Level::Enforce), true),
+    ] {
+        let mut definitions = refused_file();
+        definitions.settings = Settings {
+            router,
+            ..Settings::default()
+        };
+        for rule in &mut definitions.rules {
+            rule.at = vec![Point::PermissionRequested];
+        }
+        let home = Home::new("start-refused-router");
+        let read = Ok::<_, String>(definitions);
+        let (asker, started) = start(
+            home.path(),
+            SanitizerRules::of_this_build(),
+            read,
+            &handles(),
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+        assert!(matches!(started, Started::Held { .. }), "{started:?}");
+        let go = go_at(&asker, Point::ToolAboutToRun);
+        assert_eq!(held_by_the_rule(&go), held, "{router:?}: {go:?}");
+    }
 }
 
 #[test]

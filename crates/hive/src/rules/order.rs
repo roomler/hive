@@ -9,15 +9,21 @@
 
 use std::sync::Arc;
 
+use hive_core::event::placement::Level;
 use hive_rules::contract::Rule;
 use hive_rules::guard::answers::AnswersAreThePersons;
 use hive_rules::guard::{CacheClocks, CacheGuard, GuardSettings};
+
+use crate::enforce::{SpawnRule, Spawns};
 
 /// The settings of the rules built into Hive, from the installation's file of rules.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Settings {
     /// The cache guard's, where the file has the table `[cache_guard]`.
     pub cache_guard: Option<GuardSettings>,
+    /// What the router does at a placement, where the file has the table `[router]`. Without it the
+    /// router only records what it would have chosen.
+    pub router: Option<Level>,
 }
 
 /// What the rules built into Hive, and the making of a list, read through the daemon.
@@ -31,6 +37,8 @@ pub struct Handles {
     /// Whether the daemon takes the person's answers to the items of the inbox, which is where
     /// the person switched on the installation's setting steer.
     pub takes_answers: bool,
+    /// What becomes of a worker that a session is about to spawn, from the router's enforcement.
+    pub spawns: Arc<dyn Spawns>,
 }
 
 /// The rules built into Hive, in order: those that are on whatever the file says, then those that
@@ -62,6 +70,11 @@ pub fn by_the_file(settings: &Settings, handles: &Handles) -> Vec<Arc<dyn Rule>>
             guard,
             Arc::clone(&handles.caches),
         )));
+    }
+    // B36
+    if let Some(level @ (Level::Advise | Level::Enforce)) = settings.router {
+        let spawns = Arc::clone(&handles.spawns);
+        rules.push(Arc::new(SpawnRule::new(level, spawns)));
     }
     rules
 }

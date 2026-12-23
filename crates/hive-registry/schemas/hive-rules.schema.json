@@ -15,6 +15,17 @@
         }
       ]
     },
+    "router": {
+      "description": "What the router does at a placement, which it only records where no table stands.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/RouterEntry"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "rule": {
       "description": "The rules, in the order in which the list asks them.",
       "type": "array",
@@ -81,6 +92,44 @@
         "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
       },
       "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "Level": {
+      "description": "The level of control the router decided at (`docs/concepts/router.md`, three levels).\n\nSerialised as `\"shadow\"`, `\"advise\"` or `\"enforce\"`.",
+      "oneOf": [
+        {
+          "description": "Computed for a session Hive observes, to report the difference in cost. Nothing changed.",
+          "type": "string",
+          "const": "shadow"
+        },
+        {
+          "description": "Shown to the person or the coordinator, who applies it.",
+          "type": "string",
+          "const": "advise"
+        },
+        {
+          "description": "Set at the launch of the session.",
+          "type": "string",
+          "const": "enforce"
+        }
+      ]
+    },
+    "RouterEntry": {
+      "description": "What the router does at a placement, as it is written.",
+      "type": "object",
+      "properties": {
+        "level": {
+          "description": "`shadow`, `advise` or `enforce`.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "level"
+      ]
     },
     "RuleEntry": {
       "description": "One rule as it is written.",

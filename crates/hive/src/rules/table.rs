@@ -244,10 +244,18 @@ fn version_of(text: &str) -> String {
 /// or fails to build.
 pub fn said(definitions: &Definitions) -> String {
     let Definitions { settings, rules } = definitions;
-    let Settings { cache_guard } = settings;
+    let Settings {
+        cache_guard,
+        router,
+    } = settings;
     let cache_guard = cache_guard.map(|GuardSettings { large }| json!({ "large": large }));
     let rules: Vec<Value> = rules.iter().map(definition_text).collect();
-    version_of(&json!({ "cache_guard": cache_guard, "rules": rules }).to_string())
+    let mut said = json!({ "cache_guard": cache_guard, "rules": rules });
+    if let Some(level) = router {
+        // Named only where the file says it, so that a file without it keeps its version.
+        said["router"] = json!(level);
+    }
+    version_of(&said.to_string())
 }
 
 /// The canonical text of one definition of the file.

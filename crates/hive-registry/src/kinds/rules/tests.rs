@@ -320,8 +320,45 @@ fn a_rule_does_not_take_the_name_of_the_rule_that_keeps_the_answers() {
 }
 
 #[test]
+fn the_level_of_the_router_reads_and_takes_the_name_of_its_rule() {
+    let rule = "[[rule]]\nname = \"router\"\nat = [\"tool.before_call\"]\ndo = \"allow\"\n";
+    for (text, level) in [
+        ("shadow", Level::Shadow),
+        ("advise", Level::Advise),
+        ("enforce", Level::Enforce),
+    ] {
+        let snapshot = loaded(&format!("[router]\nlevel = \"{text}\"\n"));
+        assert_eq!(snapshot.problems(), &[]);
+        assert_eq!(definition(&snapshot).router, Some(RouterEntry { level }));
+        // Where the table stands the name is taken, at every level.
+        let taken = loaded(&format!("[router]\nlevel = \"{text}\"\n\n{rule}"));
+        assert_eq!(said(&taken), [(5, 1, Code::DuplicateName)], "{text}");
+    }
+    // Without the table the router only records, and the name is free.
+    let free = loaded(rule);
+    assert_eq!(said(&free), []);
+    assert_eq!(definition(&free).router, None);
+}
+
+#[test]
 fn a_key_that_the_file_does_not_know_or_a_value_of_the_wrong_type_loads_no_rule() {
     for (text, why) in [
+        (
+            "[router]\nlevel = \"force\"\n\n[[rule]]\nname = \"yes\"\nat = [\"tool.before_call\"]\ndo = \"allow\"\n",
+            "a level that the router does not have",
+        ),
+        (
+            "router = [\"enforce\"]\n\n[[rule]]\nname = \"yes\"\nat = [\"tool.before_call\"]\ndo = \"allow\"\n",
+            "a list where the table of the router belongs",
+        ),
+        (
+            "cache_guard = [5]\n\n[[rule]]\nname = \"yes\"\nat = [\"tool.before_call\"]\ndo = \"allow\"\n",
+            "a list where the table of the guard belongs",
+        ),
+        (
+            "[router]\n\n[[rule]]\nname = \"yes\"\nat = [\"tool.before_call\"]\ndo = \"allow\"\n",
+            "a table of the router without its level",
+        ),
         (
             "[[rule]]\nname = \"yes\"\nat = [\"tool.before_call\"]\ndo = \"allow\"\nwhy = \"fine\"\n",
             "an unknown key of a rule",
