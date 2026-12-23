@@ -8,7 +8,7 @@
 // The words of the item are words of an agent. The page draws them as the row does: each in its box,
 // and what Hive says of them outside (`../panels/Words.vue`).
 
-import type { InboxItemView, Words } from "../../../api/generated.ts";
+import type { InboxItemView, ItemState, Words } from "../../../api/generated.ts";
 import { plain } from "../model/page.ts";
 import type { OptionRow, Text } from "../model/rows.ts";
 import type { Order } from "./commands.ts";
@@ -128,6 +128,13 @@ export function overOf(item: InboxItemView, read: InboxItemView): string | null 
     default:
       return "This item is in a state that this page does not know, so it takes no answer here.";
   }
+}
+
+/** Whether the row of an item in this state offers the answer and the deferral: one that waits, or that a
+ * rule took, whose answer the person may still overturn. One in a state that this page does not know, or
+ * of which it was told none, offers nothing. */
+export function takesOf(state: ItemState | null | undefined): boolean {
+  return state === "open" || state === "taken";
 }
 
 /** What the daemon says of an item that it does not hold. */
