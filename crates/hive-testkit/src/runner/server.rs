@@ -38,6 +38,14 @@ pub trait Grows: Server {
     /// bound of the server's own. A smaller count releases nothing, and nothing released is taken
     /// back.
     fn release_to(&self, count: u32);
+
+    /// Waits until the server cut off every open stream whose client takes nothing, within a bound
+    /// of the server's own, and says whether it did. A server that cannot tell does not wait and
+    /// says `false`, as this method does where a server has none of its own: the case of the
+    /// cut-off then pauses by the real clock.
+    fn cut_off(&self) -> bool {
+        false
+    }
 }
 
 /// The mock server as the server of a live play.
