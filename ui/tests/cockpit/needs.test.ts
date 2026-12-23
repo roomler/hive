@@ -421,6 +421,40 @@ test("the panel draws the items with their numbers, and a session that no item n
   t.assert.snapshot(html, { serializers: [(value: unknown) => String(value)] });
 });
 
+test("a row says what became of an item that waits no more, is then no alarm and stands in no count", async () => {
+  const { loaded } = await twoWait();
+  loaded.needs = { ...loaded.needs, items: [] };
+  const person = { event: "e", at: later(loaded, -1), by: { kind: "person", person: "p" }, choice: 0 } as const;
+  const rule = { ...person, by: { kind: "rule", rule: "late-yes" } } as const;
+  const costs = { blocked: 3, late_costs: 4_000_000, deadline: later(loaded, 30), way: { kind: "attach" }, aside_until: later(loaded, 20) } as const;
+  const NOT_KNOWN = "in a state that this page does not know";
+  const cases: [string, Partial<InboxItemView>, notes: string[], waits: boolean][] = [
+    ["open", {}, [], true],
+    ["taken", { answer: rule }, ["answered by the rule late-yes, and open to be overturned"], true],
+    ["answered", { ...costs, answer: person }, ["answered"], false],
+    ["answered", { answer: rule }, ["answered"], false],
+    ["expired", costs, ["expired"], false],
+    ["withdrawn", costs, ["withdrawn"], false],
+    ["other", {}, [NOT_KNOWN], true],
+    ["on_hold", { blocked: 3 }, [NOT_KNOWN, "3 blocked"], true],
+  ];
+  const given = defineComponent({ props: { state: null }, setup: (props) => () => h("i", `the part has ${props.state}`) });
+  for (const [state, more, notes, waits] of cases) {
+    loaded.inbox = page(loaded, [item(loaded, 1, { ...more, state }), item(loaded, 2, {})]);
+    const rows = needsOf(loaded, seen(loaded));
+    assert.deepEqual([rows[0]!.state, rows[0]!.notes, rows[0]!.waits], [state, notes, waits], state);
+    const html = await draw(rows, false, [{ name: "actions", panel: "needs", place: "row", component: given }]);
+    assert.ok(html.includes(`Needs you (${waits ? 2 : 1})`), html);
+    const [, first = ""] = html.split("\n<li");
+    assert.equal(first.includes('class="alarm"'), waits, first);
+    assert.equal(first.includes("alarm unseen"), waits, "what to read before an answer is said of an item that takes one");
+    assert.ok(first.includes(`the part has ${state}`), first);
+    assert.ok(notes.every((note) => first.includes(`<span class="note">${note}</span>`)), first);
+  }
+  const { loaded: sessions } = await twoWait();
+  assert.deepEqual(needsOf(sessions, seen(sessions)).map((row) => [row.state, row.waits]), [[null, true], [null, true]], "a session that waits has no state of an item");
+});
+
 test("a panel whose inbox was not read says so, and never that nothing needs the person", async () => {
   const empty = await draw([], true);
   assert.ok(empty.includes(INBOX_UNREAD));

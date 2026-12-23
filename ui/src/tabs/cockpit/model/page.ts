@@ -16,6 +16,7 @@ import type {
   CostSum,
   CostTable,
   InboxItemView,
+  ItemState,
   LimitView,
   NeedsYouKind,
   RunTree,
@@ -210,6 +211,8 @@ function waitingOf(loaded: Loaded, session: SessionView, number: number | null, 
   return {
     id: session.session.id,
     item: null,
+    state: null,
+    waits: true,
     session: session.session.id,
     worker: null,
     number,
@@ -244,13 +247,15 @@ const KINDS: Record<NeedsYouKind["kind"], string> = {
   handle: "handle",
 };
 
-/** An item of the inbox. */
-function itemOf(loaded: Loaded, item: InboxItemView, seen: Seen): NeedRow {
-  const run = item.run ?? null;
-  const agent = item.agent ?? null;
-  const name = run === null || agent === null ? undefined : agentOf(loaded, run, agent)?.agent.name;
-  const cold = item.cold_at == null ? null : (countdown(seen.now, Date.parse(item.cold_at)) ?? "cold");
+/** What became of an item that waits for the person no more, or `null` where it waits or may wait. */
+function overOf(state: ItemState): string | null {
+  return state === "answered" || state === "expired" || state === "withdrawn" ? state : null;
+}
+
+/** Where an item stands that waits: what holds it, what will become of it, and what waiting costs. */
+function standsOf(item: InboxItemView, seen: Seen): string[] {
   const notes: string[] = [];
+  if (item.state !== "open" && item.state !== "taken") notes.push("in a state that this page does not know");
   const aside = item.aside_until == null ? null : Date.parse(item.aside_until);
   if (aside !== null && aside > seen.now) notes.push(`put aside until ${when(aside, seen)}`);
   if (item.state === "taken" && item.answer?.by.kind === "rule") notes.push(`answered by the rule ${item.answer.by.rule}, and open to be overturned`);
@@ -262,14 +267,27 @@ function itemOf(loaded: Loaded, item: InboxItemView, seen: Seen): NeedRow {
     const left = countdown(seen.now, Date.parse(item.deadline));
     notes.push(left === null ? "past its deadline" : `expires in ${left}`);
   }
-  const session = item.session == null ? undefined : sessionOf(loaded, item.session);
   if (item.blocked > 0) notes.push(`${item.blocked} blocked`);
   if (item.late_costs != null) {
     notes.push(`a late answer costs ${item.unpriced ? "at least " : ""}${money({ money: item.late_costs, unpriced: 0 })}`);
   }
+  return notes;
+}
+
+/** An item of the inbox. */
+function itemOf(loaded: Loaded, item: InboxItemView, seen: Seen): NeedRow {
+  const run = item.run ?? null;
+  const agent = item.agent ?? null;
+  const name = run === null || agent === null ? undefined : agentOf(loaded, run, agent)?.agent.name;
+  const cold = item.cold_at == null ? null : (countdown(seen.now, Date.parse(item.cold_at)) ?? "cold");
+  const over = overOf(item.state);
+  const notes = over === null ? standsOf(item, seen) : [over];
+  const session = item.session == null ? undefined : sessionOf(loaded, item.session);
   return {
     id: item.item,
     item: item.item,
+    state: item.state,
+    waits: over === null,
     session: session?.state === "ended" ? null : (item.session ?? null),
     worker: workerOf(loaded, item, session),
     number: item.number,
@@ -282,8 +300,9 @@ function itemOf(loaded: Loaded, item: InboxItemView, seen: Seen): NeedRow {
     coldStart: null,
     notes,
     said: saidOf(item),
-    unseen: unseenOf(item),
-    elsewhere: item.way.kind === "attach",
+    // Both speak of the answer to come, and an item that waits no more takes none.
+    unseen: over === null ? unseenOf(item) : [],
+    elsewhere: over === null && item.way.kind === "attach",
   };
 }
 
