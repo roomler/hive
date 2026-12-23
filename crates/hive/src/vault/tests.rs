@@ -568,6 +568,46 @@ fn a_vault_whose_key_material_another_may_read_reads_no_value() {
     joined.no_value_anywhere(&[("the words", &said)]);
 }
 
+/// A store asks at a terminal alone: what the daemon opens for its sanitizer, and what a harness
+/// starts, never puts a question on the person's desktop.
+#[test]
+fn a_store_may_ask_the_person_at_a_terminal_alone() {
+    use hive_vault::backends::Interaction;
+    let asking = super::asking;
+    assert_eq!(asking(super::By::Person), Some(Interaction::Allowed));
+    assert_eq!(asking(super::By::Helper), Some(Interaction::Refused));
+    assert_eq!(asking(super::By::Matcher), Some(Interaction::Refused));
+    assert_eq!(asking(super::By::Book), None);
+}
+
+/// A store that has to ask before it opens, as a keychain that is locked: it opens for the person at a
+/// terminal, and is refused where nobody may be asked.
+#[test]
+fn a_store_that_would_ask_is_refused_where_nobody_may_be_asked() {
+    use hive_vault::backends::Interaction;
+    let folder = Folder::new("store-that-asks");
+    std::fs::create_dir_all(&folder.0).unwrap();
+    let opened = std::cell::Cell::new(0);
+    let answer = |by| {
+        let store = super::store_of(&folder.0, by, |_, interaction| {
+            opened.set(opened.get() + 1);
+            match interaction {
+                Interaction::Allowed => Ok(Box::new(Store(Arc::default()))),
+                Interaction::Refused => Err(BackendError::Asks),
+            }
+        });
+        store.unwrap().err()
+    };
+    assert_eq!(answer(super::By::Person), None);
+    for by in [super::By::Helper, super::By::Matcher] {
+        assert_eq!(answer(by), Some(BackendError::Asks), "{by:?}");
+    }
+    assert_eq!(opened.get(), 3);
+    // The book is read without a store.
+    assert!(answer(super::By::Book).is_some());
+    assert_eq!(opened.get(), 3);
+}
+
 /// The word of the person that the node has no store is an answer of its own: only after it does a
 /// check take a key that the store kept for lost. A vault that reads no value says no such thing.
 #[test]
@@ -575,8 +615,12 @@ fn a_home_that_names_no_store_says_that_the_node_has_none() {
     let folder = Folder::new("names-no-store");
     std::fs::create_dir_all(&folder.0).unwrap();
     std::fs::write(folder.0.join(super::SETTINGS), "system = \"none\"\n").unwrap();
-    let answer = |by| super::store_of(&folder.0, by).unwrap().err();
-    for by in [super::By::Person, super::By::Helper] {
+    let answer = |by| {
+        super::store_of(&folder.0, by, super::system::open)
+            .unwrap()
+            .err()
+    };
+    for by in [super::By::Person, super::By::Helper, super::By::Matcher] {
         assert_eq!(
             answer(by),
             Some(BackendError::NoStore(super::NAMES_NONE.to_owned())),

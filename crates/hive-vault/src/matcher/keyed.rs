@@ -52,6 +52,10 @@ const BINDING: &[u8] = b"hive-vault place tag";
 /// digest of them is a tag, whose text and place come first.
 const NAMING: &[u8] = b"hive-vault key id";
 
+/// The text that stands before the prints of a matcher handed over in the HMAC that goes with them,
+/// so that it is the HMAC of no form of a value.
+const HANDING: &[u8] = b"hive-vault handed matcher";
+
 // The text, the place and the HMAC fit one block of SHA-256, which holds 55 bytes of a message
 // beside its padding and its length.
 const _: () = assert!(BINDING.len() + 1 + 32 <= BLOCK - 9, "a tag takes one block");
@@ -59,15 +63,17 @@ const _: () = assert!(BINDING.len() + 1 + 32 <= BLOCK - 9, "a tag takes one bloc
 /// The key of the matcher of a vault.
 ///
 /// It holds the two states of HMAC-SHA-256 that the key begins, the inner and the outer, so that an
-/// HMAC hashes its bytes and one block more, and the words of the mix of the anchor drawn from it,
-/// all in one allocation that a move of the key does not copy. Its `Debug` shows nothing of it, and
-/// a drop wipes it.
+/// HMAC hashes its bytes and one block more, the words of the mix of the anchor drawn from it, and
+/// its bytes, which a matcher that is handed to a process of Hive is made of again
+/// ([`super::Matcher::handed`]), all in one allocation that a move of the key does not copy. Its
+/// `Debug` shows nothing of it, and a drop wipes it.
 pub struct MatchKey {
     held: Box<Held>,
 }
 
 /// What a key holds.
 struct Held {
+    bytes: [u8; 32],
     inner: Sha256,
     outer: Sha256,
     mix: [u64; MIX],
@@ -77,12 +83,17 @@ impl MatchKey {
     /// The key of these bytes. The bytes given are wiped; a copy that the caller keeps is the
     /// caller's to wipe.
     pub fn from_bytes(mut bytes: [u8; 32]) -> Self {
+        // Filled where it stands, so that no move leaves a copy of the bytes behind.
         let mut held = Box::new(Held {
+            bytes: [0; 32],
             inner: Sha256::new(),
             outer: Sha256::new(),
             mix: [0; MIX],
         });
-        let Held { inner, outer, mix } = &mut *held;
+        held.bytes.copy_from_slice(&bytes);
+        let Held {
+            inner, outer, mix, ..
+        } = &mut *held;
         pads(&bytes, inner, outer);
         draw(&bytes, mix);
         bytes.zeroize();
@@ -116,6 +127,18 @@ impl MatchKey {
         id
     }
 
+    /// The bytes that the key was made of.
+    pub(super) fn bytes(&self) -> &[u8; 32] {
+        &self.held.bytes
+    }
+
+    /// What goes with the text of the prints of a matcher that is handed over, and holds that it came
+    /// whole: HMAC-SHA-256 of [`HANDING`] and the text under the key.
+    pub(super) fn seal(&self, prints: &[u8]) -> [u8; 32] {
+        let inner = self.held.inner.clone().chain_update(HANDING);
+        finish(inner, self.held.outer.clone(), prints)
+    }
+
     /// HMAC-SHA-256 of `bytes` under the key, all 32 bytes: the caller's to wipe.
     pub(super) fn mac(&self, bytes: &[u8]) -> [u8; 32] {
         finish(self.held.inner.clone(), self.held.outer.clone(), bytes)
@@ -135,20 +158,23 @@ impl MatchKey {
         mix(&self.held.mix, window)
     }
 
-    /// Wipes the key: the words of the mix, and the states of HMAC, which wipe themselves as they
-    /// are dropped. A key wiped is a key of nothing.
+    /// Wipes the key: its bytes, the words of the mix, and the states of HMAC, which wipe
+    /// themselves as they are dropped. A key wiped is a key of nothing.
     pub(super) fn wipe(&mut self) {
+        self.held.bytes.zeroize();
         self.held.mix.zeroize();
         self.held.inner = Sha256::new();
         self.held.outer = Sha256::new();
     }
 
-    /// Whether the key is wiped: its words are zero and its states are those of no key.
+    /// Whether the key is wiped: its bytes and its words are zero, and its states are those of no
+    /// key.
     #[cfg(test)]
     pub(super) fn is_wiped(&self) -> bool {
         let empty: [u8; 32] = Sha256::new().finalize().into();
         let state = |state: &Sha256| -> [u8; 32] { state.clone().finalize().into() };
-        self.held.mix == [0; MIX]
+        self.held.bytes == [0; 32]
+            && self.held.mix == [0; MIX]
             && state(&self.held.inner) == empty
             && state(&self.held.outer) == empty
     }

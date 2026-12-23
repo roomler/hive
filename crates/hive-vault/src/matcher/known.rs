@@ -17,6 +17,7 @@
 
 use hive_core::handle::Handle;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize as _;
 
 use super::forms::Form;
 use super::keyed::MatchKey;
@@ -122,13 +123,25 @@ impl Known {
 
     /// The text of the file.
     pub fn to_text(&self) -> Vec<u8> {
-        let file = File {
+        Self::text_of(self.key, &self.prints)
+    }
+
+    /// The text of the file with `prints`, taken under the key whose id is `key`. What it is made
+    /// of on the way is wiped.
+    pub(super) fn text_of(key: Option<[u8; 16]>, prints: &[Print]) -> Vec<u8> {
+        let mut file = File {
             version: Self::VERSION,
-            key: self.key.map(|key| hex(&key)),
-            prints: self.prints.iter().map(Line::of).collect(),
+            key: key.map(|key| hex(&key)),
+            prints: prints.iter().map(Line::of).collect(),
         };
-        let mut text = serde_json::to_vec_pretty(&file).expect("fingerprints are always JSON");
+        // Room for all of it, so that no growth leaves a copy behind.
+        let room = prints
+            .iter()
+            .map(|print| print.handle.as_str().len() + LINE);
+        let mut text = Vec::with_capacity(LINE + room.sum::<usize>());
+        serde_json::to_writer_pretty(&mut text, &file).expect("fingerprints are always JSON");
         text.push(b'\n');
+        file.prints.iter_mut().for_each(Line::wipe);
         text
     }
 
@@ -166,6 +179,9 @@ struct File {
     prints: Vec<Line>,
 }
 
+/// More bytes than a line of the text takes beside its handle, and than what stands around the lines.
+const LINE: usize = 512;
+
 /// One print in the text: the anchor and the tag in lower-case hexadecimal.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -191,7 +207,21 @@ impl Line {
 
     /// The print of the line, or `None` where it cannot be one: a form shorter than the anchor, an
     /// offset of base64 past 2, or an anchor or a tag that is not as long as it is written.
-    fn print(self) -> Option<Print> {
+    fn print(mut self) -> Option<Print> {
+        let read = self.read();
+        self.wipe();
+        let (anchor, tag) = read?;
+        Some(Print {
+            handle: self.handle,
+            form: self.form,
+            len: self.len,
+            anchor,
+            tag,
+        })
+    }
+
+    /// The anchor and the tag of [`Line::print`].
+    fn read(&self) -> Option<(u32, [u8; 16])> {
         if self.len < ANCHOR {
             return None;
         }
@@ -201,15 +231,16 @@ impl Line {
             return None;
         }
         let [high, middle, low] = read_hex(&self.anchor)?;
-        let anchor = u32::from_be_bytes([0, high, middle, low]);
-        let tag = read_hex(&self.tag)?;
-        Some(Print {
-            handle: self.handle,
-            form: self.form,
-            len: self.len,
-            anchor,
-            tag,
-        })
+        Some((
+            u32::from_be_bytes([0, high, middle, low]),
+            read_hex(&self.tag)?,
+        ))
+    }
+
+    /// Wipes the anchor and the tag.
+    fn wipe(&mut self) {
+        self.anchor.zeroize();
+        self.tag.zeroize();
     }
 }
 
