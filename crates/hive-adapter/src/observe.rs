@@ -11,6 +11,7 @@ use hive_core::id::{
 use hive_core::name::HarnessName;
 use hive_core::placement::AccountRef;
 use hive_core::spine::{EndCause, TurnEnd};
+use hive_core::time::Timestamp;
 use hive_rules::contract::{Answer, Ask, Point};
 
 use super::control::Control;
@@ -241,8 +242,8 @@ impl fmt::Debug for Cx<'_> {
 }
 
 /// What Hive knows of the sessions on the node of an input, as the daemon tells an adapter: those
-/// that it launched and ended, those whose start it holds, what stands open in them, and how their
-/// turns ended.
+/// that it launched and ended, those whose start or whose end it holds, what stands open in them, and
+/// how their turns ended.
 pub trait Known: Send + Sync {
     /// The tree of a session that Hive launched, by the harness's own id of it, or `None` for a
     /// session that Hive did not launch.
@@ -259,6 +260,23 @@ pub trait Known: Send + Sync {
     /// adapter writes no second `session.started` of a session that started, and a later start
     /// counts as no difference.
     fn started(&self, session: SessionId) -> bool;
+
+    /// When the session ended, where Hive holds an end of it that stands before this input, from any
+    /// source and of any cause, a presumed loss included. It is `None` where the session has not ended,
+    /// where it went on after its end, and where Hive does not know it.
+    ///
+    /// [`Known::ended`] says what Hive meant by an end that it made. This says that the session is over
+    /// for Hive, whoever ended it. A harness may start a session anew under the id of one that ended, and
+    /// report that as a start like any other: Hive holds a start of the session, so an adapter writes no
+    /// second one, and where it wrote nothing the session would stay ended while a process runs in it. An
+    /// adapter writes such a start as the resume that it is. An input that a spool brings late may be from
+    /// before the end, so an adapter compares the time of its input with this one.
+    ///
+    /// The default answers `None`, so that every implementor builds unchanged, and an adapter told so takes
+    /// no session for one that ended.
+    fn ended_at(&self, _session: SessionId) -> Option<Timestamp> {
+        None
+    }
 
     /// What stands open in a session, as Hive holds it before this input: the calls of tools of
     /// which Hive holds a `tool.called` and no `tool.finished`, and the requests of permissions
@@ -891,6 +909,11 @@ mod tests {
             cx.known.turn_ends(session, turn),
             Vec::new(),
             "the default of Known::turn_ends answers that no turn ended: look at it in crates/hive-adapter/src/observe.rs"
+        );
+        assert_eq!(
+            cx.known.ended_at(session),
+            None,
+            "the default of Known::ended_at answers that no session ended: look at it in crates/hive-adapter/src/observe.rs"
         );
         assert_eq!(
             cx.known.account(session),
