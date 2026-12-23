@@ -40,6 +40,7 @@ use std::sync::mpsc::{self, SyncSender};
 use std::time::Duration;
 
 use hive_api::contract::cursor::TranscriptCursor;
+use hive_api::contract::error::ErrorCode;
 use hive_api::contract::transcripts::{
     TranscriptFrame, TranscriptItem, TranscriptResetReason, VIEWERS_MOST,
 };
@@ -197,6 +198,8 @@ pub struct Follower {
     found: bool,
     /// Why the page gave nothing though the stream did. That is said once, and waited out.
     stuck: Option<String>,
+    /// What was said of a daemon that is busy, until it answers.
+    busy: Option<String>,
     /// What an end of a connection does: the follower of the events, which takes no frame here.
     link: events::Follower,
 }
@@ -212,6 +215,7 @@ impl Follower {
             owes: false,
             found: false,
             stuck: None,
+            busy: None,
             link: events::Follower::new(None, false),
         };
         follower.printed(end);
@@ -294,21 +298,44 @@ impl Follower {
                 }
                 done
             }
-            Step::NotOpened(fault) => self.linked(events::Step::NotOpened(fault)),
-            Step::Ended(Ended::Refused(503)) => {
-                let done = self.linked(events::Step::Ended(Ended::Refused(503)));
-                let gone = |done| match done {
-                    Do::Say(_) => Do::Say(busy()),
-                    done => done,
-                };
-                done.into_iter().map(gone).collect()
+            Step::NotOpened(fault) if is_busy(&fault) => {
+                let says = fault.sentence();
+                self.busy(says, events::Step::NotOpened(fault))
             }
-            Step::Ended(ended) => self.linked(events::Step::Ended(ended)),
+            Step::Ended(Ended::Refused(503)) => {
+                self.busy(busy(), events::Step::Ended(Ended::Refused(503)))
+            }
+            Step::NotOpened(fault) => self.lost(events::Step::NotOpened(fault)),
+            Step::Ended(ended) => self.lost(events::Step::Ended(ended)),
         }
+    }
+
+    /// What it does where the daemon runs and is busy: it says so once and not that the daemon went,
+    /// and asks again.
+    fn busy(&mut self, says: String, step: events::Step) -> Vec<Do> {
+        let mut done = self.linked(step);
+        done.retain(|done| !matches!(done, Do::Say(_)));
+        if self.busy.as_ref() != Some(&says) {
+            done.insert(0, Do::Say(says.clone()));
+            self.busy = Some(says);
+        }
+        done
+    }
+
+    /// What it does where the daemon does not answer. One that was busy before has gone since.
+    fn lost(&mut self, step: events::Step) -> Vec<Do> {
+        let mut done = self.linked(step);
+        if self.busy.take().is_some() && done == [Do::Again] {
+            done.insert(0, Do::Say(GONE.to_owned()));
+        }
+        done
     }
 
     /// What an open or an end of a connection does, in the words of a conversation.
     fn linked(&mut self, step: events::Step) -> Vec<Do> {
+        if matches!(step, events::Step::Opened) {
+            self.busy = None;
+        }
         self.link
             .on(step)
             .into_iter()
@@ -382,6 +409,11 @@ fn held(item: &TranscriptItem) -> (String, u64) {
     // An item of the contract is always written.
     serde_json::to_string(item).ok().hash(&mut hasher);
     (item.id.as_str().to_owned(), hasher.finish())
+}
+
+/// Whether `fault` is the refusal of a daemon that is busy, which another try later may pass.
+pub(super) fn is_busy(fault: &Fault) -> bool {
+    matches!(fault, Fault::Refused { status: 503, problem, .. } if problem.error == ErrorCode::Busy)
 }
 
 /// Why the daemon may refuse the stream of a conversation with `503`.
@@ -459,7 +491,8 @@ fn turn(
     if number > 1 || owes {
         let found = looked(home, |look| {
             if owes {
-                end_of(look, wanted).map(Some)
+                // The follower itself waits a busy daemon out, for as long as it takes.
+                end_of(look, wanted, &mut |_| false).map(Some)
             } else {
                 Ok(None)
             }
@@ -537,7 +570,7 @@ pub(super) fn why(home: &Path, wanted: &Wanted, ended: Ended) -> Step {
         limit: 1,
         ..*wanted
     };
-    match looked(home, |look| end_of(look, &one)) {
+    match looked(home, |look| end_of(look, &one, &mut |_| false)) {
         Err(fault @ Fault::Refused { .. }) => Step::NotOpened(fault),
         _ => Step::Ended(ended),
     }

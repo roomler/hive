@@ -27,6 +27,7 @@ use crate::cli::answer::terminal::Size;
 use crate::cli::events::follow::Ended;
 use crate::cli::look::fake::{self, Fake};
 use crate::cli::out::Style;
+use crate::cli::tui::stream::Stream;
 use crate::cli::words::{Asked, engine};
 
 /// The most that a test waits for what it waits for: far past what it takes.
@@ -115,6 +116,18 @@ fn worker(home: &Path) -> (SessionId, AgentId) {
 /// The command line `words` against `api`, at a terminal of `columns`: its code, and what it wrote on
 /// its standard output and its standard error.
 fn ran(api: &dyn Api, words: &[&str], columns: Option<usize>) -> (Code, String, String) {
+    ran_with(api, words, columns, &|_| {
+        panic!("a command that does not follow waits for nothing")
+    })
+}
+
+/// [`ran`], with `pause` in the place of each wait.
+fn ran_with(
+    api: &dyn Api,
+    words: &[&str],
+    columns: Option<usize>,
+    pause: &dyn Fn(Duration),
+) -> (Code, String, String) {
     let (mut output, mut errors) = (Vec::new(), Vec::new());
     let Ok(Asked::Run(_, parsed)) = engine::read(crate::cli::COMMANDS, words) else {
         panic!("hive {} is a command line", words.join(" "));
@@ -129,9 +142,7 @@ fn ran(api: &dyn Api, words: &[&str], columns: Option<usize>) -> (Code, String, 
             errors: &mut errors,
             input: &mut io::empty(),
         };
-        act(&mut call, api, &Wide(columns), &|_| {
-            panic!("a command that does not follow waits for nothing")
-        })
+        act(&mut call, api, &Wide(columns), pause)
     };
     (
         code,
@@ -1217,6 +1228,81 @@ fn a_stream_that_is_refused_at_the_start_ends_the_command_and_later_is_waited_ou
 }
 
 #[test]
+fn a_busy_daemon_is_asked_again_for_the_first_page_within_a_bound() {
+    let home = Home::new("transcript").expect("a home");
+    let mock = mock(home.folder(), 17);
+    let client = Client::find(home.folder()).expect("the server is found");
+    let session = session(home.folder()).to_string();
+    let (_, whole, _) = ran(&client, &["transcript", &session], None);
+    let note = "hive transcript: The daemon is busy and is asked again, for 10 seconds at most.\n";
+    for words in [
+        &["transcript", &session][..],
+        &["transcript", &session, "--follow"],
+    ] {
+        let after = |busy: u32| {
+            mock.busy(busy);
+            let waits = std::cell::Cell::new(0);
+            let (code, text, errors) = ran_with(&client, words, None, &|_| {
+                waits.set(waits.get() + 1);
+                assert!(waits.get() <= BUSY_MOST, "it asks without a bound");
+            });
+            let errors = errors
+                .strip_prefix(note)
+                .expect("the wait is said")
+                .to_owned();
+            (code, waits.get(), text, errors)
+        };
+        let (_, waits, text, _) = after(BUSY_MOST);
+        assert_eq!((waits, text.as_str()), (BUSY_MOST, whole.as_str()));
+        let (code, waits, text, errors) = after(BUSY_MOST + 1);
+        assert_eq!((code, waits), (Code::Failed, BUSY_MOST), "{errors}");
+        assert_eq!(text, "");
+        assert!(
+            errors.starts_with("hive transcript: The daemon refused with 503 busy: "),
+            "{errors}"
+        );
+        assert_eq!(errors.lines().count(), 1, "{errors}");
+    }
+}
+
+#[test]
+fn a_follower_says_of_a_busy_daemon_that_it_is_busy_and_of_one_that_went_that_it_went() {
+    let home = Home::new("transcript").expect("a home");
+    let mock = mock(home.folder(), 1);
+    let wanted = Wanted {
+        whose: Whose {
+            session: session(home.folder()),
+            agent: None,
+        },
+        limit: 50,
+    };
+    let busy = || {
+        mock.busy(1);
+        let read = follow::looked(home.folder(), |look| end_of(look, &wanted, &mut |_| false));
+        let Err(fault) = read else {
+            panic!("the page is refused");
+        };
+        (fault.sentence(), Step::NotOpened(fault))
+    };
+    let gone = || {
+        Step::NotOpened(Fault::NoDaemon {
+            home: PathBuf::new(),
+        })
+    };
+    let mut follower = Follower::owing();
+    let (says, step) = busy();
+    assert!(says.contains("503 busy"), "{says}");
+    assert_eq!(follower.on(step), [Do::Say(says.clone()), Do::Again]);
+    assert_eq!(follower.on(busy().1), [Do::Again], "it is said once");
+    assert_eq!(follower.on(gone()), [Do::Say(GONE.to_owned()), Do::Again]);
+    assert_eq!(follower.on(gone()), [Do::Again]);
+    assert_eq!(follower.on(busy().1), [Do::Say(says), Do::Again]);
+    assert!(follower.owes(), "nothing was shown yet");
+    let back = follower.on(Step::Printed(Piece::default()));
+    assert_eq!(back, [Do::Say(BACK.to_owned())]);
+}
+
+#[test]
 fn a_stream_that_is_refused_is_said_in_the_words_of_the_daemon() {
     let home = Home::new("transcript").expect("a home");
     let _mock = mock(home.folder(), 1);
@@ -1244,6 +1330,132 @@ fn a_stream_that_is_refused_is_said_in_the_words_of_the_daemon() {
             matches!(&step, Step::Ended(Ended::Refused(same)) if *same == status),
             "{status} stands as it came"
         );
+    }
+}
+
+/// What a follower shows, kept. It leaves at the first stream that opens, unless it `stays`.
+#[derive(Default)]
+struct Heard {
+    ends: Vec<Option<String>>,
+    said: Vec<String>,
+    stays: bool,
+}
+
+impl Shows for Heard {
+    fn end(&mut self, end: &Piece) -> Result<(), Code> {
+        self.ends.push(end.unread.clone());
+        Ok(())
+    }
+    fn lines(&mut self, _: Given, _: Option<&TranscriptCursor>) -> Result<(), Code> {
+        panic!("no stream is followed")
+    }
+    fn unread(&mut self, _: &str) -> Result<(), Code> {
+        panic!("no stream is followed")
+    }
+    fn readable(&mut self) -> Result<(), Code> {
+        panic!("no stream is followed")
+    }
+    fn changed(&mut self, _: TranscriptResetReason) -> Result<(), Code> {
+        panic!("no stream is followed")
+    }
+    fn say(&mut self, said: &str) -> Result<(), Code> {
+        self.said.push(said.to_owned());
+        Ok(())
+    }
+    fn holds(&mut self, _: &Arc<Stream>) -> bool {
+        self.stays
+    }
+}
+
+/// Follows the conversation of `session` in `home` as `follower` stands, and gives what `heard` kept.
+fn follows(
+    home: &Home,
+    session: SessionId,
+    follower: Follower,
+    mut heard: Heard,
+    pause: &dyn Fn(),
+) -> (Code, Heard) {
+    let wanted = Wanted {
+        whose: Whose {
+            session,
+            agent: None,
+        },
+        limit: 50,
+    };
+    let code = follow::follow(home.folder(), &wanted, follower, &mut heard, &|_| pause());
+    (code, heard)
+}
+
+/// The stream gives its status alone, so the words are those of a page that is asked for them.
+#[test]
+fn a_follower_whose_stream_is_refused_ends_with_the_words_of_the_daemon() {
+    let home = Home::new("transcript").expect("a home");
+    let _mock = mock(home.folder(), 1);
+    let stranger = "019af463-8f9b-7fff-8203-040506070809";
+    let (code, heard) = follows(
+        &home,
+        stranger.parse().expect("an id"),
+        Follower::after(&Piece::default()),
+        Heard {
+            stays: true,
+            ..Heard::default()
+        },
+        &|| panic!("a session that the daemon does not know is not waited for"),
+    );
+    assert_eq!(code, Code::NotThere, "{:?}", heard.said);
+    assert!(
+        matches!(heard.said.as_slice(), [said] if said.contains("404 not_found: ")),
+        "{:?}",
+        heard.said
+    );
+    assert_eq!(heard.ends, []);
+}
+
+/// The page still gives nothing while the stream reads: each try would print the reason again.
+#[test]
+fn a_follower_shows_the_same_reason_of_a_page_once_over_all_its_tries() {
+    let home = Home::new("transcript").expect("a home");
+    let mock = mock(home.folder(), 1);
+    let session = session(home.folder());
+    let stuck = || {
+        let caught_up = || {
+            Step::Frame(TranscriptFrame::CaughtUp(TranscriptCaughtUp {
+                cursor: cursor("4.a"),
+            }))
+        };
+        let wanted = Wanted {
+            whose: Whose {
+                session,
+                agent: None,
+            },
+            limit: 50,
+        };
+        let page = follow::looked(home.folder(), |look| end_of(look, &wanted, &mut |_| false));
+        let page = page.expect("a page that says why");
+        assert!(page.unread.is_some());
+        let mut follower = Follower::after(&page);
+        for step in [
+            Step::Frame(TranscriptFrame::Retry),
+            caught_up(),
+            Step::Printed(page),
+            Step::Frame(TranscriptFrame::Retry),
+            caught_up(),
+        ] {
+            follower.on(step);
+        }
+        assert!(follower.owes());
+        follower
+    };
+    for (now, shown) in [(UnreadWhy::Locked, 0), (UnreadWhy::Gone, 1)] {
+        mock.unread(Some(UnreadWhy::Locked));
+        let follower = stuck();
+        mock.unread(Some(now));
+        let waits = std::cell::Cell::new(0);
+        let (code, heard) = follows(&home, session, follower, Heard::default(), &|| {
+            waits.set(waits.get() + 1);
+        });
+        assert_eq!((code, waits.get()), (Code::Done, 1), "{now:?}");
+        assert_eq!(heard.ends.len(), shown, "{now:?}: {:?}", heard.ends);
     }
 }
 

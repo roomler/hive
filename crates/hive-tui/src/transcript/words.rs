@@ -531,6 +531,14 @@ mod tests {
         ] {
             assert_eq!(laid(text), want, "{text:?}");
         }
+        // The input of a call and its name are laid as the text of anybody, in one line together.
+        let call = ItemContent::Call {
+            call: None,
+            tool: Shown::of("a\tb", 0),
+            input: Shown::of("{\r\n\t\"path\": 1}", 0),
+        };
+        let called = said(&item(SaidBy::Agent, call), &mut Calls::default());
+        assert_eq!(called.text.as_deref(), Some("a   b {\n    \"path\": 1}"));
         // Tabs alone fold as the blanks that they are.
         let mut calls = Calls::default();
         let tabs = ItemContent::Words {

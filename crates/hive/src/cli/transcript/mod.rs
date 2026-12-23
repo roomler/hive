@@ -46,6 +46,7 @@ use std::time::Duration;
 
 use hive_api::contract::cursor::TranscriptCursor;
 use hive_api::contract::error::ErrorCode;
+use hive_api::contract::live::RETRY_MS;
 use hive_api::contract::query::TranscriptQuery;
 use hive_api::contract::resource::Resource;
 use hive_api::contract::transcripts::{TranscriptItem, TranscriptPage, TranscriptResetReason};
@@ -61,7 +62,7 @@ use super::look::{self, Fault, Look};
 use super::out::text::printable;
 use super::out::{Gone, Out, shown};
 use super::words::{Call, Command, Kind, Run, Value, Word};
-use follow::{Follower, Given, Shows, Stands};
+use follow::{Follower, Given, Shows, Stands, is_busy};
 
 /// The most items that `--limit` takes.
 pub const ITEMS_MOST: u32 = 1000;
@@ -69,6 +70,9 @@ pub const ITEMS_MOST: u32 = 1000;
 /// How often the newest page is asked for again where the transcript changed while its older pages
 /// were read.
 const AGAIN_MOST: usize = 3;
+
+/// How often pages are asked for again where the daemon is busy, each [`RETRY_MS`] after the refusal.
+pub const BUSY_MOST: u32 = 5;
 
 /// The command. Its look is opened by the command itself, as that of `hive answer`: a line of the
 /// table that the dispatcher opens a look for runs without a word of its own.
@@ -182,7 +186,24 @@ fn act(
             .and_then(|limit| limit.parse().ok())
             .unwrap_or(TranscriptQuery::DEFAULT),
     };
-    let end = match end_of(&look, &wanted) {
+    let mut left = BUSY_MOST;
+    let errors = &mut *call.errors;
+    let mut again = |_: &Fault| {
+        if left == BUSY_MOST {
+            let most = u64::from(BUSY_MOST) * RETRY_MS / 1000;
+            let _ = writeln!(
+                errors,
+                "{command}: The daemon is busy and is asked again, for {most} seconds at most."
+            );
+        }
+        let more = left > 0;
+        if more {
+            left -= 1;
+            pause(Duration::from_millis(RETRY_MS));
+        }
+        more
+    };
+    let end = match end_of(&look, &wanted, &mut again) {
         Ok(end) => end,
         Err(fault) => return call.fault(&fault),
     };
@@ -218,15 +239,20 @@ fn act(
 }
 
 /// The end of a conversation, with as many items as are `wanted`. Where the transcript changed between
-/// two of its pages, it is read again from its end.
+/// two of its pages, it is read again from its end. Where the daemon refuses a page as busy, `again`
+/// waits and says whether to ask for that page once more.
 ///
 /// # Errors
 ///
 /// The fault of a page.
-pub fn end_of(look: &Look<'_>, wanted: &Wanted) -> Result<Piece, Fault> {
+pub fn end_of(
+    look: &Look<'_>,
+    wanted: &Wanted,
+    again: &mut dyn FnMut(&Fault) -> bool,
+) -> Result<Piece, Fault> {
     let mut tries = 1;
     loop {
-        match read(look, wanted, None) {
+        match read(look, wanted, None, again) {
             Err(Fault::Refused { problem, .. })
                 if problem.error == ErrorCode::CursorUnknown && tries < AGAIN_MOST =>
             {
@@ -237,13 +263,24 @@ pub fn end_of(look: &Look<'_>, wanted: &Wanted) -> Result<Piece, Fault> {
     }
 }
 
-/// The items that are `wanted` before the cursor `place`, or at the end, read once.
-fn read(look: &Look<'_>, wanted: &Wanted, place: Option<TranscriptCursor>) -> Result<Piece, Fault> {
+/// The items that are `wanted` before the cursor `place`, or at the end, read once, with `again` as in
+/// [`end_of`].
+fn read(
+    look: &Look<'_>,
+    wanted: &Wanted,
+    place: Option<TranscriptCursor>,
+    again: &mut dyn FnMut(&Fault) -> bool,
+) -> Result<Piece, Fault> {
     let path = stream::path(wanted.whose.session);
     pages::read(wanted.limit, place, |limit, before| {
         let params = pages::params(wanted.whose, limit, before);
-        let page = look.get::<TranscriptPage>("transcripts.get", &path, &params)?;
-        Ok(page.typed)
+        loop {
+            match look.get::<TranscriptPage>("transcripts.get", &path, &params) {
+                Ok(page) => return Ok(page.typed),
+                Err(fault) if is_busy(&fault) && again(&fault) => {}
+                Err(fault) => return Err(fault),
+            }
+        }
     })
 }
 
