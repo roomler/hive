@@ -23,17 +23,28 @@
 //! **What it opens.** In a profile it opens the one file `settings.json`, to read it and to write
 //! it, and a file of its own beside it, `settings.json.hive-new`, which it renames over
 //! `settings.json` so that the harness never reads half a file. Where `settings.json` is a link, it
-//! writes the file that the link names, beside that file, and the link stays. It lists no folder
-//! and opens no other file of the profile: not `.credentials.json`, not `.claude.json`, and nothing
-//! else that lies beside the settings. It resolves the folder of the profile through its links,
-//! which opens the folder and lists nothing. Every other file that it writes is in Hive's home,
-//! under `setup/claude/<key>/`: the record that undo reads ([`record`]), whose folder it lists in
-//! the form `http` alone. All of it goes through [`Files`], which a test replaces with one that
-//! writes down each path opened.
+//! writes the file that the link names, beside that file, and the link stays. It holds a lock while
+//! it writes (One at a time), on Windows a file `settings.json.hive-lock` beside the settings,
+//! which goes with the lock. It lists no folder and opens no other file of the profile: not
+//! `.credentials.json`, not `.claude.json`, and nothing else that lies beside the settings. It
+//! resolves the folder of the profile through its links, which opens the folder and lists nothing.
+//! Every other file that it writes is in Hive's home, under `setup/claude/<key>/`: the record that
+//! undo reads ([`record`]), whose folder it lists in the form `http` alone. All of it goes through
+//! [`Files`], which a test replaces with one that writes down each path opened.
 //!
-//! **A file that changes meanwhile.** Setup and undo read the settings file again before they
-//! rename their file over it, and leave it where it is no longer what they read: the harness or the
-//! person wrote it in between. The command says so, and a second run reads the file anew.
+//! **One at a time.** Setup, undo and a turn of the key hold a lock over the settings file of a
+//! profile from their first look at it to their last write ([`Files::hold`]). Two of them write one
+//! record, and the one that failed would else take back the record of the other, with the only copy
+//! of the person's status line. The second one waits ten seconds at most, then reads everything
+//! anew, and else changes nothing and says so. A turn of the key takes the locks of all its profiles
+//! before it asks the daemon for the new key, so that none is left with the old one. `hive setup` holds no such lock while it runs this
+//! command. Where the folder takes no lock, as on some networks, the command goes on and says that
+//! nothing keeps a second one away. A dry run takes none.
+//!
+//! **A file that changes meanwhile.** The harness, an editor and the person take no lock. Setup and
+//! undo read the settings file again right before they rename their file over it, and leave it where
+//! it is no longer what they read. The command says so, and a second run reads the file anew. What
+//! is written between that last look and the rename is lost.
 //!
 //! **The dry run** writes nothing, the record included: it prints, for each profile, the path of
 //! the settings file and a unified diff of the file before and after. No diff shows the value of a
@@ -112,11 +123,12 @@
 pub mod files;
 pub mod record;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use hive_claude::setup::{self as entries, Entries, Form, SetupError, Shell};
 use hive_core::id::{NodeId, ProfileKey};
@@ -511,6 +523,97 @@ fn quarantined(binary: &Path) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+/// How often a command looks at a lock that is held, and how long it waits between two looks: ten
+/// seconds in all, far past what a run over one profile takes.
+const LOOKS: u32 = 101;
+const LOOK_PAUSE: Duration = Duration::from_millis(100);
+
+/// The looks after which a command goes on without a lock that the system refuses. A refusal is
+/// looked at again, since Windows refuses for an instant a file that is just being removed.
+const REFUSALS: u32 = 5;
+
+/// Does `act` under the lock over the settings file (the module doc, One at a time), or without it
+/// where `free` says that none is needed: in a dry run, or where the command holds it already.
+fn alone<T>(
+    files: &dyn Files,
+    file: &Path,
+    free: bool,
+    output: &mut dyn Write,
+    act: impl FnOnce(&mut dyn Write) -> Result<T, String>,
+) -> Result<T, String> {
+    let _held = if free {
+        None
+    } else {
+        hold(files, file, output)?
+    };
+    act(output)
+}
+
+/// Takes the lock over the settings file of a profile, and waits for it where another holds it.
+/// Where the system takes none there, it says so and gives `None`.
+pub fn hold<'f>(
+    files: &'f dyn Files,
+    file: &Path,
+    output: &mut dyn Write,
+) -> Result<Option<Box<dyn files::Held + 'f>>, String> {
+    // Two profiles whose settings are links to one file meet at that file.
+    let mut target = files::through_links(files, file).map_err(|why| why.to_string())?;
+    let mut refused = 0;
+    for look in 1..=LOOKS {
+        match files.hold(&target) {
+            Ok(held) => {
+                // Under the lock the link leads where it led, or the lock is of the wrong file.
+                let now = files::through_links(files, file).map_err(|why| why.to_string())?;
+                if now == target {
+                    return Ok(Some(held));
+                }
+                target = now;
+                refused = 0;
+                continue;
+            }
+            Err(files::NotHeld::Refused(why)) => {
+                refused += 1;
+                if refused == REFUSALS {
+                    let _ = writeln!(
+                        output,
+                        "{}: its folder takes no lock ({why}), so nothing keeps a second setup or undo of this profile away: run one at a time",
+                        file.display()
+                    );
+                    return Ok(None);
+                }
+            }
+            Err(files::NotHeld::Other) => refused = 0,
+        }
+        if look < LOOKS {
+            files.wait(LOOK_PAUSE);
+        }
+    }
+    Err("another setup or undo is at work on this profile, and this one changed nothing: run the command again, which is safe".into())
+}
+
+/// Takes the lock over each of these profiles whose folder is there, all of them or none, and gives
+/// the settings file of the one that it did not get. Whoever takes several takes them here, in one
+/// order, so that no two of them wait for each other.
+pub fn hold_all<'f>(
+    files: &'f dyn Files,
+    profiles: &[PathBuf],
+    output: &mut dyn Write,
+) -> Result<Vec<Box<dyn files::Held + 'f>>, (PathBuf, String)> {
+    let locks: BTreeMap<PathBuf, PathBuf> = profiles
+        .iter()
+        .filter_map(|profile| {
+            let file = settings(profile);
+            let target = files::through_links(files, &file).ok()?;
+            Some((files::lock_of(files, &target)?, file))
+        })
+        .collect();
+    let mut held = Vec::new();
+    for file in locks.into_values() {
+        held.extend(hold(files, &file, output).map_err(|why| (file, why))?);
+    }
+    Ok(held)
+}
+
 /// Runs the command on the profiles that the words name. It ends with the code 2 where the words
 /// do not read, 1 where a profile was left, and 0 where every profile was done.
 pub fn run(
@@ -595,6 +698,31 @@ pub fn run(
         }
         Err(refused.join("\nhive setup claude: "))
     };
+    let in_http = || {
+        record::in_http(cx.files, cx.home)
+            .map(|found| -> Vec<PathBuf> {
+                found.into_iter().map(|(_, http)| http.profile).collect()
+            })
+            .map_err(|error| format!("the records of the home do not read: {error}"))
+    };
+    // A turn takes the lock of every profile first: once the daemon turned the key, each of them has
+    // to be written.
+    let locked = if options.turn_key {
+        in_http().and_then(|profiles| {
+            let held = hold_all(cx.files, &profiles, output)
+                .map_err(|(file, why)| format!("{}: {why}", file.display()))?;
+            Ok((profiles, held))
+        })
+    } else {
+        Ok((Vec::new(), Vec::new()))
+    };
+    let (turning, _held) = match locked {
+        Ok(locked) => locked,
+        Err(why) => {
+            let _ = writeln!(errors, "hive setup claude: {why}");
+            return ExitCode::FAILURE;
+        }
+    };
     let form = if options.turn_key {
         match turned_key(cx.daemon) {
             Ok(form) => form,
@@ -615,13 +743,11 @@ pub fn run(
         Form::Command
     };
     let profiles = if options.turn_key {
-        match record::in_http(cx.files, cx.home) {
-            Ok(found) => found.into_iter().map(|(_, http)| http.profile).collect(),
-            Err(error) => {
-                let _ = writeln!(
-                    errors,
-                    "hive setup claude: the records of the home do not read: {error}"
-                );
+        // Again, since a profile may have been set up in the form while the turn waited.
+        match in_http() {
+            Ok(profiles) => profiles,
+            Err(why) => {
+                let _ = writeln!(errors, "hive setup claude: {why}");
                 return ExitCode::FAILURE;
             }
         }
@@ -643,21 +769,24 @@ pub fn run(
                     record: record_folder(cx.home, &key),
                     key: &key,
                 };
-                if options.undo {
-                    undo(cx.files, &at, cx.home, binary, options.dry_run, output).map(|http| {
-                        undid_http |= http;
-                    })
-                } else if options.turn_key {
-                    rewrite(cx.files, &at, &entries, output).map(|_| {
-                        let _ = writeln!(
-                            output,
-                            "{}: Hive's hooks of the form http name the turned key",
-                            file.display()
-                        );
-                    })
-                } else {
-                    set_up(cx.files, &at, &entries, options.dry_run, output)
-                }
+                let free = options.dry_run || turning.contains(profile);
+                alone(cx.files, &file, free, output, |output| {
+                    if options.undo {
+                        undo(cx.files, &at, cx.home, binary, options.dry_run, output).map(|http| {
+                            undid_http |= http;
+                        })
+                    } else if options.turn_key {
+                        rewrite(cx.files, &at, &entries, output).map(|_| {
+                            let _ = writeln!(
+                                output,
+                                "{}: Hive's hooks of the form http name the turned key",
+                                file.display()
+                            );
+                        })
+                    } else {
+                        set_up(cx.files, &at, &entries, options.dry_run, output)
+                    }
+                })
             }
         };
         if let Err(why) = done {
@@ -684,7 +813,9 @@ pub fn run(
                                 record: record_folder(cx.home, &key),
                                 key: &key,
                             };
-                            rewrite(cx.files, &at, &entries_of(&key), output)
+                            alone(cx.files, &file, false, output, |output| {
+                                rewrite(cx.files, &at, &entries_of(&key), output)
+                            })
                         }
                     };
                     match done {
@@ -1289,7 +1420,10 @@ fn undo_without_a_node(
     let binary = cx.binary.to_str().unwrap_or_default();
     for profile in &options.profiles {
         let file = settings(profile);
-        if let Err(why) = unrecorded(cx.files, &file, cx.home, binary, options.dry_run, output) {
+        let done = alone(cx.files, &file, options.dry_run, output, |output| {
+            unrecorded(cx.files, &file, cx.home, binary, options.dry_run, output)
+        });
+        if let Err(why) = done {
             let _ = writeln!(errors, "hive setup claude: {}: {why}", file.display());
             code = ExitCode::FAILURE;
         }
