@@ -262,9 +262,11 @@ decided 14m ago, at advise: the person or the coordinator applies it
  harness    claude-code        the default of the routes
  tier       deep               role coordinator
  budget     standard           lowered the tier from deep
+                               by the day of media
+                               $0.51 +1 unpriced of $1.00 spent
  model      claude-sonnet-4-5  the model set for this tier
  account    b                  the person's order
-                               an account passed over is not recorded
+                               passed over a: used up for 3h14m more
  node       laptop             the node that fits
  workspace  01a1b016           made for the agent
  runs with  claude-opus-4-5    differs

@@ -52,9 +52,9 @@
 //! is used up with the time of its reset ([`LeftOut`]), and the budget that lowered a tier
 //! ([`Placed::lowered`]). An account with no profile where the work can run is not one of the order
 //! there, and is not named. A refusal names the budget that binds: with that one out of the way the
-//! work is placed, or that one refuses it with no other beside it. The record of a decision
-//! has no place for either yet, and its source of the account says no more than that the order gave
-//! it, so until the event `placement.decided` gains them the caller tells the person of both.
+//! work is placed, or that one refuses it with no other beside it. The event `placement.decided` has a
+//! place for both in its second version ([`hive_core::event::placement::Decided::limits`]), so the
+//! caller records them with the decision, and `hive why` shows them.
 //!
 //! A session that the person started by hand is not placed ([`Refused::ByHand`]): it is recorded in
 //! shadow and stays as it is.
