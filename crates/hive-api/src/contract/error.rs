@@ -56,7 +56,8 @@ pub enum ErrorCode {
     /// A route of a reserved resource, or a route of a resource that the server does not serve
     /// yet: `GET /v1/installation` names under `serves` the resources that it serves. `501`.
     NotBuilt,
-    /// The server takes no more live streams now. `503`.
+    /// The server takes no more live streams now, or no more work of the kind that the request asks
+    /// for, such as a page of a conversation. The client asks again after a short while. `503`.
     Busy,
     /// A fault of the server. `500`.
     Internal,

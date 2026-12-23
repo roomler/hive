@@ -112,6 +112,11 @@
 //! A server serves at most [`VIEWERS_MOST`] of these streams at once, beside those of events, and
 //! one more is `503 busy`.
 //!
+//! A page is read from a file, which a slow disk or one that went can hold up. So a server bounds how
+//! many pages it reads at once and how long one waits for its turn. A page past a bound is
+//! `503 busy` as well: the client keeps what it shows and asks again after a short while, as it does
+//! for a stream.
+//!
 //! # The cursor
 //!
 //! A cursor names a place in one transcript ([`TranscriptCursor`]). It is made

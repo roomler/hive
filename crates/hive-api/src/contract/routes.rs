@@ -815,6 +815,7 @@ pub const ROUTES: &[Route] = &[
             ErrorCode::CursorMalformed,
             ErrorCode::CursorUnknown,
             ErrorCode::NotFound,
+            ErrorCode::Busy,
         ],
         summary: "A page of the conversation of a session of this node, read from the harness's own transcript: the newest items, or those before a cursor. A session with no transcript to read is answered with the reason. A request of which the server can tell that a process of a session sent it is refused 403 origin_refused.",
     },

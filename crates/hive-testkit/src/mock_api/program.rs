@@ -14,12 +14,12 @@
 //! admits, such as `http://localhost:5173`.
 //!
 //! With `--transcripts` it serves the conversation of each session, made of invented words, whose
-//! transcript has that many lines at the start. Seven more lines of its standard input drive them:
+//! transcript has that many lines at the start. Eight more lines of its standard input drive them:
 //! `append <n>` writes n lines more, `begin <n>` writes the first n bytes of a line with no end,
 //! `again <n>` gives line n again with other words, `replace <n>` puts another file of n lines in
 //! their place, `cut <n>` cuts them after line n, `hold-back <n>` holds their first n lines back, and
 //! `unread <why>` takes them away with a reason of the contract, such as `gone`, until `unread none`
-//! gives them back.
+//! gives them back. `busy <n>` refuses their next n pages.
 //!
 //! A process that is killed removes nothing: `api.json` stays behind and names a port where no
 //! server listens, and a client that reads it finds no answer there. The next start in the same
@@ -116,7 +116,7 @@ fn main() -> ExitCode {
                 Err(_) => eprintln!("{n:?} is no number of events"),
             },
             [
-                what @ ("append" | "begin" | "again" | "replace" | "cut" | "hold-back"),
+                what @ ("append" | "begin" | "again" | "replace" | "cut" | "hold-back" | "busy"),
                 n,
             ] => match n.parse() {
                 Ok(n) => {
@@ -126,11 +126,12 @@ fn main() -> ExitCode {
                         "again" => api.again(n),
                         "replace" => api.replace(n),
                         "cut" => api.cut(n),
+                        "busy" => api.busy(n),
                         _ => api.hold_back(n),
                     }
                     println!("{what} {n}");
                 }
-                Err(_) => eprintln!("{n:?} is no number of lines or of bytes"),
+                Err(_) => eprintln!("{n:?} is no number of lines, of bytes or of pages"),
             },
             ["unread", why] => match reason(why) {
                 Some(reason) => {
@@ -142,7 +143,7 @@ fn main() -> ExitCode {
             ["stop"] => return ExitCode::SUCCESS,
             [] => {}
             _ => eprintln!(
-                "the lines it reads are release <n>, append <n>, begin <n>, again <n>, replace <n>, cut <n>, hold-back <n>, unread <why> and stop"
+                "the lines it reads are release <n>, append <n>, begin <n>, again <n>, replace <n>, cut <n>, hold-back <n>, busy <n>, unread <why> and stop"
             ),
         }
     }
