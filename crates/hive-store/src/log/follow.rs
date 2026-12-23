@@ -35,7 +35,7 @@ use core::num::NonZeroUsize;
 use std::collections::{BTreeMap, BTreeSet};
 
 use hive_core::clock::Clock;
-use hive_core::id::RunId;
+use hive_core::id::{AgentId, RunId};
 use hive_core::time::Timestamp;
 
 use super::fold::{
@@ -328,6 +328,11 @@ impl Followers {
     /// Whether a parted projection holds a run, an agent, a session or a harness id.
     pub fn holds(&self, key: &Key) -> bool {
         self.parted_ones().any(|parted| parted.holds(key))
+    }
+
+    /// The agent through which memory holds more than a group that ended (`Parted::apart`).
+    fn apart(&self, group: &Group) -> Option<AgentId> {
+        self.parted_ones().find_map(|parted| parted.apart(group))
     }
 
     /// Makes every parted projection forget a group.
@@ -785,7 +790,7 @@ impl Followers {
 
     /// Reads through pages of `page` events, for a test that cuts the log at every event.
     #[cfg(test)]
-    fn in_pages(mut self, page: NonZeroUsize) -> Self {
+    pub(crate) fn in_pages(mut self, page: NonZeroUsize) -> Self {
         self.page = page;
         self
     }

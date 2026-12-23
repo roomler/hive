@@ -332,6 +332,26 @@ pub trait Parted {
         None
     }
 
+    /// The agent through which memory holds more than a group that it gives as ended
+    /// ([`Parted::ended`]), or `None` where the group is whole, as by default:
+    ///
+    /// - of a part, the agent that the part is of, which the group does not hold;
+    /// - of the group that parts are of, an agent of its own of which a part stands in memory apart
+    ///   from it.
+    ///
+    /// A projection whose [`Parted::ended`] gives parts answers it, unless every projection that it
+    /// is ever followed with keeps in its record what a folded part leaves to its rest
+    /// ([`Parted::record`]). One that keeps no such record, as the times and the costs of the
+    /// daemon, answers for the rest without the part once the part left memory, so a caller folds the
+    /// two in one fold and makes the rows of the rest before. The default then hides that from a
+    /// start: the pass that folds as it goes would keep the rows of a part and let it go while its
+    /// rest stands (`Followers::rebuild_folded`), and the rest would answer, and later be written,
+    /// short of it.
+    fn apart(&self, group: &Group) -> Option<AgentId> {
+        let _ = group;
+        None
+    }
+
     /// Takes back the record that it kept of a group ([`Parted::record`]), before the group's own
     /// events come back. A record that it cannot read is an error, and every
     /// projection is reset.

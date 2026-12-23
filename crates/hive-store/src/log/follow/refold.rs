@@ -24,6 +24,14 @@
 //! as they are, for answers that may still read them: the caller drops that mark, in bounded
 //! units, each a job of its own, once the rows of the new one are whole.
 //!
+//! A part, such as a session of a durable agent (`Parted::apart`), stays kept only where its rest is
+//! kept or written too, and a rest is kept only where no part of it stands. Not every projection
+//! holds what a folded part leaves to a rest that stands, so the rest would answer short of it, and
+//! the next fold would write that. The parts end before their rest, and the pass keeps each as it
+//! ends. Where the rows of the rest turn out not to hold, the parts come back with their events
+//! before the rest is asked for its rows, and the caller, who folds the two together, is asked for
+//! theirs. The same holds after the last page for the parts of a rest that did not fold.
+//!
 //! The net of the pass reads the rows of the mark through the store that it writes. Rows written at
 //! the change of an event or after it hold the event. Rows written before it do not: they go, and a
 //! group that the pass folded comes back with its events before the event. Rows written before the
@@ -39,10 +47,10 @@
 //! writes it again.
 
 use core::num::NonZeroUsize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use hive_core::clock::Clock;
-use hive_core::id::RunId;
+use hive_core::id::{AgentId, RunId};
 use hive_core::time::Timestamp;
 
 use super::{Followers, PAGE, Unequal, found_by};
@@ -91,6 +99,10 @@ struct Pass<'a> {
     met: BTreeMap<RunId, u64>,
     /// The groups whose answers failed, or whose write the store refused, with the error.
     failed: BTreeMap<RunId, StoreError>,
+    /// The parts that the pass kept, by the agent that each is of.
+    parts: BTreeMap<AgentId, BTreeSet<RunId>>,
+    /// The agents of the groups that the pass wrote or kept and that did not come back since.
+    whole: BTreeSet<AgentId>,
     /// How many groups the pass wrote.
     written: usize,
     /// How many groups the pass kept as their rows hold them.
@@ -112,6 +124,8 @@ impl<'a> Pass<'a> {
             due: Due::until(before),
             met: BTreeMap::new(),
             failed: BTreeMap::new(),
+            parts: BTreeMap::new(),
+            whole: BTreeSet::new(),
             written: 0,
             kept: 0,
             hold: None,
@@ -124,7 +138,31 @@ impl<'a> Pass<'a> {
         self.waits.remove(&group.run);
         self.met.remove(&group.run);
         self.failed.remove(&group.run);
+        self.whole.extend(group.agents.iter().copied());
         self.due.folded(group);
+    }
+
+    /// The parts that the pass kept of agents whose group did not fold.
+    fn left(&self) -> Vec<RunId> {
+        let of = self.parts.iter();
+        of.filter(|(agent, _)| !self.whole.contains(agent))
+            .flat_map(|(_, parts)| parts.iter().copied())
+            .collect()
+    }
+
+    /// Notes that a group came back, whose events the pass gave before: its agents stand, it is no
+    /// part that the pass keeps, and it is looked at again once the hold has passed the latest time
+    /// read.
+    fn back(&mut self, group: &Group) {
+        for agent in &group.agents {
+            self.whole.remove(agent);
+        }
+        for parts in self.parts.values_mut() {
+            parts.remove(&group.run);
+        }
+        if let Some(latest) = self.latest {
+            self.due.back(group, latest);
+        }
     }
 
     /// The runs and the sessions whose groups the pass looks at after a page that reached the change
@@ -356,11 +394,9 @@ impl Followers {
                         )?;
                         brought = true;
                     }
-                    if let Some(latest) = pass.latest {
-                        for run in &back {
-                            if let Some(group) = pass.store.group_under(pass.mark, *run)? {
-                                pass.due.back(&group, latest);
-                            }
+                    for run in &back {
+                        if let Some(group) = pass.store.group_under(pass.mark, *run)? {
+                            pass.back(&group);
                         }
                     }
                     pass.unfold(&back)?;
@@ -368,6 +404,45 @@ impl Followers {
             }
             Ok(brought)
         })
+    }
+
+    /// Brings back parts that the pass kept, with their events up to the change `until` that it
+    /// reached, and gives them, with every group that came back before one of them
+    /// (`Followers::records_first`). Their rows are kept no more: they go here or, where nothing
+    /// writes them again, with the last page.
+    fn parts_back(
+        &mut self,
+        reader: &dyn Reader,
+        pass: &mut Pass<'_>,
+        parts: &[RunId],
+        until: u64,
+    ) -> Result<Vec<Group>, StoreError> {
+        let mut all: Vec<RunId> = Vec::new();
+        for run in parts {
+            if all.contains(run) {
+                continue;
+            }
+            let Some(part) = pass.store.group_under(pass.mark, *run)? else {
+                return Err(StoreError::new(format!(
+                    "the rows of the part {run} went while the pass kept them"
+                )));
+            };
+            // The part, and what else comes back with it.
+            let mut with = vec![*run];
+            self.bring_back_from(reader, &*pass.store, pass.mark, &part, until, &mut with)?;
+            all.extend(with);
+            pass.kept -= 1;
+        }
+        self.end_back();
+        let mut back = Vec::new();
+        for run in &all {
+            if let Some(group) = pass.store.group_under(pass.mark, *run)? {
+                pass.back(&group);
+                back.push(group);
+            }
+        }
+        pass.unfold(&all)?;
+        Ok(back)
     }
 
     /// Folds, at the end of the page that reached `at`, each group that the pass looks at
@@ -379,11 +454,12 @@ impl Followers {
     /// log went back; other rows stand, since two groups may hold one agent, and the fold of their
     /// own group keeps them or writes them again. A group waits only for its own rows that the log
     /// knows. A group whose answers fail, or whose write the store refuses, stands for the rest of
-    /// the pass and blocks no other. Every parted projection is then given the end of the fold,
-    /// whether or not a group folded (`Parted::folded`). Then the rows met that the pass has
-    /// passed go, of groups that did not fold and had not ended before the hold by the hub's clock
-    /// at the call: a group that had folds on a later page, and keeps its rows where they hold it.
-    /// On the last page nothing waits, and every row met that did not fold goes.
+    /// the pass and blocks no other. A part is kept only with its rest, as the module doc says.
+    /// Every parted projection is then given the end of the fold, whether or not a group folded
+    /// (`Parted::folded`). Then the rows met that the pass has passed go, of groups that did not
+    /// fold and had not ended before the hold by the hub's clock at the call: a group that had
+    /// folds on a later page, and keeps its rows where they hold it. On the last page nothing
+    /// waits, and every row met that did not fold goes.
     fn fold_page(
         &mut self,
         reader: &dyn Reader,
@@ -404,7 +480,19 @@ impl Followers {
         } else {
             self.ended_among(&looks, before)
         };
-        for group in ended {
+        // Each group with whether its rows may be kept.
+        let mut next: VecDeque<(Group, bool)> = ended.into_iter().map(|g| (g, true)).collect();
+        loop {
+            let Some((group, may_stay)) = next.pop_front() else {
+                // The parts of a rest that did not fold are the last of the pass.
+                let left = if last { pass.left() } else { Vec::new() };
+                if left.is_empty() {
+                    break;
+                }
+                let back = self.parts_back(reader, pass, &left, until)?;
+                next.extend(back.into_iter().map(|part| (part, false)));
+                continue;
+            };
             if pass.waits.contains_key(&group.run) || pass.failed.contains_key(&group.run) {
                 continue;
             }
@@ -425,16 +513,40 @@ impl Followers {
                     stale.push(other.group);
                 }
             }
-            if let Some(own) = held.own
+            if may_stay
+                && let Some(own) = held.own
                 && own.change.get() <= until
                 && stale.is_empty()
                 && pass.store.group_under(pass.mark, group.run)?.as_ref() == Some(&group)
                 && self.records_hold(&*pass.store, pass.mark, &group)?
                 && !follows(reader, &group, &own)?
             {
-                self.forget_group(&group);
-                pass.kept += 1;
-                pass.settled(&group);
+                let apart = self.apart(&group);
+                if apart.is_none_or(|agent| !group.agents.contains(&agent)) {
+                    if let Some(agent) = apart {
+                        pass.parts.entry(agent).or_default().insert(group.run);
+                    }
+                    self.forget_group(&group);
+                    pass.kept += 1;
+                    pass.settled(&group);
+                    continue;
+                }
+                // A part of it stands, whose end leads to both on a later page.
+                if !last {
+                    continue;
+                }
+            }
+            let kept: Vec<RunId> = (group.agents.iter())
+                .filter_map(|agent| pass.parts.get(agent))
+                .flatten()
+                .copied()
+                .collect();
+            if !kept.is_empty() {
+                let back = self.parts_back(reader, pass, &kept, until)?;
+                next.push_front((group, false));
+                for part in back.into_iter().rev() {
+                    next.push_front((part, false));
+                }
                 continue;
             }
             let rows = match answers(self, &group) {
