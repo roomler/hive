@@ -64,7 +64,11 @@ fn generated(seed: u64, events: i64) -> (Vec<String>, Vec<EventId>) {
         let text = match draw.below(16) {
             0 => turn_started(minute, (s, t)),
             1 | 2 => called(minute, 1, (s, t), call, draw.of(&tools)),
-            3 | 4 => requested(minute, 1, (s, t), call, draw.of(&tools)),
+            3 | 4 => {
+                let asked = requested(minute, 1, (s, t), call, draw.of(&tools));
+                let source = draw.of(&["hook", "launch_stream"]);
+                asked.replace(r#""source":"hook""#, &format!(r#""source":"{source}""#))
+            }
             5 | 6 => decided(minute, 1, (s, t), call, draw.of(&["allow", "deny"])),
             7..=9 => {
                 let place = draw.of(&[At::Installation, At::Session(s), At::Turn(s, t)]);
@@ -138,6 +142,7 @@ fn unasked_walked(inbox: &Inbox, requests: &[EventId]) -> Vec<EventId> {
         .filter_map(|id| inbox.request(*id))
         .filter(|request| inbox.items_about(request.event).is_empty())
         .filter(|request| inbox.outcome(request.event) == Outcome::Pending)
+        .filter(|request| inbox.on_stream(request.event) || !inbox.launched(request.session))
         .map(|request| (request.at, request.event))
         .collect();
     unasked.sort_unstable();

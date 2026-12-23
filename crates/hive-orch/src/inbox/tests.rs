@@ -24,6 +24,7 @@ mod ends;
 mod fold;
 mod in_force;
 mod rank;
+mod streamed;
 mod takes;
 mod waiting;
 
