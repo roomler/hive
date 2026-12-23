@@ -585,6 +585,42 @@ fn an_environment_that_leads_to_no_session_lets_the_sender_pass_and_is_said() {
     }
 }
 
+/// The person types a command in a terminal that they opened as administrator, while a session runs
+/// that was started in another such terminal. What started the terminal has ended, and the system
+/// refuses the daemon the environment, as it does for all that the session starts. So the command is
+/// refused though it was typed by itself, and the refusal sends the person to a terminal that was not
+/// opened as administrator. There the environment reads, and the same command is the person's.
+#[test]
+fn a_terminal_opened_as_administrator_beside_such_a_session_is_sent_to_an_ordinary_one() {
+    use crate::daemon::inbox::sender::{Persons, not_the_persons};
+    use hive_core::needs::NeedsYouId;
+    let elevated = (session(1), 9);
+    // The terminal 2, whose starter 1 is gone, the shells 3 and 4, and the command 5.
+    let mut drawn = five();
+    drawn.says(1, Named::Gone);
+    let harnesses = [(elevated.0, under(elevated.1, 15))];
+    let asked = NeedsYouId::new(Timestamp::MIN, [7; RANDOM_BYTES]);
+    for (around, refused) in [(Around::Unread, true), (Around::Silent, false)] {
+        drawn.says_around(5, around);
+        let whose = climbed(&held(&[5]), &harnesses, &mut drawn);
+        assert_eq!(whose, Whose::Unplaced(Untold::Gone, around));
+        for persons in [
+            Persons::Item(asked),
+            Persons::Prompt(session(1)),
+            Persons::Code,
+            Persons::Page,
+        ] {
+            let not = not_the_persons(whose, persons, None, Some(elevated));
+            assert_eq!(not.is_some(), refused, "{persons:?}, {around:?}");
+            if let Some(not) = not {
+                let says = not.refuses().message;
+                let way = "in a terminal that no session started and that was not opened as administrator";
+                assert!(says.contains(way), "{persons:?}: {says}");
+            }
+        }
+    }
+}
+
 /// The system gives the number of a harness that ended to a later process, so a number that an
 /// environment names counts only for a process that is a harness: one that runs the program of one, or
 /// one that the watch holds, whatever is said of its program.
