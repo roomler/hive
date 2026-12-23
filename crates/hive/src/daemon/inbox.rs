@@ -110,11 +110,12 @@ use hive_core::needs::{
 };
 use hive_core::spine::Project;
 use hive_core::time::{Duration, Timestamp};
-use hive_orch::inbox::due::{Due, Projects, Take, cause, due, takes};
-use hive_orch::inbox::item::State;
+use hive_orch::inbox::due::{Due, Projects, Take, cause, due, take_of, takes};
+use hive_orch::inbox::item::{Entry, State};
 use hive_orch::inbox::record::Inbox;
-use hive_orch::inbox::rules::{Form, StandingRule};
+use hive_orch::inbox::rules::{Form, Scope, StandingRule};
 use hive_orch::inbox::source::{Id, PERMISSION_OPTIONS, Question, Raise, permissions};
+use hive_registry::kinds::inbox::DeclaredRule;
 use hive_store::contract::{BlobError, Blobs, Passed, Sanitizer};
 use hive_store::projections::tree::Tree;
 
@@ -174,7 +175,7 @@ impl Words {
     }
 
     /// Whether the sanitizer passed `words` as they are, and masked nothing in them.
-    fn shows(&self, words: &str) -> bool {
+    pub fn shows(&self, words: &str) -> bool {
         matches!(self, Self::Passed(passed) if passed.body() == words.as_bytes())
     }
 
@@ -208,31 +209,65 @@ pub fn withheld(entropy: &dyn Entropy) -> Result<BodyRef, Unwritten> {
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct InForce {
     rules: Vec<StandingRule>,
+    /// The same rules in the same order, each with the file and the line at which it stands.
+    declared: Vec<DeclaredRule>,
     /// The project above each project that has one.
     above: BTreeMap<ProjectId, ProjectId>,
 }
 
 impl InForce {
     /// The rules `rules` over the project tree `projects`.
-    pub fn new(rules: Vec<StandingRule>, projects: &[Project]) -> Self {
+    pub fn new(declared: Vec<DeclaredRule>, projects: &[Project]) -> Self {
         let above = projects
             .iter()
             .filter_map(|project| Some((project.id, project.parent?)))
             .collect();
-        Self { rules, above }
+        Self {
+            rules: declared.iter().map(|one| one.rule.clone()).collect(),
+            declared,
+            above,
+        }
     }
 
-    /// What of the rules `rules` of the definition files holds over the project tree `projects`
+    /// What of the rules `declared` of the definition files holds over the project tree `projects`
     /// while the person confirmed none of them: those that always ask, and none that answers, by a
     /// yes or by taking a recommendation. It is the one place that holds them back.
-    pub fn unconfirmed(mut rules: Vec<StandingRule>, projects: &[Project]) -> Self {
-        rules.retain(|rule| !answers(rule));
-        Self::new(rules, projects)
+    pub fn unconfirmed(mut declared: Vec<DeclaredRule>, projects: &[Project]) -> Self {
+        declared.retain(|one| !answers(&one.rule));
+        Self::new(declared, projects)
     }
 
     /// The rules.
     pub fn rules(&self) -> &[StandingRule] {
         &self.rules
+    }
+
+    /// The rules, each with where it stands.
+    pub fn declared(&self) -> &[DeclaredRule] {
+        &self.declared
+    }
+
+    /// Whether `rule` holds in `project`: everywhere, or in it or a project above it.
+    pub fn holds(&self, rule: &StandingRule, project: ProjectId) -> bool {
+        match &rule.scope {
+            Scope::Everywhere => true,
+            Scope::Projects(named) => (self.upwards(project).iter()).any(|one| named.contains(one)),
+        }
+    }
+
+    /// `project` and the projects above it, nearest first.
+    fn upwards(&self, project: ProjectId) -> Vec<ProjectId> {
+        let mut projects = Vec::new();
+        let mut next = Some(project);
+        while let Some(project) = next {
+            // The registry gives a tree with no loop, and one that it gave would end here.
+            if projects.contains(&project) {
+                break;
+            }
+            projects.push(project);
+            next = self.above.get(&project).copied();
+        }
+        projects
     }
 
     /// The wait of the rule that takes `take`: the longest, where several have its name.
@@ -249,10 +284,7 @@ impl InForce {
 
     /// The projects of the runs of `tree`, as the rules ask them.
     pub fn over<'a>(&'a self, tree: &'a Tree) -> Filed<'a> {
-        Filed {
-            above: &self.above,
-            tree,
-        }
+        Filed { rules: self, tree }
     }
 }
 
@@ -293,11 +325,12 @@ impl Standing {
     }
 
     /// The rules in force from `now` on. Rules that say what those before said, over the same
-    /// project tree, came into force when those did.
+    /// project tree, came into force when those did, also where they stand at other lines now.
     pub fn define(&mut self, rules: Arc<InForce>, now: Timestamp) {
-        if *rules != *self.rules {
-            (self.rules, self.since) = (rules, now);
+        if (&rules.rules, &rules.above) != (&self.rules.rules, &self.rules.above) {
+            self.since = now;
         }
+        self.rules = rules;
     }
 
     /// The rules in force.
@@ -338,37 +371,52 @@ impl Standing {
         let mut taken = takes(inbox, rules, &self.rules.over(tree), now);
         let raised = self.saw();
         taken.retain(|take| {
-            let Some(wait) = self.rules.wait(take) else {
-                return false;
-            };
-            let first = Duration::from_millis(SEEN_FIRST).map_or(wait, |first| wait.min(first));
-            let passed = |from: Timestamp, wait| from.checked_add(wait).is_some_and(|at| at <= now);
-            passed(self.since, first) && raised.get(&take.item).is_none_or(|at| passed(*at, wait))
+            self.earliest(take, raised.get(&take.item))
+                .is_some_and(|at| at <= now)
         });
         taken
+    }
+
+    /// The first time at which the clock of the daemon lets a rule take `take`, whatever the time of
+    /// the raise says: once the person had time to see it, and once the wait of the rule passed from
+    /// `raised`, where that clock saw the item raised. `None` where no rule with a wait takes it.
+    fn earliest(&self, take: &Take, raised: Option<&Timestamp>) -> Option<Timestamp> {
+        let wait = self.rules.wait(take)?;
+        let first = Duration::from_millis(SEEN_FIRST).map_or(wait, |first| wait.min(first));
+        let seen = self.since.checked_add(first)?;
+        match raised {
+            Some(raised) => Some(seen.max(raised.checked_add(wait)?)),
+            None => Some(seen),
+        }
+    }
+
+    /// When a rule takes the recommendation of `entry`, an item of `inbox` whose runs `tree` files,
+    /// and what it takes, as [`Standing::takes`] will: for a surface that shows it to the person
+    /// before. `None` where no rule will, also where the item expires before that.
+    pub fn take_of(
+        &self,
+        inbox: &Inbox,
+        entry: &Entry,
+        tree: &Tree,
+        now: Timestamp,
+    ) -> Option<(Timestamp, Take)> {
+        let (at, take) = take_of(inbox, entry, &self.rules.rules, &self.rules.over(tree), now)?;
+        let at = at.max(self.earliest(&take, self.saw().get(&take.item))?);
+        let expires = entry.raised.deadline.is_some_and(|deadline| deadline <= at);
+        (!expires).then_some((at, take))
     }
 }
 
 /// The projects of a run: that of its start as the tree files it, and those above it in the
 /// project tree of the registry. A run that the tree does not hold has none that is known.
 pub struct Filed<'a> {
-    above: &'a BTreeMap<ProjectId, ProjectId>,
+    rules: &'a InForce,
     tree: &'a Tree,
 }
 
 impl Projects for Filed<'_> {
     fn of(&self, run: RunId) -> Option<Vec<ProjectId>> {
-        let mut projects = Vec::new();
-        let mut next = Some(self.tree.run(run)?.project);
-        while let Some(project) = next {
-            // The registry gives a tree with no loop, and one that it gave would end here.
-            if projects.contains(&project) {
-                break;
-            }
-            projects.push(project);
-            next = self.above.get(&project).copied();
-        }
-        Some(projects)
+        Some(self.rules.upwards(self.tree.run(run)?.project))
     }
 }
 
@@ -662,8 +710,8 @@ pub fn falls_due(
 }
 
 /// The events of what the standing rules take at `now` by the clock of the daemon: each the answer
-/// of its rule to the item, at `now`, with the recommended option and no words, in the order of the
-/// numbers of the items. What falls due at `now` ([`falls_due`]) is written before, as an item
+/// of its rule to the item, at `now`, in the run, the agent, the session and the turn of its raise, with
+/// the recommended option and no words, in the order of the numbers of the items. What falls due at `now` ([`falls_due`]) is written before, as an item
 /// whose deadline passed expires and is not taken.
 pub fn rule_takes(
     inbox: &Inbox,
@@ -684,11 +732,7 @@ pub fn rule_takes(
                 rule: take.rule,
                 project: take.project,
             }),
-            Data::NeedsYouAnswered(Answered {
-                item: take.item,
-                choice: Some(take.choice),
-                text: None,
-            }),
+            Data::NeedsYouAnswered(Answered::new(take.item, Some(take.choice), None)),
         )?);
     }
     Ok(events)
@@ -728,6 +772,7 @@ fn event(
 }
 
 pub mod sender;
+pub mod serve;
 
 #[cfg(test)]
 pub(crate) mod tests;

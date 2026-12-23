@@ -54,6 +54,16 @@
 //!
 //! [`Serve`]: super::parts::Serve
 //!
+//! # A read of bodies
+//!
+//! The writer of the store alone reads a body, and each hook waits for the job of the writer that runs
+//! before its own. So an answer that needs bodies ([`Reply::Reading`]) is read in steps, each a job of
+//! its own that reads a few bodies and writes nothing ([`step`]), and the next one is handed once the one
+//! before gave what it read: a hook that comes meanwhile waits for one step at the most, however long
+//! the answer is and however many are read at once, since the reads take turns (`live.rs`, Beside the
+//! lock). The answer is made of what was read as work beside the lock. A client that goes ends the read
+//! between two steps, and a writer that takes no job answers it `503 busy`.
+//!
 //! # A part that writes
 //!
 //! A part of the daemon writes through [`Write`], which its start is given
@@ -110,14 +120,19 @@ use hive_api::contract::command::KEPT_HOURS;
 use hive_api::contract::cursor::AnyUuid;
 use hive_api::server::{Answer, State};
 use hive_core::actor::Actor;
+use hive_core::body::BodyRef;
 use hive_core::clock::Clock;
 use hive_core::event::{Data, EventId, Source};
 use hive_core::time::Timestamp;
-use hive_store::contract::{Position, Projection, Reader, Store, StoreError, Writer, catch_up};
+use hive_orch::inbox::record::Inbox;
+use hive_store::contract::{
+    Blobs, Position, Projection, Reader, Store, StoreError, Writer, catch_up,
+};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 
 use super::hub::{Hub, NotWritten};
+use super::inbox::serve::Shown;
 use super::quiet::Look;
 use super::sources::Deadline;
 
@@ -130,6 +145,8 @@ pub struct Serving<'a> {
     pub state: &'a State<'a>,
     /// The actor of the credential of the request: the actor of a command, which no body names.
     pub actor: Option<&'a Actor>,
+    /// What the routes of the inbox read beside that state (`inbox/serve.rs`).
+    pub inbox: Shown<'a>,
 }
 
 /// What a served resource answers a request with.
@@ -140,6 +157,9 @@ pub enum Reply {
     Command(Command),
     /// Work that reads files, which runs once the lock of the hub is free.
     Aside(Aside),
+    /// A read that needs bodies, which the writer of the store alone reads (the module doc, A read of
+    /// bodies).
+    Reading(Box<dyn Reading>),
 }
 
 /// Work that the daemon runs on a thread that may block, once the lock of the hub is free (the
@@ -198,6 +218,48 @@ pub enum Next {
     End,
 }
 
+/// A read that needs bodies of the store (the module doc, A read of bodies). It holds what it needs of
+/// the views, copied.
+pub trait Reading: Send {
+    /// The next body that the answer needs, each once, or `None` where it has them all.
+    fn next(&mut self) -> Option<BodyRef>;
+
+    /// Takes the body that [`Reading::next`] named, or `None` where the store does not give it. It runs
+    /// on the thread of the writer, so it keeps what the answer needs of the body and does no more.
+    fn took(&mut self, body: BodyRef, bytes: Option<Vec<u8>>);
+
+    /// The answer, once every body was taken. It runs beside the lock.
+    fn answer(self: Box<Self>) -> Answer;
+}
+
+impl core::fmt::Debug for dyn Reading {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Reading").finish_non_exhaustive()
+    }
+}
+
+/// The most bodies that one step of a read takes.
+pub const STEP_BODIES: usize = 16;
+
+/// The bytes past which a step of a read takes no further body.
+pub const STEP_BYTES: usize = 128 * 1024;
+
+/// One step of `reading` on the thread of the writer, and whether the read may need another one. No
+/// job of the hub gives way to it.
+pub(crate) fn step(reading: &mut dyn Reading, blobs: &dyn Blobs) -> bool {
+    let (mut bodies, mut bytes) = (0, 0);
+    while bodies < STEP_BODIES && bytes < STEP_BYTES {
+        let Some(body) = reading.next() else {
+            return false;
+        };
+        let read = blobs.get(&body).ok();
+        bodies += 1;
+        bytes += read.as_ref().map_or(0, Vec::len);
+        reading.took(body, read);
+    }
+    true
+}
+
 /// The writer of the store, as a job of a command or of a part holds it.
 pub trait Writing {
     /// Reads the store as the writer sees it: what the commits and the jobs before this one in its
@@ -206,6 +268,21 @@ pub trait Writing {
 
     /// The writer, which appends.
     fn writer(&mut self) -> &mut dyn Writer;
+}
+
+/// The writer of the store as the job of a command of the inbox holds it: beside the writer, its
+/// own copy of the inbox, which the jobs of the hooks ask too (`inbox.rs`), and its bodies.
+pub trait Deciding: Writing {
+    /// Reads the writer's own copy of the inbox, with what the jobs before this one wrote.
+    /// `read` is called once.
+    ///
+    /// # Errors
+    ///
+    /// The error of the store where the copy did not catch up, and `read` is then not called.
+    fn inbox(&mut self, read: &mut dyn FnMut(&Inbox)) -> Result<(), StoreError>;
+
+    /// The bodies of the store.
+    fn blobs(&mut self) -> &mut dyn Blobs;
 }
 
 /// How a job reads the store as the writer sees it (`keep.rs`, `Keeper::own_view`).
@@ -273,7 +350,7 @@ pub enum Decided {
 }
 
 /// The job of a command: it checks what the command asks and writes the event that records it.
-pub type Job = Box<dyn FnOnce(&mut dyn Writing) -> Result<Decided, StoreError> + Send>;
+pub type Job = Box<dyn FnOnce(&mut dyn Deciding) -> Result<Decided, StoreError> + Send>;
 
 /// A command, as a route of a served resource gives it: its job, and its answer to its id sent
 /// again with another path or body.
@@ -287,6 +364,15 @@ impl Command {
     /// answered with `conflict`: the route's own `409 command_conflict`.
     pub fn new(
         job: impl FnOnce(&mut dyn Writing) -> Result<Decided, StoreError> + Send + 'static,
+        conflict: Answer,
+    ) -> Self {
+        Self::deciding(|deciding| job(deciding), conflict)
+    }
+
+    /// As [`Command::new`], for a job that is judged against the writer's own copy of the inbox
+    /// ([`Deciding`]).
+    pub fn deciding(
+        job: impl FnOnce(&mut dyn Deciding) -> Result<Decided, StoreError> + Send + 'static,
         conflict: Answer,
     ) -> Self {
         Self {

@@ -31,6 +31,8 @@ Each item carries where it came from (run, agent and path in the tree), the ques
 
 The API gives the words of an item with it: the question, each option with what the agent then does, and the answer in force where it was given in words. They are sanitised before the API gives them, as every text is that Hive stores and that may hold a secret ([Sanitizer](sanitizer.md)), and each text is bounded and says where it was cut. A second read gives the words of one item whole, up to a far larger bound, so that a surface can show a long call to its end before the person allows it. The words come from an agent, so every surface draws them as text alone: no markup, no link and no control character in them is acted on.
 
+An answer in words is kept as the person wrote it, or not at all. Where the sanitizer would hold back or change a part of the words, the whole answer is refused, also the option that came with them, and the person writes it again without what looks like a secret.
+
 The question of a permission shows the call as the session asked for it, since the person grants a call and not a tool. The item offers the yes only where it shows the whole call. Where the harness gave no call to show, where the sanitizer held it back or masked a part of it, or where it is longer than the API gives of one text, the question says so, and the refusal is the only option. The person then reads the call in the session and allows it there, or refuses it here.
 
 An item's options do not change once it is raised. The recommendation and the choice of an answer name an option by its place in the list, and rest on that.
