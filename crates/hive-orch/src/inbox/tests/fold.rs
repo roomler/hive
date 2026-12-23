@@ -49,7 +49,7 @@ fn life(
 }
 
 /// The start of run `n`, its agent and its session.
-fn started(minute: i64, n: u8) -> Vec<String> {
+pub(super) fn started(minute: i64, n: u8) -> Vec<String> {
     vec![
         life(
             minute,
@@ -83,7 +83,7 @@ fn started(minute: i64, n: u8) -> Vec<String> {
 }
 
 /// The end of the session of run `n`, and a minute later of the run.
-fn ended(minute: i64, n: u8) -> Vec<String> {
+pub(super) fn ended(minute: i64, n: u8) -> Vec<String> {
     vec![
         session_ended(minute, n),
         life(
@@ -107,7 +107,7 @@ fn closing(minute: i64, n: u8, place: At, kind: &str, data: Value) -> String {
 }
 
 /// The answer of the person to item `n`, at a place.
-fn answered_at(minute: i64, n: u8, place: At) -> String {
+pub(super) fn answered_at(minute: i64, n: u8, place: At) -> String {
     closing(
         minute,
         n,

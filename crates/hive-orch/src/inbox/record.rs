@@ -40,6 +40,20 @@
 //! no read until its group comes back, and a restart over the log keeps the same.
 //! This keeps a little only where an event stands away from its raise, which Hive does not write;
 //! an item closed at its own place is forgotten whole.
+//!
+//! An event that comes again with another text, as the call of a tool that a hook and then the
+//! stream of a launch give, takes the place of the earlier one, which the inbox finds by its id
+//! where it kept it: the calls of a turn, the decisions of a session, its turns and its ends. What
+//! waits is read from those as before. An event of an item, which Hive writes, and one that this
+//! build no longer reads, have the group of the event taken from the log again
+//! ([`Parted::step_back`]): the inbox forgets every event of the group, those of items that wait
+//! too, and keeps what the events of other groups say of the same items, and what it keeps apart of
+//! a session that folded from the group as a part, whose events do not come again. Three cases are
+//! left to a rebuild: a request or a turn of the group that a session outside it names too, since
+//! each then holds what the other's events say; an answer, an expiry, a withdrawal or a
+//! deferral that comes again about an item of which the inbox holds no raise, since that item may
+//! have folded as closed by it; and a raise that comes again, or an event that may have been one,
+//! where the inbox does not hold it: its item may have folded, and left its place in the order.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -51,7 +65,8 @@ use hive_core::id::{AgentId, ExternalId, RunId, SessionId, TurnId};
 use hive_core::needs::{Answer, NeedsYouId, NeedsYouKind, RaisedItem};
 use hive_core::time::Timestamp;
 use hive_store::contract::{Projection, Reads, Stored};
-use hive_store::log::fold::{Group, Key as GroupKey, Parted};
+use hive_store::log::fold::{Before, Group, Key as GroupKey, Parted};
+use uuid::Uuid;
 
 use super::item::{Deferral, Entry, Given, Number, Outcome};
 
@@ -71,6 +86,9 @@ pub const READS: &[&str] = &[
     "session.launched",
     "session.ended",
 ];
+
+/// The kind of a raise.
+const RAISED: &str = "needs_you.raised";
 
 /// The place of an event in the order of the inbox: its time, and then its id.
 pub type Key = (Timestamp, EventId);
@@ -250,6 +268,8 @@ pub struct Inbox {
     turns_ended: BTreeMap<TurnId, BTreeSet<Key>>,
     sessions_ended: BTreeMap<SessionId, BTreeSet<Key>>,
     launched: BTreeSet<SessionId>,
+    /// Whether a raise may have come again that it does not hold, until the rebuild that follows.
+    unplaced: bool,
 }
 
 impl Inbox {
@@ -617,6 +637,115 @@ impl Inbox {
         self.rewait(item.id);
     }
 
+    /// Takes an event that comes again in place of the earlier text of its id, which was of the
+    /// same kind, session and turn, and says whether what it then holds is known: it is not for an
+    /// event of an item, nor where the new text no longer names what the earlier one was kept
+    /// under.
+    fn take_again(&mut self, event: &Event) -> bool {
+        let mut keys = None;
+        match &event.data {
+            // A request is kept by its id, and a launch says nothing but that it was.
+            Data::PermissionRequested(_) | Data::SessionLaunched(_) => {}
+            Data::ToolCalled(_) => {
+                if let Some(calls) = event.turn.and_then(|turn| self.calls.get_mut(&turn)) {
+                    calls.retain(|(_, held), _| *held != event.id);
+                }
+            }
+            Data::TurnStarted(_) => {
+                keys = (event.session).and_then(|session| self.turns_started.get_mut(&session));
+            }
+            Data::TurnEnded(_) => {
+                keys = event.turn.and_then(|turn| self.turns_ended.get_mut(&turn));
+            }
+            Data::SessionEnded(_) => {
+                keys = (event.session).and_then(|session| self.sessions_ended.get_mut(&session));
+            }
+            Data::PermissionDecided(decided) => {
+                let (Some(session), Some(_)) = (event.session, &decided.harness_id) else {
+                    return false;
+                };
+                self.undecide(session, event.id);
+            }
+            _ => return false,
+        }
+        if let Some(keys) = keys {
+            keys.retain(|(_, held)| *held != event.id);
+        }
+        self.take(event);
+        true
+    }
+
+    /// Whether it holds a raise by the id of its event.
+    fn holds_raise(&self, id: Uuid) -> bool {
+        let mut raises = self.items.values().flat_map(|parts| parts.raises.keys());
+        raises.any(|(_, event)| event.as_bytes() == id.as_bytes())
+    }
+
+    /// Takes back a decision of a session, whichever call it named.
+    fn undecide(&mut self, session: SessionId, event: EventId) {
+        let Some(of) = self.of_session.get_mut(&session) else {
+            return;
+        };
+        let decisions = &mut self.decisions;
+        of.decided.retain(|call| {
+            let key = (session, call.clone());
+            let Some(held) = decisions.get_mut(&key) else {
+                return false;
+            };
+            held.retain(|(_, held), _| *held != event);
+            let left = !held.is_empty();
+            if !left {
+                decisions.remove(&key);
+            }
+            left
+        });
+    }
+
+    /// Takes back every event of an item for which `gone` says so, by its id and its place, and
+    /// the item where none is left.
+    fn part_with(&mut self, item: NeedsYouId, gone: &dyn Fn(EventId, &Place) -> bool) {
+        let Some(parts) = self.items.get_mut(&item) else {
+            return;
+        };
+        // By name, so that what an item comes to hold does not compile until it is taken back here.
+        let Parts {
+            raises,
+            answers,
+            expiries,
+            withdrawals,
+            deferrals,
+            closed_at,
+        } = &mut *parts;
+        let before = raises.first_key_value().map(|(&(at, _), _)| at);
+        raises.retain(|(_, event), raise| !gone(*event, &(raise.run, raise.session)));
+        let after = raises.first_key_value().map(|(&(at, _), _)| at);
+        closed_at.retain(|(_, event), place| !gone(*event, place));
+        answers.retain(|key, _| closed_at.contains_key(key));
+        expiries.retain(|key| closed_at.contains_key(key));
+        withdrawals.retain(|key, _| closed_at.contains_key(key));
+        deferrals.retain(|key, _| closed_at.contains_key(key));
+        if *parts == Parts::default() {
+            self.items.remove(&item);
+        }
+        if let Some(at) = before {
+            self.waits.remove(&(at, item));
+        }
+        // An item whose place stays is not moved: that would shift the rest of the list for each item.
+        if before != after {
+            if let Some(at) = before
+                && let Ok(place) = self.order.binary_search(&(at, item))
+            {
+                self.order.remove(place);
+            }
+            if let Some(at) = after
+                && let Err(place) = self.order.binary_search(&(at, item))
+            {
+                self.order.insert(place, (at, item));
+            }
+        }
+        self.rewait(item);
+    }
+
     /// Puts an item in the index of what waits, or takes it out, as where it stands says.
     fn rewait(&mut self, item: NeedsYouId) {
         let Some(parts) = self.items.get(&item) else {
@@ -688,26 +817,58 @@ impl Inbox {
         let Some(of) = self.of_session.remove(&session) else {
             return;
         };
-        for item in &of.items {
+        let OfSession {
+            requests: of_requests,
+            decided,
+            turns,
+            items: of_items,
+        } = of;
+        for item in &of_items {
             self.forget_item(*item);
         }
-        for request in &of.requests {
-            if let Some(asked) = self.requests.remove(request) {
-                self.open.remove(&(asked.at, asked.event));
+        // By name, as in `step_back`, so that a new table does not compile until it is said here
+        // what a session leaves of it.
+        let Self {
+            requests,
+            open,
+            reports,
+            asked_by,
+            decisions,
+            calls,
+            turns_ended,
+            turns_started,
+            sessions_ended,
+            launched,
+            // Of the items, which went above. The order of the numbers is kept.
+            items: _,
+            order: _,
+            waits: _,
+            // Where the session itself went from.
+            of_session: _,
+            kept: _,
+            // Of a run and no session.
+            of_run: _,
+            kept_runs: _,
+            // Of no group.
+            unplaced: _,
+        } = self;
+        for request in &of_requests {
+            if let Some(asked) = requests.remove(request) {
+                open.remove(&(asked.at, asked.event));
             }
-            self.reports.remove(request);
-            self.asked_by.remove(request);
+            reports.remove(request);
+            asked_by.remove(request);
         }
-        for call in of.decided {
-            self.decisions.remove(&(session, call));
+        for call in decided {
+            decisions.remove(&(session, call));
         }
-        for turn in &of.turns {
-            self.calls.remove(turn);
-            self.turns_ended.remove(turn);
+        for turn in &turns {
+            calls.remove(turn);
+            turns_ended.remove(turn);
         }
-        self.turns_started.remove(&session);
-        self.sessions_ended.remove(&session);
-        self.launched.remove(&session);
+        turns_started.remove(&session);
+        sessions_ended.remove(&session);
+        launched.remove(&session);
     }
 
     /// The fold of a session of a folded group: forgotten whole where none of its items waits and
@@ -786,6 +947,115 @@ impl Parted for Inbox {
         for run in kept {
             self.part_run(run);
         }
+    }
+
+    /// In place, an event of a call, a request, a decision, a turn or the life of a session, of one
+    /// kind, one session and one turn in every text of its id, where this build reads the new one.
+    fn takes_again(&mut self, event: &Stored, before: &Before) -> bool {
+        let id = event.event.id();
+        let may_be_raise = !before.same_kind()
+            || (event.stated.kind.as_ref()).is_some_and(|kind| kind.as_str() == RAISED);
+        if may_be_raise && !self.holds_raise(id) {
+            self.unplaced = true;
+        }
+        let ReadEvent::Read(event) = &event.event else {
+            return false;
+        };
+        before.same_kind() && before.same_tree() && self.take_again(event)
+    }
+
+    /// Takes back every event of the group, those of the items that wait too, and keeps what events
+    /// of other groups say of the same items and what it keeps apart of a part of the group. It
+    /// says `false` in the three cases that the module leaves to a rebuild.
+    fn step_back(&mut self, group: &Group, again: &BTreeSet<Uuid>) -> bool {
+        let sessions = &group.sessions;
+        let came = |event: EventId| again.contains(&Uuid::from_bytes(*event.as_bytes()));
+        let gone = |event: EventId, (run, session): &Place| {
+            came(event)
+                || match session {
+                    Some(session) => sessions.contains(session),
+                    None => run.is_some_and(|run| group.runs.contains(&run)),
+                }
+        };
+        let closes_unraised = (self.items.values()).any(|parts| {
+            parts.raises.is_empty() && parts.closed_at.keys().any(|(_, event)| came(*event))
+        });
+        let (mut requests, mut turns) = (BTreeSet::new(), BTreeSet::new());
+        for of in sessions
+            .iter()
+            .filter_map(|session| self.of_session.get(session))
+        {
+            requests.extend(&of.requests);
+            turns.extend(&of.turns);
+        }
+        // A raise at no session is of the group too, and so is the request that it is about.
+        for ((_, event), raise) in self.items.values().flat_map(|parts| &parts.raises) {
+            if let NeedsYouKind::Permission { request } = &raise.item.kind
+                && gone(*event, &(raise.run, raise.session))
+            {
+                requests.insert(*request);
+            }
+        }
+        let elsewhere = (self.of_session.iter()).any(|(session, of)| {
+            !sessions.contains(session)
+                && !(of.requests.is_disjoint(&requests) && of.turns.is_disjoint(&turns))
+        });
+        if self.unplaced || closes_unraised || elsewhere {
+            return false;
+        }
+        let items: Vec<NeedsYouId> = self.items.keys().copied().collect();
+        for item in items {
+            self.part_with(item, &gone);
+        }
+        for session in sessions {
+            if let Some(of) = self.of_session.get_mut(session) {
+                of.items.clear();
+            }
+            self.forget_session(*session);
+        }
+        // By name, so that a new table does not compile until it is said here how the group is taken
+        // out of it.
+        let Self {
+            items,
+            of_run,
+            kept_runs,
+            asked_by,
+            // With each item, in `part_with`.
+            order: _,
+            waits: _,
+            // With each session, in `forget_session`.
+            open: _,
+            of_session: _,
+            kept: _,
+            requests: _,
+            reports: _,
+            calls: _,
+            decisions: _,
+            turns_started: _,
+            turns_ended: _,
+            sessions_ended: _,
+            launched: _,
+            // Asked above: a rebuild clears it.
+            unplaced: _,
+        } = self;
+        for run in &group.runs {
+            of_run.remove(run);
+            kept_runs.remove(run);
+        }
+        // An item raised at no session of the group may be about one of its requests.
+        for request in &requests {
+            asked_by.remove(request);
+        }
+        for (item, parts) in &*items {
+            for raise in parts.raises.values() {
+                if let NeedsYouKind::Permission { request } = &raise.item.kind
+                    && requests.contains(request)
+                {
+                    asked_by.entry(*request).or_default().insert(*item);
+                }
+            }
+        }
+        true
     }
 
     /// Whether it holds a session or a run for a group that stands: what it keeps apart for an
