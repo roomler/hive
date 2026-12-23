@@ -52,6 +52,7 @@ flowchart LR
 | Kind | Proposal |
 |---|---|
 | events | kept. After a set time, fine-grained steps are compacted into per-turn roll-ups |
+| a conversation that the person reads | never stored. It is read from the harness's own file while somebody looks |
 | transcript copies | pruned after a set time. The pointer and the roll-ups stay |
 | handoffs, packs, briefs | kept. They are small and they are the knowledge base |
 | artifacts | pointers kept. Bodies follow the project's own rules |

@@ -1,0 +1,422 @@
+//! The conversation of a session over the socket of a daemon: read as pages, followed as it grows,
+//! and gone on with after a restart.
+//!
+//! Each test serves a daemon in its own process on a home of its own (`kit.rs`). The transcript is
+//! invented and lies in a folder that the importer of that daemon has on its list, so the way from
+//! a session to its file is the real one. The importer ticks and the tail looks on the timer of the
+//! daemon's sources, and a test waits for what it looks for within a bound that only a failure
+//! reaches. What the reader does with a file that changes while it is read stands in the tests
+//! beside its code (`src/transcript/tests.rs`), over files in memory, where no test waits.
+
+mod kit;
+
+use std::fs;
+use std::io::Write as _;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use hive::daemon::home::HOME_VAR;
+use hive_api::contract::transcripts::{UnreadWhy, VIEWERS_MOST};
+
+use kit::{Serving, Transcripts, append, home, line, of_the_worker, starts_the_worker, words};
+
+/// The first lines of the invented session: a question and its answer.
+fn began() -> String {
+    line(1, "user", "count the apples") + &line(2, "assistant", "there are seven")
+}
+
+/// A person who opens a running session reads what was said, and then each line that the harness
+/// writes, once and in its order, and a page read after it holds the same.
+#[test]
+fn a_session_is_read_and_then_followed_line_by_line() {
+    let transcripts = Transcripts::of("read-projects", &began());
+    let home = home("read", &transcripts);
+    let daemon = Serving::start(home.folder(), 1);
+    let session = daemon.session();
+    let page = daemon.read(&session);
+    assert_eq!(words(&page.items), ["count the apples", "there are seven"]);
+    assert_eq!(page.older, None, "the page holds the first line");
+    let newer = page.newer.expect("the end of the page");
+
+    let target = format!("/v1/transcripts/{session}/live");
+    let (status, mut live) = daemon.live(&target, Some(newer.as_str()));
+    assert_eq!(status, 200);
+    live.one("transcript_caught_up");
+    transcripts.append(&line(3, "user", "and the pears"));
+    assert_eq!(live.until("and the pears").0, ["and the pears"]);
+    // Half a line is no line, until its end is written.
+    let whole = line(4, "assistant", "there are nine");
+    let (half, rest) = whole.split_at(40);
+    transcripts.append(half);
+    daemon.soon("the half is seen", || {
+        let page = daemon.page(&format!("/v1/transcripts/{session}"));
+        (page.unfinished.get() > 0).then_some(())
+    });
+    transcripts.append(rest);
+    assert_eq!(live.until("there are nine").0, ["there are nine"]);
+
+    let page = daemon.read(&session);
+    assert_eq!(
+        words(&page.items),
+        [
+            "count the apples",
+            "there are seven",
+            "and the pears",
+            "there are nine"
+        ]
+    );
+    daemon.stop();
+    assert!(live.next().is_none(), "the stream ends whole at the stop");
+}
+
+/// A viewer whose daemon restarts connects again with the cursor of its last frame: what was
+/// written meanwhile comes once, and nothing that it has comes again.
+#[test]
+fn a_viewer_goes_on_after_a_restart_of_the_daemon() {
+    let transcripts = Transcripts::of("restart-projects", &began());
+    let home = home("restart", &transcripts);
+    let daemon = Serving::start(home.folder(), 2);
+    let session = daemon.session();
+    daemon.read(&session);
+    let target = format!("/v1/transcripts/{session}/live");
+    let (_, mut live) = daemon.live(&target, None);
+    live.one("transcript_caught_up");
+    transcripts.append(&line(3, "user", "before the restart"));
+    let (_, cursor) = live.until("before the restart");
+    daemon.stop();
+    transcripts.append(&line(4, "assistant", "while it was down"));
+
+    let daemon = Serving::start(home.folder(), 3);
+    daemon.read(&session);
+    let (_, mut again) = daemon.live(&target, Some(&cursor));
+    assert_eq!(again.until("while it was down").0, ["while it was down"]);
+    again.one("transcript_caught_up");
+    transcripts.append(&line(5, "user", "after it"));
+    assert_eq!(again.until("after it").0, ["after it"]);
+    drop(again);
+    daemon.stop();
+}
+
+/// As many viewers as the daemon takes see each line once, the next is told that the daemon is
+/// busy, and the place of one that goes is free again.
+#[test]
+fn every_viewer_sees_each_line_once_and_one_that_goes_leaves_its_place() {
+    let transcripts = Transcripts::of("viewers-projects", &began());
+    let home = home("viewers", &transcripts);
+    let daemon = Serving::start(home.folder(), 4);
+    let session = daemon.session();
+    daemon.read(&session);
+    let target = format!("/v1/transcripts/{session}/live");
+    let mut viewers: Vec<_> = (0..VIEWERS_MOST)
+        .map(|_| {
+            let (status, mut live) = daemon.live(&target, None);
+            assert_eq!(status, 200);
+            live.one("transcript_caught_up");
+            live
+        })
+        .collect();
+    let (status, body) = daemon.get(&target);
+    assert_eq!((status, body["error"].as_str()), (503, Some("busy")));
+    let (status, _) = daemon.live("/v1/events/live", None);
+    assert_eq!(status, 200, "the viewers take no place of the events");
+
+    transcripts.append(&line(3, "user", "to all of them"));
+    for live in &mut viewers {
+        assert_eq!(live.until("to all of them").0, ["to all of them"]);
+    }
+    viewers.pop();
+    transcripts.append(&line(4, "user", "to those who stay"));
+    for live in &mut viewers {
+        assert_eq!(live.until("to those who stay").0, ["to those who stay"]);
+    }
+    let (_, mut live) = daemon.soon("the place is free again", || {
+        let (status, live) = daemon.live(&target, None);
+        (status == 200).then_some((status, live))
+    });
+    live.one("transcript_caught_up");
+    drop((live, viewers));
+    daemon.stop();
+}
+
+/// A file that the harness wrote anew is another conversation under the same name: its viewer is
+/// told that what it holds does not stand, and an old cursor of a page is refused.
+#[test]
+fn a_transcript_that_is_cut_resets_its_viewer_and_ends_its_cursors() {
+    let transcripts = Transcripts::of("cut-projects", &began());
+    let home = home("cut", &transcripts);
+    let daemon = Serving::start(home.folder(), 5);
+    let session = daemon.session();
+    daemon.read(&session);
+    let newest = daemon.page(&format!("/v1/transcripts/{session}?limit=1"));
+    let older = newest.older.expect("there is an older line");
+    let target = format!("/v1/transcripts/{session}/live");
+    let (_, mut live) = daemon.live(&target, None);
+    live.one("transcript_caught_up");
+
+    let shorter = line(9, "user", "from the start");
+    fs::write(transcripts.path(), &shorter).expect("the file is written anew");
+    let reset = live.one("transcript_reset");
+    assert!(
+        ["cut", "replaced"].contains(&reset.data["reason"].as_str().unwrap_or_default()),
+        "{reset:?}"
+    );
+    transcripts.append(&line(10, "assistant", "as you wish"));
+    assert_eq!(live.until("as you wish").0, ["as you wish"]);
+    let (status, body) = daemon.get(&format!(
+        "/v1/transcripts/{session}?before={}",
+        older.as_str()
+    ));
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (410, Some("cursor_unknown"))
+    );
+    drop(live);
+    daemon.stop();
+}
+
+/// The transcript of an in-session worker is read by the worker's id under its session, and that
+/// of the session holds none of it. An agent that is no worker of the session is not found.
+#[test]
+fn the_transcript_of_a_worker_is_read_by_its_id() {
+    let transcripts = Transcripts::of("worker-projects", &(began() + &starts_the_worker(6)));
+    fs::create_dir_all(transcripts.worker().parent().expect("a folder"))
+        .expect("the folder of the workers");
+    append(
+        &transcripts.worker(),
+        &(of_the_worker(&line(3, "user", "look into the barn"))
+            + &of_the_worker(&line(4, "assistant", "the barn is empty"))),
+    );
+    let home = home("worker", &transcripts);
+    let daemon = Serving::start(home.folder(), 6);
+    let session = daemon.session();
+    let worker = daemon.worker();
+    let page = daemon.read(&format!("{session}?agent={worker}"));
+    assert_eq!(
+        words(&page.items),
+        ["look into the barn", "the barn is empty"]
+    );
+    let page = daemon.read(&session);
+    assert_eq!(words(&page.items), ["count the apples", "there are seven"]);
+
+    let (_, mut live) = daemon.live(
+        &format!("/v1/transcripts/{session}/live?agent={worker}"),
+        None,
+    );
+    live.one("transcript_caught_up");
+    append(
+        &transcripts.worker(),
+        &of_the_worker(&line(5, "assistant", "but the shed is full")),
+    );
+    assert_eq!(live.until("but the shed is full").0.len(), 1);
+    drop(live);
+
+    let unknown = "01900000-0000-7000-8000-000000000001";
+    for target in [
+        format!("/v1/transcripts/{unknown}"),
+        format!("/v1/transcripts/{session}?agent={unknown}"),
+        format!("/v1/transcripts/{session}/live?agent={unknown}"),
+    ] {
+        let (status, body) = daemon.get(&target);
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (404, Some("not_found")),
+            "{target}"
+        );
+    }
+    daemon.stop();
+}
+
+/// A worker that has no transcript is told so, and is never given that of its session.
+#[test]
+fn a_worker_with_no_transcript_is_not_given_that_of_its_session() {
+    let transcripts = Transcripts::of("no-worker-projects", &(began() + &starts_the_worker(3)));
+    let home = home("no-worker", &transcripts);
+    let daemon = Serving::start(home.folder(), 11);
+    let session = daemon.session();
+    daemon.read(&session);
+    let worker = daemon.worker();
+    let page = daemon.page(&format!("/v1/transcripts/{session}?agent={worker}"));
+    assert_eq!(
+        page.unread.map(|unread| unread.why),
+        Some(UnreadWhy::NoneListed)
+    );
+    assert!(page.items.is_empty() && page.newer.is_none());
+    let target = format!("/v1/transcripts/{session}/live?agent={worker}");
+    let (_, mut live) = daemon.live(&target, None);
+    let unread = live.one("transcript_unread");
+    assert_eq!(unread.data["why"], "none_listed", "{unread:?}");
+    drop(live);
+    daemon.stop();
+}
+
+/// Another program puts a file over the transcript while somebody views it, which Windows refuses
+/// while the daemon has it open: it does so for the time of a look alone.
+#[test]
+fn a_file_is_put_over_the_transcript_while_somebody_views_it() {
+    let transcripts = Transcripts::of("over-projects", &began());
+    let home = home("over", &transcripts);
+    let daemon = Serving::start(home.folder(), 12);
+    let session = daemon.session();
+    daemon.read(&session);
+    let target = format!("/v1/transcripts/{session}/live");
+    let (_, mut live) = daemon.live(&target, None);
+    live.one("transcript_caught_up");
+    let aside = transcripts.path().with_extension("aside");
+    fs::write(&aside, began() + &line(3, "user", "put over it")).expect("the lines are written");
+    daemon.soon("the file is put over the transcript", || {
+        fs::rename(&aside, transcripts.path()).ok()
+    });
+    let page = daemon.soon("the importer takes it in", || {
+        let page = daemon.page(&format!("/v1/transcripts/{session}"));
+        (page.items.len() == 3).then_some(page)
+    });
+    assert_eq!(words(&page.items)[2], "put over it");
+    let mut came = live.next().expect("the stream goes on");
+    if came.event == "transcript_unread" {
+        assert_eq!(came.data["why"], "not_looked", "{came:?}");
+        came = live.next().expect("the stream goes on");
+    }
+    assert_eq!(came.event, "transcript_appended", "{came:?}");
+    drop(live);
+    daemon.stop();
+}
+
+/// A session whose transcript is gone says so on the page and on the stream, and its viewer is
+/// told what came once the file is there again.
+#[test]
+fn a_session_whose_transcript_is_gone_says_so() {
+    let transcripts = Transcripts::of("gone-projects", &began());
+    let home = home("gone", &transcripts);
+    let daemon = Serving::start(home.folder(), 7);
+    let session = daemon.session();
+    daemon.read(&session);
+    let target = format!("/v1/transcripts/{session}/live");
+    let (_, mut live) = daemon.live(&target, None);
+    live.one("transcript_caught_up");
+    fs::remove_file(transcripts.path()).expect("the transcript is removed");
+    let unread = live.one("transcript_unread");
+    assert_eq!(unread.data["why"], "gone", "{unread:?}");
+    let page = daemon.page(&format!("/v1/transcripts/{session}"));
+    assert_eq!(page.unread.map(|unread| unread.why), Some(UnreadWhy::Gone));
+    assert!(page.items.is_empty() && page.newer.is_none());
+    // The same lines are there again, with one more: the stream goes on where it stood. To the system
+    // it is another file, which is said where a look finds it before the importer took it in.
+    let aside = transcripts.path().with_extension("aside");
+    fs::write(&aside, began() + &line(3, "user", "it is back")).expect("the lines are written");
+    fs::rename(&aside, transcripts.path()).expect("the file is back");
+    let page = daemon.read(&session);
+    assert_eq!(
+        words(&page.items).last().map(String::as_str),
+        Some("it is back")
+    );
+    let mut back = live.next().expect("the stream goes on");
+    if back.event == "transcript_unread" {
+        assert_eq!(back.data["why"], "not_looked", "{back:?}");
+        back = live.next().expect("the stream goes on");
+    }
+    assert_eq!(back.event, "transcript_appended", "{back:?}");
+    assert_eq!(back.data["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        back.data["items"][0]["content"]["text"]["text"],
+        "it is back"
+    );
+    live.one("transcript_caught_up");
+    drop(live);
+    daemon.stop();
+}
+
+/// No text of a conversation is kept: after it was imported, read and followed, no file of the home
+/// of the daemon holds a word of it.
+#[test]
+fn no_file_of_the_home_holds_a_word_of_a_conversation() {
+    const MARK: &str = "zymurgy-of-the-orchard";
+    let transcripts = Transcripts::of("kept-projects", &began());
+    transcripts.append(&line(3, "user", MARK));
+    let home = home("kept", &transcripts);
+    let daemon = Serving::start(home.folder(), 8);
+    let session = daemon.session();
+    let page = daemon.read(&session);
+    assert!(words(&page.items).contains(&MARK.to_owned()));
+    let (_, mut live) = daemon.live(&format!("/v1/transcripts/{session}/live"), None);
+    live.one("transcript_caught_up");
+    transcripts.append(&line(4, "assistant", MARK));
+    live.until(MARK);
+    drop(live);
+    daemon.stop();
+    let mut files = 0;
+    each_file(home.folder(), &mut |path| {
+        let bytes = fs::read(path).expect("a file of the home reads");
+        files += 1;
+        assert!(
+            !bytes
+                .windows(MARK.len())
+                .any(|window| window == MARK.as_bytes()),
+            "{} holds the text of a conversation",
+            path.display()
+        );
+    });
+    assert!(files > 3, "the home of a daemon that ran holds its files");
+}
+
+fn each_file(folder: &Path, with: &mut dyn FnMut(&Path)) {
+    for entry in fs::read_dir(folder).expect("a folder of the home") {
+        let entry = entry.expect("an entry of it");
+        let path = entry.path();
+        if entry.file_type().expect("its type").is_dir() {
+            each_file(&path, with);
+        } else {
+            with(&path);
+        }
+    }
+}
+
+/// A value that the vault guards leaves the daemon as its handle, on the page and on
+/// the stream, also one that was added while somebody views the conversation.
+#[test]
+fn a_value_of_the_vault_is_masked_on_the_page_and_on_the_stream() {
+    const EARLY: &str = "quince-4417-lantern-marrow";
+    const LATE: &str = "medlar-9023-thimble-gravel";
+    let transcripts = Transcripts::of("masked-projects", &began());
+    transcripts.append(&line(3, "user", &format!("open it with {EARLY} please")));
+    let home = home("masked", &transcripts);
+    fs::write(home.folder().join("vault.toml"), "system = \"none\"\n")
+        .expect("vault.toml is written");
+    let daemon = Serving::start(home.folder(), 9);
+    let session = daemon.session();
+    add(home.folder(), "vault:shop/early", EARLY);
+    let page = daemon.read(&session);
+    assert_eq!(
+        words(&page.items).last().map(String::as_str),
+        Some("open it with vault:shop/early please")
+    );
+    let (_, mut live) = daemon.live(&format!("/v1/transcripts/{session}/live"), None);
+    live.one("transcript_caught_up");
+    add(home.folder(), "vault:shop/late", LATE);
+    transcripts.append(&line(4, "assistant", &format!("{EARLY} or {LATE}")));
+    let said = "vault:shop/early or vault:shop/late";
+    assert_eq!(live.until(said).0, [said]);
+    drop(live);
+    daemon.stop();
+}
+
+/// Adds `value` under `handle` to the vault of `home`, as the person does.
+fn add(home: &Path, handle: &str, value: &str) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hive"))
+        .args(["secrets", "add", handle, "--everywhere"])
+        .env(HOME_VAR, home)
+        .env_remove("HIVE_VAULT_GRANT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the program of the test runs");
+    let mut input = child.stdin.take().expect("its input is a pipe");
+    input.write_all(value.as_bytes()).expect("the value");
+    drop(input);
+    let ran = child.wait_with_output().expect("it ends");
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+}
