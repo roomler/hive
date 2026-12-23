@@ -29,10 +29,11 @@
 //! them goes to the standard error. An item that changed since comes again under its id, and takes the
 //! place of the one before; the text says so in a line of its own.
 //!
-//! The session is named by its id, as `hive steer` names one. The daemon refuses the command from a
-//! process of a session, and its sentence is printed as it says it.
+//! The session is named by its id, or by what a person sees of it on another surface ([`named`]). The
+//! daemon refuses the command from a process of a session, and its sentence is printed as it says it.
 
 pub mod follow;
+mod named;
 mod show;
 pub mod wire;
 
@@ -58,7 +59,6 @@ use super::code::Code;
 use super::look::{self, Fault, Look};
 use super::out::text::printable;
 use super::out::{Gone, Out, shown};
-use super::steer::session::session_of;
 use super::words::{Call, Command, Kind, Run, Value, Word};
 use follow::{Follower, Given, Shows, Stands};
 
@@ -80,10 +80,10 @@ pub const COMMAND: Command = Command {
     words: &[
         Word {
             name: "<session>",
-            value: Value::Id("session"),
+            value: Value::Text("session"),
             many: false,
             required: true,
-            about: "The session, by its id.",
+            about: "The session, by its id, the last 8 characters or more of it, or the name of its run.",
         },
         Word {
             name: "--follow",
@@ -149,21 +149,7 @@ fn act(
     terminal: &dyn Terminal,
     pause: &dyn Fn(Duration),
 ) -> Code {
-    let Some(session) = session_of(call) else {
-        return Code::Words;
-    };
     let parsed = call.parsed;
-    let wanted = Wanted {
-        whose: Whose {
-            session,
-            // The engine held both words to what they take.
-            agent: parsed.one("--agent").and_then(|agent| agent.parse().ok()),
-        },
-        limit: parsed
-            .one("--limit")
-            .and_then(|limit| limit.parse().ok())
-            .unwrap_or(TranscriptQuery::DEFAULT),
-    };
     let look = match Look::open(api, None) {
         Ok(look) => look,
         Err(fault) => return call.fault(&fault),
@@ -176,6 +162,25 @@ fn act(
         let _ = writeln!(call.errors, "{command}: {NOT_SERVED}");
         return Code::Version;
     }
+    let session = match named::session(&look, parsed.one("<session>").unwrap_or_default()) {
+        Ok(session) => session,
+        Err(named::Not::Named(said, code)) => {
+            let _ = writeln!(call.errors, "{command}: {said}");
+            return code;
+        }
+        Err(named::Not::Asked(fault)) => return call.fault(&fault),
+    };
+    let wanted = Wanted {
+        whose: Whose {
+            session,
+            // The engine held both words to what they take.
+            agent: parsed.one("--agent").and_then(|agent| agent.parse().ok()),
+        },
+        limit: parsed
+            .one("--limit")
+            .and_then(|limit| limit.parse().ok())
+            .unwrap_or(TranscriptQuery::DEFAULT),
+    };
     let end = match end_of(&look, &wanted) {
         Ok(end) => end,
         Err(fault) => return call.fault(&fault),
