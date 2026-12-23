@@ -68,8 +68,8 @@
 
 mod ask;
 mod says;
-mod show;
-mod terminal;
+pub(super) mod show;
+pub(super) mod terminal;
 
 use std::fmt::Write as _;
 use std::io;
