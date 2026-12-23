@@ -144,7 +144,8 @@ fn on_one_processor() {
 }
 
 /// A program of the tests below, which plays a harness that writes a line of [`LONG`] bytes, or
-/// sixteen as `many` and none as `quiet`, and a short one, and waits for the end of its input.
+/// sixteen as `many` and none as `quiet` or `deaf`, and a short one, and waits for the end of its
+/// input, or as `deaf` reads none of it.
 /// Without its variable it passes at once.
 #[test]
 #[ignore = "a helper program that the tests of this file start; it does nothing without its variable"]
@@ -157,7 +158,7 @@ fn noisy() {
     long.push(b'\n');
     let longs = match role.to_str() {
         Some("many") => 16,
-        Some("quiet") => 0,
+        Some("quiet" | "deaf") => 0,
         _ => 1,
     };
     for _ in 0..longs {
@@ -168,6 +169,11 @@ fn noisy() {
         .expect("the short line");
     output.flush().expect("the lines");
     drop(output);
+    if role == "deaf" {
+        let (_held, wait) = mpsc::channel::<()>();
+        let _ = wait.recv_timeout(HELPER_MOST);
+        return;
+    }
     let mut rest = String::new();
     while std::io::stdin()
         .read_line(&mut rest)
@@ -419,6 +425,81 @@ fn a_daemon_that_comes_back_follows_the_stream_from_where_it_was() {
     );
 }
 
+/// Where the memory of the process `id` holds `text`: the ranges that it may read, each with how
+/// often it holds it.
+#[cfg(target_os = "linux")]
+fn held_by(id: u32, text: &[u8]) -> Vec<(String, usize)> {
+    use std::io::{Seek as _, SeekFrom};
+
+    let maps = std::fs::read_to_string(format!("/proc/{id}/maps")).expect("the ranges");
+    let mut memory = std::fs::File::open(format!("/proc/{id}/mem")).expect("the memory");
+    let mut held = Vec::new();
+    for range in maps.lines() {
+        let mut fields = range.split_whitespace();
+        let (Some(bounds), Some(rights)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let (from, to) = bounds.split_once('-').expect("a range");
+        let at = |text| u64::from_str_radix(text, 16).expect("an address");
+        let (from, to) = (at(from), at(to));
+        if !rights.starts_with('r') {
+            continue;
+        }
+        let mut bytes = vec![0; usize::try_from(to - from).expect("a length")];
+        // The ranges of the kernel's own are not to be read.
+        if memory.seek(SeekFrom::Start(from)).is_err() || memory.read_exact(&mut bytes).is_err() {
+            continue;
+        }
+        let times = (0..bytes.len())
+            .filter(|at| bytes[*at] == text[0] && bytes[*at..].starts_with(text))
+            .count();
+        if times > 0 {
+            held.push((range.to_owned(), times));
+        }
+    }
+    held
+}
+
+/// A value of the vault reaches the harness by its environment, and the keeper, which lives as long
+/// as the session, holds no copy of it once the harness started.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_secret_of_the_environment_reaches_the_harness_and_stays_in_no_memory_of_the_keeper() {
+    let secret: String = (0..24_u32)
+        .map(|at| format!("{:04x}", at * 2_749 + 7_919))
+        .collect();
+    let home = Home::new("launched-keeper-secret").expect("a folder");
+    let installed = installed(&home, waiting(false));
+    let mut spec = spec(&installed, &home);
+    spec.set.push(("ORCHARD_KEY".into(), secret.clone()));
+    let mut keeper = Started::start(&spec);
+    let reach = keeper.reach();
+    let mut follower = asked(&reach, &Ask::Follow { from: 0 });
+    let _ = told(&mut follower);
+    let record: Record = serde_json::from_slice(
+        &std::fs::read(spec.folder.join(TREE)).expect("the record of the tree"),
+    )
+    .expect("it reads");
+    let given = std::fs::read(format!("/proc/{}/environ", record.harness)).expect("its variables");
+    let variable = format!("ORCHARD_KEY={secret}");
+    assert!(
+        given
+            .split(|byte| *byte == 0)
+            .any(|given| given == variable.as_bytes()),
+        "the harness did not get the variable"
+    );
+    // The end of the value: the system's own list of free memory overwrites the first bytes of what
+    // was let go, and would hide a copy.
+    let held = held_by(keeper.child.id(), &secret.as_bytes()[64..]);
+    assert!(
+        held.is_empty(),
+        "the keeper holds the value of a variable after the start of the harness: {held:?}: look at crates/hive/src/daemon/launched/start.rs"
+    );
+    let mut ending = asked(&reach, &Ask::End);
+    assert!(matches!(told(&mut ending).0, Tell::Ended { .. }));
+    assert!(keeper.ended().is_some(), "the keeper runs on after the end");
+}
+
 #[test]
 fn an_end_ends_the_tree_and_tells_each_follower() {
     let home = Home::new("launched-keeper-end").expect("a folder");
@@ -448,6 +529,40 @@ fn an_end_ends_the_tree_and_tells_each_follower() {
         "the orphan ({orphan}) runs on after the end: look at answer in crates/hive/src/daemon/launched/keeper.rs"
     );
     let (_, _) = to_the_end(&mut following);
+    assert!(
+        started.ended().is_some(),
+        "the keeper runs on after the end"
+    );
+}
+
+/// A line of some length waits in the pipe for a harness that does not read, so the send is told
+/// and an end after it is told within its bounds.
+#[test]
+fn a_line_that_the_harness_does_not_read_holds_neither_its_send_nor_an_end() {
+    let home = Home::new("launched-keeper-unread").expect("a folder");
+    let spec = KeepSpec {
+        program: std::env::current_exe().expect("the path of the test executable"),
+        args: [NOISY, "--exact", "--ignored", "--nocapture", ONE_THREAD]
+            .map(str::to_owned)
+            .to_vec(),
+        remove: Vec::new(),
+        set: vec![(NOISY_ROLE.into(), "deaf".into())],
+        dir: home.folder().to_owned(),
+        folder: home.folder().join("sessions").join("one"),
+    };
+    let mut started = Started::start(&spec);
+    let reach = started.reach();
+    let mut follower = asked(&reach, &Ask::Follow { from: 0 });
+    while !matches!(told(&mut follower), (Tell::Line { .. }, line) if line.ends_with(SHORT_LINE)) {}
+    let line = format!(r#"{{"type":"user","text":"{}"}}"#, "a".repeat(20_000));
+    let mut sending = asked(&reach, &Ask::Send { line, by: None });
+    assert_eq!(told(&mut sending).0, Tell::Sent);
+    let mut ending = asked(&reach, &Ask::End);
+    let (ended, _) = told(&mut ending);
+    assert!(
+        matches!(ended, Tell::Ended { .. }),
+        "the end was not told: {ended:?}"
+    );
     assert!(
         started.ended().is_some(),
         "the keeper runs on after the end"

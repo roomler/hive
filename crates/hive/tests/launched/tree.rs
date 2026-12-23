@@ -10,12 +10,14 @@
 //! starts the keeper without a console, as the daemon starts a keeper, and holds that no process
 //! of the tree runs once the end gave back.
 
+use std::fs::File;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
+use hive::daemon::launched::start::Start;
 use hive::daemon::launched::tree::{Bounds, hold_this_process};
 use hive::daemon::sources::SystemClock;
 use hive_core::clock::Clock as _;
@@ -78,34 +80,42 @@ fn keeper() {
         return;
     };
     let holder = hold_this_process().unwrap_or_else(|error| panic!("the keeper holds: {error}"));
-    let mut command = if let Ok(kind) = std::env::var(KIND) {
-        let mut command =
-            Command::new(std::env::current_exe().expect("the path of the test executable"));
-        command
-            .args([HARNESS_HELPER, "--exact", "--ignored"])
-            .env_remove(ROLE)
-            .env_remove(KIND)
-            .env(HARNESS_ROLE, kind);
-        command
+    let set = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+    let (program, args, remove, set) = if let Ok(kind) = std::env::var(KIND) {
+        (
+            std::env::current_exe().expect("the path of the test executable"),
+            vec![HARNESS_HELPER, "--exact", "--ignored"],
+            vec![ROLE, KIND],
+            vec![set(HARNESS_ROLE, &kind)],
+        )
     } else {
-        let kit = hive_testkit::fake::args::program().unwrap_or_else(|why| panic!("{why:?}"));
-        let mut command = Command::new(kit);
-        for name in VARIABLES {
-            command.env_remove(name);
-        }
-        command
-            .args(["--session-id", SESSION])
-            .env(HOME, &installed)
-            .env(DIALECT, "native");
-        command
+        (
+            hive_testkit::fake::args::program().unwrap_or_else(|why| panic!("{why:?}")),
+            vec!["--session-id", SESSION],
+            VARIABLES.to_vec(),
+            vec![
+                set(HOME, installed.to_str().expect("a folder of text")),
+                set(DIALECT, "native"),
+            ],
+        )
     };
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let owned = |texts: Vec<&str>| texts.into_iter().map(str::to_owned).collect::<Vec<_>>();
+    let nothing = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let mut tree = holder
-        .start(command)
+        .start(Start {
+            program: &program,
+            args: &owned(args),
+            dir: &std::env::current_dir().expect("a working folder"),
+            remove: &owned(remove),
+            set: &set,
+            errors: File::options()
+                .write(true)
+                .open(nothing)
+                .expect("the null device"),
+        })
         .unwrap_or_else(|error| panic!("the keeper starts the harness: {error}"));
+    let mut output = tree.harness().stdout.take().expect("the output");
+    std::thread::spawn(move || std::io::copy(&mut output, &mut std::io::sink()));
     // Held open, so that the harness waits for its follow-up, until the end closes it.
     let input = tree.harness().stdin.take();
     say(&format!("{HARNESS}{}", tree.id()));

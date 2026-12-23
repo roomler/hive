@@ -44,10 +44,12 @@
 //! unsafe code, each allowed by name with its reason.
 
 use std::io;
-use std::process::{Child, ChildStdin, Command, ExitStatus};
+use std::process::ExitStatus;
 
 use hive_core::clock::Clock;
 use hive_core::time::{Duration, Timestamp};
+
+use super::start::{self, Harness, Input, Start};
 
 /// How long an end waits: for the tree to end by itself once it was asked, and then for what was
 /// ended hard.
@@ -89,26 +91,20 @@ pub fn hold_this_process() -> io::Result<Holder> {
 }
 
 impl Holder {
-    /// Starts `command`, the harness, as the first process of the tree: on Windows with no window,
-    /// and on Linux and macOS as the leader of a process group of its own. On Linux it holds a
-    /// pidfd of the harness from its start, by which the end waits until the harness is reaped; a
-    /// system that gives none fails the start, and the harness is ended.
-    pub fn start(self, mut command: Command) -> io::Result<Tree> {
+    /// Starts the harness as the first process of the tree, with an environment of its own that is
+    /// overwritten after it ([`super::start`]): on Windows with no window, and on Linux and macOS as
+    /// the leader of a process group of its own. On Linux it holds a pidfd of the harness from its
+    /// start, by which the end waits until the harness is reaped; a system that gives none fails
+    /// the start, and the harness is ended.
+    pub fn start(self, start: Start<'_>) -> io::Result<Tree> {
         #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt as _;
-            command.creation_flags(windows::FLAGS);
-        }
+        let child = start::start(start, windows::FLAGS)?;
         #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt as _;
-            command.process_group(0);
-        }
         #[cfg_attr(
             not(target_os = "linux"),
             allow(unused_mut, reason = "the harness is ended here on Linux alone")
         )]
-        let mut child = command.spawn()?;
+        let mut child = start::start(start)?;
         #[cfg(target_os = "linux")]
         let pidfd = match linux::pidfd_of(child.id()) {
             Ok(pidfd) => pidfd,
@@ -135,7 +131,7 @@ impl Holder {
 #[derive(Debug)]
 pub struct Tree {
     /// The harness.
-    child: Child,
+    child: Harness,
     /// What holds the tree.
     #[cfg_attr(
         not(windows),
@@ -203,7 +199,7 @@ impl Tree {
     }
 
     /// The harness's process, whose standard input and output the keeper takes.
-    pub fn harness(&mut self) -> &mut Child {
+    pub fn harness(&mut self) -> &mut Harness {
         &mut self.child
     }
 
@@ -215,7 +211,7 @@ impl Tree {
     /// tree did not end within the bounds. An error of the polite wait goes on to the hard end.
     pub fn end(
         mut self,
-        input: Option<ChildStdin>,
+        input: Option<Input>,
         clock: &dyn Clock,
         bounds: Bounds,
     ) -> io::Result<Option<ExitStatus>> {

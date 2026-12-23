@@ -33,7 +33,7 @@ use hive_claude::launch::env::{
 use hive_claude::launch::profile::{HELPER, LOCAL, PROJECT, Settings, Where};
 use hive_claude::launch::spawn::{Held, Lines, Plan as SpawnPlan, Spawn};
 use hive_claude::launch::{
-    COMMAND_LINE_MOST, Refused, Start, command_line_length, folder, is_uuid, plan,
+    COMMAND_LINE_MOST, Refused, Start, command_line_length, folder, is_uuid, native, plan,
 };
 use hive_claude::render::{RoleDefinition, agents, connectors_file, connectors_folder};
 use hive_claude::setup::{Entries, Form, STATUS_WORDS};
@@ -445,6 +445,46 @@ fn a_shim_or_a_program_by_a_relative_path_is_refused() {
     }
     assert_eq!(refused(Path::new("claude")), Some(Refused::NotAbsolute));
     assert_eq!(refused(&program()), None);
+}
+
+/// A name without its ending is refused on Windows, where the start and the question for the
+/// version would run different files for it, and both ask the one rule.
+#[test]
+fn a_program_without_its_ending_is_refused_by_the_plan_and_before_the_version_is_asked() {
+    let folder = program().parent().unwrap().to_path_buf();
+    // Both refusals of a file that is not the binary say the same of what to give in its place.
+    let [shim, no_ending] = [Refused::Shim, Refused::NoEnding].map(|refused| {
+        let words = refused.to_string();
+        words.split_once(": ").expect("what to give").1.to_owned()
+    });
+    assert_eq!(shim, no_ending);
+    for (name, on_windows) in [
+        ("claude", Some(Refused::NoEnding)),
+        ("claude.2", Some(Refused::NoEnding)),
+        ("claude.exe.", Some(Refused::NoEnding)),
+        ("claude.exe", None),
+        ("claude.EXE", None),
+    ] {
+        let named = folder.join(name);
+        let expected = on_windows.filter(|_| cfg!(windows));
+        assert_eq!(native(&named).err(), expected, "{name}");
+        let planned = plan(
+            &launch(Some("high")),
+            &Start::New(id(NEW)),
+            &Definition::default(),
+            &Login::Profile,
+            &profile(set_up(&json!({}))),
+            &named,
+            &sessions(),
+        );
+        assert_eq!(planned.err(), expected, "{name}");
+
+        let scratch = Scratch::new("ending");
+        let recorder = Recorder::reporting(Some(VERSION));
+        let installed = control_over(&scratch, recorder.clone(), named, &[]).installed();
+        assert_eq!(installed.is_err(), expected.is_some(), "{name}");
+        assert_eq!(recorder.seen().is_empty(), expected.is_some(), "{name}");
+    }
 }
 
 #[test]

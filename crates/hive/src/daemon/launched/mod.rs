@@ -5,6 +5,8 @@
 //! of the daemon never ends a session and a stop leaves no process of it behind.
 //!
 //! - [`tree`]: the tree of a session's processes, and its end on the three systems.
+//! - [`start`]: the start of the harness, with an environment that is built in one piece and
+//!   overwritten after it, since it may hold a value of the vault.
 //! - [`keeper`]: the keeper of one session, which the program runs in its mode `keep`: it holds
 //!   the harness in its tree, keeps the stream, and answers the daemon on the loopback address.
 //! - [`spawn`]: the daemon's spawn of the processes of launched sessions, each in a keeper of its
@@ -18,4 +20,5 @@ pub mod commands;
 pub mod keeper;
 pub mod part;
 pub mod spawn;
+pub mod start;
 pub mod tree;
