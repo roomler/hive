@@ -16,9 +16,11 @@
 //! The list is read and written as the daemon reads and writes its own files (`daemon/home.rs`):
 //! read only where it is the user's own, a plain file and no link that no one else may change, and
 //! written whole beside its place and moved onto it, readable by its owner alone, in a folder made
-//! for the user alone. A list that is not the user's own is an error of the look, which the
-//! importer says, and of the command, which ends with it: whoever may change the list decides what
-//! the daemon reads.
+//! for the user alone. Who changes it holds the lock of the list from the read to the write
+//! (`<home>/import/<harness>.lock`), so of two that change it at one moment none loses the line of
+//! the other; who reads it takes no lock, since it is always whole. A list that is not the user's
+//! own is an error of the look, which the importer says, and of the command, which ends with it:
+//! whoever may change the list decides what the daemon reads.
 //!
 //! A folder on the list is held to the same: it is read only where it is the user's own and no
 //! other user may write into it ([`own`]), by the check that the daemon makes of its home
@@ -127,9 +129,11 @@
 #[cfg(unix)]
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
 
 #[cfg(not(unix))]
 use crate::daemon::home::others_may_write;
@@ -1590,12 +1594,7 @@ pub fn listed(home: &Path, harness: &str) -> io::Result<Vec<PathBuf>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
-    let text = String::from_utf8(text).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "the list of folders to import is not UTF-8",
-        )
-    })?;
+    let text = String::from_utf8(text).map_err(|_| not_utf8())?;
     let mut folders: Vec<PathBuf> = Vec::new();
     for line in text.lines() {
         let line = line.strip_suffix('\r').unwrap_or(line);
@@ -1604,6 +1603,46 @@ pub fn listed(home: &Path, harness: &str) -> io::Result<Vec<PathBuf>> {
         }
     }
     Ok(folders)
+}
+
+/// The most that a change of the list waits for its lock, which another holds for the time of one
+/// read and one write: past it something holds the lock that does not end.
+const LOCK_MOST: Duration = Duration::from_secs(10);
+
+/// The lock of the list of a harness, for as long as the file is held: an empty file beside the
+/// list, since the list itself is another file after each write. Where another holds it for `most`,
+/// it is an error of the kind `TimedOut`.
+fn changing(home: &Path, harness: &str, most: Duration) -> io::Result<File> {
+    make_own_folder(&home.join(FOLDER))?;
+    let path = home.join(FOLDER).join(format!("{harness}.lock"));
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)?;
+    match lock.try_lock() {
+        Ok(()) => return Ok(lock),
+        Err(TryLockError::WouldBlock) => {}
+        Err(TryLockError::Error(error)) => return Err(error),
+    }
+    // No system bounds the wait for a lock of a file. The thread of a wait that was given up ends once
+    // the lock is free, and lets go of it at once, since nobody receives it.
+    let (sent, came) = mpsc::channel();
+    std::thread::spawn(move || {
+        let locked = lock.lock().map(|()| lock);
+        let _ = sent.send(locked);
+    });
+    came.recv_timeout(most).unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "another program holds the lock {} of the list of folders to import, and did not let go of it within {} s",
+                path.display(),
+                most.as_secs()
+            ),
+        ))
+    })
 }
 
 /// Adds a folder to the list of a harness, where it is not on it. It says whether it added it.
@@ -1616,6 +1655,7 @@ pub fn add(home: &Path, harness: &str, folder: &Path) -> io::Result<bool> {
             "a folder whose path is not UTF-8, or holds the end of a line, cannot be listed",
         ));
     };
+    let _changing = changing(home, harness, LOCK_MOST)?;
     let mut text = String::new();
     for listed in listed(home, harness)? {
         if listed == folder {
@@ -1633,9 +1673,42 @@ pub fn add(home: &Path, harness: &str, folder: &Path) -> io::Result<bool> {
             format!("the list of folders to import would be longer than {LIST_MOST} bytes"),
         ));
     }
-    make_own_folder(&home.join(FOLDER))?;
     write_own(&list_file(home, harness), text.as_bytes())?;
     Ok(true)
+}
+
+/// Takes a folder off the list of a harness: the line that is its absolute path as [`add`] wrote it,
+/// and no other spelling of it. It says whether there was one. Every other line stays byte for
+/// byte, and a list that loses its last line stays as an empty file. A list that does not read is an
+/// error, and is left as it is.
+pub fn remove(home: &Path, harness: &str, folder: &Path) -> io::Result<bool> {
+    let folder = std::path::absolute(folder)?;
+    let file = list_file(home, harness);
+    if !file.try_exists()? {
+        return Ok(false);
+    }
+    let _changing = changing(home, harness, LOCK_MOST)?;
+    let text = String::from_utf8(read_own(&file, LIST_MOST)?).map_err(|_| not_utf8())?;
+    let left: String = text
+        .split_inclusive('\n')
+        .filter(|line| {
+            let line = line.strip_suffix('\n').unwrap_or(line);
+            folder.as_os_str() != line.strip_suffix('\r').unwrap_or(line)
+        })
+        .collect();
+    if left.len() == text.len() {
+        return Ok(false);
+    }
+    write_own(&file, left.as_bytes())?;
+    Ok(true)
+}
+
+/// The error of a list that is no text.
+fn not_utf8() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "the list of folders to import is not UTF-8",
+    )
 }
 
 #[cfg(test)]
@@ -1678,6 +1751,115 @@ mod tests {
         let text = fs::read_to_string(list_file(home.folder(), "claude-code")).unwrap();
         assert_eq!(text.lines().count(), 2);
         assert!(!text.contains('\r'));
+    }
+
+    /// A folder that is taken off the list is the one line of that path, and every other line stays
+    /// byte for byte, also one that a person wrote.
+    #[test]
+    fn a_folder_is_taken_off_the_list_and_no_other_line_changes() {
+        let home = Home::new("import-folders-remove").unwrap();
+        let at = |name: &str| std::path::absolute(home.folder().join(name)).unwrap();
+        let (one, two) = (at("one"), at("two"));
+        assert!(!remove(home.folder(), "claude-code", &one).unwrap());
+        assert!(
+            !home.folder().join(FOLDER).exists(),
+            "a home that lists nothing gets no list"
+        );
+        assert!(add(home.folder(), "claude-code", &one).unwrap());
+        let file = list_file(home.folder(), "claude-code");
+        let write = |text: &str| write_own(&file, text.as_bytes()).unwrap();
+        let read = || fs::read_to_string(&file).unwrap();
+        let (one_line, two_line) = (one.display(), two.display());
+        write(&format!(
+            "{two_line}\r\n\n{one_line}\n{one_line}{0}below\n{two_line}\n{one_line}\r\n{one_line}s",
+            std::path::MAIN_SEPARATOR
+        ));
+        for other in [home.folder().to_path_buf(), one.join("other"), at("ONE")] {
+            let before = read();
+            assert!(!remove(home.folder(), "claude-code", &other).unwrap());
+            assert_eq!(read(), before, "{}", other.display());
+        }
+        assert!(remove(home.folder(), "claude-code", &one).unwrap());
+        assert_eq!(
+            read(),
+            format!(
+                "{two_line}\r\n\n{one_line}{0}below\n{two_line}\n{one_line}s",
+                std::path::MAIN_SEPARATOR
+            )
+        );
+        assert!(!remove(home.folder(), "claude-code", &one).unwrap());
+        write(&format!("{one_line}\n"));
+        assert!(remove(home.folder(), "claude-code", &one.join(".")).unwrap());
+        assert_eq!(read(), "", "an empty list stays as an empty file");
+        assert!(listed(home.folder(), "claude-code").unwrap().is_empty());
+        assert!(add(home.folder(), "claude-code", &two).unwrap());
+        assert_eq!(read(), format!("{two_line}\n"));
+    }
+
+    #[test]
+    fn a_list_that_does_not_read_is_never_written_anew() {
+        let home = Home::new("import-folders-unread").unwrap();
+        let folder = home.folder().join("projects");
+        assert!(add(home.folder(), "claude-code", &folder).unwrap());
+        let file = list_file(home.folder(), "claude-code");
+        let mut bytes = fs::read(&file).unwrap();
+        bytes.extend_from_slice(b"\xff\n");
+        write_own(&file, &bytes).unwrap();
+        assert!(remove(home.folder(), "claude-code", &folder).is_err());
+        assert!(add(home.folder(), "claude-code", &home.folder().join("other")).is_err());
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+    }
+
+    /// Some add and some take away at one moment, each a folder of its own: no line is lost, and none
+    /// comes back.
+    #[test]
+    fn those_who_change_the_list_at_one_moment_lose_no_line() {
+        const EACH: usize = 12;
+        let home = Home::new("import-folders-at-once").unwrap();
+        let at = |name: String| std::path::absolute(home.folder().join(name)).unwrap();
+        for n in 0..EACH {
+            assert!(add(home.folder(), "claude-code", &at(format!("old-{n}"))).unwrap());
+        }
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for of in 0..4 {
+                let (start, at, home) = (&start, &at, home.folder());
+                scope.spawn(move || {
+                    start.wait();
+                    for n in 0..EACH {
+                        if of > 0 {
+                            assert!(
+                                add(home, "claude-code", &at(format!("new-{of}-{n}"))).unwrap()
+                            );
+                        } else {
+                            assert!(remove(home, "claude-code", &at(format!("old-{n}"))).unwrap());
+                        }
+                    }
+                });
+            }
+        });
+        let mut left = listed(home.folder(), "claude-code").unwrap();
+        left.sort();
+        let mut new: Vec<PathBuf> = (1..4)
+            .flat_map(|of| (0..EACH).map(move |n| format!("new-{of}-{n}")))
+            .map(at)
+            .collect();
+        new.sort();
+        assert_eq!(left, new);
+    }
+
+    /// Whoever holds the lock and does not let go of it hangs nobody: the wait ends with an error that
+    /// names the lock.
+    #[test]
+    fn the_wait_for_the_lock_of_the_list_has_a_bound() {
+        let home = Home::new("import-folders-lock").unwrap();
+        let held = changing(home.folder(), "claude-code", Duration::ZERO).unwrap();
+        let error = changing(home.folder(), "claude-code", Duration::ZERO).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("claude-code.lock"), "{error}");
+        changing(home.folder(), "another", Duration::ZERO).expect("each harness has its own");
+        drop(held);
+        assert!(add(home.folder(), "claude-code", &home.folder().join("one")).unwrap());
     }
 
     /// The list is written as the daemon writes its own files, so the reader of its own files
