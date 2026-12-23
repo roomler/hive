@@ -710,11 +710,7 @@ mod tests {
 
     /// The answer of the person to an item, written by Hive at the level of the installation.
     fn answered(log: &mut Log, second: u64, number: u8) {
-        let data = needs::Answered {
-            item: item(number),
-            choice: None,
-            text: Some(body()),
-        };
+        let data = needs::Answered::new(item(number), None, Some(body()));
         let person = Actor::Person {
             person: PersonId::new(time(0), random(6, 1)),
         };
@@ -862,11 +858,7 @@ mod tests {
         log.hook(1, one, turn::Started { harness_id: None }.into());
         log.hook(2, one, raised(1, NeedsYouKind::Question {}));
         // The answer names another session: the question says which session it moves.
-        let data = needs::Answered {
-            item: item(1),
-            choice: None,
-            text: Some(body()),
-        };
+        let data = needs::Answered::new(item(1), None, Some(body()));
         let person = Actor::Person {
             person: PersonId::new(time(0), random(6, 1)),
         };

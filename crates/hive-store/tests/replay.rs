@@ -484,11 +484,7 @@ impl Log {
 
     /// The answer of the person to an item, which Hive writes.
     fn answered(&mut self, second: u64, item: u8) {
-        let data = needs::Answered {
-            item: item_id(item),
-            choice: None,
-            text: Some(body()),
-        };
+        let data = needs::Answered::new(item_id(item), None, Some(body()));
         let person = Actor::Person {
             person: self.person,
         };

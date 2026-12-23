@@ -708,11 +708,11 @@ fn answer(
     tree: (RunId, Option<AgentId>, Option<SessionId>),
     item: NeedsYouId,
 ) {
-    let data = needs::Answered {
+    let data = needs::Answered::new(
         item,
-        choice: None,
-        text: Some(BodyRef::try_from(format!("sha256:{}", "cd".repeat(32))).expect("a body")),
-    };
+        None,
+        Some(BodyRef::try_from(format!("sha256:{}", "cd".repeat(32))).expect("a body")),
+    );
     let person = Actor::Person { person: log.person };
     log.push(second, tree, Some(person), data.into());
 }
@@ -742,11 +742,11 @@ fn of_no_run(log: &mut Log, second: u64, actor: Option<Actor>, data: Data) {
 /// The answer of the person to an item, written by Hive at the level of the installation: its
 /// envelope names neither a session nor a run.
 fn answer_of_no_run(log: &mut Log, second: u64, item: NeedsYouId) {
-    let data = needs::Answered {
+    let data = needs::Answered::new(
         item,
-        choice: None,
-        text: Some(BodyRef::try_from(format!("sha256:{}", "cd".repeat(32))).expect("a body")),
-    };
+        None,
+        Some(BodyRef::try_from(format!("sha256:{}", "cd".repeat(32))).expect("a body")),
+    );
     let person = Actor::Person { person: log.person };
     of_no_run(log, second, Some(person), data.into());
 }
