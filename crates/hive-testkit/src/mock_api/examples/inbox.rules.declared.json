@@ -1,0 +1,146 @@
+{
+  "route": "inbox.rules.declared",
+  "log": "seed",
+  "request": {
+    "method": "GET",
+    "target": "/v1/inbox/rules/declared",
+    "body": null
+  },
+  "answer": {
+    "status": 200,
+    "body": {
+      "at": "2026-12-06T10:00:00.000Z",
+      "cursor": "$cursor:newest",
+      "item": {
+        "confirmed": null,
+        "declared": "sha256:5a4893e3cd03fd1002f36747bd4578dd19b4057ce1df51d86cc138197dfa663d",
+        "gone": [],
+        "gone_projects": [],
+        "projects": [
+          {
+            "claimed_by": null,
+            "hidden_signs": false,
+            "new": true,
+            "not_loaded": null,
+            "says": {
+              "folders": [
+                {
+                  "folder": "/srv/work/books",
+                  "node": null,
+                  "repository": null,
+                  "stands": true
+                }
+              ],
+              "parent": null,
+              "path": "books",
+              "project": "01a1b016-1680-7003-8003-000000000000"
+            },
+            "was": null
+          },
+          {
+            "claimed_by": null,
+            "hidden_signs": false,
+            "new": true,
+            "not_loaded": null,
+            "says": {
+              "folders": [
+                {
+                  "folder": "/srv/work/media",
+                  "node": null,
+                  "repository": null,
+                  "stands": true
+                }
+              ],
+              "parent": null,
+              "path": "media",
+              "project": "01a1b016-1680-7003-8001-000000000000"
+            },
+            "was": null
+          },
+          {
+            "claimed_by": null,
+            "hidden_signs": false,
+            "new": true,
+            "not_loaded": null,
+            "says": {
+              "folders": [
+                {
+                  "folder": "/srv/work/media/clips",
+                  "node": null,
+                  "repository": null,
+                  "stands": true
+                }
+              ],
+              "parent": "01a1b016-1680-7003-8001-000000000000",
+              "path": "media/clips",
+              "project": "01a1b016-1680-7003-8002-000000000000"
+            },
+            "was": null
+          }
+        ],
+        "refused": null,
+        "rules": [
+          {
+            "hidden_signs": false,
+            "in_force": false,
+            "lapsed": null,
+            "line": 2,
+            "moved": false,
+            "new": true,
+            "says": {
+              "does": {
+                "also": [],
+                "classes": [
+                  "execute"
+                ],
+                "kind": "yes",
+                "patterns": [
+                  "cargo test*"
+                ]
+              },
+              "file": "/srv/hive/inbox.toml",
+              "holds_in": {
+                "kind": "projects",
+                "projects": [
+                  "01a1b016-1680-7003-8003-000000000000"
+                ]
+              },
+              "names": [
+                "books"
+              ],
+              "project": null,
+              "rule": "tests"
+            },
+            "was": null
+          },
+          {
+            "hidden_signs": false,
+            "in_force": false,
+            "lapsed": null,
+            "line": 7,
+            "moved": false,
+            "new": true,
+            "says": {
+              "does": {
+                "after": 1800000,
+                "kind": "recommended",
+                "kinds": [
+                  "question"
+                ]
+              },
+              "file": "/srv/hive/inbox.toml",
+              "holds_in": {
+                "kind": "everywhere"
+              },
+              "names": [],
+              "project": null,
+              "rule": "questions-after-half-an-hour"
+            },
+            "was": null
+          }
+        ],
+        "version": 1
+      }
+    }
+  }
+}

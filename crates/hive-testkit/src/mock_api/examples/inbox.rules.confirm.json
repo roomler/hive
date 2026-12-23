@@ -1,0 +1,20 @@
+{
+  "route": "inbox.rules.confirm",
+  "log": "seed",
+  "request": {
+    "method": "POST",
+    "target": "/v1/inbox/rules/confirm",
+    "body": {
+      "rules": "sha256:5a4893e3cd03fd1002f36747bd4578dd19b4057ce1df51d86cc138197dfa663d",
+      "seen": null
+    }
+  },
+  "answer": {
+    "status": 202,
+    "body": {
+      "command": "019af463-8f9b-7c00-8abc-000000000023",
+      "cursor": "$cursor:newest",
+      "event": "019af463-8f9b-7c00-8abc-000000000023"
+    }
+  }
+}

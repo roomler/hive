@@ -14,6 +14,10 @@
 //! - `POST /v1/inbox/{item}/defer`: `inbox.defer`, a command that puts the item aside until a time,
 //!   answered `202` with [`Accepted`](super::command::Accepted).
 //! - `GET /v1/inbox/rules`: `inbox.rules`, the standing rules in force.
+//! - `GET /v1/inbox/rules/declared`: `inbox.rules.declared`, the standing rules as the definition
+//!   files declare them now, against those that a person confirmed ([`DeclaredRules`]).
+//! - `POST /v1/inbox/rules/confirm`: `inbox.rules.confirm`, a command that confirms the declared
+//!   rules, answered `202` with [`Accepted`](super::command::Accepted).
 //!
 //! An answer names no actor: its actor is the person of the credential. An answer that does not
 //! fit its question, to an item that is closed, or from the processes of a session is
@@ -37,19 +41,102 @@
 //!   that shows an item before the person answers it: nobody allows what they were not shown to its
 //!   end. It takes the item and never a reference to a body, so it gives no other text of the store
 //!   either. A text that is longer still says that it was cut.
+//!
+//! # The confirmation of the standing rules
+//!
+//! A standing rule answers for the person, and the file that declares it lies where a session can
+//! write it. So a rule that answers is in force only as a person confirmed it: what makes Hive
+//! answer less holds at once, and what makes it answer more waits for the person.
+//!
+//! - A person confirms the rules as a whole and never one of them. An agent could else open what a
+//!   confirmed rule answers by taking away the asking rule before it, by a shorter wait or by another
+//!   order.
+//! - What is confirmed is the canonical form of the rules ([`SpelledRules`]), by its hash. It is made
+//!   of what the rules say and not of the bytes of their files, so a comment that changed asks for
+//!   nothing. A server compares what the form says and not the hashes alone, so an update of Hive
+//!   that writes a later version of the form asks for nothing either.
+//! - The same rules can be confirmed again, as after one of them lapsed ([`DeclaredRule::lapsed`]).
+//! - The command names the hash that the client read, and the confirmation against which it was shown
+//!   the differences. Where the files say something else by then, or the person confirmed since, it is
+//!   `409 command_conflict` and nothing is confirmed. It is `422 command_refused` where the answer
+//!   says that the rules cannot be confirmed ([`DeclaredRules::refused`]), and to every sender but the
+//!   person: the processes of a session confirm nothing, and nothing is confirmed while a process that
+//!   could have sent it is not known, as with an answer.
+//! - A client sends it only once the person was shown every project, every rule and every difference
+//!   to its end, as with an answer. It makes the canonical form of what it showed, in the version that
+//!   it knows itself, and sends nothing where [`DeclaredRules::version`] is another one or the hash of
+//!   that form is another than [`DeclaredRules::declared`]: it was then given something of a later
+//!   revision, which it did not show, and it says so ([`DeclaredRules::confirmation`]).
+//! - The paths, the names and the patterns are words that an agent may have written. The server gives
+//!   them only where its sanitizer passes them as they are. A client draws them as text and acts on
+//!   nothing in them. The form holds a control character, a mark of direction and a character without
+//!   width as they are, and a pattern with one looks like another one. So the client shows each as a sign
+//!   of its own, and says so beside a rule or a project that holds one ([`DeclaredRule::hidden_signs`]).
+//! - A project is known by its id and not by its path. Where another project stands at the path of a
+//!   confirmed one now, the one is new and the other is gone, and the client says both.
+//!
+//! ## Where a rule answers
+//!
+//! A project is what the files of its folders say, and a session can write those as well. So the
+//! form names the projects of the rules, each with the projects above it and with its folders, and
+//! a rule answers in those alone, also one that holds everywhere. That holds for a yes to a
+//! permission as the session asks, and for a recommendation as it is taken. The form names each
+//! project with a folder in or below a folder of a project in which a rule holds as well
+//! ([`SpelledRules::projects`]), also where no rule holds in it: once its file goes, the files put
+//! its folder to another project that names it or to the one around it, and no rule answers there
+//! by that one. A rule answers only where all of this is so, and else the person is asked, also
+//! where the server cannot tell:
+//!
+//! - The folder of the session that asks, as the system of its node resolves it at that moment, lies in
+//!   a folder that the form names. The nearest one that the form names at or above it is the same
+//!   folder as the nearest one that declares a project now.
+//! - Three projects are one: the one of the run, the one to which the server files that folder now, by
+//!   all files together, and the one that the form names for it. The projects above it are those of the
+//!   form as well, to the top.
+//! - The folder is compared by its exact path. One that did not stand at the confirmation is shown and
+//!   is not covered when it comes to stand, and neither is a link or a junction in the place of one.
+//! - Each folder of that project, and of those above it, that stood at the confirmation loads now, and
+//!   so does each file of theirs. Where one does not, whatever the reason, no rule answers in its
+//!   project or in one under it ([`DeclaredProject::not_loaded`]), since a rule that asks may stand in
+//!   it.
+//!
+//! An item with no session or no folder, a run of no project, a folder of no project and one whose
+//! project file does not load ask always. A new clone of a repository is a new folder, so it waits
+//! for the next confirmation. A folder in a git worktree stands with the same place in another
+//! checkout of the repository, where the worktree names the repository and the repository names the
+//! worktree. It is covered where the form names the folder at that place, where that folder lies at
+//! that moment in the repository that the form gives for it, and where its own project file passes
+//! the same. Where the form names a project at that place or further down there that the worktree
+//! does not declare, the person is asked in that place of the worktree too. A rule that the
+//! worktree declares in the words of the folder with which it stands is the same rule. So a new
+//! worktree changes nothing in the form, unless it brings a project that was not there into a
+//! folder of a project in which a rule holds, and one that is removed stops nothing.
+//!
+//! A rule that asks holds in every folder of its projects, whichever checkout declares it, so a
+//! checkout that drops one from its own copy still asks.
+//!
+//! Three limits stay. Who can write in the repository of a folder that was confirmed can add a worktree
+//! to it. The form names places: another folder that is put at the same path with the same project file
+//! is not noticed. And a project that comes to stand in a folder that was confirmed is held apart from
+//! the one around it only while its file stands, until the rules are confirmed again.
+
+use std::collections::BTreeSet;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use hive_core::body::BodyRef;
 use hive_core::cost::Money;
 use hive_core::decider::Decider;
 use hive_core::event::EventId;
+use hive_core::event::tool::ToolClass;
 use hive_core::id::{AgentId, ProjectId, RunId, SessionId};
-use hive_core::name::RuleName;
+use hive_core::name::{LandscapeName, RuleName};
 use hive_core::needs::{NeedsYouId, NeedsYouKind, NeedsYouOption};
-use hive_core::time::Timestamp;
+use hive_core::time::{Duration, Timestamp};
 
+use super::proof::digits;
 use super::views::Page;
 
 /// Where an item stands. Serialised as its name.
@@ -283,12 +370,975 @@ pub struct RuleView {
 /// The standing rules in force.
 pub type RulePage = Page<RuleView>;
 
+/// The most bytes of the canonical form of the standing rules that a person can confirm: what is
+/// longer the API does not give whole, and nobody confirms what they were not shown to its end.
+pub const RULES_MOST: usize = WHOLE_MOST;
+
+/// The standing rules in their canonical form, which a person confirms: every rule that a
+/// definition file declares, in the order in which the server asks them, and the projects in which
+/// they hold.
+///
+/// The form is one line of JSON in UTF-8 with no whitespace outside its texts, and no member left out.
+/// The members stand in the order of the types here, which [`DeclaredRules::declared`] says with an
+/// example. It holds what decides an answer and what the person has to see to judge it, so a file is
+/// named and its lines and comments are not.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SpelledRules {
+    /// What this text is, so that its hash is the hash of nothing else.
+    pub form: RulesMark,
+    /// The version of the form, [`SpelledRules::VERSION`] where this build makes it. A change of the
+    /// form is a new version, and each build reads the versions before its own.
+    pub version: u32,
+    /// Each project in which one of the rules holds, each project with a folder in or below a
+    /// folder of one of those, and each project above any of these, in the order of their paths by
+    /// their bytes. In one of the second and of the third kind no rule may hold: it stands here so
+    /// that its place is known. A rule that holds everywhere holds in every project that the server
+    /// knows, so with one all of them stand here.
+    ///
+    /// The folders of a project are here all that its files give: each in which its project file
+    /// stands, and each that such a file names, also one that is not listed with it
+    /// ([`RuleProject::folders`]), since it lies in a worktree or since it stands with another
+    /// project. Those of another node count among themselves.
+    pub projects: Vec<RuleProject>,
+    /// The rules, in their order.
+    pub rules: Vec<SpelledRule>,
+}
+
+/// The mark at the start of the canonical form of the standing rules.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub enum RulesMark {
+    /// The standing rules of Hive.
+    #[serde(rename = "hive.standing_rules")]
+    StandingRules,
+}
+
+impl SpelledRules {
+    /// The version of the canonical form that this build makes. It is the first.
+    pub const VERSION: u32 = 1;
+
+    /// These rules over these projects, in the form that this build makes.
+    pub fn new(projects: Vec<RuleProject>, rules: Vec<SpelledRule>) -> Self {
+        Self {
+            form: RulesMark::StandingRules,
+            version: Self::VERSION,
+            projects,
+            rules,
+        }
+    }
+
+    /// The canonical form.
+    pub fn text(&self) -> String {
+        serde_json::to_string(self)
+            .unwrap_or_else(|_| unreachable!("the rules are written as JSON"))
+    }
+
+    /// The reference to the canonical form: `sha256:` and its hash, by which it is confirmed.
+    pub fn reference(&self) -> BodyRef {
+        let text = format!("sha256:{}", digits(&Sha256::digest(self.text())));
+        BodyRef::try_from(text).unwrap_or_else(|_| unreachable!("a hash is a reference"))
+    }
+
+    /// The rules that `text` spells, or `None` where it is no canonical form that this build knows
+    /// whole: where it is of a later version, where a form, a member or a consequence of a later
+    /// revision stands in it, or where its projects are not in order ([`Self::is_whole`]).
+    pub fn read(text: &str) -> Option<Self> {
+        let rules: Self = serde_json::from_str(text).ok()?;
+        (rules.is_whole() && rules.text() == text).then_some(rules)
+    }
+
+    /// Whether this build knows every part of these rules, and whether they are written in the one way
+    /// in which the form writes them. Every project that one of them names is there, also the one whose
+    /// file declares it: each once, in the order of their paths, each after the one above it and with
+    /// that one's path before its own name. Each path that a file names stands once and in its order, as
+    /// does each folder of a project, and no folder stands with two projects.
+    fn is_whole(&self) -> bool {
+        let path_of = |id: ProjectId| {
+            let project = self.projects.iter().find(|one| one.project == id);
+            project.map(|one| one.path.as_str())
+        };
+        let in_order = (self.projects.windows(2)).all(|two| two[0].path < two[1].path);
+        let once = (self.projects.iter().enumerate()).all(|(at, one)| {
+            self.projects[..at]
+                .iter()
+                .all(|before| before.project != one.project)
+        });
+        let placed = self.projects.iter().all(|one| {
+            let above = one.path.rsplit_once('/').map(|(above, _)| above);
+            one.parent.map(path_of) == above.map(Some)
+        });
+        let named = self.rules.iter().all(|rule| match &rule.holds_in {
+            RuleReach::Everywhere {} => true,
+            RuleReach::Projects { projects } => {
+                let places: Option<Vec<&str>> = projects.iter().map(|id| path_of(*id)).collect();
+                places.is_some_and(|paths| paths.windows(2).all(|two| two[0] < two[1]))
+            }
+            RuleReach::Other => false,
+        });
+        let declared = (self.rules.iter().filter_map(|rule| rule.project))
+            .all(|project| path_of(project).is_some());
+        let names =
+            (self.rules.iter()).all(|rule| (rule.names.windows(2)).all(|two| two[0] < two[1]));
+        let place = |folder: &RuleFolder| {
+            let node = folder.node.as_ref().map(ToString::to_string);
+            (node, folder.folder.clone())
+        };
+        let filed = (self.projects.iter())
+            .all(|one| (one.folders.windows(2)).all(|two| place(&two[0]) <= place(&two[1])));
+        let mut stands = BTreeSet::new();
+        let folders = self.projects.iter().flat_map(|one| &one.folders);
+        let apart = folders.map(place).all(|at| stands.insert(at));
+        let known = self.rules.iter().all(|rule| rule.does.is_known());
+        let projects = in_order && once && placed && filed && apart;
+        self.version == Self::VERSION && projects && named && declared && names && known
+    }
+}
+
+/// One standing rule, as [`SpelledRules`] spells it. A rule is known by its file and its name: two
+/// checkouts of one project may each declare a rule of one name.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SpelledRule {
+    /// Its name.
+    pub rule: RuleName,
+    /// The file that declares it, by its path on the node of the server.
+    pub file: String,
+    /// The project whose file declares it, one of the list that stands beside the rules, or `null` for a
+    /// rule of the installation's file.
+    pub project: Option<ProjectId>,
+    /// The paths of the projects that its file names, each once and in the order of their bytes. None
+    /// for a rule that names no project. One at which no project stands is among them, and a surface
+    /// shows it as one: the rule holds in no project there, and in one that comes to stand there only
+    /// once the person confirms it.
+    pub names: Vec<String>,
+    /// Where it holds.
+    pub holds_in: RuleReach,
+    /// What it does. Its classes and its kinds stand each once, in the order in which its file first
+    /// gives them, and its patterns as its file gives them. Its consequences stand each once, in the
+    /// order `publishes`, `merges`, `deletes`.
+    pub does: RuleDoes,
+}
+
+/// Where a standing rule holds. Every rule says it, also one of a project's own file.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RuleReach {
+    /// In every project of the list that stands beside the rules. A rule that answers does so there and
+    /// nowhere else; one that asks holds in every other project and folder as well.
+    Everywhere {},
+    /// In these projects: each that the rule names, or whose file declares it, and each under one of
+    /// them.
+    Projects {
+        /// Their ids, in the order of that list.
+        projects: Vec<ProjectId>,
+    },
+    /// Something that this build does not know, from a later revision.
+    #[serde(other)]
+    Other,
+}
+
+/// A project of the list that stands beside the standing rules.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct RuleProject {
+    /// The project.
+    pub project: ProjectId,
+    /// Its names from the root down, joined by `/`. The last is its own.
+    pub path: String,
+    /// The project under which it stands, or `null` at the top. It stands in the same list.
+    pub parent: Option<ProjectId>,
+    /// Its folders: those in which its project file stands, and those that such a file names. One
+    /// in a git worktree that stands with another of them is not listed. They stand in the order of
+    /// their paths by their bytes, those of this node first and those of another by its name. A
+    /// folder stands with one project alone: with the one whose project file stands in it, and
+    /// where none does, with the one to which the server files it, by all files together. Another
+    /// one whose file names it too stands in the list without it, if need be with no folder, and
+    /// claims it ([`DeclaredProject::claimed_by`]). A folder that is not listed, since it lies in a
+    /// worktree and stands with another of its project, is listed with no other project either.
+    pub folders: Vec<RuleFolder>,
+}
+
+/// A folder of a project in which standing rules answer once they are confirmed for it.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct RuleFolder {
+    /// The node, by the name that the project file gives, or `null` for the node of the server.
+    pub node: Option<LandscapeName>,
+    /// Its path as the system of the node resolves it, through every link, junction and short name. Of
+    /// one that does not stand, and of one on another node, it is the path that the file gives.
+    pub folder: String,
+    /// Whether a folder stands there, as far as the server can tell: `false` for one on another node.
+    /// No rule answers in one that did not stand as the rules were confirmed.
+    pub stands: bool,
+    /// The git repository of which it lies in a checkout. `null` for a folder that holds its repository
+    /// itself, as most do, and for one in none, one that does not stand and one on another node.
+    pub repository: Option<RuleRepository>,
+}
+
+/// The git repository of a folder that does not hold it itself: a folder in a worktree, or one further
+/// down in a checkout. By it the server knows the same place in the other worktrees. Both paths are as
+/// the system resolves them.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct RuleRepository {
+    /// The folder in which git keeps the repository, which all its worktrees have in common.
+    pub common: String,
+    /// The checkout in which the folder lies: the one that holds the repository, or a worktree where the
+    /// worktree names the repository and the repository names the worktree.
+    pub checkout: String,
+}
+
+/// What a standing rule does. Two forms answer for the person, and one asks.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RuleDoes {
+    /// Says yes to a permission.
+    Yes {
+        /// The classes of the tools whose calls it allows.
+        classes: Vec<ToolClass>,
+        /// The patterns of what a call asks that it allows. A list with none allows every call of its
+        /// classes.
+        patterns: Vec<String>,
+        /// The consequences that it allows, which no rule allows without naming them.
+        also: Vec<RuleConsequence>,
+    },
+    /// Takes the recommendation of an item after a wait.
+    Recommended {
+        /// The kinds of the items, by their names.
+        kinds: Vec<String>,
+        /// The wait from the raise.
+        after: Duration,
+    },
+    /// Always asks the person, whatever another rule says.
+    Ask {
+        /// The classes of the tools, or none for every class.
+        classes: Vec<ToolClass>,
+        /// The patterns of what a call asks, or none for every call.
+        patterns: Vec<String>,
+        /// The consequences.
+        consequences: Vec<RuleConsequence>,
+    },
+    /// Something that this build does not know, from a later revision.
+    #[serde(other)]
+    Other,
+}
+
+impl RuleDoes {
+    /// Whether it answers for the person. What this build does not know may, so it counts as one that
+    /// does: nobody takes it for a rule that only asks.
+    pub fn answers(&self) -> bool {
+        !matches!(self, Self::Ask { .. })
+    }
+
+    /// Whether this build knows the whole of it.
+    fn is_known(&self) -> bool {
+        match self {
+            Self::Yes {
+                also: consequences, ..
+            }
+            | Self::Ask { consequences, .. } => !consequences.contains(&RuleConsequence::Other),
+            Self::Recommended { .. } => true,
+            Self::Other => false,
+        }
+    }
+}
+
+/// What a call may do that no standing rule allows unless it names it. Serialised as its name.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleConsequence {
+    /// It sends work out: a push, a publish of a package, a release.
+    Publishes,
+    /// It merges a branch or a pull request.
+    Merges,
+    /// It deletes files, branches or anything else.
+    Deletes,
+    /// A consequence that this build does not know, from a later revision.
+    #[serde(other)]
+    Other,
+}
+
+/// The standing rules as the definition files declare them now, against those that a person
+/// confirmed last: `GET /v1/inbox/rules/declared`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DeclaredRules {
+    /// What `inbox.rules.confirm` takes: `sha256:` and the hash of the canonical form of the rules.
+    /// `null` where `refused` says why nobody can confirm them.
+    ///
+    /// The form is one line of JSON in UTF-8 with no whitespace outside its texts, in which only a
+    /// quotation mark, a backslash and the control characters below U+0020 are escaped, as
+    /// `JSON.stringify` of ECMAScript writes them. It holds `form`, `version`, `projects` and `rules`, in
+    /// this order: the mark `hive.standing_rules`, the version of the form, and the member `says` of each
+    /// entry of `projects` and of `rules` of this answer, in its order. No member is left out, and one
+    /// that is `null` is written so. Their order is:
+    ///
+    /// - a project: `project`, `path`, `parent`, `folders`; a folder: `node`, `folder`, `stands`,
+    ///   `repository`; in `repository` `common` and then `checkout`;
+    /// - a rule: `rule`, `file`, `project`, `names`, `holds_in`, `does`; in `holds_in` `kind` and then
+    ///   `projects`; in `does` `kind` and then `classes`, `patterns`, `also` of `yes`, `kinds`, `after` of
+    ///   `recommended`, and `classes`, `patterns`, `consequences` of `ask`.
+    ///
+    /// The hash of this form, with one rule of each kind, is
+    /// `sha256:dcb0690a13d4cf22788753b0bcea6030874eef491626f5b62f6c4f3eaf65708d`:
+    ///
+    /// `{"form":"hive.standing_rules","version":1,"projects":[{"project":"019af463-8f9b-7003-8203-040506070809","path":"clients","parent":null,"folders":[]},{"project":"019af463-8f9b-7001-8203-040506070809","path":"clients/acme","parent":"019af463-8f9b-7003-8203-040506070809","folders":[{"node":null,"folder":"/srv/work/acme","stands":true,"repository":null},{"node":"laptop","folder":"C:\\work\\acme","stands":false,"repository":null}]},{"project":"019af463-8f9b-7002-8203-040506070809","path":"clients/acme/shop","parent":"019af463-8f9b-7001-8203-040506070809","folders":[{"node":null,"folder":"/srv/work/shop","stands":true,"repository":{"common":"/srv/work/shop.git","checkout":"/srv/work/shop"}}]}],"rules":[{"rule":"tests","file":"/srv/hive/inbox.toml","project":null,"names":["clients/acme","clients/new"],"holds_in":{"kind":"projects","projects":["019af463-8f9b-7001-8203-040506070809","019af463-8f9b-7002-8203-040506070809"]},"does":{"kind":"yes","classes":["execute"],"patterns":["cargo test*"],"also":["publishes"]}},{"rule":"after-half-an-hour","file":"/srv/hive/inbox.toml","project":null,"names":[],"holds_in":{"kind":"everywhere"},"does":{"kind":"recommended","kinds":["question","limit"],"after":1800000}},{"rule":"never-quietly","file":"/srv/work/shop/.hive/inbox.toml","project":"019af463-8f9b-7002-8203-040506070809","names":[],"holds_in":{"kind":"projects","projects":["019af463-8f9b-7002-8203-040506070809"]},"does":{"kind":"ask","classes":["connector:tracker"],"patterns":["*--force*"],"consequences":["merges","deletes"]}}]}`
+    pub declared: Option<BodyRef>,
+    /// The version of the canonical form, 1 today. A client makes the form in the version that it
+    /// knows. Where this is another one it sends no confirmation, and says that it is too old for these
+    /// rules.
+    pub version: u32,
+    /// The confirmation in force, or `null` where nobody confirmed any rules.
+    pub confirmed: Option<RulesConfirmation>,
+    /// Why nobody can confirm the declared rules as they stand, or `null` where a person can.
+    pub refused: Option<RulesRefused>,
+    /// Each project in which one of the declared rules holds, each with a folder in or below a
+    /// folder of one of those, and each above any of these, in the order of their paths by their
+    /// bytes, as [`SpelledRules::projects`] says. None where `refused` says that the server does
+    /// not give them.
+    pub projects: Vec<DeclaredProject>,
+    /// Every declared rule, in the order in which the server asks them. A rule of a file whose
+    /// project the server leaves out, as one that two files claim, is not among them: it holds in
+    /// no project, and every folder of that project asks. None where `refused` says that the server
+    /// does not give them.
+    pub rules: Vec<DeclaredRule>,
+    /// Each project of the confirmation in force that `projects` does not hold any more, in the order
+    /// of its form: one that no declared rule brings into it now, and one that the server does not know
+    /// any more. No rule answers in one.
+    pub gone_projects: Vec<GoneProject>,
+    /// Each rule that the confirmation in force holds and that stands among the rules no more, in
+    /// the order in which it was confirmed. One that answered is out of force already, and one that
+    /// asks stays in force until the next confirmation.
+    pub gone: Vec<SpelledRule>,
+}
+
+impl DeclaredRules {
+    /// The canonical form of what this answer shows, in the version that this build makes.
+    pub fn spelled(&self) -> SpelledRules {
+        let projects = self.projects.iter().map(|project| project.says.clone());
+        let rules = self.rules.iter().map(|rule| rule.says.clone());
+        SpelledRules::new(projects.collect(), rules.collect())
+    }
+
+    /// The command that confirms what this answer shows, or `None` where none is sent: where nobody can
+    /// confirm the rules, where the form is of a version that this build does not know, where something
+    /// of a later revision stands in a rule, and where the hash is not that of what the answer shows.
+    pub fn confirmation(&self) -> Option<ConfirmRulesRequest> {
+        let spelled = self.spelled();
+        let rules = spelled.reference();
+        let shown = self.refused.is_none()
+            && self.version == SpelledRules::VERSION
+            && spelled.is_whole()
+            && self.declared.as_ref() == Some(&rules);
+        shown.then(|| ConfirmRulesRequest {
+            rules,
+            seen: self.confirmed.as_ref().map(|given| given.event),
+        })
+    }
+}
+
+/// A confirmation of the standing rules by a person.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct RulesConfirmation {
+    /// The event that records it.
+    pub event: EventId,
+    /// When it was given.
+    pub at: Timestamp,
+    /// What was confirmed: the hash of the canonical form of the rules then. It may be of an earlier
+    /// version of the form, so what differs is said by the projects and the rules and never by this
+    /// hash alone.
+    pub rules: BodyRef,
+}
+
+/// Why nobody can confirm the declared rules as they stand. Serialised with its `kind`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RulesRefused {
+    /// Their canonical form is longer than 65,536 bytes, so the server gives neither the rules nor the
+    /// projects.
+    TooLong {
+        /// How many bytes the form has.
+        bytes: u32,
+        /// The file whose rules take the most of them.
+        file: String,
+    },
+    /// The sanitizer of the server does not pass them as they are, as where a pattern holds a
+    /// secret, or the server has none that passes a text. It gives neither the rules nor the projects.
+    NotPassed {},
+    /// A file that may declare rules or a project does not load, so nobody knows all of them. The person
+    /// mends it, or takes it away, before they can confirm.
+    Unread {
+        /// The files, in the order of their paths.
+        files: Vec<String>,
+    },
+    /// A reason that this build does not know, from a later revision.
+    #[serde(other)]
+    Other,
+}
+
+/// A project of the declared rules, against the confirmation in force: each entry of
+/// [`DeclaredRules::projects`].
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DeclaredProject {
+    /// What it is, as the canonical form spells it.
+    pub says: RuleProject,
+    /// What the project of this id was in the confirmation in force, where it was something else, and
+    /// `null` where it was the same or stands in none.
+    pub was: Option<RuleProject>,
+    /// Whether the confirmation in force holds no project of this id.
+    pub new: bool,
+    /// A file from elsewhere that claims the id, the path or a folder of this project, or `null` where
+    /// none does. The server cannot tell then whose the project is, so no rule answers in it or in one
+    /// under it until the person takes the claim out of that file. It is no part of what is confirmed,
+    /// so it does not change the hash.
+    pub claimed_by: Option<String>,
+    /// A folder of the project that stood as the rules were confirmed and that does not load now, as
+    /// one that is gone, whose disk is not there or whose project file does not read. Or a file of the
+    /// project that does not read, as that of a project that the server's home keeps, which has no folder
+    /// here. `null` where each loads, and where nobody confirmed any rules. No rule answers in the project
+    /// or in one under it until the folder or the file loads again. The person brings back a folder that
+    /// is gone, or confirms the rules again, which leaves it out. A file that does not read has to be
+    /// mended first: until then the rules cannot be confirmed either ([`RulesRefused::Unread`]). It is no
+    /// part of what is confirmed.
+    pub not_loaded: Option<String>,
+    /// Whether one of the texts of `says` holds a sign that a screen does not show, as
+    /// [`DeclaredRule::hidden_signs`] says it of a rule: its path, the path or the node of one of its
+    /// folders, or the repository or the checkout of one. It says nothing of `was`, nor does a
+    /// [`GoneProject`] of its own, so a client looks through those texts itself.
+    pub hidden_signs: bool,
+}
+
+/// A project that was confirmed and in which no declared rule holds now, or that the server does not
+/// know any more: each entry of [`DeclaredRules::gone_projects`].
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct GoneProject {
+    /// What it was in the confirmation in force.
+    pub was: RuleProject,
+    /// The file that claims it, as [`DeclaredProject::claimed_by`] says.
+    pub claimed_by: Option<String>,
+    /// A folder or a file of it that does not load, as [`DeclaredProject::not_loaded`] says.
+    pub not_loaded: Option<String>,
+}
+
+/// A standing rule that a definition file declares: each entry of [`DeclaredRules::rules`].
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DeclaredRule {
+    /// What it says, as the canonical form spells it.
+    pub says: SpelledRule,
+    /// The line of its file at which it stands, from 1, or `null` for a confirmed rule whose file the
+    /// server did not read since its start.
+    pub line: Option<u32>,
+    /// Whether it is in force: a rule that asks as soon as it is declared, and one that answers as far
+    /// as the confirmation in force holds it, and in no project that [`DeclaredProject::claimed_by`] or
+    /// [`DeclaredProject::not_loaded`] stops.
+    pub in_force: bool,
+    /// Why a rule that answers and that was confirmed waits for the next confirmation, also where
+    /// it says again what was confirmed, and `null` for every other one.
+    pub lapsed: Option<RuleLapse>,
+    /// What the rule of this file and this name says in the confirmation in force, where it says
+    /// something else there, and `null` where it says the same or stands in none.
+    pub was: Option<SpelledRule>,
+    /// Whether the confirmation in force holds no rule of this file and this name.
+    pub new: bool,
+    /// Whether it stands at another place among the rules that were confirmed: one of the fewest
+    /// that leave the others in their order.
+    pub moved: bool,
+    /// Whether one of the texts of `says` holds a control character, a mark of direction or a character
+    /// without width: its file, a path that it names, a class, a pattern or a kind. Such a text looks
+    /// like another one where a screen acts on the sign or shows nothing, so a client shows the sign and
+    /// says that there is one. It says nothing of `was` or of a rule of [`DeclaredRules::gone`], so a
+    /// client looks through those texts itself. It is no part of what is confirmed.
+    pub hidden_signs: bool,
+}
+
+/// Why a confirmed standing rule that answers waits for the next confirmation. It lapsed, so that
+/// nobody brings back what the person took out by writing it again.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RuleLapse {
+    /// Its file declared it no more.
+    TakenOut,
+    /// Its file declared it with other words.
+    Changed,
+    /// A project in which it was confirmed left the tree of the projects, or its place there.
+    ProjectLeft {
+        /// The project.
+        project: ProjectId,
+        /// The path that it had when the rule was confirmed.
+        path: String,
+    },
+    /// The installation's file lost a rule that asks and that nobody had confirmed yet, or holds it
+    /// with other words. It had taken from this one what it asks.
+    AskingRuleWent {
+        /// The rule that went.
+        rule: RuleName,
+    },
+    /// A cause that this build does not know, from a later revision.
+    #[serde(other)]
+    Other,
+}
+
+/// The body of `POST /v1/inbox/rules/confirm`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmRulesRequest {
+    /// The hash of what the person was shown, [`DeclaredRules::declared`]. Where the files declare
+    /// something else by now it is `409 command_conflict`.
+    pub rules: BodyRef,
+    /// The event of the confirmation against which the person was shown the differences, the one in
+    /// force as the client read them, or `null` where nobody had confirmed any rules. A confirmation
+    /// given since is `409 command_conflict`.
+    #[serde(default)]
+    pub seen: Option<EventId>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
     const EVENT: &str = "019af463-8f9b-7007-8203-040506070809";
+
+    /// The golden example of the canonical form of the standing rules, one of each form.
+    const SPELLED: &str = r#"{"form":"hive.standing_rules","version":1,"projects":[{"project":"019af463-8f9b-7003-8203-040506070809","path":"clients","parent":null,"folders":[]},{"project":"019af463-8f9b-7001-8203-040506070809","path":"clients/acme","parent":"019af463-8f9b-7003-8203-040506070809","folders":[{"node":null,"folder":"/srv/work/acme","stands":true,"repository":null},{"node":"laptop","folder":"C:\\work\\acme","stands":false,"repository":null}]},{"project":"019af463-8f9b-7002-8203-040506070809","path":"clients/acme/shop","parent":"019af463-8f9b-7001-8203-040506070809","folders":[{"node":null,"folder":"/srv/work/shop","stands":true,"repository":{"common":"/srv/work/shop.git","checkout":"/srv/work/shop"}}]}],"rules":[{"rule":"tests","file":"/srv/hive/inbox.toml","project":null,"names":["clients/acme","clients/new"],"holds_in":{"kind":"projects","projects":["019af463-8f9b-7001-8203-040506070809","019af463-8f9b-7002-8203-040506070809"]},"does":{"kind":"yes","classes":["execute"],"patterns":["cargo test*"],"also":["publishes"]}},{"rule":"after-half-an-hour","file":"/srv/hive/inbox.toml","project":null,"names":[],"holds_in":{"kind":"everywhere"},"does":{"kind":"recommended","kinds":["question","limit"],"after":1800000}},{"rule":"never-quietly","file":"/srv/work/shop/.hive/inbox.toml","project":"019af463-8f9b-7002-8203-040506070809","names":[],"holds_in":{"kind":"projects","projects":["019af463-8f9b-7002-8203-040506070809"]},"does":{"kind":"ask","classes":["connector:tracker"],"patterns":["*--force*"],"consequences":["merges","deletes"]}}]}"#;
+    /// Its hash, computed apart from this crate.
+    const SPELLED_HASH: &str =
+        "sha256:dcb0690a13d4cf22788753b0bcea6030874eef491626f5b62f6c4f3eaf65708d";
+
+    #[test]
+    fn the_canonical_form_of_the_rules_and_its_hash_are_those_of_the_golden_example() {
+        let read = SpelledRules::read(SPELLED).expect("the golden example is a canonical form");
+        assert_eq!(read.text(), SPELLED);
+        assert_eq!(read.reference().as_str(), SPELLED_HASH);
+        assert_eq!(
+            SpelledRules::new(Vec::new(), Vec::new())
+                .reference()
+                .as_str(),
+            "sha256:88fd59d91dfc7f2b1e3f9af61b24844283708c9a623137878a37feb7bebc19fb",
+            "no rule at all has a canonical form as well"
+        );
+        let answers: Vec<bool> = read.rules.iter().map(|rule| rule.does.answers()).collect();
+        assert_eq!(answers, [true, true, false]);
+        let later: RuleDoes =
+            serde_json::from_value(json!({"kind": "shrugs"})).expect("a form of a later revision");
+        assert!(
+            later.answers(),
+            "a form that this build does not know is taken for one that only asks"
+        );
+        // A client that is no Rust program reads the form where the document of the API says it.
+        let document = schemars::schema_for!(DeclaredRules).to_value();
+        let said = document["properties"]["declared"]["description"].as_str();
+        let said = said.expect("the hash has words");
+        assert!(
+            said.contains(SPELLED) && said.contains(SPELLED_HASH),
+            "{said}"
+        );
+    }
+
+    /// A list that a person can confirm holds as many projects as a person has: a hundred, each with
+    /// two folders, under a dozen rules that each name ten of them.
+    #[test]
+    fn a_hundred_projects_under_a_dozen_rules_fit_into_what_a_person_can_confirm() {
+        let whole = SpelledRules::read(SPELLED).expect("the golden example");
+        let id = |n: usize| {
+            let text = format!("019af463-8f9b-7{n:03x}-8203-040506070809");
+            text.parse::<ProjectId>().expect("an id")
+        };
+        let projects: Vec<RuleProject> = (0..100)
+            .map(|n| RuleProject {
+                project: id(n),
+                path: format!("client-{:02}/a-service-{n:03}", n / 10),
+                parent: Some(id(n)),
+                folders: ["shopfront", "shopfront-of-a-colleague"]
+                    .map(|name| RuleFolder {
+                        node: None,
+                        folder: format!(
+                            "C:\\Users\\somebody\\work\\client-{:02}\\{name}-{n:03}",
+                            n / 10
+                        ),
+                        stands: true,
+                        repository: None,
+                    })
+                    .to_vec(),
+            })
+            .collect();
+        let rules = (0..12).map(|n| SpelledRule {
+            holds_in: RuleReach::Projects {
+                projects: (0..10).map(|at| id(n + at)).collect(),
+            },
+            ..whole.rules[0].clone()
+        });
+        let form = SpelledRules::new(projects, rules.collect()).text();
+        assert!(form.len() < RULES_MOST * 3 / 4, "{} bytes", form.len());
+        // The bound is said in words, and is the one of the words of an item.
+        let document = schemars::schema_for!(RulesRefused).to_value().to_string();
+        let said = format!(
+            "longer than {},{:03} bytes",
+            RULES_MOST / 1000,
+            RULES_MOST % 1000
+        );
+        assert!(document.contains(&said), "{said}: {document}");
+    }
+
+    #[test]
+    fn what_changes_an_answer_changes_the_hash() {
+        let whole = SpelledRules::read(SPELLED).expect("the golden example");
+        let mut others = vec![whole.reference()];
+        let changed: [fn(&mut SpelledRules); 19] = [
+            |rules| rules.rules.swap(0, 1),
+            |rules| {
+                rules.rules.pop();
+            },
+            |rules| rules.rules[0].holds_in = RuleReach::Everywhere {},
+            |rules| {
+                rules.rules[0].holds_in = RuleReach::Projects {
+                    projects: Vec::new(),
+                };
+            },
+            // The person was shown that a path names no project yet, and which file says all this.
+            |rules| rules.rules[0].names.truncate(1),
+            |rules| rules.rules[0].file.push('~'),
+            // What a project is: its place, its folders, and where each of them is.
+            |rules| rules.projects[1].parent = None,
+            |rules| rules.projects[1].path.push('s'),
+            |rules| {
+                rules.projects.pop();
+            },
+            |rules| {
+                rules.projects[1].folders.pop();
+            },
+            |rules| rules.projects[1].folders[0].folder.push('s'),
+            |rules| rules.projects[1].folders[1].node = None,
+            |rules| rules.projects[1].folders[1].stands = true,
+            |rules| rules.projects[2].folders[0].repository = None,
+            |rules| {
+                let of = rules.projects[2].folders[0].repository.as_mut();
+                of.expect("a repository").common.push('s');
+            },
+            |rules| {
+                let of = rules.projects[2].folders[0].repository.as_mut();
+                of.expect("a repository").checkout.push('s');
+            },
+            |rules| rules.rules[2].project = None,
+            |rules| {
+                rules.rules[1].does = RuleDoes::Recommended {
+                    kinds: vec!["question".into(), "limit".into()],
+                    after: Duration::from_millis(1_799_999).expect("a wait"),
+                };
+            },
+            |rules| {
+                rules.rules[0].does = RuleDoes::Yes {
+                    classes: vec![ToolClass::Execute],
+                    patterns: vec!["cargo test*".into()],
+                    also: Vec::new(),
+                };
+            },
+        ];
+        for change in changed {
+            let mut rules = whole.clone();
+            change(&mut rules);
+            let reference = rules.reference();
+            assert!(!others.contains(&reference), "{}", rules.text());
+            others.push(reference);
+        }
+    }
+
+    #[test]
+    fn a_text_that_is_not_known_whole_spells_no_rules() {
+        for (why, text) in [
+            (
+                "a member of a later revision",
+                SPELLED.replace(r#""also":"#, r#""unless":[],"also":"#),
+            ),
+            (
+                "a later version",
+                SPELLED.replace(r#""version":1"#, r#""version":2"#),
+            ),
+            ("no version", SPELLED.replace(r#""version":1,"#, "")),
+            (
+                "a form of a later revision",
+                SPELLED.replace(r#""kind":"ask""#, r#""kind":"tell""#),
+            ),
+            (
+                "a consequence of a later revision",
+                SPELLED.replace("merges", "deploys"),
+            ),
+            (
+                "the name that stands for a consequence which a build does not know",
+                SPELLED.replace("merges", "other"),
+            ),
+            (
+                "a member that is left out",
+                SPELLED.replace(r#""names":[],"#, ""),
+            ),
+            (
+                "no mark",
+                SPELLED.replace(r#""form":"hive.standing_rules","#, ""),
+            ),
+            (
+                "the mark of something else",
+                SPELLED.replace("hive.standing_rules", "hive.definition"),
+            ),
+            (
+                "a reach of a later revision",
+                SPELLED.replace("everywhere", "tagged"),
+            ),
+            (
+                "a project above that the list does not hold",
+                SPELLED.replacen(
+                    r#""parent":"019af463-8f9b-7003"#,
+                    r#""parent":"019af463-8f9b-7009"#,
+                    1,
+                ),
+            ),
+            (
+                "a project that stands at another path than under the one above it",
+                SPELLED.replace("clients/acme/shop", "clients/acme-shop"),
+            ),
+            ("no JSON", "rules".to_owned()),
+        ] {
+            assert_ne!(text, SPELLED, "{why}");
+            assert_eq!(SpelledRules::read(&text), None, "{why}: {text}");
+        }
+        let whole = SpelledRules::read(SPELLED).expect("the golden example");
+        let (first, second) = (whole.projects[1].project, whole.projects[2].project);
+        let reaches = |rules: &mut SpelledRules, rule: usize, projects: &[ProjectId]| {
+            rules.rules[rule].holds_in = RuleReach::Projects {
+                projects: projects.to_vec(),
+            };
+        };
+        let mut swapped = whole.clone();
+        swapped.projects.swap(1, 2);
+        reaches(&mut swapped, 0, &[second, first]);
+        let mut twice = whole.clone();
+        twice.projects[2].project = first;
+        reaches(&mut twice, 0, &[first]);
+        reaches(&mut twice, 2, &[first]);
+        let mut folders = whole.clone();
+        folders.projects[1].folders.reverse();
+        let mut unknown = whole.clone();
+        reaches(&mut unknown, 0, &[first, unknown_project()]);
+        let mut reached = whole.clone();
+        reaches(&mut reached, 0, &[second, first]);
+        let mut again = whole.clone();
+        reaches(&mut again, 0, &[first, first]);
+        let mut names = whole.clone();
+        names.rules[0].names.reverse();
+        let mut named = whole.clone();
+        named.rules[0].names[1] = named.rules[0].names[0].clone();
+        let mut elsewhere = whole.clone();
+        elsewhere.rules[0].project = Some(unknown_project());
+        let folder = whole.projects[1].folders[0].clone();
+        let mut doubled = whole.clone();
+        doubled.projects[1].folders.insert(0, folder.clone());
+        let mut shared = whole;
+        shared.projects[2].folders.insert(0, folder);
+        for (why, rules) in [
+            (
+                "projects in another order than that of their paths",
+                swapped,
+            ),
+            ("one project twice", twice),
+            ("the folders of a project in another order", folders),
+            ("a project of a rule that the list does not hold", unknown),
+            ("the projects of a rule in another order", reached),
+            ("a project of a rule twice", again),
+            ("the paths that a file names in another order", names),
+            ("a path that a file names twice", named),
+            (
+                "a rule of the file of a project that the list does not hold",
+                elsewhere,
+            ),
+            ("a folder of a project twice", doubled),
+            ("one folder with two projects", shared),
+        ] {
+            assert_eq!(SpelledRules::read(&rules.text()), None, "{why}");
+        }
+    }
+
+    /// A project that the golden example does not hold.
+    fn unknown_project() -> ProjectId {
+        let id = "019af463-8f9b-7009-8203-040506070809";
+        id.parse().expect("an id")
+    }
+
+    /// An answer that declares the rules of the golden example, confirmed before by the event `EVENT`.
+    fn declared() -> DeclaredRules {
+        let whole = SpelledRules::read(SPELLED).expect("the golden example");
+        DeclaredRules {
+            declared: Some(whole.reference()),
+            version: whole.version,
+            confirmed: Some(RulesConfirmation {
+                event: EVENT.parse().expect("an id"),
+                at: Timestamp::MIN,
+                rules: BodyRef::try_from(SPELLED_HASH.replace("1b", "2b")).expect("a reference"),
+            }),
+            refused: None,
+            projects: (whole.projects.into_iter())
+                .map(|says| DeclaredProject {
+                    says,
+                    was: None,
+                    new: false,
+                    claimed_by: None,
+                    not_loaded: None,
+                    hidden_signs: false,
+                })
+                .collect(),
+            rules: (whole.rules.into_iter().zip(1..))
+                .map(|(says, line)| DeclaredRule {
+                    says,
+                    line: Some(line),
+                    in_force: true,
+                    lapsed: None,
+                    was: None,
+                    new: false,
+                    moved: false,
+                    hidden_signs: false,
+                })
+                .collect(),
+            gone_projects: Vec::new(),
+            gone: Vec::new(),
+        }
+    }
+
+    /// A client confirms what it showed and nothing that it does not know: where the server says more
+    /// than this build reads, the command is not made.
+    #[test]
+    fn a_client_confirms_only_what_it_showed_whole() {
+        let whole = declared();
+        let made = whole.confirmation().expect("what was shown is confirmed");
+        assert_eq!(made.rules.as_str(), SPELLED_HASH);
+        assert_eq!(made.seen, whole.confirmed.as_ref().map(|given| given.event));
+        let mut first = declared();
+        first.confirmed = None;
+        assert_eq!(first.confirmation().expect("the first one").seen, None);
+        // What stops the answers of a project is said beside it and is no part of what is confirmed.
+        let mut stopped = declared();
+        stopped.projects[1].claimed_by = Some("/srv/work/other/.hive/project.toml".to_owned());
+        stopped.projects[2].not_loaded = Some("/srv/work/shop".to_owned());
+        assert_eq!(stopped.confirmation(), Some(made));
+
+        let named = |rules: &mut DeclaredRules| {
+            rules.declared = Some(rules.spelled().reference());
+        };
+        let refused = |refused| {
+            let mut rules = declared();
+            rules.refused = Some(refused);
+            rules
+        };
+        let mut later = declared();
+        later.version += 1;
+        let mut other = declared();
+        other.rules[0].says.names.pop();
+        let mut unknown = declared();
+        unknown.rules[1].says.does = RuleDoes::Other;
+        named(&mut unknown);
+        let mut reaches = declared();
+        reaches.rules[1].says.holds_in = RuleReach::Other;
+        named(&mut reaches);
+        let mut does_more = declared();
+        let RuleDoes::Yes { also, .. } = &mut does_more.rules[0].says.does else {
+            panic!("the first rule of the example says yes");
+        };
+        *also = vec![RuleConsequence::Other];
+        named(&mut does_more);
+        let mut none = declared();
+        none.declared = None;
+        for (why, rules) in [
+            ("a version that this build does not know", later),
+            ("other rules than those of the hash", other),
+            ("a form of a later revision", unknown),
+            ("a reach of a later revision", reaches),
+            ("a consequence of a later revision", does_more),
+            ("no hash", none),
+            ("a refusal", refused(RulesRefused::NotPassed {})),
+            (
+                "a refusal of a later revision",
+                refused(RulesRefused::Other),
+            ),
+        ] {
+            assert_eq!(rules.confirmation(), None, "{why}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_names_the_file_that_the_person_looks_at() {
+        let file = "/srv/hive/inbox.toml";
+        for (refused, written) in [
+            (
+                RulesRefused::TooLong {
+                    bytes: 65_537,
+                    file: file.to_owned(),
+                },
+                json!({"kind": "too_long", "bytes": 65_537, "file": file}),
+            ),
+            (RulesRefused::NotPassed {}, json!({"kind": "not_passed"})),
+            (
+                RulesRefused::Unread {
+                    files: vec![file.to_owned()],
+                },
+                json!({"kind": "unread", "files": [file]}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&refused).expect("it writes"), written);
+            let read: RulesRefused = serde_json::from_value(written).expect("it reads");
+            assert_eq!(read, refused);
+        }
+        let later = json!({"kind": "paused", "until": 3});
+        let read: RulesRefused = serde_json::from_value(later).expect("a later one reads");
+        assert_eq!(read, RulesRefused::Other);
+    }
+
+    #[test]
+    fn a_rule_says_why_it_lapsed_and_a_cause_of_a_later_revision_reads_as_other() {
+        let project = "019af463-8f9b-7001-8203-040506070809";
+        let left = RuleLapse::ProjectLeft {
+            project: project.parse().expect("an id"),
+            path: "clients/acme".to_owned(),
+        };
+        let went = RuleLapse::AskingRuleWent {
+            rule: "never-quietly".parse().expect("a name"),
+        };
+        for (cause, written) in [
+            (RuleLapse::TakenOut, json!({"kind": "taken_out"})),
+            (RuleLapse::Changed, json!({"kind": "changed"})),
+            (
+                left,
+                json!({"kind": "project_left", "project": project, "path": "clients/acme"}),
+            ),
+            (
+                went,
+                json!({"kind": "asking_rule_went", "rule": "never-quietly"}),
+            ),
+        ] {
+            assert_eq!(
+                serde_json::to_value(&cause).expect("a cause writes"),
+                written
+            );
+            let read: RuleLapse = serde_json::from_value(written).expect("a cause reads");
+            assert_eq!(read, cause);
+        }
+        let later = json!({"kind": "expired", "after": 3});
+        let read: RuleLapse = serde_json::from_value(later).expect("a later cause reads");
+        assert_eq!(read, RuleLapse::Other);
+    }
+
+    #[test]
+    fn a_confirmation_names_the_hash_and_the_confirmation_before_it_and_nothing_else() {
+        for seen in [None, Some(EVENT)] {
+            let body = json!({ "rules": SPELLED_HASH, "seen": seen });
+            let read: ConfirmRulesRequest =
+                serde_json::from_value(body).expect("the JSON of the test reads as its type");
+            assert_eq!(read.rules.as_str(), SPELLED_HASH);
+            assert_eq!(read.seen.map(|event| event.to_string()).as_deref(), seen);
+        }
+        for wrong in [
+            json!({}),
+            json!({ "rules": null }),
+            json!({ "rules": "take-recommendation" }),
+            json!({ "rules": SPELLED_HASH, "seen": "x" }),
+            json!({ "rules": SPELLED_HASH, "actor": "x" }),
+        ] {
+            assert!(
+                serde_json::from_value::<ConfirmRulesRequest>(wrong.clone()).is_err(),
+                "{wrong}"
+            );
+        }
+    }
 
     #[test]
     fn an_answer_takes_an_option_words_and_what_it_saw_and_nothing_else() {

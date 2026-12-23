@@ -9,8 +9,9 @@
 //! `needs_you.deferred` puts it aside while its time is after the `at` of the answer. Its project
 //! is that of its run in the views, and its cache goes cold when that of its session does.
 //!
-//! The mock prices no wait and holds no standing rule: `late_costs` is `null`, `unpriced` is
-//! false, `rule_takes` is `null` and `inbox.rules` gives no rule. So the list runs as the inbox
+//! The mock prices no wait and holds no standing rule in force: `late_costs` is `null`, `unpriced` is
+//! false, `rule_takes` is `null` and `inbox.rules` gives no rule. The two rules that
+//! `inbox.rules.declared` gives answer for the person, and nobody confirmed them ([`declared`]). So the list runs as the inbox
 //! runs where no wait is priced: each item that waits by its raise, oldest first, and then each
 //! item put aside by the time at which it waits again, each then by its id. An item that waits
 //! blocks its agent. An answer goes back to the hook that holds a permission, into the session of
@@ -32,14 +33,17 @@ use std::fmt::Write as _;
 
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::inbox::{
-    AnswerInForce, AnswerRequest, DeferRequest, InboxItemView, ItemState, ItemWords, OptionSaid,
-    Said, WayView, Words,
+    AnswerInForce, AnswerRequest, ConfirmRulesRequest, DeclaredProject, DeclaredRule,
+    DeclaredRules, DeferRequest, InboxItemView, ItemState, ItemWords, OptionSaid, RuleDoes,
+    RuleFolder, RuleProject, RuleReach, Said, SpelledRule, SpelledRules, WayView, Words,
 };
+use hive_api::contract::views::ProjectView;
 use hive_core::actor::Actor;
 use hive_core::decider::Decider;
+use hive_core::event::tool::ToolClass;
 use hive_core::event::{Data, EventId};
 use hive_core::needs::{NeedsYouId, NeedsYouKind};
-use hive_core::time::Timestamp;
+use hive_core::time::{Duration, Timestamp};
 
 /// Every needs-you item that the first `after` texts of a log hold, waiting or closed, as
 /// `inbox.get` gives each at `at`, in the order of their raises. Of the texts of an id, the one
@@ -236,6 +240,129 @@ pub fn listed(items: Vec<InboxItemView>) -> Vec<InboxItemView> {
     listed
 }
 
+/// The standing rules that the mock declares, over the `projects` of its log: one that says yes to
+/// the tests of the first project and of those under it, and one that takes the recommendation of a
+/// question everywhere, so that every project stands in the list. Each answers for the person and
+/// nobody confirmed them, so neither is in force, as `inbox.rules` says. The mock writes no event, so
+/// they stand so after a confirmation, too.
+pub(in crate::mock_api) fn declared(projects: &[ProjectView]) -> DeclaredRules {
+    let mut listed: Vec<RuleProject> = (projects.iter())
+        .map(|view| RuleProject {
+            project: view.project.id,
+            path: view.path.clone(),
+            parent: view.project.parent,
+            folders: vec![RuleFolder {
+                node: None,
+                folder: format!("/srv/work/{}", view.path),
+                stands: true,
+                repository: None,
+            }],
+        })
+        .collect();
+    listed.sort_by(|one, other| one.path.cmp(&other.path));
+    let first = listed.first().map(|first| first.path.clone());
+    let below = |path: &str| {
+        (first.as_deref().and_then(|first| path.strip_prefix(first)))
+            .is_some_and(|below| below.is_empty() || below.starts_with('/'))
+    };
+    let held = listed.iter().filter(|one| below(&one.path));
+    let rule = |name: &str, names: Vec<String>, holds_in, does| SpelledRule {
+        rule: name.parse().expect("the name of a rule"),
+        file: "/srv/hive/inbox.toml".to_owned(),
+        project: None,
+        names,
+        holds_in,
+        does,
+    };
+    let rules = vec![
+        rule(
+            "tests",
+            first.clone().into_iter().collect(),
+            RuleReach::Projects {
+                projects: held.map(|one| one.project).collect(),
+            },
+            RuleDoes::Yes {
+                classes: vec![ToolClass::Execute],
+                patterns: vec!["cargo test*".to_owned()],
+                also: Vec::new(),
+            },
+        ),
+        rule(
+            "questions-after-half-an-hour",
+            Vec::new(),
+            RuleReach::Everywhere {},
+            RuleDoes::Recommended {
+                kinds: vec!["question".to_owned()],
+                after: Duration::from_millis(1_800_000).expect("half an hour is a wait"),
+            },
+        ),
+    ];
+    let whole = SpelledRules::new(listed, rules);
+    DeclaredRules {
+        declared: Some(whole.reference()),
+        version: whole.version,
+        confirmed: None,
+        refused: None,
+        projects: (whole.projects.into_iter())
+            .map(|says| DeclaredProject {
+                says,
+                was: None,
+                new: true,
+                claimed_by: None,
+                not_loaded: None,
+                hidden_signs: false,
+            })
+            .collect(),
+        rules: (whole.rules.into_iter().zip([2, 7]))
+            .map(|(says, line)| DeclaredRule {
+                says,
+                line: Some(line),
+                in_force: false,
+                lapsed: None,
+                was: None,
+                new: true,
+                moved: false,
+                hidden_signs: false,
+            })
+            .collect(),
+        gone_projects: Vec::new(),
+        gone: Vec::new(),
+    }
+}
+
+/// The refusal of a confirmation of the standing rules by `actor`, of whom `declared` are declared,
+/// or `None` where the mock takes it.
+pub(super) fn not_confirmed(
+    request: &ConfirmRulesRequest,
+    declared: &DeclaredRules,
+    actor: Option<&Actor>,
+) -> Option<Problem> {
+    if !matches!(actor, Some(Actor::Person { .. })) {
+        return Some(Problem::new(
+            ErrorCode::CommandRefused,
+            "The standing rules are confirmed by the person: the processes of a session confirm nothing.",
+        ));
+    }
+    if declared.refused.is_some() {
+        return Some(Problem::new(
+            ErrorCode::CommandRefused,
+            "Nobody can confirm the standing rules as they stand: the answer that gives them says why.",
+        ));
+    }
+    if request.seen != declared.confirmed.as_ref().map(|given| given.event) {
+        return Some(Problem::new(
+            ErrorCode::CommandConflict,
+            "The standing rules were confirmed since the client read them: read them again.",
+        ));
+    }
+    (Some(&request.rules) != declared.declared.as_ref()).then(|| {
+        Problem::new(
+            ErrorCode::CommandConflict,
+            "The files declare other rules than those that this confirmation names: read them again.",
+        )
+    })
+}
+
 /// A command of the inbox, as its body read.
 pub(super) enum Command {
     Answer(AnswerRequest),
@@ -288,14 +415,21 @@ pub(super) fn refused(
 
 #[cfg(test)]
 mod tests {
-    use hive_api::contract::inbox::{AnswerRequest, WORDS_MOST, Words};
+    use hive_api::contract::error::ErrorCode;
+    use hive_api::contract::inbox::{
+        AnswerRequest, ConfirmRulesRequest, DeclaredRule, DeclaredRules, RuleReach, RulesRefused,
+        WORDS_MOST, Words,
+    };
     use hive_core::actor::Actor;
+    use hive_core::event::EventId;
     use hive_core::id::{AgentId, PersonId, RANDOM_BYTES};
     use hive_core::needs::NeedsYouKind;
     use hive_core::time::Timestamp;
     use serde_json::{Value, json};
 
-    use super::{ANSWERED, Command, ItemState, items, refused, waits, whole};
+    use super::{
+        ANSWERED, Command, ItemState, declared, items, not_confirmed, refused, waits, whole,
+    };
     use crate::mock_api::golden::GoldenLog;
     use crate::mock_api::{check, seed};
 
@@ -392,6 +526,63 @@ mod tests {
             after["id"],
             "the latest of the rule"
         );
+    }
+
+    /// The mock names the rules that it declares by the hash of what it gives, and takes a
+    /// confirmation of that hash alone, from the person alone.
+    #[test]
+    fn the_declared_rules_are_confirmed_by_the_hash_of_what_the_mock_gives_and_by_the_person() {
+        let log = GoldenLog::read(&seed::folder()).expect("the seed log reads");
+        let last = log.views.checkpoints.last().expect("a checkpoint");
+        let declared = declared(&last.views.projects);
+        let made = declared.confirmation().expect("a client makes the command");
+        assert_eq!(Some(&made.rules), declared.declared.as_ref());
+        assert!(
+            declared.rules.iter().all(|rule| rule.new && !rule.in_force),
+            "nobody confirmed the rules of the mock, so each is new and none is in force"
+        );
+        let names_projects = |rule: &DeclaredRule| match &rule.says.holds_in {
+            RuleReach::Projects { projects } => !projects.is_empty(),
+            _ => false,
+        };
+        assert!(
+            declared.rules.iter().any(names_projects),
+            "one of the rules of the mock holds in projects of its log"
+        );
+        let person = Actor::Person {
+            person: PersonId::new(last.at, [1; RANDOM_BYTES]),
+        };
+        let agent = Actor::Agent {
+            agent: AgentId::new(last.at, [2; RANDOM_BYTES]),
+        };
+        let asked = |request: &ConfirmRulesRequest, declared: &DeclaredRules, actor| {
+            not_confirmed(request, declared, actor).map(|problem| problem.error)
+        };
+        assert_eq!(asked(&made, &declared, Some(&person)), None);
+        for actor in [None, Some(&agent)] {
+            let refused = asked(&made, &declared, actor);
+            assert_eq!(refused, Some(ErrorCode::CommandRefused));
+        }
+        let mut other = declared.spelled();
+        other.rules.reverse();
+        let other = ConfirmRulesRequest {
+            rules: other.reference(),
+            seen: None,
+        };
+        let conflict = Some(ErrorCode::CommandConflict);
+        assert_eq!(asked(&other, &declared, Some(&person)), conflict);
+        let since = ConfirmRulesRequest {
+            seen: Some(EventId::new(last.at, [3; RANDOM_BYTES])),
+            ..made.clone()
+        };
+        assert_eq!(asked(&since, &declared, Some(&person)), conflict);
+        let mut unread = declared.clone();
+        unread.refused = Some(RulesRefused::NotPassed {});
+        let refused = Some(ErrorCode::CommandRefused);
+        assert_eq!(asked(&made, &unread, Some(&person)), refused);
+        // No server gives a hash beside a refusal, and it says all the same that nobody can confirm.
+        unread.declared = None;
+        assert_eq!(asked(&made, &unread, Some(&person)), refused);
     }
 
     /// The item that the text of an answer names.
