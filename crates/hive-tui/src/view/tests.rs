@@ -13,7 +13,10 @@ use super::keys::{Binding, Key};
 use super::{Marked, Overlay, Selected, Step, View};
 use crate::extend::{Extension, Reply};
 use crate::load::Stale;
+use crate::page::zone::Zone;
 use crate::page::{CardRow, Need, NeedsRow, Number, Page, RunBlock, RunState};
+use crate::transcript::pages::Whose;
+use crate::transcript::view::Conversation;
 
 /// The time that every id of these tests is made at.
 fn made() -> Timestamp {
@@ -567,6 +570,42 @@ fn a_key_in_the_inbox_acts_on_the_marked_item_however_the_list_moves() {
     view.keep(&left, &empty);
     view.keep(&empty, &first);
     assert_eq!(given(&mut view, &first), "None");
+}
+
+#[test]
+fn the_mark_of_the_inbox_under_a_conversation_stays_with_its_item() {
+    let of = |items: &[u8]| {
+        let items = items.iter().map(|n| needs(*n, 1, Some(0))).collect();
+        page(items, vec![block(1, true, cards(1, &[0]))])
+    };
+    let whose = Whose {
+        session: session(2),
+        agent: None,
+    };
+    let closed = |after: &Page| {
+        let first = of(&[2, 1]);
+        let mut view = View::new();
+        let mark = Marked {
+            item: Some(item(2)),
+            at: 0,
+        };
+        let conversation = Conversation::new(whose, "reviewer", Zone::utc());
+        view.overlay = Some(Overlay::Conversation(Box::new(conversation), Some(mark)));
+        view.keep(&first, after);
+        press(&mut view, after, &[Key::Char('x')]);
+        match view.overlay {
+            Some(Overlay::Inbox(mark)) => mark,
+            _ => panic!("the conversation closes to the inbox"),
+        }
+    };
+    // A newer item came in above it.
+    let moved = Marked {
+        item: Some(item(2)),
+        at: 1,
+    };
+    assert_eq!(closed(&of(&[3, 2, 1])), moved);
+    // The item left: nothing is marked by itself.
+    assert_eq!(closed(&of(&[3, 1])), Marked { item: None, at: 0 });
 }
 
 /// A run of a world: whether it is live, and the depths of its cards.

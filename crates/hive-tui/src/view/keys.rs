@@ -68,6 +68,7 @@ pub const BINDINGS: &[Binding] = &[
         keys: "enter",
         does: "details",
     },
+    CONVERSATION,
     Binding {
         keys: "g G",
         does: "first last",
@@ -107,12 +108,20 @@ pub const GIVE_WAY: &[&str] = &[
     "ctrl+u ctrl+d",
     "l h",
     "enter",
+    "c",
     "x",
     "?",
     "p",
     "i",
     "q",
 ];
+
+/// The key that opens a conversation, as the key line names it. It is named only where the
+/// installation gives conversations ([`crate::page::Page::conversations`]).
+pub const CONVERSATION: Binding = Binding {
+    keys: "c",
+    does: "conversation",
+};
 
 /// Every key of the view and what it does, as `?` shows them. The letter of a command stands first,
 /// since it is the key that reaches the cockpit through a multiplexer and a remote shell alike.
@@ -128,6 +137,10 @@ pub const EVERY: &[Binding] = &[
     Binding {
         keys: "enter",
         does: "the details of a card, or the card of an item that needs you",
+    },
+    Binding {
+        keys: CONVERSATION.keys,
+        does: "the conversation of the row, as it is written: enter opens a long text",
     },
     Binding {
         keys: "g G  home end",
@@ -172,6 +185,8 @@ pub enum Command {
     Close,
     /// Open the details of the card, or go to the card of a needs-you item.
     Details,
+    /// The conversation of the session of the row.
+    Conversation,
     /// The inbox: every item that needs the person, as a list.
     Inbox,
     /// The picker of projects.
@@ -211,6 +226,7 @@ pub fn command(key: Key, picking: bool) -> Option<Command> {
         Key::Right | Key::Char('l') => Some(Command::Open),
         Key::Left | Key::Char('h') => Some(Command::Close),
         Key::Enter => Some(Command::Details),
+        Key::Char('c') => Some(Command::Conversation),
         Key::Char('i') => Some(Command::Inbox),
         Key::Char('p') => Some(Command::Projects),
         Key::Char('?') => Some(Command::Keys),
@@ -231,12 +247,13 @@ mod tests {
     use super::*;
 
     /// Every command of the view, by its name in the code.
-    const COMMANDS: [Command; 16] = [
+    const COMMANDS: [Command; 17] = [
         Command::Up,
         Command::Down,
         Command::Open,
         Command::Close,
         Command::Details,
+        Command::Conversation,
         Command::Inbox,
         Command::Projects,
         Command::Keys,
@@ -272,6 +289,7 @@ mod tests {
             | Command::Open
             | Command::Close
             | Command::Details
+            | Command::Conversation
             | Command::Inbox
             | Command::Projects
             | Command::Keys

@@ -28,6 +28,7 @@ pub mod zone;
 
 use hive_api::contract::cost::{CostKey, CostTable};
 use hive_api::contract::query::ProjectSet;
+use hive_api::contract::resource::Resource;
 use hive_api::contract::views::{
     AccountView, AgentView, NodeState, One, RunTree, RunView, SessionState, SessionView,
 };
@@ -41,6 +42,7 @@ use hive_core::time::{Duration, Timestamp};
 use crate::draw::layout::Kept;
 use crate::load::{Inbox, Loaded, More};
 use crate::narrow;
+use crate::transcript::pages::Whose;
 use crate::view::Selected;
 pub use needs::{Need, NeedsRow, Number};
 use tree::Branch;
@@ -66,6 +68,9 @@ pub struct Page {
     pub live: u32,
     /// How many runs are quiet: started by hand, every session of them ended, not yet closed.
     pub quiet: u32,
+    /// Whether the installation gives the conversations of its sessions. Where it does not, no key
+    /// opens one and none is named.
+    pub conversations: bool,
     /// The accounts in their order, each with its windows.
     pub limits: Vec<LimitRow>,
     /// Today's cost.
@@ -193,6 +198,9 @@ pub struct CardRow {
     /// Its current session where that has not ended, for a key that acts on it. `None` for an
     /// agent in its parent's session, before its first session, and where none is live.
     pub session: Option<SessionId>,
+    /// Whose conversation is its own: its current session's, ended or not, or for an agent in its
+    /// parent's session its own part of that session's. `None` before its first session.
+    pub conversation: Option<Whose>,
     /// Its name.
     pub name: String,
     /// Its role.
@@ -377,6 +385,7 @@ impl Page {
             runs,
             live: u32::try_from(running.len()).unwrap_or(u32::MAX),
             quiet: u32::try_from(quiet_runs.len()).unwrap_or(u32::MAX),
+            conversations: loaded.installation.serves.contains(&Resource::Transcripts),
             limits: loaded
                 .accounts
                 .iter()
@@ -402,6 +411,41 @@ impl Page {
                     .collect();
                 (*agent, lines)
             }),
+        }
+    }
+
+    /// The conversation that a key on the row `selected` opens, and the name of whose it is: that of a
+    /// card, that of the first agent of a run, or that of the agent or the session of an item of NEEDS
+    /// YOU. `None` for a row that has none, and for one that the page does not hold.
+    pub fn conversation_of(&self, selected: &Selected) -> Option<(Whose, String)> {
+        let of_card = |block: &RunBlock, card: &CardRow| {
+            let run = format!("{}/{}", block.row.project, block.row.name);
+            Some((card.conversation?, format!("{} of {run}", card.name)))
+        };
+        let block_of = |run: RunId| self.runs.iter().find(|block| block.run == run);
+        let card_of = |run: RunId, agent: AgentId| {
+            let block = block_of(run)?;
+            let mut cards = block.cards.iter();
+            of_card(block, cards.find(|card| card.branch.agent == agent)?)
+        };
+        match selected {
+            Selected::Card(run, agent) => card_of(*run, *agent),
+            Selected::Run(run) => {
+                let block = block_of(*run)?;
+                of_card(block, block.cards.first()?)
+            }
+            Selected::NeedsYou(need) => {
+                let row = self.needs_you.iter().find(|row| row.need == *need)?;
+                let of_agent =
+                    (row.run.zip(row.agent)).and_then(|(run, agent)| card_of(run, agent));
+                of_agent.or_else(|| {
+                    let whose = Whose {
+                        session: row.session?,
+                        agent: None,
+                    };
+                    Some((whose, format!("{} of {}", row.who, row.run_path)))
+                })
+            }
         }
     }
 
@@ -742,6 +786,7 @@ fn card_row(
         session: session
             .filter(|session| own && session.state != SessionState::Ended)
             .map(|session| session.session.id),
+        conversation: conversation(view, tree),
         name: view.agent.name.as_str().to_owned(),
         role: match &view.agent.role {
             Some(AgentRole::Role { role }) => role.as_str().to_owned(),
@@ -778,6 +823,19 @@ fn card_row(
         tokens: tokens.join("  "),
         state,
     }
+}
+
+/// Whose conversation is the one of an agent ([`CardRow::conversation`]).
+fn conversation(view: &AgentView, tree: &RunTree) -> Option<Whose> {
+    let mut host = view;
+    while host.agent.hosting != Hosting::OwnSession {
+        let parent = host.agent.parent?;
+        host = tree.agents.iter().find(|view| view.agent.id == parent)?;
+    }
+    Some(Whose {
+        session: host.current?,
+        agent: (host.agent.id != view.agent.id).then_some(view.agent.id),
+    })
 }
 
 /// The limits of an account at `now`. A window whose reset time has passed by then reads as the
