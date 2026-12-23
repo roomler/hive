@@ -3,17 +3,19 @@
 //! A person who reads along sees nothing new while a tool runs for minutes. The event log knows of
 //! the call before the harness writes its result, so the view says what runs and since when. It
 //! says so beside the conversation, never as a line of it.
+//!
+//! The events are to be asked for by the session alone. The daemon finds those by an index, and it
+//! reads its whole log for a list that is narrowed by a kind or an agent as well, which takes many
+//! seconds where the log is long. So the kinds and the agent are picked here: the calls and their
+//! ends, and the turns, at whose start and end no call of before still runs.
 
 use std::collections::BTreeMap;
 
 use hive_api::contract::cursor::Cursor;
 use hive_api::contract::live::{EventItem, EventPage};
 use hive_core::event::{Data, Event, ReadEvent};
+use hive_core::id::AgentId;
 use hive_core::time::Timestamp;
-
-/// The kinds of the events that this reads, as the parameter `kind` names them: the calls and their
-/// ends, and the turns, at whose start and end no call of before still runs.
-pub const KINDS: &str = "tool.called,tool.finished,turn.started,turn.ended";
 
 /// The calls of a session that did not finish.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -30,11 +32,13 @@ impl Running {
         self.after.as_ref()
     }
 
-    /// Takes a page of the events. Whether more follow it.
-    pub fn take(&mut self, page: &EventPage) -> bool {
+    /// Takes a page of the events of the session: those of `agent`, or of every agent where that is
+    /// `None`. Whether more follow it.
+    pub fn take(&mut self, page: &EventPage, agent: Option<AgentId>) -> bool {
         for item in &page.items {
             if let EventItem::Read { event, .. } = item
                 && let Ok(ReadEvent::Read(event)) = event.read()
+                && (agent.is_none() || event.agent == agent)
             {
                 self.event(&event);
             }
@@ -137,7 +141,7 @@ mod tests {
 
     fn last_of(events: &[Value]) -> Option<String> {
         let mut running = Running::default();
-        assert!(!running.take(&page(events, None)));
+        assert!(!running.take(&page(events, None), None));
         running.last().map(|(tool, _)| tool)
     }
 
@@ -170,16 +174,45 @@ mod tests {
     }
 
     #[test]
+    fn of_an_agent_its_own_calls_and_turns_are_read_alone() {
+        let agent = |n: u8| format!("019af463-8f9b-7{n:03}-8203-040506070809");
+        let by = |n: u8, mut event: Value| {
+            event["agent"] = json!(agent(n));
+            event
+        };
+        let cause = json!({ "cause": { "kind": "interrupted" } });
+        let events = [
+            by(1, called(1, Some("a"), "Bash")),
+            by(2, called(2, Some("b"), "Read")),
+            by(2, event("turn.ended", 3, &cause)),
+        ];
+        let last = |whose: Option<u8>| {
+            let whose = whose.map(|n| agent(n).parse().expect("an id"));
+            let mut running = Running::default();
+            assert!(!running.take(&page(&events, None), whose));
+            // The next page starts after the events of the others too.
+            assert_eq!(running.after().map(Cursor::as_str), Some("store.3"));
+            running.last().map(|(tool, _)| tool)
+        };
+        assert_eq!(last(Some(1)).as_deref(), Some("Bash"));
+        assert_eq!(last(Some(2)), None);
+        assert_eq!(last(None), None);
+    }
+
+    #[test]
     fn the_next_page_starts_after_the_last_event_read() {
         let mut running = Running::default();
         assert!(running.after().is_none());
-        assert!(running.take(&page(&[called(1, Some("a"), "Bash")], Some("store.7"))));
+        assert!(running.take(
+            &page(&[called(1, Some("a"), "Bash")], Some("store.7")),
+            None
+        ));
         let after = |running: &Running| running.after().map(|after| after.as_str().to_owned());
         assert_eq!(after(&running).as_deref(), Some("store.7"));
-        assert!(!running.take(&page(&[finished(2, Some("a"), "Bash")], None)));
+        assert!(!running.take(&page(&[finished(2, Some("a"), "Bash")], None), None));
         assert_eq!(after(&running).as_deref(), Some("store.1"));
         assert_eq!(running.last(), None);
-        assert!(!running.take(&page(&[], None)));
+        assert!(!running.take(&page(&[], None), None));
         assert_eq!(after(&running).as_deref(), Some("store.1"));
     }
 }
