@@ -1136,6 +1136,26 @@ mod system {
         }
     }
 
+    /// Looks until `look` gives `holders`. A process that another test of this program starts holds a
+    /// copy of each connection of this one for the moment until it runs its own program, on macOS and
+    /// Linux, so a look that names it beside them is followed by another. The climb from such a one
+    /// meets this process, so the daemon answers alike with it and without. Windows makes no such copy,
+    /// and one look has to do there.
+    fn alone<T: PartialEq + std::fmt::Debug>(holders: T, mut look: impl FnMut() -> T) {
+        const LOOKS: usize = if cfg!(windows) { 1 } else { 100 };
+        for last in 1..=LOOKS {
+            let found = look();
+            if found == holders {
+                return;
+            }
+            assert!(
+                last < LOOKS,
+                "{found:?} and not {holders:?}, after {LOOKS} looks"
+            );
+            std::thread::yield_now();
+        }
+    }
+
     /// The harness of a session held under the process `id`, as the watch holds it.
     fn harness(id: u32) -> Held {
         match sources::seen(id) {
@@ -1155,7 +1175,9 @@ mod system {
             client.local_addr().expect("the client's end"),
             "the client's end of the daemon is the local end of the client"
         );
-        assert_eq!(held_by(connection), Some(vec![std::process::id()]));
+        alone(vec![std::process::id()], || {
+            held_by(connection).expect("the system names its holders")
+        });
         drop(client);
     }
 
@@ -1274,11 +1296,10 @@ mod system {
             _ => Vec::new(),
         };
         let asked = [connection(&theirs), gone, connection(&server)];
-        let found: Vec<Vec<u32>> = super::super::system::holders(&asked)
-            .iter()
-            .map(of)
-            .collect();
-        assert_eq!(found, [vec![id], Vec::new(), vec![std::process::id()]]);
+        alone(vec![vec![id], Vec::new(), vec![std::process::id()]], || {
+            let found = super::super::system::holders(&asked);
+            found.iter().map(of).collect::<Vec<Vec<u32>>>()
+        });
         drop((mine, theirs));
         ended(below);
     }

@@ -183,6 +183,11 @@ fn install_starts_the_daemon_and_a_scenario_runs_through_the_command_line() {
     let stopped = run(home.folder(), &["daemon", "stop"]);
     assert_eq!(stopped.code(), Some(0), "{stopped:?}");
     assert!(!held(home.folder()), "no daemon runs before the logon");
+    let none = run(home.folder(), &["daemon", "stop"]);
+    assert!(
+        none.code() == Some(0) && none.output.contains("hive daemon uninstall ends that"),
+        "a stop that finds none says that the entry may start one: {none:?}"
+    );
     logon(&entry);
     assert!(
         until(|| run(home.folder(), &["daemon", "status"]).code() == Some(0)),

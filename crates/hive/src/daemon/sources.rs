@@ -295,8 +295,8 @@ pub fn process(id: u32) -> Option<Process> {
 }
 
 /// The time at which the system made the process of the id `id`, where it runs and the system says
-/// it (the module doc, A process). No code of this tree calls it but its tests: the shim of the
-/// adapter of Claude Code (block B12) stamps its input with it.
+/// it (the module doc, A process). A start that finds its home held asks it of the process that
+/// `daemon.json` names (`listen.rs`, The start).
 pub fn created(id: u32) -> Option<Timestamp> {
     let made = process(id)?.made;
     Timestamp::from_unix_millis(system::unix_millis(made)?).ok()

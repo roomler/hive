@@ -17,6 +17,7 @@ use std::time::Duration;
 use hive::cli::client::read_answer;
 use hive::daemon::home::read_api_file;
 use hive::daemon::kept::read_kept;
+use hive::daemon::lock::HomeLock;
 use hive::daemon::spool::{BOUND, Kept, keep, waiting};
 use hive::daemon::stamp::{SEED_BYTES, STAMP, Stamp};
 use hive_api::contract::door::API_FILE;
@@ -402,6 +403,62 @@ fn a_stream_connects_again_after_a_restart_with_its_cursor() {
         events_after(&daemon, Some(&cursor)),
         "the backlog after the cursor is what a list after it gives"
     );
+}
+
+/// A daemon that a service starts (`--detached`) and that finds the home held by no daemon that answers
+/// ends with 1, so that the service tries again, and the log of the home says once why, however often
+/// it tries. Beside a daemon that answers it ends with 0, and once the lock is free it starts.
+#[test]
+fn a_daemon_of_a_service_ends_with_0_only_where_another_serves_the_home() {
+    let home = Started::new("held");
+    let lock = HomeLock::take(&home.folder).expect("the lock of the home");
+    for round in 1..=2 {
+        let refused = run(&home.folder, &["daemon", "--detached"]);
+        assert_eq!(refused.code(), Some(1), "the try {round}: {refused:?}");
+        let log = std::fs::read_to_string(home.folder.join("logs").join("daemon.log"));
+        let log = log.expect("the log of the home");
+        assert_eq!(
+            log.matches("no daemon of the home answers").count(),
+            1,
+            "{log}"
+        );
+    }
+    drop(lock);
+    let started = run(&home.folder, &["daemon", "start"]);
+    assert_eq!(started.code(), Some(0), "{started:?}");
+    let second = run(&home.folder, &["daemon", "--detached"]);
+    assert_eq!(second.code(), Some(0), "the home is served: {second:?}");
+}
+
+/// A start whose daemon ended since another process holds the home waits on: that one may be a daemon
+/// that is busy, or stops. It is done once a daemon answers.
+#[test]
+fn a_start_beside_a_home_that_is_held_waits_until_a_daemon_answers() {
+    let home = Started::new("busy");
+    let lock = HomeLock::take(&home.folder).expect("the lock of the home");
+    let folder = home.folder.clone();
+    let start = thread::spawn(move || run(&folder, &["daemon", "start"]));
+    let log = home.folder.join("logs").join("daemon.log");
+    assert!(
+        until(|| std::fs::read_to_string(&log)
+            .is_ok_and(|log| log.contains("no daemon of the home answers"))),
+        "the daemon of the command says why it ends"
+    );
+    // Two seconds, in which a command that takes that end for its own is over.
+    let mut looks = 0;
+    until(|| {
+        looks += 1;
+        looks > 20
+    });
+    assert!(!start.is_finished(), "the command waits on");
+    drop(lock);
+    let mut daemon = Foreground::start(&home.folder);
+    let started = start.join().expect("the command ends");
+    assert_eq!(started.code(), Some(0), "{started:?}");
+    let stopped = run(&home.folder, &["daemon", "stop"]);
+    assert_eq!(stopped.code(), Some(0), "{stopped:?}");
+    let ended = daemon.ended();
+    assert_eq!(ended.code(), Some(0), "{ended:?}");
 }
 
 #[test]

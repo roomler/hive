@@ -235,6 +235,17 @@ Hive is installed for one user, with no rights of an administrator, by the binar
 
 Each part that ran is written in the record of the home, `setup/install.json`, before and after each step, and before each start file, so a setup that stopped says where, and undo takes back what the record names. A setup that stopped a running daemon and fails before the daemon runs again starts it again, through the program that is in place then. A start at logon that the user may not change, as a task of Windows that an elevated session of an older Hive registered, stops neither: setup and undo do the rest, end with a failure, and name the one command for a terminal run as administrator that takes it away. Where it is one of another user, they say whose it is and name no command. Undo keeps the home, with its database and logs, unless `--remove-home` is given: then what Hive makes in a home goes, by one list of names, and what a person put there stays, with the folder. `--prefix <folder>` puts the binary and the home under one folder, as the selftest of a release does, and `--json` prints what each step did. `hive doctor` reads the record, and reads the parts of the install without changing them.
 
+Where the daemon ends with a failure, as after a crash, the system starts it again on Linux and macOS, and after a stop it does not:
+
+| System | It starts the daemon again |
+|---|---|
+| Linux | five seconds after each failure (`Restart=on-failure`). systemd gives a unit up that starts more than five times in ten seconds, which that pause keeps it below |
+| macOS | after each failure (`KeepAlive` with `SuccessfulExit` false). launchd starts a job at most once in ten seconds |
+
+On Windows the task asks for three more starts after a failure, a minute apart (`RestartOnFailure`). Which ends of a daemon the Task Scheduler takes for a failure is not measured yet, so count there on the next logon, or on `hive daemon start`. A daemon that comes back so also comes after a `hive daemon stop` that found none in between, which that command says; `hive daemon uninstall` ends it.
+
+A daemon that such an entry starts and that finds the lock of its home held ends with success only where a daemon of the home answers or says that it starts. Otherwise it looks again for two seconds, since a daemon that was killed may leave the lock held for a moment. Then it ends with a failure, so that the system tries again. The log of the home says the same words once, and names the process that holds the lock only where it is known.
+
 The doctor fails where Claude Code is there and Hive's hooks are not, unless the record says that the person passed `--no-harness`, and says what to run. Each advice of it is one that a person can follow. It looks at each folder on the list of the import as the importer does, with the same judgement: where one is not there, or the importer refuses it or passes over a folder under it, the doctor warns, with why and what mends it, and never fails for it.
 
 ## 7. Surfaces

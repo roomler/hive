@@ -169,6 +169,10 @@ pub(crate) mod testing {
     /// What a helper writes before the id of the process that it started.
     const BELOW: &str = "started the process ";
 
+    /// What a helper that waits writes once it runs. The system may still name the program of the one
+    /// that started it for a moment after the start gave its id.
+    const RUNS: &str = "the helper runs";
+
     /// This test executable, running as the program `claude` until the test lets go of it, so that
     /// the daemon takes it for a harness as it takes any (`harness.rs`). Its file is a second name of
     /// the executable in a folder of its own, which goes with it.
@@ -178,9 +182,20 @@ pub(crate) mod testing {
     }
 
     impl Claude {
-        /// One that does nothing.
+        /// One that does nothing, and runs as the program that it is.
         pub(crate) fn start() -> Self {
-            Self::asked("waits", &[])
+            let mut started = Self::asked("waits", &[]);
+            let said = started.said(|line| line.contains(RUNS).then_some(()));
+            said.expect("the helper says that it runs");
+            started
+        }
+
+        /// What `finds` finds in the first of the lines that the helper writes in which it finds
+        /// anything.
+        fn said<T>(&mut self, finds: impl FnMut(String) -> Option<T>) -> Option<T> {
+            let said = self.child.stdout.take().expect("its output");
+            let mut lines = BufReader::new(said).lines().map_while(Result::ok);
+            lines.find_map(finds)
         }
 
         /// One that runs `line` in the shell `shell`, as an agent runs a command: with its id in the
@@ -194,12 +209,8 @@ pub(crate) mod testing {
         /// One that started a process below it, which does nothing, and the id of that one.
         pub(crate) fn with_a_child() -> (Self, u32) {
             let mut started = Self::asked("starts", &[]);
-            let said = started.child.stdout.take().expect("its output");
-            let id = BufReader::new(said)
-                .lines()
-                .map_while(Result::ok)
-                .find_map(|line| line.split(BELOW).nth(1)?.trim().parse().ok())
-                .expect("the helper says which process it started");
+            let id = started.said(|line| line.split(BELOW).nth(1)?.trim().parse().ok());
+            let id = id.expect("the helper says which process it started");
             (started, id)
         }
 
@@ -215,7 +226,7 @@ pub(crate) mod testing {
                 .expect("the program of the test under another name");
             let mut command = command(&file);
             command.env(ASKED, what).envs(given.iter().copied());
-            if what == "starts" {
+            if what != "runs" {
                 command.stdout(Stdio::piped());
             }
             Self {
@@ -386,7 +397,10 @@ pub(crate) mod testing {
             return;
         };
         let mut below = match asked.to_str() {
-            Some("waits") => None,
+            Some("waits") => {
+                println!("{RUNS}");
+                None
+            }
             Some("starts") => {
                 let own = std::env::current_exe().expect("the helper knows its program");
                 let below = (command(&own).env(ASKED, "waits").spawn()).expect("a process below");

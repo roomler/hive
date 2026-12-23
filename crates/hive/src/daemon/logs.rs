@@ -21,7 +21,7 @@
 //! `daemon.log`, says once that the rotation failed, and tries again at the next bound.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -191,6 +191,23 @@ impl Write for Rotating {
     }
 }
 
+/// How many of the last bytes of `daemon.log` [`says`] reads.
+const LAST_MOST: u64 = 64 * 1024;
+
+/// Whether the last [`LAST_MOST`] bytes of the `daemon.log` of a home hold `text`, so that a start
+/// that a service tries again and again says once why it fails. A log that does not read says nothing.
+pub fn says(home: &Path, text: &str) -> bool {
+    let last = || {
+        let mut file = File::open(Rotating::file_of(&home.join(LOGS), 0))?;
+        let from = file.metadata()?.len().saturating_sub(LAST_MOST);
+        file.seek(SeekFrom::Start(from))?;
+        let mut last = Vec::new();
+        file.take(LAST_MOST).read_to_end(&mut last)?;
+        io::Result::Ok(last)
+    };
+    last().is_ok_and(|last| String::from_utf8_lossy(&last).contains(text))
+}
+
 /// A sink that starts each line with the time of the clock of the daemon, in UTC.
 pub struct Stamped<W> {
     sink: W,
@@ -239,6 +256,20 @@ mod tests {
     use hive_testkit::runner::home::Home;
 
     use super::*;
+
+    /// What the last bytes of the log hold is said, and no more what stands before them.
+    #[test]
+    fn a_log_says_what_its_last_bytes_hold() {
+        let home = Home::new("logs-say").expect("a home of the test");
+        assert!(!says(home.folder(), "held"), "a home with no log");
+        let mut logs = Rotating::open(home.folder(), Rotation::DAEMON).expect("the log opens");
+        logs.write_all(b"the home is held\n").expect("a line");
+        assert!(says(home.folder(), "held"));
+        assert!(!says(home.folder(), "free"));
+        let after = "x".repeat(usize::try_from(LAST_MOST).expect("a length"));
+        logs.write_all(after.as_bytes()).expect("much after it");
+        assert!(!says(home.folder(), "held"), "past the last bytes");
+    }
 
     /// Small bounds, so that a test writes past them in a few lines.
     const SMALL: Rotation = Rotation { most: 64, kept: 2 };
