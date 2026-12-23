@@ -5,6 +5,7 @@
 //! setting off raises nothing, lets nothing fall due and takes nothing. Without a sanitizer, no
 //! byte of the words of an item reaches the store.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1468,6 +1469,200 @@ fn a_sender_that_does_not_read_is_refused_while_a_session_with_more_rights_runs(
             assert_eq!(answer.status, status, "{case}: {words}");
             let named = format!("the session {session}, which runs as the process 41 with more");
             assert!(words.contains(&named), "{case}: {words}");
+        }
+    }
+}
+
+/// The processes of a session that the person takes up again: the harness of the process 41 runs until
+/// the case says that it is gone, and every other process runs a program that is no harness.
+struct TakenUpAgain(Harness);
+
+impl Processes for TakenUpAgain {
+    fn process(&self, id: u32) -> Seen {
+        if id == 41 {
+            self.0.process(id)
+        } else {
+            Seen::Runs(Process { id, made: 2 })
+        }
+    }
+
+    fn role(&self, process: Process) -> Role {
+        if process.id == 41 {
+            Role::Harness
+        } else {
+            Role::Other
+        }
+    }
+
+    fn shown(&self, process: Process) -> Shown {
+        self.0.shown(process)
+    }
+}
+
+/// A session that a harness ran whose process the watch knew goes on in another process, of which no hook says
+/// that it is a harness: one that names no process, or one that `node` runs. Nothing tells that process from the
+/// person's, so its answer and its prompt are refused, at once and after any number of ticks, whether the first
+/// harness reported the end of the session, just went, or still runs. The record of the first one names the
+/// session all the while, as Claude Code leaves it where the process was killed.
+#[test]
+fn a_session_taken_up_again_by_a_process_that_no_hook_knows_answers_nothing_as_the_person() {
+    use crate::daemon::holder::Whose;
+    use hive_api::contract::door::Asked;
+
+    let post = |hubbed: &mut Hubbed,
+                ms: u64,
+                prompt: &str,
+                (point, more): (&str, &str),
+                process: Option<&str>| {
+        let input = format!(
+            r#"{{"hook_event_name":"{point}","session_id":"s1","prompt_id":"{prompt}","cwd":"/work/shop"{more}}}"#
+        );
+        let stamp = format!("{}.{}", T0 + ms, format!("{ms:02x}").repeat(16));
+        let token = hubbed.token.clone();
+        let mut headers = vec![(STAMP, stamp.as_str())];
+        headers.extend(process.map(|id| (HARNESS_PROCESS, id)));
+        let answer = hubbed.ask(
+            "POST",
+            "/hooks/claude-code",
+            &token,
+            &headers,
+            input.as_bytes(),
+        );
+        assert_eq!(answer.status, 200, "{input}");
+    };
+    for ((ended, runs), second) in [(true, false), (false, false), (true, true), (false, true)]
+        .into_iter()
+        .flat_map(|first| [(first, None), (first, Some("42"))])
+    {
+        let case = format!("ended: {ended}, the first runs: {runs}, then {second:?}");
+        let (mut hubbed, clock) = hubbed_of(Arc::new(ClaudeCode::observing()), true, None);
+        let processes = Arc::new(TakenUpAgain(Harness(AtomicBool::new(false))));
+        (hubbed.hub).watch_with(Arc::clone(&processes) as Arc<dyn Processes>);
+        clock.advance(ms(1_000));
+        let start = |source: &str| format!(r#","source":"{source}""#);
+        post(
+            &mut hubbed,
+            0,
+            "p1",
+            ("SessionStart", &start("startup")),
+            Some("41"),
+        );
+        // A hook that starts nothing says nothing of where the session runs, whatever it names.
+        post(
+            &mut hubbed,
+            5,
+            "p1",
+            ("UserPromptSubmit", r#","prompt":"Go on.""#),
+            second,
+        );
+        let (first, _) = hubbed.hub.watched().harnesses()[0];
+        assert!(hubbed.hub.watched().knows(first), "{case}: the premise");
+        if ended {
+            let reason = r#","reason":"other""#;
+            post(&mut hubbed, 10, "p1", ("SessionEnd", reason), Some("41"));
+        }
+        processes.0.0.store(!runs, Ordering::SeqCst);
+        post(
+            &mut hubbed,
+            20,
+            "p2",
+            ("SessionStart", &start("resume")),
+            second,
+        );
+        let call = r#","tool_name":"Bash","tool_use_id":"toolu_01","tool_input":{}"#;
+        post(&mut hubbed, 30, "p2", ("PreToolUse", call), second);
+        let request = r#","tool_name":"Bash","tool_input":{}"#;
+        post(
+            &mut hubbed,
+            40,
+            "p2",
+            ("PermissionRequest", request),
+            second,
+        );
+        let raised = of_kind(&hubbed, "needs_you.raised");
+        // The inbox raises no item of a session whose end was reported, also where it goes on.
+        assert!(ended || raised.len() == 1, "{case}");
+        let items = raised
+            .iter()
+            .map(|item| item["data"]["id"].as_str().expect("an id"));
+        let started = of_kind(&hubbed, "session.started");
+        let session = started[0]["session"].as_str().expect("the session");
+        let commands: Vec<String> = items
+            .map(|item| format!("/v1/inbox/{item}/answer"))
+            .chain([format!("/v1/sessions/{session}/prompt")])
+            .collect();
+        let host = format!("127.0.0.1:{}", super::testing::PORT);
+        let token = hubbed.token.clone();
+        let headers = [
+            ("Host", host.as_str()),
+            ("Authorization", token.as_str()),
+            ("Hive-Command", "019af463-8f9b-7000-8000-0000000000a1"),
+        ];
+        for ticks in 0..4 {
+            for path in &commands {
+                let asked = Asked {
+                    method: "POST",
+                    path,
+                    headers: &headers,
+                };
+                let refused = hubbed.hub.not_the_persons(&asked, Whose::NoSession);
+                let words =
+                    refused.map(|answer| String::from_utf8_lossy(&answer.body).into_owned());
+                let named = format!("does not know which process runs the session {session}");
+                assert!(
+                    words.as_ref().is_some_and(|words| words.contains(&named)),
+                    "{path}, {case}, after {ticks} ticks: {words:?}"
+                );
+            }
+            let record = hive_claude::sessions::Record {
+                pid: 41,
+                session: hive_core::id::ExternalId::from_reported("s1").expect("an id"),
+                proc_start: 1,
+                domain: format!("{}:sample-node", hive_claude::sessions::SYSTEM),
+                folder: None,
+                version: None,
+                updated_ms: Some(i64::try_from(T0 + 45).expect("a time")),
+            };
+            hubbed.hub.looked(crate::daemon::quiet::Look {
+                harness: "claude-code".to_owned(),
+                grown: BTreeSet::new(),
+                found: BTreeSet::new(),
+                began: clock.now(),
+                ended: clock.now(),
+                whole: true,
+                records: hive_claude::sessions::Read {
+                    records: vec![record],
+                    ..hive_claude::sessions::Read::default()
+                },
+            });
+            if let Some(waiting) = hubbed.hub.lose_gone() {
+                hubbed.hub.lost(waiting.kept_now());
+            }
+        }
+        let lost = of_kind(&hubbed, "session.ended")
+            .iter()
+            .any(|end| end["data"]["cause"]["kind"] == "lost");
+        assert!(
+            !lost,
+            "{case}: the end of the first process is taken for that of the session"
+        );
+        // The person takes it up in a harness that is known, and is asked of nothing more.
+        processes.0.0.store(false, Ordering::SeqCst);
+        post(
+            &mut hubbed,
+            50,
+            "p2",
+            ("SessionStart", &start("resume")),
+            Some("41"),
+        );
+        for path in &commands {
+            let asked = Asked {
+                method: "POST",
+                path,
+                headers: &headers,
+            };
+            let refused = hubbed.hub.not_the_persons(&asked, Whose::NoSession);
+            assert!(refused.is_none(), "{path}, {case}: the person is asked");
         }
     }
 }
