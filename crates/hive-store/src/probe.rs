@@ -161,8 +161,9 @@ pub mod layer {
 
     /// The files: 0 the database, 1 its journal of write-ahead, 2 every other one.
     const FILES: [&str; 3] = ["db", "wal", "other"];
-    const OPS: [&str; 10] = [
-        "read", "write", "sync", "trunc", "size", "lock", "hint", "shm", "shmmap", "body",
+    const OPS: [&str; 12] = [
+        "read", "write", "sync", "trunc", "size", "lock", "hint", "shm", "shmmap", "body", "fetch",
+        "unfetch",
     ];
     /// The threads: 0 a reader or any other, 1 the checkpointer, 2 the writer, 3 the syncer.
     const WHO: [&str; 4] = ["r", "c", "w", "s"];
@@ -173,12 +174,12 @@ pub mod layer {
     #[derive(Default)]
     struct Here {
         /// Calls, their sum and their longest, in microseconds, since the group began.
-        calls: [[(u64, u64, u64); 10]; 3],
+        calls: [[(u64, u64, u64); 12]; 3],
         slow: Vec<String>,
         db: usize,
     }
-    static ALL: [[[[AtomicU64; 3]; 4]; 10]; 3] =
-        [const { [const { [const { [const { AtomicU64::new(0) }; 3] }; 4] }; 10] }; 3];
+    static ALL: [[[[AtomicU64; 3]; 4]; 12]; 3] =
+        [const { [const { [const { [const { AtomicU64::new(0) }; 3] }; 4] }; 12] }; 3];
     static METHODS: [OnceLock<(usize, ffi::sqlite3_io_methods, ffi::sqlite3_io_methods)>; 3] =
         [const { OnceLock::new() }; 3];
     static SYSTEM: AtomicU64 = AtomicU64::new(0);
@@ -196,6 +197,13 @@ pub mod layer {
                 switch("HIVE_PROBE_DISK_HOLDS") == Some(1),
             )
         })
+    }
+
+    static COPIED: AtomicU64 = AtomicU64::new(0);
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    /// After how many copied pages a pass syncs the file, 0 for only at its end.
+    fn every() -> u64 {
+        *EVERY.get_or_init(|| switch("HIVE_PROBE_SYNC_EVERY").unwrap_or(0))
     }
 
     pub fn role(of: usize) {
@@ -304,14 +312,34 @@ pub mod layer {
     }
 
     /// A group of the writer begins on the connection.
-    pub fn group_begins(db: &rusqlite::Connection) {
+    pub fn group_begins(connection: &rusqlite::Connection) {
         if !on() {
             return;
         }
         role(2);
         // SAFETY: a probe; the handle is only kept for `statements` on this thread.
-        let db = unsafe { db.handle() } as usize;
+        let db = unsafe { connection.handle() } as usize;
         HERE.with(|here| *here.borrow_mut() = Here { db, ..Here::default() });
+        remapped(connection);
+    }
+
+    /// Maps the file again at its present size, every 500 groups: SQLite maps it at the size that it
+    /// had, and again only where another connection committed, which none does beside the writer. A
+    /// limit that differs from the last makes it do so.
+    fn remapped(connection: &rusqlite::Connection) {
+        thread_local! { static TURN: Cell<u64> = const { Cell::new(0) }; }
+        let Some(mib) = switch("HIVE_PROBE_MMAP_MIB") else { return };
+        let turn = TURN.with(|turn| { turn.set(turn.get() + 1); turn.get() });
+        if turn % 500 == 0 {
+            let limit = (mib << 20) - (turn / 500 % 2) * 65_536;
+            let since = Instant::now();
+            let kept = connection
+                .query_row(&format!("PRAGMA mmap_size = {limit}"), [], |row| row.get::<_, i64>(0));
+            value("w.remap", since.elapsed().as_micros() as u64);
+            if turn == 500 {
+                line(&format!("MMAP again {kept:?}"));
+            }
+        }
     }
 
     /// A group of the writer ended: a line where it was long.
@@ -368,7 +396,7 @@ pub mod layer {
 
     macro_rules! timed {
         ($file:expr, $op:expr, $off:expr, $call:expr) => {{
-            let before = if ROLE.with(Cell::get) == 2 && ($op < 3) && SLOWS.load(Ordering::Relaxed) > 0 {
+            let before = if ROLE.with(Cell::get) == 2 && ($op < 3 || $op > 9) && SLOWS.load(Ordering::Relaxed) > 0 {
                 beside()
             } else {
                 String::new()
@@ -398,13 +426,24 @@ pub mod layer {
         n: c_int,
         at: i64,
     ) -> c_int {
-        timed!(F, 1, at, {
+        let gave = timed!(F, 1, at, {
             waits(F);
             if n >= 4096 {
                 DIRTY[F].fetch_add(1, Ordering::Relaxed);
             }
             unsafe { system::<F>().xWrite.unwrap()(f, b, n, at) }
-        })
+        });
+        // A pass syncs the file after every so many pages that it copied, so that no sync is long.
+        // It only adds syncs: SQLite still syncs the file before the journal starts again.
+        if F == 0 && gave == ffi::SQLITE_OK && ROLE.with(Cell::get) == 1 && every() > 0 {
+            let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
+            if copied % every() == 0 {
+                return timed!(F, 2, 0, unsafe {
+                    system::<F>().xSync.unwrap()(f, ffi::SQLITE_SYNC_NORMAL)
+                });
+            }
+        }
+        gave
     }
     unsafe extern "C" fn sync<const F: usize>(f: File, flags: c_int) -> c_int {
         timed!(F, 2, 0, {
@@ -446,6 +485,18 @@ pub mod layer {
         })
     }
 
+    unsafe extern "C" fn fetch<const F: usize>(
+        f: File,
+        at: i64,
+        n: c_int,
+        to: *mut *mut c_void,
+    ) -> c_int {
+        timed!(F, 10, at, unsafe { system::<F>().xFetch.unwrap()(f, at, n, to) })
+    }
+    unsafe extern "C" fn unfetch<const F: usize>(f: File, at: i64, of: *mut c_void) -> c_int {
+        timed!(F, 11, at, unsafe { system::<F>().xUnfetch.unwrap()(f, at, of) })
+    }
+
     /// A flush of the database file by its flags: 4 syncs the data alone and the drive.
     #[cfg(windows)]
     fn flushed(f: File, how: u32) -> c_int {
@@ -484,6 +535,9 @@ pub mod layer {
         own.xFileControl = Some(hint::<F>);
         own.xShmLock = own.xShmLock.map(|_| shm::<F> as _);
         own.xShmMap = own.xShmMap.map(|_| shmmap::<F> as _);
+        // The pager asks these for each page once a file is mapped, and never where none is.
+        own.xFetch = own.xFetch.map(|_| fetch::<F> as _);
+        own.xUnfetch = own.xUnfetch.map(|_| unfetch::<F> as _);
         own
     }
 

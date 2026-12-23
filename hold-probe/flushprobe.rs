@@ -65,6 +65,7 @@ fn main() {
                     match k.as_str() {
                         "read-warm" | "read-cold" => { w.seek_read(&mut b, at).unwrap(); }
                         "other-warm" | "other-cold" => { o.seek_read(&mut b, at).unwrap(); }
+                        "map-make" => { let m = Map::of(&w); b[0] ^= unsafe { m.p.add(at as usize).read_volatile() }; }
                         "map-warm" | "map-cold" => { b[0] ^= unsafe { map.as_ref().unwrap().p.add(at as usize).read_volatile() }; }
                         "write-warm" => { w.seek_write(&b, at).unwrap(); }
                         // What a job may do beside the flush of the database: write the journal, grow it, and

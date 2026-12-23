@@ -479,7 +479,10 @@ impl Checkpoints {
         Self {
             file,
             synced,
-            bounds: Bounds::STORE,
+            bounds: Bounds {
+                after: crate::probe::switch("HIVE_PROBE_AFTER").map_or(AFTER, |after| after as u32),
+                ..Bounds::STORE
+            },
             cap: CAP,
             last_bound: LAST,
             hold: HOLD,

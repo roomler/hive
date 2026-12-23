@@ -1579,6 +1579,12 @@ fn reading(file: &Path) -> Result<Connection, StoreError> {
     connection
         .busy_timeout(Duration::ZERO)
         .map_err(StoreError::new)?;
+    // The readers take the same switches as the writer: a read that waits under the lock of the hub holds the hooks too.
+    if let Some(mib) = crate::probe::switch("HIVE_PROBE_MMAP_MIB") {
+        let _: i64 = connection
+            .query_row(&format!("PRAGMA mmap_size = {}", mib << 20), [], |row| row.get(0))
+            .map_err(StoreError::new)?;
+    }
     Ok(connection)
 }
 
