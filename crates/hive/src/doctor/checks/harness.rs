@@ -5,9 +5,10 @@
 //!   with `--version` in a child. Its version, the first word
 //!   of its output that starts with a digit, read by `hive_claude::versions::reported`, inside a
 //!   range of `hive_claude::versions::tested` is a `pass`; outside them a `warn` that names the
-//!   tested versions and says that nothing is to be done, since Hive observes every version alike
-//!   and only a session that it launches needs a tested one; a `claude` that is not on the path is
-//!   a `warn`, and so is no `claude` at all, since the hooks wait for the day it is
+//!   tested versions and what such a version means: Hive observes its sessions as those of every
+//!   other, so nothing is to be done for the sessions of the person, and it asks nothing in one that
+//!   it launched, so no rule, no router and no budget holds a worker there; a `claude` that is not
+//!   on the path is a `warn`, and so is no `claude` at all, since the hooks wait for the day it is
 //!   installed; a `claude` that does not answer is a `fail`, and so is one whose answer names no
 //!   version. `skip` where this build names no tested version.
 //! - `hooks`: what turns Hive's hooks off, then each profile. `disableAllHooks` that is `true` in
@@ -172,10 +173,10 @@ pub fn harness(given: &Given<'_>, done: &[Check]) -> Check {
     } else {
         findings.warn(
             format!(
-                "Claude Code {version} is not among the versions that Hive was tested against ({}). Hive observes its sessions as those of every other version, and only a session that Hive launches needs a tested one",
+                "Claude Code {version} is not among the versions that Hive was tested against ({}). Hive observes its sessions as those of every other version and steers nothing in them: in one that Hive launched, no rule, no router and no budget holds a worker",
                 names.join(", ")
             ),
-            "nothing is to be done for the sessions that you start yourself",
+            "nothing is to be done for the sessions that you start yourself; for those that Hive launches, install a tested version, and stop one by hand that is to spend no more",
         );
     }
     if !found_by_path {
@@ -965,6 +966,16 @@ mod tests {
                 .insert(name.clone(), (Some(0), said.clone()));
             let check = harness(&machine.given(&folder.0), &[]);
             assert_eq!(check.state, state, "{said}: {check:?}");
+            if state == State::Warn {
+                let said = format!("{check:?}");
+                for part in [
+                    tested_version.as_str(),
+                    "no rule, no router and no budget holds a worker",
+                    "stop one by hand",
+                ] {
+                    assert!(said.contains(part), "the warning names {part:?}: {said}");
+                }
+            }
         }
         machine.children.insert(name, (None, String::new()));
         assert_eq!(harness(&machine.given(&folder.0), &[]).state, State::Fail);
