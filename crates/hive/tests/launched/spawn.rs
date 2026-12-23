@@ -582,7 +582,21 @@ impl std::io::Write for Said {
 
 #[test]
 fn a_follower_that_the_keeper_keeps_out_past_its_bound_says_so_in_the_log() {
-    let home = Home::new("launched-spawn-out").expect("a folder");
+    kept_out("launched-spawn-out", false, "unanswered", 5);
+}
+
+/// A keeper that proves itself and then closes the follow without a word is asked again after pauses that grow:
+/// at once, and after 100, 300, 700 and 1,000 milliseconds, which is the bound of the test.
+#[test]
+fn a_follower_whose_keeper_closes_each_follow_without_a_word_gives_up_at_its_bound() {
+    kept_out("launched-spawn-mute", true, "without a word", 5);
+}
+
+/// A keeper of the test gives the follower one line and lets it go, and then closes each of its asks, after
+/// its proof where it `proves`: the follower gives up within a second, after at most `most` asks, and says
+/// `why` in the log.
+fn kept_out(name: &str, proves: bool, why: &str, most: usize) {
+    let home = Home::new(name).expect("a folder");
     let folder = home.folder().join("sessions").join("one");
     std::fs::create_dir_all(&folder).expect("the session's folder");
     std::fs::write(folder.join(STREAM), b"{\"count\":1}\n").expect("the stream is written");
@@ -600,8 +614,8 @@ fn a_follower_that_the_keeper_keeps_out_past_its_bound_says_so_in_the_log() {
         serde_json::to_vec(&reach).expect("the reach as JSON"),
     )
     .expect("the reach is written");
-    // The keeper of the test gives the line and lets the follower go, and then closes every ask
-    // unanswered.
+    let asks = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&asks);
     let keeper = std::thread::spawn(move || {
         for each in 0..64 {
             let Ok((stream, _)) = listener.accept() else {
@@ -609,7 +623,12 @@ fn a_follower_that_the_keeper_keeps_out_past_its_bound_says_so_in_the_log() {
             };
             let _ = stream.set_read_timeout(Some(WAIT));
             if each > 0 {
-                let _ = BufReader::new(&stream).read_line(&mut String::new());
+                counted.fetch_add(1, Ordering::SeqCst);
+                if proves {
+                    let _ = ask_heard(&stream, &key);
+                } else {
+                    let _ = BufReader::new(&stream).read_line(&mut String::new());
+                }
                 continue;
             }
             if ask_heard(&stream, &key).is_some() {
@@ -642,7 +661,12 @@ fn a_follower_that_the_keeper_keeps_out_past_its_bound_says_so_in_the_log() {
     let line = says.recv_timeout(WAIT).unwrap_or_else(|_| {
         panic!("a follower that gave up said nothing in the log: look at follow in crates/hive/src/daemon/launched/spawn.rs")
     });
-    said_without_the_token(&line, &process, &reach, "unanswered");
+    said_without_the_token(&line, &process, &reach, why);
+    let asks = asks.load(Ordering::SeqCst);
+    assert!(
+        (2..=most).contains(&asks),
+        "the follower asked {asks} times within its bound, and not 2 to {most}: look at follow in crates/hive/src/daemon/launched/spawn.rs"
+    );
     assert!(
         heard.recv_timeout(WAIT).is_err(),
         "a follower that gave up gave a line more"
