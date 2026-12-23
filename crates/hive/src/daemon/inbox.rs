@@ -81,6 +81,12 @@
 //! written of them. A question is never cut before it is stored with
 //! such an option beside it: a surface would show it as whole.
 //!
+//! # A call that a rule holds
+//!
+//! Where a rule of the interceptor held the call for the person, the question names the rule and
+//! gives its reason, before the words of the call ([`held`]). The reason is a part of the question,
+//! so it passes the sanitizer with it, and a question that it makes too long offers no yes.
+//!
 //! [`Door::steer`]: hive_api::contract::door::Door::steer
 //! [`Given::sanitizer`]: super::hub::Given::sanitizer
 
@@ -112,6 +118,9 @@ use hive_orch::inbox::source::{Id, PERMISSION_OPTIONS, Question, Raise, permissi
 use hive_store::contract::{BlobError, Blobs, Passed, Sanitizer};
 use hive_store::projections::tree::Tree;
 
+use held::{Hold, Holds};
+
+pub mod held;
 pub mod refused;
 
 /// The scheme of a reference to words that the sanitizer did not pass, which the store never
@@ -404,9 +413,10 @@ pub struct Asks {
 
 /// The words of a question. That of a permission shows `call`, what the session asks to do, on the
 /// lines after the first and as it was asked, since the person grants the call and not its tool.
+/// Where a rule holds the call, `hold`, the question says which one and why before the call.
 /// Where Hive does not hold the call, and where it is too long to be shown to its end, the question
 /// says so in full words.
-pub fn asked(question: &Question, call: Option<&str>) -> Asks {
+pub fn asked(question: &Question, call: Option<&str>, hold: Option<&Hold>) -> Asks {
     let tool = match question {
         Question::Permission { tool, .. } => tool,
         Question::Done => {
@@ -417,17 +427,24 @@ pub fn asked(question: &Question, call: Option<&str>) -> Asks {
         }
     };
     let asks = format!("A session asks for the permission to use the tool {tool}");
+    let held = hold.map_or_else(String::new, |Hold { rule, reason }| {
+        let rule = rule.as_str();
+        format!("\nThe rule {rule} leaves the call to you, for this reason: {reason}")
+    });
     let elsewhere =
         "so it can be refused here and not allowed: read it, and allow it, in the session itself";
     let Some(call) = call else {
         return Asks {
             text: format!(
-                "{asks}. Hive does not hold what it would do with the tool, {elsewhere}."
+                "{asks}. Hive does not hold what it would do with the tool, {elsewhere}.{held}"
             ),
             shown: false,
         };
     };
-    let whole = format!("{asks}, for this call:\n{call}");
+    let whole = match hold {
+        Some(_) => format!("{asks}.{held}\nThis is the call:\n{call}"),
+        None => format!("{asks}, for this call:\n{call}"),
+    };
     if whole.len() <= WHOLE_MOST {
         return Asks {
             text: whole,
@@ -437,9 +454,14 @@ pub fn asked(question: &Question, call: Option<&str>) -> Asks {
     // The body passed the sanitizer whole before it was stored, so a cut of it splits nothing that
     // the sanitizer would have found.
     let start = &call[..call.floor_char_boundary(START_MOST)];
+    let begins = if hold.is_some() {
+        "\nThe call begins"
+    } else {
+        " It begins"
+    };
     Asks {
         text: format!(
-            "{asks}, for a call of {} bytes. That is more than Hive shows of one text, {elsewhere}. It begins:\n{start}",
+            "{asks}, for a call of {} bytes. That is more than Hive shows of one text, {elsewhere}.{held}{begins}:\n{start}",
             call.len()
         ),
         shown: false,
@@ -489,10 +511,12 @@ pub fn reports(
 
 /// The events `needs_you.raised` of what the inbox raises now: an item for each request for a
 /// permission that waits and has none, in the order of the requests, but for one that a rule
-/// refused by `settled`. Each body is put in `blobs` where the sanitizer passed it.
+/// refused by `settled`. The question of one that a rule holds says why, as `holds` has it. Each
+/// body is put in `blobs` where the sanitizer passed it.
 pub fn raises(
     inbox: &Inbox,
     settled: &refused::Settled,
+    holds: &Holds,
     blobs: &mut dyn Blobs,
     around: &Around<'_>,
 ) -> Result<Vec<Event>, Unwritten> {
@@ -502,19 +526,27 @@ pub fn raises(
             NeedsYouKind::Permission { request } => !settled.is_refused(request),
             _ => true,
         })
-        .map(|raise| raised(raise, blobs, around))
+        .map(|raise| {
+            let hold = holds.of(&raise);
+            raised(raise, hold, blobs, around)
+        })
         .collect()
 }
 
 /// The event that raises one item, at the time of the clock.
-fn raised(raise: Raise, blobs: &mut dyn Blobs, around: &Around<'_>) -> Result<Event, Unwritten> {
+fn raised(
+    raise: Raise,
+    hold: Option<&Hold>,
+    blobs: &mut dyn Blobs,
+    around: &Around<'_>,
+) -> Result<Event, Unwritten> {
     let entropy = around.entropy;
     let id = match raise.id {
         Id::Derived(id) => id,
         Id::Made => made(around)?.id(NeedsYouId::new),
     };
     let call = call_of(&raise.question, blobs);
-    let asks = asked(&raise.question, call.as_deref());
+    let asks = asked(&raise.question, call.as_deref(), hold);
     let question = Words::of(around.sanitizer, &asks.text);
     // Nobody grants a call that the item does not show (the module doc, A call that is not shown).
     let grants = !matches!(raise.question, Question::Permission { .. })
