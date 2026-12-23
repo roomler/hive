@@ -777,7 +777,7 @@ pub const ALSO_HIVE: [&str; 3] = ["agent.started", "agent.finished", "session.en
 /// record of a workspace, the progress of an import, the events of a timer, the record of the
 /// definitions of a run, and the confirmation and the lapse of standing rules alone hold their
 /// source in their own checks.
-pub const ONLY_HIVE: [&str; 47] = [
+pub const ONLY_HIVE: [&str; 49] = [
     "session.launched",
     "placement.decided",
     "schedule.fired",
@@ -825,6 +825,8 @@ pub const ONLY_HIVE: [&str; 47] = [
     "budget.refused",
     "needs_you.rules_confirmed",
     "needs_you.rules_lapsed",
+    "secret.passed",
+    "secret.allowed",
 ];
 
 /// The named sources of a harness: every named source but Hive.

@@ -216,8 +216,8 @@ needs_you.raised /kind(limit)/window(reported)/name ExternalId label
 needs_you.raised /kind(permission)/request EventId
 needs_you.raised /kind(review)/item ChecklistItemId
 needs_you.raised /kind(review)/task TaskId
-needs_you.raised /kind(secret)/secret(handle)/handle Handle join secret.exposed /secret(handle)/handle
-needs_you.raised /kind(secret)/secret(pattern)/pattern PatternName join secret.exposed /secret(pattern)/pattern
+needs_you.raised /kind(secret)/secret(handle)/handle Handle join secret.exposed /secret(handle)/handle, secret.passed /secret(handle)/handle
+needs_you.raised /kind(secret)/secret(pattern)/pattern PatternName join secret.exposed /secret(pattern)/pattern, secret.passed /secret(pattern)/pattern
 needs_you.raised /kind(secret)/secret(pattern)/project ProjectId
 needs_you.raised /options/#/text BodyRef label
 needs_you.raised /options/#/then BodyRef label
@@ -398,3 +398,10 @@ needs_you.rules_lapsed /because(project_left)/project ProjectId
 needs_you.rules_lapsed /confirmation EventId
 needs_you.rules_lapsed /project ProjectId
 needs_you.rules_lapsed /rules/# RuleName definition of a rule
+secret.passed /event EventId
+secret.passed /secret(handle)/handle Handle definition of a secret of the vault
+secret.passed /secret(pattern)/pattern PatternName definition of a pattern of the sanitizer
+secret.passed /secret(pattern)/project ProjectId
+secret.allowed /pattern PatternName definition of a pattern of the sanitizer
+secret.allowed /project ProjectId
+secret.allowed /within ProjectId

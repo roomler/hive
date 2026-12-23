@@ -439,6 +439,10 @@ kinds! {
     NeedsYouRulesConfirmed(needs::RulesConfirmed),
     /// `needs_you.rules_lapsed`
     NeedsYouRulesLapsed(needs::RulesLapsed),
+    /// `secret.passed`
+    SecretPassed(secret::Unchecked),
+    /// `secret.allowed`
+    SecretAllowed(secret::Allowed),
     ; tests:
     /// `probe.made`, in its second version, which the tests read from its first by its upcast.
     Probe(tests::Probe),
