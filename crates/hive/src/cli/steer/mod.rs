@@ -40,10 +40,10 @@ pub const COMMAND: Command = Command {
 /// The word that names the session.
 pub const SESSION: Word = Word {
     name: "<session>",
-    value: Value::Id("session"),
+    value: Value::Session,
     many: false,
     required: true,
-    about: "The session, by its id.",
+    about: "The session, by its id, its last 8 characters or the name of its run.",
 };
 
 /// The word that prints the answer that took the command as JSON: the fields that this build reads

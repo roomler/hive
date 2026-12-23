@@ -15,9 +15,9 @@ use serde_json::json;
 use super::session::{self, Action, Daemon, KEPT};
 use crate::cli::client::{Answered, Api, Commanded, NothingListens};
 use crate::cli::code::Code;
-use crate::cli::look::fake::Fake;
+use crate::cli::look::fake::{self, Fake};
 use crate::cli::out::{Out, Style};
-use crate::cli::words::{Asked, Call, Parsed, engine};
+use crate::cli::words::{Asked, Call, engine};
 
 /// The session of the tests.
 const SESSION: &str = "019af463-8f9b-7101-8203-040506070809";
@@ -158,10 +158,7 @@ fn ran_with(stub: &dyn Daemon, words: &[&str], mut input: &mut dyn io::Read) -> 
             errors: &mut errors,
             input: &mut input,
         };
-        match session::session_of(&mut call) {
-            Some(session) => session::act(&mut call, stub, action, session),
-            None => Code::Words,
-        }
+        session::act(&mut call, stub, action)
     };
     Ran {
         code,
@@ -379,42 +376,70 @@ fn no_daemon_ends_with_three_before_the_question() {
     );
 }
 
+/// The word names the session that it names for every command (`look::named`). The question of a stop
+/// says the whole id, and where the word names no session, or several, nothing is asked or sent.
 #[test]
-fn a_word_that_is_no_id_of_a_session_ends_with_two_and_asks_nothing() {
-    // The engine holds the word to an id, so the line is wrong words before the command runs.
+fn a_session_is_named_as_for_every_command_and_nothing_is_sent_where_none_is() {
+    const OTHER: &str = "5d20f6a1-8f9b-7000-8203-04059c41be07";
+    let held = || {
+        let views = [(1, SESSION), (2, OTHER)].map(|(n, id)| {
+            let mut view = fake::session(n, (12, 700 + n), "running", None, None);
+            view["session"]["id"] = json!(id);
+            view
+        });
+        let run = fake::run_view(12, "ep-7", "shop", 5, (0, 0), 2, 0, None);
+        let mut stub = Stub::new(Then::Took);
+        stub.fake = Fake::new()
+            .with("/v1/runs", fake::page(json!([])))
+            .with("/v1/runs?name=ep-7&", fake::page(json!([run])))
+            .with("/v1/sessions", fake::page(json!(views)));
+        stub
+    };
+    let stub = held();
+    let stopped = ran(&stub, &["steer", "stop", "9c41be07"], b"yes\n");
+    assert_eq!(stopped.code, Code::Done, "{}", stopped.errors);
     assert!(
-        engine::read(
-            crate::cli::COMMANDS,
-            &["steer", "stop", "editor-1", "--yes"]
-        )
-        .is_err(),
-        "a name is no id of a session"
+        stopped
+            .errors
+            .starts_with(&session::question(OTHER.parse().expect("an id"))),
+        "{}",
+        stopped.errors
     );
-    // The command holds it as well, where a word reached it unread.
-    let parsed = Parsed {
-        path: vec!["steer", "stop"],
-        values: [
-            ("<session>", vec!["editor-1".to_owned()]),
-            ("--yes", vec![String::new()]),
-        ]
-        .into_iter()
-        .collect(),
-    };
-    let (mut output, mut errors) = (Vec::new(), Vec::new());
-    let mut out = Out::new(&mut output, Style::PLAIN);
-    let mut call = Call {
-        home: Path::new("home"),
-        parsed: &parsed,
-        look: None,
-        out: &mut out,
-        errors: &mut errors,
-        input: &mut io::empty(),
-    };
-    assert_eq!(session::session_of(&mut call), None);
+    let paused = ran(&stub, &["steer", "pause", "9c41be07"], b"");
+    assert_eq!(paused.code, Code::Done, "{}", paused.errors);
     assert_eq!(
-        String::from_utf8_lossy(&errors),
-        "hive steer stop: \"editor-1\" is no id of a session: hive sessions --json gives them.\n"
+        sent(&stub),
+        [
+            format!("/v1/sessions/{OTHER}/stop"),
+            format!("/v1/sessions/{OTHER}/interrupt")
+        ]
     );
+    for (word, code, said) in [
+        ("9c41be08", Code::NotThere, "No session is \"9c41be08\"."),
+        (
+            "ep-7",
+            Code::Words,
+            "\"ep-7\" fits 2 sessions, and none is taken.",
+        ),
+    ] {
+        let stub = held();
+        for words in [
+            &["steer", "stop", word][..],
+            &["steer", "stop", word, "--yes"],
+            &["steer", "pause", word],
+        ] {
+            let ran = ran(&stub, words, b"yes\n");
+            assert_eq!((ran.code, ran.output.as_str()), (code, ""), "{words:?}");
+            assert!(
+                ran.errors
+                    .starts_with(&format!("hive steer {}: {said}", words[1])),
+                "{}",
+                ran.errors
+            );
+            assert!(!ran.errors.contains("Stop the session"), "{}", ran.errors);
+        }
+        assert_eq!(sent(&stub), [] as [String; 0]);
+    }
 }
 
 #[test]
