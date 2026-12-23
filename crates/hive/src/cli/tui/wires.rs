@@ -440,7 +440,7 @@ mod tests {
         // A window too small for the page shows no words of a call.
         let refused = Input::Answered {
             what: stop().what,
-            answer: Err(Undone::Refused("No.".to_owned())),
+            answer: Err(Undone::Refused(422, "No.".to_owned())),
         };
         let handed = left(
             "tui-wires-unseen",

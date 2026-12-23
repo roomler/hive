@@ -117,7 +117,7 @@ impl Asker {
                 // one that failed may have taken the call before it did.
                 Asked::Refused { status: 409, title } => Undone::Conflict(title),
                 Asked::Refused { status, title } if status != 401 && status < 500 => {
-                    Undone::Refused(title)
+                    Undone::Refused(status, title)
                 }
                 Asked::Refused { status, title } => Undone::NotKnown(answered_with(status, &title)),
                 asked => Undone::NotKnown(why(&asked)),
@@ -513,8 +513,8 @@ mod tests {
         let no = || "No".to_owned();
         for (status, undone) in [
             (409, Undone::Conflict(no())),
-            (422, Undone::Refused(no())),
-            (404, Undone::Refused("an answer of 404".to_owned())),
+            (422, Undone::Refused(422, no())),
+            (404, Undone::Refused(404, "an answer of 404".to_owned())),
         ] {
             assert_eq!(asker.call(&an_ask("POST")), Err(undone));
             assert!(asker.client.is_some(), "{status} keeps the client");

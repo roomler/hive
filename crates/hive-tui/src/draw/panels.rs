@@ -14,7 +14,7 @@ use crate::page::words::{self, LimitMark};
 use crate::page::{
     CardRow, CardState, LimitRow, NeedsRow, Page, RunBlock, RunRow, RunState, TodayRow, WindowCell,
 };
-use crate::view::keys::{BINDINGS, Binding, CONVERSATION, EVERY, GIVE_WAY};
+use crate::view::keys::{BINDINGS, Binding, CONVERSATION, EVERY, GIVE_WAY, LAST};
 use crate::view::{Overlay, Picker, Scroll, Selected, View};
 
 use super::colour::{Depth, Ink};
@@ -1204,8 +1204,8 @@ fn bottom(
 }
 
 /// The key line: the keys of the view, then those of the extensions, each with its words. Where
-/// the line does not fit, the words give way in the order of [`GIVE_WAY`], then those of the
-/// extensions, the last first, and the keys stand.
+/// the line does not fit, the words give way in the order of [`GIVE_WAY`], and those of the
+/// extensions, the last first, before the ones of [`LAST`]. The keys stand.
 fn keys_line(pen: &mut Pen<'_>, area: Area, shown: &Shown<'_>) {
     let room = area.width.saturating_sub(1);
     // The keys of the view stand in one list with those of the extensions, but for one that does
@@ -1234,10 +1234,10 @@ fn keys_line(pen: &mut Pen<'_>, area: Area, shown: &Shown<'_>) {
         }
         pieces
     };
-    let order = GIVE_WAY
-        .iter()
-        .filter_map(|keys| own.iter().position(|binding| binding.keys == *keys))
-        .chain((own.len()..bindings.len()).rev());
+    let at = |keys: &&str| own.iter().position(|binding| binding.keys == *keys);
+    let order = (GIVE_WAY.iter().filter_map(at))
+        .chain((own.len()..bindings.len()).rev())
+        .chain(LAST.iter().filter_map(at));
     let mut said = vec![true; bindings.len()];
     let mut pieces = line(&said);
     for at in order {
@@ -2461,6 +2461,32 @@ mod tests {
         }
     }
 
+    /// An extension that binds three keys, whose words do not all fit at 80 columns.
+    struct Three;
+
+    impl crate::extend::Extension for Three {
+        fn bindings(&self) -> &'static [Binding] {
+            &[
+                Binding {
+                    keys: "z",
+                    does: "pause",
+                },
+                Binding {
+                    keys: "v",
+                    does: "stop",
+                },
+                Binding {
+                    keys: "w",
+                    does: "rules",
+                },
+            ]
+        }
+
+        fn on_key(&self, _: Key, _: Option<&Selected>, _: &Page) -> Option<crate::extend::Reply> {
+            None
+        }
+    }
+
     #[test]
     fn the_key_line_holds_every_key_at_80_columns_and_every_word_where_there_is_room() {
         let mut page = sample_page();
@@ -2469,6 +2495,7 @@ mod tests {
         for (width, extensions) in [
             (80u16, &[][..]),
             (80, &[&Stop as &dyn crate::extend::Extension][..]),
+            (80, &[&Three as &dyn crate::extend::Extension][..]),
             (120, &[][..]),
             (200, &[&Stop as &dyn crate::extend::Extension][..]),
         ] {
@@ -2509,11 +2536,64 @@ mod tests {
             }
             if width == 80 {
                 assert!(
-                    line.contains("q quit"),
-                    "{width} columns: the words of q give way last: {line:?}"
+                    line.contains("i inbox") && line.contains("q quit"),
+                    "{width} columns: the words of i and q give way last: {line:?}"
                 );
             }
         }
+    }
+
+    /// An extension that binds these keys.
+    struct Keys(&'static [Binding]);
+
+    impl crate::extend::Extension for Keys {
+        fn bindings(&self) -> &'static [Binding] {
+            self.0
+        }
+
+        fn on_key(&self, _: Key, _: Option<&Selected>, _: &Page) -> Option<crate::extend::Reply> {
+            None
+        }
+    }
+
+    #[test]
+    fn the_words_of_the_inbox_give_way_before_those_of_leaving() {
+        const fn key(keys: &'static str) -> Binding {
+            Binding { keys, does: "do" }
+        }
+        const MANY: &[Binding] = &[
+            key("a"),
+            key("b"),
+            key("d"),
+            key("e"),
+            key("f"),
+            key("m"),
+            key("s"),
+            key("t"),
+            key("u"),
+            key("v"),
+            key("w"),
+            key("y"),
+        ];
+        let page = sample_page();
+        let view = View::new();
+        let mut met = Vec::new();
+        for count in 0..=MANY.len() {
+            let keys = Keys(&MANY[..count]);
+            let shown = Shown {
+                page: Some(&page),
+                view: &view,
+                trouble: None,
+                outcome: None,
+                extensions: &[&keys as &dyn crate::extend::Extension],
+            };
+            let screen = text(&shown, 80, 40);
+            let line = screen.lines().last().unwrap_or_default();
+            met.push((line.contains("i inbox"), line.contains("q quit")));
+        }
+        assert_eq!(met.first(), Some(&(true, true)));
+        assert!(met.contains(&(false, true)), "i gives way alone: {met:?}");
+        assert!(!met.contains(&(true, false)), "q outlives i: {met:?}");
     }
 
     #[test]
