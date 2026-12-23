@@ -444,7 +444,10 @@ test("every control is reached with the keyboard in the order of the page, with 
     const ended = expected.ended.map((id) => `button ${names.items.find((view) => view.run.id === id)!.run.name}`);
     const links = (await tab.texts(TAB_LINKS)).map((name) => `link ${name}`);
     assert.equal(links[0], "link Cockpit");
-    const controls = ["link Skip to the tab", "button projects: all", ...links, ...ended];
+    // The foot of Needs you has a button more where files declare standing rules, once those are read.
+    await tab.wait(".cockpit:not(:has(.standing[aria-busy=true]))");
+    const rules = (await tab.texts(".cockpit .panel.needs .standing > button")).map((name) => `button ${name}`);
+    const controls = ["link Skip to the tab", "button projects: all", ...links, ...rules, ...ended];
     // WebKit off Linux may walk the buttons and the boxes alone, as Safari does where the person
     // did not ask for every item: its walk then holds every control of the page but the links.
     const want = browser.walksLinks ? controls : controls.filter((control) => !control.startsWith("link "));
@@ -483,11 +486,16 @@ test("every control is reached with the keyboard in the order of the page, with 
     const back = await tab.focused();
     assert.equal(`${back.role} ${back.name}`, "button projects: all", "Esc gives the focus back to the button of the filter");
     if (browser.walksLinks) {
-      // The skip link takes the focus to the tab, and the next control from there is the button of
-      // the ended run.
+      // The skip link takes the focus to the tab, and the next controls from there are the button of
+      // the rules, where there is one, and that of the ended run.
       await tab.press("Shift+Tab");
       await tab.press("Enter");
       assert.equal((await tab.focused()).role, "main");
+    }
+    for (const rule of rules) {
+      await tab.press("Tab");
+      const focus = await tab.focused();
+      assert.equal(`${focus.role} ${focus.name}`, rule);
     }
     await tab.press("Tab");
     const run = await tab.focused();
