@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use hive_api::contract::transcripts::TranscriptItem;
 use hive_core::time::Timestamp;
-use hive_tui::transcript::words::{Calls, folded, said};
+use hive_tui::transcript::words::{Calls, said};
 
 use super::follow::Stands;
 use crate::cli::answer::show::{Fit, Rows, set_in};
@@ -42,18 +42,14 @@ pub fn item(
     }
     let _ = writeln!(text, "{at}  {}", said.lead);
     if let Some(words) = &said.text {
-        let start = if said.folds { folded(words) } else { None };
+        let start = said.start();
         set_in(
             &mut text,
             start.unwrap_or(words),
             Fit::of(Rows::All, columns),
         );
         if start.is_some() {
-            let _ = writeln!(
-                text,
-                "(Only the start is shown, of {} bytes: --json gives more of it.)",
-                said.bytes
-            );
+            let _ = writeln!(text, "({}: --json gives more of it.)", said.start_says());
         }
     }
     for note in &said.notes {

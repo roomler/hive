@@ -5,7 +5,8 @@
 //! 2030-01-07T08:00:07Z  person
 //! | Count the invoices of the sample shop.
 //! 2030-01-07T08:00:28Z  agent, call 1 of a tool
-//! | Bash {"command":"ls invoices"}
+//! | Bash
+//! | command: ls invoices
 //! 2030-01-07T08:00:35Z  tool, the result of call 1
 //! | invoice-001.txt
 //! | invoice-002.txt
