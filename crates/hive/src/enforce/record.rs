@@ -13,10 +13,11 @@ use hive_core::event::budget::{
     self as core, BoundPlace, BudgetBound, BudgetCure, BudgetDay, BudgetPin, BudgetPlace,
     BudgetUnit, BudgetWork, LeftOutWhy, Reached,
 };
+use hive_core::event::placement::{DecidedLimits, ListsAsked, Unweighed};
 use hive_core::id::RunId;
 use hive_core::placement::{AccountRef, Tier};
-use hive_router::budget::{Place, Standing};
-use hive_router::enforce::{Bound, Cure, LeftOut, Pin, Why};
+use hive_router::budget::{OfAccount, OfRuns, Place, Standing};
+use hive_router::enforce::{Bound, Cure, LeftOut, OfLists, Pin, Placed, Why};
 use hive_store::projections::cost::day::Zone;
 
 /// Work that a budget refused, as the log says it.
@@ -74,6 +75,32 @@ impl Refusal {
             bound: self.bound.clone(),
             left_out: self.left_out.clone(),
         }
+    }
+}
+
+/// What a placement was held to beside the router, as its decision says it.
+pub fn limits_of(placed: &Placed, zone: &Zone) -> DecidedLimits {
+    let holding = &placed.holding;
+    let account = (holding.account == OfAccount::Unknown).then_some(Unweighed::Account);
+    let runs = (holding.runs == OfRuns::Unknown).then_some(Unweighed::Runs);
+    DecidedLimits {
+        lowered: placed
+            .lowered
+            .iter()
+            .map(|one| bound_of(one, zone))
+            .collect(),
+        left_out: placed
+            .left_out
+            .iter()
+            .map(|one| left_out_of(one, zone))
+            .collect(),
+        lost: placed.lost.as_ref().map(|one| bound_of(one, zone)),
+        accounts: match placed.lists {
+            OfLists::Asked => ListsAsked::Asked,
+            OfLists::Unknown => ListsAsked::Unknown,
+            OfLists::Unread => ListsAsked::Unread,
+        },
+        unweighed: account.into_iter().chain(runs).collect(),
     }
 }
 

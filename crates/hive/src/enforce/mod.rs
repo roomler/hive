@@ -20,6 +20,12 @@
 //! every other member byte for byte: no number is rounded, and a text that no reader of Rust takes, as
 //! a prompt that was cut inside a character, is no way past the router.
 //!
+//! **What nobody could ask.** A worker is placed also where a limit that may hold it is not known, as
+//! where a project file does not read. A verdict that rewrites a call has no room for words, so a second
+//! rule, [`NoteRule`], stands right after the first and adds them as context for the coordinator. It asks
+//! about the call as the first rule left it, and says nothing where the call does not say what the
+//! router answered, as where that answer came too late.
+//!
 //! It fails open: where Hive cannot be reached the worker starts as the coordinator asked, as the
 //! page of the interceptor says of a rule that saves money.
 //!
@@ -51,6 +57,9 @@ pub mod worker;
 
 /// The name of the rule in the list.
 pub const NAME: &str = "router";
+
+/// The name of the rule that says what the router could not ask.
+pub const NOTE: &str = "router-note";
 
 /// The tools whose call spawns a worker, as Claude Code names them: the second is the name that
 /// versions before it gave the tool.
@@ -137,6 +146,13 @@ pub trait Spawns: Send + Sync {
     /// What becomes of a spawn, or `None` where Hive leaves it as it is. The daemon keeps what it
     /// has to record of its answer.
     fn becomes(&self, spawn: &Spawn) -> Option<Becomes>;
+
+    /// What nobody could hold a worker to that [`Self::becomes`] placed at the model and the effort of
+    /// `spawn`, the same spawn with its call as it was rewritten. `None` where each limit was asked, or
+    /// where this call does not say what became of the spawn.
+    fn unasked(&self, _spawn: &Spawn) -> Option<String> {
+        None
+    }
 }
 
 /// The router where no session is placed, as for a command that reads the list of the rules: it
@@ -196,40 +212,101 @@ impl Rule for SpawnRule {
     }
 
     fn evaluate(&self, ask: &Ask) -> Option<Verdict> {
-        let Subject::ToolCall { tool, input, .. } = &ask.subject else {
-            return None;
-        };
-        let script = tool.as_str() == SCRIPT;
-        if !script && !SPAWNS.contains(&tool.as_str()) {
-            return None;
-        }
-        // What is no object is no call of the tool, and the harness refuses it.
-        let call: Call = serde_json::from_str(input.get()).ok()?;
-        let own = |member: Option<String>| member.filter(|_| !script);
-        let becomes = self.spawns.becomes(&Spawn {
-            session: ask.session?,
-            agent: ask.agent,
-            at: ask.at,
-            level: self.level,
-            of: if script {
-                WorkerType::Plain
-            } else {
-                call.kind()
-            },
-            model: own(call.said(MODEL)),
-            effort: own(call.said(EFFORT)),
-            script,
-        })?;
+        let (call, spawn) = spawn_of(ask, self.level)?;
+        let becomes = self.spawns.becomes(&spawn)?;
         let action = match becomes {
             Becomes::Refused(reason) => Action::Deny { reason },
             Becomes::Advised(text) => Action::AddContext { text },
             // The members of a script are none of a worker.
-            _ if script => return None,
+            _ if spawn.script => return None,
             Becomes::Defined => call.with(None, None)?,
             Becomes::Dial { model, effort } => call.with(Some(&model), effort.as_deref())?,
         };
         Some(Verdict::Act(action))
     }
+}
+
+/// The rule that says what the router could not ask about a worker whose call it rewrote.
+pub struct NoteRule {
+    name: RuleName,
+    level: Level,
+    spawns: Arc<dyn Spawns>,
+}
+
+impl NoteRule {
+    /// The rule at the level of the router and with the same `spawns` as [`SpawnRule`].
+    pub fn new(level: Level, spawns: Arc<dyn Spawns>) -> Self {
+        let name = NOTE
+            .parse()
+            .unwrap_or_else(|error| unreachable!("{NOTE} is a name of a rule: {error:?}"));
+        Self {
+            name,
+            level,
+            spawns,
+        }
+    }
+}
+
+impl Rule for NoteRule {
+    fn name(&self) -> &RuleName {
+        &self.name
+    }
+
+    fn points(&self) -> &[Point] {
+        &[Point::ToolAboutToRun]
+    }
+
+    fn runs(&self) -> Runner {
+        Runner::Code
+    }
+
+    fn reports_only(&self) -> bool {
+        false
+    }
+
+    fn unreachable(&self) -> Unreachable {
+        Unreachable::Open
+    }
+
+    fn answered(&self) -> Answered {
+        Answered::Home
+    }
+
+    fn evaluate(&self, ask: &Ask) -> Option<Verdict> {
+        let (_, spawn) = spawn_of(ask, self.level)?;
+        let text = self.spawns.unasked(&spawn)?;
+        Some(Verdict::Act(Action::AddContext { text }))
+    }
+}
+
+/// The spawn that an ask is of, with its call, or `None` where the ask is of no call that starts a
+/// worker, or Hive does not know the session.
+fn spawn_of(ask: &Ask, level: Level) -> Option<(Call, Spawn)> {
+    let Subject::ToolCall { tool, input, .. } = &ask.subject else {
+        return None;
+    };
+    let script = tool.as_str() == SCRIPT;
+    if !script && !SPAWNS.contains(&tool.as_str()) {
+        return None;
+    }
+    // What is no object is no call of the tool, and the harness refuses it.
+    let call: Call = serde_json::from_str(input.get()).ok()?;
+    let own = |member: Option<String>| member.filter(|_| !script);
+    let spawn = Spawn {
+        session: ask.session?,
+        agent: ask.agent,
+        at: ask.at,
+        level,
+        of: if script {
+            WorkerType::Plain
+        } else {
+            call.kind()
+        },
+        model: own(call.said(MODEL)),
+        effort: own(call.said(EFFORT)),
+        script,
+    };
+    Some((call, spawn))
 }
 
 /// The call of a tool: its members as the harness gave them, each name and each value byte for byte.

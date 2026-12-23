@@ -64,6 +64,10 @@
 //!   the same, and so do the lists and the seals of the accounts, which stand in another file: no file
 //!   of routes that does not read is a way past a cap or a list. The log records no refusal of such a
 //!   worker, since a refusal names the tier of the work.
+//! - **What nobody could ask is said.** A worker starts also where a project file that holds it does not
+//!   read, or where nobody knows the account of its session or a run above it. The decision records it,
+//!   and the coordinator reads what the worker was not held to: in the words of an advice, and beside a
+//!   call that is rewritten, which has no room for words, by a rule of its own ([`Outcome::unasked`]).
 //! - **A call that runs a script** starts workers that make no call of their own, so nothing places them
 //!   and nothing is held for them. A reached budget refuses the call at both levels, with the tier that a
 //!   worker of no type gets here. An account that the project may not use refuses it at `enforce` and is
@@ -83,8 +87,9 @@ use hive_core::event::budget::BudgetWork;
 use hive_core::event::placement::{Chosen, Decided, Level};
 use hive_core::placement::{AccountRef, DialSetting, Tier, TierSource};
 use hive_core::time::Timestamp;
-use hive_router::budget::{Holding, Place, Standing, Unpriced, Work};
+use hive_router::budget::{Holding, OfAccount, OfRuns, Place, Standing, Unpriced, Work};
 use hive_router::contract::{For, NoPlacement, Request, Router, State};
+use hive_router::enforce::accounts::Line;
 use hive_router::enforce::files::{Limited, of_cap, of_list};
 use hive_router::enforce::{
     Bound, Cure, LeftOut, Limits, OfLists, Placed, Refused, account_of, of_worker, over, place,
@@ -92,9 +97,10 @@ use hive_router::enforce::{
 };
 use hive_router::rules::Rules;
 use hive_router::tiers::UNPRICED;
+use hive_store::projections::cost::day::Zone;
 use hive_tui::page::words;
 
-use super::record::Refusal;
+use super::record::{Refusal, limits_of};
 use super::{Becomes, WorkerType};
 
 /// The efforts that Claude Code takes where a call names a worker's effort.
@@ -189,6 +195,9 @@ pub struct Outcome {
     /// Whether the account of the worker could be held to the lists and the seals of its project.
     /// Where it could not, the person is told ([`OfLists`]).
     pub lists: OfLists,
+    /// What nobody could hold the worker to, in words for the coordinator, where the call is rewritten
+    /// and so has no room for them ([`super::NoteRule`]). An advice holds these words itself.
+    pub unasked: Option<String>,
 }
 
 /// What the log records of a spawn.
@@ -333,7 +342,56 @@ impl Asks<'_> {
             holding: self.holding.clone(),
             since: None,
             lists: self.lists,
+            unasked: None,
         }
+    }
+
+    /// What of the limits nobody could ask for this worker, which starts all the same, in whole
+    /// sentences, or `None` where each was asked.
+    fn unasked(&self) -> Option<String> {
+        let mut said = Vec::new();
+        let mut of_account = Vec::new();
+        match self.lists {
+            OfLists::Asked => {}
+            OfLists::Unknown => of_account.push("the accounts that its project allows"),
+            // Nobody knows the budgets of that file either, nor whether a list above it holds.
+            OfLists::Unread => {
+                let mut files: Vec<&str> = match self.known.limits.line {
+                    Line::Unread { problems, .. } => {
+                        problems.iter().map(|one| &*one.file).collect()
+                    }
+                    Line::Read(_) => Vec::new(),
+                };
+                files.sort_unstable();
+                files.dedup();
+                let one = files.len() < 2;
+                let (file, reads, says, above, each) = if one {
+                    ("file", "does", "it says", "it", "the file")
+                } else {
+                    ("files", "do", "they say", "them", "each")
+                };
+                said.push(format!(
+                    "The project {file} {} {reads} not read, so the worker was held to no account and no budget that {says}, and to no list of accounts above {above}. The person corrects {each}.",
+                    files.join(" and ")
+                ));
+            }
+        }
+        if self.holding.account == OfAccount::Unknown {
+            of_account.push("the budgets of the accounts");
+        }
+        if !of_account.is_empty() {
+            let to = of_account.join(" and to ");
+            said.push(format!(
+                "The account of this session is not known, so the worker was not held to {to}."
+            ));
+        }
+        if self.holding.runs == OfRuns::Unknown {
+            said.push(
+                "A run above this one is not known, so the worker was not held to its budget."
+                    .to_owned(),
+            );
+        }
+        (!said.is_empty()).then(|| said.join(" "))
     }
 
     /// The worker does not start.
@@ -375,12 +433,17 @@ impl Asks<'_> {
             Starts::On(model) | Starts::Named(model) => self.weighed_by(model),
             Starts::Unknown => None,
         };
-        match weighed {
+        let mut outcome = match weighed {
             Some(weighed) if !self.holding.standing.is_empty() && !outcome.says(&weighed) => {
                 outcome.saying(&weighed)
             }
             _ => outcome,
+        };
+        if let (Becomes::Advised(text), Some(unasked)) = (&mut outcome.becomes, self.unasked()) {
+            text.push(' ');
+            text.push_str(&unasked);
         }
+        outcome
     }
 
     /// The sentence that says whose price was taken for a model, and why, or `None` where it has its own or
@@ -430,15 +493,18 @@ impl Asks<'_> {
         }
         match self.named(chosen) {
             Ok(becomes) if known.level == Level::Enforce => {
-                let record = decided(placed, Level::Enforce)?;
-                return Some(self.becomes(becomes, Some(record), placed.hold));
+                let record = decided(placed, Level::Enforce, known.limits.zone)?;
+                return Some(Outcome {
+                    unasked: self.unasked(),
+                    ..self.becomes(becomes, Some(record), placed.hold)
+                });
             }
             Err(why) if known.level == Level::Enforce || known.only_advised().is_some() => {
                 text.push_str(&why);
             }
             Ok(_) | Err(_) => {}
         }
-        let record = decided(placed, Level::Advise)?;
+        let record = decided(placed, Level::Advise, known.limits.zone)?;
         let tier = chosen.reason.downgraded_from.unwrap_or(chosen.tier);
         Some(self.goes_on(text, Some(record), Some(tier), None))
     }
@@ -687,9 +753,10 @@ impl Asks<'_> {
     }
 }
 
-/// The record of a decision at a level.
-fn decided(placed: &Placed, level: Level) -> Option<Record> {
+/// The record of a decision at a level, with what it was held to.
+fn decided(placed: &Placed, level: Level, zone: &Zone) -> Option<Record> {
     let decided = placed.decision.clone().record(level).ok()?;
+    let decided = decided.within(limits_of(placed, zone));
     Some(Record::Decided(Box::new(decided)))
 }
 

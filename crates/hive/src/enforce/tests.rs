@@ -1,7 +1,8 @@
 use std::sync::Mutex;
 
 use hive_core::id::{ExternalId, NodeId, RANDOM_BYTES};
-use hive_rules::contract::Through;
+use hive_rules::contract::{Can, RuleList, SanitizerRules, Through};
+use hive_rules::list::Ordered;
 
 use serde_json::Value;
 
@@ -57,6 +58,23 @@ fn answer(becomes: Option<Becomes>, ask: &Ask) -> (Option<Verdict>, Vec<Spawn>) 
         .unwrap_or_else(|error| panic!("{error}"))
         .clone();
     (verdict, asked)
+}
+
+/// A daemon that says this of what nobody could ask, and keeps the calls that it was asked about.
+struct Notes(Option<&'static str>, Mutex<Vec<Spawn>>);
+
+impl Spawns for Notes {
+    fn becomes(&self, _: &Spawn) -> Option<Becomes> {
+        panic!("the rule of the notes places nothing")
+    }
+
+    fn unasked(&self, spawn: &Spawn) -> Option<String> {
+        self.1
+            .lock()
+            .unwrap_or_else(|error| panic!("{error}"))
+            .push(spawn.clone());
+        self.0.map(str::to_owned)
+    }
 }
 
 /// The call that a verdict puts in the place of the first, byte for byte.
@@ -316,6 +334,76 @@ fn a_refusal_and_an_advice_reach_the_coordinator_in_their_words() {
 }
 
 #[test]
+fn what_nobody_could_ask_is_said_beside_the_call_as_it_was_rewritten() {
+    let evaluate = |says: Option<&'static str>, ask: &Ask| {
+        let notes = Arc::new(Notes(says, Mutex::default()));
+        let rule = NoteRule::new(Level::Enforce, notes.clone());
+        let verdict = rule.evaluate(ask);
+        let asked = notes
+            .1
+            .lock()
+            .unwrap_or_else(|error| panic!("{error}"))
+            .clone();
+        (verdict, asked)
+    };
+    let text = "A run is not known.".to_owned();
+    let (verdict, asked) = evaluate(Some("A run is not known."), &ask("Agent", NAMED));
+    assert_eq!(verdict, Some(Verdict::Act(Action::AddContext { text })));
+    let [spawn] = &asked[..] else {
+        panic!("{asked:?} is not one spawn");
+    };
+    assert_eq!(
+        (spawn.model.as_deref(), spawn.effort.as_deref()),
+        (Some("opus"), Some("max"))
+    );
+    assert_eq!(evaluate(None, &ask("Agent", NAMED)).0, None);
+    let other = ask("Bash", r#"{"command":"ls","model":"opus"}"#);
+    assert_eq!(evaluate(Some("x"), &other), (None, Vec::new()));
+    // A daemon that knows of no such words says none.
+    assert_eq!(NoSpawns.unasked(spawn), None);
+}
+
+/// A daemon that runs each worker on `haiku`, and could not ask all: it says so of that call alone.
+struct Rewrites;
+
+impl Spawns for Rewrites {
+    fn becomes(&self, _: &Spawn) -> Option<Becomes> {
+        dial("haiku", None)
+    }
+
+    fn unasked(&self, spawn: &Spawn) -> Option<String> {
+        let as_answered = spawn.model.as_deref() == Some("haiku") && spawn.effort.is_none();
+        as_answered.then(|| "A run is not known.".to_owned())
+    }
+}
+
+/// The list that the daemon asks holds both rules, the second right after the first.
+#[test]
+fn a_list_of_both_rules_gives_the_call_and_the_words_in_one_answer() {
+    let spawns: Arc<dyn Spawns> = Arc::new(Rewrites);
+    let list = Ordered::new(
+        SanitizerRules::of_this_build(),
+        vec![
+            Arc::new(SpawnRule::new(Level::Enforce, Arc::clone(&spawns))),
+            Arc::new(NoteRule::new(Level::Enforce, spawns)),
+        ],
+    )
+    .unwrap_or_else(|error| panic!("a list of the two rules: {error}"));
+    let mut ask = ask("Agent", NAMED);
+    ask.can = Can::new(true, true, true, true);
+    let answer = list.answer(&ask);
+    let with = answer
+        .rewritten
+        .unwrap_or_else(|| panic!("the call is rewritten"));
+    assert_eq!(with.get(), format!(r#"{{{REST},"model":"haiku"}}"#));
+    assert_eq!(answer.context, ["A run is not known."]);
+    // Where nothing may be rewritten the call stays, and nothing is said of one that did not come to be.
+    ask.can = Can::new(true, true, false, true);
+    let answer = list.answer(&ask);
+    assert!(answer.rewritten.is_none() && answer.context.is_empty());
+}
+
+#[test]
 fn what_hive_leaves_as_it_is_gets_no_answer() {
     assert_eq!(answer(None, &ask("Agent", NAMED)).0, None);
 }
@@ -343,6 +431,12 @@ fn the_rule_stands_where_a_tool_is_about_to_run_and_fails_open() {
     assert_eq!(rule.answered(), Answered::Home);
     assert_eq!(rule.name().as_str(), NAME);
     assert!(!rule.reports_only());
+    let note = NoteRule::new(Level::Advise, Arc::new(NoSpawns));
+    assert_eq!(note.points(), rule.points());
+    assert_eq!(note.unreachable(), Unreachable::Open);
+    assert_eq!(note.answered(), Answered::Home);
+    assert_eq!(note.name().as_str(), NOTE);
+    assert!(!note.reports_only());
 }
 
 #[test]
@@ -353,5 +447,11 @@ fn the_daemon_is_told_the_level_of_the_list_that_asks() {
         let asked = says.1.lock().unwrap_or_else(|error| panic!("{error}"));
         let told: Vec<Level> = asked.iter().map(|spawn| spawn.level).collect();
         assert_eq!(told, [level]);
+        // The second rule finds the answer of the first by the same spawn, so it asks at the same level.
+        let notes = Arc::new(Notes(None, Mutex::default()));
+        NoteRule::new(level, notes.clone()).evaluate(&ask("Agent", NAMED));
+        let asked = notes.1.lock().unwrap_or_else(|error| panic!("{error}"));
+        let told: Vec<Level> = asked.iter().map(|spawn| spawn.level).collect();
+        assert_eq!(told, [level], "the second rule");
     }
 }
