@@ -650,11 +650,21 @@ fn a_stop_leaves_the_program_of_a_starter_and_its_daemon_free() {
 #[test]
 fn a_daemon_serves_on_without_its_starter_and_a_home_has_one() {
     let home = Started::new("alone");
+    // The lock is held, so no daemon of the second ends with 0 beside one that serves.
+    let lock = HomeLock::take(&home.folder).expect("the lock of the home");
     let mut starter = Starter::new(&home.folder);
-    assert!(until(|| serving(&home.folder).is_some()), "it serves");
-    let first = serving(&home.folder);
+    let log = home.folder.join("logs").join("daemon.log");
+    assert!(
+        until(
+            || std::fs::read_to_string(&log).is_ok_and(|log| log.contains("Another is started in"))
+        ),
+        "the first one tries"
+    );
     assert!(Starter::new(&home.folder).ends_with(0), "a second one");
     assert_eq!(starter.ended(), None, "the first one stays");
+    drop(lock);
+    assert!(until(|| serving(&home.folder).is_some()), "it serves");
+    let first = serving(&home.folder);
     drop(starter);
     pause(Duration::from_secs(1));
     assert_eq!(serving(&home.folder), first, "the daemon serves on");
@@ -702,10 +712,10 @@ fn a_starter_that_was_told_starts_none_after_its_daemon_is_killed() {
     assert!(until(|| serving(&home.folder).is_some()), "a daemon serves");
     let daemon = serving(&home.folder).expect("a daemon");
     let found = hive::daemon::again::Starter::of(&home.folder);
-    assert!(
-        found.expect("the name of the home").runs().is_some(),
-        "it is told"
-    );
+    let runs = found.expect("the look for a starter").runs();
+    let runs = runs.expect("it is told");
+    assert_eq!(runs.starter, starter.0.id());
+    assert_eq!(runs.daemon, Some(daemon), "the one that it started");
     assert_eq!(serving(&home.folder), Some(daemon), "it serves on");
     assert_eq!(starter.ended(), None, "and its starter waits for its end");
     super::commands::end_process(daemon);
@@ -713,6 +723,32 @@ fn a_starter_that_was_told_starts_none_after_its_daemon_is_killed() {
     let log = std::fs::read_to_string(home.folder.join("logs").join("daemon.log"));
     let log = log.expect("the log of the home");
     assert!(!log.contains("Another is started"), "{log}");
+}
+
+/// A starter that was told, and waits for the end of a daemon that does not come up, keeps no new one
+/// away: that one goes on after it, and its daemon serves once the home is free.
+#[cfg(windows)]
+#[test]
+fn a_new_starter_goes_on_beside_one_that_was_told() {
+    let home = Started::new("anew");
+    // A daemon beside a home that is held looks again for two seconds, so its starter stays as long.
+    let lock = HomeLock::take(&home.folder).expect("the lock of the home");
+    let mut told = Starter::new(&home.folder);
+    assert!(
+        until(|| hive::daemon::again::stands(&home.folder)),
+        "it has made its event"
+    );
+    pause(Duration::from_millis(500));
+    let found = hive::daemon::again::Starter::of(&home.folder);
+    let _ = found.expect("the look for a starter").runs();
+    let mut anew = Starter::new(&home.folder);
+    assert!(told.ends_with(0), "the one that was told ends");
+    drop(lock);
+    assert!(until(|| serving(&home.folder).is_some()), "a daemon serves");
+    assert_eq!(anew.ended(), None, "that of the new starter");
+    let stopped = run(&home.folder, &["daemon", "stop"]);
+    assert_eq!(stopped.code(), Some(0), "{stopped:?}");
+    assert_eq!(anew.ended(), Some(0), "the stop waited for it");
 }
 
 /// A starter whose home goes between two tries ends with 1, and neither it nor its last line makes the
