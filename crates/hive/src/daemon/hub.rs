@@ -122,7 +122,9 @@
 //! # A fold that fails
 //!
 //! The projections follow the log by folds: the one at the making of the hub, the catch up after
-//! each kept job, and a rebuild apart (`Rebuild`). A fold whose read of the store fails leaves
+//! each kept job, and a rebuild apart (`Rebuild`). Whoever waits for a job reads the log ahead of
+//! the lock of the hub once it is kept (`ahead.rs`), and the hub takes what was read, since a read
+//! of the store may wait for the disk for seconds. A fold whose read of the store fails leaves
 //! every projection reset (`Followers::catch_up`), which answers every view as over an empty log.
 //! So the hub keeps the error of the fold that failed ([`Hub::unfolded`]), says the first such
 //! failure in the daemon's log, through the writer of diagnostics, and says when a fold passes
@@ -249,6 +251,7 @@ use hive_store::sqlite::SqliteReader;
 use tokio::sync::{Notify, oneshot};
 
 use self::fold::{Fold, RowsOf};
+use super::ahead::{Ahead, Pages};
 use super::diagnostics::Diagnostics;
 use super::ends::{Ends, Gone, KeptEnd};
 use super::findings::{Found as Findings, Recorded};
@@ -345,6 +348,9 @@ pub struct Hub<S: Store> {
     /// failed, so that no request waits for a read of the whole log. No call of the hub reads on
     /// it.
     apart: Arc<dyn Reader + Send + Sync>,
+    /// The log read ahead of the lock of the hub after each kept job, on a reader of its own
+    /// (`ahead.rs`).
+    ahead: Arc<Ahead>,
     /// The projections, which follow the log with one cursor.
     followers: Arc<Mutex<Followers>>,
     /// The error of the last fold of the log into the projections, where it failed: they stand
@@ -1081,14 +1087,31 @@ struct Read {
 /// The job of a hook that the key of the hooks admitted names its harness, whose answer the hub
 /// turns as `hook_key.rs` says (A hook that the key admitted).
 #[derive(Debug)]
-pub struct Waiting(oneshot::Receiver<Result<Took, StoreError>>, Option<String>);
+pub struct Waiting {
+    /// The answer of the job.
+    answered: oneshot::Receiver<Result<Took, StoreError>>,
+    /// The harness of a hook that the key of the hooks admitted.
+    by_key: Option<String>,
+    /// The log, to read ahead of the lock of the hub once the job is kept (`ahead.rs`), where the
+    /// store went to a keeper.
+    ahead: Option<Arc<Ahead>>,
+}
 
 /// Where the job of an input that a part handed leaves what the adapter gave ([`Hub::hand`]).
 pub type Gave = Arc<Mutex<Option<Observed>>>;
 
 /// What became of the job of a request: what it gave, once what it wrote is kept, or why it was
-/// not, with the harness of a hook that the key of the hooks admitted.
-pub struct Kept(Result<Took, NotWritten>, Option<String>);
+/// not, with what goes with it.
+pub struct Kept(Result<Took, NotWritten>, Option<Along>);
+
+/// What goes with what became of a job.
+struct Along {
+    /// The harness of a hook that the key of the hooks admitted.
+    by_key: Option<String>,
+    /// The end of the log as it was read ahead of the lock of the hub since the job was kept, where
+    /// it was (`ahead.rs`).
+    through: Option<Position>,
+}
 
 impl Kept {
     /// What the rules answered to the hook whose job this is, where the job kept it.
@@ -1113,15 +1136,30 @@ impl Kept {
 }
 
 impl Waiting {
-    /// Waits for the answer of the job, on the runtime of the socket.
+    /// Waits for the answer of the job, on the runtime of the socket, and then for the read of what
+    /// it wrote, which may wait for the disk, on a thread that may block (`ahead.rs`).
     pub async fn kept(self) -> Kept {
-        Kept(given(self.0.await), self.1)
+        let given = given(self.answered.await);
+        let through = match self.ahead.filter(|_| given.is_ok()) {
+            Some(ahead) => (tokio::task::spawn_blocking(move || ahead.read()).await)
+                .ok()
+                .flatten(),
+            None => None,
+        };
+        let by_key = self.by_key;
+        Kept(given, Some(Along { by_key, through }))
     }
 
     /// Waits for the answer of the job on a thread that may block, outside the runtime: the drain
     /// of the spool, and a test without a socket.
     pub fn kept_now(self) -> Kept {
-        Kept(given(self.0.blocking_recv()), self.1)
+        let given = given(self.answered.blocking_recv());
+        let ahead = self.ahead.filter(|_| given.is_ok());
+        let along = Along {
+            by_key: self.by_key,
+            through: ahead.and_then(|ahead| ahead.read()),
+        };
+        Kept(given, Some(along))
     }
 }
 
@@ -1642,6 +1680,10 @@ where
     ) -> Self {
         let reader = parts.store.reader();
         let apart = Arc::new(parts.store.reader());
+        let ahead = Arc::new(Ahead::over(
+            Box::new(parts.store.reader()),
+            parts.diagnostics.clone(),
+        ));
         let world = homed(given.world, parts.installation.node);
         let priced = given.prices.unwrap_or_else(no_prices);
         let followers = followed(&parts.installation.zone, Some(priced.clone()));
@@ -1655,6 +1697,7 @@ where
             flight: Arc::default(),
             reader,
             apart,
+            ahead,
             followers: Arc::new(Mutex::new(followers)),
             unfolded: None,
             priced,
@@ -1731,7 +1774,7 @@ where
             });
             hub.fold = Some(fold);
         }
-        hub.catch_up();
+        hub.catch_up_under_the_lock();
         // Nobody saw an item while the log was read, so the rules stand from here on.
         hub.standing = items::Standing::new(Arc::clone(hub.standing.rules()), hub.clock.now());
         // The writer sees what the projections read, before the first job (the module doc).
@@ -1912,7 +1955,7 @@ where
     #[cfg(test)]
     pub(crate) fn grow(&mut self, texts: Vec<String>) -> Result<(), NotWritten> {
         self.on_the_writer(move |writer| writer.append(texts).map(|_| ()))?;
-        self.catch_up();
+        self.catch_up_under_the_lock();
         Ok(())
     }
 
@@ -2067,7 +2110,12 @@ where
             }
             Writes::Gone => return Err(NotWritten::Lost),
         }
-        Ok(Waiting(answered, None))
+        let ahead = matches!(self.writes, Writes::Kept(_)).then(|| Arc::clone(&self.ahead));
+        Ok(Waiting {
+            answered,
+            by_key: None,
+            ahead,
+        })
     }
 
     /// Calls `then` once the store is synced to the disk through every job that was answered
@@ -2191,7 +2239,7 @@ where
     /// position that the projections reached, and the trees that stood hold up to it. A log without
     /// an event takes the new tree from its start.
     pub fn defined(&mut self, world: World, prices: Option<PriceTable>) -> Option<Rebuild> {
-        self.catch_up();
+        self.catch_up_under_the_lock();
         let world = self.with_history(world);
         self.world = homed(world, self.installation.node);
         let prices = prices.unwrap_or_else(no_prices);
@@ -2235,7 +2283,7 @@ where
                     fold.seed.again();
                 }
                 match failed {
-                    None => self.catch_up(),
+                    None => self.catch_up_under_the_lock(),
                     Some(error) => self.record_fold(Err(error)),
                 }
             }
@@ -2266,7 +2314,7 @@ where
     /// last fold failed, the fold rebuilds them here, under the lock of the hub where one holds it.
     /// The start asks for it while the folds fail, before it serves (`listen.rs`, The start).
     pub fn fold(&mut self) {
-        self.catch_up();
+        self.catch_up_under_the_lock();
     }
 
     /// The error of the last fold of the log into the projections, where it failed: they stand
@@ -2285,6 +2333,20 @@ where
     #[cfg(test)]
     pub(crate) fn read_apart_on(&mut self, reader: Arc<dyn Reader + Send + Sync>) {
         self.apart = reader;
+    }
+
+    /// Reads the log itself on `reader` from now on, wherever it was not read ahead: a test sees so
+    /// whether the hub reads the store under its lock.
+    #[cfg(test)]
+    pub(crate) fn read_itself_on(&mut self, reader: S::Reader) {
+        self.reader = reader;
+    }
+
+    /// Reads the log ahead of the lock on `reader` from now on: a test holds or watches the reads so.
+    #[cfg(test)]
+    pub(crate) fn read_ahead_on(&mut self, reader: Box<dyn Reader + Send + Sync>) {
+        self.ahead = Arc::new(Ahead::over(reader, self.diagnostics.clone()));
+        self.ahead.stands(self.reached().as_ref());
     }
 
     /// The folders that declare a project from now on, as the registry gives them after a scan that
@@ -2837,7 +2899,7 @@ where
     ///
     /// Why what it wrote is not kept.
     pub fn written(&mut self, kept: Kept) -> Result<(), NotWritten> {
-        kept.0.map(|_| self.catch_up())
+        self.follow_kept(kept).map(drop)
     }
 
     /// Asks for a pass of the writer of shadow mode after inputs that a part handed ([`Hub::hand`])
@@ -3207,9 +3269,10 @@ where
         });
         let drawn = Some(stamp);
         match self.hook("POST", harness, &Source::Hook, request, drawn, origin) {
-            Served::Waits(Waiting(answered, _)) => {
-                Served::Waits(Waiting(answered, Some(harness.to_owned())))
-            }
+            Served::Waits(waiting) => Served::Waits(Waiting {
+                by_key: Some(harness.to_owned()),
+                ..waiting
+            }),
             Served::Whole(answer) => Served::Whole(self.hook_keys.answered(answer, harness)),
             served => served,
         }
@@ -4115,11 +4178,10 @@ where
     /// Brings the projections up to the ends of the sessions whose harness is gone that the tick
     /// asked for, once their job is kept, and says why where it was not: the next tick asks again.
     pub fn lost(&mut self, kept: Kept) {
-        match kept.0 {
-            Ok(_) => self.catch_up(),
-            Err(not) => self.diagnostics.say(format!(
+        if let Err(not) = self.follow_kept(kept) {
+            self.diagnostics.say(format!(
                 "hive daemon: the sessions whose harness is gone were not ended, and the next tick tries again: {not}"
-            )),
+            ));
         }
     }
 
@@ -4332,11 +4394,10 @@ where
     /// Brings the projections up to the ends of the quiet sessions that the tick asked for, once
     /// their job is kept, and says why where it was not: the next tick asks again.
     pub fn lost_quiet(&mut self, kept: Kept) {
-        match kept.0 {
-            Ok(_) => self.catch_up(),
-            Err(not) => self.diagnostics.say(format!(
+        if let Err(not) = self.follow_kept(kept) {
+            self.diagnostics.say(format!(
                 "hive daemon: the sessions whose transcripts stay quiet were not ended, and the next tick tries again: {not}"
-            )),
+            ));
         }
     }
 
@@ -4401,7 +4462,7 @@ where
             seams: Arc::clone(&scheduling.seams),
         };
         if scheduling.scheduler.stopped() {
-            self.catch_up();
+            self.catch_up_under_the_lock();
         }
         if self.unfolded.is_some() {
             return looking;
@@ -4466,7 +4527,7 @@ where
     /// projections up to it where it was kept. An answer that is no commit stops the scheduler
     /// until the next look (the module doc, The scheduler).
     pub fn timers_written(&mut self, kept: Kept) {
-        let answer = match kept.0 {
+        let answer = match self.follow_kept(kept) {
             Ok(Took::Timers(appended)) => Ok(appended),
             Ok(other) => Err(StoreError::new(format!(
                 "the job of a batch of the timers gave {other:?}"
@@ -4475,7 +4536,6 @@ where
             Err(not) => Err(StoreError::new(not.to_string())),
         };
         if answer.is_ok() {
-            self.catch_up();
             self.want_shadow();
         }
         let Some(scheduling) = self.scheduling.as_mut() else {
@@ -4521,22 +4581,20 @@ where
     /// its job is kept, and says why where it was not: the writer asks them again at the next pass,
     /// which the next job that is kept asks for.
     pub fn shadow_decided(&mut self, kept: Kept) {
-        match kept.0 {
-            Ok(_) => self.catch_up(),
-            Err(not) => self.diagnostics.say(format!(
+        if let Err(not) = self.follow_kept(kept) {
+            self.diagnostics.say(format!(
                 "hive daemon: the shadow decisions of a pass were not written, and the next pass decides them: {not}"
-            )),
+            ));
         }
     }
 
     /// Brings the projections up to the close of runs that the tick asked for, once its job is
     /// kept, and says why where it was not: the next tick asks again.
     pub fn closed(&mut self, kept: Kept) {
-        match kept.0 {
-            Ok(_) => self.catch_up(),
-            Err(not) => self.diagnostics.say(format!(
+        if let Err(not) = self.follow_kept(kept) {
+            self.diagnostics.say(format!(
                 "hive daemon: the runs whose sessions ended were not closed, and the next tick tries again: {not}"
-            )),
+            ));
         }
     }
 
@@ -4585,11 +4643,10 @@ where
     /// Brings the projections up to what fell due in the inbox, once its job is kept, and says why
     /// where it was not: the next tick asks again.
     pub fn fell_due(&mut self, kept: Kept) {
-        match kept.0 {
-            Ok(_) => self.catch_up(),
-            Err(not) => self.diagnostics.say(format!(
+        if let Err(not) = self.follow_kept(kept) {
+            self.diagnostics.say(format!(
                 "hive daemon: what fell due in the inbox was not written, and the next tick tries again: {not}"
-            )),
+            ));
         }
     }
 
@@ -4598,9 +4655,10 @@ where
     /// what it wrote, and then what the hook took is answered as its harness reads an answer, or
     /// the body of telemetry as an exporter reads one. A reading that the adapter skipped is said
     /// here (the module doc).
-    pub fn answer_kept(&mut self, kept: Kept) -> Answer {
-        let Kept(kept, by_key) = kept;
-        let answer = self.answer_took(kept);
+    pub fn answer_kept(&mut self, mut kept: Kept) -> Answer {
+        let by_key = (kept.1.as_mut()).and_then(|along| along.by_key.take());
+        let took = self.follow_kept(kept);
+        let answer = self.answer_took(took);
         match by_key {
             Some(harness) => self.hook_keys.answered(answer, &harness),
             None => answer,
@@ -4625,7 +4683,6 @@ where
             Ok(took) => took,
             Err(not) => return not_written(&not),
         };
-        self.catch_up();
         // What the job wrote may start a session or a worker, which a pass decides after this
         // answer (`router.rs`, The writer of shadow mode).
         self.want_shadow();
@@ -4761,9 +4818,36 @@ where
     /// it goes where they hold no position and the hub writes its store itself, as at the start,
     /// and otherwise through the net of the fold, whose groups brought back leave the rows; and
     /// where the clock of the hub moved an hour since the last fold, the groups that ended fold.
-    fn catch_up(&mut self) {
+    ///
+    /// Its reads of the store run under the lock of the hub, so it is for the start and for what no
+    /// job stands behind: what a scan of the definitions changed, a rebuild and a scheduler that
+    /// opens again. After a job the hub catches up by [`Hub::follow_kept`].
+    fn catch_up_under_the_lock(&mut self) {
+        self.catch_up_through(None);
+    }
+
+    /// What a job gave, once the projections caught up with what it wrote where it was kept: the one
+    /// way in which the hub takes what became of a job. Where the log was read ahead of the lock of
+    /// the hub since ([`Waiting::kept`]), the projections take what was read (`ahead.rs`).
+    /// Two reads of the store stay under the lock: that of a group that an event brings back, and,
+    /// after an event that comes again, those of the log from its start, once for each projection
+    /// that is then built again alone (`Projection::replace`).
+    fn follow_kept(&mut self, kept: Kept) -> Result<Took, NotWritten> {
+        let Kept(given, along) = kept;
+        let took = given?;
+        self.catch_up_through(along.and_then(|along| along.through));
+        Ok(took)
+    }
+
+    /// [`Hub::catch_up_under_the_lock`], or with what was read ahead up to `through`.
+    fn catch_up_through(&mut self, through: Option<Position>) {
         let mut back = Vec::new();
         let mut wrote = false;
+        let pages = through.map(|through| Pages::new(&self.reader, &self.ahead, through));
+        let reader: &dyn Reader = match &pages {
+            Some(pages) => pages,
+            None => &self.reader,
+        };
         let (reached, fold) = {
             let mut followers = lock(&self.followers);
             let fold = match (&mut self.fold, &mut self.writes) {
@@ -4805,19 +4889,20 @@ where
                 // The parts come back with each group that the net brings back, before the
                 // projections hear the end of the bring-back, once.
                 (Some(fold), _) => {
-                    let (reader, rows, mark) = (&self.reader, fold.joined.as_ref(), &fold.mark);
+                    let (rows, mark) = (fold.joined.as_ref(), &fold.mark);
                     (followers.catch_up_folded_then(reader, rows, |followers, brought| {
                         fold::with_parts(followers, reader, rows, mark, brought)
                     }))
                     .map(|caught| back = caught.back)
                 }
-                (None, _) => followers.catch_up(&self.reader).map(drop),
+                (None, _) => followers.catch_up(reader).map(drop),
             };
             // Whichever way the projections took the log, what they took of the sessions with no
             // end is settled against their tree.
             settled(&followers);
             (followers.at().copied(), fold)
         };
+        self.ahead.stands(reached.as_ref());
         self.record_fold(fold);
         // The rebuild that folds as it goes wrote and removed rows of the store itself, and not
         // through the jobs of the writer, which hand the screen of the keys what they changed:
@@ -5542,6 +5627,7 @@ pub(crate) mod testing {
         Writer, rebuild,
     };
     use hive_store::ingest::{Home, Ingest};
+    use hive_store::log::fold::{FoldedWrite, MemoryFolds};
     use uuid::Uuid;
 
     use super::{Hub, Outstanding, Parts, Request, Unended};
@@ -5721,6 +5807,13 @@ pub(crate) mod testing {
         pub(crate) fails: Arc<AtomicUsize>,
         /// How many appends its writer fails next, one fewer at each.
         pub(crate) appends_fail: Arc<AtomicUsize>,
+        /// The rows of the groups that a hub over it folded ([`folded_of`]).
+        pub(crate) rows: MemoryFolds,
+    }
+
+    /// The rows of a [`ReadsFail`] store, for a hub over it that folds.
+    pub(crate) fn folded_of(store: &mut ReadsFail) -> &mut dyn FoldedWrite {
+        &mut store.rows
     }
 
     /// A reader of a [`ReadsFail`] store.
@@ -5949,8 +6042,9 @@ mod rows;
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::sync::Arc;
+    use std::num::NonZeroUsize;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
 
     use hive_adapter::Known;
     use hive_api::contract::cursor::Cursor;
@@ -5972,14 +6066,17 @@ mod tests {
     use hive_core::id::{AgentId, ExternalId, NodeId, PersonId, ProjectId, RunId};
     use hive_core::spine::{Agent, AgentOutcome, check_agents};
     use hive_core::time::{Duration, Timestamp};
-    use hive_store::contract::{Entry, MemoryStore, Reader, Scope, Store, StoreId};
+    use hive_store::contract::{
+        Entry, MemoryStore, Position, Reader, Scope, Store, StoreError, StoreId,
+    };
     use hive_store::ingest::{Home, Ingest};
+    use hive_store::log::fold::MemoryFolds;
     use hive_testkit::canary::Canary;
     use hive_testkit::mock_api::golden::GoldenLog;
 
-    use super::testing::ReadsFail;
+    use super::testing::{ReadsFail, folded_of};
     use super::{
-        FOLLOWS_AGAIN, HOOK_MOST, Hub, KnownSessions, Parts, Request, UNFOLDED, UNREBUILT,
+        FOLLOWS_AGAIN, HOOK_MOST, Hub, KnownSessions, Parts, Request, UNFOLDED, UNREBUILT, Writes,
     };
     use crate::cli::tree::render;
     use crate::daemon::diagnostics::Diagnostics;
@@ -6668,6 +6765,15 @@ mod tests {
         clock: &Arc<SimulatedClock>,
         store: ReadsFail,
     ) -> (Hub<ReadsFail>, String, crate::daemon::diagnostics::Queue) {
+        failing_hub_by(clock, store, Hub::with)
+    }
+
+    /// [`failing_hub`], made of its parts by `made_by`.
+    fn failing_hub_by(
+        clock: &Arc<SimulatedClock>,
+        store: ReadsFail,
+        made_by: impl FnOnce(Parts<ReadsFail>, super::Given) -> Hub<ReadsFail>,
+    ) -> (Hub<ReadsFail>, String, crate::daemon::diagnostics::Queue) {
         let entropy = Arc::new(SeededEntropy::new(7));
         let made = || draw(clock.as_ref(), entropy.as_ref()).expect("seeded entropy draws");
         let (node, person, unfiled) = (
@@ -6678,7 +6784,7 @@ mod tests {
         let token = Token::from_bytes([7; 32]);
         let bearer = format!("Bearer {}", token.as_str());
         let (diagnostics, said) = Diagnostics::new();
-        let hub = Hub::with(
+        let hub = made_by(
             Parts {
                 store,
                 ingest: Ingest::new(Home {
@@ -6728,6 +6834,203 @@ mod tests {
             store,
             fails: Arc::new(AtomicUsize::new(fails)),
             appends_fail: Arc::default(),
+            rows: MemoryFolds::default(),
+        }
+    }
+
+    /// The catch up after a kept job takes what was read ahead of the lock of the hub, and its own
+    /// reader, which would wait for the disk under that lock, is not asked: each of its reads fails
+    /// here, and the projections follow the log all the same (`ahead.rs`).
+    #[test]
+    fn a_catch_up_after_a_kept_job_reads_the_log_ahead_of_the_lock() {
+        let (log, clock, _) = permission();
+        let store = failing(&clock, Vec::new(), 0);
+        let (fails, reader) = (Arc::clone(&store.fails), store.store.reader());
+        let (mut hub, bearer, _) = failing_hub(&clock, store);
+        let mut texts = log.texts;
+        let rest = texts.split_off(1);
+        hub.grow(texts)
+            .unwrap_or_else(|_| panic!("the store takes the first event"));
+        hub.read_ahead_on(Box::new(reader));
+        let crate::daemon::hub::Writes::Own(store) = &mut hub.writes else {
+            panic!("the hub of the test writes its store itself");
+        };
+        hive_store::contract::Writer::append(store, rest).expect("the store takes the texts");
+        fails.store(usize::MAX, Ordering::SeqCst);
+        let through = hub.ahead.read();
+        assert!(through.is_some(), "the log is read ahead");
+        hub.catch_up_through(through);
+        assert!(hub.unfolded().is_none(), "the hub asked its own reader");
+        assert_eq!(
+            hub.reached(),
+            through,
+            "the projections reached the end of the log"
+        );
+        fails.store(0, Ordering::SeqCst);
+        assert!(!runs_listed(&mut hub, &bearer).is_empty());
+    }
+
+    /// Every way in which the hub takes what became of a job follows the log by what was read ahead of
+    /// its lock, in a hub that folds, as that of the daemon does, and in one that does not. The hub's
+    /// own reader fails at each read here: one that asked it would leave the projections reset.
+    #[test]
+    fn each_taker_of_a_kept_job_follows_what_was_read_ahead_of_the_lock() {
+        type Take = fn(&mut Hub<ReadsFail>, super::Kept);
+        let takers = || -> [(&str, super::Took, Take); 8] {
+            [
+                ("answer_kept", super::Took::Written, |hub, kept| {
+                    let _ = hub.answer_kept(kept);
+                }),
+                ("written", super::Took::Written, |hub, kept| {
+                    hub.written(kept).expect("the job is kept");
+                }),
+                ("shadow_decided", super::Took::Shadow, Hub::shadow_decided),
+                ("closed", super::Took::Closed, Hub::closed),
+                ("lost", super::Took::Lost, Hub::lost),
+                ("lost_quiet", super::Took::Lost, Hub::lost_quiet),
+                ("fell_due", super::Took::Fell, Hub::fell_due),
+                (
+                    "timers_written",
+                    super::Took::Timers(Vec::new()),
+                    Hub::timers_written,
+                ),
+            ]
+        };
+        let each = [false, true]
+            .into_iter()
+            .flat_map(|folds| takers().map(|of| (folds, of)));
+        for (folds, (taker, took, take)) in each {
+            let taker = format!("{taker}, in a hub that folds: {folds},");
+            let (log, clock, _) = permission();
+            let store = failing(&clock, Vec::new(), 0);
+            let (fails, reader) = (Arc::clone(&store.fails), store.store.reader());
+            let (mut hub, ..) = failing_hub_by(&clock, store, |parts, given| match folds {
+                true => {
+                    let read = Box::new(MemoryFolds::default());
+                    Hub::folding_by(parts, given, folded_of, read)
+                }
+                false => Hub::with(parts, given),
+            });
+            let mut texts = log.texts;
+            let rest = texts.split_off(1);
+            hub.grow(texts)
+                .unwrap_or_else(|_| panic!("the store takes the first event"));
+            hub.read_ahead_on(Box::new(reader));
+            let Writes::Own(store) = &mut hub.writes else {
+                panic!("the hub of the test writes its store itself");
+            };
+            hive_store::contract::Writer::append(store, rest).expect("the store takes the texts");
+            fails.store(usize::MAX, Ordering::SeqCst);
+            // The job is kept, and whoever waits for it reads the log before the hub takes it.
+            let (answers, answered) = tokio::sync::oneshot::channel();
+            assert!(answers.send(Ok(took)).is_ok(), "the job is waited for");
+            let kept = super::Waiting {
+                answered,
+                by_key: None,
+                ahead: Some(Arc::clone(&hub.ahead)),
+            }
+            .kept_now();
+            take(&mut hub, kept);
+            assert!(
+                hub.unfolded().is_none(),
+                "{taker} has the hub read the store under its lock"
+            );
+            assert_eq!(
+                hub.reached(),
+                hub.ahead.read(),
+                "{taker} brings the projections to the end of the log"
+            );
+        }
+    }
+
+    /// The wait for a job reads the log ahead on a thread that may block, and not on the runtime of
+    /// the socket: with one thread of the runtime, a task beside the wait runs while the read of
+    /// the log waits for it.
+    #[test]
+    fn the_wait_for_a_job_reads_the_log_off_the_runtime() {
+        let (log, clock, _) = permission();
+        let store = failing(&clock, Vec::new(), 0);
+        let reader = store.store.reader();
+        let (mut hub, ..) = failing_hub(&clock, store);
+        hub.grow(log.texts)
+            .unwrap_or_else(|_| panic!("the store takes the events"));
+        let (go, going) = std::sync::mpsc::channel();
+        hub.read_ahead_on(Box::new(Gated {
+            reader,
+            going: Mutex::new(going),
+        }));
+        let (answers, answered) = tokio::sync::oneshot::channel();
+        assert!(answers.send(Ok(super::Took::Written)).is_ok());
+        let waiting = super::Waiting {
+            answered,
+            by_key: None,
+            ahead: Some(Arc::clone(&hub.ahead)),
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime of the test");
+        let kept = runtime.block_on(async {
+            let (kept, ()) = tokio::join!(waiting.kept(), async {
+                let _ = go.send(());
+            });
+            kept
+        });
+        let through = kept.1.and_then(|along| along.through);
+        assert_eq!(
+            through,
+            hub.reached(),
+            "the log was read once it was let go"
+        );
+    }
+
+    /// A reader of a test whose reads of the log wait until the test lets each go, for 30 s at the
+    /// most, and fail then.
+    struct Gated<R> {
+        reader: R,
+        going: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl<R: Reader> Reader for Gated<R> {
+        fn store(&self) -> StoreId {
+            self.reader.store()
+        }
+
+        fn read(
+            &self,
+            scope: &Scope,
+            after: Option<&Position>,
+            limit: NonZeroUsize,
+        ) -> Result<hive_store::contract::Page, hive_store::contract::ReadError> {
+            let going = self.going.lock().unwrap_or_else(PoisonError::into_inner);
+            going
+                .recv_timeout(core::time::Duration::from_secs(30))
+                .map_err(|_| {
+                    hive_store::contract::ReadError::Store(StoreError::new("nobody lets it go"))
+                })?;
+            self.reader.read(scope, after, limit)
+        }
+
+        fn get(&self, id: uuid::Uuid) -> Result<Option<hive_store::contract::Stored>, StoreError> {
+            self.reader.get(id)
+        }
+
+        fn counts(&self) -> Result<hive_store::contract::Counts, StoreError> {
+            self.reader.counts()
+        }
+
+        fn difference(
+            &self,
+            id: uuid::Uuid,
+        ) -> Result<Option<hive_store::contract::Difference>, StoreError> {
+            self.reader.difference(id)
+        }
+
+        fn run_named(
+            &self,
+            project: ProjectId,
+            name: &hive_core::name::RunName,
+        ) -> Result<Option<RunId>, StoreError> {
+            self.reader.run_named(project, name)
         }
     }
 

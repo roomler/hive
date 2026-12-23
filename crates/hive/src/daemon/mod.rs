@@ -76,6 +76,7 @@
 //! stops it on every system. `hive daemon start` starts it in the background and `stop` stops it
 //! from another command line. `install` starts it at logon.
 
+pub mod ahead;
 pub mod assets;
 pub mod background;
 #[cfg(test)]

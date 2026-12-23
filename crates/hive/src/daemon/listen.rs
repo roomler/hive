@@ -232,15 +232,17 @@
 //! is answered with what was taken. A spool that holds nothing costs a read the listing of its
 //! folders. A page of the web UI, a hook and the other paths of the daemon's own are no such read.
 //!
-//! No read of the whole log holds the lock of the hub, but the catch up of the projections after a
-//! fold that failed, which the next kept job asks for (the module doc of `hub.rs`, A fold that
-//! fails). The page of a list of the events is read on the reader apart of the hub with no lock
-//! held, on a thread that may block, with the views lent under the lock for each judgement alone
-//! ([`Served::List`]), as a stream reads. A live stream takes its place and its watch under the
-//! lock and waits for its reader outside it (`Hub::open_reader`). Nor does a resource that reads
-//! files hold that lock: its work runs once the lock is free, two calls at once at the most
-//! ([`Served::Aside`], `live.rs`, Beside the lock). Those that wait for them are bounded in their
-//! number and in their time, so that they leave the hooks their connections.
+//! No read of the whole log holds the lock of the hub but in two cases: the catch up of the
+//! projections after a fold that failed, which the next kept job asks for (the module doc of
+//! `hub.rs`, A fold that fails), and the catch up that takes an event that comes again, which
+//! builds the projections that cannot take it in its place again (`ahead.rs`). The page of a list of
+//! the events is read on the reader apart of the hub with no lock held, on a thread that may block,
+//! with the views lent under the lock for each judgement alone ([`Served::List`]), as a stream
+//! reads. A live stream takes its place and its watch under the lock and waits for its reader
+//! outside it (`Hub::open_reader`). Nor does a resource that reads files hold that lock: its work
+//! runs once the lock is free, two calls at once at the most ([`Served::Aside`], `live.rs`, Beside
+//! the lock). Those that wait for them are bounded in their number and in their time, so that they
+//! leave the hooks their connections.
 //!
 //! On the tick of the ends, a minute ([`CLOSE_EVERY`]) on the timer of the daemon after the tick
 //! before it, or sooner after a tick that folded (below), the hub closes the runs that the ingest
@@ -5623,6 +5625,210 @@ mod tests {
         }
     }
 
+    /// A reader of the log ahead of the lock of the hub that waits, at each read, until the test lets
+    /// it go: a disk that is busy.
+    struct BusyDisk {
+        reader: Arc<dyn Reader + Send + Sync>,
+        began: Mutex<mpsc::Sender<()>>,
+        go: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl Reader for BusyDisk {
+        fn store(&self) -> StoreId {
+            self.reader.store()
+        }
+
+        fn read(
+            &self,
+            scope: &hive_store::contract::Scope,
+            after: Option<&hive_store::contract::Position>,
+            limit: std::num::NonZeroUsize,
+        ) -> Result<hive_store::contract::Page, hive_store::contract::ReadError> {
+            let _ = (self.began.lock().unwrap_or_else(PoisonError::into_inner)).send(());
+            let _ = (self.go.lock().unwrap_or_else(PoisonError::into_inner)).recv_timeout(WAIT);
+            self.reader.read(scope, after, limit)
+        }
+
+        fn get(&self, id: uuid::Uuid) -> Result<Option<hive_store::contract::Stored>, StoreError> {
+            self.reader.get(id)
+        }
+
+        fn counts(&self) -> Result<hive_store::contract::Counts, StoreError> {
+            self.reader.counts()
+        }
+
+        fn difference(
+            &self,
+            id: uuid::Uuid,
+        ) -> Result<Option<hive_store::contract::Difference>, StoreError> {
+            self.reader.difference(id)
+        }
+
+        fn run_named(
+            &self,
+            project: ProjectId,
+            name: &RunName,
+        ) -> Result<Option<RunId>, StoreError> {
+            self.reader.run_named(project, name)
+        }
+    }
+
+    /// The texts of the golden log `cache` of the kit.
+    fn texts_of_cache() -> Vec<String> {
+        hive_testkit::mock_api::golden::GoldenLog::read(&hive_testkit::golden::logs().join("cache"))
+            .unwrap_or_else(|why| panic!("{why}"))
+            .texts
+    }
+
+    /// While the read of the log after a hook waits for the disk, the daemon answers a request that
+    /// needs no such read: the read runs with no lock of the hub held (`ahead.rs`). The hook, which
+    /// the token or the key of the hooks admits, is answered once the read ended, and the projections
+    /// hold it then. The log holds events before it, as nothing is read ahead for the first job of a
+    /// fresh home.
+    #[test]
+    fn a_read_of_the_log_that_waits_for_the_disk_holds_no_other_request() {
+        for by_key in [false, true] {
+            let home = TestHome::new("read-waits").expect("a home of the test");
+            let started = started(&home);
+            let (port, token) = (started.port, started.token.clone());
+            let bearer = if by_key {
+                key_of_the_hooks(&started)
+            } else {
+                token
+            };
+            let hub = Arc::clone(&started.hub);
+            let reached = || hub.lock().unwrap_or_else(PoisonError::into_inner).reached();
+            let (began, beginning) = mpsc::channel();
+            let (go, going) = mpsc::channel();
+            {
+                let mut hub = hub.lock().unwrap_or_else(PoisonError::into_inner);
+                hub.grow(texts_of_cache())
+                    .unwrap_or_else(|_| panic!("the store of the hub takes the log"));
+                let reader = hub.reader_apart();
+                hub.read_ahead_on(Box::new(BusyDisk {
+                    reader,
+                    began: Mutex::new(began),
+                    go: Mutex::new(going),
+                }));
+            }
+            let before = reached();
+            assert!(
+                before.is_some(),
+                "the projections hold the log before the hook"
+            );
+            let (stop, served) = serving(started);
+            let body = session_start("waits");
+            let hook = asking_with(port, &bearer, ("POST", "/hooks/claude-code", &body), "");
+            (beginning.recv_timeout(WAIT)).expect("the log is read ahead once the hook is kept");
+            // The first read is that of the hook, and not that of the pass of shadow mode, which
+            // follows the answer of a hook: the projections do not hold the hook, by which it is
+            // answered.
+            assert_eq!(
+                reached(),
+                before,
+                "the hook is followed while the read of the log waits (by the key: {by_key})"
+            );
+            hook.set_nonblocking(true).expect("the socket takes it");
+            let early = hook.peek(&mut [0]);
+            assert!(
+                early.is_err_and(|why| why.kind() == io::ErrorKind::WouldBlock),
+                "the hook is answered while the read of the log waits (by the key: {by_key})"
+            );
+            hook.set_nonblocking(false).expect("the socket takes it");
+            // The reader waits until the test lets it go, and this request is answered meanwhile.
+            taken(&home);
+            assert_eq!(reached(), before, "the read still waits");
+            go.send(()).expect("the reader waits");
+            drop(go);
+            let rest = rest_of(&hook);
+            assert!(
+                matches!(&rest, Ok(rest) if rest.starts_with(b"HTTP/1.1 200")),
+                "the hook is answered once the log was read: {rest:?}"
+            );
+            assert_ne!(
+                reached(),
+                before,
+                "the projections hold the hook once it is answered"
+            );
+            stop_serving(stop, &served);
+        }
+    }
+
+    /// No job of a daemon has the hub read the log under its lock: neither a hook, which the token or
+    /// the key of the hooks admits, nor a body of telemetry, an input that a part hands or the write
+    /// of a part. The hub's own reader is that of an empty store here, so a read of it would leave
+    /// the projections without the log.
+    #[test]
+    fn no_job_of_the_daemon_has_the_hub_read_the_log_itself() {
+        let on = OverHttp::started("reads-none");
+        let elsewhere = TestHome::new("reads-none-elsewhere").expect("a home of the test");
+        let empty = SqliteStore::open(
+            elsewhere.folder(),
+            draw(on.clock.as_ref(), &SeededEntropy::new(9)).expect("an id"),
+            &Roots::of_this_process(),
+            crate::cli::db::pause(),
+        )
+        .expect("the store of the other home opens")
+        .store;
+        let mut texts = texts_of_cache();
+        let last = texts.split_off(texts.len() - 1);
+        let mut before = {
+            let mut hub = on.hub.lock().unwrap_or_else(PoisonError::into_inner);
+            hub.grow(texts)
+                .unwrap_or_else(|_| panic!("the store of the hub takes the log"));
+            hub.read_itself_on(empty.reader());
+            hub.reached().expect("the projections hold the log")
+        };
+        // The projections go on from where they stood, by at least the changes that the job wrote.
+        let mut follows = |what: &str, wrote: u64| {
+            let hub = on.hub.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(hub.unfolded().is_none(), "{what}: {:?}", hub.unfolded());
+            let reached = hub.reached().map(|at| at.change().get());
+            assert!(
+                reached.is_some_and(|reached| reached >= before.change().get() + wrote),
+                "after {what} the hub read the log itself: it stands at {reached:?}, and stood at {before:?}"
+            );
+            before = hub.reached().expect("a position");
+        };
+        let through = Through(Arc::clone(&on.hub));
+        let handing = crate::daemon::served::Handing {
+            harness: "claude-code".to_owned(),
+            source: hive_core::event::Source::TranscriptImport,
+            bytes: Vec::new(),
+            resume: None,
+            adding: Box::new(|_| Ok(Vec::new())),
+        };
+        assert!(through.hand(handing).is_ok(), "the input is kept");
+        follows("an input that a part hands", 0);
+        let write = through.write(Box::new(
+            move |writing: &mut dyn crate::daemon::served::Writing| {
+                writing.writer().append(last).map(|_| ())
+            },
+        ));
+        assert!(write.is_ok(), "the write is kept");
+        follows("the write of a part", 1);
+        let answered = |stream: &TcpStream, what: &str| {
+            let rest = rest_of(stream);
+            assert!(
+                matches!(&rest, Ok(rest) if rest.starts_with(b"HTTP/1.1 200")),
+                "{what}: {rest:?}"
+            );
+        };
+        let logs = (
+            "POST",
+            "/telemetry/claude-code/v1/logs",
+            r#"{"resourceLogs":[]}"#,
+        );
+        answered(&asking_with(on.port, &on.token, logs, ""), "telemetry");
+        follows("a body of telemetry", 0);
+        answered(&on.hook(&on.token, &session_start("token"), ""), "the hook");
+        follows("a hook with the token", 1);
+        answered(&on.hook(&on.key, &session_start("key"), ""), "the hook");
+        follows("a hook with the key of the hooks", 1);
+        stop_serving(on.stop, &on.served);
+        empty.close().expect("the store of the other home closes");
+    }
+
     /// The hub of a test over the store in memory that holds the golden log `cache`.
     fn hub_of_cache() -> (Arc<Mutex<Hub<MemoryStore>>>, Token) {
         let log = hive_testkit::mock_api::golden::GoldenLog::read(
@@ -10471,6 +10677,7 @@ mod tests {
                 store,
                 fails: Arc::new(std::sync::atomic::AtomicUsize::new(fails)),
                 appends_fail: Arc::default(),
+                rows: hive_store::log::fold::MemoryFolds::default(),
             }
         });
         hub
