@@ -535,6 +535,10 @@ pub struct Bounds {
     /// comes: the queue, the ask, the commit and the wait for the sync together (`ruled.rs`, The
     /// time of an answer).
     pub ruled: Duration,
+    /// Whether no time ends the budget within which the drain hands the hooks of the spool ahead of
+    /// an end or a read, for a test whose machine may be busy.
+    #[cfg(test)]
+    pub unhurried: bool,
 }
 
 impl Bounds {
@@ -552,6 +556,8 @@ impl Bounds {
         write: Duration::from_millis(hive_api::contract::live::CUT_OFF_MS),
         spool: Duration::from_secs(10),
         ruled: Duration::from_millis(10),
+        #[cfg(test)]
+        unhurried: false,
     };
 }
 
@@ -728,6 +734,7 @@ pub fn start_given(
         diagnostics,
         read_api_file,
         Some(beside),
+        OPENS_AFTER,
     )
 }
 
@@ -740,7 +747,7 @@ fn start_read_by(
     diagnostics: Diagnostics,
     read: impl FnMut(&Path) -> io::Result<ApiFile>,
 ) -> io::Result<Started> {
-    start_from(config, clock, entropy, diagnostics, read, None)
+    start_from(config, clock, entropy, diagnostics, read, None, OPENS_AFTER)
 }
 
 /// Starts a daemon as [`start_read_by`] does: its hub takes what the files of the home define,
@@ -752,6 +759,7 @@ fn start_from(
     diagnostics: Diagnostics,
     mut read: impl FnMut(&Path) -> io::Result<ApiFile>,
     beside: Option<Given>,
+    opens_after: Duration,
 ) -> io::Result<Started> {
     make_own_folder(&config.home)?;
     let lock = HomeLock::take(&config.home).map_err(|not| second(&config.home, not))?;
@@ -868,7 +876,7 @@ fn start_from(
             bounds: front::BOUNDS,
             sends: front::SENDS,
         },
-        OPENS_AFTER,
+        opens_after,
     )?;
     // The daemon takes the person's answers where its door says that the setting steer is on, and
     // the list of rules then keeps them the person's (`crate::rules::order`).
@@ -1303,7 +1311,13 @@ pub fn serve_within(
     });
     let before: Before = Some({
         let drain = Arc::clone(&drain);
-        Arc::new(move |end: &End, within: &mut Deadline| drain.ahead(end, within))
+        Arc::new(move |end: &End, within: &mut Deadline| {
+            #[cfg(test)]
+            if bounds.unhurried {
+                *within = super::sources::Hand::default().deadline();
+            }
+            drain.ahead(end, within)
+        })
     });
     // The ticks of the drain: one waits at most, and the stop sends one more to end the thread.
     let (tick, ticks) = mpsc::sync_channel::<()>(1);
@@ -4684,6 +4698,7 @@ mod tests {
     use crate::daemon::keep::testing::Holding;
     use crate::daemon::live::Feed;
     use crate::daemon::served::{Flight, Flying as HubJob};
+    use crate::daemon::sources::Hand;
     use crate::daemon::stamp::{SEED_BYTES, Stamp};
     use crate::daemon::telemetry::{NotReceived, Received, Receiver, Signal};
 
@@ -7185,7 +7200,7 @@ mod tests {
             HeaderValue::from_str(tested).expect("a version"),
         );
         let (hub, proof) = (Arc::clone(&started.hub), started.proof.clone());
-        let before = before_of(&drain);
+        let before = before_of(&drain, &Hand::default());
         let (status, body) = runtime.block_on(async move {
             let response = answer(&hub, &proof, &Stop::default(), &before, ruling(), end).await;
             let status = response.status();
@@ -7375,7 +7390,7 @@ mod tests {
             }
         }
         // An end, with one hook of its session handed ahead of it, synced and then failed.
-        let before = before_of(&drain);
+        let before = before_of(&drain, &Hand::default());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -7585,6 +7600,7 @@ mod tests {
             started,
             Bounds {
                 spool: NEVER,
+                unhurried: true,
                 ..Bounds::DAEMON
             },
         );
@@ -8275,10 +8291,12 @@ mod tests {
         })
     }
 
-    /// The handing ahead of an end through `drain`, as `serve_within` gives it to the handler.
-    fn before_of(drain: &Arc<Drain>) -> Before {
-        let drain = Arc::clone(drain);
+    /// The handing ahead of an end through `drain`, as `serve_within` gives it to the handler, but
+    /// for the budget of the end: it ends with `budget`, and no time ends it.
+    fn before_of(drain: &Arc<Drain>, budget: &Hand) -> Before {
+        let (drain, budget) = (Arc::clone(drain), budget.clone());
         Some(Arc::new(move |end: &End, within: &mut Deadline| {
+            *within = budget.deadline();
             drain.ahead(end, within)
         }))
     }
@@ -8391,7 +8409,8 @@ mod tests {
         let drain = drain_of(&home, &started);
         // A pass that left them learns their session, as one does after a keeper that is busy.
         drain.learn();
-        let before = before_of(&drain);
+        let budget = Hand::default();
+        let before = before_of(&drain, &budget);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -8406,11 +8425,38 @@ mod tests {
             0,
             "the end of another session handed none of the hooks of the spooled session"
         );
-        let end = hook_of(&started, &stamp_at(n + 1), session_end("spooled"));
-        let status = answering(&runtime, &started, &before, end)
+        // A hook of its own holds the writer first: the writer takes every job that waits into its
+        // group before it runs the first, so without it no count of the hooks handed would be sure.
+        let first = answering(
+            &runtime,
+            &started,
+            &None,
+            hook_of(
+                &started,
+                &stamp_at(n + 3),
+                of_worker_named("SubagentStart", "spooled", "w0"),
+            ),
+        );
+        beginning
             .recv_timeout(WAIT)
-            .expect("the end of the spooled session is answered within its budget");
+            .expect("the hook of its own holds the writer");
+        let end = hook_of(&started, &stamp_at(n + 1), session_end("spooled"));
+        let answers = answering(&runtime, &started, &before, end);
+        assert!(
+            comes(|| in_flight(&drain) == queue.get()),
+            "the hooks of the spooled session fill the queue"
+        );
+        budget.pass();
+        let status = answers
+            .recv_timeout(WAIT)
+            .expect("the end of the spooled session is answered once its budget ran out");
         drop(release);
+        assert_eq!(
+            first
+                .recv_timeout(WAIT)
+                .expect("the hook of its own is answered"),
+            StatusCode::OK
+        );
         assert!(
             comes(|| in_flight(&drain) == 0),
             "the hooks handed ahead of the end are settled once the writer goes on"
@@ -8435,7 +8481,7 @@ mod tests {
             .iter()
             .filter(|kind| *kind == "agent.started worker")
             .count();
-        assert_eq!(started_workers, n as usize - 1, "every worker started once");
+        assert_eq!(started_workers, n as usize, "every worker started once");
         assert!(
             kinds
                 .iter()
@@ -8466,7 +8512,7 @@ mod tests {
             spooled_at(&home, &stamp_at(i), &input);
         }
         let drain = drain_of(&home, &started);
-        let before = before_of(&drain);
+        let before = before_of(&drain, &Hand::default());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -8552,6 +8598,7 @@ mod tests {
         let before: Before = Some({
             let drain = Arc::clone(&drain);
             Arc::new(move |end: &End, within: &mut Deadline| {
+                *within = Hand::default().deadline();
                 let ahead = drain.ahead(end, within);
                 let _ = handed
                     .lock()
@@ -8622,9 +8669,14 @@ mod tests {
             .build()
             .expect("a runtime of the test");
         let end = hook_of(&started, &stamp_at(2), session_end("s"));
-        let status = answering(&runtime, &started, &before_of(&drain), end)
-            .recv_timeout(WAIT)
-            .expect("the end is answered");
+        let status = answering(
+            &runtime,
+            &started,
+            &before_of(&drain, &Hand::default()),
+            end,
+        )
+        .recv_timeout(WAIT)
+        .expect("the end is answered");
         assert_eq!(
             status,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -8683,6 +8735,8 @@ mod tests {
         let before: Before = Some(Arc::new(move |end: &End, within: &mut Deadline| {
             if late {
                 tokio::runtime::Handle::current().block_on(&mut *within);
+            } else {
+                *within = Hand::default().deadline();
             }
             let from = spool::testing::reads();
             let ahead = drain.ahead(end, within);
@@ -8726,7 +8780,7 @@ mod tests {
             );
         }
         let drain = drain_of(&home, &started);
-        let before = before_of(&drain);
+        let before = before_of(&drain, &Hand::default());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -8910,11 +8964,14 @@ mod tests {
 
     /// The handing ahead of an end through `drain`, as [`before_of`] gives it, whose thread
     /// refuses the next `reads` reads of the spool as the system refuses the read of a file that
-    /// another program holds.
-    fn refusing(drain: &Arc<Drain>, reads: u32) -> Before {
+    /// another program holds. The budget of the end ends once one read more than `most` was asked
+    /// for, and at no time.
+    fn refusing(drain: &Arc<Drain>, reads: u32, most: u64) -> Before {
         let drain = Arc::clone(drain);
         Some(Arc::new(move |end: &End, within: &mut Deadline| {
             spool::testing::refuse_reads(reads, io::ErrorKind::WouldBlock);
+            let from = spool::testing::reads();
+            *within = Deadline::once(move || spool::testing::reads().saturating_sub(from) > most);
             let ahead = drain.ahead(end, within);
             spool::testing::refuse_reads(0, io::ErrorKind::WouldBlock);
             ahead
@@ -8941,7 +8998,7 @@ mod tests {
             &of_worker_named("SubagentStart", "s", "w1"),
         );
         let end = hook_of(&started, &stamp_at(2), turn_end("s"));
-        let status = answering(&runtime, &started, &refusing(&drain, 2), end)
+        let status = answering(&runtime, &started, &refusing(&drain, 2, u64::MAX), end)
             .recv_timeout(WAIT)
             .expect("the end is answered");
         assert_eq!(status, StatusCode::OK);
@@ -8950,7 +9007,7 @@ mod tests {
             "the hook read at the third read was handed ahead of the end, taken, and its file went"
         );
         assert_eq!(workers_started(&started), 1, "the hook handed is kept");
-        // A hook that does not read within the budget of the end: 200 ms of it are left.
+        // A hook that does not read within the budget of the end, which three reads use up.
         let back = Duration::from_millis(1300);
         spooled_at(
             &home,
@@ -8958,7 +9015,7 @@ mod tests {
             &of_worker_named("SubagentStart", "s", "w2"),
         );
         let end = hook_of(&started, &stamp_back(4, back), session_end("s"));
-        let status = answering(&runtime, &started, &refusing(&drain, u32::MAX), end)
+        let status = answering(&runtime, &started, &refusing(&drain, u32::MAX, 2), end)
             .recv_timeout(WAIT)
             .expect("the end is answered");
         assert_eq!(
@@ -9001,9 +9058,16 @@ mod tests {
         let drain = drain_of(&home, &started);
         let (handed, handings) = mpsc::channel::<()>();
         let handed = Mutex::new(handed);
+        // The budget of the end of the session `t` that comes first. No time ends that of any other.
+        let budget = Hand::default();
+        let late_stamp = stamp_back(5, Duration::from_millis(1300));
         let before: Before = Some({
-            let drain = Arc::clone(&drain);
+            let (drain, budget) = (Arc::clone(&drain), budget.clone());
             Arc::new(move |end: &End, within: &mut Deadline| {
+                *within = match end.stamp == late_stamp {
+                    true => budget.deadline(),
+                    false => Hand::default().deadline(),
+                };
                 let ahead = drain.ahead(end, within);
                 let _ = handed
                     .lock()
@@ -9058,8 +9122,8 @@ mod tests {
             Some(1),
             "the hook whose job was lost stays for a pass"
         );
-        // A hook of the session that another hands, whose outcome the test holds: an end with 200
-        // ms of its budget left is answered `503`, and one after the hook settled is answered.
+        // A hook of the session that another hands, whose outcome the test holds: an end whose
+        // budget ran out is answered `503`, and one after the hook settled is answered.
         let back = Duration::from_millis(1300);
         spooled_at(
             &home,
@@ -9081,9 +9145,10 @@ mod tests {
             &runtime,
             &started,
             &before,
-            hook_of(&started, &stamp_back(5, back), session_end("t")),
+            hook_of(&started, &late_stamp, session_end("t")),
         );
         handings.recv_timeout(WAIT).expect("the late end handed");
+        budget.pass();
         assert_eq!(
             late.recv_timeout(WAIT).expect("the late end is answered"),
             StatusCode::SERVICE_UNAVAILABLE,
@@ -9149,9 +9214,14 @@ mod tests {
             .build()
             .expect("a runtime of the test");
         let end = hook_of(&started, &stamp_at(4), turn_end("s"));
-        let status = answering(&runtime, &started, &before_of(&drain), end)
-            .recv_timeout(WAIT)
-            .expect("the end is answered");
+        let status = answering(
+            &runtime,
+            &started,
+            &before_of(&drain, &Hand::default()),
+            end,
+        )
+        .recv_timeout(WAIT)
+        .expect("the end is answered");
         assert_eq!(status, StatusCode::OK);
         assert!(
             comes(|| in_flight(&drain) == 0
@@ -9456,6 +9526,8 @@ mod tests {
         let before: Before = Some(Arc::new(move |end: &End, within: &mut Deadline| {
             spool::testing::refuse_reads(u32::MAX, io::ErrorKind::WouldBlock);
             let from = spool::testing::reads();
+            // One read uses up the budget of the end, and no time does.
+            *within = Deadline::once(move || spool::testing::reads() > from);
             let ahead = drain.ahead(end, within);
             let _ = read
                 .lock()
@@ -9515,8 +9587,6 @@ mod tests {
                 drain.run(&ticks);
             })
         };
-        // 500 ms of the budget of each end before the mark, a `SessionEnd`, are left: time enough
-        // for its first read on a busy machine.
         let back = Duration::from_millis(1000);
         for pass in 1..MISSES {
             assert!(
@@ -9529,7 +9599,7 @@ mod tests {
                 session_end(&format!("before-{pass}")),
             );
             assert!(
-                status == StatusCode::SERVICE_UNAVAILABLE && read >= 1,
+                status == StatusCode::SERVICE_UNAVAILABLE && read == 1,
                 "before the mark, after pass {pass}, an end of another session tries the read of the file for its budget and is answered 503: {status} after {read} reads"
             );
             tick.send(()).expect("the drain waits for its tick");
@@ -9626,7 +9696,7 @@ mod tests {
         let status = answering(
             &runtime,
             &started,
-            &before_of(&drain),
+            &before_of(&drain, &Hand::default()),
             hook_of(&started, &stamp_at(2), session_end("s")),
         )
         .recv_timeout(WAIT);
@@ -9821,10 +9891,9 @@ mod tests {
         let started = started_reading_queued(
             &home,
             Arc::new(held),
-            NonZeroUsize::new(1).expect("a queue"),
+            NonZeroUsize::new(2).expect("a queue"),
         );
-        // 2 s of the budget of the end, a `Stop`, are left.
-        let back = Duration::from_secs(3);
+        let (back, budget) = (Duration::from_secs(3), Hand::default());
         for i in 1..=3 {
             let worker = format!("w{i}");
             spooled_at(
@@ -9838,21 +9907,40 @@ mod tests {
             .enable_all()
             .build()
             .expect("a runtime of the test");
-        let end = hook_of(&started, &stamp_back(4, back), turn_end("s"));
-        let answers = answering(&runtime, &started, &before_of(&drain), end);
+        // A hook of its own holds the writer first: the writer takes every job that waits into its
+        // group before it runs the first, so without it no count of the hooks handed would be sure.
+        let first = answering(
+            &runtime,
+            &started,
+            &None,
+            hook_of(
+                &started,
+                &stamp_at(5),
+                of_worker_named("SubagentStart", "t", "w0"),
+            ),
+        );
         beginning
             .recv_timeout(WAIT)
-            .expect("the first hook handed holds the writer");
+            .expect("the hook of its own holds the writer");
+        let end = hook_of(&started, &stamp_back(4, back), turn_end("s"));
+        let answers = answering(&runtime, &started, &before_of(&drain, &budget), end);
         assert!(
             comes(|| in_flight(&drain) == 2),
-            "the second hook is queued, and the third waits for room"
+            "two hooks are queued, and the third waits for room"
         );
+        budget.pass();
         assert_eq!(
             answers.recv_timeout(WAIT).expect("the end is answered"),
             StatusCode::SERVICE_UNAVAILABLE,
             "the budget of the end ran out while the third hook waited for room, which cut the handing"
         );
         drop(release);
+        assert_eq!(
+            first
+                .recv_timeout(WAIT)
+                .expect("the hook of its own is answered"),
+            StatusCode::OK
+        );
         let settled = comes(|| {
             in_flight(&drain) == 0
                 && spool::waiting(home.folder()).is_ok_and(|hooks| hooks.len() == 1)
@@ -9872,8 +9960,8 @@ mod tests {
         let jobs = 1 + beginning.try_iter().count();
         drop(runtime);
         closed(started.running).expect("the store of the test closes");
-        assert_eq!(workers, 3, "each hook is kept");
-        assert_eq!(jobs, 3, "each hook is one job, taken once");
+        assert_eq!(workers, 4, "each hook is kept");
+        assert_eq!(jobs, 4, "each hook is one job, taken once");
     }
 
     /// A connection to the daemon of a test, its reads held to [`WAIT`], a socket timeout.
@@ -10381,7 +10469,9 @@ mod tests {
             seen: Mutex::default(),
         });
         let mut at_api_json = None;
-        let started = start_read_by(
+        // A start that takes long opens its front, which writes the `api.json` beside the word
+        // (`front.rs`). No time opens it here, however busy the machine is.
+        let started = start_from(
             &Config {
                 home: home.folder().to_owned(),
                 until_stdin_ends: false,
@@ -10395,6 +10485,8 @@ mod tests {
                 at_api_json = Some(crate::daemon::starting::word(folder));
                 read_api_file(folder)
             },
+            None,
+            NEVER,
         )
         .unwrap_or_else(|why| panic!("the daemon of the test does not start: {why}"));
         let seen = clock
@@ -10518,6 +10610,7 @@ mod tests {
                 write: NEVER,
                 spool: NEVER,
                 ruled: NEVER,
+                unhurried: false,
             },
         );
         let mut stream = connected(port);
@@ -11226,6 +11319,7 @@ mod tests {
                 write: NEVER,
                 spool: NEVER,
                 ruled: NEVER,
+                unhurried: false,
             },
         );
         let host = format!("Host: 127.0.0.1:{port}\r\n");
