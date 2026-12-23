@@ -277,9 +277,9 @@ pub const ACT_MOST: u64 = 600_000;
 /// up to [`AGAIN_FIRST`].
 const LOOK_FIRST: u64 = 20;
 
-/// How often the part looks at what is kept of a limit that does not read, as while another program
-/// holds the file, before it goes on without it. A session of which that happened is looked at once
-/// for each line after it.
+/// How often the follower of a stream looks at what is kept of a limit that does not read, as while
+/// another program holds the file, before it goes on without it. A session of which that happened is
+/// looked at once for each line after it, until a look reads again.
 const LOOKS_MOST: u32 = 5;
 
 /// The first pause, in milliseconds by the daemon's clock, between two of these looks. Each pause
@@ -398,7 +398,10 @@ pub trait Intake: Send + Sync {
 pub struct Given {
     /// The program that runs a keeper.
     pub keeper: Keeper,
-    /// The declaration of the adapter of Claude Code.
+    /// The declaration of the adapter of Claude Code, with what a launched session takes among its
+    /// capabilities ([`hive_claude::steer::capabilities`]), which the declaration of the adapter
+    /// that only observes does not name: the control refuses each steer that it does not find here,
+    /// after its command was recorded.
     pub declaration: Declaration,
     /// The context in which the lines of the sessions are observed.
     pub observing: Arc<dyn Observing>,
@@ -428,9 +431,20 @@ pub(super) struct Shared {
     /// The line of a limit that each thread gives to its sink now, which keeps its place once the
     /// intake took it.
     places: Mutex<HashMap<ThreadId, Place>>,
-    /// The sessions of which what is kept of their limits did not read at any of its looks
-    /// ([`LOOKS_MOST`]).
-    unread: Mutex<BTreeSet<SessionId>>,
+    /// The sessions of which what is kept of their limits did not read at the last look.
+    unread: Mutex<BTreeMap<SessionId, Unread>>,
+    /// The threads of the part that read a stream themselves now ([`reattached`]), each with why
+    /// its reading gives nothing more, where a look did not read.
+    readings: Mutex<HashMap<ThreadId, Option<String>>>,
+}
+
+/// What came of the looks at what is kept of the limits of a session, where it does not read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Unread {
+    /// A thread of the part looked once, and reads the stream again later.
+    Once,
+    /// Each look failed, and the lines go on without it.
+    GivenUp,
 }
 
 /// The part while it runs.
@@ -504,9 +518,10 @@ pub struct Answers {
     shared: Arc<Shared>,
 }
 
-/// The versions of the harness with which the sessions of the part were launched: a handle for
-/// another part of the daemon, as [`Answers`] is. By it a hook that states a version is told from
-/// one that only says so.
+/// The versions of the harness with which the sessions of the part were launched, and the trees in
+/// which they stand: a handle for another part of the daemon, as [`Answers`] is. By it a hook that
+/// states a version is told from one that only says so, and its events carry the run and the agent
+/// of the launch, as those of the stream do.
 #[derive(Clone)]
 pub struct Versions {
     shared: Arc<Shared>,
@@ -523,6 +538,17 @@ impl Versions {
         let (holding, ..) = named(&self.shared, session)?;
         let held: Held = serde_json::from_str(&holding.kept.reach).ok()?;
         HarnessVersion::from_reported(&held.version).ok()
+    }
+
+    /// The run, the agent and the session of the session that the harness `harness` names
+    /// `session`, for as long as [`Versions::of`] gives its version.
+    pub fn tree(&self, harness: &str, session: &str) -> Option<Tree> {
+        if harness != self.shared.given.declaration.harness.as_str() {
+            return None;
+        }
+        let (holding, ..) = named(&self.shared, session)?;
+        let kept = &holding.kept;
+        Some(Tree::new(kept.run, kept.agent, kept.session))
     }
 }
 
@@ -713,6 +739,7 @@ impl Launched {
                 limits: Mutex::default(),
                 places: Mutex::default(),
                 unread: Mutex::default(),
+                readings: Mutex::default(),
             }),
         }
     }
@@ -863,6 +890,18 @@ impl SessionSink {
 }
 
 impl SessionSink {
+    /// Leaves the rest of a reading that this thread does itself, for `why`, so that the stream is
+    /// read again later. It is marked before the reading ends, so that no thread takes the stream
+    /// for given.
+    fn cut(&self, why: String) {
+        self.shared
+            .short
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(self.session);
+        *self.short.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
+    }
+
     /// Keeps that the limit of the line at `place` was taken. Where that cannot be kept, the
     /// reading is given again at the next start, with the time at which it came.
     fn took(&self, place: &Place) {
@@ -902,6 +941,9 @@ impl Sink for SessionSink {
         {
             return;
         }
+        if asker && let Some(why) = cut_here(&self.shared) {
+            return self.cut(why);
+        }
         let (_awake, pauses) = mpsc::channel();
         let mut again = Again::default();
         let mut said = false;
@@ -918,15 +960,7 @@ impl Sink for SessionSink {
                 return;
             };
             if asker {
-                // Marked before the reading ends, so that no thread takes the stream for given.
-                self.shared
-                    .short
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(self.session);
-                *self.short.lock().unwrap_or_else(PoisonError::into_inner) =
-                    Some(error.to_string());
-                return;
+                return self.cut(error.to_string());
             }
             if !said {
                 self.diagnostics.say(format!(
@@ -944,6 +978,44 @@ impl Sink for SessionSink {
     }
 }
 
+/// Has `control` take up the session of `reach` again into `sink`, on a thread of the part. Where the
+/// session has no keeper, this thread reads the stream itself, and is known for that meanwhile
+/// ([`Answering::looked`]).
+///
+/// # Errors
+///
+/// Those of [`Control::reattach`].
+fn reattached(
+    shared: &Shared,
+    control: &ClaudeControl,
+    reach: &Reach,
+    sink: &Arc<SessionSink>,
+) -> Result<(), ControlError> {
+    let here = std::thread::current().id();
+    let readings = || {
+        shared
+            .readings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    };
+    readings().insert(here, None);
+    let attached = control.reattach(reach, Arc::clone(sink) as Arc<dyn Sink>);
+    readings().remove(&here);
+    attached
+}
+
+/// Why the reading that this thread of the part does itself gives nothing more, where a look at what
+/// is kept of a limit did not read in it.
+fn cut_here(shared: &Shared) -> Option<String> {
+    shared
+        .readings
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&std::thread::current().id())
+        .cloned()
+        .flatten()
+}
+
 /// The context of observation that the part hands the control: the daemon's, in which the part
 /// itself answers the tree of each session that it holds, by the harness's id from which Hive's id
 /// of the session derives. So the events of a launched session's stream carry the run and the
@@ -955,9 +1027,12 @@ struct Answering {
 
 impl Answering {
     /// What `look` says of a line from what is kept of the limits of the session `session`. Where
-    /// a file does not read, it looks again after a pause, on the thread of the stream, so that no
-    /// limit loses its time because of a moment, at most [`LOOKS_MOST`] times, and then goes on with
-    /// what `look` gives beside the error. Nothing more is given once the part shuts.
+    /// a file does not read, it looks again after a pause, so that no limit loses its time because of
+    /// a moment, and then goes on with what `look` gives beside the error. The follower of a stream
+    /// looks at most [`LOOKS_MOST`] times, on its own thread. A thread of the part that reads a
+    /// stream itself does not wait, since other sessions wait for it: it looks once and leaves the
+    /// rest of the reading, and goes on without the file where the next reading finds it no better.
+    /// Nothing more is given once the part shuts.
     fn looked(
         &self,
         session: SessionId,
@@ -965,19 +1040,31 @@ impl Answering {
         open: &AtomicBool,
         look: impl Fn() -> Result<Came, (io::Error, Came)>,
     ) -> Came {
+        if cut_here(&self.shared).is_some() {
+            return Came::Given;
+        }
+        let here = std::thread::current().id();
+        let readings = || {
+            self.shared
+                .readings
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        let of_the_part = readings().contains_key(&here);
         let unread = || {
             self.shared
                 .unread
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
         };
+        let before = unread().get(&session).copied();
         let say = |error: &io::Error, then: &str| {
             diagnostics.say(format!(
                 "launched: what is kept of a limit in the stream of the session {session} does not read: {error}; {then}"
             ));
         };
         let (_awake, pauses) = mpsc::channel();
-        let looks = if unread().contains(&session) {
+        let looks = if of_the_part || before == Some(Unread::GivenUp) {
             1
         } else {
             LOOKS_MOST
@@ -986,12 +1073,22 @@ impl Answering {
         for left in (0..looks).rev() {
             match look() {
                 Ok(came) => {
-                    unread().remove(&session);
+                    // A line that was given before is known by its place, and tells nothing of the
+                    // file that did not read.
+                    if came != Came::Given {
+                        unread().remove(&session);
+                    }
                     return came;
+                }
+                Err((error, _)) if of_the_part && before.is_none() => {
+                    say(&error, "it is looked at again");
+                    unread().insert(session, Unread::Once);
+                    readings().insert(here, Some(error.to_string()));
+                    return Came::Given;
                 }
                 Err((error, instead)) if left == 0 => {
                     say(&error, "the line is read without it");
-                    unread().insert(session);
+                    unread().insert(session, Unread::GivenUp);
                     return instead;
                 }
                 Err((error, _)) => {
@@ -2799,9 +2896,7 @@ impl Worker {
                         &self.clock,
                         &self.diagnostics,
                     );
-                    let read = self
-                        .control
-                        .reattach(&reach, Arc::clone(&sink) as Arc<dyn Sink>);
+                    let read = reattached(&self.shared, &self.control, &reach, &sink);
                     match read {
                         Err(ControlError::Gone) => {
                             if let Err(why) = sink.whole() {
@@ -3019,9 +3114,7 @@ impl Attacher {
             &self.diagnostics,
         );
         let reach = Reach::new(holding.kept.reach.clone());
-        let mut attached = self
-            .control
-            .reattach(&reach, Arc::clone(&sink) as Arc<dyn Sink>);
+        let mut attached = reattached(&self.shared, &self.control, &reach, &sink);
         if matches!(attached, Err(ControlError::Harness(_))) && not_the_keeper(&holding.folder) {
             // The reach is a keeper's that is gone: without it the spawn gives the stream's lines
             // from its file and says that the keeper no longer runs.
@@ -3029,9 +3122,7 @@ impl Attacher {
                 "launched: the process that holds the id of the keeper of the session {session} was created at another time than the keeper recorded of itself, so it is not the keeper; the session is taken up as one whose keeper no longer runs"
             ));
             let _ = fs::remove_file(holding.folder.join(REACH));
-            attached = self
-                .control
-                .reattach(&reach, Arc::clone(&sink) as Arc<dyn Sink>);
+            attached = reattached(&self.shared, &self.control, &reach, &sink);
         }
         match attached {
             Ok(()) => {
@@ -3173,6 +3264,73 @@ mod tests {
         let mut value: serde_json::Value = serde_json::from_str(&text).expect("JSON");
         value["more"] = serde_json::json!(1);
         assert!(serde_json::from_value::<Kept>(value).is_err());
+    }
+
+    /// A part that is given nothing.
+    struct Nothing;
+
+    impl Observing for Nothing {
+        fn with(&self, _: &mut dyn FnMut(&Cx<'_>)) {}
+    }
+
+    impl Intake for Nothing {
+        fn take(&self, _: SessionId, _: Observed) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A clock that moves on by a second at each look, so that no pause by it is long.
+    struct Hurries(std::sync::atomic::AtomicI64);
+
+    impl Clock for Hurries {
+        fn now(&self) -> Timestamp {
+            let at = self.0.fetch_add(1_000, Ordering::SeqCst);
+            Timestamp::from_unix_millis(at).expect("a time")
+        }
+    }
+
+    /// What is kept of the limits of a session is looked at five times where it does not read, and
+    /// once for each line after that. A line that was given before does not begin that again. Once
+    /// a look reads, the next one that does not is worth five looks again.
+    #[test]
+    fn a_session_whose_times_do_not_read_is_waited_for_once_until_they_read_again() {
+        let launched = Launched::new(Given {
+            keeper: Keeper::this_program().expect("the program of the test"),
+            declaration: hive_claude::adapter::declaration(),
+            observing: Arc::new(Nothing),
+            intake: Arc::new(Nothing),
+            entropy: Arc::new(hive_core::clock::SeededEntropy::new(1)),
+            seams: LaunchSeams::default(),
+        });
+        let answering = Answering {
+            shared: Arc::clone(&launched.shared),
+            clock: Arc::new(Hurries(1_790_000_000_000.into())),
+        };
+        let at = Timestamp::from_unix_millis(1_790_000_000_000).expect("a time");
+        let session = SessionId::new(at, [1; hive_core::id::RANDOM_BYTES]);
+        let (diagnostics, _said) = Diagnostics::new();
+        let looks = |reads: Option<Came>| {
+            let count = std::cell::Cell::new(0);
+            let came = answering.looked(session, &diagnostics, &AtomicBool::new(true), || {
+                count.set(count.get() + 1);
+                reads.ok_or_else(|| (io::Error::other("held"), Came::Unknown))
+            });
+            (count.get(), came)
+        };
+        assert_eq!(looks(None), (LOOKS_MOST, Came::Unknown));
+        assert_eq!(looks(None), (1, Came::Unknown), "it waits for each line");
+        assert_eq!(looks(Some(Came::Given)), (1, Came::Given));
+        assert_eq!(
+            looks(None),
+            (1, Came::Unknown),
+            "each reading of the stream waits again"
+        );
+        assert_eq!(looks(Some(Came::At(at))), (1, Came::At(at)));
+        assert_eq!(
+            looks(None),
+            (LOOKS_MOST, Came::Unknown),
+            "a session whose times read again loses the next to a moment"
+        );
     }
 
     /// Waits within the wait of the test kit until `until` holds, and says whether it did.

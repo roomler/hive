@@ -26,6 +26,10 @@ use serde_json::{Map, Value, json};
 /// stream says what it does, it takes the id that Hive gives it, and it takes from outside a
 /// follow-up prompt, an interrupt, and the answer to a permission and to a question. That a turn
 /// takes a steer in its middle is not declared until a live run shows it.
+///
+/// No live run has shown yet that the harness takes the id, the interrupt or the answer to a
+/// question: they are declared since its documentation or its own program states their form, and the
+/// fake harness of the test kit takes them so.
 pub fn capabilities() -> BTreeMap<Capability, BTreeSet<AdapterLevel>> {
     [
         Capability::EventStream,

@@ -19,8 +19,8 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use super::{
-    ANOTHER_SESSION, NO_CALL, NO_TYPE, NOT_A_LINE, NOT_OPEN, Waiting, Waits, init_version, limits,
-    observe, waits,
+    ANOTHER_SESSION, NO_CALL, NO_SESSION, NO_TYPE, NOT_A_LINE, NOT_OPEN, Waiting, Waits,
+    init_version, limits, observe, observe_named, waits,
 };
 use crate::adapter::{declaration, harness};
 
@@ -160,6 +160,36 @@ fn observed_as(
     });
     let input = Input::new(&Source::LaunchStream, line).with_stated(stated.as_ref());
     observe(declaration, input, &external(SESSION), &cx)
+}
+
+/// A line that the adapter is handed with no launch is of the session that it names. One that names
+/// none is skipped and says so, with the token of its version, and gives no event.
+#[test]
+fn a_line_read_with_no_launch_is_of_the_session_that_it_names() {
+    let known = Launched::holding(vec![]);
+    let clock = SimulatedClock::new(start());
+    let entropy = SeededEntropy::new(7);
+    let cx = Cx::new(node(), &clock, &entropy, &known);
+    let stated = hive_adapter::HarnessVersion::from_reported(TESTED).expect("a version");
+    let named = |line: &Value| {
+        let line = bytes(line);
+        let input = Input::new(&Source::LaunchStream, &line).with_stated(Some(&stated));
+        observe_named(&declaration(), input, &cx)
+    };
+    let mut line = init(TESTED);
+    assert_eq!(named(&line).skipped, []);
+    assert_eq!(named(&line).seen.len(), 1);
+    line.as_object_mut()
+        .expect("an object")
+        .remove("session_id");
+    let observed = named(&line);
+    assert_eq!(observed.skipped, [NO_SESSION]);
+    assert_eq!(observed.events, []);
+    assert!(observed.seen.is_empty());
+    assert!(
+        observed.tested.is_some(),
+        "the token of the version is lost"
+    );
 }
 
 fn observed(line: &Value, known: &dyn Known) -> Observed {
@@ -541,6 +571,10 @@ fn the_lines_that_the_hooks_say_give_no_event_and_are_named_as_not_read() {
         (
             json!({ "type": "control_response", "response": { "subtype": "success" } }),
             "control_response",
+        ),
+        (
+            json!({ "type": "control_response", "response": { "subtype": "error", "request_id": "r2", "error": "no turn" } }),
+            "control_response/error",
         ),
         (
             json!({ "type": "system", "subtype": "compact_boundary", "session_id": SESSION }),

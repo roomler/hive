@@ -438,7 +438,8 @@ pub fn observe(
 }
 
 /// The skip of a line that the reader takes nothing of: its type, with the subtype of a line of the
-/// system or of a request, as `system/compact_boundary`.
+/// system or of a request, as `system/compact_boundary`. An answer to a request of Hive that refuses
+/// it, as an interrupt, is `control_response/error`.
 fn passed(bytes: &[u8]) -> Skipped {
     /// What names a line.
     #[derive(Deserialize)]
@@ -446,8 +447,9 @@ fn passed(bytes: &[u8]) -> Skipped {
         r#type: String,
         subtype: Option<String>,
         request: Option<Asks>,
+        response: Option<Asks>,
     }
-    /// What names a request.
+    /// What names a request, or an answer to one.
     #[derive(Deserialize)]
     struct Asks {
         subtype: Option<String>,
@@ -457,7 +459,11 @@ fn passed(bytes: &[u8]) -> Skipped {
         .and_then(|line| {
             let subtype = line
                 .subtype
-                .or_else(|| line.request.and_then(|request| request.subtype));
+                .or_else(|| line.request.and_then(|request| request.subtype))
+                .or_else(|| {
+                    let answered = line.response.and_then(|response| response.subtype);
+                    answered.filter(|subtype| subtype != "success")
+                });
             let name = subtype.map_or_else(
                 || line.r#type.clone(),
                 |subtype| format!("{}/{subtype}", line.r#type),
