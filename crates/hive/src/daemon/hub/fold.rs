@@ -99,7 +99,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use hive_api::server::read::World;
-use hive_api::server::rows::{FORMAT, Making, Named, SESSIONS, of_group};
+use hive_api::server::rows::{FORMAT, Making, Named, SESSIONS, of_group, read_costs};
 use hive_core::clock::Clock;
 use hive_core::event::Event;
 use hive_core::id::{AgentId, NodeId, RunId, SessionId};
@@ -194,6 +194,8 @@ pub(super) struct Fold<S> {
     pub(super) rows_of: RowsOf<S>,
     /// The rows of the store with those that wait for the writer.
     pub(super) joined: Arc<Joined>,
+    /// The rows of the store on a connection of their own ([`Hub::costs_apart`]).
+    apart: Option<Arc<dyn FoldedRead + Send + Sync>>,
     /// Whether the last step left groups that ended past the hold to the next step.
     pub(super) more: bool,
     /// The groups whose rows failed in a step of this round of steps, which its later steps leave
@@ -251,6 +253,7 @@ impl<S> Fold<S> {
                 held: Mutex::default(),
                 known: Mutex::default(),
             }),
+            apart: None,
             more: false,
             failed: BTreeSet::new(),
             search: Arc::default(),
@@ -258,6 +261,20 @@ impl<S> Fold<S> {
             log,
             ticks: Ticks::default(),
         }
+    }
+}
+
+/// The rows of the store on a connection of their own, for the page of the costs ([`Hub::costs_apart`]).
+pub struct CostsApart {
+    rows: Arc<dyn FoldedRead + Send + Sync>,
+    mark: Mark,
+}
+
+impl CostsApart {
+    /// Reads what the call reads for the query `query`, and keeps none of it ([`read_costs`]). A read
+    /// that fails ends it: the call that comes says why.
+    pub fn read(&self, query: &str) {
+        let _ = read_costs(self.rows.as_ref(), &self.mark, query);
     }
 }
 
@@ -1074,7 +1091,10 @@ where
     /// that ended past the hold (the module doc of `fold.rs`).
     pub fn folding(parts: Parts<S>, given: Given) -> Self {
         let read = Box::new(parts.store.reader());
-        Self::folding_by(parts, given, rows_of::<S>, read)
+        let apart = Arc::new(parts.store.reader());
+        let mut hub = Self::folding_by(parts, given, rows_of::<S>, read);
+        hub.read_rows_apart_on(apart);
+        hub
     }
 }
 
@@ -1082,6 +1102,33 @@ impl<S: Store + 'static> Hub<S>
 where
     S::Reader: Reader + Send + Sync,
 {
+    /// Reads the rows of the folded groups apart on `rows` from now on ([`Hub::costs_apart`]).
+    pub(crate) fn read_rows_apart_on(&mut self, rows: Arc<dyn FoldedRead + Send + Sync>) {
+        if let Some(fold) = &mut self.fold {
+            fold.apart = Some(rows);
+        }
+    }
+
+    /// The rows that are read apart: a test holds the reads of them so.
+    #[cfg(test)]
+    pub(crate) fn costs_rows(&self) -> Option<Arc<dyn FoldedRead + Send + Sync>> {
+        self.fold.as_ref()?.apart.clone()
+    }
+
+    /// The rows of the folded groups on a connection of their own, for a page of the costs. The call
+    /// of that page reads the lines of cost of the folded sessions under the lock of the hub, all of
+    /// them where it names no day, and held it for 4 s where the system no longer kept them in memory
+    /// and the disk was busy. So the socket reads them first with no lock held
+    /// ([`CostsApart::read`]), and the call then finds them in the memory of the system. No answer
+    /// comes from this read.
+    pub fn costs_apart(&self) -> Option<CostsApart> {
+        let fold = self.fold.as_ref()?;
+        Some(CostsApart {
+            rows: Arc::clone(fold.apart.as_ref()?),
+            mark: fold.mark,
+        })
+    }
+
     /// Folds a step of the groups that ended past the hold, as the tick of the ends asks, and a kept
     /// job once the clock of the hub moved an hour since the last fold (the module doc of
     /// `fold.rs`): whole rests with the parts of their group, in the order of the search of the

@@ -71,7 +71,7 @@ use super::read::{Keep, Projected, Rows};
 use super::views::{self, Reading, Seen};
 use crate::contract::cost::CostLine;
 use crate::contract::error::{ErrorCode, Problem};
-use crate::contract::query::Day;
+use crate::contract::query::{self, CostQuery, Day, FromPairs as _};
 use crate::contract::router::RouterSessionView;
 use crate::contract::views::{
     AccountView, AgentView, NodeView, PlacementView, RunTree, RunView, SessionState, SessionView,
@@ -1111,16 +1111,9 @@ pub(crate) fn router_sessions(
     Ok((items, more))
 }
 
-/// The lines of cost of the folded sessions, at least those of the days from `from` to `to`, each
-/// where it is given, with the account of each as the accounts of the world list it.
-fn folded_lines(
-    state: &Projected<'_>,
-    from: Option<&Day>,
-    to: Option<&Day>,
-) -> Result<Vec<CostLine>, Problem> {
-    let Some(rows) = state.rows else {
-        return Ok(Vec::new());
-    };
+/// Where the rows of the lines of cost of the days from `from` to `to` stand, each where it is given:
+/// after the place, and none of them past the time.
+fn days(from: Option<&Day>, to: Option<&Day>) -> (Option<Place>, Option<Timestamp>) {
     // A line stands at the time of its last request, which falls on its day in the zone of the
     // installation: two days on either side of a day in UTC hold every zone.
     const DAY_MS: i64 = 86_400_000;
@@ -1134,7 +1127,54 @@ fn folded_lines(
         at: Some(at),
         id: Uuid::nil(),
     });
-    let until = to.and_then(|to| edge(to, 3));
+    (after, to.and_then(|to| edge(to, 3)))
+}
+
+/// Reads the pages of rows that `GET /v1/cost` reads for the query `query`, and keeps none of them:
+/// the daemon does so before the call that answers holds its lock, so that the call finds them in
+/// the memory of the system and does not wait for the disk. For a query that the route refuses it
+/// reads nothing.
+pub fn read_costs(folds: &dyn FoldedRead, mark: &Mark, query: &str) -> Result<(), StoreError> {
+    let Ok(pairs) = query::split(query) else {
+        return Ok(());
+    };
+    let pairs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let Ok(query) = CostQuery::from_pairs(&pairs) else {
+        return Ok(());
+    };
+    let (after, until) = days(query.from.as_ref(), query.to.as_ref());
+    let past = |row: &Row| until.is_some_and(|until| row.place.at.is_none_or(|at| at > until));
+    let size = NonZeroUsize::new(SCAN).unwrap_or(NonZeroUsize::MIN);
+    let mut from = after.map(|place| fold::Place {
+        at: place.at,
+        id: place.id,
+    });
+    loop {
+        let order = fold::Order::OldestFirst;
+        let rows = folds.page(mark, COSTS, order, from, &Narrow::default(), size)?;
+        match rows.last() {
+            Some(last) if rows.len() == size.get() && !rows.iter().any(past) => {
+                from = Some(last.place);
+            }
+            _ => return Ok(()),
+        }
+    }
+}
+
+/// The lines of cost of the folded sessions, at least those of the days from `from` to `to`, each
+/// where it is given, with the account of each as the accounts of the world list it.
+fn folded_lines(
+    state: &Projected<'_>,
+    from: Option<&Day>,
+    to: Option<&Day>,
+) -> Result<Vec<CostLine>, Problem> {
+    let Some(rows) = state.rows else {
+        return Ok(Vec::new());
+    };
+    let (after, until) = days(from, to);
     let accounts = &state.world.accounts;
     let mut lines = Vec::new();
     rows.each(
