@@ -36,6 +36,9 @@
 //! home in place of `HIVE_HOME`, for the task of Windows, which sets no variable. Any other words
 //! are answered with [`USAGE`] and the code 2.
 //!
+//! On Windows the entry runs `hive daemon --again [--home <home>]`, which starts the daemon and starts
+//! it again after a failure (`again.rs`). It is for the entry alone, so [`USAGE`] does not name it.
+//!
 //! `install` and `uninstall` register and remove the entry of the home on this system
 //! (`install/`): `install` waits, as `start` does, until the daemon answers, and `uninstall`
 //! stops the daemon of the home once its entry is gone.
@@ -54,7 +57,8 @@
 //! once.
 //!
 //! `stop` that finds no daemon says it where the home has an entry of `install`, since the system
-//! may start a daemon that failed again later.
+//! may start a daemon that failed again later. On Windows it ends what would start one, so none comes
+//! before the next logon.
 //!
 //! `stop` asks over the API's own door, with the token of `api.json`, at the daemon's own path
 //! `POST /daemon/stop` (`paths.rs`), so that it works alike on the three systems. A daemon that
@@ -127,6 +131,10 @@ pub const DEV_ORIGIN: &str = "http://localhost:5173";
 pub enum Command {
     /// Serve in the foreground.
     Run(Run),
+    /// Start the daemon of this home, or of `HIVE_HOME` where none is named, and start it again after
+    /// each failure.
+    #[cfg(windows)]
+    Again(Option<PathBuf>),
     /// Start detached.
     Start,
     /// Stop the running daemon.
@@ -164,6 +172,12 @@ impl Command {
             ["status"] => Some(Self::Status),
             ["install"] => Some(Self::Install),
             ["uninstall"] => Some(Self::Uninstall),
+            #[cfg(windows)]
+            ["--again"] => Some(Self::Again(None)),
+            #[cfg(windows)]
+            ["--again", "--home", home] if !home.is_empty() => {
+                Some(Self::Again(Some(PathBuf::from(*home))))
+            }
             flags => Self::run_of(flags).map(Self::Run),
         }
     }
@@ -226,6 +240,14 @@ pub fn run(
                 }
             }
         }
+        #[cfg(windows)]
+        Command::Again(named) => match super::again::run(named.as_deref().unwrap_or(home)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                let _ = writeln!(errors, "hive daemon --again: {error}");
+                ExitCode::FAILURE
+            }
+        },
         Command::Start => start(home, output, errors),
         Command::Stop => {
             if hook_key::in_home(home) {
@@ -233,7 +255,11 @@ pub fn run(
             }
             let runs = HomeLock::probe(home).unwrap_or(true);
             let stopped = stop(home, &mut || pause(LOOK_PAUSE), output, errors);
-            if !runs && let Some(line) = comes_again(&entry_there(home)) {
+            // On Windows the stop ended what would start one.
+            if !runs
+                && !cfg!(windows)
+                && let Some(line) = comes_again(&entry_there(home))
+            {
                 let _ = writeln!(output, "{line}");
             }
             stopped
@@ -332,7 +358,7 @@ fn installed(
             Warning::Locked(locked) => {
                 let _ = writeln!(
                     output,
-                    "hive daemon: the entry starts this daemon and is left as it is, but {locked}. hive daemon install then registers one that this user may change"
+                    "hive daemon: the entry starts this daemon and is left as it is, but {locked}. hive daemon install then registers one that this user may change, and that starts a daemon again after a failure"
                 );
             }
             Warning::Older { locked, other } => {
@@ -795,8 +821,35 @@ fn start(home: &Path, output: &mut dyn Write, errors: &mut dyn Write) -> ExitCod
 /// [`WAIT_MOST`] until the lock of the home is free. Done where no daemon runs. A daemon that says
 /// that it starts takes no stop yet: the command waits for it, and asks it then. A daemon that does
 /// not answer is not killed: the command says so, and ends with 1. `pauses` waits between two looks.
+///
+/// On Windows the starter of the home (`again.rs`) is told first, so that it starts no other daemon,
+/// whatever becomes of the stop. The stop is done once it has ended.
 fn stop(
     home: &Path,
+    pauses: &mut dyn FnMut(),
+    output: &mut dyn Write,
+    errors: &mut dyn Write,
+) -> ExitCode {
+    #[cfg(windows)]
+    let mut starter = {
+        let mut found = home
+            .is_dir()
+            .then(|| super::again::Starter::of(home).ok())
+            .flatten();
+        move || found.as_mut().and_then(super::again::Starter::runs)
+    };
+    #[cfg(not(windows))]
+    let mut starter = || None;
+    stop_beside(home, &mut starter, pauses, output, errors)
+}
+
+/// `hive daemon stop` as [`stop`] says it. `starter` tells what starts the daemon again after a failure
+/// to start none any more, and gives its process while it runs: it ends once the daemon that it started
+/// has ended. Where the home is free and it runs still, its daemon may have been made just before it was
+/// told, and is asked to stop once it holds the home.
+fn stop_beside(
+    home: &Path,
+    starter: &mut dyn FnMut() -> Option<u32>,
     pauses: &mut dyn FnMut(),
     output: &mut dyn Write,
     errors: &mut dyn Write,
@@ -805,6 +858,11 @@ fn stop(
         let _ = writeln!(output, "hive daemon: no daemon runs in {}", home.display());
         return ExitCode::SUCCESS;
     }
+    let told = starter();
+    // The process of the starter where the home is free and it runs still, and whether that was so at any
+    // look.
+    let (mut left, mut young) = (None, false);
+    let mut took = false;
     let mut why = asked_to_stop(home);
     // A daemon that took the stop lets go of the lock of its home last. One that did not, and
     // holds the lock all the same, may be in its start or its stop: the wait gives it the time,
@@ -826,15 +884,24 @@ fn stop(
         }
         match HomeLock::probe(home) {
             Ok(false) => {
-                let said = if why.is_none() {
-                    format!("hive daemon: stopped in {}", home.display())
-                } else {
-                    format!("hive daemon: no daemon runs in {}", home.display())
-                };
-                let _ = writeln!(output, "{said}");
-                return ExitCode::SUCCESS;
+                took |= why.is_none();
+                left = starter();
+                if left.is_none() {
+                    let said = if took {
+                        format!("hive daemon: stopped in {}", home.display())
+                    } else {
+                        format!("hive daemon: no daemon runs in {}", home.display())
+                    };
+                    let _ = writeln!(output, "{said}");
+                    return ExitCode::SUCCESS;
+                }
+                young = true;
+                why = Some(NotAsked {
+                    text: "it was only just started".to_owned(),
+                    again: true,
+                });
             }
-            Ok(true) => {}
+            Ok(true) => left = None,
             Err(error) => {
                 let _ = writeln!(
                     errors,
@@ -843,11 +910,25 @@ fn stop(
                 return ExitCode::FAILURE;
             }
         }
-        if why.as_ref().is_some_and(|why| why.again) {
+        if left.is_none() && why.as_ref().is_some_and(|why| why.again || young) {
             why = asked_to_stop(home);
         }
         pauses();
     }
+    if let Some(process) = left {
+        let _ = writeln!(
+            errors,
+            "hive daemon stop: no daemon runs in {}, and the process {process}, which starts one again after a failure, did not end within {} s. It starts none any more",
+            home.display(),
+            WAIT_MOST.as_secs()
+        );
+        return ExitCode::FAILURE;
+    }
+    let none = if told.or_else(starter).is_some() {
+        ". No other one is started in its place before the next logon"
+    } else {
+        ""
+    };
     let why = why.map(|why| why.text);
     let process = read_kept(home)
         .ok()
@@ -861,7 +942,7 @@ fn stop(
     );
     let _ = writeln!(
         errors,
-        "hive daemon stop: the daemon of {}{process} did not stop within {} s: {why}. It is not killed",
+        "hive daemon stop: the daemon of {}{process} did not stop within {} s: {why}. It is not killed{none}",
         home.display(),
         WAIT_MOST.as_secs()
     );
@@ -916,6 +997,19 @@ fn status(home: &Path, output: &mut dyn Write, errors: &mut dyn Write) -> ExitCo
             home.display(),
             word.process.id,
             word.step
+        ),
+        None if HomeLock::probe(home).unwrap_or(false) => writeln!(
+            errors,
+            "hive daemon: no daemon of {} answers, and a process holds the home: a daemon that is busy, stops or hangs, or another process. Its log is {}",
+            home.display(),
+            home.join(LOGS).join(LOG_FILE).display()
+        ),
+        #[cfg(windows)]
+        None if super::again::stands(home) => writeln!(
+            errors,
+            "hive daemon: no daemon runs in {}. One is started within a minute: where the last one failed, the log says why, {}",
+            home.display(),
+            home.join(LOGS).join(LOG_FILE).display()
         ),
         None => writeln!(errors, "hive daemon: no daemon runs in {}", home.display()),
     };
@@ -1218,12 +1312,104 @@ mod tests {
         assert!(said.contains("no daemon runs in"), "{said}");
     }
 
-    /// A stop that a daemon answered with `503` asks again though no word says any more that the daemon
-    /// starts: the start ended between the two, and the daemon went on for good.
+    /// What a stop beside a starter did in a home that `pauses` changes, by the count of the pauses: its
+    /// end, that count, and all that it said. `starter` gives the process of the starter while that runs.
+    fn stopped_beside(
+        home: &Path,
+        starter: &mut dyn FnMut() -> Option<u32>,
+        changes: &mut dyn FnMut(u128),
+    ) -> (ExitCode, u128, String) {
+        let mut pauses = 0;
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        let code = stop_beside(
+            home,
+            starter,
+            &mut || {
+                pauses += 1;
+                changes(pauses);
+            },
+            &mut output,
+            &mut errors,
+        );
+        output.extend(errors);
+        (code, pauses, String::from_utf8_lossy(&output).into_owned())
+    }
+
+    /// A starter that does not end keeps the stop from being done, though no process holds the home, and
+    /// the failure names its process.
     #[test]
-    fn a_stop_that_a_starting_daemon_refused_asks_again() {
-        let home = Home::new("stop-again").expect("a home of the test");
-        let mut lock = Some(HomeLock::take(home.folder()).expect("the lock of the home"));
+    fn a_stop_is_not_done_while_a_starter_runs() {
+        let home = Home::new("stop-starter").expect("a home of the test");
+        let (code, pauses, said) = stopped_beside(home.folder(), &mut || Some(41), &mut |_| ());
+        assert_eq!(code, ExitCode::FAILURE, "{said}");
+        assert_eq!(pauses, looks());
+        assert!(
+            said.contains(
+                "the process 41, which starts one again after a failure, did not end within 15 s"
+            ),
+            "{said}"
+        );
+        let left = std::cell::Cell::new(4);
+        let mut starter = || {
+            left.set(left.get() - 1);
+            (left.get() > 0).then_some(41)
+        };
+        let (code, pauses, said) = stopped_beside(home.folder(), &mut starter, &mut |_| ());
+        assert_eq!((code, pauses), (ExitCode::SUCCESS, 2), "{said}");
+        assert!(said.contains("no daemon runs in"), "{said}");
+    }
+
+    /// A stop that fails since a process holds the home has told the starter, and says so.
+    #[test]
+    fn a_stop_that_fails_says_that_no_other_daemon_comes() {
+        let home = Home::new("stop-held").expect("a home of the test");
+        let _lock = HomeLock::take(home.folder()).expect("the lock of the home");
+        for (runs, says) in [(Some(41), true), (None, false)] {
+            let mut told = 0;
+            let mut starter = || {
+                told += 1;
+                runs
+            };
+            let (code, _, said) = stopped_beside(home.folder(), &mut starter, &mut |_| ());
+            assert_eq!(code, ExitCode::FAILURE, "{said}");
+            assert!(told > 0, "the starter is told");
+            assert_eq!(said.contains("No other one is started"), says, "{said}");
+        }
+    }
+
+    /// A daemon that its starter had only just made as the stop came holds the home later: the stop asks
+    /// it then, and is done once it has ended.
+    #[test]
+    fn a_daemon_that_was_only_just_started_is_stopped_too() {
+        let home = Home::new("stop-young").expect("a home of the test");
+        let folder = home.folder();
+        let mut lock = None;
+        let mut took: Option<Arc<AtomicBool>> = None;
+        let runs = std::cell::Cell::new(true);
+        let (code, _, said) =
+            stopped_beside(folder, &mut || runs.get().then_some(41), &mut |pause| {
+                if pause == 3 {
+                    lock = Some(HomeLock::take(folder).expect("the lock of the home"));
+                }
+                if pause == 6 {
+                    took = Some(answers_stops(folder, &["202 Accepted"]));
+                }
+                if took
+                    .as_ref()
+                    .is_some_and(|took| took.load(Ordering::SeqCst))
+                {
+                    drop(lock.take());
+                    runs.set(false);
+                }
+            });
+        assert_eq!(code, ExitCode::SUCCESS, "{said}");
+        assert!(took.is_some_and(|took| took.load(Ordering::SeqCst)));
+        assert!(said.contains("stopped in"), "{said}");
+    }
+
+    /// A daemon of the home that answers one stop after the other with `statuses`, and says once it took
+    /// one.
+    fn answers_stops(home: &Path, statuses: &'static [&'static str]) -> Arc<AtomicBool> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
         let file = ApiFile {
             api: MAJOR,
@@ -1231,11 +1417,11 @@ mod tests {
             token: Token::from_bytes([7; 32]),
             proof: ProofKey::from_bytes([9; 32]),
         };
-        write_api_file(home.folder(), &file).expect("api.json is written");
+        write_api_file(home, &file).expect("api.json is written");
         let took = Arc::new(AtomicBool::new(false));
         let takes = Arc::clone(&took);
         thread::spawn(move || {
-            for status in ["503 Service Unavailable", "202 Accepted"] {
+            for status in statuses {
                 let (mut stream, _) = listener.accept().expect("the stop is asked");
                 let mut nonce = None;
                 for line in BufReader::new(&stream).lines() {
@@ -1258,6 +1444,16 @@ mod tests {
                 .expect("the answer goes");
             }
         });
+        took
+    }
+
+    /// A stop that a daemon answered with `503` asks again though no word says any more that the daemon
+    /// starts: the start ended between the two, and the daemon went on for good.
+    #[test]
+    fn a_stop_that_a_starting_daemon_refused_asks_again() {
+        let home = Home::new("stop-again").expect("a home of the test");
+        let mut lock = Some(HomeLock::take(home.folder()).expect("the lock of the home"));
+        let took = answers_stops(home.folder(), &["503 Service Unavailable", "202 Accepted"]);
         let (mut output, mut errors) = (Vec::new(), Vec::new());
         let code = stop(
             home.folder(),
@@ -1503,6 +1699,16 @@ mod tests {
     #[test]
     fn a_flag_given_twice_and_an_unknown_word_name_no_command() {
         assert_eq!(Command::parse(&["--detached", "--detached"]), None);
+        let again = Command::parse(&["--again", "--home", "there"]);
+        #[cfg(windows)]
+        {
+            assert_eq!(again, Some(Command::Again(Some(PathBuf::from("there")))));
+            assert_eq!(Command::parse(&["--again"]), Some(Command::Again(None)));
+        }
+        #[cfg(not(windows))]
+        assert_eq!(again, None, "the task of Windows alone runs so");
+        assert_eq!(Command::parse(&["--again", "--home", ""]), None);
+        assert_eq!(Command::parse(&["--again", "--detached"]), None);
         assert_eq!(Command::parse(&["begin"]), None);
         assert_eq!(Command::parse(&["start", "now"]), None);
     }

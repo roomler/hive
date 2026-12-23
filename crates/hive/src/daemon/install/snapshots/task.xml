@@ -36,15 +36,11 @@
     <WakeToRun>false</WakeToRun>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
     <Priority>5</Priority>
-    <RestartOnFailure>
-      <Interval>PT1M</Interval>
-      <Count>3</Count>
-    </RestartOnFailure>
   </Settings>
   <Actions Context="Author">
     <Exec>
       <Command>C:\Program Files\Hive\hive.exe</Command>
-      <Arguments>daemon --detached --home &quot;C:\Users\dev\Work &amp; Play\hive home&quot;</Arguments>
+      <Arguments>daemon --again --home &quot;C:\Users\dev\Work &amp; Play\hive home&quot;</Arguments>
       <WorkingDirectory>C:\Users\dev\Work &amp; Play\hive home</WorkingDirectory>
     </Exec>
   </Actions>

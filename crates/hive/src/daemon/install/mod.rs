@@ -8,7 +8,8 @@
 //!   `~/.config/systemd/user/`, registered with `systemctl --user enable --now`.
 //!
 //! Every entry runs the program that ran `install`, by its full path, as
-//! `hive daemon --detached`, with `HIVE_HOME` set where the home is not the default one. The name
+//! `hive daemon --detached`, with `HIVE_HOME` set where the home is not the default one, and on Windows
+//! as `hive daemon --again` with the home in its arguments. The name
 //! of an entry holds the name of its home ([`Entry::name`]): `hive-daemon` for `~/.hive`, and
 //! `hive-daemon-<eight hexadecimal digits>` of a hash of the path of any other home, so two homes
 //! of one user have two entries and the tests of three systems run side by side. On Windows, where
@@ -25,12 +26,11 @@
 //!   too. An entry that is right is left as it is. One that this user may not change is said, with
 //!   the command that takes it away ([`Locked`]).
 //! - **It starts, and keeps running.** The task starts on battery and stays on battery, has no
-//!   limit of time (the default limit of a task ends it after three days), starts no second
-//!   instance, and asks to be started again after a failure, three times a minute apart. Which ends
-//!   of a daemon the Task Scheduler takes for one is not measured. The agent and the unit start
-//!   again after each failure and not after a clean stop: launchd starts a job at most once in ten
-//!   seconds, and the unit waits five seconds, so that it stays below the five starts in ten seconds
-//!   at which systemd gives a unit up.
+//!   limit of time (the default limit of a task ends it after three days) and starts no second
+//!   instance. The agent and the unit start again after each failure and not after a clean stop:
+//!   launchd starts a job at most once in ten seconds, and the unit waits five seconds, so that it
+//!   stays below the five starts in ten seconds at which systemd gives a unit up. The Task Scheduler
+//!   starts no program again, so on Windows the process of the task does it (`again.rs`).
 //! - **Install starts it now.** `install` starts the daemon at once where none runs, as the next
 //!   logon would, and is done when it answers. Run twice, it writes the same entry and is done.
 //! - **Uninstall leaves no entry.** It stops the daemon, unregisters and removes every file that

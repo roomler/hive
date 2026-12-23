@@ -712,8 +712,9 @@ pub fn run(config: &Config, clock: Arc<dyn Clock>, entropy: Arc<dyn Entropy>) ->
     served
 }
 
-/// The console of the process on Windows, which a daemon that runs detached lets go of.
-mod console {
+/// The console of the process on Windows, which a daemon that runs detached lets go of, and so does
+/// what starts it again (`again.rs`).
+pub(super) mod console {
     /// Lets go of the console of the process: that of the shell that started it, or the one that a
     /// Windows before Windows 11 24H2 makes for a start at logon, whose window then closes at once.
     /// Since that version the manifest of the program (`build.rs`) keeps the system from making
@@ -723,7 +724,7 @@ mod console {
         unsafe_code,
         reason = "the call of Windows that lets a process go of its console, which the standard library does not give"
     )]
-    pub(super) fn let_go() {
+    pub(in crate::daemon) fn let_go() {
         // SAFETY: the call takes nothing and only detaches the process from its console; it fails
         // without harm where the process has none.
         let _ = unsafe { windows_sys::Win32::System::Console::FreeConsole() };

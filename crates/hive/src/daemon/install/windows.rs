@@ -16,19 +16,20 @@
 //!   the program above set, and a session of OpenSSH has the workgroup in `USERDOMAIN`, which is
 //!   the domain of no account, so the Task Scheduler refused the task;
 //! - the settings: `DisallowStartIfOnBatteries` and `StopIfGoingOnBatteries` false,
-//!   `ExecutionTimeLimit` `PT0S` (none), `MultipleInstancesPolicy` `IgnoreNew`,
-//!   `RestartOnFailure` three times a minute apart, `Hidden`, and `Priority` 5, that of a
-//!   program that the user starts, where the default of a task, 7, is below it;
-//! - the action: the program by its full path with `daemon --detached`, and the home where it is
+//!   `ExecutionTimeLimit` `PT0S` (none), `MultipleInstancesPolicy` `IgnoreNew`, `Hidden`, and
+//!   `Priority` 5, that of a program that the user starts, where the default of a task, 7, is below
+//!   it. It asks for no `RestartOnFailure`: on the runners of the merge queue that setting started
+//!   no program again, whether it was killed or ended with a code;
+//! - the action: the program by its full path with `daemon --again`, and the home where it is
 //!   not the default one (`--home`), through the arguments of `hive` alone, so no shell runs.
 //!
 //! The daemon of a task shows no window. The manifest of the program (`build.rs`) asks Windows for
-//! no console where the program is started without one, so the Task Scheduler gives the daemon none,
-//! and the daemon waits for no terminal to open. A Windows before Windows 11 24H2 and Windows Server
-//! 2025 does not know that policy and gives the daemon a console, which `--detached` lets go of as
-//! the first act of the daemon (`FreeConsole`), so there a window may show for an instant at logon.
-//! The daemon of a task stays the process of its task, so the task sees its end and starts it again
-//! after a failure.
+//! no console where the program is started without one, so the Task Scheduler gives its process none,
+//! and that process waits for no terminal to open. A Windows before Windows 11 24H2 and Windows Server
+//! 2025 does not know that policy and gives it a console, which `--again` lets go of as its first act
+//! (`FreeConsole`), so there a window may show for an instant at logon. The process of the task is the
+//! starter (`again.rs`): it starts the daemon with no console, at the logon and again after each
+//! failure, and ends once the daemon ended with 0.
 //!
 //! The Task Scheduler gives a task no variables of its own, so the action names a home that is not
 //! the default one with the flag `--home` of `hive daemon`, quoted as a program of Windows reads
@@ -42,7 +43,9 @@
 //! An install reads the task that stands before it writes one ([`standing`]). A task that is as it
 //! would be written, with the rights that hold for it on this machine, is left as it is. What counts
 //! of its principal and its settings is listed by name ([`COUNTS`]), `Volatile` and
-//! `DisallowStartOnRemoteAppSession` among them; any other setting is no difference. Any other task
+//! `DisallowStartOnRemoteAppSession` among them; any other setting is no difference. The task of an
+//! older Hive runs the daemon itself (`daemon --detached`), which nothing starts again after a
+//! failure: it starts the daemon at logon as it should, and is written anew. Any other task
 //! is removed first and then written anew, since a task that is written over another keeps the
 //! rights of that one, though its XML gives back the new descriptor (measured on Windows 11). Where
 //! the new one is not made, the one before is put back. Where the Task Scheduler refuses the
@@ -147,10 +150,6 @@ pub fn task_xml(entry: &Entry, user: &str) -> String {
     <WakeToRun>false</WakeToRun>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
     <Priority>5</Priority>
-    <RestartOnFailure>
-      <Interval>PT1M</Interval>
-      <Count>3</Count>
-    </RestartOnFailure>
   </Settings>
   <Actions Context="Author">
     <Exec>
@@ -174,10 +173,20 @@ fn descriptor(user: &str) -> String {
     format!("D:P(A;;FA;;;{SYSTEM})(A;;FA;;;{ADMINISTRATORS})(A;;FA;;;{user})")
 }
 
-/// The arguments of the program of the task: `daemon --detached`, and `--home` with the home where
-/// it is not the default one.
+/// The arguments of the program of the task: `daemon --again`, and `--home` with the home where it is
+/// not the default one.
 fn arguments(entry: &Entry) -> String {
-    let mut arguments = "daemon --detached".to_owned();
+    arguments_with("--again", entry)
+}
+
+/// The arguments that an older Hive gave the program of the task, which is then the daemon itself.
+fn older_arguments(entry: &Entry) -> String {
+    arguments_with("--detached", entry)
+}
+
+/// The arguments of a task whose program is `hive daemon <flag>`.
+fn arguments_with(flag: &str, entry: &Entry) -> String {
+    let mut arguments = format!("daemon {flag}");
     if !entry.default_home {
         arguments.push_str(" --home ");
         arguments.push_str(&argument(&entry.home.to_string_lossy()));
@@ -292,7 +301,7 @@ pub enum Standing {
 /// What of a task counts, by the element that holds it: the path of the element, what the Task
 /// Scheduler takes where the element is missing, as it leaves out what is the default, and whether
 /// the task starts the daemon as it should only where this is right.
-const COUNTS: [(&[&str], &str, bool); 21] = [
+const COUNTS: [(&[&str], &str, bool); 19] = [
     (&["Actions", "Exec", "Command"], "", true),
     (&["Actions", "Exec", "Arguments"], "", true),
     (&["Principals", "Principal", "LogonType"], "", true),
@@ -325,8 +334,6 @@ const COUNTS: [(&[&str], &str, bool); 21] = [
     (&["Settings", "Hidden"], "false", false),
     (&["Settings", "ExecutionTimeLimit"], "PT72H", false),
     (&["Settings", "Priority"], "7", false),
-    (&["Settings", "RestartOnFailure", "Interval"], "", false),
-    (&["Settings", "RestartOnFailure", "Count"], "", false),
 ];
 
 impl User {
@@ -375,7 +382,8 @@ fn as_given(given: &str, wanted: &str) -> bool {
 ///
 /// The user, as whom it runs and at whose logon it starts, is named by the SID or by the name. A
 /// task whose triggers or actions hold anything that an install does not write, as a second one, a
-/// delay or an end, is another, and so is one that differs in what starts it, by the list [`COUNTS`]. Its
+/// delay or an end, is another, and so is one that differs in what starts it, by the list [`COUNTS`],
+/// but for the arguments of an older Hive, by which it starts the daemon all the same. Its
 /// rights are those that hold on this machine, and not those of its XML. Rights that did not read
 /// are not right.
 pub fn standing(task: &Task, entry: &Entry, user: &User) -> Standing {
@@ -402,8 +410,10 @@ pub fn standing(task: &Task, entry: &Entry, user: &User) -> Standing {
         _ => Standing::Serves,
     };
     for (path, missing, needed) in COUNTS {
-        if read(xml, path, missing) != read(&wanted, path, missing) {
-            if needed {
+        let given = read(xml, path, missing);
+        if given != read(&wanted, path, missing) {
+            let older = path.ends_with(&["Arguments"]) && given == older_arguments(entry);
+            if needed && !older {
                 return Standing::Other;
             }
             stands = Standing::Serves;
@@ -471,6 +481,16 @@ pub fn register(entry: &Entry) -> std::io::Result<(super::Done, Vec<super::Warni
         |file| create(&name, file),
     )?;
     if !crate::daemon::command::answers(&entry.home) {
+        // The Task Scheduler starts no second instance of a task whose starter waits to try again. Where
+        // that one does not end, the command finds no daemon that answers, and says so. Beside a home
+        // that is held, a daemon may only be slow to answer, and keeps its starter.
+        if !crate::daemon::lock::HomeLock::probe(&entry.home).unwrap_or(true) {
+            let _ = crate::daemon::again::Starter::of(&entry.home).and_then(|starter| {
+                starter.ends(&mut || {
+                    crate::daemon::sources::pause(std::time::Duration::from_millis(100));
+                })
+            });
+        }
         started(
             &warnings,
             || super::system("schtasks", ["/Run", "/TN", &name]).map(drop),
@@ -845,7 +865,7 @@ mod tests {
             "<Priority>5</Priority>",
             "<SecurityDescriptor>D:P(A;;FA;;;S-1-5-18)(A;;FA;;;S-1-5-32-544)(A;;FA;;;S-1-5-21-1000000001-1000000002-1000000003-1001)</SecurityDescriptor>",
             r"<Command>C:\Program Files\Hive\hive.exe</Command>",
-            r#"<Arguments>daemon --detached --home &quot;C:\Users\dev\Work &amp; Play\hive home&quot;</Arguments>"#,
+            r#"<Arguments>daemon --again --home &quot;C:\Users\dev\Work &amp; Play\hive home&quot;</Arguments>"#,
         ] {
             assert!(xml.contains(line), "the task holds {line}:\n{xml}");
         }
@@ -864,7 +884,7 @@ mod tests {
             ..entry
         };
         assert!(
-            task_xml(&default, USER).contains("<Arguments>daemon --detached</Arguments>"),
+            task_xml(&default, USER).contains("<Arguments>daemon --again</Arguments>"),
             "the task of the default home names no home"
         );
     }
@@ -1044,7 +1064,14 @@ mod tests {
             (trigger.as_str(), "<Enabled>true</Enabled>", Standing::Other),
             (USER, OTHER, Standing::Other),
             ("hive.exe", "other.exe", Standing::Other),
-            ("daemon --detached", "daemon", Standing::Other),
+            ("daemon --again", "daemon", Standing::Other),
+            // The task of an older Hive: it starts the daemon, and nothing starts it again.
+            ("daemon --again", "daemon --detached", Standing::Serves),
+            (
+                r"daemon --again --home &quot;C:\hive home",
+                r"daemon --detached --home &quot;C:\elsewhere",
+                Standing::Other,
+            ),
             (
                 "<Enabled>true</Enabled>",
                 "<Enabled>false</Enabled>",

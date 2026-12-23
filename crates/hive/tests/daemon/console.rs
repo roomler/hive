@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use hive::daemon::home::HOME_VAR;
 use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS};
 
-use super::commands::{Started, answering, hive, until};
+use super::commands::{Started, answering, hive, run, until};
 
 /// The variable under which the test runs again as a process without a console, which starts the
 /// programs as the Task Scheduler does. Unset, the test starts itself so.
@@ -119,10 +119,10 @@ fn console_of_a_hook(home: &Started, flags: u32) -> Console {
 }
 
 /// Started from a process without a console and with no flag, as the Task Scheduler starts the
-/// daemon at logon and as a program with windows alone may start a hook, neither has a console, so
-/// neither opens a window. A hook started with `CREATE_NO_WINDOW` has a console that is hidden, by
-/// which the test knows that it sees one. The daemon has none on any Windows, since it lets go of
-/// the one that an older Windows gives it; a hook has none where Windows reads the policy.
+/// starter of the daemon at logon and as a program with windows alone may start a hook, none has a
+/// console, so none opens a window. A hook started with `CREATE_NO_WINDOW` has a console that is hidden, by
+/// which the test knows that it sees one. The daemon and its starter have none on any Windows, since each lets go
+/// of the one that an older Windows gives it; a hook has none where Windows reads the policy.
 #[test]
 fn neither_the_daemon_nor_a_hook_opens_a_console() {
     if std::env::var_os(WITHOUT).is_none() {
@@ -156,17 +156,29 @@ fn neither_the_daemon_nor_a_hook_opens_a_console() {
         );
     }
 
-    let mut daemon = Command::new(hive())
-        .args(["daemon", "--detached", "--home"])
-        .arg(&home.folder)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("the daemon starts");
-    assert!(
-        until(|| answering(&home.folder).is_some()),
-        "the daemon answers"
-    );
-    assert_eq!(console_of(&mut daemon), Console::None);
+    // Started with a console that is hidden, each has none, since it let go of it.
+    for (word, flags) in [
+        ("--detached", 0),
+        ("--again", 0),
+        ("--again", CREATE_NO_WINDOW),
+    ] {
+        let mut daemon = Command::new(hive())
+            .args(["daemon", word, "--home"])
+            .arg(&home.folder)
+            .creation_flags(flags)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the daemon starts");
+        assert!(
+            until(|| answering(&home.folder).is_some()),
+            "the daemon answers"
+        );
+        assert_eq!(console_of(&mut daemon), Console::None, "{word}");
+        let stopped = run(&home.folder, &["daemon", "stop"]);
+        assert_eq!(stopped.code(), Some(0), "{stopped:?}");
+        let ended = daemon.wait().expect("it ends");
+        assert!(ended.success(), "{word}: {ended}");
+    }
 }
