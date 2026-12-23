@@ -26,13 +26,14 @@ use hive_claude::hooks::point::HookPoint;
 use hive_claude::launch::args::{Arg, Asked, Definition, Effect, Mode, Widening, render};
 use hive_claude::launch::control::{
     AsksAQuestion, ClaudeControl, Definitions, Judged, Logins, Observing, Raised, Seams,
-    ShownAnother, Unheard, repository_root, settings,
+    ShownAnother, Unheard, settings,
 };
 use hive_claude::launch::env::{
     ANTHROPIC_CONFIG, CONFIG_DIR, EnvPlan, EnvValue, LOGINS, Login, OVERRIDES, anthropic_folder,
     make_anthropic_folder, only_its_user,
 };
 use hive_claude::launch::profile::{HELPER, LOCAL, PROJECT, Settings, Where};
+use hive_claude::launch::root::repository_root;
 use hive_claude::launch::rules::{self, Hook};
 use hive_claude::launch::spawn::{Held, Lines, Plan as SpawnPlan, Spawn};
 use hive_claude::launch::{
@@ -50,6 +51,7 @@ use hive_core::id::{
     AgentId, ExternalId, NodeId, RANDOM_BYTES, RunId, SessionId, TurnId, WorkspaceId,
 };
 use hive_core::name::RoleName;
+use hive_core::place::System;
 use hive_core::placement::{AccountRef, DialSetting, Placement, PlacementFields};
 use hive_core::spine::EndCause;
 use hive_core::strategy::config;
@@ -2266,7 +2268,7 @@ fn the_control_reads_the_local_settings_at_the_root_of_the_repository() {
     assert_eq!(
         repository_root(&module.join("below")).unwrap(),
         Some(module.clone()),
-        "a .git file without commondir gives no root: look at repository_root in crates/hive-claude/src/launch/control.rs"
+        "a .git file without commondir gives no root: look at repository_root in crates/hive-claude/src/launch/root.rs"
     );
     let mut launch = launch_in(&scratch);
     launch.workspace = module.join("below");
@@ -2281,18 +2283,66 @@ fn the_control_reads_the_local_settings_at_the_root_of_the_repository() {
     );
     assert_eq!(spawn.seen(), Vec::<String>::new());
 
-    // A `.git` file that does not read leaves the root unknown, and is refused as the local
-    // settings at the root that do not read.
-    let unread = scratch.0.join("unread");
-    fs::create_dir_all(unread.join("below")).unwrap();
-    fs::write(unread.join(".git"), [0xff_u8, 0xfe, 0x00]).unwrap();
+    // A `.git` file that does not read leaves the root unknown, and so does the `commondir` to which one
+    // leads. The refusal names these two, and not the settings, which nobody has asked for.
+    let no_text = [0xff_u8, 0xfe, 0x00];
+    let (unread, linked) = (scratch.0.join("unread"), scratch.0.join("linked"));
+    for made in [&unread, &linked] {
+        fs::create_dir_all(made.join("below")).unwrap();
+    }
+    fs::write(unread.join(".git"), no_text).unwrap();
+    fs::write(linked.join(".git"), "gitdir: own\n").unwrap();
+    fs::create_dir_all(linked.join("own")).unwrap();
+    fs::write(linked.join("own").join("commondir"), no_text).unwrap();
+    for top in [unread, linked] {
+        let refused = settings(&outside, &top.join("below")).unwrap_err();
+        assert_eq!(
+            refused,
+            Refused::UnreadGit,
+            "{top:?}: a file of git does not read: look at settings in crates/hive-claude/src/launch/control.rs"
+        );
+        let said = refused.to_string();
+        assert!(
+            said.contains("`.git`") && said.contains("`commondir`"),
+            "{said}"
+        );
+        assert!(!said.contains(LOCAL), "{said}");
+    }
+
+    // A `.git` file that leads to a device leaves the root unknown too, and says so. A repository on
+    // another machine is refused alike, which the tests of `launch::root` hold with no disk.
+    let away = scratch.0.join("away");
+    fs::create_dir_all(away.join("below")).unwrap();
+    let device = match System::here() {
+        System::Windows => "NUL",
+        System::MacOs => "/dev/fd/0",
+        System::Linux => "/proc/self",
+    };
+    fs::write(away.join(".git"), format!("gitdir: {device}\n")).unwrap();
     assert!(
         matches!(
-            settings(&outside, &unread.join("below")),
-            Err(Refused::Unread(Where::RootLocal))
+            settings(&outside, &away.join("below")),
+            Err(Refused::Elsewhere)
         ),
-        "a .git file that does not read lets the launch through: look at settings in crates/hive-claude/src/launch/control.rs"
+        "a .git file that leads to a device lets the launch through: look at settings in crates/hive-claude/src/launch/control.rs"
     );
+
+    // So does a workspace whose own path can be read in more than one way.
+    let unsure = match System::here() {
+        System::Windows => {
+            let below = format!(r"\\?\{}\foo \shop", scratch.0.display());
+            fs::create_dir_all(Path::new(&below).join(".git")).unwrap();
+            Some(scratch.0.join(r"foo \shop"))
+        }
+        System::Linux => Some(PathBuf::from("/proc/sys")),
+        System::MacOs => None,
+    };
+    if let Some(unsure) = unsure {
+        assert!(
+            matches!(settings(&outside, &unsure), Err(Refused::Unsure)),
+            "{unsure:?} lets the launch through: look at settings in crates/hive-claude/src/launch/control.rs"
+        );
+    }
 }
 
 /// A seam over the fake harness of the test kit, installed in a folder and speaking the dialect of

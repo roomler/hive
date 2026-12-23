@@ -1,0 +1,598 @@
+//! The root of the git repository of a workspace, at which Claude Code keeps its local settings.
+//!
+//! The files of git name it: the `.git` file of a worktree names the folder of the worktree inside the
+//! repository, and that folder's `commondir` the common folder of git. Whoever may write to the
+//! checkout writes these files, and may put a link in their place. So nothing is asked for on another
+//! machine than the one on which the file lies that names it (`hive_core::place::reach`), and each link
+//! on the way is read and judged before it is gone through (`hive_core::place::links`). A repository
+//! that lies elsewhere leaves the root unknown: Claude Code would read the settings there, and Hive
+//! does not know them, so the launch is refused ([`NoRoot::Elsewhere`]).
+
+use std::fs;
+use std::io::{self, Read as _};
+use std::path::{Path, PathBuf};
+
+use hive_core::place::links::{Stands, Way};
+use hive_core::place::{Folder, Spelling, System};
+
+/// The most bytes that a file of git may hold, which names one folder.
+const MOST_BYTES: u64 = 4 * Folder::MOST as u64 + 64;
+
+/// Why the root of the repository of a workspace is not known.
+#[derive(Debug)]
+pub enum NoRoot {
+    /// The `.git` file is there and does not read, or the `commondir` that it leads to.
+    Unread(io::Error),
+    /// The files of git lead to another machine, or nobody can tell where they lead.
+    Elsewhere,
+    /// The path of the folder itself can be read in more than one way, as on Windows one with a name that
+    /// ends in a blank or is that of a device, so nothing below it is asked for by its name.
+    Unsure,
+}
+
+/// The root at which Claude Code keeps the local settings of the git repository that holds this
+/// folder: the nearest folder at or above it that holds `.git`, and where that `.git` is the file
+/// of a worktree, the root of the main checkout, the folder above the common folder of git that the
+/// worktree's folder of git names in its `commondir`. `None` outside a git repository.
+///
+/// It fails closed: where the `.git` file names no folder of git, or that folder has no
+/// `commondir`, as in a submodule, or one that names what is not there, the root is the folder that
+/// holds the `.git` file, so its local settings are still read. A `.git` file that does not read is
+/// the error, and so are a `commondir` that does not, one of the two that leads to another machine or
+/// says no place, and a folder whose own path is read in more than one way (the module doc).
+pub fn repository_root(folder: &Path) -> Result<Option<PathBuf>, NoRoot> {
+    root_on(&Disk, folder)
+}
+
+/// What the search for the root asks of a file system, so that a test holds what it asks.
+trait Files {
+    /// The rules of its paths.
+    fn system(&self) -> System;
+    /// A folder at or above the workspace as the file system resolves it, or `None` where it does not:
+    /// the session is to run there, so it is asked for as it is.
+    fn resolved(&self, folder: &Path) -> Option<Spelling>;
+    /// What stands at a path ([`Stands`]), asked of the path itself.
+    fn stands(&self, path: &str) -> Stands;
+    /// The text of a regular file.
+    fn text(&self, file: &str) -> io::Result<String>;
+}
+
+/// The file system of this node.
+struct Disk;
+
+impl Files for Disk {
+    fn system(&self) -> System {
+        System::here()
+    }
+
+    fn resolved(&self, folder: &Path) -> Option<Spelling> {
+        let resolved = fs::canonicalize(folder).ok()?;
+        let folder = Folder::new(resolved.to_str()?).ok()?;
+        Some(Spelling::of(System::here(), &folder))
+    }
+
+    /// Below the server of WSL a link is followed, since Windows does not read its text there.
+    fn stands(&self, path: &str) -> Stands {
+        let asked = if path.starts_with(r"\\wsl.localhost\") {
+            fs::metadata(path)
+        } else {
+            fs::symlink_metadata(path)
+        };
+        let nothing = [io::ErrorKind::NotFound, io::ErrorKind::NotADirectory];
+        match asked {
+            Ok(metadata) if metadata.file_type().is_symlink() => fs::read_link(path)
+                .ok()
+                .and_then(|text| text.to_str().map(str::to_owned))
+                .map_or(Stands::Other, Stands::Link),
+            Ok(metadata) if metadata.is_dir() => Stands::Folder,
+            Ok(metadata) if metadata.is_file() => Stands::File,
+            Err(error) if nothing.contains(&error.kind()) => Stands::Nothing,
+            Ok(_) | Err(_) => Stands::Other,
+        }
+    }
+
+    /// The open does not wait, and the handle says whether it is a file, so that a name which changed
+    /// since it was asked what it is holds no launch. On macOS and Linux it follows no link at the last
+    /// name. On Windows it is the plain open, by which a store such as OneDrive hands over a file that it
+    /// keeps elsewhere.
+    fn text(&self, file: &str) -> io::Result<String> {
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW);
+        }
+        let opened = options.open(file)?;
+        if !opened.metadata()?.is_file() {
+            return Err(io::Error::other("no regular file"));
+        }
+        let mut text = String::new();
+        opened.take(MOST_BYTES + 1).read_to_string(&mut text)?;
+        if text.len() as u64 > MOST_BYTES {
+            return Err(io::Error::other("the file is too long"));
+        }
+        Ok(text)
+    }
+}
+
+/// The root of the repository that holds `folder` on `files` ([`repository_root`]).
+fn root_on(files: &dyn Files, folder: &Path) -> Result<Option<PathBuf>, NoRoot> {
+    for root in folder.ancestors() {
+        let Some(at) = place(files, root) else {
+            continue;
+        };
+        // The search does not go on above such a folder: a `.git` there is that of another checkout.
+        if is_unsure(&at) {
+            return Err(NoRoot::Unsure);
+        }
+        // Below an automounted folder every name is a machine, `.git` too.
+        let git = at.from_here(".git").filter(|git| git.may_be_asked(&at));
+        let Some(git) = git else {
+            continue;
+        };
+        let git = match way(files, &git, &at) {
+            Way::Nothing => continue,
+            Way::To(_, Stands::Folder) => return Ok(Some(root.to_path_buf())),
+            Way::To(git, Stands::File) => git,
+            Way::To(..) => return Err(NoRoot::Unread(io::Error::other("no regular file"))),
+            Way::Elsewhere => return Err(NoRoot::Elsewhere),
+        };
+        let named = files.text(git.text()).map_err(NoRoot::Unread)?;
+        let main = main_checkout(files, &at, &named)?;
+        return Ok(Some(main.unwrap_or_else(|| root.to_path_buf())));
+    }
+    Ok(None)
+}
+
+/// The place of a folder at or above the workspace: as the file system resolves it, or as it is spelled
+/// where it does not, as on a volume of Windows that says no path of a folder, though its files read.
+fn place(files: &dyn Files, folder: &Path) -> Option<Spelling> {
+    files.resolved(folder).or_else(|| {
+        let folder = Folder::new(folder.to_str()?).ok()?;
+        Some(Spelling::of(files.system(), &folder))
+    })
+}
+
+/// Whether the path of a folder at or above the workspace can be read in more than one way, by the name
+/// of any folder on it ([`NoRoot::Unsure`]).
+fn is_unsure(at: &Spelling) -> bool {
+    at.ancestors()
+        .iter()
+        .any(|above| !above.may_be_asked(above))
+}
+
+/// The root of the main checkout of the worktree at `top`, whose `.git` file holds the text `named`,
+/// or `None` where its files of git name none.
+fn main_checkout(
+    files: &dyn Files,
+    top: &Spelling,
+    named: &str,
+) -> Result<Option<PathBuf>, NoRoot> {
+    let Some(named) = named.trim().strip_prefix("gitdir:") else {
+        return Ok(None);
+    };
+    let own = top.from_here(named.trim()).ok_or(NoRoot::Elsewhere)?;
+    let own = match way(files, &own, top) {
+        Way::To(own, Stands::Folder) => own,
+        Way::To(..) | Way::Nothing => return Ok(None),
+        Way::Elsewhere => return Err(NoRoot::Elsewhere),
+    };
+    let Some(file) = own.from_here("commondir") else {
+        return Ok(None);
+    };
+    let file = match way(files, &file, &own) {
+        Way::To(file, Stands::File) => file,
+        Way::To(..) => return Err(NoRoot::Unread(io::Error::other("no regular file"))),
+        Way::Nothing => return Ok(None),
+        Way::Elsewhere => return Err(NoRoot::Elsewhere),
+    };
+    let text = files.text(file.text()).map_err(NoRoot::Unread)?;
+    let common = own.from_here(text.trim()).ok_or(NoRoot::Elsewhere)?;
+    match way(files, &common, &own) {
+        Way::To(common, _) => {
+            let above = common.ancestors().into_iter().nth(1);
+            Ok(above.map(|root| PathBuf::from(root.text())))
+        }
+        Way::Nothing => Ok(None),
+        Way::Elsewhere => Err(NoRoot::Elsewhere),
+    }
+}
+
+/// Where a path leads that a file in the folder `beside` names.
+fn way(files: &dyn Files, path: &Spelling, beside: &Spelling) -> Way {
+    path.way(beside, &|at| files.stands(at))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    /// Where the search is made.
+    const SEARCH: &str = "root_on in crates/hive-claude/src/launch/root.rs";
+
+    /// What a test puts at a path.
+    #[derive(Clone, Debug)]
+    enum Put {
+        Folder,
+        File(&'static str),
+        Link(&'static str),
+        Pipe,
+        /// A file that does not read, as one that is too long.
+        Unread,
+    }
+
+    /// A file system of a test, of any system, which writes down each path that it is asked for, and
+    /// which has a folder wherever something is put below it.
+    struct Noted {
+        system: System,
+        /// Whether it says the path of a folder that it is asked to resolve.
+        resolves: bool,
+        put: BTreeMap<&'static str, Put>,
+        asked: RefCell<Vec<String>>,
+    }
+
+    impl Noted {
+        fn at(&self, path: &str) -> Option<Put> {
+            self.asked.borrow_mut().push(path.to_owned());
+            let above = || {
+                let is_above = |one: &&str| {
+                    let below = one.strip_prefix(path);
+                    below.is_some_and(|below| below.starts_with(['/', '\\']))
+                };
+                self.put.keys().any(is_above).then_some(Put::Folder)
+            };
+            self.put.get(path).cloned().or_else(above)
+        }
+    }
+
+    impl Files for Noted {
+        fn system(&self) -> System {
+            self.system
+        }
+
+        fn resolved(&self, folder: &Path) -> Option<Spelling> {
+            if !self.resolves {
+                return None;
+            }
+            let folder = Folder::new(folder.to_str()?).ok()?;
+            Some(Spelling::of(self.system, &folder)).filter(Spelling::is_absolute)
+        }
+
+        fn stands(&self, path: &str) -> Stands {
+            match self.at(path) {
+                Some(Put::Folder) => Stands::Folder,
+                Some(Put::File(_) | Put::Unread) => Stands::File,
+                Some(Put::Link(text)) => Stands::Link(text.to_owned()),
+                Some(Put::Pipe) => Stands::Other,
+                None => Stands::Nothing,
+            }
+        }
+
+        fn text(&self, file: &str) -> io::Result<String> {
+            match self.at(file) {
+                Some(Put::File(text)) => Ok(text.to_owned()),
+                Some(Put::Unread) => Err(io::Error::other("it does not read")),
+                other => panic!("{file} is read, where {other:?} stands: {SEARCH}"),
+            }
+        }
+    }
+
+    /// What the search finds: the root, no repository, a file that does not read, or a repository that
+    /// lies elsewhere.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Found {
+        Root(&'static str),
+        None,
+        Unread,
+        Elsewhere,
+        Unsure,
+    }
+
+    /// Holds the search from `top` over a worktree there, whose repository is `main`, with some of it
+    /// put in another way, and that nothing was asked of another machine than that of `top`.
+    /// A file system that says no path of a folder finds the same.
+    fn holds(
+        system: System,
+        top: &str,
+        whole: &[(&'static str, Put)],
+        other: &[(&'static str, Put)],
+        found: Found,
+    ) {
+        for resolves in [true, false] {
+            let files = Noted {
+                system,
+                resolves,
+                put: whole.iter().chain(other).cloned().collect(),
+                asked: RefCell::default(),
+            };
+            let root = match root_on(&files, Path::new(top)) {
+                Ok(root) => root.map(|root| root.to_str().expect("a text").to_owned()),
+                Err(NoRoot::Unread(_)) => {
+                    assert_eq!(found, Found::Unread, "{other:?}: {SEARCH}");
+                    continue;
+                }
+                Err(NoRoot::Unsure) => {
+                    assert_eq!(found, Found::Unsure, "{other:?}: {SEARCH}");
+                    let asked = files.asked.borrow();
+                    assert!(asked.is_empty(), "{asked:?}: {SEARCH}");
+                    continue;
+                }
+                Err(NoRoot::Elsewhere) => {
+                    let spelt =
+                        |path: &str| Spelling::of(system, &Folder::new(path).expect("a folder"));
+                    for asked in files.asked.borrow().iter() {
+                        let away = spelt(asked).is_elsewhere(&spelt(top));
+                        assert!(!away, "{asked} was asked for, {other:?}: {SEARCH}");
+                    }
+                    assert_eq!(found, Found::Elsewhere, "{other:?}: {SEARCH}");
+                    continue;
+                }
+            };
+            let wanted = match found {
+                Found::Root(root) => Some(root.to_owned()),
+                Found::None => None,
+                other => panic!("{root:?} is found, and not {other:?}: {SEARCH}"),
+            };
+            assert_eq!(root, wanted, "{other:?}: {SEARCH}");
+        }
+    }
+
+    #[test]
+    fn a_worktree_whose_files_of_git_lead_to_another_machine_has_no_known_root() {
+        let top = r"C:\src\wt";
+        let whole = [
+            (
+                r"C:\src\wt\.git",
+                Put::File("gitdir: C:/src/main/.git/worktrees/wt\n"),
+            ),
+            (
+                r"C:\src\main\.git\worktrees\wt\commondir",
+                Put::File("../..\n"),
+            ),
+            (r"D:\main\.git\worktrees\wt\commondir", Put::File("../..\n")),
+        ];
+        let (git, common) = (whole[0].0, whole[1].0);
+        for (other, found) in [
+            (vec![], Found::Root(r"C:\src\main")),
+            (
+                vec![(git, Put::File("gitdir: ../main/.git/worktrees/wt"))],
+                Found::Root(r"C:\src\main"),
+            ),
+            (
+                vec![(git, Put::File("gitdir: D:/main/.git/worktrees/wt"))],
+                Found::Root(r"D:\main"),
+            ),
+            (vec![(git, Put::Folder)], Found::Root(r"C:\src\wt")),
+            (
+                vec![(r"C:\src\main", Put::Link(r"\??\D:\main"))],
+                Found::Root(r"D:\main"),
+            ),
+            // What names no repository leaves the folder of the `.git` file.
+            (
+                vec![(git, Put::File("gitdir: C:/gone"))],
+                Found::Root(r"C:\src\wt"),
+            ),
+            (vec![(git, Put::File("nothing"))], Found::Root(r"C:\src\wt")),
+            // A path from the current folder of a drive says no place.
+            (vec![(git, Put::File("gitdir: C:main"))], Found::Elsewhere),
+            (vec![(common, Put::File("C:main"))], Found::Elsewhere),
+            (vec![(common, Put::Folder)], Found::Unread),
+            (vec![(common, Put::Pipe)], Found::Unread),
+            (vec![(common, Put::Unread)], Found::Unread),
+            (
+                vec![(common, Put::File("C:/gone"))],
+                Found::Root(r"C:\src\wt"),
+            ),
+            (vec![(git, Put::Pipe)], Found::Unread),
+            (
+                vec![(
+                    git,
+                    Put::File("gitdir: //cedar/work/main/.git/worktrees/wt"),
+                )],
+                Found::Elsewhere,
+            ),
+            (
+                vec![(git, Put::File(r"gitdir: \\?\UNC\cedar\work\main\.git"))],
+                Found::Elsewhere,
+            ),
+            (
+                vec![(git, Put::File(r"gitdir: \\.\pipe\wt"))],
+                Found::Elsewhere,
+            ),
+            (
+                vec![(git, Put::Link(r"\\cedar\work\main\.git"))],
+                Found::Elsewhere,
+            ),
+            (
+                vec![(common, Put::File("//cedar/work/main/.git\n"))],
+                Found::Elsewhere,
+            ),
+            (
+                vec![(common, Put::Link(r"\\cedar\work\commondir"))],
+                Found::Elsewhere,
+            ),
+            (
+                vec![(r"C:\src\main", Put::Link(r"\??\UNC\cedar\work\main"))],
+                Found::Elsewhere,
+            ),
+        ] {
+            holds(System::Windows, top, &whole, &other, found);
+        }
+        // A checkout on a share whose files of git name that share.
+        let shared = [
+            (
+                r"\\cedar\work\wt\.git",
+                Put::File("gitdir: //cedar/work/main/.git/worktrees/wt"),
+            ),
+            (
+                r"\\cedar\work\main\.git\worktrees\wt\commondir",
+                Put::File("../..\n"),
+            ),
+        ];
+        let away = [(
+            shared[0].0,
+            Put::File("gitdir: //cedar/home/main/.git/worktrees/wt"),
+        )];
+        let top = r"\\cedar\work\wt";
+        holds(
+            System::Windows,
+            top,
+            &shared,
+            &[],
+            Found::Root(r"\\cedar\work\main"),
+        );
+        holds(System::Windows, top, &shared, &away, Found::Elsewhere);
+        // Each file is judged by where it lies itself: one on this node names no share, though the
+        // checkout lies there.
+        let own = [
+            (shared[0].0, whole[0].1.clone()),
+            (common, Put::File("//cedar/work/main/.git\n")),
+        ];
+        let linked = [own[0].clone(), (common, Put::Link(r"\\cedar\work\file"))];
+        for other in [own, linked] {
+            holds(System::Windows, top, &shared, &other, Found::Elsewhere);
+        }
+    }
+
+    /// Below a name that Windows reads in two ways, or as a device, nothing is asked for, and the repository of a folder
+    /// above is not taken for that of the workspace. On macOS and Linux it is a name like any other.
+    #[test]
+    fn a_workspace_below_a_name_of_two_ways_has_no_known_root() {
+        let windows = [
+            (r"C:\src\.git", Put::Folder),
+            (r"C:\src\foo \shop\.git", Put::Folder),
+            (r"C:\src\foo..\shop\.git", Put::Folder),
+            (r"C:\src\aux\shop\.git", Put::Folder),
+            (r"C:\src\nul.x\shop", Put::Folder),
+        ];
+        for top in [
+            r"C:\src\foo \shop",
+            r"C:\src\foo \shop\app",
+            r"C:\src\foo ",
+            r"C:\src\foo..\shop",
+            r"C:\src\aux\shop\app",
+            r"C:\src\nul.x\shop",
+        ] {
+            holds(System::Windows, top, &windows, &[], Found::Unsure);
+        }
+        let linux = [
+            ("/src/.git", Put::Folder),
+            ("/src/foo /shop/.git", Put::Folder),
+            ("/src/aux/shop/.git", Put::Folder),
+        ];
+        for system in [System::Linux, System::MacOs] {
+            let own = Found::Root("/src/foo /shop");
+            holds(system, "/src/foo /shop", &linux, &[], own);
+            holds(system, "/src/foo ", &linux, &[], Found::Root("/src"));
+            let own = Found::Root("/src/aux/shop");
+            holds(system, "/src/aux/shop", &linux, &[], own);
+        }
+    }
+
+    /// A file is read whole or not at all.
+    #[test]
+    fn a_file_of_git_past_its_bound_does_not_read() {
+        let file = std::env::temp_dir().join(format!("hive-launch-bound-{}", std::process::id()));
+        let most = usize::try_from(MOST_BYTES).expect("a count of bytes");
+        let read = [most, most + 1].map(|long| {
+            fs::write(&file, vec![b' '; long]).expect("written");
+            let read = Disk.text(file.to_str().expect("a text"));
+            read.ok().map(|text| text.len())
+        });
+        fs::remove_file(&file).expect("the file of the test is taken away");
+        assert_eq!(read, [Some(most), None], "Disk::text: {SEARCH}");
+    }
+
+    /// A link is said as itself on a real disk, also one that leads to nothing, and never followed.
+    #[test]
+    fn a_link_on_the_disk_is_said_as_a_link() {
+        let folder = std::env::temp_dir().join(format!("hive-launch-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        let (near, gone) = (folder.join("near"), folder.join("gone"));
+        for made in [&near, &gone] {
+            fs::create_dir_all(made).expect("a folder is made");
+        }
+        fs::write(folder.join("file"), "text").expect("written");
+        for (target, link) in [(&near, "link"), (&gone, "dangling")] {
+            let link = folder.join(link);
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(target, link).expect("a link is made");
+            #[cfg(windows)]
+            {
+                let made = std::process::Command::new("cmd")
+                    .args(["/D", "/C", "mklink", "/J"])
+                    .args([&link, target])
+                    .output()
+                    .expect("mklink runs");
+                assert!(made.status.success(), "a junction is made: {made:?}");
+            }
+        }
+        fs::remove_dir(&gone).expect("the folder is taken away");
+        let stands = |name: &str| Disk.stands(folder.join(name).to_str().expect("a text"));
+        for link in ["link", "dangling"] {
+            let said = stands(link);
+            assert!(
+                matches!(said, Stands::Link(_)),
+                "{link}: {said:?}, Disk::stands: {SEARCH}"
+            );
+        }
+        for (name, said) in [
+            ("near", Stands::Folder),
+            ("file", Stands::File),
+            ("gone", Stands::Nothing),
+        ] {
+            assert_eq!(stands(name), said, "{name}, Disk::stands: {SEARCH}");
+        }
+        fs::remove_dir_all(&folder).expect("the folder of the test is taken away");
+    }
+
+    #[test]
+    fn the_search_goes_up_and_asks_no_automounter_for_a_machine() {
+        let whole = [
+            (
+                "/srv/wt/.git",
+                Put::File("gitdir: /srv/main/.git/worktrees/wt"),
+            ),
+            ("/srv/wt/app/src", Put::Folder),
+            (
+                "/srv/main/.git/worktrees/wt/commondir",
+                Put::File("../..\n"),
+            ),
+            ("/net/cedar/plain/src", Put::Folder),
+        ];
+        let away = [(
+            "/srv/wt/.git",
+            Put::File("gitdir: /net/cedar/main/.git/worktrees/wt"),
+        )];
+        let process = [("/srv/wt/.git", Put::File("gitdir: /proc/self/cwd"))];
+        for system in [System::Linux, System::MacOs] {
+            holds(
+                system,
+                "/srv/wt/app/src",
+                &whole,
+                &[],
+                Found::Root("/srv/main"),
+            );
+            holds(system, "/srv/wt/app/src", &whole, &away, Found::Elsewhere);
+            holds(system, "/srv/plain", &whole, &[], Found::None);
+        }
+        holds(System::Linux, "/srv/wt", &whole, &process, Found::Elsewhere);
+        let files = Noted {
+            system: System::Linux,
+            resolves: true,
+            put: whole.into_iter().collect(),
+            asked: RefCell::default(),
+        };
+        let root = root_on(&files, Path::new("/net/cedar/plain/src"));
+        assert!(matches!(root, Ok(None)), "{root:?}: {SEARCH}");
+        let asked = files.asked.borrow();
+        assert!(
+            !asked.iter().any(|path| path == "/net/.git"),
+            "{asked:?}: {SEARCH}"
+        );
+    }
+}

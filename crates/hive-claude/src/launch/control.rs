@@ -108,6 +108,7 @@ use hive_core::time::Timestamp;
 use super::args::Definition;
 use super::env::{Login, anthropic_folder, make_anthropic_folder};
 use super::profile::{LOCAL, PROJECT, SETTINGS, Settings, Where};
+use super::root::{NoRoot, repository_root};
 use super::rules::{self, Hook};
 use super::spawn::{Held, Lines, Spawn};
 use super::stream::{Waiting, Waits, limits};
@@ -685,8 +686,10 @@ impl ClaudeControl {
 /// workspace's two, and the local settings at the root of the workspace's repository where that
 /// root is not the workspace ([`repository_root`]). A file that is not there is none, and one that
 /// is there and cannot be read is refused as one that does not read. A `.git` file that does not
-/// read leaves the root unknown, and is refused as the local settings at the root that do not
-/// read.
+/// read leaves the root unknown, as does a `commondir` to which it leads, and is refused with that
+/// reason ([`Refused::UnreadGit`]). Files of git that lead to another machine leave it unknown too
+/// ([`Refused::Elsewhere`]), and so does a workspace whose own path can be read in more than one way
+/// ([`Refused::Unsure`]).
 pub fn settings(profile: &Path, workspace: &Path) -> Result<Settings, Refused> {
     let read = |path: PathBuf, at: Where| match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -700,7 +703,9 @@ pub fn settings(profile: &Path, workspace: &Path) -> Result<Settings, Refused> {
         root_local: match repository_root(workspace) {
             Ok(Some(root)) if root != workspace => read(root.join(LOCAL), Where::RootLocal)?,
             Ok(_) => None,
-            Err(_) => return Err(Refused::Unread(Where::RootLocal)),
+            Err(NoRoot::Unread(_)) => return Err(Refused::UnreadGit),
+            Err(NoRoot::Elsewhere) => return Err(Refused::Elsewhere),
+            Err(NoRoot::Unsure) => return Err(Refused::Unsure),
         },
         managed: Vec::new(),
     })
@@ -714,32 +719,6 @@ fn managed(files: &[PathBuf]) -> Vec<Vec<u8>> {
         .iter()
         .filter_map(|file| fs::read(file).ok())
         .collect()
-}
-
-/// The root at which Claude Code keeps the local settings of the git repository that holds this
-/// folder: the nearest folder at or above it that holds `.git`, and where that `.git` is the file
-/// of a worktree, the root of the main checkout, the folder above the common folder of git that the
-/// worktree's folder of git names in its `commondir`. `None` outside a git repository.
-///
-/// It fails closed: where the `.git` file names no folder of git, or that folder has no
-/// `commondir` that resolves, as in a submodule, the root is the folder that holds the `.git`
-/// file, so its local settings are still read. A `.git` file that does not read is the error.
-pub fn repository_root(folder: &Path) -> io::Result<Option<PathBuf>> {
-    let Some(root) = folder.ancestors().find(|at| at.join(".git").exists()) else {
-        return Ok(None);
-    };
-    let git = root.join(".git");
-    if git.is_dir() {
-        return Ok(Some(root.to_path_buf()));
-    }
-    let named = fs::read_to_string(&git)?;
-    let main = || {
-        let own = root.join(named.trim().strip_prefix("gitdir:")?.trim());
-        let common = fs::read_to_string(own.join("commondir")).ok()?;
-        let common = fs::canonicalize(own.join(common.trim())).ok()?;
-        Some(common.parent()?.to_path_buf())
-    };
-    Ok(Some(main().unwrap_or_else(|| root.to_path_buf())))
 }
 
 /// The account of a placement, where it names one.

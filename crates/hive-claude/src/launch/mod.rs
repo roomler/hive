@@ -35,6 +35,7 @@ pub mod args;
 pub mod control;
 pub mod env;
 pub mod profile;
+pub mod root;
 pub mod rules;
 pub mod spawn;
 pub mod stream;
@@ -132,6 +133,15 @@ pub enum Refused {
     HooksOff(Where),
     /// This settings file is there and does not read as JSON.
     Unread(Where),
+    /// A file of git in the workspace does not read, its `.git` or the `commondir` to which that leads
+    /// ([`root`]), so the local settings of its repository are not known.
+    UnreadGit,
+    /// The files of git in the workspace lead to another machine, or nobody can tell where they lead
+    /// ([`root`]), so the local settings of its repository are not known.
+    Elsewhere,
+    /// The path of the workspace can be read in more than one way ([`root`]), so the files that the
+    /// session would read are not known.
+    Unsure,
     /// This settings file sets this variable, which overrides what Hive sets in one place.
     Overridden(Where, &'static str),
     /// This settings file of the workspace sets `apiKeyHelper`, whose key ranks above the login of
@@ -185,6 +195,15 @@ impl fmt::Display for Refused {
                 "{at} turns every hook off, so no hook would report the session and no rule would act in it: take `disableAllHooks` out"
             ),
             Self::Unread(at) => write!(f, "{at} does not read as JSON"),
+            Self::UnreadGit => f.write_str(
+                "a file of git in the workspace, its `.git` or the `commondir` to which that leads, does not read, so the local settings of its repository are not known: make the worktree again, or launch in another checkout",
+            ),
+            Self::Elsewhere => f.write_str(
+                "the files of git in the workspace, its `.git` or the `commondir` to which that leads, lead to another machine, or to where nobody can tell, so the local settings of its repository are not known: launch in a checkout that lies on one machine with its repository, or make the worktree again where both name that machine alike",
+            ),
+            Self::Unsure => f.write_str(
+                "the path of the workspace can be read in more than one way, as with a folder whose name ends in a blank or is that of a device, so the settings that the session would read are not known: launch in a folder with a plain path",
+            ),
             Self::Overridden(at, name) => write!(
                 f,
                 "{at} sets {name} in its `env`, which overrides what Hive sets for the session in one place: move it out"
