@@ -57,7 +57,8 @@
 //! same words. `--json` prints what each step did (`steps::Outcome`).
 //!
 //! **Undo** keeps the home, with its database and logs, unless `--remove-home` is given, and says
-//! where it is. With it, nothing that setup or the daemon wrote is left. On Windows, undo run from
+//! where it is. With it, nothing that setup or the daemon wrote is left, and what Hive did not make
+//! stays ([`made`]). On Windows, undo run from
 //! the installed binary removes that binary after it has ended (`remove`).
 //!
 //! The calls into blocks that are built beside this one go through [`joins`], one line each.
@@ -74,6 +75,7 @@ pub mod guard;
 pub mod harness;
 pub mod joins;
 pub mod layout;
+pub mod made;
 pub mod path;
 pub mod record;
 #[cfg(windows)]

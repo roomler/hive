@@ -10,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use hive::daemon::ids;
 use hive::daemon::install::{Entry, Installed as Entered, installed};
 use hive::setup::record::{self, LogonDone};
 use hive::setup::steps::{Outcome, State};
@@ -208,6 +209,203 @@ fn undo_with_remove_home_keeps_a_folder_that_holds_no_hive() {
         fs::read_to_string(&letter).expect("the letter stays"),
         "kept"
     );
+}
+
+/// What the step of the home says in an outcome, and its state.
+fn of_the_home(outcome: &Outcome) -> (State, String) {
+    let step = outcome.steps.iter().find(|ran| ran.step == "remove_home");
+    let step = step.expect("the step of the home is named");
+    (step.state, step.says.clone())
+}
+
+/// A home made in a folder that held files of the person, who wrote more into it since: undo takes
+/// what Hive made and nothing else, says what stays, before in the dry run and after, and ends
+/// with 0. The next undo finds no Hive there.
+#[test]
+fn undo_with_remove_home_keeps_what_a_person_has_in_the_home() {
+    let folders = Folders::new("setup-prefix-theirs");
+    let home = folders.prefix_home();
+    let write = |path: &str| {
+        let file = home.join(path);
+        fs::create_dir_all(file.parent().expect("a folder")).expect("its folder is made");
+        fs::write(file, "kept").expect("the file is written");
+    };
+    write("letters/letter.txt");
+    write("notes.txt");
+    let words = ["--no-logon", "--no-harness"];
+    outcome(&folders.setup(this_build(), &words), 0);
+    write("rules.toml");
+    write("logs/mine.txt");
+
+    let undo = ["--no-logon", "--no-harness", "--undo", "--remove-home"];
+    let mut would = undo.to_vec();
+    would.push("--dry-run");
+    let (state, says) = of_the_home(&outcome(&folders.setup(this_build(), &would), 0));
+    let stays = PathBuf::from("logs").join("mine.txt");
+    let stays = format!(
+        "it holds 4 entries that Hive did not make: letters, {}, notes.txt, rules.toml",
+        stays.display()
+    );
+    assert_eq!(state, State::Planned);
+    assert!(says.ends_with(&stays), "{says}");
+    for path in [FILE, "setup/install.json", "logs/daemon.log", "notes.txt"] {
+        assert!(home.join(path).is_file(), "the dry run removes no {path}");
+    }
+
+    let (state, says) = of_the_home(&outcome(&folders.setup(this_build(), &undo), 0));
+    assert_eq!(state, State::Done);
+    assert!(says.ends_with(&stays), "{says}");
+    let left: Vec<PathBuf> = listed(&home).into_keys().collect();
+    let expected = [
+        "letters",
+        "letters/letter.txt",
+        "logs",
+        "logs/mine.txt",
+        "notes.txt",
+        "rules.toml",
+    ];
+    assert_eq!(left, expected.map(PathBuf::from));
+
+    let (state, says) = of_the_home(&outcome(&folders.setup(this_build(), &undo), 0));
+    assert_eq!(state, State::Skipped);
+    assert!(says.contains("holds no Hive"), "{says}");
+    assert_eq!(listed(&home).len(), expected.len());
+}
+
+/// A folder in which another program has files under names of Hive's: setup and its dry run refuse it
+/// and change nothing, and undo finds no Hive there and takes nothing.
+#[test]
+fn setup_refuses_a_folder_that_holds_names_of_hives_and_is_no_home() {
+    let folders = Folders::new("setup-prefix-strangers");
+    let other = folders.test.folder().join("other");
+    for (file, text) in [
+        ("hive.db", "SQLite format 3\0 of another program"),
+        ("ids.json", "{\"customers\":[1,2,3]}"),
+        ("open.html", "a page"),
+        ("vault/files/team/mail.age", "a letter"),
+        ("letter.txt", "a letter"),
+    ] {
+        let file = other.join(file);
+        fs::create_dir_all(file.parent().expect("a folder")).expect("its folder is made");
+        fs::write(file, text).expect("the file is written");
+    }
+    let before = listed(folders.test.folder());
+    let named = other.to_str().expect("a path of the test is text");
+    let words = ["--home", named, "--no-logon", "--no-harness"];
+    for more in [&[][..], &["--dry-run"]] {
+        let ran = folders.setup(this_build(), &[&words[..], more].concat());
+        assert_eq!(ran.status.code(), Some(1), "{}", said(&ran));
+        let said = String::from_utf8_lossy(&ran.stderr);
+        assert!(
+            said.contains("is no home of Hive, and holds 4 entries under names that Hive gives its own files: hive.db, ids.json, open.html, vault"),
+            "{said}"
+        );
+        assert_eq!(listed(folders.test.folder()), before, "nothing changed");
+    }
+    let undo = [&words[..], &["--undo", "--remove-home"]].concat();
+    let (state, says) = of_the_home(&outcome(&folders.setup(this_build(), &undo), 0));
+    assert_eq!(state, State::Skipped);
+    assert!(says.contains("holds no Hive"), "{says}");
+    assert_eq!(listed(folders.test.folder()), before, "nothing changed");
+}
+
+/// The input of a hook of a session that is still open.
+const HOOK: &[u8] = br#"{"session_id":"10000000-0000-4000-8000-000000000001","transcript_path":"/work/shop/t.jsonl","cwd":"/work/shop","hook_event_name":"UserPromptSubmit","prompt":"Look."}"#;
+
+/// Runs the hook of Claude Code in `home`, as a session with Hive's hooks does.
+fn hook(home: &Path) {
+    let starts = starts();
+    let mut child = Command::new(this_build())
+        .args(["hook", "claude-code"])
+        .env("HIVE_HOME", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the hook starts");
+    drop(starts);
+    std::io::Write::write_all(&mut child.stdin.take().expect("its input"), HOOK)
+        .expect("it takes the input");
+    assert!(child.wait().expect("it ends").success());
+}
+
+/// A person who deletes the home by hand while a session still has Hive's hooks finds it there again
+/// with the next hook: setup goes on in it and says so, and undo takes it away.
+#[test]
+fn setup_goes_on_in_a_home_that_was_deleted_and_that_a_hook_made_again() {
+    let folders = Folders::new("setup-prefix-deleted");
+    let home = folders.prefix_home();
+    let words = ["--no-logon", "--no-harness"];
+    let undo = ["--no-logon", "--no-harness", "--undo", "--remove-home"];
+    outcome(&folders.setup(this_build(), &words), 0);
+    let stopped = run(this_build(), ["daemon", "stop"], &home, &folders.profile);
+    assert!(stopped.status.success(), "{}", said(&stopped));
+    // The log of a real start is told by its bytes, as what a first start that was killed leaves.
+    let alone = folders.test.folder().join("alone");
+    let log = Path::new("logs").join("daemon.log");
+    fs::create_dir_all(alone.join("logs")).expect("a folder of a log");
+    fs::copy(home.join(&log), alone.join(&log)).expect("the log is copied");
+    assert_eq!(hive::setup::made::unproven(&alone).left, [log]);
+
+    // Windows lets go of the files of the process a moment after its end.
+    let mut tries = 0;
+    while let Err(error) = fs::remove_dir_all(&home) {
+        tries += 1;
+        assert!(tries < 100, "the person deletes the home: {error}");
+        hive::setup::joins::pause(std::time::Duration::from_millis(100));
+    }
+    hook(&home);
+    let spooled = Path::new("spool").join("claude-code").join("open.log");
+    assert!(home.join(&spooled).is_file());
+
+    let mut would = words.to_vec();
+    would.push("--dry-run");
+    for words in [&would[..], &words] {
+        let set_up = outcome(&folders.setup(this_build(), words), 0);
+        assert_eq!(set_up.steps[0].step, "home");
+        let says = &set_up.steps[0].says;
+        assert!(
+            says.contains("holds what an earlier Hive or its hooks left there")
+                && says.ends_with(&spooled.display().to_string()),
+            "{says}"
+        );
+    }
+    let again = outcome(&folders.setup(this_build(), &words), 0);
+    assert_ne!(again.steps[0].step, "home", "it is a home now");
+    let (state, says) = of_the_home(&outcome(&folders.setup(this_build(), &undo), 0));
+    assert_eq!(state, State::Done, "{says}");
+    assert!(!home.exists());
+
+    // The hook comes once more after undo, and an import beside it: undo takes that as well.
+    hook(&home);
+    let projects = folders.test.folder().join("projects");
+    fs::create_dir_all(&projects).expect("a folder of transcripts");
+    let projects = projects.to_str().expect("a path of the test is text");
+    run(
+        this_build(),
+        ["import", "transcripts", projects],
+        &home,
+        &folders.profile,
+    );
+    assert!(home.join("import").join("claude-code").is_file());
+    let (state, says) = of_the_home(&outcome(&folders.setup(this_build(), &undo), 0));
+    assert_eq!(state, State::Done, "{says}");
+    assert!(!home.exists());
+}
+
+/// An undo that ended after the record went, as one of an earlier build may: the next finds the
+/// database and takes the home away.
+#[test]
+fn undo_with_remove_home_goes_on_where_the_record_went_first() {
+    let folders = Folders::new("setup-prefix-no-record");
+    let words = ["--no-logon", "--no-harness"];
+    outcome(&folders.setup(this_build(), &words), 0);
+    let home = folders.prefix_home();
+    record::remove(&home).expect("the record goes");
+    let undo = ["--no-logon", "--no-harness", "--undo", "--remove-home"];
+    let (state, says) = of_the_home(&outcome(&folders.setup(this_build(), &undo), 0));
+    assert_eq!(state, State::Done, "{says}");
+    assert!(!home.exists());
 }
 
 #[test]
@@ -507,6 +705,8 @@ fn an_upgrade_under_a_prefix_replaces_the_binary_and_keeps_the_home() {
         hive::setup::binary::leftovers(&folders.program()).is_empty(),
         "nothing is left beside the program"
     );
+    // A file of the person would stay, and the prefix with it.
+    fs::remove_file(&kept).expect("the person takes the file out");
     outcome(
         &folders.setup(
             &folders.program(),
@@ -646,6 +846,13 @@ fn a_database_whose_version_cannot_be_read_stops_setup_before_it_changes_anythin
     let folders = Folders::new("setup-prefix-unread");
     let home = folders.prefix_home();
     fs::create_dir_all(&home).expect("the home is made");
+    // A home of Hive by its ids, whose database is damaged. Without them, the folder is no home, and
+    // setup refuses it before the guard.
+    ids::kept(&home, || {
+        draw(&SimulatedClock::new(Timestamp::MIN), &SeededEntropy::new(8))
+            .map_err(std::io::Error::other)
+    })
+    .expect("the ids are written");
     let file = home.join(FILE);
     fs::write(&file, b"no database").expect("the file is written");
     let before = listed(folders.test.folder());

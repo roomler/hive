@@ -9,6 +9,7 @@
 //! Claude Code is a folder of the test, which `hive setup claude` (block B12) writes.
 
 mod binary;
+mod made;
 mod plan;
 mod prefix;
 
