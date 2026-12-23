@@ -34,6 +34,8 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use super::spool::is_named;
+
 /// The name of the file in the home whose lock the daemon of the home holds.
 pub const LOCK_FILE: &str = "daemon.lock";
 
@@ -115,8 +117,15 @@ impl HomeLock {
         &self.path
     }
 
+    /// Whether the lock file at the path of the home is still the one whose lock this is: it is not
+    /// where the folder of the home, or the file alone, was removed or replaced since. A system that
+    /// does not say is no sign of that.
+    pub fn stands(&self) -> bool {
+        is_named(&self.file, &self.path).unwrap_or(true)
+    }
+
     /// Lets go of the lock: the last act of a stop.
-    pub fn release(self) -> io::Result<()> {
+    pub fn release(&self) -> io::Result<()> {
         self.file.unlock()
     }
 }
@@ -265,6 +274,20 @@ mod tests {
             );
             drop(copy);
         }
+    }
+
+    /// The lock knows its file from another of the same name, and from none.
+    #[test]
+    fn a_lock_whose_file_is_gone_or_another_stands_no_more() {
+        let home = Home::new("lock-stands").expect("a home of the test");
+        let lock = HomeLock::take(home.folder()).expect("the lock is taken");
+        assert!(lock.stands());
+        let file = home.folder().join(LOCK_FILE);
+        std::fs::remove_file(&file).expect("the file goes under its lock");
+        assert!(!lock.stands(), "no file is there");
+        let other = HomeLock::take(home.folder()).expect("the lock of a new file");
+        assert!(!lock.stands(), "another file is there");
+        assert!(other.stands());
     }
 
     #[test]

@@ -117,7 +117,7 @@ use serde_json::Value;
 use tokio::sync::oneshot;
 
 use super::diagnostics::Diagnostics;
-use super::parts::{Part, With};
+use super::parts::{Part, Stands, With, stays};
 use super::quiet::Look;
 #[cfg(doc)]
 use super::served::QUIET;
@@ -138,6 +138,8 @@ pub const GIVE_WAY_MOST: Duration = Duration::from_secs(60);
 #[derive(Default)]
 pub struct Import {
     running: Option<Running>,
+    /// What it was told of its home ([`Part::home_stands`]).
+    stands: Option<Stands>,
 }
 
 /// The word to the hub that the importer of Claude Code runs, for as long as it stands: told as it
@@ -195,6 +197,10 @@ impl Part for Import {
         "import"
     }
 
+    fn home_stands(&mut self, stands: &Stands) {
+        self.stands = Some(Arc::clone(stands));
+    }
+
     fn start(&mut self, with: &With<'_>) -> io::Result<()> {
         let reader = match with.log.reader() {
             Ok(reader) => reader,
@@ -219,6 +225,7 @@ impl Part for Import {
         };
         let home = with.home.to_owned();
         let diagnostics = with.diagnostics.clone();
+        let stands = self.stands.clone().unwrap_or_else(stays);
         // No session that nothing sees ends before the first whole look (`unseen.rs`).
         let importing = Importing::told(with.writer);
         let (stop, stopped) = oneshot::channel();
@@ -235,7 +242,7 @@ impl Part for Import {
                 match Importer::claude_code(&home, &mut keeper) {
                     Ok(started) => {
                         let say = |line: String| said.say(format!("hive daemon: {line}"));
-                        run(started, &mut keeper, &say, stopped);
+                        run(started, &mut keeper, &say, &stands, stopped);
                     }
                     Err(error) => said.say(off(&error)),
                 }
@@ -272,11 +279,15 @@ impl Part for Import {
 
 /// The body of the thread of the importer: a tick at once and then every [`TICK`](importer::TICK),
 /// on the timer of the daemon's sources, as [`importer::run`] ticks, each through [`tick`], until
-/// `stop` is sent or dropped, and then the progress that waits. What a tick says goes to `say`.
+/// `stop` is sent or dropped, and then the progress that waits. What a tick says goes to `say`. It
+/// ends where the home is not the daemon's any more, as `stands` says before each tick and at the
+/// stop: the memory of the importer is written by the path of the home, and there it would take the
+/// place of the memory of another daemon.
 fn run(
     mut importer: Importer,
     keeper: &mut Keeper,
     say: &dyn Fn(String),
+    stands: &Stands,
     mut stop: oneshot::Receiver<()>,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -291,7 +302,7 @@ fn run(
             return;
         }
     };
-    loop {
+    while stands() {
         for line in tick(&mut importer, keeper).said {
             say(line);
         }
@@ -302,8 +313,10 @@ fn run(
             }
         });
         if stopped {
-            for line in importer.stop(keeper).said {
-                say(line);
+            if stands() {
+                for line in importer.stop(keeper).said {
+                    say(line);
+                }
             }
             return;
         }

@@ -405,6 +405,10 @@
 //! call that holds the hub holds no stop. Any other request on that path, as one with the
 //! credential of a page, is asked of the hub, as every other request is.
 //!
+//! A daemon whose home was deleted or replaced under it stops by itself, once a pass over the spool
+//! or a tick of the importer finds it so, takes nothing of the spool at the path, writes nothing of
+//! its own there, and ends with 1 (`listen/standing.rs`).
+//!
 //! The first act of every stop is the removal of `api.json`, so that a client that looks for the
 //! daemon from then on finds none, however the rest of the stop goes. Each live stream then ends
 //! after the frame under way (`live.rs`), and a body of telemetry under way gives way to the hooks
@@ -500,7 +504,7 @@ use super::kept::{self, KEPT_FILE, Kept, Took, read_kept, write_kept};
 use super::live::{self, Feeding, Live, OwnReader, Ran};
 use super::lock::{HomeLock, NotTaken};
 use super::logs::{Rotating, Rotation, Stamped, says};
-use super::parts::{self, Part, With};
+use super::parts::{self, Part, Stands, With};
 use super::paths::Own;
 use super::readings;
 use super::ruled::Since;
@@ -518,8 +522,10 @@ use crate::rules::making::{Definitions, HomeProfiles};
 use crate::scheduler::{self, NotJoined, Seams};
 
 mod front;
+mod standing;
 
 use front::{Facing, Front, OPENS_AFTER};
+use standing::Standing;
 
 /// How long the daemon waits on a client, and how often it looks at its spool, by numbers of its
 /// own (the module doc, The serving and The stop). The contract binds no server to them.
@@ -1385,30 +1391,43 @@ pub fn serve_within(
             hub.clock(),
         )
     };
-    let mut parts = match started_parts(&home, &diagnostics, port, &hub, bounds.grace) {
+    let asked = Arc::new(Notify::new());
+    let standing = Arc::new(Standing::new(
+        home.clone(),
+        lock,
+        diagnostics.clone(),
+        Arc::clone(&asked),
+    ));
+    let stands: Stands = {
+        let standing = Arc::clone(&standing);
+        Arc::new(move || standing.stands())
+    };
+    let started = started_parts(&home, &stands, &diagnostics, port, &hub, bounds.grace);
+    let mut parts = match started {
         Ok(parts) => parts,
         Err(error) => {
             let _ = remove_api_file(&home);
             let _ = closed(running);
             close_takes(&takes);
+            let _ = standing.leave();
             return Err(error);
         }
     };
-    let asked = Arc::new(Notify::new());
-    let first = home.clone();
+    let first = Arc::clone(&standing);
     let heard = Arc::clone(&asked);
     let stopped = async move {
         tokio::select! {
             () = stopped => {}
             () = heard.notified() => {}
         }
-        let _ = remove_api_file(&first);
+        let _ = first.remove_api_file();
         // Each live stream ends after the frame under way, so that the grace waits on none. The
         // end takes no lock of the hub, which a call under way may hold for minutes, so that the
         // grace begins here (the module doc, The stop).
         stop_begins(&ending, &flight);
     };
     let stopping = Arc::new(Stopping::default());
+    let of_the_ends = Arc::clone(&stands);
     let drain = Arc::new(Drain {
         home: home.clone(),
         hub: Arc::clone(&hub),
@@ -1419,6 +1438,7 @@ pub fn serve_within(
         flight: Arc::default(),
         sessions: Mutex::default(),
         missed: Mutex::default(),
+        stands,
     });
     let before: Before = Some({
         let drain = Arc::clone(&drain);
@@ -1455,7 +1475,7 @@ pub fn serve_within(
                     "hive daemon: the spool was not drained, so the next start takes it: {error}"
                 )),
             }
-            runtime.spawn(close_on_the_tick(Arc::clone(&hub)));
+            runtime.spawn(close_on_the_tick(Arc::clone(&hub), of_the_ends));
             runtime.spawn(look_on_the_clock(Arc::clone(&hub)));
             runtime.spawn(decide_on_notice(Arc::clone(&hub)));
             if let Some(watching) = watching {
@@ -1506,21 +1526,28 @@ pub fn serve_within(
     for part in parts.iter_mut().rev() {
         part.stop();
     }
-    let stored = closed(running);
+    let stored = if standing.stands() {
+        closed(running)
+    } else {
+        let_the_store_go(running)
+    };
     if let Err(error) = &stored {
         diagnostics.say(format!(
             "hive daemon: the store did not close cleanly: {error}"
         ));
     }
-    if let Some(late) = late {
+    // The count belongs to the home of this daemon, and not to another at its path.
+    if let Some(late) = late
+        && standing.stands()
+    {
         late.run();
     }
     // A call of the hub that the runtime did not wait for may hold the hub still, and with it the
     // file of the record, which a start that follows could not read on Windows.
     close_takes(&takes);
-    let removed = remove_api_file(&home);
-    let released = lock.release();
-    served.and(stored).and(removed).and(released)
+    let removed = standing.remove_api_file();
+    let left = standing.leave();
+    served.and(stored).and(removed).and(left)
 }
 
 /// Tells the drain to end once the stop is set (the module doc, The stop), and says whether its
@@ -1638,6 +1665,22 @@ fn closed(running: Running) -> io::Result<()> {
         .map_err(|error: StoreError| io::Error::other(format!("the store did not close: {error}")))
 }
 
+/// Ends the writer thread of the store as [`closed`] does, and lets the store go without its close,
+/// where the home at the path is another's, or none (`listen/standing.rs`). The close removes the
+/// files of the bodies that wait for it by the path of the home, where the same body may be one of
+/// the other home. The files that the store holds open are those of the home that went, wherever it
+/// is now: it is not marked as closed, so the next opening of it checks it and goes on from its
+/// journal, which holds every commit.
+fn let_the_store_go(running: Running) -> io::Result<()> {
+    match running.stop() {
+        Ok(store) => {
+            drop(store);
+            Ok(())
+        }
+        Err(error) => Err(io::Error::other(format!("the store did not end: {error}"))),
+    }
+}
+
 /// The drain of the spool of a home into its hub (the module doc, The start and The serving).
 ///
 /// Its locks are taken in one order: where a thread holds two of them, it took the lock of the hub
@@ -1668,6 +1711,8 @@ struct Drain {
     /// marked: the handing ahead of an end passes over it, as over a file of another session,
     /// until a read of it ([`Drain::learned`], the module doc, The serving).
     missed: Mutex<HashMap<PathBuf, u32>>,
+    /// Whether the home at the path is still the one of the daemon (`listen/standing.rs`).
+    stands: Stands,
 }
 
 /// What became of the hook of a file in flight once its job ended, as one that waits for it learns
@@ -1800,7 +1845,11 @@ impl Drain {
     /// batches it settles once the store is synced through them ([`once_synced`]), and then reads
     /// once the session of each hook of Claude Code that it left and the drain does not know yet
     /// ([`Drain::learn`]). A pass that ended before the last hook gives what it did with its error.
+    /// A pass over the spool of a home that is not the daemon's any more touches nothing.
     fn pass(&self) -> Result<Drained, Cut> {
+        if !(self.stands)() {
+            return Ok(Drained::default());
+        }
         let drained = spool::drain_batched(
             &self.home,
             BATCH_MOST,
@@ -1881,7 +1930,7 @@ impl Drain {
     /// is handed after the look. A daemon that stops, and an answer that refuses the hook for
     /// anything but what it holds or a busy keeper, are an error.
     fn hand(&self, hook: &Spooled, body: &[u8], flying: &mut Flying) -> io::Result<Hand> {
-        if self.stopping.stops() {
+        if self.stopping.stops() || !(self.stands)() {
             return Err(io::Error::other("the daemon stops"));
         }
         let host = format!("127.0.0.1:{}", self.port);
@@ -2713,13 +2762,27 @@ async fn drain_on_the_tick(tick: mpsc::SyncSender<()>, every: Duration) {
 
 /// The tick of the ends: a minute after the last tick, or `AGAIN_MS` after one that folded a group
 /// (`Hub::ticked`), the hub takes a tick ([`tick_of_the_ends`]), on the timer of the daemon. It
-/// runs until the runtime of the serving ends.
-async fn close_on_the_tick(hub: Arc<Mutex<Hub<SqliteStore>>>) {
+/// runs until the runtime of the serving ends, or the home is another.
+async fn close_on_the_tick(hub: Arc<Mutex<Hub<SqliteStore>>>, stands: Stands) {
     let mut wait = CLOSE_EVERY;
     loop {
         Deadline::after(wait).await;
-        wait = tick_of_the_ends(&hub).await;
+        match tick_in_the_home(&hub, &stands).await {
+            Some(next) => wait = next,
+            None => return,
+        }
     }
+}
+
+/// One tick of the ends ([`tick_of_the_ends`]) and the wait after it, or `None` with no tick where
+/// the home is not the daemon's any more, as `stands` says (`listen/standing.rs`): the tick writes
+/// the watch of the harnesses, the count of the asks that no rule answered and the record of the
+/// takes by the path of the home.
+async fn tick_in_the_home(hub: &Arc<Mutex<Hub<SqliteStore>>>, stands: &Stands) -> Option<Duration> {
+    if !stands() {
+        return None;
+    }
+    Some(tick_of_the_ends(hub).await)
 }
 
 /// One tick of the ends: the hub rebuilds its projections apart where they do not follow the log or
@@ -2954,12 +3017,14 @@ fn drained_line(home: &Path, drained: Result<&Drained, &io::Error>) -> Option<St
     }
 }
 
-/// Starts the parts of the daemon (`parts.rs`) in the order of their list, each given the writer
-/// of the store through `hub`, the clock of the hub, the port on which the daemon serves and the
-/// log as `hub` lends it, and the grace of the stop. A part that does not start stops those that
-/// started before it, in the reverse order, and its error ends the start.
+/// Starts the parts of the daemon (`parts.rs`) in the order of their list, each told to ask
+/// `stands` whether the home is still the daemon's, and given the writer of the store through
+/// `hub`, the clock of the hub, the port on which the daemon serves and the log as `hub` lends it,
+/// and the grace of the stop. A part that does not start stops those that started before it, in the
+/// reverse order, and its error ends the start.
 fn started_parts(
     home: &Path,
+    stands: &Stands,
     diagnostics: &Diagnostics,
     port: u16,
     hub: &Arc<Mutex<Hub<SqliteStore>>>,
@@ -2978,6 +3043,7 @@ fn started_parts(
     };
     let mut started: Vec<Box<dyn Part>> = Vec::new();
     for mut part in parts::parts() {
+        part.home_stands(stands);
         if let Err(error) = part.start(&with) {
             for begun in started.iter_mut().rev() {
                 begun.stop();
@@ -4888,6 +4954,7 @@ mod tests {
     use crate::daemon::keep::Keeper;
     use crate::daemon::keep::testing::Holding;
     use crate::daemon::live::Feed;
+    use crate::daemon::lock::LOCK_FILE;
     use crate::daemon::ruled::late::{self, Went};
     use crate::daemon::served::{Flight, Flying as HubJob};
     use crate::daemon::sources::Hand;
@@ -8040,6 +8107,321 @@ mod tests {
         stop_serving(stop, &served);
     }
 
+    /// Keeps a hook in the spool of `home`, as its shim does.
+    fn kept_in(home: &TestHome, n: u8, session: &str) {
+        let kept = spool::keep(
+            home.folder(),
+            "claude-code",
+            &stamp_of(n),
+            session_start(session).as_bytes(),
+            &spool::BOUND,
+        );
+        assert!(matches!(kept, Ok(spool::Kept::File(_))), "{kept:?}");
+    }
+
+    /// How many hooks wait in the spool of `home`.
+    fn waits_in(home: &TestHome) -> usize {
+        spool::waiting(home.folder())
+            .unwrap_or_else(|why| panic!("the spool does not list: {why}"))
+            .len()
+    }
+
+    /// Waits until a daemon that served ended by itself since its home was gone, which it said once.
+    fn ended_for_its_home(
+        served: &mpsc::Receiver<io::Result<()>>,
+        said: &crate::daemon::diagnostics::Queue,
+    ) {
+        let error = served
+            .recv_timeout(WAIT)
+            .expect("the daemon stops by itself")
+            .expect_err("the end says why");
+        let error = error.to_string();
+        assert!(error.contains("deleted or replaced under it"), "{error}");
+        let lines = said.taken();
+        assert_eq!(
+            lines.matches("takes nothing more of its spool").count(),
+            1,
+            "the daemon says it once: {lines}"
+        );
+    }
+
+    /// A daemon whose home was moved away under it, or deleted, takes no hook that a shim keeps for
+    /// the home at the path, leaves the `api.json` there, which is another daemon's, and stops by
+    /// itself (`listen/standing.rs`). It makes nothing at a path where nothing is.
+    #[cfg(unix)]
+    #[test]
+    fn a_daemon_whose_home_is_another_takes_nothing_of_it_and_stops() {
+        for another in [true, false] {
+            let home = TestHome::new("replaced").expect("a home of the test");
+            let away = TestHome::new("replaced-away").expect("a place to move it to");
+            let new = TestHome::new("replaced-by").expect("another home");
+            kept_in(&new, 1, "new");
+            std::fs::write(new.folder().join(API_FILE), "of another daemon").expect("its file");
+            let (diagnostics, said) = Diagnostics::new();
+            let started = started_saying(&home, diagnostics);
+            let hub = Arc::clone(&started.hub);
+            let (_stop, served) = serving_within(
+                started,
+                Bounds {
+                    spool: TICK,
+                    ..Bounds::DAEMON
+                },
+            );
+            std::fs::rename(home.folder(), away.folder()).expect("the home moves away");
+            // An ask that no rule answered, which a stop writes into the home of the daemon.
+            let late = (hub.lock().unwrap_or_else(PoisonError::into_inner)).count_in(home.folder());
+            late.count(
+                Point::ToolAboutToRun,
+                Went::On,
+                Timestamp::from_unix_millis(1_893_456_000_000).expect("a time"),
+            );
+            if another {
+                std::fs::rename(new.folder(), home.folder()).expect("another takes its place");
+            }
+            ended_for_its_home(&served, &said);
+            if another {
+                assert_eq!(
+                    waits_in(&home),
+                    1,
+                    "the hook waits for the daemon of its home"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(home.folder().join(API_FILE)).expect("the file"),
+                    "of another daemon"
+                );
+                assert!(
+                    late::read(home.folder()).expect("no count").is_empty(),
+                    "the count of the daemon is not of this home"
+                );
+            } else {
+                assert!(!home.folder().exists(), "nothing is made at the path");
+            }
+        }
+    }
+
+    /// The one body of the homes of the test below, kept in `store`.
+    #[cfg(unix)]
+    fn one_body(store: &mut SqliteStore) -> BodyRef {
+        use hive_store::contract::Blobs as _;
+        let body = hive_store::blobs::clean::passed(b"a body");
+        store.put(body).expect("the body is kept")
+    }
+
+    /// The place of the file of `body` in `home`.
+    #[cfg(unix)]
+    fn place_of(home: &TestHome, body: &BodyRef) -> PathBuf {
+        let (scheme, digest) = body.as_str().split_once(':').expect("a scheme");
+        let (first, rest) = digest.split_at(2);
+        home.folder()
+            .join(hive_store::blobs::FOLDER)
+            .join(scheme)
+            .join(first)
+            .join(rest)
+    }
+
+    /// Each file of the store in `home`: its number in the file system, its length and the time of
+    /// its last write. It opens none, as the close of any handle of the database would let go of the
+    /// locks that SQLite holds on it in this process.
+    #[cfg(unix)]
+    fn files_of_the_store(home: &TestHome) -> Vec<(String, u64, u64, (i64, i64))> {
+        use std::os::unix::fs::MetadataExt as _;
+        ["", "-wal", "-shm", ".lock"]
+            .into_iter()
+            .map(|end| {
+                let name = format!("{}{end}", hive_store::sqlite::FILE);
+                let file = std::fs::metadata(home.folder().join(&name))
+                    .unwrap_or_else(|why| panic!("{name} is there: {why}"));
+                (
+                    name,
+                    file.ino(),
+                    file.len(),
+                    (file.mtime(), file.mtime_nsec()),
+                )
+            })
+            .collect()
+    }
+
+    /// The sessions of Claude Code whose start the store in `home` holds, read by a daemon that
+    /// starts there.
+    #[cfg(unix)]
+    fn sessions_kept_in(home: &TestHome) -> Vec<String> {
+        // With randomness of its own, as the start of the test drew its ids by that of the others.
+        let started = started_by(home, Diagnostics::new().0, 8);
+        let sessions = events_of(&started)
+            .into_iter()
+            .filter(|event| event["kind"] == "session.started")
+            .map(|event| {
+                let id = event["data"]["harness_id"].as_str();
+                id.expect("the id of the session").to_owned()
+            })
+            .collect();
+        stop(started).expect("the daemon stops");
+        sessions
+    }
+
+    /// A daemon that ends as its home was moved away lets go of its store and touches nothing of
+    /// the store at the path, which another daemon holds by then: the files of that one are the
+    /// ones that they were, with no write since, and so is a body that the old store still had to
+    /// remove, which it names by the path. A kill of the other daemon at that time loses nothing
+    /// that it kept, and the home that moved holds what the old daemon kept.
+    #[cfg(unix)]
+    #[test]
+    fn a_daemon_whose_home_is_another_leaves_the_store_there_as_it_is() {
+        let home = TestHome::new("replaced-store").expect("a home of the test");
+        let away = TestHome::new("replaced-store-away").expect("a place to move it to");
+        let other = TestHome::new("replaced-store-other").expect("another home");
+        let killed = TestHome::new("replaced-store-killed").expect("a place for a copy");
+        let old = started_reading_kept(&home, Arc::new(ClaudeCode::observing()), |mut store| {
+            // The system does not let the file of the body go, so that its removal waits.
+            let body = one_body(&mut store);
+            let place = place_of(&home, &body);
+            std::fs::remove_file(&place).expect("the file goes");
+            std::fs::create_dir(&place).expect("a folder takes its name");
+            assert!(store.remove_body(&body).expect("the body is removed"));
+            Log::start(store, QUEUE_OF_JOBS)
+        });
+        kept_in(&home, 1, "old");
+        drain_of(&home, &old).pass().expect("a pass of the drain");
+        let (stops, served) = serving(old);
+        taken(&home);
+        std::fs::rename(home.folder(), away.folder()).expect("the home moves away");
+        std::fs::rename(other.folder(), home.folder()).expect("another takes its place");
+        let mut body = None;
+        let new = started_reading_kept(&home, Arc::new(ClaudeCode::observing()), |mut store| {
+            body = Some(one_body(&mut store));
+            Log::start(store, QUEUE_OF_JOBS)
+        });
+        let place = place_of(&home, &body.expect("the body of the other home"));
+        kept_in(&home, 2, "new");
+        drain_of(&home, &new).pass().expect("a pass of the drain");
+        let before = files_of_the_store(&home);
+        assert!(before[1].2 > 0, "the journal holds commits: {before:?}");
+
+        // A look of the old daemon may have stopped it already.
+        let _ = stops.send(());
+        let error = served
+            .recv_timeout(WAIT)
+            .expect("the old daemon ends")
+            .expect_err("its end says that its home is gone");
+        assert!(
+            error.to_string().contains("deleted or replaced under it"),
+            "{error}"
+        );
+        assert_eq!(
+            files_of_the_store(&home),
+            before,
+            "the files of the other store are the same"
+        );
+        assert_eq!(
+            std::fs::read(place).expect("the body of the other home stays"),
+            b"a body"
+        );
+        for end in ["", "-wal"] {
+            let name = format!("{}{end}", hive_store::sqlite::FILE);
+            std::fs::copy(home.folder().join(&name), killed.folder().join(&name))
+                .expect("a copy as a kill leaves it");
+        }
+        assert_eq!(sessions_kept_in(&killed), ["new"]);
+        assert_eq!(sessions_kept_in(&away), ["old"]);
+        stop(new).expect("the other daemon stops");
+        assert_eq!(sessions_kept_in(&home), ["new"]);
+    }
+
+    /// A tick of the ends writes nothing by the path of a home that is another's: the count of the
+    /// asks that no rule answered is written by the tick in the daemon's own home alone.
+    #[test]
+    fn a_tick_of_the_ends_writes_nothing_once_the_home_is_another() {
+        let home = TestHome::new("replaced-at-a-tick").expect("a home of the test");
+        let started = started(&home);
+        let late =
+            (started.hub.lock().unwrap_or_else(PoisonError::into_inner)).count_in(home.folder());
+        late.count(
+            Point::ToolAboutToRun,
+            Went::On,
+            Timestamp::from_unix_millis(1_893_456_000_000).expect("a time"),
+        );
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        for own in [false, true] {
+            let stands: Stands = Arc::new(move || own);
+            let wait = runtime.block_on(tick_in_the_home(&started.hub, &stands));
+            assert_eq!(wait.is_some(), own);
+            assert_eq!(
+                late::read(home.folder())
+                    .expect("the count reads")
+                    .is_empty(),
+                !own,
+                "the home is the daemon's own: {own}"
+            );
+        }
+        drop(runtime);
+        stop(started).expect("the daemon stops");
+    }
+
+    /// The start of the parts tells each how to ask whether the home stands: the importer, which
+    /// asks before each of its looks, asks by what the start was given.
+    #[test]
+    fn the_parts_of_a_daemon_ask_whether_the_home_stands() {
+        let home = TestHome::new("parts-that-ask").expect("a home of the test");
+        let started = started(&home);
+        let (diagnostics, _said) = Diagnostics::new();
+        let (asked, hears) = mpsc::channel();
+        let stands: Stands = Arc::new(move || {
+            let _ = asked.send(());
+            false
+        });
+        let mut parts = started_parts(home.folder(), &stands, &diagnostics, 9, &started.hub, WAIT)
+            .expect("the parts start");
+        hears.recv_timeout(WAIT).expect("a part asks");
+        for part in parts.iter_mut().rev() {
+            part.stop();
+        }
+        drop(parts);
+        stop(started).expect("the daemon stops");
+    }
+
+    /// A daemon whose lock file went, which every system lets a person remove, stops as well: no
+    /// command finds that it runs, and another daemon would take the lock of a new file.
+    #[test]
+    fn a_daemon_whose_lock_file_went_stops() {
+        let home = TestHome::new("no-lock-file").expect("a home of the test");
+        let (diagnostics, said) = Diagnostics::new();
+        let (_stop, served) = serving_within(
+            started_saying(&home, diagnostics),
+            Bounds {
+                spool: TICK,
+                ..Bounds::DAEMON
+            },
+        );
+        std::fs::remove_file(home.folder().join(LOCK_FILE)).expect("the file goes");
+        ended_for_its_home(&served, &said);
+    }
+
+    /// A pass that began while the home stood looks again before each hook that it hands, and leaves
+    /// the rest once the home is another.
+    #[test]
+    fn a_pass_hands_no_hook_once_the_home_is_another() {
+        let home = TestHome::new("gone-in-a-pass").expect("a home of the test");
+        let started = started(&home);
+        kept_in(&home, 1, "first");
+        kept_in(&home, 2, "second");
+        let mut drain = Arc::into_inner(drain_of(&home, &started)).expect("the one drain");
+        // The home stands at the begin of the pass and before its first hook.
+        let looks = AtomicU64::new(0);
+        drain.stands = Arc::new(move || looks.fetch_add(1, Ordering::SeqCst) < 2);
+        drain.pass().expect_err("the second hook ends the pass");
+        assert_eq!(waits_in(&home), 1, "the second hook stays");
+        assert_eq!(
+            drain.pass().expect("a pass that does nothing"),
+            Drained::default()
+        );
+        assert_eq!(waits_in(&home), 1, "the second hook stays");
+        drop(drain);
+        stop(started).expect("the daemon stops");
+    }
+
     /// Before a live hook that ends a session, the daemon takes the hooks of the spool from before
     /// it in the order of their stamps (the module doc, The serving): the end of a worker that
     /// waited in the spool is kept ahead of the end of its session, its file goes once the
@@ -8759,6 +9141,7 @@ mod tests {
             flight: Arc::default(),
             sessions: Mutex::default(),
             missed: Mutex::default(),
+            stands: Arc::new(|| true),
         })
     }
 
@@ -8812,12 +9195,27 @@ mod tests {
     /// The kinds of the events of the log of a started daemon of a test, in the order of the log,
     /// with the kind of each event that names a worker marked `worker`: `agent.started worker`.
     fn logged(started: &Started) -> Vec<String> {
+        events_of(started)
+            .iter()
+            .map(|event| {
+                let kind = event["kind"].as_str().unwrap_or_default();
+                if event["data"]["worker"].is_object() {
+                    format!("{kind} worker")
+                } else {
+                    kind.to_owned()
+                }
+            })
+            .collect()
+    }
+
+    /// The events of the log of a started daemon of a test, in the order of the log.
+    fn events_of(started: &Started) -> Vec<serde_json::Value> {
         let reader = started
             .hub
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .reader_apart();
-        let mut kinds = Vec::new();
+        let mut events = Vec::new();
         let mut after = None;
         loop {
             let page = reader
@@ -8829,18 +9227,11 @@ mod tests {
                 .expect("the log reads");
             for entry in &page.entries {
                 if let Entry::Event(stored) = entry {
-                    let event: serde_json::Value =
-                        serde_json::from_str(stored.text.get()).expect("an event reads");
-                    let kind = event["kind"].as_str().unwrap_or_default();
-                    kinds.push(if event["data"]["worker"].is_object() {
-                        format!("{kind} worker")
-                    } else {
-                        kind.to_owned()
-                    });
+                    events.push(serde_json::from_str(stored.text.get()).expect("an event reads"));
                 }
             }
             if !page.more {
-                return kinds;
+                return events;
             }
             after = page.until;
         }

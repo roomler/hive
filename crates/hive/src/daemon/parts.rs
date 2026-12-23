@@ -38,6 +38,14 @@ use super::live::Watch;
 use super::served::{Reply, Serving, Write};
 use super::telemetry::Receiver;
 
+/// Whether the home of the daemon is still at its path ([`Part::home_stands`]).
+pub type Stands = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// The home of a part that was told of none: it stays.
+pub fn stays() -> Stands {
+    Arc::new(|| true)
+}
+
 /// What a part is given at its start: what it may use of the daemon.
 pub struct With<'a> {
     /// The home.
@@ -86,6 +94,14 @@ pub struct Known {
 pub trait Part: Send {
     /// Its name, in what the daemon says of it.
     fn name(&self) -> &'static str;
+
+    /// Is told before its start how to ask whether the home at its path is still the daemon's
+    /// (`listen/standing.rs`). A part that writes a file by the path of the home keeps `stands`, asks
+    /// it first, on a thread of its own, and writes nothing where another home is there, or none.
+    /// For a part that is not told, the home stays ([`stays`]).
+    fn home_stands(&mut self, stands: &Stands) {
+        let _ = stands;
+    }
 
     /// Starts it. A part that cannot start ends the start of the daemon with its error.
     fn start(&mut self, with: &With<'_>) -> io::Result<()>;

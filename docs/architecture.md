@@ -246,6 +246,8 @@ On Windows the task asks for three more starts after a failure, a minute apart (
 
 A daemon that such an entry starts and that finds the lock of its home held ends with success only where a daemon of the home answers or says that it starts. Otherwise it looks again for two seconds, since a daemon that was killed may leave the lock held for a moment. Then it ends with a failure, so that the system tries again. The log of the home says the same words once, and names the process that holds the lock only where it is known.
 
+A daemon whose home is deleted or replaced under it, as macOS and Linux let a person do, finds it at the next look at its spool, within ten seconds. It takes nothing more of the spool at that path, whose hooks are for the daemon of the home that is there, leaves the store and the files of that daemon as they are, says so, and ends with a failure. So where the home has a start at logon, the system starts a daemon again, which makes the home anew where none is there: `hive setup --undo --remove-home` ends both, and a folder that is deleted by hand comes back.
+
 The doctor fails where Claude Code is there and Hive's hooks are not, unless the record says that the person passed `--no-harness`, and says what to run. Each advice of it is one that a person can follow. It looks at each folder on the list of the import as the importer does, with the same judgement: where one is not there, or the importer refuses it or passes over a folder under it, the doctor warns, with why and what mends it, and never fails for it.
 
 ## 7. Surfaces
