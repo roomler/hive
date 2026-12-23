@@ -22,3 +22,26 @@ pub mod part;
 pub mod spawn;
 pub mod start;
 pub mod tree;
+
+/// Where a text in JSON does not read, as words: its line and its column. The error's own words can
+/// quote a value of the text, as a prompt, a token or a variable, and what is said of it stands in
+/// the daemon's log.
+fn unread(error: &serde_json::Error) -> String {
+    format!("line {}, column {}", error.line(), error.column())
+}
+
+/// The error of a text in JSON that does not read, in the words of [`unread`].
+fn unread_error(error: &serde_json::Error) -> std::io::Error {
+    std::io::Error::other(format!("a text in JSON does not read at {}", unread(error)))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_error_of_a_text_quotes_no_value_of_it() {
+        let error = serde_json::from_str::<Vec<u8>>("[1,\n \"damson\"]").expect_err("no bytes");
+        assert!(error.to_string().contains("damson"), "{error}");
+        assert_eq!(super::unread(&error), "line 2, column 9");
+        assert!(!super::unread_error(&error).to_string().contains("damson"));
+    }
+}

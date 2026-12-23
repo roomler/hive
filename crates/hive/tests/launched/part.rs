@@ -3241,6 +3241,37 @@ fn a_kept_command_that_does_not_read_is_said_and_left() {
     daemon.within("the part says that the command does not read", || {
         daemon.diagnosed().contains("does not read")
     });
+    assert!(
+        !daemon.diagnosed().contains("dance"),
+        "the log quotes a value of a file that does not read: look at unread in crates/hive/src/daemon/launched/mod.rs"
+    );
+}
+
+/// A kept launch and the record of a session that do not read are said with no word of them, and
+/// both are left.
+#[test]
+fn a_kept_launch_and_a_record_that_do_not_read_are_said_with_no_word_of_them() {
+    let home = Home::new("launched-part-odd").expect("a folder");
+    let session = home.folder().join(SESSIONS).join("one");
+    let (record, launch) = (session.join(KEPT), home.folder().join(LAUNCHING));
+    std::fs::create_dir_all(&session).expect("the folder of a session");
+    std::fs::create_dir_all(&launch).expect("the folder of the launches");
+    let launch = launch.join("odd.json");
+    for file in [&record, &launch] {
+        std::fs::write(file, r#"{"damson":1}"#).expect("a file that does not read");
+    }
+    let daemon = Daemon::new(home.folder());
+    let taken = Arc::new(Taken::default());
+    let mut launched = part(LaunchSeams::default(), home.folder(), &taken);
+    daemon.start(&mut launched);
+    daemon.within("the part says that both do not read", || {
+        daemon.diagnosed().matches("does not read").count() == 2
+    });
+    assert!(
+        !daemon.diagnosed().contains("damson"),
+        "the log quotes a word of a file that does not read: look at unread in crates/hive/src/daemon/launched/mod.rs"
+    );
+    assert!(record.exists() && launch.exists());
 }
 
 /// The writer of a store that keeps nothing.

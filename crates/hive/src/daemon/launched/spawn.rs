@@ -296,14 +296,10 @@ fn handed(child: &mut Child, spec: &KeepSpec) -> io::Result<()> {
         .stdin
         .take()
         .ok_or_else(|| io::Error::other("the keeper's input could not be written"))?;
-    let mut text = Vec::with_capacity(keeper::SPEC_ROOM);
-    let written = serde_json::to_writer(&mut text, spec)
-        .map_err(io::Error::other)
-        .and_then(|()| input.write_all(&text))
-        .and_then(|()| input.flush());
-    text.fill(0);
-    std::hint::black_box(&text);
-    written
+    let mut text = keeper::Wiped::default();
+    serde_json::to_writer(&mut text, spec).map_err(io::Error::other)?;
+    input.write_all(text.bytes())?;
+    input.flush()
 }
 
 /// The reach that a keeper tells on its standard output, read on a thread of its own within
@@ -363,7 +359,7 @@ fn reach_line(mut output: impl Read) -> io::Result<Reach> {
 /// read.
 fn reach_of(process: &str) -> io::Result<Reach> {
     let mut bytes = fs::read(Path::new(process).join(REACH))?;
-    let reach = serde_json::from_slice(&bytes).map_err(io::Error::other);
+    let reach = serde_json::from_slice(&bytes).map_err(|error| super::unread_error(&error));
     bytes.fill(0);
     std::hint::black_box(&bytes);
     reach
@@ -401,10 +397,12 @@ fn follow(
             ));
         };
         let mut next = from;
+        let mut no_place = 0;
         loop {
             while let Ok(Some((tell, line))) = read_tell(&mut connection) {
                 match tell {
                     Tell::Line { at, len } => {
+                        no_place = 0;
                         lines.line(at, &line);
                         next = at.saturating_add(len).saturating_add(1);
                         spawn.took(&process, next);
@@ -412,6 +410,16 @@ fn follow(
                     Tell::Ended { .. } => return spawn.gave(&process, from, Given::Whole),
                     Tell::Refused { why } => {
                         return gave_up(format!("its keeper refused to give the stream on: {why}"));
+                    }
+                    Tell::NotYet { why } => {
+                        no_place += 1;
+                        if no_place >= (most / AGAIN_PACE).max(1) {
+                            return gave_up(format!(
+                                "its keeper gave the follow no place for {} seconds by the daemon's clock: {why}",
+                                most / 1000
+                            ));
+                        }
+                        paused(&*clock, AGAIN_PACE);
                     }
                     other @ (Tell::Sent | Tell::Before { .. } | Tell::Proof { .. }) => {
                         return gave_up(format!(
@@ -615,7 +623,8 @@ fn paused(clock: &dyn Clock, millis: u64) {
 
 /// The answer of a keeper to one ask, which ends at the first thing that it tells, within
 /// [`ANSWER_WAIT`]. The refusal of a prompt whose id the keeper wrote before, and of a second answer
-/// to one request, is the error `AlreadyExists` with [`WrittenBefore`], any other refusal is `Other`,
+/// to one request, is the error `AlreadyExists` with [`WrittenBefore`], an ask that the keeper takes
+/// later is `WouldBlock` ([`Tell::NotYet`]), any other refusal is `Other`,
 /// and a connection closed unanswered is `ConnectionAborted`. An error after the ask went out is
 /// [`Untold`]: the keeper may have done it.
 fn answered(reach: &Reach, ask: &Ask) -> io::Result<Tell> {
@@ -634,6 +643,7 @@ fn told(connection: &mut impl io::BufRead) -> io::Result<Tell> {
             io::ErrorKind::AlreadyExists,
             WrittenBefore { what, by },
         )),
+        Some((Tell::NotYet { why }, _)) => Err(io::Error::new(io::ErrorKind::WouldBlock, why)),
         Some((Tell::Refused { why }, _)) => Err(io::Error::other(why)),
         Some((tell, _)) => Ok(tell),
         None => Err(Untold::of(io::Error::new(
@@ -720,20 +730,20 @@ impl Spawn for KeeperSpawn {
             io::Error::other("the session's folder is no text, which its reach must be")
         })?;
         let (remove, set) = plan.env.handed()?;
-        let mut spec = KeepSpec {
+        let spec = KeepSpec {
             program: plan.program.clone(),
             args: plan.args.clone(),
             remove,
-            set,
+            set: set
+                .into_iter()
+                .map(|(name, value)| (name, value.into_value()))
+                .collect(),
             dir: plan.dir.clone(),
             folder: plan.folder.clone(),
         };
         let started = self.keeper(&spec);
-        for (_, value) in &mut spec.set {
-            let mut bytes = std::mem::take(value).into_bytes();
-            bytes.fill(0);
-            std::hint::black_box(&bytes);
-        }
+        // Each value is overwritten here.
+        drop(spec);
         let (reach, mut child) = started?;
         let followed = follow(self, &process, &reach, 0, lines);
         if followed.is_err() && !matches!(answered(&reach, &Ask::End), Ok(Tell::Ended { .. })) {

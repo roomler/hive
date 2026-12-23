@@ -493,7 +493,7 @@ fn read_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Answer> {
         problem(
             &Problem::new(
                 ErrorCode::BadBody,
-                format!("The body does not read: {error}"),
+                format!("The body does not read at {}.", super::unread(&error)),
             ),
             &[],
         )
