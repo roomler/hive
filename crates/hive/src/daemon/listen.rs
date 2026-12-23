@@ -5964,6 +5964,7 @@ mod tests {
             harness: "claude-code".to_owned(),
             source: hive_core::event::Source::TranscriptImport,
             bytes: Vec::new(),
+            file: None,
             resume: None,
             adding: Box::new(|_| Ok(Vec::new())),
         };

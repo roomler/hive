@@ -1336,6 +1336,7 @@ fn a_request_in_an_input_that_a_part_hands_raises_its_item_in_the_same_job() {
                 harness: "claude-code".to_owned(),
                 source: Source::Hook,
                 bytes: input.as_bytes().to_vec(),
+                file: None,
                 resume: None,
                 adding: Box::new(|_| Ok(Vec::new())),
             })

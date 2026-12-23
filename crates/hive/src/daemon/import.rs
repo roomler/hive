@@ -112,6 +112,7 @@ use hive_claude::sessions;
 use hive_core::clock::Clock;
 use hive_core::event::import::Progressed;
 use hive_core::event::{Data, ReadEvent, Source};
+use hive_core::place::Folder;
 use hive_store::contract::{Entry, Reader, Scope, StoreError};
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -210,19 +211,7 @@ impl Part for Import {
             }
         };
         let stopping = Arc::new(AtomicBool::new(false));
-        let mut keeper = Keeper {
-            writer: Arc::clone(with.writer),
-            reader: Some(reader),
-            stopping: Arc::clone(&stopping),
-            clock: Arc::clone(with.clock),
-            handed: false,
-            refused: false,
-            known: BTreeMap::new(),
-            home: with.home.to_owned(),
-            names: node_names(),
-            looks: folders::Looks::default(),
-            ticks: 0,
-        };
+        let mut keeper = Keeper::of(with, reader, &stopping);
         let home = with.home.to_owned();
         let diagnostics = with.diagnostics.clone();
         let stands = self.stands.clone().unwrap_or_else(stays);
@@ -509,6 +498,13 @@ fn off(error: &io::Error) -> String {
     )
 }
 
+/// The folder of the home as text. A home that is none is taken for a folder that says no place, beside
+/// which the folders of this node alone are asked for.
+fn beside(home: &Path) -> Folder {
+    let whole = home.to_str().and_then(|home| Folder::new(home).ok());
+    whole.unwrap_or_else(|| Folder::new(".").expect("a folder"))
+}
+
 /// The keeper of the importer: the writer of the store that the part is given, and the reader of
 /// the part until the importer read the progress of the log at its start.
 struct Keeper {
@@ -531,6 +527,9 @@ struct Keeper {
     /// The home of the daemon, whose list of folders names the profiles whose records of live
     /// processes the looks read.
     home: PathBuf,
+    /// The folder beside which the folders that a transcript names are asked for: that of the home,
+    /// since the importer does not say where a transcript lies ([`beside`]).
+    beside: Folder,
     /// The names of this node, which the domain of a record of a process of this node names.
     names: Vec<String>,
     /// The answers of the looks over the accounts that the judgements of the listed folders made,
@@ -563,6 +562,7 @@ impl Keep for Keeper {
             harness: part.harness.to_owned(),
             source: Source::TranscriptImport,
             bytes: part.bytes.to_vec(),
+            file: Some(self.beside.clone()),
             resume: part.resume.cloned(),
             adding: Box::new(move |observed| progressed(progress(observed))),
         };
@@ -577,6 +577,24 @@ impl Keep for Keeper {
 }
 
 impl Keeper {
+    /// The keeper of the part that the daemon starts `with`, which reads the log once with `reader`.
+    fn of(with: &With<'_>, reader: Box<dyn Reader>, stopping: &Arc<AtomicBool>) -> Self {
+        Self {
+            writer: Arc::clone(with.writer),
+            reader: Some(reader),
+            stopping: Arc::clone(stopping),
+            clock: Arc::clone(with.clock),
+            handed: false,
+            refused: false,
+            known: BTreeMap::new(),
+            home: with.home.to_owned(),
+            beside: beside(with.home),
+            names: node_names(),
+            looks: folders::Looks::default(),
+            ticks: 0,
+        }
+    }
+
     /// Waits until the writer holds no job of the hub and the hub has handed it none for [`QUIET`]
     /// on the clock of the daemon, until the daemon stops, or for [`GIVE_WAY_MOST`] at most, on the
     /// timer of the daemon's sources, by the one pace of the parts (`served.rs`, The pace). Where
