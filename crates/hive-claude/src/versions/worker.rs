@@ -49,8 +49,14 @@
 //! by the same changelog: `Code Reviewer` starts the worker `code-reviewer`, and `Fork` is a fork. The
 //! changelog does not say what a separator is: blanks, dashes and underscores are, as far as is known of
 //! release 2.1.332. It says nothing of a letter outside ASCII either. So [`is_same`] compares two names
-//! in ASCII so and takes any other as it stands, and [`is_fork`] is on the safe side: a name that is not
-//! ASCII is a fork where its other characters could make it one.
+//! in ASCII so and takes any other as it stands.
+//!
+//! A fork is known as that release knows it ([`is_fork`]). It folds the name to the compatible form of
+//! Unicode (NFKC, <https://www.unicode.org/reports/tr15/>) and to small letters, drops the white space,
+//! the dashes and the underscores, and compares what is left with `fork`. So letters of full width,
+//! letters in a circle and those of mathematics spell a fork too. A letter of another script that only
+//! looks like one, a letter with an accent, and any other sign make a type like any other. Whether a
+//! later release does the same is not known.
 //!
 //! # The result
 //!
@@ -161,16 +167,72 @@ fn plain(kind: &str) -> String {
     letters.map(|letter| letter.to_ascii_lowercase()).collect()
 }
 
-/// Whether a call that names the type `kind` starts a fork ([`FORK`]). A name that is not ASCII is one
-/// where the characters that are could stand in `fork` in their order, since each of the others may be
-/// any that is missing.
+/// The characters outside ASCII that fold to a letter of [`FORK`], by that letter.
+///
+/// The table is made and not written: of each character of Unicode 17 it holds those for which this
+/// expression of JavaScript, run by Node.js 24, gives the letter:
+/// `c.normalize("NFKC").toLowerCase().replace(/[\p{White_Space}\p{Pd}_]+/gu, "")`. No character folds to
+/// two letters of the word or more, so a name is folded one character after the other.
+const FOLDED: [(char, &[u32]); 4] = [
+    (
+        'f',
+        &[
+            0x1DA0, 0x2131, 0x24BB, 0x24D5, 0xA7F3, 0xFF26, 0xFF46, 0x1CCDB, 0x1D405, 0x1D41F,
+            0x1D439, 0x1D453, 0x1D46D, 0x1D487, 0x1D4BB, 0x1D4D5, 0x1D4EF, 0x1D509, 0x1D523,
+            0x1D53D, 0x1D557, 0x1D571, 0x1D58B, 0x1D5A5, 0x1D5BF, 0x1D5D9, 0x1D5F3, 0x1D60D,
+            0x1D627, 0x1D641, 0x1D65B, 0x1D675, 0x1D68F, 0x1F135,
+        ],
+    ),
+    (
+        'o',
+        &[
+            0x00BA, 0x1D3C, 0x1D52, 0x2092, 0x2134, 0x24C4, 0x24DE, 0xFF2F, 0xFF4F, 0x1CCE4,
+            0x1D40E, 0x1D428, 0x1D442, 0x1D45C, 0x1D476, 0x1D490, 0x1D4AA, 0x1D4DE, 0x1D4F8,
+            0x1D512, 0x1D52C, 0x1D546, 0x1D560, 0x1D57A, 0x1D594, 0x1D5AE, 0x1D5C8, 0x1D5E2,
+            0x1D5FC, 0x1D616, 0x1D630, 0x1D64A, 0x1D664, 0x1D67E, 0x1D698, 0x1F13E,
+        ],
+    ),
+    (
+        'r',
+        &[
+            0x02B3, 0x1D3F, 0x1D63, 0x211B, 0x211C, 0x211D, 0x24C7, 0x24E1, 0xFF32, 0xFF52,
+            0x1CCE7, 0x1D411, 0x1D42B, 0x1D445, 0x1D45F, 0x1D479, 0x1D493, 0x1D4C7, 0x1D4E1,
+            0x1D4FB, 0x1D52F, 0x1D563, 0x1D57D, 0x1D597, 0x1D5B1, 0x1D5CB, 0x1D5E5, 0x1D5FF,
+            0x1D619, 0x1D633, 0x1D64D, 0x1D667, 0x1D681, 0x1D69B, 0x1F12C, 0x1F141,
+        ],
+    ),
+    (
+        'k',
+        &[
+            0x1D37, 0x1D4F, 0x2096, 0x212A, 0x24C0, 0x24DA, 0xFF2B, 0xFF4B, 0x1CCE0, 0x1D40A,
+            0x1D424, 0x1D43E, 0x1D458, 0x1D472, 0x1D48C, 0x1D4A6, 0x1D4C0, 0x1D4DA, 0x1D4F4,
+            0x1D50E, 0x1D528, 0x1D542, 0x1D55C, 0x1D576, 0x1D590, 0x1D5AA, 0x1D5C4, 0x1D5DE,
+            0x1D5F8, 0x1D612, 0x1D62C, 0x1D646, 0x1D660, 0x1D67A, 0x1D694, 0x1F13A,
+        ],
+    ),
+];
+
+/// The characters outside ASCII that are no white space and of which the same expression leaves
+/// nothing: the dashes, and the forms of the underscore.
+const DASHES: [u32; 32] = [
+    0x058A, 0x05BE, 0x1400, 0x1806, 0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2E17, 0x2E1A,
+    0x2E3A, 0x2E3B, 0x2E40, 0x2E5D, 0x301C, 0x3030, 0x30A0, 0xFE31, 0xFE32, 0xFE33, 0xFE34, 0xFE4D,
+    0xFE4E, 0xFE4F, 0xFE58, 0xFE63, 0xFF0D, 0xFF3F, 0x10D6E, 0x10EAD,
+];
+
+/// Whether a call that names the type `kind` starts a fork: whether nothing but the letters of [`FORK`]
+/// is left of it, folded as the harness folds it (the module doc).
 pub fn is_fork(kind: &str) -> bool {
-    let plain = plain(kind);
-    if kind.is_ascii() {
-        return plain == FORK;
-    }
-    let mut rest = FORK.chars();
-    plain.chars().all(|letter| rest.any(|one| one == letter))
+    let counts = |one: &char| {
+        !one.is_whitespace() && !matches!(one, '-' | '_') && !DASHES.contains(&u32::from(*one))
+    };
+    let folded = |one: char| {
+        let of = FOLDED
+            .iter()
+            .find(|(_, from)| from.contains(&u32::from(one)));
+        of.map_or(one.to_ascii_lowercase(), |(letter, _)| *letter)
+    };
+    kind.chars().filter(counts).map(folded).eq(FORK.chars())
 }
 
 /// The worker that a call started, as the result of the call says it.
@@ -550,28 +612,82 @@ mod tests {
 
     #[test]
     fn a_fork_is_one_by_each_of_its_spellings() {
-        for name in ["fork", "Fork", "FORK", " f-ork", "f_o_r_k", "fork\u{b}"] {
+        for name in [
+            "fork",
+            "Fork",
+            "FORK",
+            " f-ork",
+            "f_o_r_k",
+            "fork\u{b}",
+            // White space and dashes of Unicode.
+            "for\u{a0}k",
+            "fork\u{3000}",
+            "for\u{2010}k",
+            "for\u{2014}k",
+            // One letter or each of full width, in a circle, of mathematics, and a sign that folds to one.
+            "\u{ff46}ork",
+            "\u{ff46}\u{ff4f}\u{ff52}\u{ff4b}",
+            "\u{24d5}ork",
+            "\u{1d41f}\u{1d428}\u{1d42b}\u{1d424}",
+            "for\u{212a}",
+        ] {
             assert!(is_fork(name), "{name:?}");
         }
-        for name in ["forks", "for", "", "a-fork", "forker", "kfor"] {
+        // The small o of an ordinal number.
+        assert!(is_fork(&format!("f{}rk", char::from(186_u8))));
+        for name in [
+            "forks", "for", "", "a-fork", "forker", "kfor", "fork2", "reviewer",
+        ] {
             assert!(!is_fork(name), "{name:?}");
         }
     }
 
     #[test]
-    fn a_name_that_is_not_ascii_is_a_fork_where_it_could_be_one() {
+    fn a_name_in_another_script_or_with_another_sign_is_a_type_like_any_other() {
         for name in [
-            "\u{ff46}\u{ff4f}\u{ff52}\u{ff4b}",
-            "for\u{212a}",
-            "\u{24d5}ork",
-            "f\u{2010}ork",
+            // No letter of ASCII in it, then some of `fork` or all beside the others.
             "\u{5be9}\u{67fb}",
+            "\u{43f}\u{440}\u{43e}\u{432}\u{435}\u{440}\u{43a}\u{430}",
+            "\u{5be9}\u{67fb}-f",
+            "\u{5be9}\u{67fb} for",
+            "\u{5be9}\u{67fb} fork",
+            "gr\u{fc}n",
+            "forks\u{e9}",
+            // A letter with an accent, in one character and in two, and one that only looks the same.
+            "f\u{f6}rk",
+            "f\u{6f}\u{301}rk",
+            "f\u{43e}rk",
+            // Signs that the harness does not drop, one of which nobody sees.
+            "fork!",
+            "f.ork",
+            "for\u{200b}k",
+            // What stands for a name that nobody could read.
+            "\u{fffd}",
+            "\u{fffd}fork",
         ] {
-            assert!(is_fork(name), "{name:?}");
-        }
-        // The last has letters of `fork` alone, and in another order.
-        for name in ["gr\u{fc}n", "forks\u{e9}", "\u{fc}kfo"] {
             assert!(!is_fork(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn each_character_of_the_two_tables_is_folded_or_dropped() {
+        let counts = FOLDED.map(|(letter, from)| (letter, from.len()));
+        assert_eq!(counts, [('f', 34), ('o', 36), ('r', 36), ('k', 36)]);
+        let character = |code: u32| char::from_u32(code).expect("a character of a table");
+        for (letter, from) in FOLDED {
+            for code in from {
+                let one = character(*code);
+                assert!(!one.is_ascii(), "{code:x}");
+                let name: String = FORK
+                    .chars()
+                    .map(|of| if of == letter { one } else { of })
+                    .collect();
+                assert!(is_fork(&name), "{code:x}");
+                assert!(!is_fork(&format!("fork{one}")), "{code:x}");
+            }
+        }
+        for code in DASHES {
+            assert!(is_fork(&format!("for{}k", character(code))), "{code:x}");
         }
     }
 }
