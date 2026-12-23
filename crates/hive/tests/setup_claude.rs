@@ -318,6 +318,62 @@ fn the_hook_and_the_status_line_reach_the_home_of_setup_without_its_variable() {
     }
 }
 
+/// Where the person's status line is a script that calls Hive's, which setup cannot see in the
+/// settings, the script starts once, and its row is printed once. The script ends the chain by
+/// itself at five starts, so that a build without the guard fails here and does not run on.
+#[test]
+fn a_persons_script_that_calls_hives_status_line_starts_once() {
+    let Some((shell, program, words)) = shells()
+        .into_iter()
+        .find(|(shell, _, _)| *shell == Shell::Posix)
+    else {
+        return;
+    };
+    let place = Place::new("setup-line-again");
+    let spelled = |path: &Path| path.to_str().unwrap().replace('\\', "/");
+    let script = place.root.join("line.sh");
+    let starts = place.root.join("starts");
+    std::fs::write(
+        place.settings(),
+        serde_json::json!({"statusLine": {"type": "command", "command": format!(". '{}'", spelled(&script))}})
+            .to_string(),
+    )
+    .unwrap();
+    let profile = place.profile.to_str().unwrap();
+    let set = place.hive(&binary(), &["setup", "claude", "--config-dir", profile]);
+    assert!(set.status.success(), "{}", text(&set.stderr));
+    let records: Vec<String> = std::fs::read_dir(place.home.join("setup").join("claude"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    let line = status_line_command(
+        binary().to_str().unwrap(),
+        &ProfileKey::try_from(records[0].clone()).unwrap(),
+        place.home.to_str(),
+        System::here(),
+        shell,
+    );
+    let count = spelled(&starts);
+    std::fs::write(
+        &script,
+        format!(
+            "echo start >> '{count}'\nif [ $(wc -l < '{count}') -lt 5 ]; then {line}; fi\necho the-persons-line\n"
+        ),
+    )
+    .unwrap();
+    let ran = place
+        .without_home(&program)
+        .args(&words)
+        .arg(&line)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|error| panic!("{}: {error}", program.display()));
+    assert!(ran.status.success(), "{}", text(&ran.stderr));
+    let started = std::fs::read_to_string(&starts).unwrap_or_default();
+    assert_eq!(started.lines().count(), 1, "{}", text(&ran.stderr));
+    assert_eq!(text(&ran.stdout), "the-persons-line\n");
+}
+
 /// The session of the fake harness that runs between setup and undo: its case, which runs the
 /// status line once and calls no tool, so that no hook of a file of the corpus runs a formatter on
 /// the folder of the session, and its id.

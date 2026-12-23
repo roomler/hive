@@ -6,11 +6,11 @@
 //! does two things with the input, side by side:
 //!
 //! - It runs the person's own status line of that profile, where setup found one, with the same
-//!   input and the same environment, `COLUMNS` and `LINES` among it, through the shell that the
-//!   harness would have used ([`shell`]): `sh -c` on macOS and Linux, and on Windows Git Bash
-//!   ([`git_bash`]), else PowerShell with `-NoProfile`. It prints what that prints on its
-//!   standard output, byte for byte, and lets its standard error through. The person's command is
-//!   in the record of setup in Hive's home (`setup/claude/record.rs`), and not in the settings.
+//!   input and the same environment, `COLUMNS` and `LINES` among it, and [`WITHIN`] beside it,
+//!   through the shell that the harness would have used ([`shell`]): `sh -c` on macOS and Linux,
+//!   and on Windows Git Bash ([`git_bash`]), else PowerShell with `-NoProfile`. It prints what that
+//!   prints on its standard output, byte for byte, and lets its standard error through. The
+//!   person's command is in the record of setup in Hive's home (`setup/claude/record.rs`), and not in the settings.
 //! - It posts the input to the daemon (`POST /statusline/claude-code`) in an envelope that names
 //!   the profile, `{"profile":"<key>","status":<the input, as it came>}`, with the stamp of a hook
 //!   and [`POST_MOST`] as the bound, the connect included, and prints nothing of the answer.
@@ -25,6 +25,14 @@
 //! once the daemon took a reading, and posts where the hash differs or the file is not there. The
 //! hook shim removes the file of a session at its end ([`forget`]). No reading is kept in the
 //! spool: one that the daemon did not take is gone, and the next stands for it.
+//!
+//! # It runs the person's command once
+//!
+//! The person's command may be a script that calls `hive statusline` itself, which setup cannot see
+//! in the settings. So the command runs with the variable [`WITHIN`] in its environment, and a
+//! status line that finds the variable reads its input, runs nothing, posts nothing and prints
+//! nothing: the status line around it does all three. Without that, the two would start each other
+//! without end.
 //!
 //! # It never fails the harness
 //!
@@ -73,6 +81,10 @@ pub const STATUSLINE: &str = "/statusline/";
 
 /// The harness whose status line the command is.
 pub const HARNESS: &str = "claude-code";
+
+/// The variable that the person's command finds in its environment, and that tells a status line
+/// that it runs inside another one (the module doc).
+pub const WITHIN: &str = "HIVE_STATUS_LINE";
 
 /// The folder of the home that holds the hashes of the readings, a folder for each harness, which
 /// the start of the daemon sweeps (`daemon/readings.rs`).
@@ -203,6 +215,8 @@ pub struct Around {
     pub wait: Duration,
     /// How the status line holds the person's command (`child.rs`).
     pub hold: Hold,
+    /// Whether it runs inside another status line ([`WITHIN`]).
+    pub within: bool,
 }
 
 impl Around {
@@ -214,6 +228,7 @@ impl Around {
             stamp: hook::stamp(),
             wait: POST_MOST,
             hold: Hold::FromTheStart,
+            within: std::env::var_os(WITHIN).is_some(),
         }
     }
 }
@@ -244,6 +259,8 @@ pub enum Posted {
     NotRead,
     /// There is no home to post to.
     NoHome,
+    /// The status line runs inside another one, which posts the reading.
+    Within,
 }
 
 /// What one run of the status line did.
@@ -322,6 +339,12 @@ pub fn show(
         .take(HOOK_MOST as u64 + 1)
         .read_to_end(&mut body)
         .is_ok();
+    if around.within {
+        return Shown {
+            posted: Posted::Within,
+            ran: false,
+        };
+    }
     let key = ProfileKey::try_from(profile.to_owned()).ok();
     let persons = home
         .zip(key.as_ref())
