@@ -7,16 +7,23 @@
 //!
 //! The memory holds no line of a transcript. It names the path where each bound file was last
 //! found, as the hint of the file that takes the session over where the bound file is not found;
-//! the identities of the folders above it; whether the session is marked; the marked files and
-//! folders; and for each marked folder that kept its mark after a pass, the files that it handed
-//! its mark to. A memory written before an identity on Linux held the time of its birth holds
-//! identities without it, and each gets it where a tick first finds its file or folder
-//! ([`Memory::adopt`]). A memory of a build that took a want of open files for a refusal names no
-//! doubted files, which is how it is known ([`Memory::older`]): each of its marks is doubted, but
-//! one that a folder handed on which it still marks, until a tick finds the file ([`super::importer`], The marks
-//! of an older build). It grows with the sessions of the user, as the progress in the log does, and with
-//! the files and the folders of the user that a refusal marked: what another account owns is never
-//! marked.
+//! the identities of the folders above it; whether the session is marked; from where the lines of
+//! the file may be shown; the marked files and folders; and for each marked folder that kept its
+//! mark after a pass, the files that it handed its mark to. A memory written before an identity on
+//! Linux held the time of its birth holds identities without it, and each gets it where a tick
+//! first finds its file or folder ([`Memory::adopt`]). A memory of a build that took a want of open
+//! files for a refusal names no doubted files, which is how it is known ([`Memory::older`]): each
+//! of its marks is doubted, but one that a folder handed on which it still marks, until a tick finds
+//! the file ([`super::importer`], The marks of an older build). It grows with the sessions of the
+//! user, as the progress in the log does, and with the files and the folders of the user that a
+//! refusal marked: what another account owns is never marked.
+//!
+//! A field that the memory does not know is passed over, so a memory of a later build that added
+//! one reads here, and the memory that this build writes reads in a build of before its fields. A
+//! memory of before a field was added lacks it: a binding with no `from` shows its file from its
+//! start, as that build knew of no other place, also where it had read the file on from its end
+//! after a mark. A build of before the field that writes the memory again leaves it out, and the
+//! place is lost with it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -44,6 +51,9 @@ pub(super) struct Binding {
     pub(super) above: Vec<Identity>,
     /// Whether the session is marked: its first read reads on from the end of what its file holds.
     pub(super) marked: bool,
+    /// The byte from which the lines of the file may be shown: a line that starts before it may be
+    /// another account's ([`super::importer`], From where a file may be shown).
+    pub(super) from: u64,
 }
 
 /// The memory of the importer.
@@ -161,6 +171,7 @@ impl Memory {
                     "hint": path_value(&binding.hint),
                     "above": binding.above.iter().copied().map(identity_value).collect::<Vec<_>>(),
                     "marked": binding.marked,
+                    "from": binding.from,
                 })
             })
             .collect();
@@ -205,6 +216,10 @@ impl Memory {
                 hint: path_of(binding.get("hint")?)?,
                 above: identities(binding.get("above")?)?,
                 marked: binding.get("marked")?.as_bool()?,
+                from: match binding.get("from") {
+                    Some(from) => from.as_u64()?,
+                    None => 0,
+                },
             };
             memory.bindings.insert(key, binding);
         }
@@ -349,6 +364,7 @@ mod tests {
                     hint: odd.join("10000000-0000-4000-8000-000000000001.jsonl"),
                     above: vec![folder],
                     marked: true,
+                    from: u64::MAX,
                 },
             )]),
             marked: BTreeSet::from([folder, file]),
@@ -369,6 +385,59 @@ mod tests {
         );
     }
 
+    /// The place from which a file may be shown is a field that was added. The memory that this
+    /// build writes is the memory of before with that field beside its others, so a build that
+    /// reads the others by their names, as this one does, reads it; a memory of before reads with
+    /// the place 0; a field that this build does not know is passed over, wherever it stands; and
+    /// a place that is no number of bytes is no memory.
+    #[test]
+    fn a_memory_of_before_or_after_a_field_was_added_reads() {
+        let before = r#"{"bindings":[{"key":"one","file":"7:9","hint":"p-one","above":["7:2:20"],"marked":true}],"marked":["7:2:20"],"handed":[["7:2:20",["7:9"]]],"doubted":[]}"#;
+        let of = |file: u128, born: Option<u128>| Identity {
+            volume: 7,
+            file,
+            born,
+        };
+        let folder = of(2, Some(20));
+        let memory = |from: u64| Memory {
+            bindings: BTreeMap::from([(
+                "one".to_owned(),
+                Binding {
+                    identity: of(9, None),
+                    hint: PathBuf::from("p-one"),
+                    above: vec![folder],
+                    marked: true,
+                    from,
+                },
+            )]),
+            marked: BTreeSet::from([folder]),
+            handed: BTreeMap::from([(folder, BTreeSet::from([of(9, None)]))]),
+            ..Memory::default()
+        };
+        assert_eq!(Memory::of(before.as_bytes()), Some(memory(0)));
+        // And so does a memory of the build before that one, which named no doubted files.
+        let older = Memory::of(before.replace(r#","doubted":[]"#, "").as_bytes()).unwrap();
+        assert!(older.older);
+        assert_eq!(older.bindings, memory(0).bindings);
+        // What this build writes, without the one field, is what the build of before wrote.
+        let mut written: Value = serde_json::from_str(&memory(512).text()).unwrap();
+        let from = written["bindings"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("from");
+        assert_eq!(from, Some(json!(512)));
+        assert_eq!(written, serde_json::from_str::<Value>(before).unwrap());
+        // A field of a later build, of the memory and of a binding.
+        let mut later: Value = serde_json::from_str(&memory(512).text()).unwrap();
+        later["later"] = json!([1]);
+        later["bindings"][0]["later"] = json!({"n": 1});
+        assert_eq!(Memory::of(later.to_string().as_bytes()), Some(memory(512)));
+        for wrong in [json!(-1), json!("512"), json!(0.5), Value::Null] {
+            later["bindings"][0]["from"] = wrong;
+            assert_eq!(Memory::of(later.to_string().as_bytes()), None);
+        }
+    }
+
     /// An identity that the memory kept without the time of its birth gets it wherever it stands,
     /// and no other identity changes.
     #[test]
@@ -386,6 +455,7 @@ mod tests {
                     hint: PathBuf::from("p-one"),
                     above: vec![of(1, Some(1)), folder],
                     marked: false,
+                    from: 7,
                 },
             )]),
             marked: BTreeSet::from([folder, file, of(1, Some(1))]),
@@ -420,6 +490,7 @@ mod tests {
                 hint: PathBuf::from("p-one"),
                 above: Vec::new(),
                 marked,
+                from: 0,
             };
             (format!("s-{file}"), binding)
         };

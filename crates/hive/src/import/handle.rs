@@ -43,6 +43,11 @@
 //! this process ([`wanting`]). That says nothing of the folder or of the file, so no caller takes
 //! it for a refusal of either.
 //!
+//! On Windows it can fail because another program holds the file or the folder ([`held`]): one that
+//! opened it and shares it with nobody, or that locked its bytes. The rights of such a file still
+//! read, through a handle that asks for them and not for its bytes, which no share mode stops
+//! ([`Handle::beside`]). An oplock holds such a handle back too, so there they do not.
+//!
 //! A handle is held to the rule of its kind by what the handle itself reads ([`Handle::judge`],
 //! [`Handle::judge_listed`]), as [`folders`] says of the rule by path: on the systems with file
 //! modes its owner, its mode and on Linux its access ACL and its file system, and on Windows its
@@ -230,6 +235,27 @@ impl Handle {
         system::glimpse(&self.file, name, path)
     }
 
+    /// The entry `name` of this folder, which another program holds so that it does not open to be
+    /// read ([`held`]), opened as itself beside that program to judge it and to read its owner, its
+    /// identity and its length alone. What is no plain file is the error `InvalidData`, and the
+    /// systems with file modes, on which no program holds a file so, give `Unsupported`.
+    pub(super) fn beside(&self, name: &OsStr) -> io::Result<Self> {
+        if self.kind != Kind::Folder || !is_one_name(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "an entry is looked at in its folder, by its own name alone",
+            ));
+        }
+        #[cfg(windows)]
+        {
+            #[cfg(test)]
+            open::one_more()?;
+            Ok(Self::holding(system::beside(&self.file, name)?, Kind::File))
+        }
+        #[cfg(not(windows))]
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     /// The names of the entries of this folder, each with what the listing says it is, read
     /// through its handle from the first, without `.` and `..`, in the order in which the system
     /// gives them.
@@ -351,6 +377,22 @@ pub fn wanting(error: &io::Error) -> bool {
     error
         .raw_os_error()
         .is_some_and(|code| wants.contains(&code))
+}
+
+/// Whether `error` says that another program holds the file or the folder now, so that it does not
+/// open or its bytes do not read: on Windows an open that shares it with nobody, a lock on its bytes
+/// or an oplock, and elsewhere what would have to wait. It says nothing of who may write it.
+pub(super) fn held(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+        if error.raw_os_error().is_some_and(|code| {
+            [ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION].contains(&code.cast_unsigned())
+        }) {
+            return true;
+        }
+    }
+    error.kind() == io::ErrorKind::WouldBlock
 }
 
 /// Another error that says what `error` says, with its code of the system where it has one.
@@ -887,6 +929,22 @@ mod system {
     pub(super) fn glimpse(folder: &File, name: &OsStr, _: &Path) -> io::Result<Glimpse> {
         let name: Vec<u16> = name.encode_wide().collect();
         glimpsed(Some(folder), &name, 0)
+    }
+
+    /// Opens the plain file `name` of the folder that `folder` holds, relative to its handle and as
+    /// itself, with the rights to read its attributes and its rights and none to read its bytes,
+    /// which no share mode of another open stops.
+    pub(super) fn beside(folder: &File, name: &OsStr) -> io::Result<File> {
+        let name: Vec<u16> = name.encode_wide().collect();
+        let rights = FILE_READ_ATTRIBUTES | SYNCHRONIZE | READ_CONTROL;
+        let file = opened(Some(folder), &name, 0, rights)?;
+        match kind(&file)? {
+            Some(Kind::File) => Ok(file),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "what is looked at is no plain file",
+            )),
+        }
     }
 
     /// Looks at the listed folder `folder` as itself, by its name in the space of names of the
