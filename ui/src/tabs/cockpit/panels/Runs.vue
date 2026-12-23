@@ -8,19 +8,27 @@ left to its close. Where the list of
 the runs that ended today was cut, a panel with no run says only that none is live. A column at the
 end of the tree holds the parts of other blocks beside an agent, where there is one. A part there
 stands for one session: its key names the session, so an agent that goes on in another one gets a
-fresh part, and what a person was asked about the last one is asked no more. -->
+fresh part, and what a person was asked about the last one is asked no more. Beside an agent whose last
+session ended stand the parts alone that say so. -->
 <script setup lang="ts">
 import { computed } from "vue";
 
 import type { CockpitPart } from "../parts.ts";
 import { endedSaid } from "../model/page.ts";
-import { MORE_LIVE, type More, type RunBlock } from "../model/rows.ts";
+import { MORE_LIVE, type AgentRow, type More, type RunBlock } from "../model/rows.ts";
 
 const props = defineProps<{ runs: RunBlock[]; live: number; quiet: number; more: More; parts: CockpitPart[] }>();
 const emit = defineEmits<{ open: [run: string] }>();
 
 /** The parts that stand beside an agent. */
 const beside = computed(() => props.parts.filter((part) => part.place === "agent"));
+
+/** The session that the parts beside an agent are given, and those parts. */
+function besideOf(agent: AgentRow): { session: string; ended?: { ended: string }; parts: CockpitPart[] } | null {
+  if (agent.session !== null) return { session: agent.session, parts: beside.value };
+  if (agent.last === null) return null;
+  return { session: agent.last.session, ended: { ended: agent.last.ended }, parts: beside.value.filter((part) => part.ended === true) };
+}
 
 /** What the panel says of the runs that ended today beside its rows. */
 const ended = computed(() => endedSaid(props.runs.length, props.more.ended));
@@ -75,7 +83,7 @@ const ended = computed(() => endedSaid(props.runs.length, props.more.ended));
             <td class="state">{{ agent.state }}</td>
             <td>{{ agent.requests }}</td>
             <td>{{ agent.cost }}</td>
-            <td v-if="beside.length > 0" class="parts" data-part><template v-if="agent.session !== null"><component :is="part.component" :data-part="part.name" v-for="part in beside" :id="agent.session" :key="`${agent.session} ${part.name}`" :number="agent.number" :name="agent.name" :run="`${run.project}/${run.name}`" :node="agent.on" /></template></td>
+            <td v-if="beside.length > 0" class="parts" data-part><template v-for="own in [besideOf(agent)]"><component :is="part.component" :data-part="part.name" v-for="part in own?.parts" :id="own!.session" :key="`${own!.session} ${part.name}`" :number="agent.number" :name="agent.name" :run="`${run.project}/${run.name}`" :node="agent.on" v-bind="own!.ended" /></template></td>
           </tr>
         </tbody>
       </table>

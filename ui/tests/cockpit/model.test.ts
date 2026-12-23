@@ -384,9 +384,18 @@ test("an agent whose session ended before it did reads no session in the dim ink
     return pageOf(load, at(load)).runs[0]!.agents!.find((agent) => agent.name === "developer-2")!;
   };
   assert.deepEqual([card("ended").state, card("ended").dim], ["no session", true]);
+  // Its last session is held beside the live one, which it has no more, with the time of its end.
+  const { id } = tree.sessions[developer]!.session;
+  const ended = new Date(tree.sessions[developer]!.since).toISOString().slice(11, 16);
+  assert.deepEqual([card("ended").session, card("ended").last], [null, { session: id, ended }]);
+  assert.deepEqual([card("running").session, card("running").last], [id, null]);
   assert.deepEqual([card("paused").state, card("paused").dim], ["other", true]);
   assert.deepEqual([card("running").state, card("running").dim], ["running", false]);
   for (const agent of pageOf(load, at(load)).runs[0]!.agents!) assert.ok(!(agent.dim && agent.waiting), `${agent.name} is dim or waits, never both`);
+  // A worker inside its parent's session has no session of its own, not a last one either.
+  const { agent } = tree.agents.find((view) => view.current === id)!;
+  agent.hosting = "in_session";
+  assert.deepEqual([card("ended").session, card("ended").last], [null, null]);
 });
 
 test("every recorded checkpoint gives a page whose rows each name what they show", async () => {
