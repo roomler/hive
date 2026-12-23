@@ -160,7 +160,7 @@
 //!
 //! # The connections of a run
 //!
-//! A run asks 10,636 requests and streams of the mock, which names no conversations, and 10,649 of
+//! A run asks 10,759 requests and streams of the mock, which names no conversations, and 10,772 of
 //! a server that names them. It asks its requests over a connection that it keeps while the server
 //! keeps it (the module doc of `client.rs`, The connection that a check keeps), and opens a
 //! connection of its own for each stream, for each request whose case frames its body itself, for
@@ -181,14 +181,14 @@
 //! takes. The test of the mock holds what a run sends to it ([`Asked::sent`]) to this bound, as it
 //! holds what a run opens to the next. Against a server that keeps a connection wherever a request
 //! lets it, as the mock does, it opens at most [`KEPT_RUN_CONNECTIONS_MOST`], and one more for each
-//! stream that it asks again. Against the mock it opens 2,112, and 2,114 against a server that names
+//! stream that it asks again. Against the mock it opens 2,152, and 2,154 against a server that names
 //! the conversations.
 //!
 //! Each bound stands a route above the count of a server that names the conversations. The first,
-//! 10,775, stands 126 above 10,649: a list that pages and narrows asks about as many as the route
+//! 10,898, stands 126 above 10,772: a list that pages and narrows asks about as many as the route
 //! of the router, which asks 126 by a count of the requests of a run on its path and on the paths
-//! near it, 21 of them pages of the walks of its narrowed lists. The second, 2,240, stands the same
-//! 126 above 2,114: a route opens at most one connection for each request that it asks, where each
+//! near it, 21 of them pages of the walks of its narrowed lists. The second, 2,280, stands the same
+//! 126 above 2,154: a route opens at most one connection for each request that it asks, where each
 //! of its answers ends its connection, though the route of the router opens 1 against the mock. The
 //! route of the findings asks 111 and opens 1, and the route of the tasks asks 149 and opens 1, by
 //! what each adds to the counts of a run, on a seed log that holds no finding and no task, so that
@@ -199,7 +199,8 @@
 //! log. The inbox, with the five events of its items in the seed log and the cases of its commands,
 //! raised the two counts by 917 and 205. The two routes of the conversations raised the two bounds
 //! by 163 and 2, what a run asks and opens of a server that names them. Of one that does not, as
-//! the mock without them, it asks 150.
+//! the mock without them, it asks 150. The decision of a launch at the level advise, with the budget
+//! and the lists that held it, raised the two counts by 123 and 40.
 //!
 //! # The place of an ended stream
 //!
@@ -291,14 +292,14 @@ const UNKNOWN_CURSOR: &str = "check-unknown.0";
 /// connections of a run"): one for each request and stream, which a server that keeps no
 /// connection takes. It stands a route above what a run asks of the mock, and each route that the
 /// check gains raises it by what that route asks.
-pub const RUN_CONNECTIONS_MOST: u64 = 10_775;
+pub const RUN_CONNECTIONS_MOST: u64 = 10_898;
 
 /// The most connections that one run of the check opens against a server of the seed log that
 /// keeps the contract and keeps a connection wherever a request lets it, as the mock does,
 /// besides those that ask for a stream again (the module doc, "The connections of a run"). It
 /// stands a route above what a run opens against the mock, and each route that the check gains
 /// raises it by what that route opens.
-pub const KEPT_RUN_CONNECTIONS_MOST: u64 = 2_240;
+pub const KEPT_RUN_CONNECTIONS_MOST: u64 = 2_280;
 
 /// How long one run of [`run`] or [`run_asking`] asks: ten minutes, where a run against the mock
 /// takes seconds. When it runs out, the check asks nothing more and stops with what it found and a

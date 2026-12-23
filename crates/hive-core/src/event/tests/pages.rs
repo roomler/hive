@@ -1078,6 +1078,28 @@ const LISTS: &[List] = &[
     },
     List {
         page: "docs/concepts/event.md",
+        place: "the row of placement, column Carries",
+        form: Form::Text(
+            "whether the account could be held to the lists of the `accounts` of its projects: `asked`, `unknown` where the account of the work is not known, or `unread` where a file did not read",
+        ),
+        words: &[
+            ("`asked`", "asked"),
+            ("`unknown`", "unknown"),
+            ("`unread`", "unread"),
+        ],
+        of: "ListsAsked",
+        values: values::<crate::event::placement::ListsAsked>,
+    },
+    List {
+        page: "docs/concepts/event.md",
+        place: "the row of placement, column Carries",
+        form: Form::Text("one of the `account`, or one of the `runs` above the work"),
+        words: &[("`account`", "account"), ("`runs`", "runs")],
+        of: "Unweighed",
+        values: values::<crate::event::placement::Unweighed>,
+    },
+    List {
+        page: "docs/concepts/event.md",
         place: "the row of budget, column Carries",
         form: Form::Text("the `work`, a `launch` or a `worker`, the `tier` that the rules gave it"),
         words: &[("`launch`", "launch"), ("`worker`", "worker")],

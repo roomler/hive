@@ -335,6 +335,13 @@ pub trait Kind: sealed::Listed + Serialize + DeserializeOwned + JsonSchema {
         Self::VERSION
     }
 
+    /// The schema of the data of the latest version: the one of the type. A kind says more here where
+    /// a view of the API holds the type too: a member that only the latest version has may be missing
+    /// there, as from a value that an older version holds, and an event of the latest version has it.
+    fn schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        Self::json_schema(generator)
+    }
+
     /// The schema of the data of every version from [`Kind::OLDEST`] up to before
     /// [`Kind::VERSION`], each with its version, the oldest first: the versions that this build
     /// writes beside the latest. None for a kind that writes no older version.

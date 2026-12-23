@@ -258,6 +258,99 @@
           "event": {
             "actor": null,
             "agent": "01a24abc-3ca0-7007-8004-000000000000",
+            "at": "2026-12-06T09:46:00.000Z",
+            "data": {
+              "level": "advise",
+              "limits": {
+                "accounts": "asked",
+                "left_out": [
+                  {
+                    "account": {
+                      "account": "01a1b016-1680-7004-8001-000000000000",
+                      "kind": "listed"
+                    },
+                    "why": {
+                      "kind": "used_up",
+                      "resets": "2026-12-06T13:00:00.000Z"
+                    }
+                  }
+                ],
+                "lost": null,
+                "lowered": [
+                  {
+                    "cap": 1000000,
+                    "cure": "cap",
+                    "day": {
+                      "from": "2026-12-06T00:00:00.000Z",
+                      "until": "2026-12-07T00:00:00.000Z"
+                    },
+                    "held": 0,
+                    "pin": null,
+                    "place": {
+                      "kind": "project",
+                      "project": "01a1b016-1680-7003-8001-000000000000"
+                    },
+                    "spent": 510000,
+                    "unit": "money",
+                    "unpriced": 1
+                  }
+                ],
+                "unweighed": []
+              },
+              "placement": {
+                "account": {
+                  "account": "01a1b016-1680-7004-8002-000000000000",
+                  "kind": "listed"
+                },
+                "effort": null,
+                "harness": "claude-code",
+                "model": "claude-sonnet-4-5",
+                "node": "01a1b016-1680-7002-8001-000000000000",
+                "reason": {
+                  "account": {
+                    "kind": "priority"
+                  },
+                  "downgraded_from": "deep",
+                  "harness": {
+                    "kind": "default"
+                  },
+                  "node": {
+                    "kind": "fit"
+                  },
+                  "tier": {
+                    "kind": "role",
+                    "role": "coordinator"
+                  },
+                  "workspace": {
+                    "kind": "made"
+                  }
+                },
+                "tier": "standard",
+                "workspace": "01a1b016-1680-7005-8004-000000000000"
+              }
+            },
+            "id": "01a24abe-fbc0-700e-802a-000000000000",
+            "kind": "placement.decided",
+            "node": "01a1b016-1680-7002-8001-000000000000",
+            "run": "01a24abb-5240-7006-8004-000000000000",
+            "session": "01a24abf-e620-7008-8005-000000000000",
+            "source": "hive",
+            "turn": null,
+            "version": 2
+          },
+          "state": "read",
+          "stored_version": 2
+        },
+        "event": "event",
+        "id": "$cursor:37"
+      },
+      {
+        "data": {
+          "again": false,
+          "cursor": "$cursor:38",
+          "event": {
+            "actor": null,
+            "agent": "01a24abc-3ca0-7007-8004-000000000000",
             "at": "2026-12-06T09:47:00.000Z",
             "data": {
               "harness": "claude-code",
@@ -277,12 +370,12 @@
           "stored_version": 1
         },
         "event": "event",
-        "id": "$cursor:37"
+        "id": "$cursor:38"
       },
       {
         "data": {
           "again": false,
-          "cursor": "$cursor:38",
+          "cursor": "$cursor:39",
           "event": {
             "actor": null,
             "agent": "01a24abc-3ca0-7007-8004-000000000000",
@@ -313,12 +406,12 @@
           "stored_version": 1
         },
         "event": "event",
-        "id": "$cursor:38"
+        "id": "$cursor:39"
       },
       {
         "data": {
           "again": false,
-          "cursor": "$cursor:39",
+          "cursor": "$cursor:40",
           "event": {
             "actor": null,
             "agent": "01a24abc-3ca0-7007-8004-000000000000",
@@ -342,12 +435,12 @@
           "stored_version": 1
         },
         "event": "event",
-        "id": "$cursor:39"
+        "id": "$cursor:40"
       },
       {
         "data": {
           "again": false,
-          "cursor": "$cursor:40",
+          "cursor": "$cursor:41",
           "event": {
             "actor": null,
             "agent": "01a24abc-3ca0-7007-8004-000000000000",
@@ -369,12 +462,12 @@
           "stored_version": 1
         },
         "event": "event",
-        "id": "$cursor:40"
+        "id": "$cursor:41"
       },
       {
         "data": {
           "again": true,
-          "cursor": "$cursor:41",
+          "cursor": "$cursor:42",
           "state": "unread",
           "unread": {
             "agent": "01a24ab1-4020-7007-8003-000000000000",
@@ -393,12 +486,12 @@
           }
         },
         "event": "event",
-        "id": "$cursor:41"
+        "id": "$cursor:42"
       },
       {
         "data": {
           "again": false,
-          "cursor": "$cursor:42",
+          "cursor": "$cursor:43",
           "state": "unread",
           "unread": {
             "agent": null,
@@ -417,12 +510,12 @@
           }
         },
         "event": "event",
-        "id": "$cursor:42"
+        "id": "$cursor:43"
       },
       {
         "data": {
           "again": true,
-          "cursor": "$cursor:43",
+          "cursor": "$cursor:44",
           "state": "unread",
           "unread": {
             "agent": null,
@@ -441,12 +534,12 @@
           }
         },
         "event": "event",
-        "id": "$cursor:43"
+        "id": "$cursor:44"
       },
       {
         "data": {
           "again": false,
-          "cursor": "$cursor:44",
+          "cursor": "$cursor:45",
           "event": {
             "actor": null,
             "agent": null,
@@ -467,12 +560,12 @@
           "stored_version": 1
         },
         "event": "event",
-        "id": "$cursor:44"
+        "id": "$cursor:45"
       },
       {
         "data": {
           "again": false,
-          "cursor": "$cursor:45",
+          "cursor": "$cursor:46",
           "event": {
             "actor": null,
             "agent": "01a24a95-c8e0-7007-8001-000000000000",
@@ -495,12 +588,12 @@
           "stored_version": 1
         },
         "event": "event",
-        "id": "$cursor:45"
+        "id": "$cursor:46"
       },
       {
         "data": {
           "again": false,
-          "cursor": "$cursor:46",
+          "cursor": "$cursor:47",
           "event": {
             "actor": null,
             "agent": "01a24a9e-0640-7007-8002-000000000000",
@@ -538,12 +631,12 @@
           "stored_version": 1
         },
         "event": "event",
-        "id": "$cursor:46"
+        "id": "$cursor:47"
       },
       {
         "data": {
           "again": false,
-          "cursor": "$cursor:47",
+          "cursor": "$cursor:48",
           "event": {
             "actor": null,
             "agent": null,
@@ -587,12 +680,12 @@
           "stored_version": 1
         },
         "event": "event",
-        "id": "$cursor:47"
+        "id": "$cursor:48"
       },
       {
         "data": {
           "again": false,
-          "cursor": "$cursor:48",
+          "cursor": "$cursor:49",
           "event": {
             "actor": {
               "kind": "person",
@@ -618,12 +711,12 @@
           "stored_version": 1
         },
         "event": "event",
-        "id": "$cursor:48"
+        "id": "$cursor:49"
       },
       {
         "data": {
           "again": false,
-          "cursor": "$cursor:49",
+          "cursor": "$cursor:50",
           "event": {
             "actor": null,
             "agent": "01a24a95-c8e0-7007-8001-000000000000",
@@ -651,12 +744,12 @@
           "stored_version": 1
         },
         "event": "event",
-        "id": "$cursor:49"
+        "id": "$cursor:50"
       },
       {
         "data": {
           "again": false,
-          "cursor": "$cursor:50",
+          "cursor": "$cursor:51",
           "event": {
             "actor": {
               "kind": "person",
@@ -681,7 +774,7 @@
           "stored_version": 1
         },
         "event": "event",
-        "id": "$cursor:50"
+        "id": "$cursor:51"
       },
       {
         "data": {
@@ -689,7 +782,7 @@
           "narrowed": null
         },
         "event": "caught_up",
-        "id": "$cursor:50"
+        "id": "$cursor:51"
       }
     ]
   }

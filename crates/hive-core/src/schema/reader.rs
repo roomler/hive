@@ -85,6 +85,12 @@ const ACROSS: &[(&str, &str, Edge, &str)] = &[
         "a refusal for a price names a reached budget exactly where the cap is spent",
     ),
     (
+        "placement.decided",
+        "/data/limits/lowered",
+        Edge::Empty,
+        "a budget that lowered the tier is named exactly where the reason says that it was lowered",
+    ),
+    (
         "import.progressed",
         "/data/lines",
         Edge::Lowest,

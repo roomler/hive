@@ -68,7 +68,7 @@ mod workspace;
 
 pub use account::*;
 pub use body::*;
-pub use budget::{bound_place, budget_place, left_out, left_out_why};
+pub use budget::{bound_place, budget_bound, budget_place, left_out, left_out_why};
 pub use cost::*;
 pub use decider::*;
 pub use finding::*;

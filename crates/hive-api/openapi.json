@@ -1004,6 +1004,208 @@
         "pattern": "^[a-z][a-z0-9-]{0,15}:(?:[0-9a-f]{2}){16,64}$",
         "type": "string"
       },
+      "BoundPlace": {
+        "description": "Where a budget stands that bound a piece of work. A leaf type.\n\nIt names its run, where a [`BudgetPlace`] does not: the budget may be the one of a run above the\nrun of the envelope. Serialised with its kind: `{\"kind\":\"run\",\"run\":\"<id>\"}`,\n`{\"kind\":\"project\",\"project\":\"<id>\"}` or\n`{\"kind\":\"account\",\"account\":{\"kind\":\"listed\",\"account\":\"<id>\"}}`.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "A run with every run started inside it, over its whole life.",
+            "properties": {
+              "kind": {
+                "const": "run",
+                "type": "string"
+              },
+              "run": {
+                "$ref": "#/components/schemas/RunId",
+                "description": "The run."
+              }
+            },
+            "required": [
+              "kind",
+              "run"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A project and every project below it, on a day.",
+            "properties": {
+              "kind": {
+                "const": "project",
+                "type": "string"
+              },
+              "project": {
+                "$ref": "#/components/schemas/ProjectId",
+                "description": "The project."
+              }
+            },
+            "required": [
+              "kind",
+              "project"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "An API account, on a day.",
+            "properties": {
+              "account": {
+                "$ref": "#/components/schemas/AccountRef",
+                "description": "The account."
+              },
+              "kind": {
+                "const": "account",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "account"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "BudgetBound": {
+        "additionalProperties": false,
+        "description": "A budget as it stood when it bound a piece of work: it refused the work, lowered its tier, or\nleft an account out. A leaf type.\n\nSerialised as `{\"place\":{\"kind\":\"project\",\"project\":\"<id>\"},\"day\":{\"from\":\"...\",\"until\":\"...\"},\n\"cap\":80000000,\"unit\":\"money\",\"spent\":60000000,\"unpriced\":0,\"held\":15000000,\"pin\":null,\n\"cure\":\"wait\"}`.",
+        "properties": {
+          "cap": {
+            "$ref": "#/components/schemas/Money",
+            "description": "The cap that it had then."
+          },
+          "cure": {
+            "$ref": "#/components/schemas/BudgetCure",
+            "description": "What would have let the work through."
+          },
+          "day": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BudgetDay"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The day that it counted, or `None` for a budget of a run, which has no day."
+          },
+          "held": {
+            "$ref": "#/components/schemas/Money",
+            "description": "What it held then for work that was placed and had not spent yet."
+          },
+          "pin": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BudgetPin"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The pin that gave the tier, where a lower tier would have fitted, or `None`. A budget never\nlowers a pin, so the person changes one of the two."
+          },
+          "place": {
+            "$ref": "#/components/schemas/BoundPlace",
+            "description": "The place of the budget."
+          },
+          "spent": {
+            "$ref": "#/components/schemas/Money",
+            "description": "What its place had spent then, by the requests whose cost is known."
+          },
+          "unit": {
+            "$ref": "#/components/schemas/BudgetUnit",
+            "description": "What the cap and the spend count."
+          },
+          "unpriced": {
+            "$ref": "#/components/schemas/Count",
+            "description": "The requests of its place whose cost was not known then."
+          }
+        },
+        "required": [
+          "place",
+          "cap",
+          "unit",
+          "spent",
+          "unpriced",
+          "held",
+          "cure"
+        ],
+        "type": "object"
+      },
+      "BudgetCure": {
+        "description": "What would have let the work through that a budget bound.\n\nSerialised as `\"cap\"`, `\"price\"` or `\"wait\"`.",
+        "oneOf": [
+          {
+            "const": "cap",
+            "description": "A higher cap, or the next day of a budget of a day.",
+            "type": "string"
+          },
+          {
+            "const": "price",
+            "description": "A price: the price table has none for the model of the tier, and no cap lets that through.",
+            "type": "string"
+          },
+          {
+            "const": "wait",
+            "description": "Time: the budget held the money for other work, which spends it or ends.",
+            "type": "string"
+          }
+        ]
+      },
+      "BudgetDay": {
+        "additionalProperties": false,
+        "description": "The span of a day of a budget: a calendar day in the zone of the installation, as a day of cost\nis, so it lasts 23, 24 or 25 hours where the zone moves its clock. Serialised as\n`{\"from\":\"2026-12-21T23:00:00.000Z\",\"until\":\"2026-12-22T23:00:00.000Z\"}`.",
+        "properties": {
+          "from": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Its first moment."
+          },
+          "until": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "The first moment of the day after it."
+          }
+        },
+        "required": [
+          "from",
+          "until"
+        ],
+        "type": "object"
+      },
+      "BudgetPin": {
+        "additionalProperties": false,
+        "description": "The pin that a budget did not lower: a rule of a router's file, by its name in the project whose\nfile declares it. Serialised as `{\"rule\":\"net-and-media\",\"project\":\"<id>\"}`.",
+        "properties": {
+          "project": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The project whose router's file declares it, or `None` for a rule of the installation's own.\nIt scopes the rule's name."
+          },
+          "rule": {
+            "$ref": "#/components/schemas/RuleName",
+            "description": "The rule."
+          }
+        },
+        "required": [
+          "rule"
+        ],
+        "type": "object"
+      },
+      "BudgetUnit": {
+        "description": "What a budget counts.\n\nSerialised as `\"money\"`.",
+        "oneOf": [
+          {
+            "const": "money",
+            "description": "API-equivalent money at list prices, in micro-dollars, as a cost of the record is.",
+            "type": "string"
+          }
+        ]
+      },
       "CacheLifetime": {
         "description": "How long an entry written to the prompt cache lives after its last use, such as five minutes\nor an hour. It is a duration and not a name from a closed list, so that a lifetime a provider\nadds later is one more value. Never zero. Serialised as whole milliseconds, `300000`.",
         "maximum": 253402300799999,
@@ -1905,11 +2107,15 @@
       },
       "Decided": {
         "additionalProperties": false,
-        "description": "`placement.decided`: the router chose a placement for a session, with its reason\n(`docs/concepts/router.md`).\n\nThe envelope's session is the session the placement is for. Hive makes the session's id when it\ndecides, so the decision comes before the session's start. A decision is always a choice, so\nthe event carries the chosen placement as it is, with no kind beside it.\n\nWhat the router decided and what the session runs with, which the sources of the session\nreport in `session.reported`, may differ. In shadow mode the session is one that Hive observes\nand the decision is what the router would have chosen, and at the level advise the person or\nthe coordinator may apply it or not: that difference is the point of both levels. So the record\nof the session holds the chosen placement only where the level is `enforce`, and otherwise\nwhat the session's start and its reports observed.\n\nThe router decides and names no actor. A dial that a person set says so in its source, and who\nasked for the launch or the rotation is the actor of `session.launched`. Only Hive writes the\nkind, which has no key and a made id. Serialised as\n`{\"placement\":{\"harness\":\"claude-code\",\"node\":\"<id>\",\"workspace\":\"<id>\",\"tier\":\"deep\",\"model\":\"...\",\"effort\":\"high\",\"account\":null,\"reason\":{...}},\"level\":\"enforce\"}`.",
+        "description": "`placement.decided`: the router chose a placement for a session, with its reason\n(`docs/concepts/router.md`).\n\nThe envelope's session is the session the placement is for. Hive makes the session's id when it\ndecides, so the decision comes before the session's start. A decision is always a choice, so\nthe event carries the chosen placement as it is, with no kind beside it.\n\nWhat the router decided and what the session runs with, which the sources of the session\nreport in `session.reported`, may differ. In shadow mode the session is one that Hive observes\nand the decision is what the router would have chosen, and at the level advise the person or\nthe coordinator may apply it or not: that difference is the point of both levels. So the record\nof the session holds the chosen placement only where the level is `enforce`, and otherwise\nwhat the session's start and its reports observed.\n\nThe router decides and names no actor. A dial that a person set says so in its source, and who\nasked for the launch or the rotation is the actor of `session.launched`. Only Hive writes the\nkind, which has no key and a made id.\n\nThe second version adds what the choice was held to beside the router: the budgets, and the lists\nand the seals of the projects. A decision is written in the lowest version that holds it. One that\nwas held to nothing beside the router, as each of shadow mode, is written in the first, byte for\nbyte as before the second version, and one with its limits in the second. The reader reads both,\nthe first as a decision of which nobody said what held it, which is not \"nothing was left out\", and\nrefuses a text of the second version that the first holds. Serialised as\n`{\"placement\":{\"harness\":\"claude-code\",\"node\":\"<id>\",\"workspace\":\"<id>\",\"tier\":\"deep\",\"model\":\"...\",\"effort\":\"high\",\"account\":null,\"reason\":{...}},\"level\":\"enforce\"}`,\nand in the second version with `\"limits\":{...}` at its end.",
         "properties": {
           "level": {
             "$ref": "#/components/schemas/Level",
             "description": "What became of the choice: reported, shown, or applied."
+          },
+          "limits": {
+            "$ref": "#/components/schemas/DecidedLimits",
+            "description": "What the choice was held to beside the router, or `None` where nothing was asked, as in shadow\nmode, or where nobody said, as in the first version. It stands only in the second version,\nwhich this build writes for a decision that has it alone."
           },
           "placement": {
             "$ref": "#/components/schemas/Chosen",
@@ -1919,6 +2125,57 @@
         "required": [
           "placement",
           "level"
+        ],
+        "type": "object"
+      },
+      "DecidedLimits": {
+        "additionalProperties": false,
+        "description": "What a decision was held to beside the router: the budgets, and the lists and the seals of the\nprojects. A leaf type.\n\nSerialised as `{\"lowered\":[],\"left_out\":[{\"account\":{\"kind\":\"listed\",\"account\":\"<id>\"},\"why\":\n{\"kind\":\"not_allowed\"}}],\"lost\":null,\"accounts\":\"asked\",\"unweighed\":[]}`.",
+        "properties": {
+          "accounts": {
+            "$ref": "#/components/schemas/ListsAsked",
+            "description": "Whether the account of the work could be held to the lists and the seals of its project and of\nthose above it."
+          },
+          "left_out": {
+            "description": "Each account that was passed over for the chosen one, in the order in which it was.",
+            "items": {
+              "$ref": "#/components/schemas/LeftOut"
+            },
+            "type": "array"
+          },
+          "lost": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BudgetBound"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The budget that lost the warm cache of the session before a rotation, so that the work starts\nanew, or `None` where none did. It is told also where one of the two above names the same budget."
+          },
+          "lowered": {
+            "description": "The budgets that lowered the tier, none where none did and two at most: the one that lowers it\nby what is spent, then the one that lowers it, or lowers it further, by what is held for other\nwork alone.",
+            "items": {
+              "$ref": "#/components/schemas/BudgetBound"
+            },
+            "maxItems": 2,
+            "type": "array"
+          },
+          "unweighed": {
+            "description": "The budgets that hold the work, or may, and that nobody could weigh, in the order of the kinds\nand each once: none where every budget was weighed.",
+            "items": {
+              "$ref": "#/components/schemas/Unweighed"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "lowered",
+          "left_out",
+          "accounts",
+          "unweighed"
         ],
         "type": "object"
       },
@@ -3984,6 +4241,94 @@
         ],
         "type": "object"
       },
+      "LeftOut": {
+        "additionalProperties": false,
+        "description": "An account that a placement passed over. A leaf type.\n\nSerialised as `{\"account\":{\"kind\":\"listed\",\"account\":\"<id>\"},\"why\":{\"kind\":\"not_allowed\"}}`.",
+        "properties": {
+          "account": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AccountRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The account, or `None` for the one of a session before a rotation that is not known."
+          },
+          "why": {
+            "$ref": "#/components/schemas/LeftOutWhy",
+            "description": "Why it was passed over."
+          }
+        },
+        "required": [
+          "why"
+        ],
+        "type": "object"
+      },
+      "LeftOutWhy": {
+        "description": "Why an account was passed over.\n\nSerialised with its kind: `{\"kind\":\"not_allowed\"}`, `{\"kind\":\"used_up\",\"resets\":\"...\"}` or\n`{\"kind\":\"budget\",\"bound\":{...}}`.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "A list or a seal of the project, or of one above it, does not let the account through, or\nnobody knows whether it does, since the account is not known.",
+            "properties": {
+              "kind": {
+                "const": "not_allowed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "It had no headroom left.",
+            "properties": {
+              "kind": {
+                "const": "used_up",
+                "type": "string"
+              },
+              "resets": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "When its window resets, or `None` where no source has said so."
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A budget did not take the work on it.",
+            "properties": {
+              "bound": {
+                "$ref": "#/components/schemas/BudgetBound",
+                "description": "The budget as it stood."
+              },
+              "kind": {
+                "const": "budget",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "bound"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Level": {
         "description": "The level of control the router decided at (`docs/concepts/router.md`, three levels).\n\nSerialised as `\"shadow\"`, `\"advise\"` or `\"enforce\"`.",
         "oneOf": [
@@ -4157,6 +4502,26 @@
           {
             "const": "other",
             "description": "A reason that this build does not know, from a later revision.",
+            "type": "string"
+          }
+        ]
+      },
+      "ListsAsked": {
+        "description": "Whether the account of the work could be held to the lists and the seals of its project.\n\nSerialised as `\"asked\"`, `\"unknown\"` or `\"unread\"`.",
+        "oneOf": [
+          {
+            "const": "asked",
+            "description": "It was: they let it through, or none of them restricts the accounts.",
+            "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "A list or a seal restricts the accounts, and the account of the work is not known.",
+            "type": "string"
+          },
+          {
+            "const": "unread",
+            "description": "The file of the project, or of one above it, did not read.",
             "type": "string"
           }
         ]
@@ -8439,6 +8804,21 @@
           }
         ]
       },
+      "Unweighed": {
+        "description": "A budget that nobody could weigh for a piece of work.\n\nSerialised as `\"account\"` or `\"runs\"`.",
+        "oneOf": [
+          {
+            "const": "account",
+            "description": "One of an account: a budget stands on an account, and the one of the work is not known.",
+            "type": "string"
+          },
+          {
+            "const": "runs",
+            "description": "One of a run: a run above the work is not known, and a budget stands on a run that is none of\nthose that are.",
+            "type": "string"
+          }
+        ]
+      },
       "UseBody": {
         "additionalProperties": false,
         "description": "`POST /v1/secrets/{handle}/use`: the helper of the vault asks to read the value of the handle\nfor the session of a grant. The daemon admits the use and records it as `secret.used`, with\nthe tree of the grant and no actor, before the helper reads the value; or it refuses it, `422\ncommand_refused`, and records `secret.denied`.",
@@ -8728,7 +9108,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.16.0"
+    "version": "1.17.0"
   },
   "openapi": "3.1.1",
   "paths": {

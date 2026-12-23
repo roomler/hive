@@ -24,8 +24,10 @@
 //!   for, which waits in the inbox; a used-up account of no run, which the person answered; and
 //!   `coordinator` of `ep-7`, done and awaiting the person, who put it aside until after the last
 //!   checkpoint;
-//! - a placement that the router decided at the level `shadow`, and two readings of the limits
-//!   of an account;
+//! - two placements that the router decided: one at the level `shadow`, for `editor-1`, held to
+//!   nothing beside the router, and one at the level `advise`, for the second session of `promo-3`,
+//!   with its limits: a budget lowered its tier, and an account that is used up was left out;
+//! - two readings of the limits of an account;
 //! - model requests priced and one that no price covers, and one request that a second source
 //!   reported again under the same id, later in the log, which a store keeps out, since the
 //!   source of the first text comes first;
@@ -59,7 +61,10 @@ use hive_core::body::BodyRef;
 use hive_core::cost::{
     Billing, CacheLifetime, CacheWrite, Count, Money, TokenCountFields, TokenCounts,
 };
-use hive_core::event::placement::{Chosen, Decided, Level};
+use hive_core::event::budget::{
+    BoundPlace, BudgetBound, BudgetCure, BudgetDay, BudgetUnit, LeftOut, LeftOutWhy,
+};
+use hive_core::event::placement::{Chosen, Decided, DecidedLimits, Level, ListsAsked};
 use hive_core::event::tool::{ToolClass, ToolOutcome};
 use hive_core::event::{
     Data, Event, EventFields, EventId, EventKey, Kind, KindName, ReportKey, Source, agent,
@@ -101,6 +106,9 @@ const BASE: i64 = 1_796_547_600_000;
 /// How many events the second checkpoint reflects: the run `ep-7` with its two sessions, the report
 /// of each, and the readings of the limits.
 pub const MIDDLE: u32 = 17;
+
+/// The number of the router's advice in the order in which the ids of the events are drawn: the last.
+const ADVICE: u8 = 42;
 
 /// The time `minutes` after the first event.
 fn at(minutes: i64) -> Timestamp {
@@ -980,6 +988,16 @@ pub fn events() -> Vec<String> {
     ] {
         events.push((event.at, text(&event)));
     }
+    // The router's advice for the second session of promo-3, which was held to the budgets and the
+    // lists. Its id is drawn after every other, so that no id of another event moves, and it comes
+    // after the end of the session before it, the last event of its minute.
+    let advice = made(
+        next(46),
+        46,
+        hive.clone().run(ids.promo3).agent(ids.lead).session(ids.s5),
+        advised(&ids),
+    );
+    events.push((advice.at, text(&advice)));
     events.sort_by_key(|(at, _)| *at);
     events.into_iter().map(|(_, text)| text).collect()
 }
@@ -1061,30 +1079,83 @@ fn json(value: &impl serde::Serialize) -> String {
 /// The placement that the router decided for the session of `editor-1`, in shadow: reported, and
 /// not applied.
 fn decided(ids: &Ids) -> Decided {
-    Decided {
-        placement: Chosen {
-            harness: name(HARNESS),
-            node: ids.laptop,
-            workspace: ids.w2,
-            tier: Tier::Standard,
-            model: model(SONNET),
-            effort: None,
-            account: Some(AccountRef::Listed {
-                account: ids.account_a,
-            }),
-            reason: Reason {
-                harness: Some(HarnessSource::Default {}),
-                tier: TierSource::Role {
-                    role: name("editor"),
-                },
-                downgraded_from: None,
-                account: Some(AccountSource::Priority {}),
-                node: Some(NodeSource::Fit {}),
-                workspace: Some(WorkspaceSource::Made {}),
+    let placement = Chosen {
+        harness: name(HARNESS),
+        node: ids.laptop,
+        workspace: ids.w2,
+        tier: Tier::Standard,
+        model: model(SONNET),
+        effort: None,
+        account: Some(AccountRef::Listed {
+            account: ids.account_a,
+        }),
+        reason: Reason {
+            harness: Some(HarnessSource::Default {}),
+            tier: TierSource::Role {
+                role: name("editor"),
             },
+            downgraded_from: None,
+            account: Some(AccountSource::Priority {}),
+            node: Some(NodeSource::Fit {}),
+            workspace: Some(WorkspaceSource::Made {}),
         },
-        level: Level::Shadow,
-    }
+    };
+    Decided::by_the_router(placement, Level::Shadow)
+}
+
+/// The placement that the router advised for the second session of `promo-3`, with its limits: the
+/// budget of the day of the project above lowered the tier of the role, with what the log spent there
+/// by then, and the account that comes before the chosen one in the person's order was left out, used
+/// up until the end of its window.
+fn advised(ids: &Ids) -> Decided {
+    let listed = |account: AccountId| AccountRef::Listed { account };
+    let placement = Chosen {
+        harness: name(HARNESS),
+        node: ids.laptop,
+        workspace: ids.w4,
+        tier: Tier::Standard,
+        model: model(SONNET),
+        effort: None,
+        account: Some(listed(ids.account_b)),
+        reason: Reason {
+            harness: Some(HarnessSource::Default {}),
+            tier: TierSource::Role {
+                role: name("coordinator"),
+            },
+            downgraded_from: Some(Tier::Deep),
+            account: Some(AccountSource::Priority {}),
+            node: Some(NodeSource::Fit {}),
+            workspace: Some(WorkspaceSource::Made {}),
+        },
+    };
+    let money = |micros: u64| Money::from_micros(micros).expect("an amount of the seed");
+    let bound = BudgetBound {
+        place: BoundPlace::Project { project: ids.media },
+        // The day of the seed in its zone, from midnight to midnight.
+        day: Some(BudgetDay {
+            from: at(-9 * 60),
+            until: at(15 * 60),
+        }),
+        cap: money(1_000_000),
+        unit: BudgetUnit::Money,
+        spent: money(510_000),
+        unpriced: count(1),
+        held: Money::ZERO,
+        pin: None,
+        cure: BudgetCure::Cap,
+    };
+    Decided::by_the_router(placement, Level::Advise).within(DecidedLimits {
+        lowered: vec![bound],
+        left_out: vec![LeftOut {
+            account: Some(listed(ids.account_a)),
+            why: LeftOutWhy::UsedUp {
+                resets: Some(at(4 * 60)),
+            },
+        }],
+        lost: None,
+        accounts: ListsAsked::Asked,
+        unweighed: Vec::new(),
+    })
 }
 
 fn five_hours(ids: &Ids) -> Limit {
@@ -1681,18 +1752,34 @@ fn placements(ids: &Ids, stage: Stage) -> Vec<PlacementView> {
     if stage == Stage::Empty {
         return Vec::new();
     }
-    let id = EventId::new(at(11), random(0x0e, 9));
-    let (model_name, account) = runs_with(ids, ids.s2);
-    vec![PlacementView {
-        event: id,
+    let runs_with = |session: SessionId, workspace: WorkspaceId| {
+        let (model_name, account) = runs_with(ids, session);
+        Some(observed(ids.laptop, workspace, model_name, account))
+    };
+    let shadow = PlacementView {
+        event: EventId::new(at(11), random(0x0e, 9)),
         at: at(11),
         session: ids.s2,
         agent: ids.editor,
         run: ids.ep7,
         project: ids.media,
         decided: decided(ids),
-        runs_with: Some(observed(ids.laptop, ids.w2, model_name, account)),
-    }]
+        runs_with: runs_with(ids.s2, ids.w2),
+    };
+    if stage == Stage::Middle {
+        return vec![shadow];
+    }
+    let advice = PlacementView {
+        event: EventId::new(at(46), random(0x0e, ADVICE)),
+        at: at(46),
+        session: ids.s5,
+        agent: ids.lead,
+        run: ids.promo3,
+        project: ids.clips,
+        decided: advised(ids),
+        runs_with: runs_with(ids.s5, ids.w4),
+    };
+    vec![advice, shadow]
 }
 
 fn account(id: AccountId, text: &str) -> Account {

@@ -210,10 +210,7 @@ mod tests {
             session: Some(session_id(session)),
             turn: None,
             actor: None,
-            data: Data::PlacementDecided(Decided {
-                placement: chosen(tier),
-                level,
-            }),
+            data: Data::PlacementDecided(Decided::by_the_router(chosen(tier), level)),
         })
         .expect("the decision keeps the rules of its kind");
         serde_json::to_string(&event).expect("an event is written as JSON")
@@ -281,10 +278,7 @@ mod tests {
         );
         assert_eq!(
             advised.decided,
-            Decided {
-                placement: chosen(Tier::Fast),
-                level: Level::Advise,
-            },
+            Decided::by_the_router(chosen(Tier::Fast), Level::Advise),
             "the decision as its data says it: {KEPT}"
         );
     }

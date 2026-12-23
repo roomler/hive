@@ -2872,10 +2872,7 @@ mod tests {
             chosen: Chosen,
             level: Level,
         ) {
-            let data = placement::Decided {
-                placement: chosen,
-                level,
-            };
+            let data = placement::Decided::by_the_router(chosen, level);
             self.push(second, (run, Some(agent), Some(session)), None, data.into());
         }
 
