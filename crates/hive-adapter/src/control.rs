@@ -210,11 +210,14 @@ pub enum Steer {
     Interrupt,
     /// Answer a permission that the harness asked for, by the harness's id of the request.
     ///
-    /// It is the one way a yes to a permission reaches the harness. The rule list never grants a
-    /// permission: at the hook of a permission, an answer that goes on lets the harness ask as it
-    /// would without Hive ([`crate::Adapter::reply`]). A yes is the answer to the needs-you item
-    /// that a rule raised, given by the person or by a standing rule, and comes here. A no comes
-    /// here as well where the answer to the item is a no.
+    /// It names the request alone, so a yes goes to whatever call waits under that id. Where a
+    /// person decided on the words of a call, their yes never goes this way: it goes by a way of the
+    /// adapter that compares the call which waits with the one that they were shown, and that gives
+    /// the session nothing where the two differ.
+    ///
+    /// The rule list never grants a permission: at the hook of a permission, an answer that goes on
+    /// lets the harness ask as it would without Hive ([`crate::Adapter::reply`]). A yes is the
+    /// answer to the needs-you item that a rule raised, given by the person or by a standing rule.
     AnswerPermission {
         /// The request.
         request: ExternalId,

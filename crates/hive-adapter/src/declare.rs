@@ -126,8 +126,8 @@ pub enum Capability {
     SteerMidTurn,
     /// Interrupting a turn.
     Interrupt,
-    /// Answering a permission from outside ([`crate::Steer::AnswerPermission`]): the one way a yes
-    /// to a permission reaches the harness.
+    /// Answering a permission from outside, by [`crate::Steer::AnswerPermission`] or by a way of the
+    /// adapter that compares the call which waits with the one that the person was shown.
     AnswerPermission,
     /// Answering a question from outside.
     AnswerQuestion,
