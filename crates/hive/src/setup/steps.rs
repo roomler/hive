@@ -368,6 +368,10 @@ pub struct Found {
     /// For undo, the records of profiles in the home that are not its own any more
     /// ([`harness::stale`]).
     pub stale: Vec<PathBuf>,
+    /// For undo, the profiles that are not its own any more and whose settings do not hold the
+    /// status line that the person had before setup, with that line: the home keeps their records
+    /// ([`harness::lines_kept`]).
+    pub lines_kept: Vec<(PathBuf, String)>,
     /// For undo, every profile that anything knows of beside the record, for the last look, also
     /// where `--no-harness` leaves them.
     pub looked: Vec<PathBuf>,
@@ -608,10 +612,22 @@ fn plan_setup(options: &Options, found: &Found) -> Plan {
                         words: harness::words(profile, false),
                     });
                 }
-                Profile::Clear | Profile::Unreadable(_) => steps.push(Step::Child {
-                    program: program.clone(),
-                    words: harness::words(profile, false),
-                }),
+                Profile::Clear | Profile::Unreadable(_) => {
+                    // An undo before kept it, and the record of this setup takes its place.
+                    if let Some(line) = harness::line_not_back(&layout.home, profile, false) {
+                        steps.push(Step::Skip {
+                            step: "harness",
+                            says: format!(
+                                "the home kept the status line that stood in {} before an earlier setup, which was {line}: it is not in the settings, and what this setup keeps takes its place",
+                                profile.display()
+                            ),
+                        });
+                    }
+                    steps.push(Step::Child {
+                        program: program.clone(),
+                        words: harness::words(profile, false),
+                    });
+                }
             }
         }
         if !stands.is_empty() {
@@ -650,7 +666,7 @@ fn plan_undo(options: &Options, found: &Found) -> Plan {
         found.this.clone()
     };
     let mut steps = Vec::new();
-    let (of_others, last);
+    let (of_others, undone_of, last);
     match &found.record {
         Some(record) => {
             steps.extend(
@@ -663,6 +679,7 @@ fn plan_undo(options: &Options, found: &Found) -> Plan {
             );
             let undone = undo_profiles(options, found, &child, &mut steps);
             of_others = undone.of_others;
+            undone_of = undone.look.taken.clone();
             // A setup that ended before it could note the entry left one that the system still names.
             let logon = match (record.logon, found.entry.as_deref()) {
                 (Some(LogonDone::Installed), _) => ["daemon", "uninstall"],
@@ -710,6 +727,7 @@ fn plan_undo(options: &Options, found: &Found) -> Plan {
             }
             let undone = undo_profiles(options, found, &child, &mut steps);
             of_others = undone.of_others;
+            undone_of = undone.look.taken.clone();
             // A session that reaches no start at logon cannot remove an entry of it either.
             let logon = if options.no_logon || !found.logon {
                 ["daemon", "stop"]
@@ -758,6 +776,14 @@ fn plan_undo(options: &Options, found: &Found) -> Plan {
                 .collect(),
         });
     }
+    steps.extend(
+        lines_said(options, found, &undone_of)
+            .into_iter()
+            .map(|says| Step::Skip {
+                step: "harness",
+                says,
+            }),
+    );
     steps.push(Step::Record);
     let holds_hive = found.record.is_some() || found.database;
     if options.remove_home && !holds_hive {
@@ -833,6 +859,42 @@ impl Found {
             .find(|(named, _)| named == profile)
             .map(|(_, why)| why.as_str())
     }
+}
+
+/// What undo says of the status lines that the person had before setup and that it does not put back:
+/// of each profile that it takes Hive's entries out of (`taken`) and where another line stands now, of
+/// each whose record the home keeps, and, where the home goes, of all that go with it.
+fn lines_said(options: &Options, found: &Found, taken: &[PathBuf]) -> Vec<String> {
+    let home = &found.layout.home;
+    let replaced = taken.iter().filter_map(|profile| {
+        let line = harness::line_not_back(home, profile, true)?;
+        let name = profile.display();
+        Some(if harness::has_line(profile) {
+            format!("the status line of {name} is another than Hive's now, and undo leaves it: it does not put back the one that stood there before setup, which was {line}")
+        } else {
+            format!("Hive's status line is not in {name} any more, so undo puts none in its place: the one that stood there before setup was {line}")
+        })
+    });
+    let mut says: Vec<String> = replaced.collect();
+    if options.remove_home {
+        let taken: Vec<&Path> = taken.iter().map(PathBuf::as_path).collect();
+        let lost = harness::lines_with_the_home(home, &taken, &found.stale);
+        says.extend(lost.into_iter().map(|(folder, line)| {
+            format!(
+                "what the home keeps in {} goes with the home; the status line that stood in that profile before setup was {line}",
+                folder.display()
+            )
+        }));
+    } else {
+        says.extend(found.lines_kept.iter().map(|(profile, line)| {
+            format!(
+                "the settings of {} do not hold the status line that stood there before setup, which was {line}: the home {} keeps it until they do",
+                profile.display(),
+                home.display()
+            )
+        }));
+    }
+    says
 }
 
 /// What undo says of a profile whose entries are of another install.
@@ -2642,6 +2704,7 @@ mod tests {
             wrong: Vec::new(),
             entry: None,
             stale: Vec::new(),
+            lines_kept: Vec::new(),
             looked: Vec::new(),
             default_home: None,
             path: PathDone::NotAsked,
@@ -3960,6 +4023,7 @@ mod tests {
             wrong: Vec::new(),
             entry: None,
             stale: Vec::new(),
+            lines_kept: Vec::new(),
             looked: Vec::new(),
             default_home: None,
             path: PathDone::NotAsked,

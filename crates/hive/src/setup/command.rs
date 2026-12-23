@@ -400,7 +400,12 @@ fn note_claude(words: &[&str], home: &Path, errors: &mut dyn Write) {
         match (asked.undo, harness::keeps(home, &profile)) {
             (false, true) => steps::add_profile(&mut record, &profile),
             (true, false)
-                if harness::read(&profile, &record.program, None) == harness::Profile::Clear =>
+                if harness::read(
+                    &profile,
+                    &record.program,
+                    None,
+                    &harness::Known::of(home, &profile, &record.program),
+                ) == harness::Profile::Clear =>
             {
                 steps::remove_profile(&mut record, &profile);
             }
@@ -610,7 +615,8 @@ fn found(
         if options.undo {
             harness::owned(profile, &program_of_record, named_home, &layout.home, user)
         } else {
-            harness::read(profile, &program_of_record, named_home)
+            let known = harness::Known::of(&layout.home, profile, &program_of_record);
+            harness::read(profile, &program_of_record, named_home, &known)
         }
     };
     if options.undo {
@@ -714,6 +720,19 @@ fn found(
     } else {
         Vec::new()
     };
+    // What the home keeps of a profile that stands goes only once its settings hold the person's own
+    // status line again.
+    let left: Vec<&Path> = states
+        .iter()
+        .chain(&recorded)
+        .map(|(profile, _)| profile.as_path())
+        .collect();
+    let mut lines_kept = harness::lines_kept(&layout.home, &left);
+    lines_kept.retain(|(_, folder, _)| stale.contains(folder));
+    lines_kept.sort();
+    lines_kept.dedup_by(|one, other| one.1 == other.1);
+    let mut stale = stale;
+    stale.retain(|stale| !lines_kept.iter().any(|(_, folder, _)| folder == stale));
     // Without a record, an entry on the Path is Hive's only where its program stands there already.
     let ours = installed && layout.prefix.is_none();
     let path = match (record.is_none() && !options.no_path, user) {
@@ -759,6 +778,10 @@ fn found(
         away,
         entry,
         stale,
+        lines_kept: lines_kept
+            .into_iter()
+            .map(|(profile, _, line)| (profile, line))
+            .collect(),
         looked,
         default_home: user.map(|user| user.join(".hive")),
         path,

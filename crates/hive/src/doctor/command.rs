@@ -125,7 +125,7 @@ pub fn given<'a>(machine: &'a dyn Machine, home: &Path, asked: &Asked) -> Given<
         Ok(record) => (record, None),
         Err(error) => (None, Some(error.to_string())),
     };
-    let profiles = profiles(machine, record.as_ref(), &asked.profiles);
+    let profiles = profiles(machine, home, record.as_ref(), &asked.profiles);
     let beside = if asked.profiles.is_empty() {
         beside(machine, &profiles)
     } else {
@@ -144,7 +144,12 @@ pub fn given<'a>(machine: &'a dyn Machine, home: &Path, asked: &Asked) -> Given<
 }
 
 /// The profiles of the harness that the checks read (the module doc).
-fn profiles(machine: &dyn Machine, record: Option<&Record>, named: &[PathBuf]) -> Vec<PathBuf> {
+fn profiles(
+    machine: &dyn Machine,
+    home: &Path,
+    record: Option<&Record>,
+    named: &[PathBuf],
+) -> Vec<PathBuf> {
     if !named.is_empty() {
         return named.to_vec();
     }
@@ -154,7 +159,12 @@ fn profiles(machine: &dyn Machine, record: Option<&Record>, named: &[PathBuf]) -
         Some(record) if record.harness_asked == Some(false) => usual
             .filter(|profile| {
                 matches!(
-                    harness::read(profile, &record.program, None),
+                    harness::read(
+                        profile,
+                        &record.program,
+                        None,
+                        &harness::Known::of(home, profile, &record.program)
+                    ),
                     Profile::Set | Profile::Other(_)
                 )
             })
@@ -377,7 +387,7 @@ mod tests {
         let mut machine = Fake::in_folder(&folder);
         machine.set(harness::CONFIG_VAR, "from-the-environment");
         let named = [PathBuf::from("named")];
-        assert_eq!(profiles(&machine, None, &named), named.to_vec());
+        assert_eq!(profiles(&machine, &folder, None, &named), named.to_vec());
         let mut record = Record {
             setup: record::FORMAT,
             hive: "0.1.0".to_owned(),
@@ -394,7 +404,7 @@ mod tests {
             looked_at: Vec::new(),
         };
         assert_eq!(
-            profiles(&machine, Some(&record), &[]),
+            profiles(&machine, &folder, Some(&record), &[]),
             vec![PathBuf::from("recorded")]
         );
         let recorded = [PathBuf::from("recorded")];
@@ -412,25 +422,28 @@ mod tests {
             Vec::<PathBuf>::new(),
             "the person asked for no profile"
         );
-        assert_eq!(profiles(&machine, Some(&record), &named), named.to_vec());
+        assert_eq!(
+            profiles(&machine, &folder, Some(&record), &named),
+            named.to_vec()
+        );
         record.harness = HarnessDone::NotAsked;
         for asked in [None, Some(true)] {
             record.harness_asked = asked;
             assert_eq!(
-                profiles(&machine, Some(&record), &[]),
+                profiles(&machine, &folder, Some(&record), &[]),
                 vec![PathBuf::from("from-the-environment")],
                 "{asked:?}: a record without a profile is no word of the person"
             );
         }
         record.harness_asked = Some(false);
         assert_eq!(
-            profiles(&machine, Some(&record), &[]),
+            profiles(&machine, &folder, Some(&record), &[]),
             Vec::<PathBuf>::new(),
             "the person passed --no-harness: no profile is read"
         );
         machine.user = None;
         assert_eq!(
-            profiles(&machine, None, &[]),
+            profiles(&machine, &folder, None, &[]),
             vec![PathBuf::from("from-the-environment")]
         );
     }

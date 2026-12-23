@@ -50,6 +50,7 @@ fn found(installed: bool) -> Found {
         wrong: Vec::new(),
         entry: None,
         stale: Vec::new(),
+        lines_kept: Vec::new(),
         looked: Vec::new(),
         default_home: None,
         path: PathDone::NotAsked,

@@ -21,9 +21,9 @@
 //!   In each profile, every point of
 //!   `hive_claude::hooks::point::HookPoint::READ` (by its name, as `crate::setup::joins::read_points`
 //!   gives them) holds a handler that
-//!   `hive_claude::setup::is_hive_handler` takes as Hive's, naming the installed program and this
+//!   `hive_claude::setup::is_hives_own_handler` takes as Hive's, naming the installed program and this
 //!   home (`fail` where one is missing or names another program or home: `hive setup`); the status
-//!   line is Hive's (`hive_claude::setup::is_hive_status_line`), or another that the person chose
+//!   line is Hive's (`hive_claude::setup::is_hives_own_status_line`), or another that the person chose
 //!   (`warn`). A managed or project settings file that cannot be opened, read or parsed, or that
 //!   holds more than [`SETTINGS_MOST`] bytes, is a `fail` that names the file and the error, as a
 //!   profile's own is: what it holds may turn the hooks off. A profile without one entry of Hive's
@@ -45,11 +45,12 @@ use super::{Given, is_the, on_path, runnable};
 use crate::doctor::machine::{CHILD_MOST, Machine};
 use crate::doctor::report::{Check, Findings, Id, State};
 use crate::setup::harness::{
-    Again, CONFIG_VAR, Call, first, named as named_words, parsed, profiles, standing, typed_names,
+    Again, CONFIG_VAR, Call, Known, first, named as named_words, parsed, profiles, standing,
+    typed_names,
 };
 // The points of the hooks and the tests of a handler and of a status line are read as setup reads
 // them.
-use crate::setup::joins::{is_hive_handler, is_hive_status_line, read_points};
+use crate::setup::joins::read_points;
 
 /// The program of Claude Code on the path.
 pub const CLAUDE: &str = "claude";
@@ -344,7 +345,7 @@ pub fn hooks(given: &Given<'_>, done: &[Check]) -> Check {
                 !line
                     .get("command")
                     .and_then(Value::as_str)
-                    .is_some_and(is_hive_status_line)
+                    .is_some_and(|line| Known::default().runs_in_line(line))
             });
             if own && !users {
                 findings.warn(
@@ -452,6 +453,7 @@ fn profile_hooks(
             format!("take disableAllHooks out of {}", file.display()),
         );
     }
+    let known = Known::of(&given.home, profile, program.unwrap_or(Path::new("hive")));
     let mut missing = Vec::new();
     let mut programs = Vec::new();
     let mut homes = Vec::new();
@@ -464,7 +466,7 @@ fn profile_hooks(
             .flatten()
             .filter_map(|group| group.get("hooks").and_then(Value::as_array))
             .flatten()
-            .filter(|handler| is_hive_handler(handler))
+            .filter(|handler| known.runs_in_hook(handler))
             .collect();
         if handlers.is_empty() {
             missing.push(point);
@@ -486,7 +488,9 @@ fn profile_hooks(
         .get("statusLine")
         .and_then(|line| line.get("command"))
         .and_then(Value::as_str);
-    if missing.len() == read_points().count() && !status_line.is_some_and(is_hive_status_line) {
+    if missing.len() == read_points().count()
+        && !status_line.is_some_and(|line| known.runs_in_line(line))
+    {
         findings.fail(
             format!(
                 "{} holds none of Hive's hooks: Hive sees no session of Claude Code there",
@@ -543,7 +547,7 @@ fn profile_hooks(
         );
     }
     match status_line {
-        Some(command) if is_hive_status_line(command) => {}
+        Some(command) if known.runs_in_line(command) => {}
         Some(_) => findings.warn(
             format!("the status line of {} is not Hive's: Hive does not learn the profile of a session there", file.display()),
             format!("run hive setup{words} again, which runs the person's status line inside Hive's"),
@@ -554,7 +558,7 @@ fn profile_hooks(
         ),
     }
     if !findings.failed() {
-        let whole = status_line.is_some_and(is_hive_status_line);
+        let whole = status_line.is_some_and(|line| known.runs_in_line(line));
         findings.pass(format!(
             "{} holds Hive's hooks{}",
             file.display(),
