@@ -24,14 +24,14 @@
 //!   (the laptop), `state` (`ended`) and `needs_you` (`false`);
 //! - `router.sessions` by `project` and `run`, as `sessions.list`.
 //!
-//! It holds none for these, and a server that drops one of them on a page asked with `next`
-//! passes: `runs.list` by `name`, since no two runs of the seed share a name; `agents.list` by
-//! `project`, since `media` holds every agent and the agents of `clips` are the last of the
-//! list; `placements.list` by every parameter, since its two placements share none; and
-//! `findings.list` and `tasks.list` by every parameter, since the seed holds no finding and no
-//! task. The findings and the tasks that a list gives are those that the seed log holds at its last
-//! checkpoint, read from its texts as the mock reads them (`findings` and `tasks` in `serve.rs`),
-//! since the views hold neither.
+//! It holds none for these, and a server that drops one of them on a page asked with `next` passes:
+//! `runs.list` by `name`, since no two runs of the seed share a name; `agents.list` by `project`,
+//! since `media` holds every agent and the agents of `clips` are the last of the list;
+//! `placements.list` by every parameter, since its two placements share the project `media` alone,
+//! which holds the whole list; and `findings.list` and `tasks.list` by every parameter, since the
+//! seed holds no finding and no task. The findings and the tasks that a list gives are those that
+//! the seed log holds at its last checkpoint, read from its texts as the mock reads them (`findings`
+//! and `tasks` in `serve.rs`), since the views hold neither.
 //!
 //! One table, [`NARROWS`], keyed by route and parameter, says which rows each parameter leaves, and
 //! the check makes what a narrowing gives of the seed log by it alone. A test of the test kit holds

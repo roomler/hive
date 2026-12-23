@@ -126,8 +126,9 @@ pub(super) enum Class {
     BodyOnNone,
     /// Every route: a body past [`BODY_MOST`].
     BodyTooLarge,
-    /// Every route that takes a body: one that is no JSON.
-    BodyNoJson,
+    /// Every route that takes a body: one that is no JSON, and one that is no object, though a reader
+    /// may take a list for the values of one.
+    BodyNoObject,
     /// Every route that takes a one-time code in its body: a body that names none, and codes that
     /// the server did not make.
     Code,
@@ -333,7 +334,7 @@ pub(super) fn cases(routes: &[Route], ahead: Option<&str>) -> Vec<Refusal> {
         );
         // A server reads the body before it looks the id up (the module doc of routes.rs, steps
         // 4 and 5), and a command its header, so the case of a command sends a body that reads.
-        if matches!(route.answer, Answer::Accepted) {
+        if route.answer.is_command() {
             case.more.push((COMMAND, WITH_ID_COMMAND.to_owned()));
             case.body = fitting(route.id).into_bytes();
         }
@@ -544,14 +545,16 @@ fn body_cases(cases: &mut Vec<Refusal>, route: &Route) {
         );
         return;
     }
-    cases.push(
-        on(
-            Class::BodyNoJson,
-            format!("a body that is no JSON, on {id}"),
-            ErrorCode::BadBody,
-        )
-        .with_body(*b"code"),
-    );
+    for (what, body) in [("no JSON", &b"code"[..]), ("no object", b"[]")] {
+        cases.push(
+            on(
+                Class::BodyNoObject,
+                format!("a body that is {what}, on {id}"),
+                ErrorCode::BadBody,
+            )
+            .with_body(body),
+        );
+    }
     if route.takes != Takes::Code {
         return;
     }
@@ -689,6 +692,9 @@ impl Check {
         }
         if self.serves("inbox.answer") {
             self.inbox_commands(whole);
+        }
+        if self.serves("budgets.set") {
+            self.budget_commands(whole);
         }
         self.streams_most();
     }
@@ -919,6 +925,65 @@ impl Check {
             if let Some(command) = command {
                 case.more.push((COMMAND, command.to_owned()));
             }
+            self.refuse(&case, whole);
+        }
+    }
+
+    /// What a command that sets a budget is refused with, on a server that takes one: a body that
+    /// leaves the cap out, one with a unit that no revision has, one without the unit and the list of
+    /// the values of one that reads, each `400 bad_body`, and one for a place of each kind whose id
+    /// names nothing, `404 not_found`. None of them writes, so the log stands after them as before.
+    pub(super) fn budget_commands(&mut self, whole: &Whole) {
+        let route = "budgets.set";
+        let Some(route) = ROUTES.iter().find(|known| known.id == route) else {
+            self.fail(route, format!("the table of routes has no route {route}"));
+            return;
+        };
+        let place = |kind: &str| {
+            let mut place = serde_json::json!({ "kind": kind });
+            place[kind] = UNKNOWN_ID.into();
+            place
+        };
+        let run = place("run");
+        let mut cases = vec![
+            (
+                "a budget as the list of its values".to_owned(),
+                serde_json::json!([run, null, "money"]),
+                ErrorCode::BadBody,
+            ),
+            (
+                "a budget that does not say its cap".to_owned(),
+                serde_json::json!({ "place": run, "unit": "money" }),
+                ErrorCode::BadBody,
+            ),
+            (
+                "a budget that counts what no budget does".to_owned(),
+                serde_json::json!({ "place": run, "cap": null, "unit": "nothing" }),
+                ErrorCode::BadBody,
+            ),
+            (
+                "a budget that does not say what it counts".to_owned(),
+                serde_json::json!({ "place": run, "cap": null }),
+                ErrorCode::BadBody,
+            ),
+        ];
+        cases.extend(["run", "project", "account"].map(|kind| {
+            (
+                format!("a budget of a place that names nothing, {kind}"),
+                serde_json::json!({ "place": place(kind), "cap": null, "unit": "money" }),
+                ErrorCode::NotFound,
+            )
+        }));
+        for (name, body, code) in cases {
+            let mut case = Refusal::on(
+                Class::Command,
+                route,
+                format!("{name}, on {}", route.id),
+                route.path.to_owned(),
+                Expect::refused(code),
+            )
+            .with_body(body.to_string().into_bytes());
+            case.more.push((COMMAND, WITH_ID_COMMAND.to_owned()));
             self.refuse(&case, whole);
         }
     }
@@ -1178,7 +1243,7 @@ mod tests {
             want.push(if route.request.is_none() {
                 Class::BodyOnNone
             } else {
-                Class::BodyNoJson
+                Class::BodyNoObject
             });
             if !route.query.params.is_empty() {
                 want.push(Class::NameTwice);

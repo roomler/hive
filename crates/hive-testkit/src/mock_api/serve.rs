@@ -88,6 +88,7 @@ use std::time::Duration as Wait;
 use serde::Serialize;
 use serde_json::value::RawValue;
 
+use hive_api::contract::budgets::BudgetBody;
 use hive_api::contract::command::{self, COMMAND, command_id};
 use hive_api::contract::cost::{self, CostBy, CostKey, CostTable};
 use hive_api::contract::cursor::{AnyUuid, Cursor};
@@ -128,6 +129,7 @@ use hive_core::task::{ChecklistItem, ChecklistItemSpec, Task, TaskFields, TaskId
 
 use super::golden::{Checkpoint, GoldenLog, LogError};
 
+mod budgets;
 pub mod inbox;
 mod transcripts;
 use super::http::{self, Body, Framing, JSON, Then, Unread};
@@ -191,6 +193,9 @@ pub struct Options {
     /// check names some. Of the resources of a later phase whose routes are built, it serves those
     /// of [`LATER`], the inbox, and never `secrets`: a server built that far.
     pub without: Vec<Resource>,
+    /// Whether it takes the command that sets a budget ([`budgets`]). It does not from the start, and
+    /// then answers the route of `budgets` `501 not_built`, as those of `secrets`.
+    pub budgets: bool,
     /// How many lines the transcript of each session holds, where the mock serves the
     /// conversations of its sessions ([`transcripts`]). None from the start, and it then answers the
     /// routes of `transcripts` `501 not_built`, as those of `secrets`: no golden log holds a
@@ -202,8 +207,8 @@ pub struct Options {
 /// The resources of a later phase that the mock serves, as a server whose switch of phase 2 is on
 /// and that is built as far as the inbox and not the vault: the inbox, whose commands it answers
 /// from its log ([`inbox`]). The vault (`secrets`) it serves not, and answers its routes
-/// `501 not_built`. The conversations (`transcripts`) it serves only where it is started with them
-/// ([`Options::transcripts`]).
+/// `501 not_built`. The conversations (`transcripts`) and the budgets it serves only where it is
+/// started with them ([`Options::transcripts`], [`Options::budgets`]).
 pub const LATER: &[Resource] = &[Resource::Inbox];
 
 /// How the mock writes what the contract leaves to each server. Each way is right, and a client
@@ -248,6 +253,7 @@ impl Options {
             wire: Wire::default(),
             without: Vec::new(),
             transcripts: None,
+            budgets: false,
         }
     }
 }
@@ -268,6 +274,7 @@ impl fmt::Debug for Options {
             .field("wire", &self.wire)
             .field("without", &self.without)
             .field("transcripts", &self.transcripts)
+            .field("budgets", &self.budgets)
             .finish()
     }
 }
@@ -629,6 +636,8 @@ struct Shared {
     wire: Wire,
     /// The resources that it does not serve ([`Options::without`]).
     without: Vec<Resource>,
+    /// Whether it takes the command that sets a budget ([`Options::budgets`]).
+    budgets: bool,
 }
 
 /// What changes while a server runs.
@@ -652,8 +661,8 @@ struct State {
     accepted: u64,
     /// The streams whose client ended them by a close and not by a reset, at the least.
     closed_streams: u64,
-    /// What it answered to each command, by the id of the command, with the route, the item and
-    /// the body that it was asked with ([`inbox`]).
+    /// What it answered to each command, by the id of the command, with the route, the item, if any,
+    /// and the body that it was asked with ([`inbox`], [`budgets`]).
     commands: BTreeMap<AnyUuid, (Vec<u8>, Result<String, Problem>)>,
     /// When the mock notices that the client of a stream is gone, as a test sets it.
     #[cfg(test)]
@@ -745,6 +754,20 @@ fn json<T: Serialize>(status: u16, body: &T) -> Answered {
         .map_err(|why| Problem::new(ErrorCode::Internal, format!("the answer is no JSON: {why}")))
 }
 
+/// The id of a command, as its header names it.
+fn commanded(headers: &[(&str, &str)]) -> Result<AnyUuid, Problem> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(COMMAND))
+        .and_then(|(_, value)| command_id(value))
+        .ok_or_else(|| {
+            Problem::new(
+                ErrorCode::BadParameter,
+                "A command carries the header Hive-Command: a UUID of version 7 that its client made for it.",
+            )
+        })
+}
+
 fn not_found(what: &str) -> Problem {
     Problem::new(ErrorCode::NotFound, format!("No {what} has this id."))
 }
@@ -827,6 +850,7 @@ impl Shared {
             chunks: options.chunked.then_some(options.wire.chunk_most),
             wire: options.wire,
             without: options.without.clone(),
+            budgets: options.budgets,
         }
     }
 
@@ -1474,17 +1498,7 @@ impl Shared {
                     "inbox.defer" => Ok(inbox::Command::Defer(read_body(&bytes)?)),
                     _ => Err(read_body::<ConfirmRulesRequest>(&bytes)?),
                 };
-                let commanded = ask
-                    .headers
-                    .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case(COMMAND))
-                    .and_then(|(_, value)| command_id(value))
-                    .ok_or_else(|| {
-                        Problem::new(
-                            ErrorCode::BadParameter,
-                            "A command carries the header Hive-Command: a UUID of version 7 that its client made for it.",
-                        )
-                    })?;
+                let commanded = commanded(ask.headers)?;
                 let refusal = match &command {
                     Ok(command) => {
                         let items = self.inbox(checkpoint);
@@ -1507,38 +1521,19 @@ impl Shared {
                     &bytes,
                 ]
                 .concat();
-                let kept = self.lock().commands.get(&commanded).cloned();
-                let decided = match kept {
-                    Some((before, decided)) if before == asked => decided,
-                    Some(_) => Err(Problem::new(
-                        ErrorCode::CommandConflict,
-                        "The id of this command names another command: make a new id for a new command.",
-                    )),
-                    None => {
-                        let decided = match refusal {
-                            Some(problem) => Err(problem),
-                            None => {
-                                let event: EventId =
-                                    commanded.0.to_string().parse().map_err(|_| {
-                                        Problem::new(ErrorCode::Internal, "the event of a command")
-                                    })?;
-                                let accepted = command::Accepted {
-                                    command: commanded,
-                                    event,
-                                    cursor: cursor.clone(),
-                                };
-                                serde_json::to_string(&accepted).map_err(|_| {
-                                    Problem::new(ErrorCode::Internal, "the answer of a command")
-                                })
-                            }
-                        };
-                        self.lock()
-                            .commands
-                            .insert(commanded, (asked, decided.clone()));
-                        decided
-                    }
-                };
-                decided.map(|text| Reply::Json(202, text))
+                self.command(commanded, asked, &cursor, refusal, |accepted| accepted)
+            }
+            "budgets.set" => {
+                ask.query::<NoQuery>()?;
+                let bytes = ask.body.bytes();
+                let body: BudgetBody = read_body(&bytes)?;
+                let commanded = commanded(ask.headers)?;
+                if !budgets::stands(&body.place, views) {
+                    return Err(not_found("place of a budget"));
+                }
+                let refusal = budgets::refused(actor.as_ref());
+                let asked = [ask.route.id.as_bytes(), b"\n", &bytes].concat();
+                self.command(commanded, asked, &cursor, refusal, budgets::accepted)
             }
             "events.list" => {
                 let query: EventsQuery = ask.query()?;
@@ -1627,11 +1622,57 @@ impl Shared {
         }
     }
 
-    /// Whether it serves `resource`: every resource of phase 1, those of [`LATER`] and the
-    /// conversations where it was started with them, less those of [`Options::without`].
+    /// Answers the command `commanded`, asked by the bytes of `asked`: its `refusal`, or `202` with what
+    /// `whole` makes of the answer to every command. The same id again is answered alike, and with
+    /// other bytes it is `409 command_conflict`.
+    fn command<T: Serialize>(
+        &self,
+        commanded: AnyUuid,
+        asked: Vec<u8>,
+        cursor: &Cursor,
+        refusal: Option<Problem>,
+        whole: impl FnOnce(command::Accepted) -> T,
+    ) -> Answered {
+        let kept = self.lock().commands.get(&commanded).cloned();
+        let decided = match kept {
+            Some((before, decided)) if before == asked => decided,
+            Some(_) => Err(Problem::new(
+                ErrorCode::CommandConflict,
+                "The id of this command names another command: make a new id for a new command.",
+            )),
+            None => {
+                let decided = match refusal {
+                    Some(problem) => Err(problem),
+                    None => {
+                        let event: EventId = commanded.0.to_string().parse().map_err(|_| {
+                            Problem::new(ErrorCode::Internal, "the event of a command")
+                        })?;
+                        let accepted = command::Accepted {
+                            command: commanded,
+                            event,
+                            cursor: cursor.clone(),
+                        };
+                        serde_json::to_string(&whole(accepted)).map_err(|_| {
+                            Problem::new(ErrorCode::Internal, "the answer of a command")
+                        })
+                    }
+                };
+                self.lock()
+                    .commands
+                    .insert(commanded, (asked, decided.clone()));
+                decided
+            }
+        };
+        decided.map(|text| Reply::Json(202, text))
+    }
+
+    /// Whether it serves `resource`: every resource of phase 1, those of [`LATER`], and the
+    /// conversations and the budgets where it was started with them, less those of
+    /// [`Options::without`].
     fn serves(&self, resource: Resource) -> bool {
         let transcripts = resource == Resource::Transcripts && self.lock().talk.is_some();
-        (resource.phase() == Some(1) || LATER.contains(&resource) || transcripts)
+        let budgets = resource == Resource::Budgets && self.budgets;
+        (resource.phase() == Some(1) || LATER.contains(&resource) || transcripts || budgets)
             && !self.without.contains(&resource)
     }
 

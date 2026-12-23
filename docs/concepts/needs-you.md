@@ -152,7 +152,7 @@ This is a guard against an agent that answers in an ordinary way. It is no wall 
 - a program of the person's that acts for the agent: a terminal multiplexer that types into another window, a browser that the agent steers and in which a page of Hive is open, an editor that runs code for the agent, or a proxy between the browser and the daemon
 - a process that reads the credential of a page out of the browser's own storage
 
-The check stands before the answers of the inbox, before a prompt and before the way to a page, and before nothing else. With the token, a session can still launch, interrupt and stop a session, stop the daemon, and send a hook. A launch gives a brief to a new session, and no go-ahead to one that waits.
+The check stands before the answers of the inbox, before a prompt, before the way to a page and before the command that sets a [budget](cost.md), and before nothing else. With the token, a session can still launch, interrupt and stop a session, stop the daemon, and send a hook. A launch gives a brief to a new session, and no go-ahead to one that waits.
 
 ## Reused, and what Hive adds
 
