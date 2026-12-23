@@ -137,6 +137,9 @@ export interface AgentRow {
   /** Its session, where it has one of its own that has not ended, for a part that acts on it; else
    * nothing, as for a worker inside its parent's session. */
   session: string | null;
+  /** The last session of its own, where that has ended, and when: `09:54`, with the day before it where
+   * that is another one. A part reads it and acts on nothing; else nothing. */
+  last: { session: string; ended: string } | null;
   /** Its card number: its place in the order of the tree, from 1. */
   number: number;
   /** The branches before its name: `|- `, `` `- ``, and the lines above it. */

@@ -1,7 +1,8 @@
 // The parts that other blocks add to the Cockpit, found by their folders as the shell finds the
 // tabs: B38 writes `actions/part.ts`, B50 `launch/part.ts`, and no file of the Cockpit names them.
 // A part is drawn in the place of a panel that it names, with the id of the row it stands beside, or,
-// beside an agent of a run, with the id of the agent's live session.
+// beside an agent of a run, with the id of the agent's live session, or of its last one where the part
+// says so.
 
 import type { Component } from "vue";
 
@@ -27,6 +28,10 @@ export interface CockpitPart {
    * session. It stands for that session alone: where the agent goes
    * on in another one, the part is drawn afresh. */
   place: "row" | "agent" | "foot";
+  /** Of a part beside an agent: whether it stands beside one whose last session ended as well, given the
+   * `id` of that session and when it `ended`, as the page writes a time. A part that acts on a session
+   * leaves it out: nothing acts on one that is gone. */
+  ended?: boolean;
   /** What is drawn, with one element at its root. The panel marks that element with `data-part`, by
    * which the flows of the Cockpit leave the parts out of the page that they hold. So each folder
    * of a part has flows of its own, `ui/tests/<folder>/ends/`. */

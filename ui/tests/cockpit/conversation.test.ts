@@ -42,6 +42,22 @@ test("a session that needs the person, and an agent with a live session, have a 
   assert.ok(asks.includes('href="/ui/transcript/s1/a2" aria-label="Conversation of developer"'), asks);
 });
 
+test("beside an agent whose last session ended the link says when, and is gone with the link", async () => {
+  const given = { id: "s1", number: 3, name: "lead", ended: "09:54" };
+  const beside = (drawn: Record<string, string>): string => drawn["conversation/runs in runs beside agent"]!;
+  assert.equal(
+    beside(await draw(given)),
+    '<div class="opens" data-part="conversation/runs"><a class="to-conversation" href="/ui/transcript/s1" aria-label="Conversation of #3 lead, ended 09:54">Conversation</a><span>, ended 09:54</span></div>',
+  );
+  assert.equal(beside(await draw(given, false)), '<div class="opens" data-part="conversation/runs"></div>');
+});
+
+test("of all parts of the Cockpit the link alone stands beside an ended session: what stops or steers one stands beside a live one", async () => {
+  const { PARTS } = await renderer.module<typeof import("../../src/tabs/cockpit/parts.ts")>("/src/tabs/cockpit/parts.ts");
+  assert.ok(PARTS.some((part) => part.name === "actions/runs" && part.place === "agent"));
+  assert.deepEqual(PARTS.filter((part) => part.ended !== undefined).map((part) => part.name), ["conversation/runs"]);
+});
+
 test("a row with no session, and a daemon that serves no conversations, have no link", async () => {
   for (const drawn of [await draw({ id: null, name: "lead", item: "i1" }), await draw({ id: "s1", name: "lead" }, false)]) {
     for (const html of Object.values(drawn)) assert.ok(!html.includes("<a"), html);

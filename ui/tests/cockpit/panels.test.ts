@@ -212,9 +212,14 @@ test("a part stands beside an agent with a live session of its own, given that s
     props: { id: String, number: Number, name: String, run: String, node: String },
     setup: (props) => () => h("button", { type: "button", "aria-label": `Stop #${props.number} ${props.name}`, title: `${props.run} on ${props.node}` }, `Stop ${props.id}`),
   });
+  const reads = defineComponent({
+    props: { id: String, name: String, ended: String },
+    setup: (props) => () => h("em", `${props.name} ${props.id} ${props.ended ?? "lives"}`),
+  });
   const said = (text: string): CockpitPart["component"] => defineComponent({ setup: () => () => h("i", text) });
   const html = await draw(page, [
     { name: "actions/agents", panel: "runs", place: "agent", component: beside },
+    { name: "conversation", panel: "runs", place: "agent", ended: true, component: reads },
     { name: "actions/runs", panel: "runs", place: "row", component: said("beside a run") },
     { name: "launch", panel: "runs", place: "foot", component: said("at the foot") },
   ]);
@@ -231,6 +236,10 @@ test("a part stands beside an agent with a live session of its own, given that s
   // Every button counts, whatever it was given: one beside another agent would be given no session.
   assert.deepEqual([...html.matchAll(/<button[^>]*>Stop ([^<]*)</g)].map((match) => match[1]), live);
   const rows = page.runs.flatMap((run) => run.agents ?? []);
+  // A part that says so stands beside an agent whose last session ended as well, and is told when.
+  const read = rows.filter((row) => row.session !== null || row.last !== null).map((row) => `${row.name} ${row.session ?? row.last!.session} ${row.last?.ended ?? "lives"}`);
+  assert.deepEqual([...html.matchAll(/<em[^>]*>([^<]*)</g)].map((match) => match[1]), read);
+  assert.ok(read.length > live.length, "the checkpoint holds an agent whose last session ended");
   assert.deepEqual(
     [...html.matchAll(/aria-label="(Stop [^"]*)"/g)].map((match) => match[1]),
     live.map((id) => rows.find((row) => row.session === id)!).map((row) => `Stop #${row.number} ${row.name}`),
@@ -249,7 +258,7 @@ test("a part stands beside an agent with a live session of its own, given that s
   const named = { ...tree, agents: tree.agents.map((view) => (view.agent.hosting === "own_session" ? view : { ...view, current: session.session.id })) };
   const hosted = agentsOf(named, load, { now: Date.parse(load.at), zone: ZONE, projects: "projects: all" }, 0);
   for (const [at, view] of named.agents.entries()) {
-    if (view.agent.hosting !== "own_session") assert.equal(hosted[at]!.session, null, view.agent.name);
+    if (view.agent.hosting !== "own_session") assert.deepEqual([hosted[at]!.session, hosted[at]!.last], [null, null], view.agent.name);
   }
 });
 

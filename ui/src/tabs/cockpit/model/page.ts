@@ -337,7 +337,7 @@ export function unseenOf(item: InboxItemView): string[] {
   return said;
 }
 
-/** A time to come: the time of day, with the day before it where it is another one. */
+/** A time to come or gone: the time of day, with the day before it where it is another one. */
 function when(at: number, seen: Seen): string {
   return dayOf(at, seen.zone) === dayOf(seen.now, seen.zone) ? timeOfDay(at, seen.zone) : head(at, seen.zone);
 }
@@ -409,6 +409,7 @@ export function agentsOf(tree: RunTree, loaded: Loaded, seen: Seen, moved: numbe
     return {
       id: view.agent.id,
       session: own && session !== null && session.state !== "ended" ? session.session.id : null,
+      last: own && session?.state === "ended" ? { session: session.session.id, ended: when(Date.parse(session.since), seen) } : null,
       number: at + 1,
       branch: drawn[at] ?? "",
       level: levelOf(view.agent.id),
