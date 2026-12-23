@@ -8,15 +8,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hive_core::clock::SimulatedClock;
 use hive_core::event::placement::Level;
-use hive_core::id::{AgentId, ProjectId, RunId, SessionId};
+use hive_core::id::{AgentId, ProjectId, ReportedName, RunId, SessionId};
 use hive_core::name::RunName;
 use hive_core::placement::Tier;
+use hive_core::spine::AgentRole;
 use hive_core::time::Duration;
 use hive_store::contract::{
     Counts, Difference, Earlier, Entry, MemoryStore, Page, Position, Projection, ReadError, Reader,
     Reads, Scope, Store as _, StoreError, StoreId, Stored, Writer as _, rebuild,
 };
-use hive_store::log::fold::{Folding, Group, Key, Mark, MemoryFolds, Parted};
+use hive_store::log::fold::{Before, Folding, Group, Key, Mark, MemoryFolds, Parted};
 use hive_store::log::follow::Followers;
 use hive_store::projections::tree::Tree;
 use proptest::prelude::*;
@@ -736,5 +737,170 @@ proptest! {
             kept.catch_up(&store.reader()).expect("the store in memory reads");
             as_rebuilt(&kept, &[], &store.reader(), &format!("after the batch {batch}"));
         }
+    }
+}
+
+/// The role that a harness reports of an agent.
+fn reported(name: &str) -> AgentRole {
+    AgentRole::Reported {
+        name: ReportedName::from_reported(name).expect("a reported name of the tests"),
+    }
+}
+
+/// The hook and the transcript of a session both give its start and that of its worker. The second
+/// text of either reads nothing but the page of the catch-up, in a session that is decided as in one
+/// that waits, whatever it says of the role, the harness and the workspace, and leaves the ledger
+/// of a rebuild.
+#[test]
+fn a_start_that_a_second_source_gives_reads_no_group() {
+    let one = (1, 1, 1);
+    let starts = |role: &str, harness: &str, workspace| {
+        [
+            agent_started(2, 1, 1, 1, Some(reported(role))),
+            session_started(3, 2, one, harness, workspace),
+            worker_started(5, one, "worker-1", role),
+        ]
+    };
+    let decision = [
+        decided(4, 3, one, Level::Shadow, Tier::Fast),
+        worker_decided(6, 6, (1, 1), "worker-1", Tier::Fast),
+    ];
+    for decisions in [&decision[..], &decision[..1], &[]] {
+        let mut log = vec![run_started(1, 0, 1, 1)];
+        log.extend(starts("Explore", "cli", 1));
+        log.extend_from_slice(decisions);
+        let mut store = store_of(&log);
+        let reader = store.reader();
+        let mut kept = followers(true);
+        kept.catch_up(&reader).expect("the store in memory reads");
+        let forms = [starts("Explore", "cli", 1), starts("Plan", "other", 2)];
+        for (step, text) in (1..).zip(forms.iter().flatten()) {
+            let text = serde_json::from_str(text).expect("a text of the log is JSON");
+            append(&mut store, vec![before_all(&text, step)]);
+            let bounded = Bounded {
+                reader: &reader,
+                groups: &[],
+            };
+            kept.catch_up(&bounded)
+                .unwrap_or_else(|error| panic!("{text}: {error}: look at {AGAIN}"));
+            as_rebuilt(&kept, &[], &reader, &text.to_string());
+        }
+    }
+}
+
+/// A decision of a session comes again as a start of that session, and the start as a decision: each
+/// is then one more or one less of what the ledger holds of the session, and no second text of the
+/// start, though the ids that it holds of the session are as many as before.
+#[test]
+fn a_decision_that_comes_again_as_a_start_is_no_second_text_of_the_start() {
+    let one = (1, 1, 1);
+    let log = [
+        run_started(1, 0, 1, 1),
+        agent_started(2, 1, 1, 1, None),
+        session_started(3, 5, one, "cli", 1),
+        decided(4, 6, one, Level::Shadow, Tier::Fast),
+    ];
+    let turned = [
+        session_started(4, 6, one, "other", 2),
+        decided(3, 5, one, Level::Shadow, Tier::Deep),
+    ];
+    for turned in turned {
+        let mut store = store_of(&log);
+        let reader = store.reader();
+        let mut kept = followers(true);
+        kept.catch_up(&reader).expect("the store in memory reads");
+        let text = serde_json::from_str(&turned).expect("a text of the log is JSON");
+        append(&mut store, vec![before_all(&text, 1)]);
+        kept.catch_up(&reader).expect("the store in memory reads");
+        as_rebuilt(&kept, &[], &reader, &turned);
+    }
+}
+
+/// A session starts with the worker that it hosts as its own agent, which no adapter gives, and the
+/// start of that agent comes again as one with sessions of its own: the session waits on by its own
+/// start.
+#[test]
+fn a_session_that_hosts_its_own_agent_waits_on_as_the_agent_is_hosted_no_more() {
+    let one = (1, 1, 1);
+    let worker = worker_of(1, "worker-1").to_string();
+    let hosted = worker_started(5, one, "worker-1", "Explore");
+    let log = [
+        run_started(1, 0, 1, 1),
+        agent_started(2, 1, 1, 1, None),
+        session_started(3, 2, one, "cli", 1).replace(&agent_id(1).to_string(), &worker),
+        hosted.clone(),
+    ];
+    let mut store = store_of(&log);
+    let reader = store.reader();
+    let mut kept = followers(true);
+    kept.catch_up(&reader).expect("the store in memory reads");
+    let apart = hosted.replace("\"in_session\"", "\"own_session\"");
+    assert_ne!(apart, hosted, "the worker is hosted in its session");
+    let text = serde_json::from_str(&apart).expect("a text of the log is JSON");
+    append(&mut store, vec![before_all(&text, 1)]);
+    kept.catch_up(&reader).expect("the store in memory reads");
+    as_rebuilt(&kept, &[], &reader, "the agent has sessions of its own");
+    let ledger = kept.get::<Ledger>().expect("the ledger is followed");
+    assert_eq!(ledger.pending().len(), 1, "the session waits: {AGAIN}");
+}
+
+/// A writer that took what waits is given again what waits by a start that comes again, with what
+/// the new text says: the agent's own session and the worker by the start of the session, each of
+/// the two by its own start, and nothing of another session.
+#[test]
+fn a_writer_is_given_again_what_waits_by_a_start_that_comes_again() {
+    let one = (1, 1, 1);
+    let log = [
+        run_started(1, 0, 1, 1),
+        agent_started(2, 1, 1, 1, Some(reported("Explore"))),
+        session_started(3, 2, one, "cli", 1),
+        worker_started(5, one, "worker-1", "Explore"),
+        run_started(11, 0, 2, 1),
+        agent_started(12, 1, 2, 2, None),
+        session_started(13, 2, (2, 2, 2), "cli", 1),
+    ];
+    let worker = worker_of(1, "worker-1");
+    let again = [
+        (
+            agent_started(2, 1, 1, 1, Some(reported("Plan"))),
+            vec![agent_id(1)],
+        ),
+        (worker_started(5, one, "worker-1", "Plan"), vec![worker]),
+        (
+            session_started(3, 2, one, "other", 2),
+            vec![agent_id(1), worker],
+        ),
+    ];
+    for (text, mut waits) in again {
+        let mut ledger = ledger_of(&log);
+        assert_eq!(ledger.take_fresh().pending.len(), 3);
+        assert_eq!(ledger.take_fresh().pending, []);
+        let store = store_of(core::slice::from_ref(&text));
+        let id = serde_json::from_str::<Value>(&text).expect("JSON")["id"].clone();
+        let id = id.as_str().and_then(|id| id.parse().ok()).expect("an id");
+        let event = (store.reader().get(id)).expect("the store in memory reads");
+        let same = Before::new(BTreeSet::new(), None);
+        assert!(
+            ledger.takes_again(&event.expect("the event is held"), &same),
+            "{AGAIN}"
+        );
+        let after: Vec<String> = (log.iter())
+            .map(|other| {
+                let of: Value = serde_json::from_str(other).expect("JSON");
+                if of["id"] == json!(id) {
+                    text.clone()
+                } else {
+                    other.clone()
+                }
+            })
+            .collect();
+        assert_eq!(ledger, ledger_of(&after), "{AGAIN}");
+        waits.sort_unstable();
+        let mut given = ledger.take_fresh().pending;
+        let every = ledger_of(&after).take_fresh().pending;
+        assert!(given.iter().all(|facts| every.contains(facts)), "{AGAIN}");
+        given.sort_unstable_by_key(|facts| facts.agent);
+        let given: Vec<_> = given.iter().map(|facts| facts.agent).collect();
+        assert_eq!(given, waits, "{text}: look at {AGAIN}");
     }
 }

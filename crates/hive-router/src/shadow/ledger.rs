@@ -19,10 +19,14 @@
 //! the ledger took no facts of that id: it is applied where the ledger reads its kind, and left
 //! where it does not, or where this build cannot read it. So a hook sent again, or a spool drained
 //! twice, rebuilds nothing, as almost every such event is of a kind the ledger does not read. The
-//! ledger keeps the ids of the events whose facts it took to tell them. Since it keeps only the
-//! fact that stands of each key and cannot take one back, it leaves an event that comes again in
-//! place of one of those (`Projection::replace` says `false`), and has the group of that event
-//! taken again from the log instead: it forgets the group, and the events of the group give it
+//! ledger keeps the ids of the events whose facts it took to tell them. The hook and the
+//! transcript of a session both give its start and the starts of its workers, so such a start is
+//! taken in place too where it is the only one of its agent or of its session, as it is wherever a
+//! harness reports it: then the ledger keeps nothing of a start but what the earlier text gave
+//! ([`Parted::takes_again`]). Of two starts it keeps only the fact that stands and cannot take one
+//! back, so it leaves any other event that comes again in place of one whose facts it took
+//! (`Projection::replace` says `false`), and has the group of that event taken again from the log
+//! instead: it forgets the group, and the events of the group give it
 //! once more ([`Parted::step_back`]). It forgets with it each agent that a start in a run of the
 //! group named, also where nobody says that the agent is of the group. A writer is then given each
 //! subject of the group that waits again, as after a rebuild, and with them each worker that is
@@ -609,6 +613,66 @@ impl Ledger {
             })
     }
 
+    /// Takes the start of an agent or of a session that comes again in place of the earlier text of
+    /// its id, which started the same one, where the ledger took no other start of it: what the
+    /// earlier text gave is then all that it keeps of a start, and goes. A writer is given again
+    /// what waits by that start, as it may say another role, harness or workspace. Says whether it
+    /// did.
+    fn starts_again(&mut self, stored: &Stored) -> bool {
+        let ReadEvent::Read(event) = &stored.event else {
+            return false;
+        };
+        let owner = match (&event.data, event.agent, event.session) {
+            (Data::AgentStarted(_), Some(agent), _) => Owner::Agent(agent),
+            (Data::SessionStarted(_), _, Some(session)) => Owner::Session(session),
+            _ => return false,
+        };
+        // It keeps the ids of the decisions of a session beside those of its starts.
+        let decided = match owner {
+            Owner::Session(session) => (self.decisions.get(&session).into_iter())
+                .flat_map(BTreeMap::values)
+                .map(BTreeMap::len)
+                .sum(),
+            _ => 0,
+        };
+        let sole = (self.owned.get(&owner))
+            .is_some_and(|ids| ids.len() == 1 + decided && ids.contains(event.id.as_bytes()));
+        // A session that hosts an agent and is its own waits by the start of either. No adapter
+        // gives one: the id of a worker is made from the session that hosts it.
+        let own = match owner {
+            Owner::Agent(agent) => (self.started.get(&agent).into_iter().flatten())
+                .filter_map(|(_, host)| self.starts.get(host.as_ref()?))
+                .any(|(_, start)| start.agent == agent),
+            _ => false,
+        };
+        if !sole || own {
+            return false;
+        }
+        if let Some(marks) = &mut self.marks {
+            match owner {
+                Owner::Session(session) => {
+                    let agents = self.undecided.get(&session).into_iter().flatten();
+                    marks.fresh.extend(agents.map(|agent| (session, *agent)));
+                }
+                Owner::Agent(agent) => {
+                    let of_it = self.undecided.iter();
+                    let of_it = of_it.filter(|(_, agents)| agents.contains(&agent));
+                    marks
+                        .fresh
+                        .extend(of_it.map(|(session, _)| (*session, agent)));
+                }
+                Owner::Run(_) => {}
+            }
+        }
+        match owner {
+            Owner::Agent(agent) => self.forget_agent(agent),
+            Owner::Session(session) => drop(self.starts.remove(&session)),
+            Owner::Run(_) => {}
+        }
+        self.apply(stored);
+        true
+    }
+
     /// Forgets the ids of the events of one owner whose facts the ledger took.
     fn forget_taken(&mut self, owner: Owner) {
         for id in self.owned.remove(&owner).unwrap_or_default() {
@@ -712,10 +776,12 @@ impl Parted for Ledger {
         }
     }
 
-    /// Counts again the subjects decided twice, and leaves the event to [`Projection::replace`]. A
-    /// session that folded left its subjects in the count, and it comes back for the event without
-    /// the earlier text, which no longer counts.
-    fn takes_again(&mut self, _: &Stored, before: &Before) -> bool {
+    /// Counts again the subjects decided twice: a session that folded left its subjects in the
+    /// count, and it comes back for the event without the earlier text, which no longer counts.
+    /// Then it takes the start of an agent or of a session in place, where every text of the id
+    /// starts the same one and the ledger took no other start of it ([`Ledger::starts_again`]),
+    /// and leaves any other event to [`Projection::replace`].
+    fn takes_again(&mut self, stored: &Stored, before: &Before) -> bool {
         let came_back = |session: &SessionId| {
             let mut places = before.places().into_iter().flatten();
             places.any(|(_, place)| place.as_ref() == Some(session))
@@ -726,7 +792,7 @@ impl Parted for Ledger {
             let folded = held.is_none() && !starts.contains_key(session) && !came_back(session);
             folded || (held.and_then(|of| of.get(agent))).is_some_and(|of| shadow(of) > 1)
         });
-        false
+        before.same_kind() && before.same_tree() && self.starts_again(stored)
     }
 
     /// Forgets the group as at a fold, with the agents that started in its runs and the subjects of
