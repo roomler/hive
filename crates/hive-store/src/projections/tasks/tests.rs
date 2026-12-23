@@ -9,9 +9,14 @@ use hive_core::id::{AgentId, ExternalId, NodeId, RANDOM_BYTES, RunId, SessionId}
 use hive_core::task::{Checker, ChecklistItemId, ChecklistItemSpec, TaskId, TaskStatus};
 use hive_core::time::{Duration, Timestamp};
 
+use proptest::prelude::*;
+use serde_json::{Value, json};
+
 use super::*;
 use crate::contract::suite::check_order_of_arrival;
 use crate::contract::{MemoryStore, Store, StoreId, Writer, rebuild};
+use crate::log::follow::Followers;
+use crate::log::follow::counted::Counted;
 
 /// A time of a test: a number of seconds after its start.
 fn time(second: u64) -> Timestamp {
@@ -497,4 +502,195 @@ fn the_counts_of_a_card_read_the_tasks_of_that_card_alone() {
         2 * u64::from(CARDS),
         "each card reads its own tasks: Tasks::progress and Tasks::progress_of in crates/hive-store/src/projections/tasks/mod.rs"
     );
+}
+
+/// The log of the tests of an event that comes again: two tasks of Hive in two runs, one of which
+/// changes in both, and one mirrored from the list of a harness, each made and changed more than
+/// once, with a checklist and with owners.
+fn many() -> Vec<Value> {
+    let mut log = Log::default();
+    log.hive_task(10, of_run(1), hive_task(1), Some(agent(1)));
+    log.hive_task(12, of_run(2), hive_task(1), Some(agent(2)));
+    log.hive_task(11, of_run(2), hive_task(2), None);
+    let mirror = log.mirror(13, in_session(1, 1, 1), "1");
+    for (second, of, status) in [
+        (20, 1, TaskStatus::Doing),
+        (22, 2, TaskStatus::Done),
+        (24, 1, TaskStatus::Dropped),
+    ] {
+        log.moved(second, of_run(of), hive_task(1), status);
+        log.moved(second + 1, of_run(of), hive_task(2), status);
+        log.moved(second, in_session(1, 1, 1), mirror, status);
+    }
+    for (second, number) in [(21, 1), (26, 2)] {
+        let data = task::Updated {
+            task: hive_task(1),
+            status: TaskStatus::Doing,
+            owner: Some(agent(number)),
+            checklist: Some(vec![item(number)]),
+        };
+        log.write(second, of_run(1), data.into());
+    }
+    let read = |text: &String| serde_json::from_str(text).expect("a text of the log is JSON");
+    log.texts.iter().map(read).collect()
+}
+
+/// A text of an event with the kind and the data of one event and at the place of another, so many
+/// milliseconds after the eighth second of the tests.
+fn text_of(event: &Value, says: &Value, place: &Value, millis: i64) -> Value {
+    let mut text = event.clone();
+    for part in ["kind", "version", "data"] {
+        text[part] = says[part].clone();
+    }
+    for part in ["run", "agent", "session"] {
+        text[part] = place[part].clone();
+    }
+    let at = Timestamp::from_unix_millis(time(8).unix_millis() + millis).expect("a time");
+    text["at"] = json!(at.to_string());
+    text["source"] = json!("hive");
+    text
+}
+
+/// Each event of the log comes again with what each other event says, at the place of each other
+/// one, of a kind that is not read and with data that this build does not read: each time the tasks
+/// are those of a rebuild, and what is read is the page of the catch-up alone, however long the
+/// log. The log holds a text of an earlier version for none, so such a text comes to no reader.
+#[test]
+fn each_event_that_comes_again_is_taken_at_the_cost_of_its_page() {
+    let events = many();
+    for event in &events {
+        let mut other = event.clone();
+        other["kind"] = json!("toy.other");
+        let mut later = event.clone();
+        later["data"]["later"] = json!(1);
+        let says = events.iter().map(|says| (says, event));
+        let placed = events.iter().map(|place| (event, place));
+        let rest = [(&other, event), (&later, event), (event, event)];
+        for (says, place) in says.chain(placed).chain(rest) {
+            let mut store = store();
+            store
+                .append(events.iter().map(Value::to_string).collect())
+                .expect("the store in memory appends");
+            let reader = store.reader();
+            let mut tasks = Followers::new();
+            tasks.add(Tasks::default()).expect("one projection");
+            tasks.catch_up(&reader).expect("the store in memory reads");
+            let text = text_of(event, says, place, -1);
+            let held = text["version"].as_u64() >= event["version"].as_u64();
+            store
+                .append(vec![text.to_string()])
+                .expect("the store in memory appends");
+            let counted = Counted::new(&reader);
+            tasks.catch_up(&counted).expect("the store in memory reads");
+            let took = counted.took();
+            assert_eq!(
+                (took.passes, took.pages, took.events),
+                (0, 1, usize::from(held)),
+                "{text}: more than its page is read: look at Tasks::replace in crates/hive-store/src/projections/tasks/mod.rs"
+            );
+            let mut rebuilt = Tasks::default();
+            rebuild(&mut rebuilt, &reader).expect("the store in memory reads");
+            assert_eq!(
+                tasks.get::<Tasks>(),
+                Some(&rebuilt),
+                "{text}: the tasks are not those of a rebuild: look at Tasks::replace in crates/hive-store/src/projections/tasks/mod.rs"
+            );
+        }
+    }
+}
+
+/// The checklist of a task is that of its latest change that names one, and as that change comes
+/// again with none, that of the change before it, and then that of the creation.
+#[test]
+fn a_checklist_that_is_taken_back_leaves_the_one_before_it() {
+    let mut log = Log::default();
+    log.hive_task(1, of_run(1), hive_task(1), None);
+    for number in [2, 3] {
+        let changed = task::Updated {
+            task: hive_task(1),
+            status: TaskStatus::Doing,
+            owner: None,
+            checklist: Some(vec![item(number)]),
+        };
+        log.write(u64::from(number), of_run(1), changed.into());
+    }
+    let mut store = store();
+    store
+        .append(log.texts.clone())
+        .expect("the store in memory appends");
+    let reader = store.reader();
+    let mut tasks = Followers::new();
+    tasks.add(Tasks::default()).expect("one projection");
+    for (number, taken_back) in [(3, Some(2)), (2, Some(1)), (1, None)] {
+        tasks.catch_up(&reader).expect("the store in memory reads");
+        let held = tasks.get::<Tasks>().expect("the tasks are followed");
+        let record = (held.task(hive_task(1)).expect("the task").record).expect("its record");
+        let ids: Vec<_> = record.checklist.iter().map(|item| item.id).collect();
+        assert_eq!(ids, [item(number).id], "look at Facts::checklist");
+        let Some(taken_back) = taken_back else {
+            continue;
+        };
+        let mut text: Value = serde_json::from_str(&log.texts[taken_back]).expect("JSON");
+        text["data"]["checklist"] = json!(null);
+        text["source"] = json!("hive");
+        store
+            .append(vec![text.to_string()])
+            .expect("the store in memory appends");
+    }
+}
+
+/// A drawn text of an event of [`many`]: the event whose id it has, the one that says what it says,
+/// the one at whose place it is, its second, whether Hive wrote it, and whether it is of another
+/// kind.
+type Drawn = (usize, usize, usize, i64, bool, bool);
+
+proptest! {
+    /// Drawn texts of the events of tasks come again and again, in drawn batches, as a change or a
+    /// creation of any of the tasks or as an event of another kind, and leave the tasks that a
+    /// rebuild from the start gives, without a second read of the log.
+    #[test]
+    fn a_task_whose_events_come_again_stands_as_a_rebuild_gives_it(
+        drawn in proptest::collection::vec(
+            (
+                0..15_usize,
+                0..15_usize,
+                0..15_usize,
+                0..60_i64,
+                any::<bool>(),
+                proptest::bool::weighted(0.1),
+            ),
+            1..60,
+        ),
+        size in 1..6_usize,
+    ) {
+        let events = many();
+        let mut store = store();
+        let mut tasks = Followers::new();
+        tasks.add(Tasks::default()).expect("one projection");
+        store
+            .append(events.iter().map(Value::to_string).collect())
+            .expect("the store in memory appends");
+        tasks.catch_up(&store.reader()).expect("the store in memory reads");
+        let text = |(step, (of, says, place, second, hive, other)): (usize, &Drawn)| {
+            let get = |at: &usize| &events[at % events.len()];
+            let millis = (second - 2 * i64::try_from(step).expect("few texts")) * 1_000;
+            let mut text = text_of(get(of), get(says), get(place), millis);
+            if *other {
+                text["kind"] = json!("toy.other");
+            }
+            text["source"] = json!(if *hive { "hive" } else { "hook" });
+            text.to_string()
+        };
+        let texts: Vec<String> = drawn.iter().enumerate().map(text).collect();
+        for batch in texts.chunks(size) {
+            store.append(batch.to_vec()).expect("the store in memory appends");
+            let reader = store.reader();
+            let counted = Counted::new(&reader);
+            tasks.catch_up(&counted).expect("the store in memory reads");
+            prop_assert_eq!(counted.took().passes, 0, "the log is read again: look at Tasks::replace");
+            let mut rebuilt = Tasks::default();
+            rebuild(&mut rebuilt, &reader).expect("the store in memory reads");
+            prop_assert_eq!(tasks.get::<Tasks>(), Some(&rebuilt));
+        }
+    }
 }
