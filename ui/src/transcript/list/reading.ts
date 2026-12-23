@@ -11,6 +11,11 @@
 //   starts, is the place of the person. Whatever comes above or below it, and whatever turns out higher
 //   than it was taken to be, the page is moved so that this row stays where it was.
 //
+// - **A jump holds.** A key or the button goes to the start or the end at once, while a glide of the browser may
+//   still run from the key before, which nothing here can stop. So a step that leads away from there is not
+//   the person's, and is taken back before it is drawn, until the person moves again (`freed`). Lines that were
+//   asked for before a jump to the start and come after it leave the page at the start as well.
+//
 // A move of the page that this module made brings an event of the scroll as well, which is told from the
 // person's by the place that it set.
 
@@ -50,6 +55,8 @@ export class Reading {
   #at = { row: 0, into: 0 };
   /** Where the page stood when it was looked at last. */
   #last = 0;
+  /** Where the person jumped to, while a glide that began before may still run. */
+  #held: "start" | "end" | null = null;
 
   constructor(heights = new Heights()) {
     this.heights = heights;
@@ -80,6 +87,11 @@ export class Reading {
 
   /** The page was scrolled, or its window changed. Gives whether the person moved it. */
   scrolled(port: Port): boolean {
+    // The last step of a glide may be a part of a pixel, and it is taken back as well.
+    if (this.#held !== null && port.scrolled() !== this.#last) {
+      this.jump(port, this.#held);
+      return true;
+    }
     const y = port.scrolled();
     const [last, moved] = [this.#last, Math.abs(y - this.#last) >= 1];
     this.#last = y;
@@ -107,13 +119,31 @@ export class Reading {
 
   /** Moves the page to where the person reads, after the rows were drawn or changed their heights. */
   settle(port: Port): void {
-    const wanted = this.follows ? port.scrolled() + port.below() : port.scrolled() + port.start() + this.#place();
+    const atStart = this.#held === "start";
+    const wanted = this.follows ? port.scrolled() + port.below() : atStart ? 0 : port.scrolled() + port.start() + this.#place();
     if (Math.abs(wanted - port.scrolled()) >= 1) port.to(wanted);
     this.#last = port.scrolled();
+    if (atStart) this.#keep(port);
     // A page whose end is in sight has nothing below it to be pulled to. Whether it is in sight is known only
     // once the rows down to the end were measured: before that they may be taken to be lower than they are.
     if (port.below() <= NEAR && this.drawn.to === this.heights.end) this.toEnd();
     this.look(port);
+  }
+
+  /** Goes to the start of the page or to its end, and stays there until the person moves again. */
+  jump(port: Port, place: "start" | "end"): void {
+    this.#held = place;
+    port.to(place === "start" ? 0 : port.scrolled() + port.below());
+    this.#last = port.scrolled();
+    this.follows = place === "end" || port.below() <= NEAR;
+    if (this.follows) this.below = 0;
+    this.#keep(port);
+    this.look(port);
+  }
+
+  /** The person moves the page again, or a glide that began before the jump is over. */
+  freed(): void {
+    this.#held = null;
   }
 
   /** Goes to the end, and follows it. */

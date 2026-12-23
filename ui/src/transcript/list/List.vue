@@ -8,6 +8,7 @@ the next key goes on from it. Near the start of what is held the list asks for t
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from "vue";
 
+import { useShell } from "../../shell/context.ts";
 import type { Conversation } from "../read/follow.ts";
 import Item from "./Item.vue";
 import { goesTo, TAKES } from "./keys.ts";
@@ -17,9 +18,14 @@ import { type Port, Reading } from "./reading.ts";
 const props = defineProps<{ of: Conversation; zone: string; today: string; over: () => number }>();
 const emit = defineEmits<{ older: []; below: [count: number] }>();
 
+/** How long a jump holds against a glide of the browser that began before it. No glide lasts as long, and a drag of
+ * the bar, of which a browser may tell the page nothing, waits no longer. */
+const HOLD_MS = 1_000;
+
 /** How many rows are drawn before the list was measured once. */
 const FIRST = 30;
 
+const { clock } = useShell();
 const { held } = props.of;
 const reading = new Reading();
 const list = ref<HTMLElement | null>(null);
@@ -193,22 +199,35 @@ function rowOfTarget(target: EventTarget | null): number | null {
   return row === null ? null : Number(row.dataset.row);
 }
 
-/** Goes to the end of the conversation, and follows it. */
-function toEnd(): void {
-  reading.toEnd();
-  reading.look(port);
+let cancelHold: (() => void) | null = null;
+
+/** The person moves the page by themselves, or no glide runs any more. */
+function freed(): void {
+  cancelHold?.();
+  cancelHold = null;
+  reading.freed();
+}
+
+/** Goes to the start of the page, or to its end and follows it. */
+function jumps(place: "start" | "end"): void {
+  freed();
+  reading.jump(port, place);
+  cancelHold = clock.after(HOLD_MS, freed);
   chosen();
   void settle();
 }
-defineExpose({ toEnd });
+defineExpose({ toEnd: () => jumps("end") });
+/** What the person moves the page with, beside the keys. A click may come without a pointer, as from a reader of
+ * the screen. Each is heard before the button that it is on, which may begin a jump of its own. */
+const MOVES = ["wheel", "touchstart", "pointerdown", "click"] as const;
 
 /** Goes to the start of the page or to its end, where the key says so. */
 function pressed(event: KeyboardEvent): void {
+  freed();
   const place = goesTo(event, event.target instanceof Element && event.target.closest(TAKES) !== null);
   if (place === null || list.value === null) return;
   event.preventDefault();
-  if (place === "end") toEnd();
-  else port.to(0);
+  jumps(place);
 }
 
 takes();
@@ -225,6 +244,7 @@ onMounted(() => {
   window.addEventListener("scroll", scrolled, { passive: true });
   window.addEventListener("resize", resized);
   window.addEventListener("keydown", pressed);
+  for (const move of MOVES) window.addEventListener(move, freed, { capture: true, passive: true });
   void settle();
 });
 onBeforeUnmount(() => {
@@ -232,6 +252,8 @@ onBeforeUnmount(() => {
   window.removeEventListener("scroll", scrolled);
   window.removeEventListener("resize", resized);
   window.removeEventListener("keydown", pressed);
+  for (const move of MOVES) window.removeEventListener(move, freed, { capture: true });
+  freed();
   observer?.disconnect();
 });
 </script>

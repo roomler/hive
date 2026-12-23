@@ -220,3 +220,56 @@ test("the button goes to the end, and a page that holds less than a window follo
   short.comes(0, 40);
   assert.equal(short.below(), 0, "nothing was below it");
 });
+
+test("a jump holds against a glide that began before it, and the next move of the person ends the hold", () => {
+  const page = new Page(3_000);
+  const steps = (by: number): void => {
+    for (let step = 0; step < 5; step += 1) page.scroll(by);
+  };
+  page.reading.jump(page, "end");
+  page.draw();
+  steps(-120);
+  assert.deepEqual([page.below(), page.reading.follows], [0, true], "the glide of PageUp leads away from no end");
+  page.comes(0, 2);
+  assert.deepEqual([page.below(), page.reading.below], [0, 0], "and lines that come are followed");
+  page.reading.freed();
+  page.scroll(-120);
+  assert.equal(page.reading.follows, false);
+  assert.ok(page.below() > 100);
+  page.comes(0, 3);
+  assert.equal(page.reading.below, 3);
+  page.reading.jump(page, "end");
+  assert.deepEqual([page.reading.below, page.reading.follows], [0, true], "nothing is below from the moment of the jump");
+  page.draw();
+  page.reading.jump(page, "start");
+  assert.deepEqual([page.y, page.reading.follows], [0, false], "nothing is followed from the moment of the jump");
+  page.draw();
+  steps(120);
+  assert.equal(page.y, 0, "the glide of PageDown leads away from no start");
+  page.comes(0, 2);
+  assert.deepEqual([page.y, page.reading.below], [0, 2]);
+  page.scroll(0.4);
+  assert.equal(page.y, 0, "nor does a last step of less than a pixel");
+  page.comes(50, 0);
+  assert.deepEqual([page.y, page.reading.follows], [0, false], "lines that come above leave the page at the start");
+  page.reading.freed();
+  page.draw();
+  assert.equal(page.y, 0, "and the end of the hold moves nothing");
+  page.comes(50, 0);
+  assert.ok(page.y > 1_000, "after the hold what is read stays in its place");
+  page.reading.jump(page, "start");
+  page.reading.freed();
+  page.draw();
+  assert.equal(page.y, 0, "a hold that ends before the rows are drawn leaves the page at the start");
+  page.scroll(120);
+  assert.equal(page.y, 120);
+});
+
+test("a jump to the start of a conversation that is all in sight follows on", () => {
+  const page = new Page(3);
+  page.reading.jump(page, "start");
+  page.draw();
+  assert.equal(page.reading.follows, true);
+  page.comes(0, 40);
+  assert.deepEqual([page.below(), page.reading.below], [0, 0]);
+});

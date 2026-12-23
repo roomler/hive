@@ -234,6 +234,85 @@ test("the key End goes to the end as the button does and the key Home to the top
   });
 });
 
+test("a jump holds against the glide of the key before it, and any move of the person ends that at once", async () => {
+  await within(120, async (running, tab) => {
+    await open(running, tab);
+    await atEnd(tab, await lastOf(running));
+    await live(tab);
+    const frames = (count: number): Promise<void> =>
+      tab.run(`new Promise((done) => { let left = ${count}; const next = () => ((left -= 1) < 0 ? done(null) : requestAnimationFrame(next)); next(); })`);
+    const below = (): Promise<number> => tab.run("document.documentElement.scrollHeight - innerHeight - scrollY");
+    // The browser glides for some ten frames, and the second key comes on the way or after it.
+    for (const pause of [0, 1, 3, 6, 10, 30]) {
+      await tab.press("PageUp");
+      await frames(pause);
+      await tab.press("End");
+      await frames(40);
+      assert.ok((await below()) <= 2, `End ${pause} frames after PageUp stays at the end`);
+      await tell(running, "append 1");
+      await atEnd(tab, await lastOf(running));
+      await tab.press("Home");
+      await tab.press("PageDown");
+      await frames(pause);
+      await tab.press("Home");
+      await frames(40);
+      assert.equal(await tab.run("scrollY"), 0, `Home ${pause} frames after PageDown stays at the top`);
+      await tab.press("End");
+      await atEnd(tab, await lastOf(running));
+    }
+    // A step that no move of the person began is taken back, and one after any move of theirs stays.
+    const steps = (move: string): Promise<number> =>
+      tab.run(`new Promise((done) => {
+        const press = (key) => document.body.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+        press("End");
+        requestAnimationFrame(() => {
+          ${move}
+          window.scrollBy(0, -300);
+          requestAnimationFrame(() => requestAnimationFrame(() => done(document.documentElement.scrollHeight - innerHeight - scrollY)));
+        });
+      })`);
+    assert.ok((await steps("")) <= 2, "the jump holds");
+    for (const move of ['press("ArrowUp");', ...["wheel", "touchstart", "pointerdown", "click"].map((kind) => `document.body.dispatchEvent(new Event("${kind}", { bubbles: true }));`)]) {
+      assert.ok((await steps(move)) > 200, `the page goes with the person after ${move}`);
+    }
+    // A move of which the browser tells nothing waits for the end of the hold.
+    await steps("");
+    await tab.waitFor(() => {
+      window.scrollBy(0, -300);
+      return document.documentElement.scrollHeight - innerHeight - scrollY > 700;
+    }, null);
+  });
+});
+
+test("older lines that were asked for before the key Home and come after it leave the page at its start", async () => {
+  await within(180, async (running, tab) => {
+    await open(running, tab);
+    await atEnd(tab, await lastOf(running));
+    await tab.press("Home");
+    await tab.waitFor(() => scrollY === 0, null);
+    await covered(tab);
+    const first = (await seen(tab)).drawn[0];
+    // A move down from the top asks for the lines before, and the key comes while they are loaded.
+    await tab.run(`(() => {
+      const feed = document.querySelector(".conversation [role=feed]");
+      new MutationObserver((_, busy) => {
+        if (feed.getAttribute("aria-busy") === "true") document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true, cancelable: true }));
+        else {
+          busy.disconnect();
+          let left = 10;
+          const next = () => ((left -= 1) < 0 ? (window.cameAt = scrollY) : requestAnimationFrame(next));
+          next();
+        }
+      }).observe(feed, { attributeFilter: ["aria-busy"] });
+      document.body.dispatchEvent(new Event("wheel", { bubbles: true }));
+      window.scrollTo(0, 400);
+    })()`);
+    await tab.waitFor(() => "cameAt" in window, null);
+    assert.equal(await tab.run("cameAt"), 0, "the page is at the start of what is held now");
+    assert.notEqual((await seen(tab)).drawn[0], first, "and older lines came");
+  });
+});
+
 test("older lines come above without moving what is read, up to the first line", async () => {
   await within(180, async (running, tab) => {
     await open(running, tab);
