@@ -766,6 +766,133 @@ fn gives_up_and_says_so(name: &str, then: Option<Tell>, why: &str) {
     let _ = keeper.join();
 }
 
+/// A follow for which the keeper has no place is asked again, and gets its lines once there is one.
+/// Where there is none for as long as a follow is asked again, it is given up, and the log says so.
+#[test]
+fn a_follow_with_no_place_is_asked_again_until_its_bound() {
+    const MOST: u64 = 1_000;
+    let bound = MOST / AGAIN_PACE;
+    for (full, given) in [(bound - 1, true), (u64::MAX, false)] {
+        let home = Home::new("launched-spawn-place").expect("a folder");
+        let folder = home.folder().join("sessions").join("one");
+        std::fs::create_dir_all(&folder).expect("the session's folder");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+        let key = ProofKey::from_bytes([0x48; 32]);
+        let reach = Reach {
+            port: listener.local_addr().expect("the port's address").port(),
+            token: "5e6f708192a3b4c5".repeat(4),
+            proof: key.clone(),
+            keeper: std::process::id(),
+            since: Timestamp::MIN,
+        };
+        std::fs::write(
+            folder.join(REACH),
+            serde_json::to_vec(&reach).expect("the reach as JSON"),
+        )
+        .expect("the reach is written");
+        // It ends with the test's process, where it still waits for an ask.
+        std::thread::spawn(move || {
+            let mut asked = 0;
+            while let Ok((stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(WAIT));
+                if ask_heard(&stream, &key).is_none() {
+                    continue;
+                }
+                asked += 1;
+                if asked <= full {
+                    let why = "every place is taken".into();
+                    let _ = write_tell(&mut &stream, &Tell::NotYet { why }, &[]);
+                    continue;
+                }
+                let line = Tell::Line { at: 0, len: 11 };
+                let _ = write_tell(&mut &stream, &line, b"{\"count\":1}");
+                let _ = write_tell(&mut &stream, &Tell::Ended { code: Some(0) }, &[]);
+            }
+        });
+        let (diagnostics, queue) = Diagnostics::new();
+        let (said, says) = mpsc::channel();
+        queue
+            .write_to(Said(Mutex::new(said)))
+            .expect("the writer of the log");
+        let spawn = KeeperSpawn::new(
+            std::env::current_exe().expect("the path of the test executable"),
+            Vec::new(),
+            Arc::new(SystemClock),
+            diagnostics,
+        )
+        .with_again_most(MOST);
+        let process = folder.to_str().expect("a folder of UTF-8").to_owned();
+        let (lines, heard) = heard();
+        spawn
+            .attach(&process, 0, lines)
+            .expect("the follow is asked");
+        if given {
+            assert_eq!(next(&heard, 1), vec![(0, b"{\"count\":1}".to_vec())]);
+        } else {
+            let line = says
+                .recv_timeout(WAIT)
+                .expect("a follow that is given up is said");
+            said_without_the_token(&line, &process, &reach, "gave the follow no place");
+        }
+    }
+}
+
+/// A keeper that left the output of the session, which a process outside of the tree holds, tells so
+/// before the end: the daemon says it in its log and takes the end as one.
+#[test]
+fn an_output_that_was_left_is_said_in_the_log_and_the_end_is_taken() {
+    let home = Home::new("launched-spawn-held").expect("a folder");
+    let folder = home.folder().join("sessions").join("one");
+    std::fs::create_dir_all(&folder).expect("the session's folder");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+    let key = ProofKey::from_bytes([0x47; 32]);
+    let reach = Reach {
+        port: listener.local_addr().expect("the port's address").port(),
+        token: "4d5e6f7081920a1b".repeat(4),
+        proof: key.clone(),
+        keeper: std::process::id(),
+        since: Timestamp::MIN,
+    };
+    std::fs::write(
+        folder.join(REACH),
+        serde_json::to_vec(&reach).expect("the reach as JSON"),
+    )
+    .expect("the reach is written");
+    let keeper = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("the follow");
+        let _ = stream.set_read_timeout(Some(WAIT));
+        ask_heard(&stream, &key).expect("the ask of the follow");
+        let _ = write_tell(&mut &stream, &Tell::Held { waited: 10_000 }, &[]);
+        let _ = write_tell(&mut &stream, &Tell::Ended { code: Some(0) }, &[]);
+    });
+    let (diagnostics, queue) = Diagnostics::new();
+    let (said, says) = mpsc::channel();
+    queue
+        .write_to(Said(Mutex::new(said)))
+        .expect("the writer of the log");
+    let spawn = KeeperSpawn::new(
+        std::env::current_exe().expect("the path of the test executable"),
+        Vec::new(),
+        Arc::new(SystemClock),
+        diagnostics,
+    )
+    .with_again_most(1_000);
+    let process = folder.to_str().expect("a folder of UTF-8").to_owned();
+    spawn
+        .attach(&process, 0, heard().0)
+        .expect("the follow is asked");
+    let line = says.recv_timeout(WAIT).expect("a line of the log");
+    assert!(
+        line.contains(&process) && line.contains("still held its output 10 seconds"),
+        "the log did not say that the output was left: {line}"
+    );
+    assert!(
+        says.recv_timeout(Duration::from_secs(2)).is_err(),
+        "the end after it was not taken as one"
+    );
+    let _ = keeper.join();
+}
+
 /// An id that no process holds: Windows gives far smaller ones, and Linux and macOS read no id.
 const NO_PROCESS: u32 = 4_000_000_000;
 

@@ -4284,6 +4284,41 @@ fn an_interrupt_goes_ahead_of_a_prompt_that_waits_and_is_tried_once() {
     );
 }
 
+/// An interrupt that went to a keeper which then says nothing is not tried again, and the daemon's
+/// log says that it may still arrive. Of one that no keeper took it says no such thing.
+#[test]
+fn an_interrupt_of_which_the_keeper_says_nothing_is_said_to_arrive_perhaps() {
+    for taken in [true, false] {
+        let home = Home::new("launched-part-interrupt-untold").expect("a folder");
+        let _ends = Ends(home.folder().to_owned());
+        let kit = installed(home.folder());
+        let (daemon, launched, session, folder) = one_session(&home, &kit, turns(3));
+        let own = if taken {
+            lossy_keeper(&folder, Loses::Tell).0
+        } else {
+            busy_keeper(&folder)
+        };
+        let nothing = serde_json::json!({});
+        daemon
+            .ask(&launched, "sessions.interrupt", Some(session), &nothing)
+            .unwrap_or_else(|answer| panic!("the interrupt is refused: {}", answer.status));
+        daemon.within("the interrupt is given up", || {
+            daemon.diagnosed().contains("it is not tried again")
+        });
+        let said = daemon.diagnosed();
+        let line = said
+            .lines()
+            .find(|line| line.contains("it is not tried again"))
+            .expect("the line of the interrupt");
+        assert_eq!(
+            line.contains("it may still arrive"),
+            taken,
+            "a keeper took it: {taken}: look at steer in crates/hive/src/daemon/launched/part.rs: {line}"
+        );
+        std::fs::write(folder.join(REACH), own).expect("the reach");
+    }
+}
+
 /// While the keeper of one session is slow to answer, the commands of the other sessions go on: the
 /// pause before the next try is counted from the end of the last one, by the daemon's clock, and
 /// grows with each try, and what is said of the command is said once.

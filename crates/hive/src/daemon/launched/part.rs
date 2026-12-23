@@ -122,7 +122,8 @@
 //! still kept in the folder of a session that the part let go is said and removed. A prompt that the
 //! session took before the kill, as its stream says, is not said as not sent. A prompt that
 //! reached its session before the kill is not given to the harness twice: its keeper writes each id
-//! of a prompt once and refuses the line of an id that it wrote ([`super::keeper`]). The keeper of an
+//! of a prompt once and refuses the line of an id that it wrote ([`super::keeper`]). The id is what
+//! makes a prompt one: the same words sent again under another id are another prompt. The keeper of an
 //! earlier build, whose session runs on across an update, does not refuse it: such a session may
 //! take the prompt a second time, where the daemon was killed between the send and the removal of
 //! the file. A stop of a session that its keeper ended
@@ -2462,6 +2463,9 @@ impl Worker {
                         "launched: the {what} of the session {session} failed: {error}"
                     ))
                 }
+                Some(_) if met_by(&error).is_some_and(Untold::is) => Tried::Unanswered(format!(
+                    "launched: the {what} of the session {session} went to its keeper, which has not said that it is written, so it may still arrive: {error}"
+                )),
                 Some(_) => Tried::Unanswered(format!(
                     "launched: the {what} of the session {session} is not sent yet: {error}"
                 )),

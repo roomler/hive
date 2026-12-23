@@ -624,6 +624,77 @@ fn a_line_that_the_harness_does_not_read_holds_neither_its_send_nor_an_end() {
     ends(&mut started, &reach);
 }
 
+/// A prompt that the daemon tries again behind its own first try, whose write hangs, is written once.
+#[test]
+fn a_prompt_tried_again_behind_its_first_try_is_written_once() {
+    let home = Home::new("launched-keeper-twice").expect("a folder");
+    let (mut started, reach, mut follower) = playing("late", &home);
+    let id = ExternalId::from_reported("prompt-1").expect("an id");
+    let prompt = hive_claude::steer::prompt(&"a".repeat(200_000), Some(&id));
+    let long = prompt.len();
+    let send = || Ask::Send {
+        line: prompt.clone(),
+        by: Some("record-1".into()),
+    };
+    let mut first = asked(&reach, &send());
+    first
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .expect("a bound");
+    assert!(read_tell(&mut first).is_err(), "the harness reads already");
+    let mut again = asked(&reach, &send());
+    again
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .expect("a bound");
+    assert!(
+        read_tell(&mut again).is_err(),
+        "the second try did not wait for the first"
+    );
+    again
+        .get_ref()
+        .set_read_timeout(Some(WAIT))
+        .expect("a bound");
+    drop(first);
+    std::fs::write(home.folder().join(WAKE), "").expect("the harness wakes");
+    let told_again = told(&mut again).0;
+    assert!(
+        matches!(&told_again, Tell::Before { by: Some(by), .. } if by == "record-1"),
+        "the prompt was written twice: {told_again:?}: look at send in crates/hive/src/daemon/launched/keeper.rs"
+    );
+    let sent = told(&mut asked(&reach, &a_line_like('d', 11))).0;
+    assert_eq!(sent, Tell::Sent);
+    for (long, whole) in [(long, false), (11, true)] {
+        let read = String::from_utf8(told(&mut follower).1).expect("text");
+        assert_eq!(read, format!(r#"{{"read":{long},"whole":{whole}}}"#));
+    }
+    ends(&mut started, &reach);
+}
+
+/// A process outside of the tree, here the test, holds the harness's output. The end is told at
+/// once, and the keeper leaves the output after its wait, says so and removes its files, while the
+/// output is still held.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_output_held_outside_of_the_tree_holds_the_keeper_only_for_its_wait() {
+    let home = Home::new("launched-keeper-held").expect("a folder");
+    let (mut started, reach, mut follower) = playing("deaf", &home);
+    let record = std::fs::read(started.folder.join(TREE)).expect("the record of the tree");
+    let record: Record = serde_json::from_slice(&record).expect("the record reads");
+    let held = std::fs::OpenOptions::new()
+        .write(true)
+        .open(format!("/proc/{}/fd/1", record.harness))
+        .expect("the harness's end of its output");
+    ends(&mut started, &reach);
+    let waited = keeper::OUTPUT_WAIT;
+    assert_eq!(told(&mut follower).0, Tell::Held { waited });
+    assert!(matches!(told(&mut follower).0, Tell::Ended { .. }));
+    for file in [REACH, TREE] {
+        assert!(!started.folder.join(file).exists(), "{file} is left");
+    }
+    drop(held);
+}
+
 /// A line longer than the pipe waits for a harness that does not read, and a second one waits for
 /// the first. An end waits for neither: it ends the harness, and with it both writes.
 #[test]
