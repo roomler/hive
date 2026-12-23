@@ -22,9 +22,15 @@
 //! whatever its input. A call that names no tool, or a name that is no id, is no call that a rule
 //! could read, and asks nothing. Nor does the stop of an agent that the harness runs for itself,
 //! which never started as a worker ([`OWN_AGENT`](super::OWN_AGENT)).
+//!
+//! Half of a character, as a cut text ends with, is U+FFFD in a prompt and in the name of a tool. In
+//! the input of a call and in a result it stays as the harness wrote it, so that a rule sees that a
+//! part of the call cannot be read. It stays in what the person decides on too, as the escape that it
+//! is written with: there it is told from a U+FFFD that the agent wrote.
 
 use hive_core::id::ExternalId;
 use hive_rules::contract::{Subject, Typed};
+use hive_rules::guard::halves::made_whole;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -56,7 +62,7 @@ pub(super) fn subject(
         Payload::Prompt { notice } => Subject::Prompt {
             text: said()
                 .prompt
-                .and_then(|prompt| serde_json::from_str(prompt.get()).ok())
+                .and_then(|prompt| serde_json::from_str(&made_whole(prompt.get())).ok())
                 .unwrap_or_default(),
             typed: if *notice {
                 Typed::Nobody

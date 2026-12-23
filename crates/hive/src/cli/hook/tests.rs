@@ -617,6 +617,10 @@ fn the_wait_at_a_point_that_the_harness_waits_for_leaves_room_in_the_budget_of_t
     assert_eq!(closed_after(STOP, 4_400), ms(100), "what the budget leaves");
     assert_eq!(closed_after(STOP, 4_800), ANSWER_WAIT, "past the budget");
     assert_eq!(closed_after(call, 4_800), CLOSED_WAIT, "no such point");
+    // Half of a character in what was said, which no text of Rust holds, does not hide the end.
+    let cut =
+        br#"{"hook_event_name":"Stop","session_id":"one","last_assistant_message":"Done \ud83d"}"#;
+    assert_eq!(wait_after(cut, 0), WAITED_ANSWER_WAIT);
     assert!(
         ms(300) + ms(700) + KEEP_ROOM <= ms(1500),
         "the start, the wait and the room for a keep fit in the budget of SessionEnd"
@@ -1655,6 +1659,22 @@ fn with_no_daemon_the_shim_refuses_at_a_point_that_a_rule_closes() {
         assert_eq!(kept.note.stated.as_deref(), Some(TESTED));
         assert!(kept.note.waited.is_some(), "the wait is measured");
         assert_eq!(spooled_input(home.folder(), n), input);
+    }
+}
+
+/// Half of a character in the folder of a session or in the name of a tool, as a text that was cut
+/// ends with, does not hide the point that a rule closes.
+#[test]
+fn half_a_character_in_an_input_does_not_open_a_point_that_a_rule_closes() {
+    for (n, whole) in [(1, "/work/shop"), (2, "\"Bash")] {
+        let home = Home::new("shim-closed-half").expect("a home of the test");
+        publish_a_rule(home.folder(), Unreachable::Closed);
+        let input = String::from_utf8(call_in("one", "Bash")).expect("JSON");
+        let half = input.replacen(whole, &format!("{whole}\\ud83d"), 1);
+        assert_ne!(half, input, "the input holds {whole}");
+        let around = of_the_launch(n, TESTED);
+        let (_, output) = shim_of(home.folder(), half.as_bytes(), &around);
+        assert!(refusal(&output).contains("no-bash"), "{half}");
     }
 }
 

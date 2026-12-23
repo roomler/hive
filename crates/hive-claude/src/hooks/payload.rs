@@ -22,10 +22,16 @@
 //! `session_id` is no text is no input of a hook. Every key of a point is read leniently: a key
 //! of another form than the reading takes reads as absent, so that a release that changes the form
 //! of a key that a reading only may use loses that reading and no other.
+//!
+//! Half of a character, which the harness writes as an escape where a text was cut, is read as U+FFFD
+//! in every key, common or of a point ([`made_whole`]). JSON takes such an escape and no text of Rust
+//! holds one, so that without this the whole input would not read, whatever key held it.
 
 use core::fmt;
 use core::marker::PhantomData;
+use std::borrow::Cow;
 
+use hive_rules::guard::halves::made_whole;
 use serde::Deserialize;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
@@ -182,8 +188,18 @@ pub enum NotRead {
     Point(String),
 }
 
+/// The input with U+FFFD in place of each half of a character ([`made_whole`]). An input that is no
+/// UTF-8 stays as it is.
+fn whole(bytes: &[u8]) -> Cow<'_, [u8]> {
+    match core::str::from_utf8(bytes).map(made_whole) {
+        Ok(Cow::Owned(text)) => Cow::Owned(text.into_bytes()),
+        Ok(Cow::Borrowed(_)) | Err(_) => Cow::Borrowed(bytes),
+    }
+}
+
 /// Reads one input: its point, its common keys and what its point adds.
 pub fn read(bytes: &[u8]) -> Result<(HookPoint, Common, Payload), NotRead> {
+    let bytes = &*whole(bytes);
     let common: Common = serde_json::from_slice(bytes).map_err(|_| NotRead::NotAHook)?;
     let Some(point) = HookPoint::named(&common.hook_event_name) else {
         return Err(NotRead::Point(common.hook_event_name));
