@@ -67,6 +67,8 @@ use hive_core::event::ReadEvent;
 use hive_core::id::SessionId;
 use hive_core::time::Timestamp;
 use hive_store::contract::{Projection, Reads, Stored};
+use hive_store::log::fold::{Before, Group, Key, Parted};
+use uuid::Uuid;
 
 /// How long a session that nothing sees stands before it ends `lost`: a day, in milliseconds, from
 /// its last event and from the last take of an event of it, each on its own clock (the module doc,
@@ -92,7 +94,16 @@ const MINUTE_MS: i64 = 60 * 1000;
 ///
 /// Nothing else stays in it. A group of the fold, or a session that folds as a part of one, folds
 /// only once each session of it that the tree holds the start of has an end that stands
-/// (`Tree::ended_of`), so nothing of a folded group stays in it, and it takes no part in the fold.
+/// (`Tree::ended_of`), so nothing of a folded group stays in it: it is parted by the sessions of
+/// a group, and says that it holds none, so that it never brings a group back.
+///
+/// An event that comes again takes a new change, which is after every other, so its session goes
+/// to that change, whatever change the earlier text had. Where the texts name other sessions, or
+/// this build does not read the new one, the earlier session may now stand at an earlier change,
+/// which the projection does not keep: it takes the group of the event again from the log
+/// ([`Parted::step_back`]). So it does where the event names no session: the start of an agent may
+/// be lost or come back with it, and with that each session of the agent leaves or comes in, of
+/// which the event names none to ask the tree of.
 ///
 /// No projection reads another, so the hub hands the tree to the settle, which changes what the
 /// projection holds behind a cell: the hub reads its projections by reference, under its lock.
@@ -144,12 +155,19 @@ impl Unended {
 }
 
 impl Index {
+    /// Takes an event of a session at a change. The events of a group come again by their runs and
+    /// then by their sessions, so a later one may have come before.
     fn take(&mut self, session: SessionId, change: NonZeroU64) {
-        if let Some(before) = self.last.insert(session, change) {
+        self.unsettled.insert(session);
+        let before = self.last.get(&session).copied();
+        if before.is_some_and(|before| before >= change) {
+            return;
+        }
+        if let Some(before) = before {
             self.out_of_order(session, before);
         }
+        self.last.insert(session, change);
         self.order.entry(change).or_default().insert(session);
-        self.unsettled.insert(session);
     }
 
     fn end(&mut self, session: SessionId) {
@@ -190,12 +208,38 @@ impl Projection for Unended {
         }
     }
 
-    // An event that comes again is not taken in place: the session that its earlier place named
-    // may now stand at an earlier change, or have no end, and the projection keeps neither, so the
-    // framework rebuilds it, as it does the tree.
-
     fn reset(&mut self) {
         *self = Self::default();
+    }
+}
+
+impl Parted for Unended {
+    fn forget(&mut self, group: &Group) {
+        let index = self.index.get_mut();
+        for session in &group.sessions {
+            index.end(*session);
+            index.unsettled.remove(session);
+        }
+    }
+
+    /// It holds no session for a group that folded, and names none (the doc of the type).
+    fn holds(&self, _: &Key) -> bool {
+        false
+    }
+
+    /// In place, where every text of the id names one session and this build reads the new one.
+    fn takes_again(&mut self, event: &Stored, before: &Before) -> bool {
+        let of_session = matches!(&event.event, ReadEvent::Read(event) if event.session.is_some());
+        let taken = of_session && before.same_tree();
+        if taken {
+            self.apply(event);
+        }
+        taken
+    }
+
+    fn step_back(&mut self, group: &Group, _: &BTreeSet<Uuid>) -> bool {
+        self.forget(group);
+        true
     }
 }
 
@@ -371,6 +415,24 @@ mod tests {
         let due = unseen.due(&index, at(DAY + 5));
         assert_eq!(due, [session(2)], "read once: the session 1 was let go");
         assert_eq!(unseen.taken.len(), 1, "the times before are forgotten");
+    }
+
+    /// The events of a group come again by its runs and then by its sessions, so one that names a
+    /// session and no run comes after later ones of that session: the last stays the last.
+    #[test]
+    fn an_event_that_comes_again_after_a_later_one_of_its_session_moves_it_to_no_earlier_change() {
+        let index = unended(&[(1, 4), (2, 9), (1, 7), (2, 3)]);
+        assert_eq!(index.last(session(2)), Some(change(9)));
+        assert_eq!(index.between(None, change(6)), Vec::new());
+        assert_eq!(
+            index.between(None, change(9)),
+            [session(1), session(2)],
+            "each stands once, at its last event"
+        );
+        assert!(
+            index == unended(&[(1, 7), (2, 9)]),
+            "in whatever order the events came"
+        );
     }
 
     /// Two takes of one minute keep the later, so that a session is never counted as taken before

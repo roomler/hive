@@ -14,8 +14,7 @@
 //! - A call that names no id of the harness is paired by its tool, as `tool.finished` says: of the
 //!   calls of one agent and tool that name none, and the ends of that agent and tool that name
 //!   none, each end in the order of their times takes the earliest open call at or before it.
-//! - A request stands until a decision of the same agent and tool at or after its time. Of those
-//!   decisions only the latest time of each turn counts, so the projection keeps that time alone.
+//! - A request stands until a decision of the same agent and tool at or after its time.
 //! - Each `turn.ended` of a turn is one end of it, with its agent, its time and its cause.
 //!
 //! The answer lists the calls and the requests of a session each in the order of their times, and
@@ -63,6 +62,17 @@
 //! event finds the time of that end as it would have, had the group never folded. It names no
 //! group and keeps no record.
 //!
+//! # An event that comes again
+//!
+//! The hook and the stream of a launch both give a call, its end and its decision, so an event
+//! often comes again with another text, most often a few milliseconds apart. A call, a request, an
+//! end of a call and a decision are kept by their events, so the new text takes the place of the
+//! earlier one, as the projection finds it by its id ([`Parted::takes_again`]). An end of a turn or
+//! of a session dropped what was at or before its time: where it comes again at that time or later,
+//! it drops no less, and is taken in place too. Where it comes again earlier, what it dropped in
+//! between stands again, which the projection no longer holds, so it forgets the group and takes
+//! its events again from the log ([`Parted::step_back`]).
+//!
 //! One input is left open by this: an input of a session that Hive takes after the end of that
 //! session, though its hook ran before that end, finds no end of its turn, and an adapter leaves
 //! open the call that it opens. The daemon takes the hooks of the spool from before an end of a
@@ -78,7 +88,8 @@ use hive_core::id::{AgentId, ExternalId, SessionId, TurnId};
 use hive_core::spine::{TurnEnd, TurnEndCause};
 use hive_core::time::Timestamp;
 use hive_store::contract::{Projection, Reads, Stored};
-use hive_store::log::fold::{Group, Key, Parted};
+use hive_store::log::fold::{Before, Group, Key, Parted};
+use uuid::Uuid;
 
 /// Where an event stands in the order of the answer: its time, then its id.
 type Point = (Timestamp, EventId);
@@ -97,17 +108,29 @@ pub struct Outstanding {
 struct Held {
     /// Each call, by its point.
     calls: BTreeMap<Point, OpenCall>,
-    /// The harness's ids of the calls that an end names, each with the point and the turn of its
-    /// end.
-    ended: BTreeMap<ExternalId, (Point, TurnId)>,
+    /// The harness's ids of the calls that an end names, each with its ends, by their points, each
+    /// with its turn.
+    ended: BTreeMap<ExternalId, BTreeMap<Point, TurnId>>,
     /// The ends that name no id of the harness, by their agent and their tool, each with its turn.
     unnamed: BTreeMap<(AgentId, ExternalId), BTreeMap<Point, TurnId>>,
     /// Each request, by its point.
     requests: BTreeMap<Point, OpenRequest>,
-    /// The time of the latest decision of each agent and tool in each turn.
-    decided: BTreeMap<(AgentId, ExternalId), BTreeMap<TurnId, Timestamp>>,
+    /// The decisions of each agent and tool, by their points, each with its turn.
+    decided: BTreeMap<(AgentId, ExternalId), BTreeMap<Point, TurnId>>,
     /// The ends of each turn, by their points, with the agent whose turn each ended and its cause.
     ends: BTreeMap<TurnId, BTreeMap<Point, (AgentId, TurnEndCause)>>,
+}
+
+/// Drops the events for which `gone` says so of their point and their turn, and each key that is
+/// left with none.
+fn drop_events<K: Ord>(
+    of: &mut BTreeMap<K, BTreeMap<Point, TurnId>>,
+    gone: impl Fn(&Point, TurnId) -> bool,
+) {
+    of.retain(|_, events| {
+        events.retain(|point, turn| !gone(point, *turn));
+        !events.is_empty()
+    });
 }
 
 impl Held {
@@ -136,34 +159,32 @@ impl Held {
         let closed = |of: TurnId, when: Timestamp| of == turn && when <= at;
         self.calls
             .retain(|(when, _), call| !closed(call.turn, *when));
-        self.ended.retain(|_, ((when, _), of)| !closed(*of, *when));
-        for ends in self.unnamed.values_mut() {
-            ends.retain(|(when, _), of| !closed(*of, *when));
-        }
-        self.unnamed.retain(|_, ends| !ends.is_empty());
         self.requests
             .retain(|(when, _), request| !closed(request.turn, *when));
-        for turns in self.decided.values_mut() {
-            turns.retain(|of, decided| !closed(*of, *decided));
-        }
-        self.decided.retain(|_, turns| !turns.is_empty());
+        self.drop_named(|(when, _), of| closed(of, *when));
         self.ends.entry(turn).or_default().insert(point, end);
+    }
+
+    /// Drops the ends of calls and the decisions for which `gone` says so.
+    fn drop_named(&mut self, gone: impl Fn(&Point, TurnId) -> bool) {
+        drop_events(&mut self.ended, &gone);
+        drop_events(&mut self.unnamed, &gone);
+        drop_events(&mut self.decided, &gone);
+    }
+
+    /// Takes back the call, the request, the end of a call or the decision that an event gave.
+    fn take_back(&mut self, event: EventId) {
+        self.calls.retain(|(_, id), _| *id != event);
+        self.requests.retain(|(_, id), _| *id != event);
+        self.drop_named(|(_, id), _| *id == event);
     }
 
     /// Drops what it holds at or before `at`, the time of an end of its session.
     fn end_session(&mut self, at: Timestamp) {
         let after = |point: &Point| point.0 > at;
         self.calls.retain(|point, _| after(point));
-        self.ended.retain(|_, (point, _)| after(point));
-        for ends in self.unnamed.values_mut() {
-            ends.retain(|point, _| after(point));
-        }
-        self.unnamed.retain(|_, ends| !ends.is_empty());
         self.requests.retain(|point, _| after(point));
-        for turns in self.decided.values_mut() {
-            turns.retain(|_, decided| *decided > at);
-        }
-        self.decided.retain(|_, turns| !turns.is_empty());
+        self.drop_named(|point, _| !after(point));
         for ends in self.ends.values_mut() {
             ends.retain(|point, _| after(point));
         }
@@ -172,6 +193,45 @@ impl Held {
 }
 
 impl Outstanding {
+    /// Takes an event that comes again in place of the earlier text of its id, which was of the
+    /// same kind, session, agent and turn, and says whether what it then holds is known (the
+    /// module doc, An event that comes again).
+    fn take_again(&mut self, stored: &Stored) -> bool {
+        let ReadEvent::Read(event) = &stored.event else {
+            return false;
+        };
+        let Some(session) = event.session else {
+            return true;
+        };
+        match &event.data {
+            Data::SessionEnded(_) => {
+                if self.ended.get(&session).is_some_and(|end| event.at < *end) {
+                    return false;
+                }
+            }
+            Data::TurnEnded(_) => {
+                let ends = (self.sessions.get_mut(&session)).zip(event.turn);
+                if let Some(ends) = ends.and_then(|(held, turn)| held.ends.get_mut(&turn)) {
+                    let before = ends.keys().find(|(_, id)| *id == event.id).copied();
+                    if before.is_some_and(|(at, _)| event.at < at) {
+                        return false;
+                    }
+                    ends.retain(|(_, id), _| *id != event.id);
+                }
+            }
+            _ => {
+                if let Some(held) = self.sessions.get_mut(&session) {
+                    held.take_back(event.id);
+                }
+            }
+        }
+        self.apply(stored);
+        if self.sessions.get(&session).is_some_and(Held::is_empty) {
+            self.sessions.remove(&session);
+        }
+        true
+    }
+
     /// The calls and the requests that stand open in a session (the module doc); nothing for a
     /// session of which the log holds neither.
     pub fn standing(&self, session: SessionId) -> Standing {
@@ -217,8 +277,8 @@ impl Outstanding {
             .filter(|((asked, _), request)| {
                 held.decided
                     .get(&(request.agent, request.tool.clone()))
-                    .and_then(|turns| turns.values().max())
-                    .is_none_or(|decided| decided < asked)
+                    .and_then(|decisions| decisions.keys().next_back())
+                    .is_none_or(|(decided, _)| decided < asked)
             })
             .map(|(_, request)| request.clone())
             .collect();
@@ -260,14 +320,11 @@ impl Outstanding {
     pub(crate) fn keeps_nothing_but_the_ends_of(&self, session: SessionId, turn: TurnId) -> bool {
         self.sessions.get(&session).is_none_or(|held| {
             !held.calls.values().any(|call| call.turn == turn)
-                && !held.ended.values().any(|(_, of)| *of == turn)
-                && !held
-                    .unnamed
-                    .values()
+                && !(held.ended.values().chain(held.unnamed.values()))
+                    .chain(held.decided.values())
                     .flat_map(BTreeMap::values)
                     .any(|of| *of == turn)
                 && !held.requests.values().any(|request| request.turn == turn)
-                && !held.decided.values().any(|turns| turns.contains_key(&turn))
         })
     }
 
@@ -378,7 +435,8 @@ impl Projection for Outstanding {
         match &event.data {
             Data::ToolFinished(finished) => match &finished.harness_id {
                 Some(call) => {
-                    held.ended.insert(call.clone(), (point, turn));
+                    let ends = held.ended.entry(call.clone()).or_default();
+                    ends.insert(point, turn);
                 }
                 None => {
                     held.unnamed
@@ -388,13 +446,10 @@ impl Projection for Outstanding {
                 }
             },
             Data::PermissionDecided(decided) => {
-                let latest = held
-                    .decided
+                held.decided
                     .entry((agent, decided.tool.clone()))
                     .or_default()
-                    .entry(turn)
-                    .or_insert(event.at);
-                *latest = (*latest).max(event.at);
+                    .insert(point, turn);
             }
             _ => {}
         }
@@ -407,6 +462,18 @@ impl Projection for Outstanding {
 
 /// What stands open is parted by the sessions of a group (the module doc, What it forgets).
 impl Parted for Outstanding {
+    /// In place, an event of one kind, session and turn in every text of its id, where this build
+    /// reads the new one and it drops no less than the earlier one did.
+    fn takes_again(&mut self, event: &Stored, before: &Before) -> bool {
+        before.same_kind() && before.same_tree() && self.take_again(event)
+    }
+
+    /// Forgets the group: every event of a session of it comes again, and it keeps nothing else.
+    fn step_back(&mut self, group: &Group, _: &BTreeSet<Uuid>) -> bool {
+        self.forget(group);
+        true
+    }
+
     /// Forgets every session of the group: what stands open in it, the ends of its turns and the
     /// time of its end.
     fn forget(&mut self, group: &Group) {
