@@ -269,12 +269,16 @@ impl View {
     }
 
     /// A pasted text. It is no key: a panel of an extension takes it as text where it has a field
-    /// for it, and nothing else does anything with it.
+    /// for it. Where it has none, the panel hears of it as of another key that came too soon, so that no
+    /// choice outlives it, and the keys rest anew. Nothing else does anything with it.
     pub fn on_paste(&mut self, text: &str) -> Step {
         match &mut self.overlay {
             Some(Overlay::Panel(panel)) => {
-                panel.on_paste(text);
-                Step::Redraw
+                if panel.on_paste(text) {
+                    return Step::Redraw;
+                }
+                panel.passed(Key::Other);
+                Step::Settle
             }
             _ => Step::Nothing,
         }
