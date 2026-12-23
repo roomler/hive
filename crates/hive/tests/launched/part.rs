@@ -5763,6 +5763,8 @@ fn an_answer_is_told_as_reached_only_where_the_harness_holds_that_one() {
         )),
         Outcome::Reached
     );
+    // The keeper wrote the yes, and the harness takes it a moment later.
+    daemon.within("the yes reaches the session", || verdicts(&kit).len() == 1);
     drop(bounded);
 
     let again = reads(60_000);
@@ -6372,6 +6374,8 @@ fn an_answer_to_a_request_that_was_answered_by_no_record_is_not_known() {
             &hive_claude::steer::allow(&request, &serde_json::json!({ "command": "git push" })),
         )
         .expect("the session takes a line");
+    // The keeper wrote the yes, and the harness takes it a moment later.
+    daemon.within("the yes reaches the session", || verdicts(&kit).len() == 1);
     assert_eq!(
         (
             became(answer(
