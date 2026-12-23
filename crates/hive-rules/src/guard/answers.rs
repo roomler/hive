@@ -10,6 +10,9 @@
 //!   connector), and in a command of the class `execute`. The commands that search, print or record
 //!   a text may name it ([`words`]), and so may a here-document that is written into a file.
 //!
+//! Half of a character, as a cut text ends with, is read as a sign of its own, and the rest of the
+//! input is judged as it stands.
+//!
 //! What the input says of itself in the field `description` is prose for the person, and is not
 //! read.
 //!
@@ -31,6 +34,7 @@ use hive_core::name::RuleName;
 use serde_json::Value;
 
 use crate::contract::{Action, Answered, Ask, Point, Rule, Runner, Subject, Unreachable, Verdict};
+use crate::guard::halves::made_whole;
 use commands::Dialect;
 
 /// The name of the rule in the list.
@@ -121,7 +125,7 @@ impl Rule for AnswersAreThePersons {
             return None;
         }
         // An input nested deeper than the reader of JSON goes is none that a harness gives a tool.
-        let input: Value = serde_json::from_str(input.get()).ok()?;
+        let input: Value = serde_json::from_str(&made_whole(input.get())).ok()?;
         answers(&input, runs).then(|| {
             Verdict::Act(Action::Deny {
                 reason: REASON.to_owned(),

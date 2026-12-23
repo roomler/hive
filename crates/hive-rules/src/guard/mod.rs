@@ -11,9 +11,11 @@
 //!
 //! It is on only where the installation's file of rules has the table `[cache_guard]`.
 //!
-//! Beside it, [`answers`] keeps the answers to the items of the inbox with the person.
+//! Beside it, [`answers`] keeps the answers to the items of the inbox with the person. An input
+//! that holds half of a character is read for the rest of it ([`halves`]).
 
 pub mod answers;
+pub mod halves;
 
 use std::sync::Arc;
 
