@@ -16,6 +16,8 @@ The sanitizer covers those. It stands at every door through which text can reach
 
 What the sanitizer can do differs from door to door. That difference is the exact extent of the promise.
 
+**A session that Hive launched is held at every door. One that a person starts by hand is observed.** Hive holds no prompt and refuses no call of a session by hand, as the [interceptor](interceptor.md) says. There a typed prompt goes in, a call runs, and the model reads what it gives. The sanitizer finds a value in them afterwards: it keeps it out of everything that Hive stores, records what it found, and raises an item that names the handle to rotate. So of the table below, the typed prompt, the call about to run and the result of the harness's own tool are held, refused and rewritten in a launched session alone.
+
 | Door | Example | What the sanitizer does |
 |---|---|---|
 | **text Hive puts together**: a brief, a handoff or a pack, memory, a knowledge-base hit, a message between agents, an answer from the inbox, the text of a ticket | a handoff that quotes a connection string | checks it before it is sent, and rewrites it. Nothing leaves unchecked |
@@ -52,6 +54,10 @@ Whether a hook may rewrite a tool result is a [capability](harness.md#capabiliti
 
 **The vault does the matching.** The sanitizer hands the text to the vault's matcher on the same node, and gets back positions and handle names. It never holds a value itself. The check runs on the node where the text is, and it does not need the home daemon. The matcher keeps keyed fingerprints of the values and no value, as the [vault](vault.md#the-net-under-it) page says.
 
+**One function masks every text**, whatever the door: `mask` in `crates/hive-rules/src/sanitizer/mask.rs`. It is built, and each door takes it into use with a change of its own. It asks what finds values, the matcher and the patterns, and holds no value.
+
+A value inside a string of JSON, of a program or of an address stands there with escapes, and its bytes are not the bytes of the value. So a text is read as it is, then with its escapes taken out, and again while what comes out still holds one: JSON inside a string of JSON, the `%20` that an address and an id of a harness write for a space, an address inside an address, the `'\''` and `'"'"'` with which a shell writes a quotation mark, and each inside the other. A clean text is not taken apart in any other way, and passes with the very bytes that came.
+
 A value too short to match safely is not guarded by value. A four-digit PIN would match half the numbers in a log. The vault says so when such a secret is stored, and delivers it by brokered connection only.
 
 ## What happens on a match
@@ -59,7 +65,11 @@ A value too short to match safely is not guarded by value. A four-digit PIN woul
 | Matched | Where the text can be rewritten | Where it cannot |
 |---|---|---|
 | a known value | it is **replaced by its handle**. The model reads `vault:client/reports-db`, which is what the text should have carried from the start | the prompt is held, or the call is refused |
-| a pattern | it is **masked**: `[masked: looks like a private key]` | the prompt is held, or the call is refused |
+| a pattern | it is **masked**: `[masked: looks like private-key]` | the prompt is held, or the call is refused |
+
+What takes the place of a value holds no character that JSON escapes, so a JSON text stays one: a value is replaced inside its string, the name of a member too, a number that holds one becomes a string, and every byte beside it stays as it came. Where the text of a handle would itself hold a value, `[masked]` stands there. What was written is searched again, so masking a text twice is masking it once. A text in which a value stays found is held. So is one that is not read to its end: one with escapes of escapes in more than 16 layers, and one whose layers, each different one counted once, hold more than 32 times its bytes together, or more than 2 MB where it is shorter than 64 KB. What is searched once more beside a value that was found counts among them. Source with escapes of two kinds is read to its end six strings of JSON deep. A few signs in a harmless text, as a chain of 17 escapes, can have the whole of it held. That errs to the safe side, and the door says to the person what it held. The time grows with the text: 8 MB of source three strings of JSON deep take about half a second. A text that is made to take long, with values by the thousand between chains of escapes, takes up to about two seconds for each MB of it, and is held where that is not enough. So a door that somebody waits at takes no text that is longer than its bound.
+
+Everything that was found gives way to its last byte. Where a known value stands inside what a pattern found, as the user of a connection string does, it is replaced by its handle, and the rest of what the pattern found is masked under the name of the pattern. Two names of members of one object that hold the same value become the same name, of which a reader of JSON may keep one. A value in base64 takes up to three characters beside it where they can belong to it, a line end among them: two such values on lines that follow one another can become one place.
 
 Every match is an [event](event.md): the door, the action, the handle or the name of the pattern, the agent and the run. A pattern is named with the project that added it, or none for one of the installation's own, the ones that ship with Hive among them, since a project's patterns are in force together with its ancestors' and a pattern's name is unique only within the project that adds it. At the door of a tool call or of a result, it names the call by the harness's id and the tool. It never holds the value.
 
@@ -82,6 +92,9 @@ A held prompt is not lost. The person is told which part matched, by position an
 
 - It does not read the traffic between a harness and its provider. That would take the [model gateway](interceptor.md), which stays off by default.
 - It does not judge meaning. "The password is the name of my dog" passes.
+- It does not find a part of a value: one that a line break, a harness that shortens a result, or two messages cut in two.
+- It does not find a value in a form that it does not know: compressed, encrypted or hashed, in UTF-16, in base32, or in base64 that has line breaks in it, is made of base64, or is made of a text that writes the value with an escape, as a signed token is of JSON with a quotation mark in a string.
+- It does not find a value whose signs are written in a way that it does not read: in an address that writes a space as `+` and another sign otherwise than usual, as `~` as `%7E`, or that leaves a percent sign of the value as it is before two digits; with a quotation mark that is doubled, as SQL and CSV write one, or written as an entity of HTML, as `&#39;`; with an escape that JSON does not have, as `\e`, `\033` or `\u{7}`; with escapes in one part of it and a bare backslash in another, or right before it, as in `C:\token\"`. Nor does it find one with escapes of two kinds that have to be taken out in one order in one part of it and in the other order in another, which no program writes.
 - It does not see what a person types into an [open terminal](../later.md#remote-control) on a node.
 - It does not clean a transcript the harness has already written. Hive's copy is checked. The harness's own file belongs to the harness.
 - It does not check what the person reads of a [conversation](session.md#the-conversation-read-live). Each value of the vault stands there as its handle. A secret that no handle covers is shown, as the harness shows it.
