@@ -2371,11 +2371,7 @@ mod tests {
                     4,
                     false,
                     Some(hive_core::actor::Actor::Person { person }),
-                    hive_core::event::needs::Answered {
-                        item: item.id,
-                        choice: None,
-                        text: Some(body('c')),
-                    },
+                    hive_core::event::needs::Answered::new(item.id, None, Some(body('c'))),
                 ),
                 SessionState::Running,
                 None,
