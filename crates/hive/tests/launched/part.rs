@@ -65,8 +65,8 @@ use hive_core::plan::DefinitionVersion;
 use hive_core::spine::{EndCause, RunOutcome, Shape, Trigger, TurnEndCause};
 use hive_core::time::Timestamp;
 use hive_store::contract::{
-    Appended, Claim, Entry, MemoryStore, Reader, Scope, Store as _, StoreError, StoreId, Writer,
-    catch_up,
+    Appended, Claim, Counts, Difference, Entry, MemoryStore, Page, Position, ReadError, Reader,
+    Scope, Store as _, StoreError, StoreId, Stored, Writer, catch_up,
 };
 use hive_store::ingest::Ingest;
 use hive_testkit::fake::claude::HARNESS;
@@ -96,6 +96,8 @@ struct Memory(Mutex<Stores>);
 
 /// The two stores of [`Memory`].
 struct Stores {
+    /// Whether the log does not read.
+    unread: Arc<AtomicBool>,
     /// Every event that the jobs wrote.
     written: MemoryStore,
     /// The events that the writer committed, which the log reads.
@@ -146,6 +148,7 @@ impl Memory {
             )))
         };
         Arc::new(Self(Mutex::new(Stores {
+            unread: Arc::default(),
             written: store(9),
             committed: store(10),
         })))
@@ -199,16 +202,54 @@ impl Write for Memory {
 /// The log of the part: a reader of what the writer of the test committed.
 struct MemoryLog(Arc<Memory>);
 
+/// A reader of the log, which reads no events of a scope while the log is `unread`.
+struct Halting {
+    reader: Box<dyn Reader>,
+    unread: Arc<AtomicBool>,
+}
+
+impl Reader for Halting {
+    fn store(&self) -> StoreId {
+        self.reader.store()
+    }
+
+    fn read(
+        &self,
+        scope: &Scope,
+        after: Option<&Position>,
+        limit: NonZeroUsize,
+    ) -> Result<Page, ReadError> {
+        if self.unread.load(Ordering::SeqCst) {
+            let error = StoreError::new("the log of the test does not read");
+            return Err(ReadError::Store(error));
+        }
+        self.reader.read(scope, after, limit)
+    }
+
+    fn get(&self, id: uuid::Uuid) -> Result<Option<Stored>, StoreError> {
+        self.reader.get(id)
+    }
+
+    fn counts(&self) -> Result<Counts, StoreError> {
+        self.reader.counts()
+    }
+
+    fn difference(&self, id: uuid::Uuid) -> Result<Option<Difference>, StoreError> {
+        self.reader.difference(id)
+    }
+
+    fn run_named(&self, project: ProjectId, name: &RunName) -> Result<Option<RunId>, StoreError> {
+        self.reader.run_named(project, name)
+    }
+}
+
 impl Log for MemoryLog {
     fn reader(&self) -> io::Result<Box<dyn Reader>> {
-        Ok(Box::new(
-            self.0
-                .0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .committed
-                .reader(),
-        ))
+        let stores = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(Box::new(Halting {
+            reader: Box::new(stores.committed.reader()),
+            unread: Arc::clone(&stores.unread),
+        }))
     }
 
     fn watch(&self) -> Watch {
@@ -6394,7 +6435,8 @@ fn a_request_of_a_session_that_ended_is_not_raised() {
 }
 
 /// A part that starts again and whose keeper gives the stream on no further than to a request says of that one
-/// that nobody was asked, and that whether it waits is not known.
+/// that whether it waits is not known. It does not say that nobody was asked, since the part before it may
+/// have asked the person.
 #[test]
 fn a_request_whose_stream_is_not_read_to_where_it_stood_is_said_in_the_daemons_log() {
     let home = Home::new("launched-part-rest").expect("a folder");
@@ -6443,9 +6485,61 @@ fn a_request_whose_stream_is_not_read_to_where_it_stood_is_said_in_the_daemons_l
                 .contains("its call call-1, and whether it still waits is not known")
         },
     );
-    assert!(!daemon.diagnosed().contains("call-2, and whether"));
+    let said = daemon.diagnosed();
+    assert!(!said.contains("call-2, and whether"), "{said}");
+    assert!(!said.contains("nobody was asked"), "{said}");
     assert_eq!(taken.requested(session), Vec::<String>::new());
     std::fs::write(folder.join(REACH), own).expect("the keeper answers again");
+}
+
+/// A request that closes before the person is asked, while the log does not read: the daemon's log says so,
+/// and that whether anybody was asked is not known.
+#[test]
+fn a_request_that_closes_while_the_log_does_not_read_is_said_as_not_known() {
+    let home = Home::new("launched-part-unread-log").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let steps = vec![
+        Step::Start { resumed_from: None },
+        Step::Await(Awaited::FollowUp),
+        asks("call-1", "Bash"),
+        Step::Stop,
+        Step::Await(Awaited::FollowUp),
+        Step::End { exit: 0 },
+    ];
+    let mut daemon = Daemon::new(home.folder()).with_kit(&kit, steps);
+    let clock = Arc::new(SimulatedClock::new(at()));
+    daemon.clock = Arc::clone(&clock) as Arc<dyn Clock>;
+    let taken = Arc::new(Taken::default());
+    let launched = part_observing(
+        HeldLater::default(),
+        every_seam(home.folder()),
+        Arc::clone(&taken) as Arc<dyn Intake>,
+        helper(&kit, AGAIN_MOST),
+        &[Capability::AnswerPermission],
+    );
+    let (daemon, _launched, session, folder, taken) = asking_of(&home, daemon, launched, taken);
+    daemon.within("the turn of the session ends", || {
+        std::fs::read_to_string(folder.join(STREAM))
+            .is_ok_and(|stream| stream.contains(r#""type":"result""#))
+    });
+    {
+        let stores = daemon.memory.0.lock();
+        let stores = stores.unwrap_or_else(PoisonError::into_inner);
+        stores.unread.store(true, Ordering::SeqCst);
+    }
+    daemon.within(
+        "the daemon's log says so: look at say_unasked in crates/hive/src/daemon/launched/part.rs",
+        || {
+            clock.advance(hive_core::time::Duration::from_millis(1_000).expect("a duration"));
+            daemon.diagnosed().contains(
+                "closed requests of a permission, and whether anybody was asked is not known",
+            )
+        },
+    );
+    let said = daemon.diagnosed();
+    assert!(!said.contains("nobody was asked"), "{said}");
+    assert_eq!(taken.requested(session), Vec::<String>::new());
 }
 
 /// A launched session asks for permissions of calls that the daemon does not hold, and its turn ends before

@@ -3151,16 +3151,22 @@ struct HookAskedFirst;
 
 impl Observing for HookAskedFirst {
     fn with(&self, observe: &mut dyn FnMut(&Cx<'_>)) {
-        let at = Timestamp::from_unix_millis(1_790_000_000_000).unwrap();
-        let clock = SimulatedClock::new(at);
-        let entropy = SeededEntropy::new(7);
-        observe(&Cx::new(
-            NodeId::new(at, [7; RANDOM_BYTES]),
-            &clock,
-            &entropy,
-            &HookAsked,
-        ));
+        hook_asked_after(0, observe);
     }
+}
+
+/// The context of [`HookAskedFirst`], `millis` milliseconds later.
+fn hook_asked_after(millis: u64, observe: &mut dyn FnMut(&Cx<'_>)) {
+    let at = Timestamp::from_unix_millis(1_790_000_000_000).unwrap();
+    let clock = SimulatedClock::new(at);
+    clock.advance(hive_core::time::Duration::from_millis(millis).unwrap());
+    let entropy = SeededEntropy::new(7);
+    observe(&Cx::new(
+        NodeId::new(at, [7; RANDOM_BYTES]),
+        &clock,
+        &entropy,
+        &HookAsked,
+    ));
 }
 
 /// A sink that answers yes to each request of a permission as soon as it takes it, through the
@@ -3274,6 +3280,8 @@ fn the_stream_opens_its_keyed_request_though_the_hook_asked_first_and_its_answer
 #[derive(Default)]
 struct HeldLater {
     holds: AtomicBool,
+    /// How many milliseconds passed by its clock.
+    passed: AtomicU64,
     /// How often a stream said that nobody is told of a request.
     unheard: AtomicU64,
     /// Whether it has no request looked at again.
@@ -3291,7 +3299,7 @@ impl Observing for HeldLater {
 
     fn with(&self, observe: &mut dyn FnMut(&Cx<'_>)) {
         if self.holds.load(Ordering::SeqCst) {
-            HookAskedFirst.with(observe);
+            hook_asked_after(self.passed.load(Ordering::SeqCst), observe);
         } else {
             Standing.with(observe);
         }
@@ -3859,13 +3867,14 @@ fn requests_that_name_no_call_wait_beside_each_other() {
 
 /// A request whose own id is no text takes no answer that Hive could give, so it is not told under its call,
 /// though Hive holds the call: it is raised as one that does not read. It keeps its event where the stream is
-/// read again, and another request has another.
+/// read again, also later, and another request has another.
 #[test]
 fn a_request_whose_id_is_no_text_is_raised_as_one_event_however_often_it_is_read() {
-    let raised = |request: u64| {
+    let raised = |request: u64, passed| {
         let scratch = Scratch::new("control-number");
         let daemon = Arc::new(HeldLater::default());
         daemon.holds.store(true, Ordering::SeqCst);
+        daemon.passed.store(passed, Ordering::SeqCst);
         let (control, spawn, sink) = read_in(&scratch, Arc::clone(&daemon) as Arc<dyn Observing>);
         let mut asks = can_use("req-1", "Bash", "toolu_1", &json!({}));
         asks["request_id"] = json!(request);
@@ -3877,11 +3886,11 @@ fn a_request_whose_id_is_no_text_is_raised_as_one_event_however_often_it_is_read
         kept.last().unwrap().events[0].id
     };
     assert_eq!(
-        raised(7),
-        raised(7),
-        "look at unread in crates/hive-claude/src/launch/stream/mod.rs"
+        raised(7, 0),
+        raised(7, 60_000),
+        "look at made_of in crates/hive-claude/src/launch/stream/mod.rs"
     );
-    assert_ne!(raised(7), raised(8));
+    assert_ne!(raised(7, 0), raised(8, 0));
 }
 
 /// Where the reading of the past is given up, the context hears of each request that it held back, and of

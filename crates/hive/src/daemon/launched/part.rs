@@ -1198,7 +1198,7 @@ impl Observing for Answering {
             return;
         };
         diagnostics.say(format!(
-            "launched: the session {} asked for the permission of its call {}, and whether it still waits is not known, since its stream was not read to where it stood; nobody was asked",
+            "launched: the session {} asked for the permission of its call {}, and whether it still waits is not known, since its stream was not read to where it stood",
             holding.kept.session,
             shown(&request.call)
         ));

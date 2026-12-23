@@ -51,6 +51,31 @@ impl Lines for Heard {
     }
 }
 
+/// What a spawn tells of a stream, in its order: each line, that nothing waits any more, and the end of
+/// the reading.
+struct InOrder(Mutex<Sender<String>>);
+
+impl InOrder {
+    fn tell(&self, what: String) {
+        let told = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = told.send(what);
+    }
+}
+
+impl Lines for InOrder {
+    fn line(&self, _: u64, line: &[u8]) {
+        self.tell(String::from_utf8_lossy(line).into_owned());
+    }
+
+    fn over(&self) {
+        self.tell("over".into());
+    }
+
+    fn left(&self) {
+        self.tell("left".into());
+    }
+}
+
 /// Where the test hears the lines that a spawn gives, each with its byte.
 type Hears = Receiver<(u64, Vec<u8>)>;
 
@@ -560,6 +585,76 @@ fn a_follow_that_the_keeper_closes_unanswered_asks_again_and_loses_no_line() {
         "the follow was asked again from another byte than the one after its last line"
     );
     let _ = keeper.join();
+}
+
+/// The keeper of a session is gone, before the spawn takes the session up or while it follows. The lines
+/// that are read from the stream's file then come after the word that nothing waits any more, and the reading
+/// says that it ended.
+#[test]
+fn the_lines_of_a_session_whose_keeper_is_gone_come_as_those_of_one_that_waits_for_nothing() {
+    for (follows, expected) in [
+        (
+            false,
+            vec!["over", "{\"count\":1}", "{\"count\":2}", "left"],
+        ),
+        (true, vec!["{\"count\":1}", "over", "{\"count\":2}", "left"]),
+    ] {
+        let home = Home::new("launched-spawn-over").expect("a folder");
+        let folder = home.folder().join("sessions").join("one");
+        std::fs::create_dir_all(&folder).expect("the session's folder");
+        std::fs::write(folder.join(STREAM), b"{\"count\":1}\n{\"count\":2}\n")
+            .expect("the stream is written");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+        let key = ProofKey::from_bytes([0x2d; 32]);
+        let reach = Reach {
+            port: listener.local_addr().expect("the port's address").port(),
+            token: "e5".repeat(32),
+            proof: key.clone(),
+            keeper: NO_PROCESS,
+            since: Timestamp::MIN,
+        };
+        std::fs::write(
+            folder.join(REACH),
+            serde_json::to_vec(&reach).expect("the reach as JSON"),
+        )
+        .expect("the reach is written");
+        // The keeper gives the first line to a spawn that follows, and its port closes before its connection.
+        let keeper = follows.then_some(listener).map(|listener| {
+            std::thread::spawn(move || {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                let _ = stream.set_read_timeout(Some(WAIT));
+                if ask_heard(&stream, &key).is_some() {
+                    let line = b"{\"count\":1}";
+                    let len = u64::try_from(line.len()).expect("a length");
+                    let _ = write_tell(&mut &stream, &Tell::Line { at: 0, len }, line);
+                }
+                drop(listener);
+            })
+        });
+        let process = folder.to_str().expect("a folder of UTF-8").to_owned();
+        let (sender, told) = mpsc::channel();
+        let attached = spawn().with_again_most(1_000).attach(
+            &process,
+            0,
+            Arc::new(InOrder(Mutex::new(sender))),
+        );
+        assert_eq!(attached.is_ok(), follows, "{attached:?}");
+        let mut order = Vec::new();
+        while order.last().is_none_or(|last| last != "left") {
+            order.push(told.recv_timeout(WAIT).unwrap_or_else(|_| {
+                panic!("no end of the reading is told after {order:?}: look at attach and follow in crates/hive/src/daemon/launched/spawn.rs")
+            }));
+        }
+        assert_eq!(
+            order, expected,
+            "look at attach and follow in crates/hive/src/daemon/launched/spawn.rs"
+        );
+        if let Some(keeper) = keeper {
+            let _ = keeper.join();
+        }
+    }
 }
 
 /// A sink of the daemon's log that hands each line to the test.
