@@ -8,7 +8,7 @@
 //!
 //! | Figures | Route |
 //! |---|---|
-//! | the zone and the node | `installation.get`, once, and again after a `reset` |
+//! | the zone, the node, and what the sanitizer cannot do | `installation.get`, with the lists |
 //! | the head | `nodes.list`, and `projects.list` asked whole, since the picker names every project |
 //! | needs you | `sessions.list?needs_you=true`, and `inbox.list` where it is served ([`inbox`]) |
 //! | the live runs | `runs.list?ended=false` |
@@ -116,10 +116,9 @@ pub enum Asked {
 /// What is stale, and so what the next load asks again.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Stale {
-    /// Everything, with the installation: at the start, after a `reset`, and after the narrowing
-    /// changed.
+    /// Everything: at the start, after a `reset`, and after the narrowing changed.
     pub all: bool,
-    /// The lists: nodes, projects, needs you, runs, accounts and today.
+    /// The installation and the lists: nodes, projects, needs you, runs, accounts and today.
     pub lists: bool,
     /// The trees of these runs.
     pub runs: BTreeSet<RunId>,
@@ -417,7 +416,8 @@ pub fn inbox(
 /// installation, the lists, the trees, the accounts and today, then the uses, so a test of the
 /// loader holds the targets in order.
 ///
-/// The lists are asked where they are stale. The trees asked are those of the stale runs that the
+/// The lists are asked where they are stale, and the installation with them, since it says what the
+/// sanitizer cannot do now. The trees asked are those of the stale runs that the
 /// page holds and of the live runs whose tree is not kept; where everything is stale, those of
 /// every live run and of every run that ended today whose tree was kept, as a run that the person
 /// opened. A tree of a run that left the page is dropped. The uses are kept where they are not
@@ -430,8 +430,8 @@ pub fn load(
 ) -> Result<Loaded, Asked> {
     let kept = before.filter(|_| !stale.all);
     let installation = match kept {
-        Some(kept) => kept.installation.clone(),
-        None => read!(api, Installation, "/v1/installation"),
+        Some(kept) if !stale.lists => kept.installation.clone(),
+        _ => read!(api, Installation, "/v1/installation"),
     };
     let zone = Zone::or_utc(&installation.zone);
     let lists = match kept {
@@ -701,11 +701,10 @@ mod tests {
         let again = load(&mut table, &ProjectSet::default(), &stale, Some(&first))
             .expect("the sample loads again");
         let mut want = first_routes("");
-        want.remove(0);
         want.retain(|target| !target.ends_with(&format!("{}/tree", id(931))));
         assert_eq!(
             table.asked, want,
-            "the lists and the tree of export, and nothing else"
+            "the installation, the lists and the tree of export, and nothing else"
         );
         assert_eq!(again.trees, first.trees, "the tree of ep-9 is kept");
 
@@ -745,6 +744,43 @@ mod tests {
                 .map(|(agent, uses)| (*agent, uses.item.tools.len())),
             Some((id_of(944), 2))
         );
+    }
+
+    /// The sanitizer closes and opens while the cockpit is open, and the page says it with the next load of
+    /// the lists. A load of a tree alone keeps what was said.
+    #[test]
+    fn what_the_sanitizer_cannot_do_is_asked_with_the_lists() {
+        let mut table = Table::new();
+        let said = |loaded: &Loaded| {
+            let closed = loaded.installation.sanitizer.as_ref()?.closed.as_ref()?;
+            Some(closed.why.clone())
+        };
+        let shuts = |table: &mut Table, state: serde_json::Value| {
+            let answer = table.answers.get_mut("/v1/installation");
+            answer.expect("the installation")["sanitizer"] = state;
+        };
+        let lists = Stale {
+            lists: true,
+            ..Stale::default()
+        };
+        let tree = Stale {
+            runs: [id_of(932)].into(),
+            ..Stale::default()
+        };
+        let again = |table: &mut Table, stale: &Stale, before: Option<&Loaded>| {
+            load(table, &ProjectSet::default(), stale, before).expect("the sample loads")
+        };
+        let open = again(&mut table, &Stale::all(), None);
+        assert_eq!(said(&open), None);
+        let why = "the key is out of reach";
+        let state =
+            serde_json::json!({"closed": {"since": "2030-01-04T09:48:00.000Z", "why": why}});
+        shuts(&mut table, state);
+        assert_eq!(said(&again(&mut table, &tree, Some(&open))), None);
+        let shut = again(&mut table, &lists, Some(&open));
+        assert_eq!(said(&shut).as_deref(), Some(why));
+        shuts(&mut table, serde_json::Value::Null);
+        assert_eq!(said(&again(&mut table, &lists, Some(&shut))), None);
     }
 
     #[test]

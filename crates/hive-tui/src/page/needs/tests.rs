@@ -370,6 +370,108 @@ fn a_row_of_an_item_has_its_card_and_the_cache_that_goes_cold() {
     );
 }
 
+/// A closed sanitizer is said in rows of their own above the items, which take no item from a panel that
+/// has the room, and which stand above the words that nothing needs the person.
+#[test]
+fn what_the_sanitizer_cannot_do_stands_above_the_items() {
+    let with = |items: Vec<Value>, state: Value| {
+        let mut table = table(items, false);
+        let answer = table.answers.get_mut("/v1/installation");
+        answer.expect("the installation")["sanitizer"] = state;
+        table
+    };
+    let why = "the store that keeps the key of the vault does not answer";
+    let closed = || json!({"closed": {"since": after(-12), "why": why}});
+    let said = "Sanitizer closed 12m, no body stored: make the vault answer (hive doctor).";
+    let place = |screen: &str, words: &str| {
+        let at = screen.lines().position(|line| line.contains(words));
+        at.unwrap_or_else(|| panic!("no {words}: {screen}"))
+    };
+
+    let open = drawn(
+        &page_of(with(vec![item(961, 1, json!({}))], Value::Null)),
+        None,
+        80,
+    );
+    assert!(!open.contains("sanitizer"), "{open}");
+    let page = page_of(with(vec![item(961, 1, json!({}))], closed()));
+    let shut = drawn(&page, None, 80);
+    let title = place(&shut, "NEEDS YOU (3)");
+    assert_eq!(place(&shut, said), title + 1, "{shut}");
+    let rest = format!("Why: {why}");
+    assert_eq!(place(&shut, &rest), title + 2, "{shut}");
+    assert_eq!(place(&shut, "RUNS ("), title + 6, "{shut}");
+    let panel = |screen: &str, from: usize| -> Vec<String> {
+        let lines = screen.lines().skip(from).take(3);
+        lines.map(str::to_owned).collect()
+    };
+    let first = place(&open, "NEEDS YOU (3)") + 1;
+    assert_eq!(panel(&shut, title + 3), panel(&open, first), "{shut}");
+    let wide = drawn(&page, None, 160);
+    assert_eq!(
+        place(&wide, why),
+        place(&wide, "Sanitizer closed"),
+        "{wide}"
+    );
+    assert_eq!(place(&wide, "RUNS ("), title + 5, "{wide}");
+
+    // Where more wait than the panel holds, the last row says how many are left out.
+    let many = (0..6).map(|n| item(961 + n, u32::from(n) + 1, json!({})));
+    let page = page_of(with(many.collect(), closed()));
+    let screen = drawn(&page, None, 80);
+    let title = place(&screen, "NEEDS YOU (8)");
+    let left = page.needs_you.len() - 2;
+    assert_eq!(place(&screen, said), title + 1, "{screen}");
+    assert_eq!(
+        place(&screen, &format!("+{left} more")),
+        title + 5,
+        "{screen}"
+    );
+
+    let mut none = with(Vec::new(), closed());
+    none.answers
+        .get_mut("/v1/sessions?needs_you=true")
+        .expect("the sessions that wait")["items"] = json!([]);
+    let screen = drawn(&page_of(none), None, 80);
+    let title = place(&screen, "NEEDS YOU (0)");
+    assert_eq!(place(&screen, said), title + 1, "{screen}");
+    assert_eq!(place(&screen, "Nothing needs you."), title + 3, "{screen}");
+
+    // A reason that two rows do not hold is cut at the end of the second.
+    let long = json!({"closed": {"since": after(-12), "why": "a long reason ".repeat(20)}});
+    let page = page_of(with(vec![item(961, 1, json!({}))], long));
+    let screen = drawn(&page, None, 80);
+    let title = place(&screen, "NEEDS YOU (3)");
+    let second = screen.lines().nth(title + 2).expect("the second row");
+    assert!(
+        second.contains("Why: a long") && second.contains('~'),
+        "{screen}"
+    );
+    assert_eq!(place(&screen, "RUNS ("), title + 6, "{screen}");
+
+    // After ten hours the first row holds one word less, and what the person does stands whole.
+    let hours = json!({"closed": {"since": after(-612), "why": why}});
+    let screen = drawn(&page_of(with(Vec::new(), hours)), None, 80);
+    let first = "Sanitizer closed 10h12m, no body stored: make the vault answer (hive";
+    let second = format!("doctor). Why: {why}");
+    assert_eq!(
+        place(&screen, &second),
+        place(&screen, first) + 1,
+        "{screen}"
+    );
+
+    // A state that this build does not show is no open sanitizer: one of a later revision, and the
+    // secrets to rotate.
+    let rotate = json!({"rotate": {"count": 1, "first": [{"handle": "vault:acme/reports-db"}]}});
+    for state in [json!({"later": {"n": 1}}), rotate] {
+        let screen = drawn(&page_of(with(Vec::new(), state)), None, 80);
+        assert!(
+            screen.contains("The daemon says something of the sanitizer"),
+            "{screen}"
+        );
+    }
+}
+
 /// An item of a kind that this build does not know stands in its place, and takes no other.
 #[test]
 fn an_item_that_does_not_read_is_one_row_that_says_so() {

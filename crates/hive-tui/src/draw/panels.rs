@@ -34,7 +34,11 @@ fn rows(count: usize) -> u16 {
 pub fn draw(buffer: &mut Buffer, shown: &Shown<'_>, depth: Depth) -> Drawn {
     let (width, height) = (buffer.area.width, buffer.area.height);
     let mut pen = Pen::new(buffer, depth);
-    let needs = shown.page.map_or(0, |page| page.needs_you.len());
+    // What the installation says of the sanitizer takes rows of its own above the items, or above the
+    // words that nothing needs the person.
+    let needs = shown.page.map_or(0, |page| {
+        page.needs_you.len().max(1) + of_sanitizer(page, width).len()
+    });
     // LIMITS stands in the left half, within its borders and a blank on each side.
     let limits_room = (width / 2).saturating_sub(3);
     let limits = shown
@@ -438,8 +442,23 @@ fn nothing(unread: bool) -> (&'static str, Ink) {
     }
 }
 
-/// NEEDS YOU: the items in the order of the API, as many as the panel holds, the selected one
-/// among them.
+/// What the installation says of the sanitizer, each text in one row, or in two where `width` does not hold
+/// it: the second holds the rest of the words, which its drawing cuts.
+fn of_sanitizer(page: &Page, width: u16) -> Vec<String> {
+    let mut rows: Vec<String> = Vec::new();
+    for said in &page.sanitizer {
+        let mut lines = layout::wrap(said, width.saturating_sub(4));
+        if lines.len() > 2 {
+            let rest = lines.split_off(1).join(" ");
+            lines.push(rest);
+        }
+        rows.extend(lines);
+    }
+    rows
+}
+
+/// NEEDS YOU: what the installation says of the sanitizer, where it is anything, then the items in the
+/// order of the API, as many as the panel holds, the selected one among them.
 fn needs_panel(pen: &mut Pen<'_>, area: Area, page: &Page, view: &View) {
     let width = area.width;
     let count = page.needs_you.len();
@@ -451,13 +470,18 @@ fn needs_panel(pen: &mut Pen<'_>, area: Area, page: &Page, view: &View) {
         width,
         Some(&format!("NEEDS YOU ({count}{more}){unread}")),
     );
-    let room = area.height - 1;
     for y in area.y + 1..area.y + area.height {
         pen.sides(y, &[0, width - 1]);
     }
+    let mut top = area.y + 1;
+    for said in of_sanitizer(page, width) {
+        pen.text(2, top, width - 4, &said, Ink::Alarm);
+        top += 1;
+    }
+    let room = area.y + area.height - top;
     if count == 0 {
         let (said, ink) = nothing(page.inbox_unread);
-        pen.text(2, area.y + 1, width - 4, said, ink);
+        pen.text(2, top, width - 4, said, ink);
         return;
     }
     let selected = page
@@ -479,7 +503,7 @@ fn needs_panel(pen: &mut Pen<'_>, area: Area, page: &Page, view: &View) {
         &page.cuts,
     );
     for (offset, (row, pieces)) in lines.into_iter().enumerate() {
-        let y = area.y + 1 + rows(offset);
+        let y = top + rows(offset);
         let chosen = view.selected == Some(Selected::NeedsYou(row.need));
         let mut all = vec![marker(chosen)];
         all.extend(pieces);
