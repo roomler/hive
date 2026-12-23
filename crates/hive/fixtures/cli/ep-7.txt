@@ -1926,7 +1926,8 @@ No decision of the router is recorded.
  today      $164.20   no tier 100%
             cache hit 95%  cold starts 0  $0.00
 -- hive inbox (0)
- 1  coordinator  media/ep-7  idle for you  10m
+ -  coordinator  media/ep-7  idle for you  10m
+    cannot be answered here
 -- hive runs (0)
  #  run   project   took  agents  cost     state
  1  ep-7  media    9h00m      14  $164.20  needs you

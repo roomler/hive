@@ -40,6 +40,7 @@ impl Fake {
         .with("/v1/nodes", page(json!([])))
         .with("/v1/projects", page(json!([])))
         .with("/v1/sessions", page(json!([])))
+        .with("/v1/inbox", page(json!([])))
         .with("/v1/runs", page(json!([])))
         .with("/v1/agents", page(json!([])))
         .with("/v1/accounts", page(json!([])))

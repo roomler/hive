@@ -977,7 +977,13 @@ decided 19m ago, at enforce: set at the launch
  today      $17.62   deep 53%   standard 45%   no tier 2%
             cache hit 94%  cold starts 0  $0.00
 -- hive inbox (0)
- 1  reviewer  shop-backend/export-214  waiting  <1m
+ 1  reviewer  shop-backend/export-214  question  <1m
+    | Which way shall the agent go?
+    1. | Option 1
+       then | The agent takes option 1.
+    2. | Option 2
+       then | The agent takes option 2.
+    1 blocked
 -- hive runs (0)
  #  run         project        took  agents  cost    state
  1  export-214  shop-backend  3h00m       5  $17.62  needs you
@@ -1170,7 +1176,13 @@ decided 49m ago, at enforce: set at the launch
  today      $18.39   deep 55%   standard 43%   no tier 2%
             cache hit 94%  cold starts 0  $0.00
 -- hive inbox (0)
- 1  reviewer  shop-backend/export-214  waiting  12m
+ 1  reviewer  shop-backend/export-214  question  12m
+    | Which way shall the agent go?
+    1. | Option 1
+       then | The agent takes option 1.
+    2. | Option 2
+       then | The agent takes option 2.
+    1 blocked
 -- hive runs (0)
  #  run         project        took  agents  cost    state
  1  export-214  shop-backend  3h12m       5  $18.39  needs you

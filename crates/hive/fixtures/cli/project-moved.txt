@@ -48,7 +48,8 @@ No decision of the router is recorded.
  today      $0.01   no tier 100%
             cache hit 0%  cold starts 0  $0.00
 -- hive inbox (0)
- 1  clerk  clients/billing/invoices  idle for you  6m
+ -  clerk  clients/billing/invoices  idle for you  6m
+    cannot be answered here
 -- hive runs (0)
  #  run       project          took  agents  cost   state
  1  banner    clients/website    5m       1  $0.00  running
@@ -142,7 +143,8 @@ No decision of the router is recorded.
  today      $0.01   no tier 100%
             cache hit 0%  cold starts 0  $0.00
 -- hive inbox (0)
- 1  clerk  internal/billing/invoices  idle for you  11m
+ -  clerk  internal/billing/invoices  idle for you  11m
+    cannot be answered here
 -- hive runs (0)
  #  run       project           took  agents  cost   state
  1  banner    clients/website    10m       1  $0.00  running
@@ -244,8 +246,10 @@ No decision of the router is recorded.
  today      $0.02   no tier 100%
             cache hit 0%  cold starts 0  $0.00
 -- hive inbox (0)
- 1  designer  clients/website/banner     idle for you   4m
- 2  clerk     internal/billing/invoices  idle for you  <1m
+ -  designer  clients/website/banner     idle for you   4m
+    cannot be answered here
+ -  clerk     internal/billing/invoices  idle for you  <1m
+    cannot be answered here
 -- hive runs (0)
  #  run       project           took  agents  cost   state
  1  banner    clients/website    24m       1  $0.01  needs you
