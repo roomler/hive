@@ -117,6 +117,7 @@ fn what_the_coordinator_names_gives_way_to_the_routed_tier_and_nothing_else_chan
                 of: WorkerType::Named("reviewer".to_owned()),
                 model: Some("opus".to_owned()),
                 effort: Some("max".to_owned()),
+                cloud: false,
                 script: false,
             }]
         );
@@ -145,6 +146,7 @@ fn a_call_that_runs_a_script_is_refused_or_advised_and_its_members_are_left() {
         of: WorkerType::Plain,
         model: None,
         effort: None,
+        cloud: false,
         script: true,
     };
     assert_eq!(asked, [script]);
@@ -282,6 +284,29 @@ fn a_fork_is_told_by_the_type_of_its_call() {
     ] {
         let (_, asked) = answer(None, &ask("Agent", input));
         assert_eq!(asked[0].of.is_fork(), fork, "{input}");
+    }
+}
+
+#[test]
+fn a_worker_runs_in_the_cloud_where_its_call_says_so() {
+    for (more, cloud) in [
+        ("", false),
+        (r#","isolation":"remote""#, true),
+        (r#","isolation":"worktree""#, false),
+        (r#","isolation":null"#, false),
+        (r#","isolation":["remote"]"#, false),
+        // Of two the harness reads the last.
+        (r#","isolation":"worktree","isolation":"remote""#, true),
+        (r#","isolation":"remote","isolation":"worktree""#, false),
+        // In the words of the prompt it says nothing.
+        (r#","note":"isolation: remote""#, false),
+    ] {
+        let input = format!(r#"{{"prompt":"x"{more}}}"#);
+        let (_, asked) = answer(None, &ask("Agent", &input));
+        assert_eq!(asked[0].cloud, cloud, "{more}");
+        // A script names nothing of a worker.
+        let (_, asked) = answer(None, &ask(SCRIPT, &input));
+        assert!(!asked[0].cloud, "{more}");
     }
 }
 

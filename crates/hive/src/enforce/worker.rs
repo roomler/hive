@@ -72,6 +72,13 @@
 //!   and nothing is held for them. A reached budget refuses the call at both levels, with the tier that a
 //!   worker of no type gets here. An account that the project may not use refuses it at `enforce` and is
 //!   said at `advise`, as for a worker. In every other case the call goes on as it is.
+//! - **A worker that runs in the cloud** is counted by no budget, since its requests stand in no
+//!   transcript of this machine. Where a budget holds the work, its call is refused at `enforce`,
+//!   whatever is left: a reached budget and the accounts of the project are said before that. At
+//!   `advise` the coordinator reads the same and the worker starts. Where no budget holds the work
+//!   nothing is said of it. Its tier is only advised at each level, since nobody can say that the call
+//!   sets the model and the effort there, and nothing is held for it, since no request would end that.
+//!   The log has no kind for the refusal.
 //! - **What is held for the worker** goes with the answer ([`Outcome::hold`]): the caller takes it in
 //!   the step that asked, in each budget that holds the work ([`Outcome::holding`]).
 //! - **Which worker a decision is of** is known once the call of the spawn has its result, which names
@@ -105,6 +112,13 @@ use super::{Becomes, WorkerType};
 
 /// The efforts that Claude Code takes where a call names a worker's effort.
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// Why no budget counts a worker that runs in the cloud.
+const CLOUDED: &str = "its call runs it in the cloud, where nobody can count what it spends";
+
+/// What the coordinator does in its place.
+const HERE: &str =
+    "The same call without the isolation remote asks for a worker here, which each budget counts.";
 
 /// The model and the effort that Hive wrote in the definition of a worker's type.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -146,6 +160,8 @@ pub struct Known<'a> {
     pub defined: Option<Defined<'a>>,
     /// The type of the worker, as its call names it.
     pub of: &'a WorkerType,
+    /// Whether the worker runs in the cloud ([`super::Spawn::cloud`]).
+    pub cloud: bool,
     /// Whether the call runs a script that starts workers ([`super::SCRIPT`]).
     pub script: bool,
     /// The model that the worker starts on where the call stays as it is: the one that the call
@@ -234,14 +250,16 @@ pub fn outcome(known: &Known<'_>) -> Option<Outcome> {
         of_tier: None,
     };
     let Some(router) = known.router else {
-        let held = asked.held(parent, None);
+        let held = asked.held(parent, None).or_else(|| asked.uncounted());
         return held.or_else(|| (!known.script).then(|| asked.no_routes()));
     };
     // A worker takes its parent's account and node, so the state holds neither.
     let state = State::new(known.at, known.harnesses, &[], &[]);
     let placed = place(router, known.request, &state, known.work, known.limits);
-    if known.script {
-        return asked.held(parent, tier_given(known.request, &placed));
+    let uncounted = asked.uncounted();
+    if known.script || uncounted.is_some() {
+        let held = asked.held(parent, tier_given(known.request, &placed));
+        return held.or(uncounted);
     }
     // With no budget the router says the model of the tier that the rules give.
     let of_rules = router.route(known.request, &state).ok();
@@ -346,6 +364,23 @@ impl Asks<'_> {
         }
     }
 
+    /// The refusal of a worker that runs in the cloud, where a budget holds the work, or `None` where
+    /// none does, for a worker that runs here, and at `advise`.
+    fn uncounted(&self) -> Option<Outcome> {
+        let standing = self.in_the_cloud()?;
+        let text = format!(
+            "Hive starts no worker here: {CLOUDED}, and {} holds this work. {HERE}",
+            of(standing)
+        );
+        (self.known.level == Level::Enforce).then(|| self.stops(text, None))
+    }
+
+    /// The budget that holds the work of a worker that runs in the cloud, of several the one nearest to it:
+    /// that of its run, else of its project, else of its account.
+    fn in_the_cloud(&self) -> Option<&Standing> {
+        self.holding.standing.first().filter(|_| self.known.cloud)
+    }
+
     /// What of the limits nobody could ask for this worker, which starts all the same, in whole
     /// sentences, or `None` where each was asked.
     fn unasked(&self) -> Option<String> {
@@ -418,7 +453,7 @@ impl Asks<'_> {
         let over = over(&self.holding.standing, price).filter(|_| known.level == Level::Enforce);
         let outcome = match over {
             None => {
-                let hold = Money::from_micros(price).ok();
+                let hold = Money::from_micros(price).ok().filter(|_| !known.cloud);
                 self.becomes(Becomes::Advised(text), record, hold)
             }
             Some(bound) => match bound.cure {
@@ -439,9 +474,17 @@ impl Asks<'_> {
             }
             _ => outcome,
         };
-        if let (Becomes::Advised(text), Some(unasked)) = (&mut outcome.becomes, self.unasked()) {
-            text.push(' ');
-            text.push_str(&unasked);
+        if let Becomes::Advised(text) = &mut outcome.becomes {
+            let clouded = self.in_the_cloud().map(|standing| {
+                format!(
+                    "But {CLOUDED}, and {} holds this work. {HERE}",
+                    of(standing)
+                )
+            });
+            for more in [clouded, self.unasked()].into_iter().flatten() {
+                text.push(' ');
+                text.push_str(&more);
+            }
         }
         outcome
     }
@@ -519,6 +562,11 @@ impl Asks<'_> {
             effort: chosen.effort.as_ref(),
         };
         let why = |no: &str| format!(" {no}, so the worker starts as it was asked for.");
+        if self.known.cloud {
+            return Err(why(
+                "Nobody can say that the call sets this tier for a worker in the cloud",
+            ));
+        }
         // An effort that the harness does not know sets none, in a definition as little as in a call. A
         // definition may also say it as a whole number, which no call can name: that is advised on as
         // well, on purpose, since the tiers and what the harness declares know an effort by its name.

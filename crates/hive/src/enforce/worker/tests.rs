@@ -106,6 +106,7 @@ struct Desk {
     defined: Option<(&'static str, Option<&'static str>)>,
     /// The type of the worker.
     of: WorkerType,
+    cloud: bool,
     script: bool,
     pinned: bool,
     budget: Option<Budget>,
@@ -208,6 +209,7 @@ impl Desk {
             failed: None,
             defined: None,
             of: WorkerType::Plain,
+            cloud: false,
             script: false,
             pinned: false,
             budget: None,
@@ -393,6 +395,7 @@ impl Desk {
                 effort: effort.as_ref(),
             }),
             of: &self.of,
+            cloud: self.cloud,
             script: self.script,
             asked: asked.as_ref(),
             price_by: &price_by,
@@ -1937,6 +1940,115 @@ fn a_refusal_for_a_missing_price_says_whose_price_it_is_and_what_lets_a_worker_t
         words(&half).ends_with(" No model that its call can name fits either: the budget of the project's day leaves too little for it, $99.50 of $100.00 spent. The person changes the budget, or the work waits for the next day. The budget stands in acme/.hive/project.toml."),
         "{half:?}"
     );
+}
+
+/// Its requests stand in no transcript of this machine, so a budget would never stop it.
+#[test]
+fn a_worker_in_the_cloud_is_refused_where_a_budget_holds_it_and_is_never_given_a_tier() {
+    let both = |desk: Desk| {
+        let mut cloud = Desk {
+            cloud: true,
+            ..desk
+        };
+        let of_cloud = cloud.some();
+        cloud.cloud = false;
+        (of_cloud, cloud.some())
+    };
+    let run = || Place::Run(runs()[0]);
+    let so = "its call runs it in the cloud, where nobody can count what it spends, and the budget of the run holds this work. The same call without the isolation remote asks for a worker here, which each budget counts.";
+    // The budget has nearly everything left, and the model of the call would fit.
+    let with = |level: Level| {
+        let mut desk = Desk::new(level).budget(run(), 1);
+        desk.asked = Some("haiku");
+        desk
+    };
+    let (got, _) = both(with(Level::Enforce));
+    assert_eq!(
+        got.becomes,
+        Becomes::Refused(format!("Hive starts no worker here: {so}"))
+    );
+    assert_eq!((&got.record, got.hold, &got.unasked), (&None, None, &None));
+    // Of several budgets it names the one nearest to the work, in whichever order they are given: the one
+    // of its run before the one of the day of its project.
+    let of_day = Budget {
+        place: Place::Project(project()),
+        cap: micros(50_000_000),
+    };
+    for turned in [false, true] {
+        let mut several = with(Level::Enforce);
+        several.beside = Some(of_day);
+        if turned {
+            (several.budget, several.beside) = (several.beside, several.budget);
+        }
+        let (got, _) = both(several);
+        assert!(words(&got).ends_with(so), "turned {turned}: {got:?}");
+    }
+    let (got, here) = both(with(Level::Advise));
+    assert_eq!(words(&got), format!("{} But {so}", words(&here)));
+    assert_eq!(got.record, here.record, "what is advised is decided");
+    assert_eq!(
+        (got.hold, here.hold),
+        (None, dollars(1)),
+        "no request ends it"
+    );
+    // Where no budget holds the work nothing is said of it, and at enforce the tier is not applied.
+    let free = |level: Level| {
+        let mut desk = Desk::new(level);
+        desk.asked = Some("haiku");
+        desk
+    };
+    let (got, here) = both(free(Level::Advise));
+    assert_eq!((&got.becomes, &got.record), (&here.becomes, &here.record));
+    let (got, here) = both(free(Level::Enforce));
+    assert_eq!(here.becomes, dial("opus", Some("high")));
+    assert!(words(&got).ends_with(" Nobody can say that the call sets this tier for a worker in the cloud, so the worker starts as it was asked for."), "{got:?}");
+    assert_eq!(decided(&got).level, Level::Advise);
+    let mut defined = free(Level::Enforce);
+    defined.defined = Some(("claude-opus-5-5", Some("high")));
+    let (got, here) = both(defined);
+    assert_eq!(here.becomes, Becomes::Defined);
+    assert_eq!(decided(&got).level, Level::Advise);
+}
+
+#[test]
+fn what_refuses_a_worker_here_is_said_before_the_cloud_and_what_only_waits_is_not() {
+    let both = |change: &dyn Fn(&mut Desk), spent: u64| {
+        let mut desk = Desk::new(Level::Enforce).budget(Place::Project(project()), spent);
+        desk.asked = Some("haiku");
+        change(&mut desk);
+        let here = desk.some();
+        desk.cloud = true;
+        (desk.some(), here)
+    };
+    let clouded = |got: &Outcome| {
+        let text = words(got);
+        text.contains(" runs it in the cloud,") && got.record.is_none() && got.since.is_none()
+    };
+    // A reached budget, and a list that rules the account of the session out.
+    let (got, here) = both(&|_| {}, 100);
+    assert_eq!(got, here);
+    assert!(refused(&got).reached.is_some());
+    let not_allowed = |desk: &mut Desk| {
+        desk.known = true;
+        desk.allowed = Some("client");
+    };
+    let (got, here) = both(&not_allowed, 1);
+    assert_eq!(got, here);
+    assert!(words(&got).contains("does not allow"), "{got:?}");
+    // What is left is too little for the tier, or is held for other work: here that may change.
+    let (got, here) = both(&|desk| desk.pinned = true, 95);
+    assert!(clouded(&got), "{got:?}");
+    assert!(words(&here).contains("leaves too little"), "{here:?}");
+    let (got, here) = both(&|desk| desk.held = micros(99_000_000), 1);
+    assert!(clouded(&got), "{got:?}");
+    assert!(here.since.is_some(), "{here:?}");
+    // Neither a harness without the tier nor routes that do not read are a way past it.
+    let ways: [&dyn Fn(&mut Desk); 2] = [&|desk| desk.dial = false, &|desk| desk.routes = false];
+    for way in ways {
+        let (got, here) = both(way, 1);
+        assert!(clouded(&got), "{got:?}");
+        assert!(matches!(here.becomes, Becomes::Advised(_)), "{here:?}");
+    }
 }
 
 #[test]
