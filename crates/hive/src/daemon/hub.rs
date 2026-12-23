@@ -156,7 +156,8 @@
 //! it stood alone, a known limit.
 //!
 //! A reading that an adapter skipped, with why, is said on the daemon's standard error, one line
-//! for each, and nothing of the input with it but the name of a point. The hub hands its lines to
+//! for each, and nothing of the input with it: a point is named where it is one that the harness is
+//! known to have, in the daemon's own word (`skips.rs`). The hub hands its lines to
 //! the writer of diagnostics (`diagnostics.rs`) and writes none itself, so that no request waits
 //! on a standard error that nobody reads. An input of a point that the adapter does not read is
 //! said once for each harness and point, for the life of the daemon, since such a point may come
@@ -183,7 +184,7 @@
 //! that a store that keeps refusing is not asked again on every turn.
 
 use core::num::NonZeroU64;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -214,7 +215,7 @@ use hive_claude::sessions::Record;
 use hive_core::clock::{Clock, Entropy, draw};
 use hive_core::cost::{PriceTable, PriceTableFields};
 use hive_core::event::{Data, Event, EventFields, EventId, Source};
-use hive_core::id::{ExternalId, NodeId, ProjectId, ReportedName, SessionId, TurnId, WorkspaceId};
+use hive_core::id::{ExternalId, NodeId, ProjectId, SessionId, TurnId, WorkspaceId};
 use hive_core::name::HarnessName;
 use hive_core::spine::{EndCause, Project, ProjectFields};
 use hive_core::time::{Duration, Timestamp};
@@ -268,6 +269,7 @@ use super::ruled::{self, Answers, ByTheShim, Launches, NotReached, Ruled, Since,
 use super::served::{
     Command, Decided, Flight, Found, Handing, Ledger, On, PartJob, Reply, Sent, Serving, Viewing,
 };
+use super::skips;
 use super::spool::Note;
 use super::stamp::{SEED_BYTES, STAMP, Sources, Stamp, StampClock, StampEntropy};
 use super::starting::Starting;
@@ -308,10 +310,6 @@ pub const LEAST_WAIT: core::time::Duration = core::time::Duration::from_millis(2
 
 /// The most bytes of the input of a hook that the daemon reads.
 pub const HOOK_MOST: usize = 8 * 1024 * 1024;
-
-/// The most points that the hub says once, each with its harness. Past it the oldest gives way,
-/// and is said again when it comes again (the note of B07 on #14).
-pub const SAID_MOST: usize = 1024;
 
 /// The name of the project that the home keeps for a folder that no project declares.
 pub const UNFILED: &str = "unfiled";
@@ -371,11 +369,11 @@ pub struct Hub<S: Store> {
     entropy: Arc<dyn Entropy>,
     /// Where each reading that an adapter skipped is said: the writer of diagnostics.
     diagnostics: Diagnostics,
-    /// The points that an adapter does not read that the hub said, each with its harness.
-    said: Said,
-    /// The events of telemetry that an adapter does not read that the hub said, each with its
-    /// harness.
-    said_of_telemetry: Said,
+    /// The points that an adapter does not read that the hub said, each with its harness, those
+    /// that are not known as one (`skips.rs`).
+    said: BTreeSet<(String, Option<&'static str>)>,
+    /// The events of telemetry that an adapter does not read that the hub said, in the same way.
+    said_of_telemetry: BTreeSet<(String, Option<&'static str>)>,
     /// The lines of telemetry that the hub says once for its life, which it said (`Told`).
     said_once: BTreeSet<String>,
     /// The credential that the paths of the daemon's own take.
@@ -1557,31 +1555,6 @@ impl std::fmt::Debug for Telemetering {
     }
 }
 
-/// The points said once, at most [`SAID_MOST`], the oldest giving way.
-#[derive(Default)]
-struct Said {
-    points: BTreeSet<(String, ReportedName)>,
-    order: VecDeque<(String, ReportedName)>,
-}
-
-impl Said {
-    /// Whether the point of a harness is said now: the first time it comes, and again after it
-    /// gave way.
-    fn first(&mut self, point: (String, ReportedName)) -> bool {
-        if self.points.contains(&point) {
-            return false;
-        }
-        if self.order.len() >= SAID_MOST
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.points.remove(&oldest);
-        }
-        self.points.insert(point.clone());
-        self.order.push_back(point);
-        true
-    }
-}
-
 /// What the hub is made of.
 pub struct Parts<S: Store> {
     /// The store.
@@ -1666,8 +1639,8 @@ where
             clock: parts.clock,
             entropy: parts.entropy,
             diagnostics: parts.diagnostics,
-            said: Said::default(),
-            said_of_telemetry: Said::default(),
+            said: BTreeSet::new(),
+            said_of_telemetry: BTreeSet::new(),
             said_once: BTreeSet::new(),
             own,
             world,
@@ -4562,9 +4535,11 @@ where
                 let read = *read;
                 for skipped in &read.skipped {
                     // A point that the adapter does not read is said once (the module doc).
-                    if let Skipped::PointNotRead { point } = skipped
-                        && !self.said.first((harness.clone(), point.clone()))
-                    {
+                    if let Skipped::PointNotRead { point } = skipped {
+                        let point = skips::known(&skips::POINTS, point.as_str());
+                        if self.said.insert((harness.clone(), point)) {
+                            self.diagnostics.say(skips::point_line(&harness, point));
+                        }
                         continue;
                     }
                     self.diagnostics.say(skip_line(&harness, skipped));
@@ -4624,11 +4599,11 @@ where
                 for skipped in &told.skipped {
                     // An event that the adapter does not read is said once (the module doc of
                     // `telemetry.rs`).
-                    if let Skipped::PointNotRead { point } = skipped
-                        && !self
-                            .said_of_telemetry
-                            .first((harness.clone(), point.clone()))
-                    {
+                    if let Skipped::PointNotRead { point } = skipped {
+                        let event = skips::known(&skips::EVENTS, point.as_str());
+                        if self.said_of_telemetry.insert((harness.clone(), event)) {
+                            self.diagnostics.say(skips::event_line(&harness, event));
+                        }
                         continue;
                     }
                     self.diagnostics
@@ -5227,18 +5202,15 @@ fn stop(method: &str, query: &str) -> Served {
 }
 
 /// The line that the daemon says for a reading that the adapter of `harness` skipped: what it was
-/// and why, in the adapter's words, and no text of the input but the name of a point.
+/// and why, in the adapter's words, and no text of the input. A point that the adapter does not read
+/// is said by [`skips::point_line`].
 fn skip_line(harness: &str, skipped: &Skipped) -> String {
     let why = match skipped {
-        Skipped::PointNotRead { point } => {
-            return format!(
-                "hive daemon: a hook of {harness} was skipped: the adapter does not read the point {point}, and later hooks at it are skipped without a word"
-            );
-        }
         Skipped::BadId { what } => format!("{what} is no external id"),
         Skipped::Unreadable { what } => format!("{what} is not read"),
         Skipped::NoId { what } => format!("no id could be made for {what}"),
-        other => format!("{other:?}"),
+        // Any other is said with none of its words, which may be of the input.
+        _ => "a reading for which this build has no words".to_owned(),
     };
     format!("hive daemon: a hook of {harness} was skipped in part: {why}")
 }
@@ -5882,6 +5854,7 @@ mod tests {
     use hive_core::time::{Duration, Timestamp};
     use hive_store::contract::{Entry, MemoryStore, Reader, Scope, Store, StoreId};
     use hive_store::ingest::{Home, Ingest};
+    use hive_testkit::canary::Canary;
     use hive_testkit::mock_api::golden::GoldenLog;
 
     use super::testing::ReadsFail;
@@ -7265,6 +7238,33 @@ mod tests {
 
     /// What the hub says of a start that names no folder.
     const NO_FOLDER_LINE: &str = "hive daemon: a hook of claude-code was skipped in part: a start of a session that names no folder is not read";
+
+    /// A word that the harness is not known to have is repeated by no line: the hub says once that
+    /// such a point came, whatever the words, and a value that stands in its place is in no line.
+    #[test]
+    fn a_point_that_is_not_known_is_said_once_and_never_named() {
+        let clock = Arc::new(SimulatedClock::new(start()));
+        let (mut hub, bearer) = hub(&clock);
+        let said = hub.own_queue();
+        let canary = Canary::new(14, 2);
+        let hooks: Vec<String> = canary
+            .values()
+            .iter()
+            .map(|value| {
+                let point = String::from_utf8(value.clone()).expect("a canary value is text");
+                format!(r#"{{"hook_event_name":"{point}","session_id":"coordinator"}}"#)
+            })
+            .collect();
+        post(&mut hub, &bearer, &clock, &hooks);
+        let said = said.taken();
+        assert_eq!(
+            said.lines().collect::<Vec<_>>(),
+            [
+                "hive daemon: a hook of claude-code was skipped: the adapter does not read its point, which is none that Hive knows, and later hooks at such points are skipped without a word",
+            ]
+        );
+        assert!(canary.search("the log", said.as_bytes()).is_empty());
+    }
 
     /// The input of a start of the session `id` that names no folder.
     fn no_folder(id: &str) -> String {
