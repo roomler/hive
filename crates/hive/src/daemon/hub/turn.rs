@@ -33,7 +33,7 @@
 
 use core::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use hive_store::contract::Store;
 use hive_store::log::follow::Followers;
@@ -116,6 +116,21 @@ impl Apart {
             projections: Arc::clone(projections),
             turn: Arc::clone(turn),
         }
+    }
+
+    /// The projections under their lock, where the turn at them and their lock are free.
+    pub(super) fn try_lock(&self) -> Option<Held<'_>> {
+        let apart = self.turn.apart.load(Ordering::SeqCst);
+        let turn = if apart { Some(self.turn.free()?) } else { None };
+        let projections = match self.projections.try_lock() {
+            Ok(projections) => projections,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        Some(Held {
+            projections,
+            _turn: turn,
+        })
     }
 
     /// The projections under their lock, once the turn at them is free.

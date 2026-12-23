@@ -23,18 +23,18 @@ use hive_core::event::Event;
 use hive_core::event::{ReadEvent, Source};
 use hive_core::id::{NodeId, PersonId, ProjectId, RunId, SessionId};
 use hive_core::placement::DialSetting;
-use hive_core::time::Timestamp;
+use hive_core::time::{Duration, Timestamp};
 use hive_orch::inbox::record::Inbox;
 use hive_orch::jobs::settings::FILE;
 use hive_router::shadow::ledger::Ledger as ShadowLedger;
 use hive_store::contract::position::{Position, StoreId};
 use hive_store::contract::{
-    Projection, Reader as _, Reads, Scope, Store as _, StoreError, Stored, Writer as _,
+    MemoryStore, Projection, Reader as _, Reads, Scope, Store as _, StoreError, Stored, Writer as _,
 };
 use hive_store::ingest::{Home, Ingest};
 use hive_store::log::fold::{
-    Folded, FoldedAt, FoldedRead, FoldedWrite, Group, Key, Mark, MemoryFolds, Narrow, Order,
-    Parted, Place, Row,
+    Folded, FoldedAt, FoldedRead, FoldedWrite, Folding, Group, Key, Mark, MemoryFolds, Narrow,
+    Order, Parted, Place, Row,
 };
 use hive_store::log::follow::Followers;
 use hive_store::log::writer::Log;
@@ -4447,6 +4447,94 @@ fn the_writer_s_view_takes_the_projections_again_where_it_lost_its_place() {
             "{case}: the writer's view holds what the projections hold, and no group that folded"
         );
     }
+}
+
+/// An event of a folded group comes again in a run and a session that nothing else names, and the
+/// writer's view takes it before the projections of the hub do: nothing in memory says what the
+/// earlier text gave, so the four are built from the whole log and hold every group that folded.
+/// They do so only until the hub has taken the event: the next catch up takes its projections
+/// again, and the view holds what they hold.
+#[test]
+fn the_writer_s_view_holds_no_folded_group_once_the_hub_took_the_event_that_came_again() {
+    let mut texts = Vec::new();
+    for (tag, wanted) in ["cache", "permission"].into_iter().enumerate() {
+        let mut logs = logs().into_iter();
+        let log = logs.find(|(name, _)| name.ends_with(wanted));
+        let (_, log) = log.expect("a golden log of this name");
+        let tag = u16::try_from(tag).expect("few logs");
+        let ends = ends_of(&log.texts, tag).1;
+        texts.extend(log.texts.into_iter().chain(ends));
+    }
+    let last = latest(&texts);
+    let clock = SimulatedClock::new(after(last, 2 * DAY_MS));
+    let made = draw(&clock, &SeededEntropy::new(7)).expect("seeded entropy draws");
+    let mut store = MemoryStore::new(StoreId::new(made));
+    store.append(texts.clone()).expect("the store appends");
+    let mut followers = super::super::followed("UTC", None);
+    (followers.catch_up(&store.reader())).expect("the projections catch up");
+    let mark = super::mark_of(&followers, "UTC");
+    let mut rows = MemoryFolds::default();
+    let hold = Duration::from_millis(DAY_MS.unsigned_abs()).expect("a duration");
+    let done = (followers.fold(
+        &clock,
+        &mut Folding::new(hold, hold),
+        &mark,
+        &store.reader(),
+        &mut rows,
+        |_, _| Ok(Vec::new()),
+    ))
+    .expect("the groups fold");
+    assert!(done.failed.is_empty(), "{:?}", done.failed);
+    let folded = rows.folded().expect("the rows read").len();
+    assert!(folded > 1, "groups fold beside that of the event");
+
+    let projections = Arc::new(Mutex::new(followers));
+    let seed = super::Seed {
+        projections: super::Apart::of(&projections, &Arc::default()),
+        again: Arc::new(AtomicBool::new(false)),
+    };
+    let mut viewed = super::Viewed::of(&super::lock(&projections), Some(seed));
+    let view: super::Viewing<MemoryStore> = |store, read| read(&store.reader());
+    let ended = |viewed: &super::Viewed| viewed.tree.ended(clock.now()).len();
+    assert_eq!(ended(&viewed), 0, "every group that ended folded");
+
+    let asked = (texts.iter().map(|text| serde_json::from_str(text)))
+        .map(|event| event.expect("an event"))
+        .find(|event: &Value| event["kind"] == "model_request.completed");
+    let mut again = asked.expect("a request to a model");
+    let at: Timestamp = (again["at"].as_str().expect("a time").parse()).expect("a time");
+    again["at"] = serde_json::to_value(after(at, -1)).expect("a time");
+    again["source"] = "hive".into();
+    again["run"] = "01b90000-0000-7000-8fff-000000000002".into();
+    again["session"] = "01b90000-0000-7000-8fff-000000000003".into();
+    (again["agent"], again["turn"]) = (Value::Null, Value::Null);
+    (store.append(vec![again.to_string()])).expect("the store appends");
+    viewed.catch_up(&store, view).expect("the view catches up");
+    assert_eq!(
+        ended(&viewed),
+        folded,
+        "the view is built from the whole log while the hub has not taken the event"
+    );
+    viewed.catch_up(&store, view).expect("the view catches up");
+    assert_eq!(ended(&viewed), folded, "and stays so until then");
+
+    let caught = (super::lock(&projections).catch_up_folded(&store.reader(), &rows))
+        .expect("the projections catch up");
+    rows.unfold(&caught.back).expect("the rows go");
+    viewed.catch_up(&store, view).expect("the view catches up");
+    let projections = super::lock(&projections);
+    assert_eq!(
+        rows.folded().expect("the rows read").len(),
+        folded - 1,
+        "the group of the event came back, and no other"
+    );
+    assert!(
+        &viewed.tree == tree_of(&projections)
+            && Some(&viewed.open) == projections.get::<Outstanding>()
+            && Some(&viewed.inbox) == projections.get::<Inbox>(),
+        "the view holds what the projections hold"
+    );
+    assert!(viewed.whole.is_none(), "and no group more");
 }
 
 /// A start whose first fold of the log failed folds again before it serves (`listen.rs`,

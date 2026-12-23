@@ -232,15 +232,15 @@ use hive_router::shadow::ledger::Ledger as ShadowLedger;
 use hive_rules::contract::{Answer as RuleAnswer, Ask, Go};
 use hive_rules::list::asker::ASK_MOST;
 use hive_store::contract::{
-    Appended, Blobs, NoSanitizer, Position, Projection, ReadError, Reader, Reads, Sanitizer, Scope,
-    Stale, Store, StoreError, Stored, Writer, catch_up,
+    Appended, Blobs, NoSanitizer, Position, ReadError, Reader, Sanitizer, Scope, Stale, Store,
+    StoreError, Writer,
 };
 use hive_store::ingest::attribute::{Declarations, NoDeclarations};
 use hive_store::ingest::door::Open;
 use hive_store::ingest::places::{self, Disk, Resolve};
 use hive_store::ingest::{Around, Given as Handed, Ingest, NotTaken, Seen as SeenSession};
 use hive_store::log::fold::{FoldedRead, Mark, Row};
-use hive_store::log::follow::{Followers, Twice};
+use hive_store::log::follow::{Followers, Mended, Reached as CaughtUp, Twice, catch_up_mended};
 use hive_store::projections::cost::Cost;
 use hive_store::projections::cost::day::Zone;
 use hive_store::projections::limits::Limits;
@@ -744,15 +744,17 @@ struct Copies {
 /// (`inbox.rs`), as the writer sees them: what the commits and the jobs before the job that reads
 /// them in its open group wrote. They start from the projections of the hub, and each job of the
 /// ingest catches them up through the writer's own view before it reads them, the four of them at
-/// one position, so that a catch up reads the log once for them ([`Caught`]). The four forget a
+/// one position, so that a catch up reads the log once for them ([`follow_four`]). The four forget a
 /// group as it folds, in the job that writes its rows (`hub/fold.rs`), as the projections of the
 /// hub forget it. Where a group is rolled back, the position names a change that the store no
 /// longer holds, and the catch up builds them again from the log
-/// (`hive_store::contract::catch_up`), as it does after a read that failed. In a hub that folds,
+/// (`hive_store::log::follow::catch_up_mended`), as it does after a read that failed. In a hub that folds,
 /// the log holds every group that folded, which the projections of the hub no longer hold and no
 /// fold would find again, so the four take the projections of the hub again instead ([`Seed`]),
 /// as they do once the hub rebuilt its projections, by a new price table or after a fold of the
-/// log that failed.
+/// log that failed. Those projections may not have taken yet the event for which the four were to
+/// be built from the whole log, one that comes again in place of an event of a group that folded:
+/// then the four are built so, and take the projections once more as soon as these have taken it.
 #[derive(Default)]
 struct Viewed {
     tree: Tree,
@@ -767,6 +769,9 @@ struct Viewed {
     holds: Holds,
     /// The position of the four.
     at: Option<Position>,
+    /// The position at which the four were built from the whole log though the hub folds, so that
+    /// they hold every group that folded, until the projections of the hub reach it.
+    whole: Option<Position>,
     /// The workspaces whose checkout the writer asked the registry for, in this run of the daemon
     /// (`router.rs`, The policy of a session).
     asked: BTreeSet<WorkspaceId>,
@@ -809,6 +814,7 @@ impl Viewed {
             settled: Settled::default(),
             holds: Holds::default(),
             at: followers.at().copied(),
+            whole: None,
             asked: BTreeSet::new(),
             twice: 0,
             seed,
@@ -842,16 +848,10 @@ impl Viewed {
             mut ledger,
             from,
         } = taken;
-        let mut caught = Ok(None);
+        let mut caught = Ok(UNREAD);
         view(writer, &mut |reader| {
-            let mut four = Caught {
-                tree: &mut tree,
-                open: &mut open,
-                ledger: &mut ledger,
-                inbox: &mut inbox,
-                rebuilt: false,
-            };
-            caught = catch_up(&mut four, reader, from.as_ref());
+            let four = (&mut tree, &mut open, &mut ledger, &mut inbox);
+            caught = follow_four(four, reader, from.as_ref());
         });
         match caught {
             Ok(reached) => {
@@ -859,7 +859,10 @@ impl Viewed {
                 self.open = open;
                 self.inbox = inbox;
                 self.ledger = ledger;
-                self.at = reached;
+                self.at = reached.at;
+                self.whole = reached
+                    .at
+                    .filter(|_| reached.rebuilt && self.seed.is_some());
                 Ok(())
             }
             Err(error) => {
@@ -871,9 +874,9 @@ impl Viewed {
 
     /// Takes what the writer holds after the position of the four, through its own view, in one
     /// read of the log for the four. Where they hold no position, or the read built them from the
-    /// whole log, or the hub marked its projections rebuilt, and the hub folds, they take the
-    /// projections of the hub again ([`Seed`]). Where the store fails, they start again at the
-    /// next catch up.
+    /// whole log, or the hub marked its projections rebuilt or took the event for which the four
+    /// were built so, and the hub folds, they take the projections of the hub again ([`Seed`]).
+    /// Where the store fails, they start again at the next catch up.
     fn catch_up<S>(&mut self, writer: &S, view: Viewing<S>) -> Result<(), StoreError> {
         let marked =
             (self.seed.as_ref()).is_some_and(|seed| seed.again.swap(false, Ordering::SeqCst));
@@ -883,26 +886,35 @@ impl Viewed {
             let taken = Viewed::taken(&seed.projections.lock());
             return self.again(taken, writer, view);
         }
-        let mut caught = Ok(None);
+        if let Some(whole) = self.whole
+            && let Some(seed) = self.seed.clone()
+        {
+            // The hub may hold them for the length of a pass over the log, and a hook waits for
+            // the writer: then a later catch up takes them.
+            let held = seed.projections.try_lock();
+            let taken = held
+                .filter(|held| (held.at()).is_some_and(|at| at.change() >= whole.change()))
+                .map(|held| Viewed::taken(&held));
+            if let Some(taken) = taken {
+                return self.again(taken, writer, view);
+            }
+        }
+        let mut caught = Ok(UNREAD);
         let at = self.at;
-        let mut four = Caught {
-            tree: &mut self.tree,
-            open: &mut self.open,
-            ledger: &mut self.ledger,
-            inbox: &mut self.inbox,
-            rebuilt: false,
-        };
         view(writer, &mut |reader| {
-            caught = catch_up(&mut four, reader, at.as_ref());
+            let (tree, open) = (&mut self.tree, &mut self.open);
+            let four = (tree, open, &mut self.ledger, &mut self.inbox);
+            caught = follow_four(four, reader, at.as_ref());
         });
-        let rebuilt = four.rebuilt;
         match caught {
             Ok(reached) => {
-                if rebuilt && let Some(seed) = self.seed.clone() {
+                if reached.rebuilt
+                    && let Some(seed) = self.seed.clone()
+                {
                     let taken = Viewed::taken(&seed.projections.lock());
                     return self.again(taken, writer, view);
                 }
-                self.at = reached;
+                self.at = reached.at;
                 Ok(())
             }
             Err(error) => {
@@ -921,65 +933,26 @@ impl Viewed {
     }
 }
 
-/// The projections of the writer's view as one, so that a catch up reads each page of the log once
-/// for the four ([`Viewed::catch_up`]): each takes the events of the kinds it reads, and an
-/// event that comes again goes to each in turn, where the first that cannot take it in place has
-/// the four built again.
-struct Caught<'v> {
-    tree: &'v mut Tree,
-    open: &'v mut Outstanding,
-    ledger: &'v mut ShadowLedger,
-    inbox: &'v mut Inbox,
-    /// Whether the catch up built the four from the whole log, as a rebuild resets them first.
-    rebuilt: bool,
+/// Takes what the log holds after a position with the four projections of the writer's view, so that
+/// a catch up reads each page of it once for them, and an event that comes again costs what the
+/// group that it is of costs (`hive_store::log::follow::catch_up_mended`).
+fn follow_four(
+    (tree, open, ledger, inbox): (&mut Tree, &mut Outstanding, &mut ShadowLedger, &mut Inbox),
+    reader: &dyn Reader,
+    after: Option<&Position>,
+) -> Result<CaughtUp, StoreError> {
+    let mut four: [&mut dyn Mended; 4] = [tree, open, ledger, inbox];
+    catch_up_mended(&mut four, reader, after, VIEWED_PAGE)
 }
 
-impl Caught<'_> {
-    /// The four, in a fixed order.
-    fn each(&mut self) -> [&mut dyn Projection; 4] {
-        [
-            &mut *self.tree,
-            &mut *self.open,
-            &mut *self.ledger,
-            &mut *self.inbox,
-        ]
-    }
-}
+/// How many entries a read of the writer's view asks for.
+const VIEWED_PAGE: NonZeroUsize = NonZeroUsize::new(512).expect("512 is not zero");
 
-impl Projection for Caught<'_> {
-    fn name(&self) -> &'static str {
-        "the writer's view"
-    }
-
-    fn version(&self) -> u32 {
-        1
-    }
-
-    fn reads(&self) -> Reads {
-        Reads::All
-    }
-
-    fn apply(&mut self, event: &Stored) {
-        for projection in self.each() {
-            if projection.reads().takes(event) {
-                projection.apply(event);
-            }
-        }
-    }
-
-    fn replace(&mut self, event: &Stored) -> bool {
-        self.each()
-            .into_iter()
-            .all(|projection| projection.replace(event))
-    }
-
-    fn reset(&mut self) {
-        self.rebuilt = true;
-        for projection in self.each() {
-            projection.reset();
-        }
-    }
-}
+/// What a catch up reached that read nothing yet.
+const UNREAD: CaughtUp = CaughtUp {
+    at: None,
+    rebuilt: false,
+};
 
 /// Appends, in a pass of the writer of shadow mode ([`Hub::decide_shadow`]), the shadow decisions
 /// of the subjects that the ledger as the writer sees it holds pending (`router.rs`, The writer
@@ -5288,7 +5261,7 @@ fn followed(zone: &str, prices: Option<PriceTable>) -> Followers {
         followers.add_parted(ShadowLedger::new())?;
         followers.add(Recorded::default())?;
         followers.add_parted(Outstanding::default())?;
-        followers.add(Unended::default())?;
+        followers.add_parted(Unended::default())?;
         followers.add_parted(Inbox::new())?;
         scheduler::follow(&mut followers)
     })();
@@ -6355,6 +6328,9 @@ pub(crate) mod closer;
 
 #[cfg(test)]
 pub(crate) mod inboxed;
+
+#[cfg(test)]
+mod again;
 
 #[cfg(test)]
 mod late;
