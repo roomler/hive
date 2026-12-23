@@ -165,6 +165,8 @@ pub enum Input {
         /// What the call does, as the extension named it ([`Ask::what`]).
         what: String,
     },
+    /// The answer to the read of this number, or why there is none.
+    Read(Reading, Result<Vec<u8>, Asked>),
     /// The API answered a call that an extension asked for.
     Answered {
         /// What the call does, as the extension named it ([`Ask::what`]).
@@ -182,6 +184,8 @@ pub enum Undone {
     NotSent(String),
     /// The daemon refused it, and did nothing of it.
     Refused(String),
+    /// The daemon did nothing of it, since something changed under it.
+    Conflict(String),
     /// The daemon may have read it, and so may have taken it.
     NotKnown(String),
 }
@@ -190,6 +194,10 @@ pub enum Undone {
 /// for each. Its frames and its end come with it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
 pub struct Connection(pub u64);
+
+/// The number of a read of a panel, one more for each.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+pub struct Reading(pub u64);
 
 /// Why a connection of the stream ended.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -236,6 +244,9 @@ pub enum Effect {
     /// Make a call of the API that an extension asked for, and hand back [`Input::Going`] as it goes
     /// and [`Input::Answered`]. It waits behind no load.
     Ask(Ask),
+    /// Ask this route with `GET` for the open panel, and hand back [`Input::Read`] with the number. It waits
+    /// behind no load.
+    Read(Reading, String),
     /// Leave, restoring the terminal.
     Quit,
 }
@@ -413,6 +424,12 @@ pub struct Cockpit {
     leaving: bool,
     /// The number of the conversation that was opened last.
     talks: Number,
+    /// The number of the last read of a panel.
+    readings: Reading,
+    /// The read whose answer the open panel waits for.
+    reading: Option<Reading>,
+    /// The name of the call for whose end the open panel stays.
+    held: Option<String>,
     /// The extensions that a key reaches.
     extensions: &'static [&'static dyn Extension],
 }
@@ -451,6 +468,9 @@ impl Cockpit {
             unanswered: Vec::new(),
             leaving: false,
             talks: Number::default(),
+            readings: Reading::default(),
+            reading: None,
+            held: None,
             extensions: crate::EXTENSIONS,
         };
         let first = Effect::Load {
@@ -501,6 +521,17 @@ impl Cockpit {
                     self.says(&mut effects);
                 }
             }
+            Input::Read(number, answer) => {
+                if self.reading == Some(number) {
+                    self.reading = None;
+                    if let Some(Overlay::Panel(panel)) = &mut self.view.overlay {
+                        if panel.read(answer) {
+                            self.rest = Rest::Undrawn;
+                        }
+                        draw(&mut effects);
+                    }
+                }
+            }
             Input::Answered { what, answer } => {
                 self.answered(what, &answer, now, &mut effects);
             }
@@ -527,6 +558,24 @@ impl Cockpit {
         if let Some(at) = self.outcomes.iter().position(pending) {
             self.outcomes.remove(at);
         }
+        if self.held.as_ref() == Some(&what) {
+            self.held = None;
+            if let (Err(Undone::Conflict(why)), Some(Overlay::Panel(panel))) =
+                (answer, &mut self.view.overlay)
+            {
+                panel.conflicts(why);
+                self.rest = Rest::Undrawn;
+                self.panel_reads(effects);
+                self.says(effects);
+                draw(effects);
+                return;
+            }
+            // What became of the call stands where the panel stood.
+            self.view.overlay = None;
+            self.reading = None;
+            self.rest = Rest::NotAsked;
+            draw(effects);
+        }
         if self.leaving && answer.is_ok() {
             self.note = self.waits_to_leave();
             if self.note.is_none() && !self.has_unseen() {
@@ -541,7 +590,7 @@ impl Cockpit {
         }
         let said = match answer {
             Ok(()) => TAKEN.to_owned(),
-            Err(Undone::Refused(why)) => format!("Refused. {why}"),
+            Err(Undone::Refused(why) | Undone::Conflict(why)) => format!("Refused. {why}"),
             Err(Undone::NotKnown(why)) => format!("{UNKNOWN} {why}"),
             Err(Undone::NotSent(why)) => format!("Not sent: {why}."),
         };
@@ -734,6 +783,25 @@ impl Cockpit {
         }
     }
 
+    /// Makes the call of an extension.
+    fn calls(&mut self, ask: Ask, effects: &mut Vec<Effect>) {
+        self.outcomes.push(Outcome::of(&ask.what, WAITING, false));
+        self.unanswered.push(ask.what.clone());
+        draw(effects);
+        effects.push(Effect::Ask(ask));
+    }
+
+    /// Asks for what the open panel wants to read. The answer to a read before it is dropped then.
+    fn panel_reads(&mut self, effects: &mut Vec<Effect>) {
+        if let Some(Overlay::Panel(panel)) = &mut self.view.overlay
+            && let Some(target) = panel.reads()
+        {
+            self.readings = Reading(self.readings.0 + 1);
+            self.reading = Some(self.readings);
+            effects.push(Effect::Read(self.readings, target));
+        }
+    }
+
     /// Whether a panel of an extension is open.
     fn asks(&self) -> bool {
         matches!(self.view.overlay, Some(Overlay::Panel(_)))
@@ -752,7 +820,11 @@ impl Cockpit {
             }
             return;
         }
-        if !matches!(key, Key::Esc | Key::Ctrl('c')) && self.passes(read, now, effects) {
+        let leaves = matches!(key, Key::Esc | Key::Ctrl('c'));
+        if !leaves && self.held.is_some() {
+            return;
+        }
+        if !leaves && self.passes(read, now, effects) {
             // It answers nothing, but it may correct what the key before it chose, and the panel alone
             // knows that.
             if let Some(Overlay::Panel(panel)) = &mut self.view.overlay
@@ -786,6 +858,13 @@ impl Cockpit {
         if talked && !self.talks_now() {
             effects.push(Effect::Talk(Talk::Close));
         }
+        let opened = self.asks() && self.rest == Rest::NotAsked;
+        if opened {
+            self.panel_reads(effects);
+        } else if !self.asks() {
+            self.reading = None;
+            self.held = None;
+        }
         self.rest = match (&self.view.overlay, self.rest) {
             (Some(Overlay::Panel(_)), Rest::NotAsked) => Rest::Undrawn,
             (Some(Overlay::Panel(_)), rest) => rest,
@@ -816,11 +895,10 @@ impl Cockpit {
                 draw(effects);
                 effects.push(Effect::Talk(Talk::Older(before)));
             }
-            Step::Ask(ask) => {
-                self.outcomes.push(Outcome::of(&ask.what, WAITING, false));
-                self.unanswered.push(ask.what.clone());
-                draw(effects);
-                effects.push(Effect::Ask(ask));
+            Step::Ask(ask) => self.calls(ask, effects),
+            Step::Send(ask) => {
+                self.held = Some(ask.what.clone());
+                self.calls(ask, effects);
             }
             Step::Say(said) => {
                 self.note = Some(Outcome::of("", &said, false));
@@ -1037,6 +1115,7 @@ impl Cockpit {
         {
             self.rest = Rest::Undrawn;
         }
+        self.panel_reads(effects);
         self.page = Some(page);
         draw(effects);
     }
@@ -1422,6 +1501,10 @@ mod tests {
                 Key::Char('y') => Some(Reply::Open(Box::new(OfTheInbox(false)))),
                 Key::Char('u') => Some(Reply::Open(Box::new(Long::default()))),
                 Key::Char('t') => Some(Reply::Open(Box::new(Choice(Vec::new())))),
+                Key::Char('r') => Some(Reply::Open(Box::new(Reads {
+                    wants: true,
+                    said: String::new(),
+                }))),
                 _ => None,
             }
         }
@@ -1548,6 +1631,187 @@ mod tests {
             self.0.push(key);
             key != Key::Char('j')
         }
+    }
+
+    /// A question of what stands at a route, which Enter sends. It says what it was handed.
+    struct Reads {
+        wants: bool,
+        said: String,
+    }
+
+    impl Panel for Reads {
+        fn title(&self) -> String {
+            self.said.clone()
+        }
+
+        fn lines(&self, _: u16) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn hears(&mut self, _: &Page) -> bool {
+            self.wants = true;
+            false
+        }
+
+        fn reads(&mut self) -> Option<String> {
+            core::mem::take(&mut self.wants).then(|| "/v1/one".to_owned())
+        }
+
+        fn read(&mut self, answer: Result<Vec<u8>, Asked>) -> bool {
+            let said = match answer {
+                Ok(body) => String::from_utf8(body).expect("text"),
+                Err(why) => format!("{why:?}"),
+            };
+            core::mem::replace(&mut self.said, said) != self.said
+        }
+
+        fn conflicts(&mut self, why: &str) {
+            self.wants = true;
+            self.said = format!("conflict: {why}");
+        }
+
+        fn on_key(&mut self, key: Key) -> PanelStep {
+            match key {
+                Key::Enter => PanelStep::Send(pause()),
+                _ => PanelStep::Stay,
+            }
+        }
+    }
+
+    /// The title of the panel that is open.
+    fn open(cockpit: &Cockpit) -> Option<String> {
+        match &cockpit.view.overlay {
+            Some(Overlay::Panel(panel)) => Some(panel.title()),
+            _ => None,
+        }
+    }
+
+    /// The numbers of the reads among `effects`.
+    fn readings(effects: &[Effect]) -> Vec<Reading> {
+        (effects.iter())
+            .filter_map(|effect| match effect {
+                Effect::Read(number, target) => {
+                    assert_eq!(target, "/v1/one");
+                    Some(*number)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_panel_is_handed_the_answer_to_its_last_read_and_no_other() {
+        let mut cockpit = asking();
+        let first = readings(&typed(&mut cockpit, Key::Char('r'), at(0)));
+        assert_eq!(first.len(), 1, "it is asked as the panel opens");
+        let answer = |said: &str| Ok(said.as_bytes().to_vec());
+        cockpit.on(Input::Read(first[0], answer("one")), at(100));
+        assert_eq!(open(&cockpit).as_deref(), Some("one"));
+        // A key that does nothing asks for nothing, and an answer comes once.
+        assert!(readings(&typed(&mut cockpit, Key::Char('j'), at(2_000))).is_empty());
+        cockpit.on(Input::Read(first[0], answer("again")), at(2_100));
+        assert_eq!(open(&cockpit).as_deref(), Some("one"));
+
+        // Of two reads the later one counts, in whatever order they are answered.
+        let mut effects = Vec::new();
+        for _ in 0..2 {
+            let Some(Overlay::Panel(panel)) = &mut cockpit.view.overlay else {
+                panic!("the panel is open")
+            };
+            let page = cockpit.page.as_ref().expect("a page");
+            panel.hears(page);
+            cockpit.panel_reads(&mut effects);
+        }
+        let two = readings(&effects);
+        assert_eq!(two.len(), 2);
+        cockpit.on(Input::Read(two[0], answer("early")), at(3_000));
+        assert_eq!(open(&cockpit).as_deref(), Some("one"));
+        let no = Asked::Refused {
+            status: 501,
+            title: "No".to_owned(),
+        };
+        cockpit.on(Input::Read(two[1], Err(no)), at(3_100));
+        assert!(open(&cockpit).expect("open").contains("501"));
+
+        // What comes for a panel that is gone reaches none that opened since.
+        typed(&mut cockpit, Key::Esc, at(4_000));
+        let gone = readings(&typed(&mut cockpit, Key::Char('r'), at(5_000)));
+        typed(&mut cockpit, Key::Esc, at(5_100));
+        cockpit.on(Input::Read(gone[0], answer("late")), at(5_200));
+        assert_eq!(open(&cockpit), None);
+        typed(&mut cockpit, Key::Char('r'), at(6_000));
+        cockpit.on(Input::Read(gone[0], answer("late")), at(6_100));
+        assert_eq!(open(&cockpit).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn the_keys_rest_after_an_answer_that_changed_what_a_panel_asks() {
+        for (said, sends) in [("one", true), ("two", false)] {
+            let mut cockpit = asking();
+            let number = readings(&typed(&mut cockpit, Key::Char('r'), at(0)));
+            cockpit.on(Input::Read(number[0], Ok(b"one".to_vec())), at(1));
+            cockpit.drawn(at(2), WHOLE);
+            let mut effects = Vec::new();
+            if let Some(Overlay::Panel(panel)) = &mut cockpit.view.overlay {
+                panel.hears(cockpit.page.as_ref().expect("a page"));
+            }
+            cockpit.panel_reads(&mut effects);
+            let now = 1 + SETTLE_MS;
+            let again = readings(&effects)[0];
+            cockpit.on(Input::Read(again, Ok(said.as_bytes().to_vec())), at(now));
+            cockpit.drawn(at(now), WHOLE);
+            let read = at(now + 1);
+            let effects = cockpit.on(Input::Key(Key::Enter, read), read);
+            assert_eq!(asks(&effects), sends, "{said}");
+        }
+    }
+
+    #[test]
+    fn a_panel_stays_until_its_call_ends_and_hears_of_a_conflict_alone() {
+        let sending = || {
+            let mut cockpit = asking();
+            typed(&mut cockpit, Key::Char('r'), at(0));
+            let effects = typed(&mut cockpit, Key::Enter, at(1_000));
+            assert!(asks(&effects));
+            assert_eq!(open(&cockpit).as_deref(), Some(""), "it stays");
+            // It takes no key meanwhile, so it sends once.
+            assert!(!asks(&typed(&mut cockpit, Key::Enter, at(3_000))));
+            cockpit
+        };
+        let what = pause().what;
+        let mut cockpit = sending();
+        let conflict = || Err(Undone::Conflict("It changed.".to_owned()));
+        let effects = answers(&mut cockpit, &what, conflict(), at(4_000));
+        assert_eq!(readings(&effects).len(), 1, "it reads its route anew");
+        assert!(!asks(&effects), "nothing is sent by itself");
+        assert_eq!(open(&cockpit).as_deref(), Some("conflict: It changed."));
+        assert!(cockpit.unanswered().is_empty() && cockpit.unseen().is_empty());
+        cockpit.drawn(at(4_000), WHOLE);
+        let soon = at(4_000 + SETTLE_MS - 1);
+        assert!(!asks(&cockpit.on(Input::Key(Key::Enter, soon), soon)));
+
+        for answer in [
+            Ok(()),
+            Err(Undone::Refused("No.".to_owned())),
+            Err(Undone::NotKnown("it broke".to_owned())),
+        ] {
+            let mut cockpit = sending();
+            answers(&mut cockpit, &what, answer, at(4_000));
+            assert_eq!(open(&cockpit), None);
+            assert_eq!(outcome(&cockpit).map(|(of, ..)| of), Some(what.as_str()));
+        }
+
+        // Of a panel that the person closed meanwhile, the conflict is said as of every call.
+        let mut cockpit = sending();
+        typed(&mut cockpit, Key::Esc, at(3_500));
+        typed(&mut cockpit, Key::Char('r'), at(3_600));
+        answers(&mut cockpit, &what, conflict(), at(4_000));
+        assert_eq!(
+            open(&cockpit).as_deref(),
+            Some(""),
+            "another panel hears nothing"
+        );
+        assert_eq!(cockpit.unseen(), [format!("{what}: Refused. It changed.")]);
     }
 
     #[test]
