@@ -166,7 +166,7 @@ use uuid::Uuid;
 
 use super::activity::{Activity, Part};
 use super::decisions::Decisions;
-use super::{Dirty, KINDS, Sort, Tree, drop_from, places, session, visited, workspace};
+use super::{Dirty, KINDS, Sort, Tree, agent, drop_from, places, session, visited, workspace};
 use crate::contract::{StoreError, Stored};
 use crate::log::fold::{Before, Group, Key, Parted};
 
@@ -188,10 +188,10 @@ impl Tree {
         let run_ends: usize = self.run_ends.0.values().map(BTreeMap::len).sum();
         self.runs.len()
             + run_ends
-            + self.agent_starts.len()
-            + self.agent_ends.len()
-            + self.session_starts.len()
-            + self.session_ends.len()
+            + self.agent_starts.held()
+            + self.agent_ends.held()
+            + self.session_starts.held()
+            + self.session_ends.held()
             + self.launched.len()
             + reports
             + placed
@@ -202,6 +202,7 @@ impl Tree {
             + sets(&self.ends_in)
             + sets(&self.ended_in)
             + sets(&self.named)
+            + self.odd.held()
             + self.occurred.len()
             + sets(&self.occurred_in)
             + sets(&self.own)
@@ -804,9 +805,10 @@ impl Tree {
             ReadEvent::Read(event) => (event.run, event.agent, event.session, subject(&event.data)),
             ReadEvent::Unread(unread) => (unread.run(), unread.agent(), unread.session(), None),
         };
+        let mut noted = false;
         if let Some(session) = session {
             match (event, subject) {
-                (_, Some(Named::Event(about))) => self.reported(session, about),
+                (_, Some(Named::Event(about))) => noted = self.reported(session, about),
                 (ReadEvent::Read(event), _) if reported_on(&event.data) => {
                     self.occurs(session, Uuid::from_bytes(*event.id.as_bytes()));
                 }
@@ -815,6 +817,7 @@ impl Tree {
         }
         if let Some(Named::Workers(of)) = subject {
             self.names_beside(Named::Session(of), Named::Workers(of));
+            noted = true;
         }
         let mut named = [
             session.map(Named::Session),
@@ -832,6 +835,12 @@ impl Tree {
                 self.names_beside(first, other);
             }
         }
+        if let ReadEvent::Read(event) = event
+            && noted
+            && !says_itself(event)
+        {
+            self.odd.note(first, event);
+        }
     }
 
     /// Notes one that an event names beside another, from either side.
@@ -846,14 +855,16 @@ impl Tree {
     /// session of the report alone ([`Tree::occurs`]). An event of a session that folded is noted
     /// as one that has yet to come, and a report whose session folds before its event comes is
     /// joined with nothing: a source writes a report in the session of its event, whose id is
-    /// derived from that session, so no adapter writes a report that joins two.
-    fn reported(&mut self, session: SessionId, about: Uuid) {
+    /// derived from that session, so no adapter writes a report that joins two. Says whether it
+    /// noted anything.
+    fn reported(&mut self, session: SessionId, about: Uuid) -> bool {
         match self.occurred.get(&about).copied() {
-            Some(of) if of == session => return,
+            Some(of) if of == session => return false,
             Some(of) => self.names_beside(Named::Session(of), Named::Event(about)),
             None => {}
         }
         self.names_beside(Named::Session(session), Named::Event(about));
+        true
     }
 
     /// Notes an event of a session that a report can be about, and joins the session to that of a
@@ -873,6 +884,7 @@ impl Tree {
 
     /// Forgets what events name beside one of those that an event names.
     fn forget_named(&mut self, of: Named) {
+        self.odd.0.remove(&of);
         for other in self.named.remove(&of).into_iter().flatten() {
             drop_from(&mut self.named, other, &of);
         }
@@ -1128,6 +1140,23 @@ impl Tree {
         }
     }
 
+    /// Whether something that a part left as it folded leans on what an event states of its agent or
+    /// of its session: the count, the life and the end that the part left to the agent, what a
+    /// session keeps of it, or the floor of the run ([`Tree::parts`]).
+    fn leans(&self, event: &Event) -> bool {
+        let stands =
+            (event.session.and_then(|session| self.stands.get(&session))).map(|(_, agent)| *agent);
+        let floor = |run: RunId| self.floors.contains_key(&self.run_as(run));
+        (event
+            .session
+            .is_some_and(|session| self.kept.contains_key(&session)))
+            || event.run.is_some_and(floor)
+            || (event.agent.into_iter().chain(stands)).any(|agent| {
+                let agent = self.joined(agent);
+                self.folded.contains_key(&agent) || self.agent_run(agent).is_some_and(floor)
+            })
+    }
+
     /// Forgets a session of a group, and drops it from what names it.
     fn forget_session(&mut self, session: SessionId) {
         for key in self.wants_of(session) {
@@ -1229,6 +1258,57 @@ impl Tree {
         self.numbers.keep(run, None);
         self.floors.remove(&run);
     }
+}
+
+/// The events that noted something beside what their envelope names ([`Tree::names_together`]) and
+/// whose id does not say what ([`says_itself`]), by the first that each names. The text of such an
+/// event may point at another thing where it comes again, and no projection keeps what the text
+/// before pointed at, so its group is taken again. No writer of Hive makes one
+/// (`EventFields::check`).
+///
+/// Two are always equal. What a report notes hangs on whether the event that it is about came
+/// before it, and the notes only say which events are not taken in place.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Odd(BTreeMap<Named, BTreeSet<Uuid>>);
+
+impl PartialEq for Odd {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Odd {}
+
+impl Odd {
+    fn note(&mut self, first: Named, event: &Event) {
+        let id = Uuid::from_bytes(*event.id.as_bytes());
+        self.0.entry(first).or_default().insert(id);
+    }
+
+    /// Whether a text of the event was noted.
+    fn holds(&self, event: &Event) -> bool {
+        let id = Uuid::from_bytes(*event.id.as_bytes());
+        [
+            event.session.map(Named::Session),
+            event.agent.map(Named::Agent),
+            event.run.map(Named::Run),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|named| self.0.get(&named).is_some_and(|ids| ids.contains(&id)))
+    }
+
+    /// How many entries it holds.
+    fn held(&self) -> usize {
+        self.0.values().map(BTreeSet::len).sum::<usize>() + self.0.len()
+    }
+}
+
+/// Whether the id of an event says what the event points at by its data ([`subject`]): the session
+/// in which a harness reported a worker, or the event that a report is about. Such an id is made
+/// from that thing (`hive_core::event::Keying`), so every text of the id points at the same.
+fn says_itself(event: &Event) -> bool {
+    event.id.is_derived() && event.check().is_ok()
 }
 
 /// What the sessions of an agent that folded as parts of their own leave to it ([`Tree::parts`]).
@@ -1687,11 +1767,18 @@ impl Parted for Tree {
         }
     }
 
-    /// In place, the record of a workspace, and an event of one kind, one run and one session in
-    /// every text of its id that makes no record of the tree: it says when its session went on and
-    /// that its run and its session are of one group ([`Tree::goes_on_again`]). A start, an end, a
-    /// report, a launch, a resume or a placement is one of several that state a fact, of which the
-    /// tree keeps one, so the tree takes the group of such an event again.
+    /// In place, the record of a workspace, and an event of one kind, one run, one agent and one
+    /// session in every text of its id that more than one source gives. A start or an end of an
+    /// agent or of a session, and a report on the start of one, takes the place of what the earlier
+    /// text stated among the facts ([`Tree::fact_again`]). Any other says when its session went on
+    /// and that its run and its session are of one group ([`Tree::goes_on_again`]). What such an
+    /// event points at by its data is what its id is made from ([`says_itself`]), so it is the same
+    /// in each text.
+    ///
+    /// The group of an event is taken again where one source alone writes its kind, as the start or
+    /// the end of a run, a launch, a resume or a placement, which therefore comes once; where it
+    /// points at something that its id does not say; and where a part that folded from its group
+    /// left something that leans on the facts as they were.
     fn takes_again(&mut self, stored: &Stored, before: &Before) -> bool {
         let kind = stored.stated.kind.as_ref().map(|kind| kind.as_str());
         let (Some(kind), true, true) = (kind, before.same_kind(), before.same_tree()) else {
@@ -1713,23 +1800,40 @@ impl Parted for Tree {
             self.recorded_again(id, record);
             return true;
         }
-        if KINDS.contains(&kind) || kind == session::Met::NAME {
+        let facts = [
+            agent::Started::NAME,
+            agent::Finished::NAME,
+            session::Started::NAME,
+            session::Ended::NAME,
+            session::Reported::NAME,
+        ];
+        let states = facts.contains(&kind);
+        if !states && (KINDS.contains(&kind) || kind == session::Met::NAME) {
             return false;
         }
-        // What an earlier text named by its data is not kept by its event, nor whether this build
-        // read that text, so for such an event, and where this build reads the new text no more,
-        // the group says it. An event of no run, no agent and no session names nothing together.
+        // Where this build reads the new text no more, the group says what is left. An event of no
+        // run, no agent and no session names nothing together.
         let stated = &stored.stated;
         if stated.run.is_none() && stated.agent.is_none() && stated.session.is_none() {
-            return true;
+            return !states;
         }
         let ReadEvent::Read(event) = &stored.event else {
             return false;
         };
-        if subject(&event.data).is_some() {
+        // What an earlier text pointed at by its data is not kept by its event. The data of the
+        // start or the end of an agent may point at nothing.
+        let points = subject(&event.data).is_some()
+            || matches!(event.data, Data::AgentStarted(_) | Data::AgentFinished(_));
+        if points && (!says_itself(event) || self.odd.holds(event)) {
+            return false;
+        }
+        if states && self.leans(event) {
             return false;
         }
         self.names_together(&stored.event);
+        if states {
+            return self.fact_again(event, id);
+        }
         let Some(session) = event.session else {
             return true;
         };
