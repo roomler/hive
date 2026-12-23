@@ -69,7 +69,8 @@
 //!   and it begins again with every new size. A panel that moves its lines takes its keys before all
 //!   of them were on a frame, and holds back its answers itself ([`crate::extend::Panel::moves`]). The
 //!   wait begins again at the end of the frame with which it has shown them all, so that no key that
-//!   was typed ahead of the last line answers it.
+//!   was typed ahead of the last line answers it. A key that is passed over does nothing by itself, but
+//!   the panel hears of it ([`crate::extend::Panel::passed`]), as it may correct a choice.
 //! - **The narrowing.** A new choice makes everything stale, connects the stream again after the
 //!   load of the new choice, and is remembered by the binary for the next start. A load that was
 //!   under way for the choice before is passed over.
@@ -121,8 +122,9 @@ pub const SLEEP_MS: u64 = 5_000;
 /// than the letters of a paste stand apart, and those of a person who types, and about as long as a
 /// person takes to read a question. So neither a paste that a terminal gives as keys nor a word typed
 /// into the wrong window, whose letter opened the question, answers it with what comes after that
-/// letter, however long it is.
-pub const SETTLE_MS: u64 = 500;
+/// letter, however long it is. And it is longer than a keyboard takes until it repeats a key that is
+/// held down, up to 660 ms on some desktops, so that such a key does not answer what it opened.
+pub const SETTLE_MS: u64 = 750;
 
 /// The longest that [`drive`] waits for a timer before it asks the cockpit again what is due, a
 /// minute. So the cockpit is given a time at least once a minute, and a time earlier than the
@@ -722,6 +724,14 @@ impl Cockpit {
             return;
         }
         if !matches!(key, Key::Esc | Key::Ctrl('c')) && self.passes(read, now, effects) {
+            // It answers nothing, but it may correct what the key before it chose, and the panel alone
+            // knows that.
+            if let Some(Overlay::Panel(panel)) = &mut self.view.overlay
+                && panel.passed(key)
+            {
+                self.rest = Rest::Undrawn;
+                draw(effects);
+            }
             return;
         }
         let leaving = core::mem::take(&mut self.leaving);
@@ -1354,6 +1364,7 @@ mod tests {
                 Key::Char('w') => Some(Reply::Say("Choose a row first.".to_owned())),
                 Key::Char('y') => Some(Reply::Open(Box::new(OfTheInbox(false)))),
                 Key::Char('u') => Some(Reply::Open(Box::new(Long::default()))),
+                Key::Char('t') => Some(Reply::Open(Box::new(Choice(Vec::new())))),
                 _ => None,
             }
         }
@@ -1449,6 +1460,102 @@ mod tests {
         }
     }
 
+    /// A question that a digit answers and Enter confirms, with the keys that it heard were passed over.
+    /// One of them but `j` takes the digit back.
+    struct Choice(Vec<Key>);
+
+    impl Panel for Choice {
+        fn title(&self) -> String {
+            format!("{:?}", self.0)
+        }
+
+        fn lines(&self, _: u16) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn on_key(&mut self, key: Key) -> PanelStep {
+            match key {
+                Key::Char('1') => {
+                    self.0.clear();
+                    PanelStep::Settle
+                }
+                Key::Enter if self.0.iter().all(|key| *key == Key::Char('j')) => {
+                    PanelStep::Ask(pause())
+                }
+                _ => PanelStep::Stay,
+            }
+        }
+
+        fn passed(&mut self, key: Key) -> bool {
+            self.0.push(key);
+            key != Key::Char('j')
+        }
+    }
+
+    #[test]
+    fn a_panel_hears_once_of_each_key_that_is_passed_over_and_the_key_does_nothing_else() {
+        let heard = |cockpit: &Cockpit| match &cockpit.view.overlay {
+            Some(Overlay::Panel(panel)) => panel.title(),
+            _ => "closed".to_owned(),
+        };
+        for (between, sends) in [
+            (None, true),
+            (Some(Key::Char('j')), true),
+            (Some(Key::Char('2')), false),
+        ] {
+            let mut cockpit = asking();
+            typed(&mut cockpit, Key::Char('t'), at(0));
+            typed(&mut cockpit, Key::Char('1'), at(SETTLE_MS));
+            assert_eq!(
+                heard(&cockpit),
+                "[]",
+                "a key that it took is not passed over"
+            );
+            let mut last = SETTLE_MS;
+            if let Some(key) = between {
+                last += SETTLE_MS - 1;
+                let effects = typed(&mut cockpit, key, at(last));
+                assert_eq!(effects, [Effect::Draw]);
+                assert_eq!(heard(&cockpit), format!("{:?}", [key]));
+            }
+            // The rest begins anew, and Enter confirms what still stands after it.
+            let effects = typed(&mut cockpit, Key::Enter, at(last + SETTLE_MS));
+            assert_eq!(asks(&effects), sends, "{between:?}");
+        }
+
+        // One that waited while the frame of the question was drawn is heard as well. Where it changes
+        // the question, the rest begins with the frame that shows the new one, else it goes on.
+        for (key, sends) in [(Key::Char('j'), true), (Key::Char('2'), false)] {
+            let mut cockpit = asking();
+            typed(&mut cockpit, Key::Char('t'), at(0));
+            cockpit.on(Input::Key(Key::Char('1'), at(1_000)), at(1_000));
+            cockpit.drawn(at(5_000), WHOLE);
+            let effects = cockpit.on(Input::Key(key, at(4_000)), at(5_001));
+            assert_eq!(heard(&cockpit), format!("{:?}", [key]));
+            assert_eq!(effects.contains(&Effect::Draw), !sends);
+            if !sends {
+                assert!(matches!(cockpit.rest, Rest::Undrawn));
+                cockpit.drawn(at(6_000), WHOLE);
+            }
+            let effects = cockpit.on(Input::Key(Key::Enter, at(5_000 + SETTLE_MS)), at(9_000));
+            assert_eq!(asks(&effects), sends, "{key:?}");
+        }
+
+        // The two that leave a question are never passed over, and a question that holds no choice
+        // stands as it was.
+        let mut cockpit = asking();
+        typed(&mut cockpit, Key::Char('t'), at(0));
+        typed(&mut cockpit, Key::Esc, at(1));
+        assert_eq!(heard(&cockpit), "closed");
+        typed(&mut cockpit, Key::Char('z'), at(1_000));
+        typed(&mut cockpit, Key::Char('2'), at(1_001));
+        assert!(asks(&typed(
+            &mut cockpit,
+            Key::Enter,
+            at(1_001 + SETTLE_MS)
+        )));
+    }
+
     #[test]
     fn a_long_question_takes_no_answer_that_was_typed_ahead_of_its_last_line() {
         let last = format!("line {}.", Long::LINES - 1);
@@ -1504,7 +1611,11 @@ mod tests {
             let effects = typed(&mut cockpit, Key::Enter, at(ms));
             assert!(!asks(&effects), "a held key at {ms}");
         }
-        assert!(asks(&typed(&mut cockpit, Key::Enter, at(9_500))));
+        assert!(asks(&typed(
+            &mut cockpit,
+            Key::Enter,
+            at(9_000 + SETTLE_MS)
+        )));
     }
 
     #[test]
