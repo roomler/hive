@@ -1,0 +1,24 @@
+ HIVE  laptop, 2 nodes online, projects: all                   Fri 4 Jan  10:00
++-+- the standing rules that your files declare -----------------------------+-+
+| |   A yes waits until you have seen all of it.                             | |
+| |   j k  read on    esc  leave                                             | |
++-|                                                                          |-+
+| |   The standing rules were confirmed last at 2030-01-07T08:00:00.000Z,    | |
+| |   recorded as the event 019af463-8f9b-7007-8203-040506070809.            | |
+| |                                                                          | |
+| |   THE RULES, in the order in which Hive asks them                        | |
+| |                                                                          | |
+| |   Rule 1                                                                 | |
+| |   | tests                                                                | |
+| |   In force, as it was confirmed.                                         | |
+| |   It SAYS YES for you to a call of a tool of these classes:              | |
+| |   | execute                                                              | |
+| |   It does so where all that the call asks fits one of these patterns, in | |
+| |   which * stands for anything:                                           | |
++-|   | cargo test*                                                          |-+
+| |   It ALSO says yes to a call that publishes.                             | |
+| |   It holds in these projects alone:                                      | |
+| |   | clients/acme                                                         | |
+| |   +89 more                                                               | |
++-+--------------------------------------------------------------------------+-+
+ j k  l h  enter  g G  ctrl+u ctrl+d  i inbox  p  ?  x  q quit  a  d  s  z  r

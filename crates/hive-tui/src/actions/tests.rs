@@ -493,7 +493,7 @@ fn the_key_line_names_the_keys_of_steering() {
     let wide = draw::text(&shown, 160, 30);
     let line = wide.lines().last().unwrap_or_default();
     assert!(
-        line.contains("s stop") && line.contains("z pause"),
+        line.contains("s stop") && line.contains("z pause") && line.contains("r rules"),
         "the key line: {line}"
     );
     let narrow = frame(&page, &view);

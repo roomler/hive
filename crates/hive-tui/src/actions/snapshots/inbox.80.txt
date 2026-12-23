@@ -27,4 +27,4 @@
 |           wk 78% out in 22h00m        |                                      |
 | 3f9a0c12  no limit read yet           | cache hit 97%  cold starts 4  $11.00 |
 +---------------------------------------+--------------------------------------+
- j k  l h  enter  g G  ctrl+u ctrl+d  i inbox  p  ?  x  q quit  a  d  s  z
+ j k  l h  enter  g G  ctrl+u ctrl+d  i inbox  p  ?  x  q quit  a  d  s  z  r

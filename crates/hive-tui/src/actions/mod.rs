@@ -8,8 +8,10 @@
 //! - `s` stops the session, `POST /v1/sessions/<session>/stop`.
 //! - `z` pauses it, `POST /v1/sessions/<session>/interrupt`: the turn is interrupted, and the
 //!   session waits for its next prompt, which undoes the pause.
+//! - `r` opens the standing rules that the definition files declare, to be read and confirmed as a
+//!   whole ([`rules::panel`]). It needs no marked row.
 //!
-//! Neither sends anything by itself. Each opens a question ([`Confirm`]) that names the action, the
+//! None sends anything by itself. The first two open a question ([`Confirm`]) that names the action, the
 //! agent, its run with the path of its project, the session, and its node where the installation has
 //! more than one. Enter confirms it, and every other key closes it and does nothing else, so a key
 //! held down and a word typed into the wrong window send nothing. The question is drawn whole or takes
@@ -52,6 +54,10 @@ pub const BINDINGS: &[Binding] = &[
     Binding {
         keys: "z",
         does: "pause",
+    },
+    Binding {
+        keys: "r",
+        does: "rules",
     },
 ];
 
@@ -149,6 +155,7 @@ impl Extension for Steer {
                     None => Reply::Say(CHOOSE.to_owned()),
                 });
             }
+            Key::Char('r') => return Some(Reply::Open(Box::new(rules::panel::Rules::new()))),
             _ => return None,
         };
         let Some(selected) = selected else {
