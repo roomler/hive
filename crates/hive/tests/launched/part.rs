@@ -322,19 +322,18 @@ impl KnownSessions for Unknown {
     }
 }
 
-/// The context of the tests: a clock that stands, entropy of a seed that each observation has of its
-/// own, as each draw of a daemon is new, and nothing known but the account of each session, where one
-/// is given.
-struct Standing(Option<AccountRef>);
+/// The context of the tests: a clock, which stands unless a test gives another, entropy of a seed that
+/// each observation has of its own, as each draw of a daemon is new, and nothing known but the
+/// account of each session, where one is given.
+struct Standing(Option<AccountRef>, Arc<dyn Clock>);
 
 impl Observing for Standing {
     fn with(&self, observe: &mut dyn FnMut(&Cx<'_>)) {
-        let clock = SimulatedClock::new(at());
         static SEEDS: AtomicU64 = AtomicU64::new(1);
         let entropy = SeededEntropy::new(SEEDS.fetch_add(1, Ordering::SeqCst));
         observe(&Cx::new(
             NodeId::new(at(), [7; RANDOM_BYTES]),
-            &clock,
+            &*self.1,
             &entropy,
             &Unknown(self.0.clone()),
         ));
@@ -570,6 +569,18 @@ fn part_knowing(
     keeper: Keeper,
     able: &[Capability],
 ) -> Launched {
+    let standing = Arc::new(SimulatedClock::new(at()));
+    part_observing(Standing(account, standing), seams, intake, keeper, able)
+}
+
+/// The part of [`part_able`], whose streams are observed in this context.
+fn part_observing(
+    observing: Standing,
+    seams: LaunchSeams,
+    intake: Arc<dyn Intake>,
+    keeper: Keeper,
+    able: &[Capability],
+) -> Launched {
     let mut declared = declaration();
     for capability in able {
         declared
@@ -583,7 +594,7 @@ fn part_knowing(
     Launched::new(Given {
         keeper,
         declaration: declared,
-        observing: Arc::new(Standing(account)),
+        observing: Arc::new(observing),
         intake,
         entropy: Arc::new(SeededEntropy::new(SEED.fetch_add(1, Ordering::SeqCst))),
         seams,
@@ -3670,12 +3681,24 @@ fn a_limit_in_the_stream_is_taken_once_for_the_account_that_the_session_was_plac
         Step::Limit {
             window: "five_hour".into(),
             used_percent: 87,
-            resets_at_ms: 60_000,
+            // Ten years, whichever clock the scenario starts by.
+            resets_at_ms: 315_360_000_000,
         },
     );
     let daemon = Daemon::new(home.folder()).with_kit(&kit, steps);
+    // The clock of the keepers, by which the lines come.
+    let part = |taken: &Arc<Taken>| {
+        part_observing(
+            Standing(None, Arc::new(SystemClock)),
+            every_seam(home.folder()),
+            Arc::clone(taken) as Arc<dyn Intake>,
+            helper(&kit, AGAIN_MOST),
+            &[],
+        )
+    };
     let taken = Arc::new(Taken::default());
-    let mut launched = part(every_seam(home.folder()), &kit, &taken);
+    let mut launched = part(&taken);
+    let began = SystemClock.now();
     daemon.start(&mut launched);
     let session = daemon
         .ask(
@@ -3702,14 +3725,15 @@ fn a_limit_in_the_stream_is_taken_once_for_the_account_that_the_session_was_plac
     assert!(
         limits
             .iter()
-            .all(|limit| *limit == (placed_account(), at())),
+            .all(|(account, came)| *account == placed_account()
+                && (began..=SystemClock.now()).contains(came)),
         "a limit is of another account, or later than now: {limits:?}"
     );
     let told = stream_lines(&folder).len();
 
     // Every line is given again, and no limit.
     let whole = |taken: &Arc<Taken>| {
-        let mut again = part(every_seam(home.folder()), &kit, taken);
+        let mut again = part(taken);
         daemon.start(&mut again);
         daemon.within("the stream is given again", || taken.count(session) >= told);
         drop(again);
@@ -3734,7 +3758,7 @@ fn a_limit_in_the_stream_is_taken_once_for_the_account_that_the_session_was_plac
     daemon.within("each line has its time", || {
         times().lines().count() == stream_lines(&folder).len()
     });
-    let before = at().unix_millis() - 3_600_000;
+    let before = began.unix_millis() - 3_600_000;
     let earlier: String = times()
         .lines()
         .map(|line| line.split_once(' ').expect("a byte and a time").0)
@@ -3748,6 +3772,12 @@ fn a_limit_in_the_stream_is_taken_once_for_the_account_that_the_session_was_plac
         vec![(placed_account(), came); limits.len()],
         "a limit does not have the time at which its line came"
     );
+}
+
+/// When the sessions that a test leaves for the part were launched: a day before the time of the
+/// tests.
+fn launched_at() -> i64 {
+    at().unix_millis() - 86_400_000
 }
 
 /// Leaves in `home` the session `n` of the account of the tests, whose keeper is gone, with these
@@ -3773,6 +3803,8 @@ fn gone_with(home: &Home, n: u8, lines: &[(serde_json::Value, Option<i64>)]) -> 
     })
     .to_string()
     .into();
+    let launched = Timestamp::from_unix_millis(launched_at()).expect("a time");
+    kept["agent"] = AgentId::new(launched, [2; RANDOM_BYTES]).to_string().into();
     std::fs::write(folder.join(KEPT), kept.to_string()).expect("the record");
     let (mut stream, mut times) = (String::new(), String::new());
     for (line, came) in lines {
@@ -3904,6 +3936,26 @@ fn a_line_that_the_intake_refuses_loses_no_limit_and_repeats_none() {
     }
 }
 
+/// A refusal whose reset is ahead has the time of now where nobody kept its own. So one that was
+/// given before is given no second time at a restart: it would stand as a new one each time.
+#[test]
+fn a_refusal_that_was_given_is_not_given_again() {
+    let refusal = (limit_line("rejected", 1.0, 3_600), None);
+    let line = format!("{}\n", refusal.0).len();
+    for (taken, expected) in [(0, vec![(1_000_000, at().unix_millis())]), (line, vec![])] {
+        let home = Home::new("launched-part-limit-refusal").expect("a folder");
+        gone_with(&home, 1, std::slice::from_ref(&refusal));
+        let kept = home.folder().join(SESSIONS).join("session-1").join(LIMITS);
+        let limits = serde_json::json!({ "account": placed_account(), "taken": taken });
+        std::fs::write(&kept, limits.to_string()).expect("the place");
+        assert_eq!(
+            limits_left(&home, None),
+            expected,
+            "the limits before the byte {taken} were taken: look at limit in crates/hive-claude/src/launch/control.rs"
+        );
+    }
+}
+
 /// Another account than that of the tests.
 fn another_account() -> AccountRef {
     AccountRef::Fingerprint {
@@ -3996,13 +4048,24 @@ fn a_part_that_starts_before_a_limit_is_kept_as_taken_gives_the_store_one_readin
         Step::Limit {
             window: "five_hour".into(),
             used_percent: 87,
-            resets_at_ms: 60_000,
+            // Ten years, whichever clock the scenario starts by.
+            resets_at_ms: 315_360_000_000,
         },
     );
     let daemon = Daemon::new(home.folder()).with_kit(&kit, steps);
     let hangs = Arc::new(Hangs::default());
-    let intake = Arc::clone(&hangs) as Arc<dyn Intake>;
-    let mut launched = part_into(home.folder(), &kit, intake, 60_000);
+    // The clock of the keepers, by which the lines come.
+    let part = |intake: Arc<dyn Intake>| {
+        part_observing(
+            Standing(None, Arc::new(SystemClock)),
+            every_seam(home.folder()),
+            intake,
+            helper(&kit, AGAIN_MOST),
+            &[],
+        )
+    };
+    let mut launched = part(Arc::clone(&hangs) as Arc<dyn Intake>);
+    let began = SystemClock.now();
     daemon.start(&mut launched);
     let session = daemon
         .ask(
@@ -4018,7 +4081,7 @@ fn a_part_that_starts_before_a_limit_is_kept_as_taken_gives_the_store_one_readin
     });
     drop(launched);
     let taken = Arc::new(Taken::default());
-    let mut next = part(every_seam(home.folder()), &kit, &taken);
+    let mut next = part(Arc::clone(&taken) as Arc<dyn Intake>);
     daemon.start(&mut next);
     daemon.within(
         "the limit is given again: this test no longer starts a part in the gap",
@@ -4027,12 +4090,21 @@ fn a_part_that_starts_before_a_limit_is_kept_as_taken_gives_the_store_one_readin
     drop(next);
     hangs.go.store(true, Ordering::SeqCst);
 
+    let first = hangs.taken.limited(session);
+    assert!(
+        matches!(&first[..], [(account, came)] if *account == placed_account() && *came >= began),
+        "the limit is not one of the account with the time at which it came: {first:?}"
+    );
+    assert_eq!(
+        taken.limited(session),
+        first,
+        "the second is another reading"
+    );
     let mut store = MemoryStore::new(StoreId::new(hive_core::clock::Draw::given(
         at(),
         [11; RANDOM_BYTES],
     )));
     for taken in [&hangs.taken, &*taken] {
-        assert_eq!(taken.limited(session), [(placed_account(), at())]);
         store
             .append(limits_as_text(taken))
             .expect("the store takes them");
@@ -4206,10 +4278,17 @@ fn a_limit_without_its_time_or_of_a_window_that_was_reset_gives_no_reading() {
             Some(now - 5_000),
             Ok((500_000, now - 5_000)),
         ),
+        (limit_line("allowed", 0.5, 1), Some(now + 1), Err(&no_time)),
+        (limit_line("allowed", 0.5, 1), Some(now), Ok((500_000, now))),
         (
             limit_line("allowed", 0.5, 1),
-            Some(now + 5_000),
-            Ok((500_000, now)),
+            Some(launched_at() - 1),
+            Err(&no_time),
+        ),
+        (
+            limit_line("allowed", 0.5, 1),
+            Some(launched_at()),
+            Ok((500_000, launched_at())),
         ),
     ] {
         let home = Home::new("launched-part-limit-untimed").expect("a folder");
@@ -4236,6 +4315,50 @@ fn a_limit_without_its_time_or_of_a_window_that_was_reset_gives_no_reading() {
             Ok(limit) => assert_eq!((limits, skipped), (vec![limit], vec![]), "{what}"),
             Err(why) => assert_eq!((limits, skipped), (vec![], vec![why]), "{what}"),
         }
+    }
+}
+
+/// A file of the times that does not read for a moment moves no limit and takes none away: the part
+/// looks again. One that never reads holds the stream for a few looks, once, and its limits have no
+/// time.
+#[test]
+fn a_time_that_does_not_read_for_a_moment_is_looked_at_again() {
+    let came = at().unix_millis() - 1_000;
+    let line = |share| (limit_line("allowed", share, 3_600), Some(came));
+    for mends in [true, false] {
+        let home = Home::new("launched-part-limit-moment").expect("a folder");
+        let session = gone_with(&home, 1, &[line(0.4), line(0.5)]);
+        let times = home.folder().join(SESSIONS).join("session-1").join(ARRIVED);
+        let aside = times.with_extension("aside");
+        std::fs::rename(&times, &aside).expect("the times");
+        // A folder in its place does not read on any system.
+        std::fs::create_dir(&times).expect("a folder");
+        let daemon = Daemon::new(home.folder());
+        let taken = Arc::new(Taken::default());
+        let mut launched = part(LaunchSeams::default(), home.folder(), &taken);
+        daemon.start(&mut launched);
+        daemon.within("the part looks again", || {
+            daemon.diagnosed().contains("it is looked at again")
+        });
+        if mends {
+            std::fs::remove_dir(&times).expect("the folder");
+            std::fs::rename(&aside, &times).expect("the times");
+        }
+        daemon.within("the stream is given", || launched.held().is_empty());
+        drop(launched);
+        let time = Timestamp::from_unix_millis(came).expect("a time");
+        let expected = vec![(placed_account(), time); if mends { 2 } else { 0 }];
+        assert_eq!(
+            taken.limited(session),
+            expected,
+            "the times read again: {mends}: look at looked in crates/hive/src/daemon/launched/part.rs"
+        );
+        let said = daemon.diagnosed();
+        assert_eq!(
+            said.matches("it is looked at again").count(),
+            1,
+            "a session whose times never read waits once: {said}"
+        );
     }
 }
 

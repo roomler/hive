@@ -20,7 +20,8 @@ use hive_core::name::HarnessName;
 use hive_rules::contract::{Answer, Point};
 
 use crate::launch::control::{ClaudeControl, Seams};
-use crate::{conversation, hooks, reply, statusline, telemetry, transcript, versions};
+use crate::launch::stream;
+use crate::{conversation, hooks, reply, statusline, steer, telemetry, transcript, versions};
 
 #[cfg(test)]
 mod suite;
@@ -77,7 +78,8 @@ impl ClaudeCode {
     /// An adapter that observes and controls the sessions that it launches over these seams
     /// (block B32).
     pub fn controlling(seams: Seams) -> Self {
-        let declaration = declaration();
+        let mut declaration = declaration();
+        declaration.capabilities.extend(steer::capabilities());
         Self {
             control: Some(ClaudeControl::new(declaration.clone(), seams)),
             declaration,
@@ -106,6 +108,7 @@ impl Adapter for ClaudeCode {
                 input.resume,
                 cx,
             )),
+            Source::LaunchStream => Ok(stream::observe_named(&self.declaration, input, cx)),
             _ => Err(ObserveError::NotMySource),
         }
     }

@@ -12,8 +12,8 @@
 //! | `system` `permission_denied` | `permission.decided` as `deny` and `tool.finished` as `refused`, as `PermissionDenied` writes them | derived from the `tool_use_id` |
 //! | `rate_limit_event` | `account.limit_observed` of the account that Hive gave the session, where the declaration names the stream as the writer of that kind, by the rules of [`limits`] | made |
 //!
-//! Every other line gives nothing, and no skip: the calls and their ends, the turns and their
-//! ends are the hooks'. A model request is not written yet: no line of the stream names the
+//! Every other line gives no event, and is named as not read ([`passed`]): the calls and their
+//! ends, the turns and their ends are the hooks'. A model request is not written yet: no line of the stream names the
 //! prompt of its turn as the hooks name it, which the live sitting confirms.
 //!
 //! A request names no session and no turn. The session is the launch's, which the reader of the
@@ -56,7 +56,7 @@ use hive_core::event::{
     Data, Event, EventFields, EventId, EventKey, Kind, KindName, ReportKey, Source, permission,
     session, tool,
 };
-use hive_core::id::{AgentId, ExternalId, TurnId};
+use hive_core::id::{AgentId, ExternalId, ReportedName, TurnId};
 use hive_core::placement::DialSetting;
 use serde::Deserialize;
 use serde_json::Value;
@@ -76,6 +76,16 @@ pub const NOT_A_LINE: Skipped = Skipped::Unreadable {
 /// The skip of a line that names another session than the launch's.
 pub const ANOTHER_SESSION: Skipped = Skipped::Unreadable {
     what: "a line of the stream that names another session than the launch's",
+};
+
+/// The skip of a line that names no session, where no launch says whose it is.
+pub const NO_SESSION: Skipped = Skipped::Unreadable {
+    what: "a line of the stream that names no session, read with no launch that says whose it is",
+};
+
+/// The skip of a line whose type is no name.
+pub const NO_TYPE: Skipped = Skipped::Unreadable {
+    what: "a line of the stream whose type is no name",
 };
 
 /// The skip of a start that names no folder.
@@ -254,6 +264,26 @@ pub fn init_version(bytes: &[u8], session: &ExternalId) -> Option<Option<Harness
     )
 }
 
+/// Turns one line of a stream into events where no launch says whose it is, as the adapter reads one
+/// that it is handed: the line of the session that it names. A line that names none is skipped.
+pub fn observe_named(declaration: &Declaration, input: Input<'_>, cx: &Cx<'_>) -> Observed {
+    /// What names the session of a line.
+    #[derive(Deserialize)]
+    struct Named {
+        session_id: Option<String>,
+    }
+    let session = serde_json::from_slice::<Named>(input.bytes)
+        .ok()
+        .and_then(|named| ExternalId::from_reported(named.session_id?.as_str()).ok());
+    if let Some(session) = session {
+        return observe(declaration, input, &session, cx);
+    }
+    let mut observed = Observed::default();
+    token(declaration, input.stated.cloned(), &mut observed);
+    observed.skipped.push(NO_SESSION);
+    observed
+}
+
 /// Turns one line of the stream of the launched session `session` into events.
 pub fn observe(
     declaration: &Declaration,
@@ -316,7 +346,10 @@ pub fn observe(
             place.limit(input.bytes, &mut observed);
             None
         }
-        _ => None,
+        _ => {
+            observed.skipped.push(passed(input.bytes));
+            None
+        }
     };
     let seen = Seen::new(
         place.tree.session,
@@ -327,6 +360,36 @@ pub fn observe(
         }),
     );
     observed.with_seen(vec![seen])
+}
+
+/// The skip of a line that the reader takes nothing of: its type, with the subtype of a line of the
+/// system or of a request, as `system/compact_boundary`.
+fn passed(bytes: &[u8]) -> Skipped {
+    /// What names a line.
+    #[derive(Deserialize)]
+    struct Named {
+        r#type: String,
+        subtype: Option<String>,
+        request: Option<Asks>,
+    }
+    /// What names a request.
+    #[derive(Deserialize)]
+    struct Asks {
+        subtype: Option<String>,
+    }
+    let name = serde_json::from_slice::<Named>(bytes)
+        .ok()
+        .and_then(|line| {
+            let subtype = line
+                .subtype
+                .or_else(|| line.request.and_then(|request| request.subtype));
+            let name = subtype.map_or_else(
+                || line.r#type.clone(),
+                |subtype| format!("{}/{subtype}", line.r#type),
+            );
+            ReportedName::from_reported(&name)
+        });
+    name.map_or(NO_TYPE, |point| Skipped::PointNotRead { point })
 }
 
 /// The token of a tested version, or the warning of an untested one or of none.

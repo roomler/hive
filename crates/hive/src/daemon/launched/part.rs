@@ -273,6 +273,15 @@ pub const ACT_MOST: u64 = 600_000;
 /// up to [`AGAIN_FIRST`].
 const LOOK_FIRST: u64 = 20;
 
+/// How often the part looks at what is kept of a limit that does not read, as while another program
+/// holds the file, before it goes on without it. A session of which that happened is looked at once
+/// for each line after it.
+const LOOKS_MOST: u32 = 5;
+
+/// The first pause, in milliseconds by the daemon's clock, between two of these looks. Each pause
+/// after it is twice as long.
+const LOOKS_FIRST: u64 = 50;
+
 /// The longest pause, in milliseconds by the daemon's clock, before the part asks again for the end
 /// of the tree of a session whose keeper is gone, where a process of the tree may run that the part
 /// could not end: an hour, since what holds the harness's id then, often a process of another user
@@ -415,6 +424,9 @@ pub(super) struct Shared {
     /// The line of a limit that each thread gives to its sink now, which keeps its place once the
     /// intake took it.
     places: Mutex<HashMap<ThreadId, Place>>,
+    /// The sessions of which what is kept of their limits did not read at any of its looks
+    /// ([`LOOKS_MOST`]).
+    unread: Mutex<BTreeSet<SessionId>>,
 }
 
 /// The part while it runs.
@@ -502,7 +514,7 @@ impl Versions {
         if harness != self.shared.given.declaration.harness.as_str() {
             return None;
         }
-        let (holding, _) = named(&self.shared, session)?;
+        let (holding, ..) = named(&self.shared, session)?;
         let held: Held = serde_json::from_str(&holding.kept.reach).ok()?;
         HarnessVersion::from_reported(&held.version).ok()
     }
@@ -691,6 +703,7 @@ impl Launched {
                 short: Mutex::default(),
                 limits: Mutex::default(),
                 places: Mutex::default(),
+                unread: Mutex::default(),
             }),
         }
     }
@@ -921,6 +934,63 @@ impl Sink for SessionSink {
 /// agent that its launch was placed in, whatever the daemon's context knows of the launch.
 struct Answering {
     shared: Arc<Shared>,
+    clock: Arc<dyn Clock>,
+}
+
+impl Answering {
+    /// What `look` says of a line from what is kept of the limits of the session `session`. Where
+    /// a file does not read, it looks again after a pause, on the thread of the stream, so that no
+    /// limit loses its time because of a moment, at most [`LOOKS_MOST`] times, and then goes on with
+    /// what `look` gives beside the error. Nothing more is given once the part shuts.
+    fn looked(
+        &self,
+        session: SessionId,
+        diagnostics: &Diagnostics,
+        open: &AtomicBool,
+        look: impl Fn() -> Result<Came, (io::Error, Came)>,
+    ) -> Came {
+        let unread = || {
+            self.shared
+                .unread
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        let say = |error: &io::Error, then: &str| {
+            diagnostics.say(format!(
+                "launched: what is kept of a limit in the stream of the session {session} does not read: {error}; {then}"
+            ));
+        };
+        let (_awake, pauses) = mpsc::channel();
+        let looks = if unread().contains(&session) {
+            1
+        } else {
+            LOOKS_MOST
+        };
+        let mut pause = LOOKS_FIRST;
+        for left in (0..looks).rev() {
+            match look() {
+                Ok(came) => {
+                    unread().remove(&session);
+                    return came;
+                }
+                Err((error, instead)) if left == 0 => {
+                    say(&error, "the line is read without it");
+                    unread().insert(session);
+                    return instead;
+                }
+                Err((error, _)) => {
+                    if pause == LOOKS_FIRST {
+                        say(&error, "it is looked at again");
+                    }
+                    if !paused(&*self.clock, pause, &pauses, open) {
+                        break;
+                    }
+                    pause *= 2;
+                }
+            }
+        }
+        Came::Given
+    }
 }
 
 impl Observing for Answering {
@@ -936,26 +1006,30 @@ impl Observing for Answering {
     }
 
     fn came(&self, session: &ExternalId, at: u64, now: Timestamp) -> Came {
-        let Some((holding, diagnostics)) = named(&self.shared, &session.reported()) else {
+        let Some((holding, diagnostics, open)) = named(&self.shared, &session.reported()) else {
             return Came::Given;
         };
         let folder = holding.folder;
-        let unread = |error: io::Error, instead| {
-            diagnostics.say(format!(
-                "launched: what is kept of a limit in the stream of the session {} does not read: {error}",
-                holding.kept.session
-            ));
-            instead
+        // A clock that was set, or a time that was cut, gives no time before the launch of the
+        // session or after now.
+        let within = |came: &Timestamp| {
+            *came <= now
+                && holding
+                    .kept
+                    .agent
+                    .made_at()
+                    .is_none_or(|made| made <= *came)
         };
-        let came = match Limits::of(&folder) {
-            Ok(limits) if at < limits.taken => Came::Given,
-            // A clock that was set back since gives no reading of a time to come.
-            Ok(_) => arrived(&folder, at)
-                .map(|came| came.map_or(Came::Unknown, |came| Came::At(came.min(now))))
-                .unwrap_or_else(|error| unread(error, Came::Unknown)),
-            // Neither its account nor what was given of it is known, so nothing more is given.
-            Err(error) => unread(error, Came::Given),
-        };
+        let came = self.looked(holding.kept.session, &diagnostics, &open, || {
+            // Where its limits do not read, neither its account nor what was given of it is known,
+            // so nothing more is given.
+            let limits = Limits::of(&folder).map_err(|error| (error, Came::Given))?;
+            if at < limits.taken {
+                return Ok(Came::Given);
+            }
+            let came = arrived(&folder, at).map_err(|error| (error, Came::Unknown))?;
+            Ok(came.filter(within).map_or(Came::Unknown, Came::At))
+        });
         if came != Came::Given {
             self.shared
                 .places
@@ -975,8 +1049,9 @@ struct Place {
     at: u64,
 }
 
-/// The session that the harness names `session`, as the part holds it, with the daemon's log.
-fn named(shared: &Shared, session: &str) -> Option<(Holding, Diagnostics)> {
+/// The session that the harness names `session`, as the part holds it, with the daemon's log and
+/// whether the part is open.
+fn named(shared: &Shared, session: &str) -> Option<(Holding, Diagnostics, Arc<AtomicBool>)> {
     let running = shared
         .running
         .lock()
@@ -985,7 +1060,11 @@ fn named(shared: &Shared, session: &str) -> Option<(Holding, Diagnostics)> {
     let holding = running.held.values().find(|holding| {
         serde_json::from_str::<Held>(&holding.kept.reach).is_ok_and(|held| held.session == session)
     })?;
-    Some((holding.clone(), running.diagnostics.clone()))
+    Some((
+        holding.clone(),
+        running.diagnostics.clone(),
+        Arc::clone(&running.open),
+    ))
 }
 
 /// What Hive knows of the sessions in the context of [`Answering`].
@@ -1069,6 +1148,7 @@ impl Part for Launched {
                 sessions: sessions.clone(),
                 observing: Arc::new(Answering {
                     shared: Arc::clone(&self.shared),
+                    clock: Arc::clone(with.clock),
                 }),
             },
         ));
