@@ -54,6 +54,14 @@ pub struct Held {
 pub trait Lines: Send + Sync {
     /// Takes one line, without its line feed, which begins at this byte of the stream.
     fn line(&self, at: u64, line: &[u8]);
+
+    /// The process that wrote the stream has ended: each line from now on is of the past, and the last of
+    /// them ends the stream. Nothing that a line asks waits for an answer.
+    fn over(&self) {}
+
+    /// No line comes any more, though the stream was not given to its end by its process: it is over
+    /// ([`Lines::over`]), or whoever gave it gave up.
+    fn left(&self) {}
 }
 
 /// The error of a line that a process was given before and takes once, inside an [`io::Error`] of the
@@ -136,6 +144,8 @@ pub trait Spawn: Send + Sync {
     /// Takes the process up again, and gives its lines from this byte of its stream to `lines`.
     /// It changes nothing of the session. The error is of the kind `NotConnected` where the process
     /// no longer runs, and of another kind where the process was not reached and may still run, as
-    /// where it did not answer: the control takes only the first for a session that is gone.
+    /// where it did not answer: the control takes only the first for a session that is gone. Where the spawn
+    /// gives the lines of a process that ended all the same, it says so first ([`Lines::over`]), and after the
+    /// last of them ([`Lines::left`]).
     fn attach(&self, process: &str, from: u64, lines: Arc<dyn Lines>) -> io::Result<()>;
 }

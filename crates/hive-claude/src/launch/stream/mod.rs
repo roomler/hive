@@ -62,8 +62,9 @@ use hive_core::event::{
     Data, Event, EventFields, EventId, EventKey, Kind, KindName, ReportKey, Source, permission,
     session, tool,
 };
-use hive_core::id::{AgentId, ExternalId, ReportedName, TurnId};
+use hive_core::id::{AgentId, ExternalId, RANDOM_BYTES, ReportedName, TurnId};
 use hive_core::placement::DialSetting;
+use hive_core::time::Timestamp;
 use hive_rules::guard::halves::made_whole;
 use serde::Deserialize;
 use serde_json::Value;
@@ -529,7 +530,7 @@ pub fn observe_unheld(
         place.request(&waiting.tool, &open, Some(words), &mut observed);
         true
     } else {
-        place.unread(agent, turn, words, &mut observed);
+        place.unread(agent, turn, (&waiting.request, words), &mut observed);
         false
     };
     let seen = Seen::new(place.tree.session, session.clone(), None);
@@ -674,16 +675,45 @@ impl Place<'_> {
         }
     }
 
-    /// A request whose call or tool does not read, of the agent `agent` in the turn `turn`. It names no call,
-    /// so its id is made, and a stream that is read again tells it again.
-    fn unread(&self, agent: AgentId, turn: TurnId, words: String, observed: &mut Observed) {
-        let Ok(drawn) = draw(self.cx.clock, self.cx.entropy) else {
+    /// The made id of the request of a permission that the harness gave the id `request` and that names no
+    /// call: of the time at which the agent of the session was made, or of no time where Hive did not make it,
+    /// and of the bytes that the request would have as a key.
+    fn made_of(&self, request: ExternalId) -> EventId {
+        let key = EventId::derived(&EventKey {
+            session: self.tree.session,
+            kind: KindName::of::<permission::Requested>(),
+            harness_id: request,
+        });
+        // The six bytes before the version and the four last ones, which hold neither it nor the variant.
+        let mut bytes = [0; RANDOM_BYTES];
+        let (first, last) = bytes.split_at_mut(6);
+        first.copy_from_slice(&key.as_bytes()[..6]);
+        last.copy_from_slice(&key.as_bytes()[12..]);
+        let at = self.tree.agent.made_at().unwrap_or(Timestamp::MIN);
+        EventId::new(at, bytes)
+    }
+
+    /// A request whose call or tool does not read, of the agent `agent` in the turn `turn`, with its own id
+    /// and its words. It names no call, so it has no key and its id is a made one. That is made of the id of the
+    /// request, so a stream that is read again tells the same event ([`Place::made_of`]). Where that does not
+    /// read either, the id is drawn, and it is told again.
+    fn unread(
+        &self,
+        agent: AgentId,
+        turn: TurnId,
+        (request, words): (&str, String),
+        observed: &mut Observed,
+    ) {
+        let id = if let Ok(request) = ExternalId::from_reported(request) {
+            self.made_of(request)
+        } else if let Ok(drawn) = draw(self.cx.clock, self.cx.entropy) {
+            drawn.id(EventId::new)
+        } else {
             observed.skipped.push(Skipped::NoId {
                 what: "a request of a permission",
             });
             return;
         };
-        let id = drawn.id(EventId::new);
         let requested = permission::Requested {
             harness_id: None,
             class: None,

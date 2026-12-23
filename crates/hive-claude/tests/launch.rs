@@ -1313,6 +1313,8 @@ struct Recorder {
     stated: Mutex<Vec<(String, String)>>,
     /// How many bytes of whole lines it says that a process has written.
     written: AtomicU64,
+    /// The lines of a process that ended, which the next attach gives.
+    left: Mutex<Option<Vec<Vec<u8>>>>,
 }
 
 impl Recorder {
@@ -1327,6 +1329,7 @@ impl Recorder {
             attach_fails: Mutex::default(),
             stated: Mutex::default(),
             written: AtomicU64::new(0),
+            left: Mutex::default(),
         })
     }
 
@@ -1342,6 +1345,7 @@ impl Recorder {
             attach_fails: Mutex::default(),
             stated: Mutex::default(),
             written: AtomicU64::new(0),
+            left: Mutex::default(),
         })
     }
 
@@ -1443,6 +1447,16 @@ impl Spawn for Recorder {
 
     fn attach(&self, process: &str, from: u64, lines: Arc<dyn Lines>) -> std::io::Result<()> {
         self.see(format!("attach {process} {from}"));
+        if let Some(left) = self.left.lock().unwrap().take() {
+            lines.over();
+            let mut at = 0;
+            for line in left {
+                lines.line(at, &line);
+                at += line.len() as u64 + 1;
+            }
+            lines.left();
+            return Err(std::io::ErrorKind::NotConnected.into());
+        }
         if let Some(kind) = *self.attach_fails.lock().unwrap() {
             return Err(kind.into());
         }
@@ -3216,9 +3230,15 @@ struct HeldLater {
     leaves: AtomicBool,
     /// The requests that waited no longer before anybody was told, each with whether it named its call.
     unasked: Mutex<Vec<(Unheard, bool)>>,
+    /// The requests that a reading held back as it was given up.
+    left: Mutex<Vec<Unheard>>,
 }
 
 impl Observing for HeldLater {
+    fn left(&self, request: &Unheard) {
+        self.left.lock().unwrap().push(request.clone());
+    }
+
     fn with(&self, observe: &mut dyn FnMut(&Cx<'_>)) {
         if self.holds.load(Ordering::SeqCst) {
             HookAskedFirst.with(observe);
@@ -3260,6 +3280,23 @@ fn read_in(
         )
         .unwrap();
     (control, spawn, sink)
+}
+
+/// The launched session `NEW` in the context `observing`, the spawn that started it, and its reach.
+fn launched_in(
+    scratch: &Scratch,
+    observing: Arc<dyn Observing>,
+) -> (ClaudeControl, Arc<Recorder>, Reach) {
+    let spawn = Recorder::reporting(Some(VERSION));
+    let control = control_seeing(
+        scratch,
+        Arc::clone(&spawn) as Arc<dyn Spawn>,
+        program(),
+        &[Capability::AnswerPermission],
+        observing,
+    );
+    let launched = control.launch(launch_in(scratch), &token(VERSION), Arc::new(Nowhere));
+    (control, spawn, launched.unwrap().reach)
 }
 
 /// How often the sink took the request of a permission, and the words that came beside each.
@@ -3459,6 +3496,104 @@ fn a_request_of_the_past_whose_call_is_not_held_is_looked_at_from_the_end_on() {
     assert_eq!(told_of(&sink).0, 1);
 }
 
+/// Nothing waits in the stream of a session that ended while nobody read it: its requests are told to nobody,
+/// though Hive holds the call, wherever in the stream they stand, and the context hears of each.
+#[test]
+fn a_request_of_a_session_that_is_gone_is_told_to_nobody() {
+    let scratch = Scratch::new("control-gone-past");
+    let daemon = Arc::new(HeldLater::default());
+    daemon.holds.store(true, Ordering::SeqCst);
+    let (control, spawn, reach) = launched_in(&scratch, Arc::clone(&daemon) as Arc<dyn Observing>);
+    let asks = |request: &str, call: &str| {
+        serde_json::to_vec(&can_use(request, "Bash", call, &json!({}))).unwrap()
+    };
+    let past = asks("req-1", "toolu_1");
+    // The second was written after the control asked how long the stream is.
+    spawn.written.store(past.len() as u64 + 1, Ordering::SeqCst);
+    *spawn.left.lock().unwrap() = Some(vec![past, asks("req-2", "toolu_2")]);
+    let sink = Arc::new(AnswersAtOnce::default());
+    let attached = control.reattach(&reach, Arc::clone(&sink) as Arc<dyn Sink>);
+    assert!(matches!(attached, Err(ControlError::Gone)));
+    assert_eq!(control.look_again(&|_| true), []);
+    assert_eq!(
+        told_of(&sink).0,
+        0,
+        "look at over in crates/hive-claude/src/launch/control.rs"
+    );
+    let gone = daemon.unasked.lock().unwrap();
+    let gone: Vec<&str> = gone
+        .iter()
+        .map(|(request, _)| request.call.as_str())
+        .collect();
+    assert_eq!(gone, ["toolu_1", "toolu_2"]);
+}
+
+/// A request that waits at the end of the past is told once, though another look tells it at that moment, and
+/// the context hears of one that it has not looked at again.
+#[test]
+fn a_request_at_the_end_of_the_past_is_told_once_or_heard_of() {
+    /// A context in which another look comes while the control looks at a request.
+    #[derive(Default)]
+    struct Looks {
+        held: HeldLater,
+        /// What looks, after so many further observations.
+        next: Mutex<Option<(u64, Arc<ClaudeControl>)>>,
+    }
+    impl Observing for Looks {
+        fn with(&self, observe: &mut dyn FnMut(&Cx<'_>)) {
+            let next = self.next.lock().unwrap().take();
+            match next {
+                Some((0, control)) => {
+                    control.look_again(&|_| true);
+                }
+                Some((more, control)) => *self.next.lock().unwrap() = Some((more - 1, control)),
+                None => {}
+            }
+            self.held.with(observe);
+        }
+
+        fn unheard(&self) -> bool {
+            self.held.unheard()
+        }
+
+        fn unasked(&self, request: &Unheard, names: bool) {
+            self.held.unasked(request, names);
+        }
+    }
+    let asks = serde_json::to_vec(&can_use("req-1", "Bash", "toolu_1", &json!({}))).unwrap();
+    for holds in [true, false] {
+        let scratch = Scratch::new("control-past-once");
+        let daemon = Arc::new(Looks::default());
+        daemon.held.holds.store(holds, Ordering::SeqCst);
+        daemon.held.leaves.store(true, Ordering::SeqCst);
+        let (control, spawn, reach) =
+            launched_in(&scratch, Arc::clone(&daemon) as Arc<dyn Observing>);
+        let control = Arc::new(control);
+        // One more whole line of two bytes and its line feed.
+        spawn.written.store(asks.len() as u64 + 4, Ordering::SeqCst);
+        let sink = Arc::new(AnswersAtOnce::default());
+        control
+            .reattach(&reach, Arc::clone(&sink) as Arc<dyn Sink>)
+            .unwrap();
+        let lines = spawn.latest();
+        lines.line(0, &asks);
+        assert_eq!(told_of(&sink).0, 0);
+        // The line that reaches the end is observed first, and the request after it.
+        *daemon.next.lock().unwrap() = Some((1, Arc::clone(&control)));
+        lines.line(asks.len() as u64 + 1, b"{}");
+        assert!(daemon.next.lock().unwrap().is_none(), "another look came");
+        assert_eq!(
+            told_of(&sink).0,
+            usize::from(holds),
+            "Hive holds the call: {holds}"
+        );
+        assert_eq!(
+            daemon.held.unasked.lock().unwrap().len(),
+            usize::from(!holds)
+        );
+    }
+}
+
 /// The last turn of the session `NEW`, as Hive holds it.
 fn last() -> TurnId {
     let session = SessionId::derived(&harness(), None, &id(NEW));
@@ -3522,12 +3657,16 @@ fn a_request_of_a_worker_is_raised_under_that_worker() {
     let scratch = Scratch::new("control-worker-raised");
     let daemon = Arc::new(HeldLater::default());
     let (control, spawn, sink) = read_in(&scratch, Arc::clone(&daemon) as Arc<dyn Observing>);
-    let mut asks = can_use("req-1", "Bash", "toolu_1", &json!({}));
+    let mut asks = can_use("req-1", "mcp__one__HALF", "toolu_1", &json!({}));
     asks["request"]["agent_id"] = json!("worker-1");
-    spawn.write(&asks);
+    // Half of a character, as JavaScript writes one that was cut.
+    let asks = asks.to_string().replace("HALF", r"\ud83d");
+    spawn.latest().line(0, asks.as_bytes());
     let unheard = control.look_again(&|_| true);
     assert_eq!(control.raise(&unheard[0], last()), Some(Raised::Named));
     let kept = sink.kept.lock().unwrap();
+    let seen = &kept.last().unwrap().seen;
+    assert_eq!(seen.len(), 1, "the session of the request is seen");
     let event = &kept.last().unwrap().events[0];
     let worker = AgentId::worker(event.session.unwrap(), &id("worker-1"));
     assert_eq!((event.agent, event.turn), (Some(worker), Some(last())));
@@ -3666,6 +3805,64 @@ fn requests_that_name_no_call_wait_beside_each_other() {
             vec![asked[0]["request"].clone(), asked[2]["request"].clone()]
         )
     );
+}
+
+/// A request whose own id is no text takes no answer that Hive could give, so it is not told under its call,
+/// though Hive holds the call: it is raised as one that does not read. It keeps its event where the stream is
+/// read again, and another request has another.
+#[test]
+fn a_request_whose_id_is_no_text_is_raised_as_one_event_however_often_it_is_read() {
+    let raised = |request: u64| {
+        let scratch = Scratch::new("control-number");
+        let daemon = Arc::new(HeldLater::default());
+        daemon.holds.store(true, Ordering::SeqCst);
+        let (control, spawn, sink) = read_in(&scratch, Arc::clone(&daemon) as Arc<dyn Observing>);
+        let mut asks = can_use("req-1", "Bash", "toolu_1", &json!({}));
+        asks["request_id"] = json!(request);
+        spawn.write(&asks);
+        assert_eq!(told_of(&sink).0, 0, "told as one that takes an answer");
+        let unheard = control.look_again(&|_| true);
+        assert_eq!(control.raise(&unheard[0], last()), Some(Raised::Unread));
+        let kept = sink.kept.lock().unwrap();
+        kept.last().unwrap().events[0].id
+    };
+    assert_eq!(
+        raised(7),
+        raised(7),
+        "look at unread in crates/hive-claude/src/launch/stream/mod.rs"
+    );
+    assert_ne!(raised(7), raised(8));
+}
+
+/// Where the reading of the past is given up, the context hears of each request that it held back, and of
+/// none that closed before. None is told, since whether it still waits is not known.
+#[test]
+fn a_request_that_a_reading_held_back_as_it_was_given_up_is_heard_of() {
+    let scratch = Scratch::new("control-given-up");
+    let daemon = Arc::new(HeldLater::default());
+    daemon.holds.store(true, Ordering::SeqCst);
+    let (control, spawn, reach) = launched_in(&scratch, Arc::clone(&daemon) as Arc<dyn Observing>);
+    spawn.written.store(100_000, Ordering::SeqCst);
+    let sink = Arc::new(AnswersAtOnce::default());
+    control
+        .reattach(&reach, Arc::clone(&sink) as Arc<dyn Sink>)
+        .unwrap();
+    for line in [
+        can_use("req-1", "Bash", "toolu_1", &json!({})),
+        can_use("req-2", "Bash", "toolu_2", &json!({})),
+        json!({ "type": "control_cancel_request", "request_id": "req-1" }),
+    ] {
+        spawn.write(&line);
+    }
+    spawn.latest().left();
+    let left = Unheard {
+        session: id(NEW),
+        call: "toolu_2".into(),
+    };
+    assert_eq!(*daemon.left.lock().unwrap(), [left]);
+    assert_eq!(daemon.unasked.lock().unwrap().len(), 1);
+    assert_eq!(control.look_again(&|_| true), []);
+    assert_eq!(told_of(&sink).0, 0);
 }
 
 /// The context hears of a request of which nobody was told where the session is stopped, and where the

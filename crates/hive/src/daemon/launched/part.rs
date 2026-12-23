@@ -1171,6 +1171,18 @@ impl Answering {
 }
 
 impl Observing for Answering {
+    fn left(&self, request: &Unheard) {
+        let Some((holding, diagnostics, _)) = named(&self.shared, &request.session.reported())
+        else {
+            return;
+        };
+        diagnostics.say(format!(
+            "launched: the session {} asked for the permission of its call {}, and whether it still waits is not known, since its stream was not read to where it stood; nobody was asked",
+            holding.kept.session,
+            shown(&request.call)
+        ));
+    }
+
     fn unasked(&self, request: &Unheard, names: bool) {
         let mut node = None;
         self.shared
@@ -3305,6 +3317,12 @@ fn shown(call: &str) -> String {
     short.flat_map(char::escape_debug).collect()
 }
 
+/// Whether a session may still wait for an answer: it was not `stopped`, and its stream was not `given` to
+/// its end.
+fn may_wait(stopped: bool, given: Option<Gave>) -> bool {
+    !stopped && given != Some(Gave::Whole)
+}
+
 impl Listener {
     /// Sleeps until `told` says that a request waits, and then looks until none does, until the part
     /// shuts.
@@ -3321,6 +3339,10 @@ impl Listener {
                 let unheard = self
                     .control
                     .look_again(&|session| self.runs(&session.reported()));
+                // A part that shuts holds no session any more, which says nothing of what waits in one.
+                if !self.open.load(Ordering::SeqCst) {
+                    return;
+                }
                 self.say_unasked();
                 let before = std::mem::take(&mut waited);
                 for request in unheard {
@@ -3356,8 +3378,7 @@ impl Listener {
     fn runs(&self, session: &str) -> bool {
         named(&self.shared, session).is_some_and(|(holding, ..)| {
             let held = serde_json::from_str::<Held>(&holding.kept.reach);
-            !holding.stopped
-                && held.is_ok_and(|held| self.spawn.given(&held.process) != Some(Gave::Whole))
+            held.is_ok_and(|held| may_wait(holding.stopped, self.spawn.given(&held.process)))
         })
     }
 
@@ -3738,6 +3759,58 @@ mod tests {
         idle(&mut threads, session, 2);
         assert!(threads.is_empty());
         assert!(ended.load(Ordering::SeqCst), "its end is waited for");
+    }
+
+    /// The last turn of a session is that of its last event, however many events lie before it.
+    #[test]
+    fn the_last_turn_is_found_past_the_first_page_of_the_log() {
+        use hive_core::clock::Draw;
+        use hive_core::id::RANDOM_BYTES;
+        use hive_store::contract::{MemoryStore, Store as _, StoreId, Writer as _};
+
+        let at = Timestamp::from_unix_millis(1_790_000_000_000).expect("a time");
+        let session = SessionId::new(at, [1; RANDOM_BYTES]);
+        let agent = AgentId::new(at, [3; RANDOM_BYTES]);
+        let turn = |name: &str| {
+            let name = ExternalId::from_reported(name).expect("an id");
+            TurnId::derived(session, &name)
+        };
+        let text = |count: usize, turn: TurnId| {
+            let mut random = [0; RANDOM_BYTES];
+            random[..8].copy_from_slice(&count.to_be_bytes());
+            let event = Event::new(EventFields {
+                id: EventId::new(at, random),
+                at,
+                node: NodeId::new(at, [4; RANDOM_BYTES]),
+                source: Source::Hook,
+                run: Some(RunId::new(at, [2; RANDOM_BYTES])),
+                agent: Some(agent),
+                session: Some(session),
+                turn: Some(turn),
+                actor: None,
+                data: Data::TurnStarted(hive_core::event::turn::Started { harness_id: None }),
+            });
+            serde_json::to_string(&event.expect("an event of a turn")).expect("JSON")
+        };
+        let page = EVENTS_PAGE.get();
+        let mut texts: Vec<String> = (0..page).map(|count| text(count, turn("one"))).collect();
+        texts.push(text(page, turn("two")));
+        let mut store = MemoryStore::new(StoreId::new(Draw::given(at, [0; RANDOM_BYTES])));
+        store.append(texts).expect("the store takes the texts");
+        let last = last_turn(&store.reader(), session, agent).expect("the log reads");
+        assert_eq!(last, Some(turn("two")));
+    }
+
+    /// Nobody is asked on behalf of a session that was stopped, or whose stream was given to its end.
+    #[test]
+    fn a_session_may_wait_until_it_is_stopped_or_its_stream_has_ended() {
+        for given in [None, Some(Gave::Following), Some(Gave::Broken)] {
+            assert!(
+                may_wait(false, given) && !may_wait(true, given),
+                "{given:?}"
+            );
+        }
+        assert!(!may_wait(false, Some(Gave::Whole)));
     }
 
     /// An answer of which nothing says whether an earlier try reached the session is told as not known,
