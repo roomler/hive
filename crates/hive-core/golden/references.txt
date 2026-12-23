@@ -376,6 +376,7 @@ budget.set /budget(project)/project ProjectId
 budget.reached /budget(account)/account(fingerprint)/fingerprint AccountFingerprint label
 budget.reached /budget(account)/account(listed)/account AccountId
 budget.reached /budget(project)/project ProjectId
+budget.refused /bound/cure/asked_price/model DialSetting label
 budget.refused /bound/pin/project ProjectId
 budget.refused /bound/pin/rule RuleName definition of a rule
 budget.refused /bound/place(account)/account(fingerprint)/fingerprint AccountFingerprint label

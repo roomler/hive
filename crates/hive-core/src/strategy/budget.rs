@@ -4,10 +4,10 @@ use proptest::option::of;
 use proptest::prelude::*;
 
 use super::event::{Generator, event_id, kind};
-use super::{account_ref, any_count, every, id, money, name, timestamp};
+use super::{account_ref, any_count, dial, every, id, money, name, timestamp};
 use crate::event::budget::{
-    BoundPlace, BudgetBound, BudgetCure, BudgetDay, BudgetPin, BudgetPlace, LeftOut, LeftOutWhy,
-    Reached, Refused, Set,
+    AskedModel, BoundPlace, BudgetBound, BudgetCure, BudgetDay, BudgetPin, BudgetPlace, BudgetWork,
+    LeftOut, LeftOutWhy, Reached, Refused, Set,
 };
 use crate::id::{ProjectId, RunId};
 
@@ -41,11 +41,12 @@ pub fn bound_place() -> impl Strategy<Value = BoundPlace> {
     ]
 }
 
-/// Any budget that bound a piece of work, with a day exactly where its place has one.
+/// Any budget that bound the tier of a piece of work, with a day exactly where its place has one.
 pub fn budget_bound() -> impl Strategy<Value = BudgetBound> {
     let pin =
         (name(), of(id(ProjectId::new))).prop_map(|(rule, project)| BudgetPin { rule, project });
     let spend = (money(), any_count(), money());
+    let cures = vec![BudgetCure::Cap, BudgetCure::Price, BudgetCure::Wait];
     (
         bound_place(),
         budget_day(),
@@ -53,7 +54,7 @@ pub fn budget_bound() -> impl Strategy<Value = BudgetBound> {
         every(),
         spend,
         of(pin),
-        every(),
+        proptest::sample::select(cures),
     )
         .prop_map(
             |(place, day, cap, unit, (spent, unpriced, held), pin, cure)| BudgetBound {
@@ -105,25 +106,35 @@ pub(super) fn budget_kinds() -> Vec<Generator> {
         },
     );
     // A refusal names a reached budget where a higher cap would let the work through, and where only
-    // a price would, exactly if the cap is spent. Work that only waits is not refused.
+    // a price would, exactly if the cap is spent. Work that only waits is not refused. A price of the
+    // model that was asked for is one of a worker, and no pin holds it.
     let left_out = proptest::collection::vec(left_out(), 0..=2);
-    let cures = (event_id(), any::<bool>());
-    let refused = (cures, every(), every(), budget_bound(), left_out).prop_map(
-        |((event, by_price), work, tier, bound, left_out)| {
-            let reached = (!by_price || bound.spent >= bound.cap).then_some(event);
-            let cure = if by_price {
-                BudgetCure::Price
-            } else {
-                BudgetCure::Cap
-            };
+    let cure = prop_oneof![
+        Just(BudgetCure::Cap),
+        Just(BudgetCure::Price),
+        of(dial()).prop_map(|model| BudgetCure::AskedPrice(AskedModel { model })),
+    ];
+    let refused = (
+        (event_id(), cure),
+        every(),
+        every(),
+        budget_bound(),
+        left_out,
+    )
+        .prop_map(|((event, cure), work, tier, bound, left_out)| {
+            let by_price = cure != BudgetCure::Cap;
+            let asked = matches!(cure, BudgetCure::AskedPrice(_));
             Refused {
-                bound: BudgetBound { cure, ..bound },
-                reached,
-                work,
+                reached: (!by_price || bound.spent >= bound.cap).then_some(event),
+                work: if asked { BudgetWork::Worker } else { work },
                 tier,
+                bound: BudgetBound {
+                    pin: bound.pin.filter(|_| !asked),
+                    cure,
+                    ..bound
+                },
                 left_out,
             }
-        },
-    );
+        });
     vec![kind(set), kind(reached), kind(refused)]
 }

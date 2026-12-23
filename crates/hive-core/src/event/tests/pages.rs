@@ -1124,9 +1124,14 @@ const LISTS: &[List] = &[
         page: "docs/concepts/event.md",
         place: "the row of budget, column Carries",
         form: Form::Text(
-            "what would have let the work through: `cap`, a higher cap, `price`, a price for a model that has none, or `wait`, that other work spends or ends",
+            "what would have let the work through: `cap`, a higher cap, `price`, a price for a model that has none, `wait`, that other work spends or ends, which no refusal has, since such work is asked for again, or `asked_price`, in the second version alone",
         ),
-        words: &[("`cap`", "cap"), ("`price`", "price"), ("`wait`", "wait")],
+        words: &[
+            ("`cap`", "cap"),
+            ("`price`", "price"),
+            ("`wait`", "wait"),
+            ("`asked_price`", "asked_price"),
+        ],
         of: "BudgetCure",
         values: values::<crate::event::budget::BudgetCure>,
     },
