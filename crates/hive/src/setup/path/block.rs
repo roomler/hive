@@ -102,9 +102,7 @@ impl BlockError {
                 "Write the file as UTF-8, or run setup with --no-path, and put the folder on PATH by hand"
             }
             (Self::Broken, false) => "Take the block out by hand, and run setup again",
-            (_, true) => {
-                "Take Hive's line and the two marks out by hand, and run hive setup --undo again"
-            }
+            (_, true) => "Take Hive's line and the two marks out by hand, and run undo again",
         }
     }
 }

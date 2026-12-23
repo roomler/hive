@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use hive::setup::harness::Profile;
+use hive::setup::harness::{Again, Look, Profile};
 use hive::setup::layout::Layout;
 use hive::setup::record::{FileDone, HarnessDone, LogonDone, PathDone, Record};
 use hive::setup::steps::{Found, Options, Outcome, Plan, State, Step, next_of_the_harness, plan};
@@ -42,6 +42,16 @@ fn found(installed: bool) -> Found {
         missing: Vec::new(),
         record: None,
         profiles: vec![(profile(), Profile::Clear)],
+        recorded: Vec::new(),
+        standing: Vec::new(),
+        unnamed: Vec::new(),
+        away: Vec::new(),
+        gone: Vec::new(),
+        wrong: Vec::new(),
+        entry: None,
+        stale: Vec::new(),
+        looked: Vec::new(),
+        default_home: None,
         path: PathDone::NotAsked,
         layout,
     }
@@ -242,15 +252,25 @@ fn undo_takes_back_each_part_in_the_other_order_and_keeps_the_home() {
                 folder: found.layout.bin.clone(),
                 done: record.path.clone()
             },
+            Step::Record,
             Step::RemoveBinary {
                 target: program,
-                made: record.made.clone()
+                made: record.made.clone(),
+                look: Box::new(Look {
+                    profiles: vec![profile()],
+                    taken: vec![profile()],
+                    home: found.layout.home.clone(),
+                    default_home: None,
+                    unnamed: Vec::new(),
+                    away: Vec::new(),
+                    leaves: false,
+                    again: Again::default(),
+                }),
             },
-            Step::Record,
         ]
     );
     assert!(
-        matches!(plan.steps.last(), Some(Step::Skip { step: "remove_home", says }) if says.contains("is kept")),
+        plan.steps.iter().any(|step| matches!(step, Step::Skip { step: "remove_home", says } if says.contains("is kept"))),
         "undo keeps the home and says where it is"
     );
     let remove_home = Options {
@@ -260,8 +280,46 @@ fn undo_takes_back_each_part_in_the_other_order_and_keeps_the_home() {
     };
     let plan = hive::setup::steps::plan(&remove_home, &found);
     assert!(
-        matches!(plan.steps.last(), Some(Step::RemoveHome { .. })),
-        "--remove-home removes the home last"
+        matches!(
+            &plan.steps[plan.steps.len() - 2..],
+            [Step::RemoveHome { .. }, Step::RemoveBinary { .. }]
+        ),
+        "--remove-home removes the home, and the program goes last of all"
+    );
+    // An entry of the start at logon that the record does not name goes where it runs this program.
+    let mut unnoted = found.clone();
+    unnoted.record = Some(Record {
+        logon: None,
+        ..record.clone()
+    });
+    for (runs, word) in [
+        (None, "stop"),
+        (Some(full(&["work", "elsewhere", "hive"])), "stop"),
+        (Some(record.program.clone()), "uninstall"),
+    ] {
+        unnoted.entry = runs;
+        let steps = hive::setup::steps::plan(&undo, &unnoted).steps;
+        assert!(
+            steps
+                .iter()
+                .any(|step| matches!(step, Step::Child { words: child, .. } if *child == words(&["daemon", word]))),
+            "{word}: {steps:?}"
+        );
+    }
+    // The folder that leaves the path is that of the program of the record, whatever the words name.
+    let mut moved = found.clone();
+    let elsewhere = full(&["work", "elsewhere", "bin"]);
+    moved.record = Some(Record {
+        program: elsewhere.join("hive"),
+        ..record.clone()
+    });
+    assert!(
+        hive::setup::steps::plan(&undo, &moved)
+            .steps
+            .contains(&Step::RemovePath {
+                folder: elsewhere,
+                done: record.path.clone()
+            })
     );
     let differing = Options {
         undo: true,
@@ -337,6 +395,185 @@ fn no_logon_starts_the_daemon_once() {
         }),
         "undo stops the daemon that setup started"
     );
+}
+
+#[test]
+fn undo_takes_each_profile_of_this_program_and_names_what_stands_in_the_way() {
+    let part = full(&["work", "part"]);
+    let other = full(&["work", "other"]);
+    let mut found = found(false);
+    found.installed = true;
+    found.record = Some(record_of(&found, LogonDone::Started));
+    found.recorded = vec![(profile(), Profile::Set)];
+    found.profiles = vec![
+        (part.clone(), Profile::Part(Vec::new())),
+        (
+            other.clone(),
+            Profile::Other(vec!["/elsewhere/hive".to_owned()]),
+        ),
+    ];
+    let undo = Options {
+        undo: true,
+        ..Options::default()
+    };
+    let taken = |found: &Found| -> Vec<Step> {
+        plan(&undo, found)
+            .steps
+            .into_iter()
+            .filter(|step| step.name() == "harness")
+            .collect()
+    };
+    let child = |profile: &std::path::Path| Step::Child {
+        program: found.layout.program(),
+        words: claude(profile, true),
+    };
+    let steps = taken(&found);
+    assert!(
+        matches!(&steps[0], Step::Skip { says, .. } if says.contains("another Hive") && says.contains(&other.display().to_string())),
+        "{steps:?}"
+    );
+    assert_eq!(steps[1..], [child(&profile()), child(&part)]);
+    let mut empty = found.clone();
+    empty.recorded = vec![(profile(), Profile::Clear)];
+    let steps = taken(&empty);
+    assert!(
+        matches!(&steps[0], Step::Skip { says, .. } if says.contains("nothing of Hive's")),
+        "{steps:?}"
+    );
+    assert_eq!(steps[2..], [child(&part)]);
+    let mut stands = found.clone();
+    stands.standing = vec![(part.clone(), "why".to_owned())];
+    assert!(
+        matches!(&plan(&undo, &stands).steps[0], Step::Stands { says } if says.starts_with("why, and then run ") && says.contains(" setup --undo")),
+        "it is refused before anything is taken back"
+    );
+    // A record whose profile nothing names stops undo, but where the words leave the profiles, or
+    // where the program is gone already.
+    let mut nameless = found.clone();
+    nameless.unnamed = vec![full(&["home", "setup", "claude", "a-key"])];
+    let stops = |options: &Options, found: &Found| {
+        let steps = plan(options, found).steps;
+        let named = steps.iter().any(|step| match step {
+            Step::Stands { says } | Step::Skip { says, .. } => says.contains("a-key"),
+            // The last look names it, and keeps the program for it.
+            Step::RemoveBinary { look, .. } => look.unnamed == found.unnamed,
+            _ => false,
+        });
+        assert!(named, "the record is named: {steps:?}");
+        steps.iter().any(|step| matches!(step, Step::Stands { .. }))
+    };
+    let leaves = Options {
+        no_harness: true,
+        ..undo.clone()
+    };
+    assert!(stops(&undo, &nameless));
+    assert!(!stops(&leaves, &nameless));
+    nameless.installed = false;
+    assert!(!stops(&undo, &nameless));
+    // A file that does not read is for the last look, once all else is done.
+    let mut unread = found.clone();
+    unread.recorded = vec![(profile(), Profile::Unreadable("why".to_owned()))];
+    unread.stale = vec![full(&["home", "setup", "claude", "a-key"])];
+    let steps = plan(&undo, &unread).steps;
+    assert!(!steps.contains(&child(&profile())));
+    assert!(steps.contains(&child(&part)), "the others are taken back");
+    let look = steps.iter().find_map(|step| match step {
+        Step::RemoveBinary { look, .. } => Some(look),
+        _ => None,
+    });
+    let look = look.expect("undo removes the program");
+    assert_eq!(look.profiles[..2], [profile(), part.clone()]);
+    assert_eq!(
+        look.profiles.len(),
+        3,
+        "another Hive's is looked at as well"
+    );
+    assert_eq!(look.taken, std::slice::from_ref(&part));
+    let at = |name: &str| steps.iter().position(|step| step.name() == name);
+    let forgets = steps
+        .iter()
+        .position(|step| matches!(step, Step::Forget { .. }));
+    assert!(forgets < at("record") && at("record") < at("remove_binary"));
+    // Without a record and a program no look follows, so the plan says it.
+    let mut nothing = unread.clone();
+    (nothing.record, nothing.installed) = (None, false);
+    nothing.profiles = nothing.recorded.clone();
+    assert!(
+        plan(&undo, &nothing)
+            .steps
+            .iter()
+            .any(|step| matches!(step, Step::Skip { says, .. } if says.starts_with("why, and")))
+    );
+    // One of the record that belongs to another Hive now is left, and leaves the record.
+    let mut handed = found.clone();
+    handed.recorded = vec![(
+        profile(),
+        Profile::Other(vec!["/elsewhere/hive".to_owned()]),
+    )];
+    let plan_of = plan(&undo, &handed);
+    assert!(!plan_of.steps.contains(&child(&profile())));
+    assert_eq!(
+        plan_of.record.expect("undo has a record").harness,
+        HarnessDone::NotAsked
+    );
+}
+
+/// An entry of the path that is not known for Hive's, as one that stood there before the first setup,
+/// is never claimed: the record says so, and undo leaves it and names it last, with a record or none.
+#[test]
+fn an_entry_of_the_path_that_was_there_before_setup_is_never_claimed() {
+    let mut found = found(true);
+    found.path = PathDone::WasThere;
+    let of_setup = |options: &Options| plan(options, &found).record.expect("a record");
+    let left = Options {
+        no_path: true,
+        ..Options::default()
+    };
+    assert_eq!(of_setup(&left).path, PathDone::NotAsked);
+    let record = of_setup(&Options::default());
+    assert_eq!(record.path, PathDone::WasThere);
+    let undo = Options {
+        undo: true,
+        ..Options::default()
+    };
+    let folder = found.layout.bin.display().to_string();
+    for record in [None, Some(record)] {
+        let found = Found {
+            record,
+            path: PathDone::WasThere,
+            ..found.clone()
+        };
+        let steps = plan(&undo, &found).steps;
+        assert!(
+            !steps
+                .iter()
+                .any(|step| matches!(step, Step::RemovePath { .. })),
+            "{steps:?}"
+        );
+        assert!(
+            matches!(steps.last(), Some(Step::Skip { step: "remove_path", says }) if says.contains(&folder)),
+            "{steps:?}"
+        );
+    }
+}
+
+#[test]
+fn the_next_step_names_the_profile_and_how_claude_code_makes_it() {
+    let mut found = found(false);
+    let work = full(&["work", "a profile"]);
+    found.profiles = vec![(work.clone(), Profile::NoFolder)];
+    let options = Options {
+        profiles: vec![work.clone()],
+        ..Options::default()
+    };
+    let next = next_of_the_harness(&options, &found).expect("a next step");
+    let work = work.display();
+    for part in [
+        format!("CLAUDE_CONFIG_DIR set to {work}"),
+        format!(" setup claude --config-dir \"{work}\""),
+    ] {
+        assert!(next.contains(&part), "{part}: {next}");
+    }
 }
 
 #[test]
@@ -440,23 +677,4 @@ fn dry_run_prints_the_steps_and_does_nothing() {
         "{outcome:?}"
     );
     assert_eq!(listed(test.folder()), before, "a dry run writes nothing");
-}
-
-#[test]
-fn the_next_step_names_the_profile_and_how_claude_code_makes_it() {
-    let mut found = found(false);
-    let work = full(&["work", "a profile"]);
-    found.profiles = vec![(work.clone(), Profile::NoFolder)];
-    let options = Options {
-        profiles: vec![work.clone()],
-        ..Options::default()
-    };
-    let next = next_of_the_harness(&options, &found).expect("a next step");
-    let work = work.display();
-    for part in [
-        format!("CLAUDE_CONFIG_DIR set to {work}"),
-        format!("hive setup claude --config-dir \"{work}\""),
-    ] {
-        assert!(next.contains(&part), "{part}: {next}");
-    }
 }

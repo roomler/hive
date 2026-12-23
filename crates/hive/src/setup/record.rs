@@ -66,6 +66,11 @@ pub struct Record {
     /// `--no-harness`. `None` in the record of a build before this field, which does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_asked: Option<bool>,
+    /// Profiles that this setup did not set up and that its last undo kept the program for, or could
+    /// not read. The next undo looks at them as well, whatever the environment names then. They are
+    /// no part of the install: nothing else reads them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub looked_at: Vec<PathBuf>,
 }
 
 /// What setup did to the path.
@@ -139,6 +144,7 @@ impl Record {
             logon: None,
             harness: HarnessDone::NotAsked,
             harness_asked: None,
+            looked_at: Vec::new(),
         }
     }
 
@@ -305,6 +311,7 @@ mod tests {
                 profiles: vec![PathBuf::from("/work/user/.claude")],
             },
             harness_asked: None,
+            looked_at: Vec::new(),
         }
     }
 

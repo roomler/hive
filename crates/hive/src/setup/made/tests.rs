@@ -50,6 +50,8 @@ const MADE: &[&str] = &[
     "import/claude-code.memory",
     "import/claude-code.memory.new",
     "rules/list.json",
+    "rules/late.json",
+    "rules/late.json.new",
     "launching/019af463-8f9b-7007-8203-040506070809.json",
     "launching/019af463-8f9b-7007-8203-040506070809.json.new",
     "sessions/10000000-0000-4000-8000-000000000001/launched.json",
@@ -184,6 +186,8 @@ fn real(path: &str) -> Option<Vec<u8>> {
         String::new()
     } else if is("import/claude-code.memory") {
         r#"{"bindings":[],"handed":[],"marked":[]}"#.to_owned()
+    } else if is("rules/late.json") {
+        r#"{"version":1,"days":{}}"#.to_owned()
     } else if is("rules/list.json") {
         r#"{"closed":{},"format":1,"rules":[],"said":"00","version":"00"}"#.to_owned()
     } else if path.starts_with("blobs/") && !path.ends_with(".part") {
@@ -644,9 +648,9 @@ fn a_program_in_the_home_is_left_to_its_own_step_and_is_no_file_of_a_person() {
     let taken = take(&home, &program).expect("nothing holds it up");
     assert!(taken.program && taken.stays.is_empty(), "{taken:?}");
     assert!(
-        taken
-            .said(Path::new("h"), true)
-            .ends_with("the folder is kept: the program in it is removed once it ends"),
+        taken.said(Path::new("h"), true).ends_with(
+            "the program in it goes last, and the folder with it where it is empty then"
+        ),
     );
     assert_eq!(files_in(&home), ["bin/hive", "bin/hive.old"]);
     fill(&home, &["bin/another"]);

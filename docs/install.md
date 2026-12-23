@@ -156,7 +156,7 @@ Download, check and unpack the new version as above, and run its `setup`. It sto
 hive setup --undo
 ```
 
-It takes out the hooks and the status line, and puts your own status line back; then the start at logon, the folder on your path and the program. It keeps your home, `~/.hive`, or `%USERPROFILE%\.hive` on Windows, with the history. To remove that as well, say so in the same command, since afterwards the program is gone:
+It takes out the hooks and the status line, and puts your own status line back; then the start at logon, the folder on your path and, last of all, the program. A hook of which undo cannot show that it is this Hive's stays, as one that names its home by a variable, and so does the program then: undo names the file and the line, and goes on once you took the hook out. It keeps your home, `~/.hive`, or `%USERPROFILE%\.hive` on Windows, with the history. To remove that as well, say so in the same command, since afterwards the program is gone:
 
 ```sh undo
 hive setup --undo --remove-home
@@ -165,6 +165,8 @@ hive setup --undo --remove-home
 That takes away what Hive made in the home, and then the folder where it is empty. What you put there yourself stays, and the command names it: the definitions that you wrote, such as `rules.toml`, `prices.toml` or `accounts.toml`, and every other file of yours, also one that lies in a folder of Hive's. A link that you made in the place of a file or a folder of Hive's, as for logs on another disk, goes as a link, and what it leads to stays. With `--dry-run` behind the same words, the command says all of this and removes nothing.
 
 What Hive made is told by its name, as `open.html` or `vault/files`, and the database and `ids.json` by what they hold. So a file that you gave such a name in the home yourself goes too. `hive setup` keeps that from happening to files that were there before: it takes no folder for a home that holds something under one of those names and is no home of Hive, names what it found, and changes nothing. Choose another folder then. What an earlier Hive left without its database and its ids is told by what it holds, and is no reason to refuse: setup says that it found it and goes on, and undo takes it away. That is so where you deleted the home by hand and a session of Claude Code with Hive's hooks made it again, so close Claude Code before you delete a home. Undo takes nothing from a home in which a daemon runs. Where a disk is mounted at the home itself, all that Hive made goes and the empty folder stays. Leave the home alone while undo runs: a folder that another program changes for a link in that moment may be followed.
+
+Where the folder of a profile that Hive set up is not there, undo keeps the program, since hooks in it may run it still, and ends with 1. One that you renamed is cleaned at its new place, with `--config-dir <folder>`. Then, as for one that you deleted for good, name its old folder with `--gone`, as in `hive setup --undo --gone <folder>`. Say that only of a folder that is no longer anywhere: undo cannot see it, and the hooks of a profile that is still there would call a program that is gone.
 
 Where the program is gone already, the one in the unpacked archive does the same: `./hive setup --undo --remove-home`, or `.\hive.exe` on Windows.
 

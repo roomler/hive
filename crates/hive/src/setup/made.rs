@@ -276,11 +276,18 @@ static HOME: &[Made] = &[
             ),
         ],
     ),
+    // The table of the rules, and the count of the asks that no rule answered in time.
     folder(
         rules::table::FOLDER,
-        &[is_told(rules::table::FILE, |_, bytes| {
-            told::object(bytes, &["closed", "format", "rules", "said", "version"])
-        })],
+        &[
+            all_told(
+                |name| unmoved(name) == "late.json",
+                |_, bytes| told::object(bytes, &["days", "version"]),
+            ),
+            is_told(rules::table::FILE, |_, bytes| {
+                told::object(bytes, &["closed", "format", "rules", "said", "version"])
+            }),
+        ],
     ),
     // The sessions that Hive launched.
     folder(
@@ -534,7 +541,7 @@ fn harness(name: &str) -> bool {
 /// undo may still take what is there: where each file under a name of the list is Hive's by what it
 /// holds ([`told`]), and where the folder holds nothing at all, or what is nothing to lose.
 pub fn holds_hive(home: &Path) -> bool {
-    if proven(home) {
+    if is_home(home) {
         return true;
     }
     let walk = Walk::of(home, Path::new(""), None);
@@ -544,7 +551,8 @@ pub fn holds_hive(home: &Path) -> bool {
     read && found.strangers.is_empty() && (alone || !found.left.is_empty())
 }
 
-fn proven(home: &Path) -> bool {
+/// Whether `home` is a home of Hive by what lies in it: its database is one of Hive, or its ids read.
+pub fn is_home(home: &Path) -> bool {
     guard::is_of_hive(&home.join(sqlite::FILE)) || holds_ids(home)
 }
 
@@ -575,7 +583,7 @@ pub struct Unproven {
 
 /// What the folder `home` holds under names of the list, or nothing where it is a home of Hive.
 pub fn unproven(home: &Path) -> Unproven {
-    if proven(home) || matches!(record::read(home), Ok(Some(_))) {
+    if is_home(home) || matches!(record::read(home), Ok(Some(_))) {
         return Unproven::default();
     }
     Walk::of(home, Path::new(""), None).unproven()
@@ -618,14 +626,14 @@ impl Taken {
         if self.mounted {
             why.push("a disk is mounted there, and the empty folder stays as its place".to_owned());
         }
-        if done && self.program {
-            why.push("the program in it is removed once it ends".to_owned());
-        }
         let mut says = match (done, why.is_empty()) {
             (false, true) => format!("remove the home {home}"),
             (false, false) => format!(
                 "remove what Hive made in the home {home}, and keep the folder: {}",
                 why.join("; ")
+            ),
+            (true, true) if self.program => format!(
+                "what Hive made in the home {home} is removed, with its database and logs; the program in it goes last, and the folder with it where it is empty then"
             ),
             (true, true) => format!("the home {home} is removed, with its database and logs"),
             (true, false) => format!(

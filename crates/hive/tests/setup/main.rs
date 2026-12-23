@@ -9,12 +9,13 @@
 //! Claude Code is a folder of the test, which `hive setup claude` (block B12) writes.
 
 mod binary;
+mod look;
 mod made;
 mod plan;
 mod prefix;
 
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -59,26 +60,108 @@ pub fn listed(folder: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
 }
 
 /// Runs `program` with `words`, with `HIVE_HOME` set to `home` and `CLAUDE_CONFIG_DIR` to
-/// `profile`, and no input.
+/// `profile`, and no input. The user's folder is the one that holds the home, so that undo, which
+/// looks at the profile of the user too, reads none of the person's: only the tests of the start at
+/// logon need the real one.
 pub fn run<I, S>(program: &Path, words: I, home: &Path, profile: &Path) -> Output
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    let words: Vec<OsString> = words
+        .into_iter()
+        .map(|word| word.as_ref().to_owned())
+        .collect();
     let starts = starts();
-    let child = Command::new(program)
-        .args(words)
+    let mut command = Command::new(program);
+    command
+        .args(&words)
         .env("HIVE_HOME", home)
-        .env("CLAUDE_CONFIG_DIR", profile)
+        .env("CLAUDE_CONFIG_DIR", profile);
+    if let Some(user) = home.parent().filter(|_| !logon_tests()) {
+        command.env("HOME", user).env("USERPROFILE", user);
+    }
+    let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap_or_else(|error| panic!("{} starts: {error}", program.display()));
     drop(starts);
-    child
+    let output = child
         .wait_with_output()
-        .unwrap_or_else(|error| panic!("{} ends: {error}", program.display()))
+        .unwrap_or_else(|error| panic!("{} ends: {error}", program.display()));
+    if words.first().is_some_and(|word| word == "setup")
+        && words.get(1).is_none_or(|word| word != "claude")
+    {
+        every_command_is_whole(&output);
+        if !words.iter().any(|word| word == "--gone") {
+            no_command_gives_a_profile_up_first(&output);
+        }
+    }
+    output
+}
+
+/// Every command that setup and undo print names the program and the home that it is for: a person
+/// may have a daily Hive beside the one of the test, and a bare `hive setup --undo` would undo that
+/// one. No home of a test is the default one. What a step ran stands in brackets, and is none to type.
+fn every_command_is_whole(output: &Output) {
+    const COMMANDS: [&str; 5] = [" setup", " daemon ", " doctor", " import", " selftest"];
+    let text = [&output.stdout[..], b"\n", &output.stderr].concat();
+    let text = String::from_utf8_lossy(&text);
+    // The outcome is JSON, which doubles the one and escapes the other.
+    let text = text.replace("\\\\", "\\").replace("\\\"", "\"");
+    for line in text.lines() {
+        let said_by_setup = ["hive setup: ", "hive setup would: "]
+            .iter()
+            .find_map(|begins| line.strip_prefix(begins))
+            .unwrap_or(line);
+        for (at, name) in said_by_setup.match_indices("hive") {
+            let (before, after) = (&said_by_setup[..at], &said_by_setup[at + name.len()..]);
+            let after = after.strip_prefix(".exe").unwrap_or(after);
+            let after = after.trim_start_matches(['"', '\'']);
+            if before.ends_with('(') || !COMMANDS.iter().any(|command| after.starts_with(command)) {
+                continue;
+            }
+            assert!(
+                before.ends_with(['/', '\\']),
+                "a command without its program: {line}\n{}",
+                said(output)
+            );
+            assert!(
+                after.contains(" --home ") || after.contains(" with HIVE_HOME"),
+                "a command without its home: {line}\n{}",
+                said(output)
+            );
+            // Outside the quotes of a path, the line holds nothing that a shell acts on.
+            let bare: String = after.split(['"', '\'']).step_by(2).collect();
+            assert!(
+                !bare.contains(['<', '>']),
+                "a command that writes a file: {line}\n{}",
+                said(output)
+            );
+        }
+    }
+}
+
+/// `--gone` lets the program go, whose hooks a profile that is there still would run. Undo cannot see
+/// whether it is, so it names that word only behind the command that finds and cleans the profile, and
+/// with what follows where it was not deleted.
+fn no_command_gives_a_profile_up_first(output: &Output) {
+    for text in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(text).replace("\\\"", "\"");
+        for line in text.lines().filter(|line| !line.contains("usage: ")) {
+            let Some((before, _)) = line.split_once("--gone") else {
+                continue;
+            };
+            assert!(
+                before.contains(" --config-dir \"its folder\"")
+                    && before.contains("calling a program that is gone"),
+                "--gone comes first: {line}\n{}",
+                said(output)
+            );
+        }
+    }
 }
 
 /// What a program said, for a failure.

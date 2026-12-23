@@ -44,7 +44,7 @@ use super::{Given, is_the, on_path, runnable};
 use crate::doctor::machine::{CHILD_MOST, Machine};
 use crate::doctor::report::{Check, Findings, Id, State};
 use crate::setup::harness::{
-    CONFIG_VAR, first, named as named_words, parsed, profiles, standing, typed_names,
+    Again, CONFIG_VAR, Call, first, named as named_words, parsed, profiles, standing, typed_names,
 };
 // The points of the hooks and the tests of a handler and of a status line are read as setup reads
 // them.
@@ -111,7 +111,7 @@ pub fn harness(given: &Given<'_>, done: &[Check]) -> Check {
             "Claude Code is not on the path: Hive's hooks wait for the day it is installed",
             format!(
                 "{}; where it is installed, put its folder on the path",
-                first(&[])
+                first(&[], None)
             ),
         );
     };
@@ -411,9 +411,9 @@ fn profile_hooks(
                     profile.display()
                 ),
                 if words.is_empty() {
-                    first(&[])
+                    first(&[], None)
                 } else {
-                    first(&[profile.to_path_buf()])
+                    first(&[profile.to_path_buf()], None)
                 },
             );
         }
@@ -434,7 +434,13 @@ fn profile_hooks(
         Some(Ok(value)) => value,
     };
     // What setup would be refused for comes before each advice to run it.
-    let standing = standing(profile, &given.home, given.machine.user().as_deref());
+    let call = Call {
+        program: program.unwrap_or(Path::new("hive")).to_path_buf(),
+        prefix: None,
+        home: None,
+        words: Again::default(),
+    };
+    let standing = standing(profile, &given.home, given.machine.user().as_deref(), &call);
     let advised = |setup: String| match &standing {
         Some(why) => format!("{why}, and then {setup}"),
         None => setup,

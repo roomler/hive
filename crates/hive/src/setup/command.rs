@@ -24,21 +24,22 @@ use std::process::ExitCode;
 
 use hive_core::place::System;
 
+use crate::cli::out::text::printable;
 use crate::cli::words::{Command, Kind, Run, Streams, Value, Word};
 
 use super::binary;
-use super::harness;
+use super::harness::{self, Again, Call};
 use super::joins::{claude_options, setup_claude};
 use super::layout::{Layout, NoLayout};
 use super::path;
 use super::record::{self, PathDone};
 use super::session;
-use super::steps::{self, Found, Options, Outcome, Real, State, carry_out, planned};
+use super::steps::{self, Found, Options, Outcome, Real, State, carry_out, planned, tell};
 
 /// The words that setup and undo take. Undo takes the same words as setup, so a program that set
 /// up with some words undoes with them; where the home holds a record, the record decides what is
 /// taken back, and a word that differs from it is said and passed over.
-pub const WORDS: [&str; 10] = [
+pub const WORDS: [&str; 11] = [
     "--prefix",
     "--home",
     "--config-dir",
@@ -48,6 +49,7 @@ pub const WORDS: [&str; 10] = [
     "--json",
     "--dry-run",
     "--undo",
+    harness::GONE,
     "--remove-home",
 ];
 
@@ -55,7 +57,7 @@ pub const WORDS: [&str; 10] = [
 pub const NAME: &str = "setup";
 
 /// What the command prints where its words are wrong.
-pub const USAGE: &str = "usage: hive setup [--prefix <folder>] [--home <folder>] [--config-dir <folder>]... [--no-path] [--no-logon] [--no-harness] [--json] [--dry-run]\n       hive setup --undo [the same words] [--remove-home]\n       hive setup claude [--config-dir <folder>]... [--dry-run] [--undo]\n";
+pub const USAGE: &str = "usage: hive setup [--prefix <folder>] [--home <folder>] [--config-dir <folder>]... [--no-path] [--no-logon] [--no-harness] [--json] [--dry-run]\n       hive setup --undo [the same words] [--gone <folder>]... [--remove-home]\n       hive setup claude [--config-dir <folder>]... [--dry-run] [--undo]\n";
 
 /// The about of `hive setup`, in the table of the command line and in its row of the commands of
 /// `docs/architecture.md`, section 7.
@@ -134,6 +136,13 @@ pub const COMMAND: Command = Command {
             many: false,
             required: false,
             about: "Takes out again what setup put in place, as its record names it.",
+        },
+        Word {
+            name: harness::GONE,
+            value: Value::Path,
+            many: true,
+            required: false,
+            about: "With --undo, a profile that is deleted for good, whose folder is not there.",
         },
         Word {
             name: "--remove-home",
@@ -260,6 +269,10 @@ pub fn read(words: &[&str]) -> Result<Asked, Wrong> {
                 options.profiles.push(folder("--config-dir")?);
                 continue;
             }
+            harness::GONE => {
+                options.gone.push(folder(harness::GONE)?);
+                continue;
+            }
             "--no-path" => &mut options.no_path,
             "--no-logon" => &mut options.no_logon,
             "--no-harness" => &mut options.no_harness,
@@ -279,10 +292,61 @@ pub fn read(words: &[&str]) -> Result<Asked, Wrong> {
         }
         *flag = true;
     }
+    if !options.gone.is_empty() && !options.undo {
+        return Err(Wrong::Clash(harness::GONE, "--undo"));
+    }
     if options.remove_home && !options.undo {
         return Err(Wrong::Clash("--remove-home", "--undo"));
     }
     Ok(Asked::Setup(options))
+}
+
+/// The folders of `--gone` that undo takes for deleted, and what is wrong with each other one: it was
+/// seen to be there, or none of the records knows it. Without a record, as in a second undo, nothing
+/// hangs on it. One that does not open, as behind a link that leads
+/// nowhere, is not there: the person decides. The folder of a record in the home stands for its profile,
+/// whose own folder nobody may know any more, as one behind a link that is gone too.
+fn said_gone(
+    options: &Options,
+    record: Option<&record::Record>,
+    home: &Path,
+) -> (Vec<PathBuf>, Vec<String>) {
+    let of_record: Vec<&PathBuf> = record
+        .into_iter()
+        .flat_map(|record| record.profiles().iter().chain(&record.looked_at))
+        .collect();
+    let (mut gone, mut wrong) = (Vec::new(), Vec::new());
+    for folder in &options.gone {
+        let folder = &std::path::absolute(folder).unwrap_or_else(|_| folder.clone());
+        let fits = harness::gone_as(folder, &of_record);
+        if harness::is_record(home, folder) {
+            gone.push(folder.clone());
+        } else if folder.is_dir() {
+            wrong.push(format!(
+                "the folder {}, which --gone names, is there, and undo cleans it as any other",
+                folder.display()
+            ));
+        } else if let [known] = fits.as_slice() {
+            gone.push((*known).clone());
+        } else if !fits.is_empty() {
+            let fits: Vec<String> = fits.iter().map(|fit| fit.display().to_string()).collect();
+            wrong.push(format!(
+                "--gone {} may be each of {}: name it as it stands there",
+                folder.display(),
+                fits.join(" and ")
+            ));
+        } else if harness::holds_record(home, folder)
+            || (record.is_none() && harness::unnamed(home, &[]).is_empty())
+        {
+            gone.push(folder.clone());
+        } else {
+            wrong.push(format!(
+                "no record knows a profile at {}, which --gone names",
+                folder.display()
+            ));
+        }
+    }
+    (gone, wrong)
 }
 
 /// Runs `hive setup` in the home that the command line found.
@@ -295,7 +359,8 @@ pub fn main(
     let asked = match read(words) {
         Ok(asked) => asked,
         Err(wrong) => {
-            let _ = write!(errors, "hive setup: {wrong}\n{USAGE}");
+            tell(errors, "hive setup", &wrong.to_string());
+            let _ = write!(errors, "{USAGE}");
             return ExitCode::from(2);
         }
     };
@@ -345,11 +410,12 @@ fn note_claude(words: &[&str], home: &Path, errors: &mut dyn Write) {
     if record != before
         && let Err(error) = record::write(home, &record)
     {
-        let _ = writeln!(
-            errors,
-            "hive setup claude: the record {} does not name the profile: {error}",
-            record::file(home).display()
+        let file = record::file(home);
+        let says = format!(
+            "the record {} does not name the profile: {error}",
+            file.display()
         );
+        tell(errors, "hive setup claude", &says);
     }
 }
 
@@ -373,7 +439,8 @@ fn remove_after(
         match super::remove::remove_after(process, program, made) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                let _ = writeln!(errors, "hive setup: {} is left: {error}", program.display());
+                let says = format!("{} is left: {error}", program.display());
+                tell(errors, "hive setup", &says);
                 ExitCode::FAILURE
             }
         }
@@ -442,20 +509,16 @@ fn setup(
     let layout = match layout {
         Ok(layout) => layout,
         Err(NoLayout::PrefixNotFull(prefix)) => {
-            let _ = write!(
-                errors,
-                "hive setup: --prefix names {}, which is no full path\n{USAGE}",
-                prefix.display()
-            );
+            let says = format!("--prefix names {}, which is no full path", prefix.display());
+            tell(errors, "hive setup", &says);
+            let _ = write!(errors, "{USAGE}");
             return ExitCode::from(2);
         }
         // The command makes --home a full path above, so this is the guard of the layout alone.
         Err(NoLayout::HomeNotFull(home)) => {
-            let _ = write!(
-                errors,
-                "hive setup: --home names {}, which is no full path\n{USAGE}",
-                home.display()
-            );
+            let says = format!("--home names {}, which is no full path", home.display());
+            tell(errors, "hive setup", &says);
+            let _ = write!(errors, "{USAGE}");
             return ExitCode::from(2);
         }
         Err(NoLayout::NoUser) => {
@@ -469,7 +532,7 @@ fn setup(
     let found = match found(&options, layout, user.as_deref(), &env) {
         Ok(found) => found,
         Err(error) => {
-            let _ = writeln!(errors, "hive setup: {error}");
+            tell(errors, "hive setup", &error.to_string());
             return ExitCode::FAILURE;
         }
     };
@@ -485,14 +548,15 @@ fn setup(
     let said: &mut dyn Write = if options.json { &mut sink } else { output };
     match carry_out(&options, &found, &mut doer, said) {
         Err(refused) => {
-            let _ = writeln!(errors, "hive setup: {refused}");
+            tell(errors, "hive setup", &refused.to_string());
             ExitCode::FAILURE
         }
         Ok(outcome) => {
-            let code = ended(&outcome, &options, &found.layout, output, errors);
+            let again = found.again(&options);
+            let code = ended(&outcome, &options, &found.layout, &again, output, errors);
             let next = steps::next_of_the_harness(&options, &found);
             if let Some(next) = next.filter(|_| outcome.done() && !options.json) {
-                let _ = writeln!(output, "hive setup: {next}");
+                tell(output, "hive setup", &next);
             }
             code
         }
@@ -528,26 +592,133 @@ fn found(
         )
     })?);
     let program = layout.program();
-    let installed = program.is_file();
     let record = record::read(&layout.home)?;
     let named_home = (!layout.default_home).then_some(layout.home.as_path());
-    let profiles = match (options.no_harness, user) {
-        (true, _) => Vec::new(),
-        (false, Some(user)) => harness::profiles(&options.profiles, env, user),
-        (false, None) => harness::profiles(&options.profiles, env, Path::new(""))
+    let mut looked = match user {
+        Some(user) => harness::profiles(&options.profiles, env, user),
+        None => harness::profiles(&options.profiles, env, Path::new(""))
             .into_iter()
             .filter(|profile| profile.is_absolute())
             .collect(),
     };
-    let profiles = profiles
-        .into_iter()
+    let program_of_record = record
+        .as_ref()
+        .filter(|_| options.undo)
+        .map_or_else(|| program.clone(), |record| record.program.clone());
+    let installed = program_of_record.is_file();
+    let state = |profile: &Path| {
+        if options.undo {
+            harness::owned(profile, &program_of_record, named_home, &layout.home, user)
+        } else {
+            harness::read(profile, &program_of_record, named_home)
+        }
+    };
+    if options.undo {
+        // Every profile that anything knows of, beside those that the words name.
+        let own = user.map(|user| user.join(".claude"));
+        looked.extend(
+            user.map(|user| harness::profiles(&[], env, user))
+                .unwrap_or_default(),
+        );
+        looked.extend(own.filter(|own| own.is_dir()));
+        looked.extend(harness::kept_profiles(&layout.home));
+        looked.extend(record.iter().flat_map(|record| record.looked_at.clone()));
+    }
+    let (gone, mut wrong) = said_gone(options, record.as_ref(), &layout.home);
+    let is_gone = |profile: &Path| gone.iter().any(|gone| harness::same_folder(gone, profile));
+    looked.retain(|profile| !is_gone(profile));
+    let states: Vec<(PathBuf, harness::Profile)> = looked
+        .iter()
+        .filter(|_| options.undo || !options.no_harness)
+        .cloned()
         .map(|profile| {
-            let state = harness::read(&profile, &program, named_home);
+            let state = state(&profile);
             (profile, state)
         })
         .collect();
-    let path = match (options.undo && record.is_none() && !options.no_path, user) {
-        (true, Some(user)) => path::found(&layout.bin, env, user)?,
+    // With `--no-harness`, undo looks at them, and changes none but those of the record.
+    let profiles = if options.no_harness {
+        Vec::new()
+    } else {
+        states.clone()
+    };
+    // The state of each profile of the record too, whatever its record says, for undo.
+    let recorded: Vec<(PathBuf, harness::Profile)> = record
+        .as_ref()
+        .filter(|_| options.undo)
+        .map_or(&[][..], record::Record::profiles)
+        .iter()
+        .filter(|profile| !is_gone(profile))
+        .map(|profile| {
+            let state = state(profile);
+            (profile.clone(), state)
+        })
+        .collect();
+    let call = Call::of(&layout, if installed { &program_of_record } else { &this });
+    let standing = profiles
+        .iter()
+        .chain(&recorded)
+        .filter_map(|(profile, _): &(PathBuf, harness::Profile)| {
+            harness::standing(profile, &layout.home, user, &call).map(|why| (profile.clone(), why))
+        })
+        .collect();
+    let unnamed = if options.undo {
+        let of_record = recorded.iter().map(|(profile, _)| profile);
+        let known: Vec<PathBuf> = looked
+            .iter()
+            .chain(of_record)
+            .chain(&gone)
+            .cloned()
+            .collect();
+        harness::unnamed(&layout.home, &known)
+    } else {
+        Vec::new()
+    };
+    let of_record: Vec<&PathBuf> = record
+        .iter()
+        .filter(|_| options.undo)
+        .flat_map(|record| record.profiles().iter().chain(&record.looked_at))
+        .collect();
+    let known: Vec<(PathBuf, harness::Profile)> = states.iter().chain(&recorded).cloned().collect();
+    let away = if options.undo {
+        harness::away(&layout.home, &of_record, &known)
+    } else {
+        Vec::new()
+    };
+    if options.undo && !options.no_harness {
+        let not_there = known.iter().filter(|(profile, state)| {
+            *state == harness::Profile::NoFolder
+                && options.profiles.contains(profile)
+                && !away.iter().any(|away| harness::same_folder(away, profile))
+        });
+        for (profile, _) in not_there {
+            wrong.push(format!(
+                "there is no folder {}, which --config-dir names, and no record knows it",
+                profile.display()
+            ));
+        }
+        wrong.dedup();
+    }
+    // Which record in the home is the one of a folder that is not there, nobody knows.
+    let stale = if options.undo && away.is_empty() {
+        let kept: Vec<&Path> = states
+            .iter()
+            .chain(&recorded)
+            .filter(|(_, state)| {
+                use harness::Profile::{Part, Set, Unreadable};
+                matches!(state, Set | Part(_) | Unreadable(_))
+            })
+            .map(|(profile, _)| profile.as_path())
+            .collect();
+        harness::stale(&layout.home, &kept, &unnamed)
+    } else {
+        Vec::new()
+    };
+    // Without a record, an entry on the Path is Hive's only where its program stands there already.
+    let ours = installed && layout.prefix.is_none();
+    let path = match (record.is_none() && !options.no_path, user) {
+        (true, Some(user)) if options.undo => path::found(&layout.bin, env, user, ours)?,
+        (true, Some(_)) => path::own_entry(&layout.bin, ours)?,
         _ => PathDone::NotAsked,
     };
     let logon = session::logon(
@@ -558,6 +729,12 @@ fn found(
         session::user(),
     );
     let entries = logon_entries(layout.system, logon, options, env, user);
+    let noted = record
+        .as_ref()
+        .is_none_or(|record| record.logon == Some(record::LogonDone::Installed));
+    let entry = (options.undo && !options.no_logon && logon && !noted)
+        .then(|| steps::entry_of(&this, &layout.home))
+        .flatten();
     Ok(Found {
         this_is_installed: installed && binary::same_file(&this, &program),
         logon,
@@ -569,11 +746,21 @@ fn found(
         } else {
             super::made::unproven(&layout.home)
         },
+        gone,
+        wrong,
         missing: steps::missing(&layout, entries.as_deref()),
         this,
         installed,
         record,
         profiles,
+        recorded,
+        standing,
+        unnamed,
+        away,
+        entry,
+        stale,
+        looked,
+        default_home: user.map(|user| user.join(".hive")),
         path,
         layout,
     })
@@ -589,7 +776,7 @@ fn dry_run(
     errors: &mut dyn Write,
 ) -> ExitCode {
     if let Some(refused) = steps::refused(options, found) {
-        let _ = writeln!(errors, "hive setup: {refused}");
+        tell(errors, "hive setup", &refused.to_string());
         return ExitCode::FAILURE;
     }
     let plan = steps::plan(options, found);
@@ -600,10 +787,10 @@ fn dry_run(
     }
     for ran in &outcome.steps {
         if ran.state == State::Failed {
-            let _ = writeln!(errors, "hive setup would fail: {}", ran.says);
+            tell(errors, "hive setup would fail", &ran.says);
             code = ExitCode::FAILURE;
         } else if !options.json {
-            let _ = writeln!(output, "hive setup would: {}", ran.says);
+            tell(output, "hive setup would", &ran.says);
         }
     }
     code
@@ -617,6 +804,7 @@ fn ended(
     outcome: &Outcome,
     options: &Options,
     layout: &Layout,
+    again: &Again,
     output: &mut dyn Write,
     errors: &mut dyn Write,
 ) -> ExitCode {
@@ -632,19 +820,30 @@ fn ended(
     for ran in &outcome.steps {
         stopped |= ran.state == State::Failed;
         if ran.state == State::Left {
-            let _ = writeln!(errors, "hive setup: {}", ran.says);
+            tell(errors, "hive setup", &ran.says);
         }
     }
+    // This program is there, whatever became of the installed one.
+    let call = Call::of(
+        layout,
+        &std::env::current_exe().map_or_else(|_| layout.program(), plain),
+    );
+    let call = call.after(again);
+    let setup = call.again("setup", &[], "");
+    let undo = if options.undo {
+        call.again("setup --undo", &[], "")
+    } else {
+        call.line("setup --undo", &[])
+    };
     if !stopped {
-        let _ = writeln!(
-            errors,
-            "{}",
-            if options.undo {
-                "All else is taken back, and that entry stays"
-            } else {
-                "All else is set up. While that entry stands, this home has no start at logon of its own, and hive setup adds one once it is gone"
-            }
-        );
+        let says = if options.undo {
+            "All else is taken back, and that entry stays".to_owned()
+        } else {
+            format!(
+                "All else is set up. While that entry stands, this home has no start at logon of its own, and {setup} adds one once it is gone"
+            )
+        };
+        let _ = writeln!(errors, "{}", printable(&says));
         return ExitCode::FAILURE;
     }
     let mut failed = outcome
@@ -652,28 +851,38 @@ fn ended(
         .iter()
         .filter(|ran| ran.state == State::Failed);
     let logon = failed.clone().any(|ran| ran.step == "logon");
+    // What failed says the command that ends it, and the same words again would not.
+    let ends = failed.clone().any(|ran| ran.says.ends_with(harness::ENDS));
+    let stops_at_the_record = failed.clone().any(|ran| ran.step == "record");
     if let Some(ran) = failed.next() {
-        let _ = writeln!(
-            errors,
-            "hive setup: stopped: the step {} failed: {}",
-            ran.step, ran.says
-        );
+        let begins = format!("hive setup: stopped: the step {} failed", ran.step);
+        tell(errors, &begins, &ran.says);
     }
     for ran in failed {
-        let _ = writeln!(errors, "hive setup: failed as well: {}", ran.says);
+        tell(errors, "hive setup: failed as well", &ran.says);
+    }
+    if ends {
+        return ExitCode::FAILURE;
     }
     let next = if options.undo {
-        "hive setup --undo again goes on from there"
+        format!("{undo} again goes on from there")
     } else if logon && !options.no_logon {
-        "hive setup again goes on from there, with --no-logon it goes on without the start at logon, and hive setup --undo takes back what was done"
+        format!(
+            "{setup} again goes on from there, with --no-logon it goes on without the start at logon, and {undo} takes back what was done"
+        )
     } else {
-        "hive setup again goes on from there, and hive setup --undo takes back what was done"
+        format!("{setup} again goes on from there, and {undo} takes back what was done")
     };
-    let _ = writeln!(
-        errors,
-        "The steps that ran are in the record {}: {next}",
-        record::file(&layout.home).display()
-    );
+    let says = if stops_at_the_record {
+        format!("Once that file may be written, {next}")
+    } else {
+        let file = record::file(&layout.home);
+        format!(
+            "The steps that ran are in the record {}: {next}",
+            file.display()
+        )
+    };
+    let _ = writeln!(errors, "{}", printable(&says));
     ExitCode::FAILURE
 }
 
@@ -733,7 +942,14 @@ mod tests {
                 record: None,
             };
             let (mut output, mut errors) = (Vec::new(), Vec::new());
-            let code = ended(&outcome, options, &layout, &mut output, &mut errors);
+            let code = ended(
+                &outcome,
+                options,
+                &layout,
+                &Again::of(options),
+                &mut output,
+                &mut errors,
+            );
             assert_eq!(code, ExitCode::FAILURE);
             assert!(output.is_empty(), "the standard output holds no failure");
             String::from_utf8(errors).expect("text")
@@ -761,7 +977,7 @@ mod tests {
             assert_eq!(said.matches(once).count(), 1, "{once}: {said}");
         }
         assert!(
-            said.contains("hive setup again") && said.contains("hive setup --undo"),
+            said.contains("again goes on from there") && said.contains(" setup --undo"),
             "{said}"
         );
         let said = says(
@@ -783,7 +999,7 @@ mod tests {
         };
         let said = says(&undo, vec![ran("logon", State::Failed, "no stop")]);
         assert!(
-            said.contains("hive setup --undo again") && !said.contains("--no-logon"),
+            said.contains(" setup --undo") && !said.contains("--no-logon"),
             "{said}"
         );
         // An entry that is left is said with the way out, and no word sends the person to a second
@@ -919,6 +1135,55 @@ mod tests {
         )
     }
 
+    /// The entry of the folder on the user's path is the person's where no record names it: under a
+    /// prefix, and in the default layout where no program of Hive stands in the folder. The way is the
+    /// one that the command goes: the test reads the user's path, and writes nothing.
+    #[cfg(windows)]
+    #[test]
+    fn an_entry_that_stands_on_the_path_is_the_persons_without_a_record() {
+        let text = crate::setup::registry::user_path(crate::setup::registry::ENVIRONMENT)
+            .expect("the user's path reads")
+            .map(|value| value.text)
+            .unwrap_or_default();
+        let plain = |entry: &&str| {
+            let path = Path::new(entry);
+            path.is_absolute() && !entry.contains('%') && !entry.ends_with('\\')
+        };
+        // A user without an entry of their own has none that setup could have written.
+        let Some(entry) = text.split(';').find(plain) else {
+            return;
+        };
+        let home = Home::new("setup-found-path").expect("a folder of the test");
+        let mut layout = Layout::under(System::here(), home.folder(), None).expect("a full path");
+        layout.bin = PathBuf::from(entry);
+        if layout.program().exists() {
+            return;
+        }
+        for prefix in [layout.prefix.clone(), None] {
+            let layout = Layout {
+                prefix,
+                ..layout.clone()
+            };
+            for (undo, no_path) in [(false, false), (true, false), (false, true)] {
+                let options = Options {
+                    undo,
+                    no_path,
+                    no_harness: true,
+                    no_logon: true,
+                    ..Options::default()
+                };
+                let found = found(&options, layout.clone(), Some(home.folder()), &|_| None)
+                    .expect("the machine is found");
+                let wanted = if no_path {
+                    record::PathDone::NotAsked
+                } else {
+                    record::PathDone::WasThere
+                };
+                assert_eq!(found.path, wanted, "undo {undo}, --no-path {no_path}");
+            }
+        }
+    }
+
     /// B12's row of `hive setup claude`, under its group `setup`.
     fn claude_row() -> &'static Command {
         crate::setup::claude::COMMAND
@@ -1036,6 +1301,8 @@ mod tests {
             "--json",
             "--dry-run",
             "--undo",
+            "--gone",
+            "three",
             "--remove-home",
         ];
         assert_eq!(
@@ -1048,6 +1315,7 @@ mod tests {
                 no_path: true,
                 no_logon: true,
                 no_harness: true,
+                gone: vec![PathBuf::from("three")],
                 remove_home: true,
                 dry_run: true,
                 json: true,
@@ -1067,6 +1335,10 @@ mod tests {
         assert_eq!(
             read(&["--remove-home"]),
             Err(Wrong::Clash("--remove-home", "--undo"))
+        );
+        assert_eq!(
+            read(&["--gone", "one"]),
+            Err(Wrong::Clash("--gone", "--undo"))
         );
         let home = Home::new("setup-command-clash").expect("a folder of the test");
         let (code, output, errors) = ran(home.folder(), &["--remove-home", "--no-path"]);
