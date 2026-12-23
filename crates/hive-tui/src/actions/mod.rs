@@ -138,7 +138,7 @@ impl Extension for Steer {
         let Some(held) = page.session_of(selected) else {
             return Some(Reply::Say(NO_SESSION.to_owned()));
         };
-        Some(Reply::Open(Box::new(Confirm { action, held })))
+        Some(Reply::Open(Box::new(Confirm::of(action, held))))
     }
 }
 
@@ -152,12 +152,29 @@ fn labelled(label: &str, text: &str, room: u16) -> Vec<String> {
     labels.zip(wrap(text, room)).map(line).collect()
 }
 
+/// What the question says where another key came before the keys had rested.
+pub const LEFT: &str = "Another key came, so nothing is sent. Any key leaves it.";
+
 /// The question before an action.
 pub struct Confirm {
     /// What it does.
     pub action: Action,
     /// To which session.
     pub held: Held,
+    /// Whether another key came before the keys had rested. It would have left the question, so the
+    /// question takes no Enter after it.
+    left: bool,
+}
+
+impl Confirm {
+    /// The question before `action` on `held`.
+    pub fn of(action: Action, held: Held) -> Self {
+        Self {
+            action,
+            held,
+            left: false,
+        }
+    }
 }
 
 impl Panel for Confirm {
@@ -178,18 +195,26 @@ impl Panel for Confirm {
         lines.push(String::new());
         lines.extend(wrap(self.action.comes(), width));
         lines.push(String::new());
-        lines.push(format!(
-            "enter  {} it    any other key  leave it",
-            self.action.word()
-        ));
+        lines.push(if self.left {
+            LEFT.to_owned()
+        } else {
+            format!(
+                "enter  {} it    any other key  leave it",
+                self.action.word()
+            )
+        });
         lines
     }
 
     fn on_key(&mut self, key: Key) -> PanelStep {
         match key {
-            Key::Enter => PanelStep::Ask(ask(self.action, &self.held)),
+            Key::Enter if !self.left => PanelStep::Ask(ask(self.action, &self.held)),
             _ => PanelStep::Close,
         }
+    }
+
+    fn passed(&mut self, key: Key) -> bool {
+        key != Key::Enter && !core::mem::replace(&mut self.left, true)
     }
 }
 
