@@ -1584,7 +1584,8 @@ impl Shared {
                 let query: TranscriptQuery = ask.query()?;
                 ask.no_body()?;
                 let whose = Whose::named(views, session, query.agent)?;
-                let page = json(200, &whose.page(&query, &self.talk(), now)?)?;
+                let talk = self.talk_for_a_page()?;
+                let page = json(200, &whose.page(&query, &talk, now)?)?;
                 Ok(match page {
                     Reply::Json(status, text) => Reply::Json(status, transcripts::later(&text)),
                     other => other,

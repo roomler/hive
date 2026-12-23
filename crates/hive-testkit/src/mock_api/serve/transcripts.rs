@@ -30,8 +30,8 @@
 //! [`MockApi::append`] writes lines to them, [`MockApi::begin`] writes the start of one,
 //! [`MockApi::again`] gives a line again that reads otherwise by now, [`MockApi::replace`] puts other
 //! files in their place, [`MockApi::cut`] cuts them, [`MockApi::hold_back`] holds the lines before a
-//! place back, and [`MockApi::unread`] takes them away with a reason. The program `hive-mock-api`
-//! takes the same as lines of its standard input.
+//! place back, and [`MockApi::unread`] takes them away with a reason. [`MockApi::busy`] refuses the
+//! next pages, as a server does whose disk is slow. The program `hive-mock-api` takes the same as lines of its standard input.
 
 use std::collections::BTreeSet;
 use std::net::TcpStream;
@@ -74,6 +74,8 @@ pub(super) struct Talk {
     again: Vec<u32>,
     /// Why none can be read, or `None` where they can.
     unread: Option<UnreadWhy>,
+    /// How many of the next pages are refused.
+    busy: u32,
 }
 
 impl Talk {
@@ -86,6 +88,7 @@ impl Talk {
             held_back: 0,
             again: Vec::new(),
             unread: None,
+            busy: 0,
         }
     }
 
@@ -697,6 +700,7 @@ impl MockApi {
             *talk = Talk {
                 file: talk.file + 1,
                 unread: talk.unread,
+                busy: talk.busy,
                 ..Talk::of(lines)
             };
         });
@@ -723,6 +727,12 @@ impl MockApi {
         self.talk(|talk| talk.unread = why);
     }
 
+    /// Refuses the next `pages` pages with `503 busy`, as a server does whose disk is slow: the
+    /// client asks again after a short while. No stream is refused by it.
+    pub fn busy(&self, pages: u32) {
+        self.talk(|talk| talk.busy = pages);
+    }
+
     /// Changes the transcripts, where the mock was started with them, and wakes the streams.
     fn talk(&self, change: impl FnOnce(&mut Talk)) {
         if let Some(talk) = self.shared.lock().talk.as_mut() {
@@ -737,6 +747,21 @@ impl Shared {
     /// serves them ([`Shared::serves`]).
     pub(super) fn talk(&self) -> Talk {
         self.lock().talk.clone().unwrap_or(Talk::of(0))
+    }
+
+    /// The transcripts as they stand, for a page, or the refusal of one that [`MockApi::busy`] asked
+    /// for.
+    pub(super) fn talk_for_a_page(&self) -> Result<Talk, Problem> {
+        if let Some(talk) = self.lock().talk.as_mut()
+            && talk.busy > 0
+        {
+            talk.busy -= 1;
+            return Err(Problem::new(
+                ErrorCode::Busy,
+                "The server reads as many conversations as it can at once: ask again in a moment.",
+            ));
+        }
+        Ok(self.talk())
     }
 
     /// Serves the stream of a conversation on a connection, as [`Shared::stream`] serves that of
@@ -989,6 +1014,29 @@ mod tests {
             "as many long texts as the bound takes, and no line before them"
         );
         assert_eq!(page.items[0].id.as_str(), "185.0");
+    }
+
+    #[test]
+    fn a_page_is_refused_as_often_as_asked_and_then_given_and_no_stream_is() {
+        let api = talking(20);
+        let at = format!("/v1/transcripts/{}", session(&api));
+        let whole = get(&api, &at);
+        api.busy(2);
+        for _ in 0..2 {
+            let refused = get(&api, &at);
+            let problem: Problem = body(&refused);
+            assert_eq!((refused.status, problem.error), (503, ErrorCode::Busy));
+        }
+        let page: TranscriptPage = body(&get(&api, &at));
+        assert_eq!(page.items, body::<TranscriptPage>(&whole).items);
+        // What names no conversation is told so first, and a stream does not wait for a page.
+        api.busy(1);
+        let unknown = "/v1/transcripts/019af463-8f9b-7abc-8abc-0123456789ab";
+        assert_eq!(get(&api, unknown).status, 404);
+        let (_, mut reader) = open(&api, &format!("{at}/live"));
+        frames_until(&mut reader, caught_up);
+        assert_eq!(get(&api, &at).status, 503);
+        assert_eq!(get(&api, &at).status, 200);
     }
 
     #[test]
