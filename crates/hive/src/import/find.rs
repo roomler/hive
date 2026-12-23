@@ -58,7 +58,10 @@
 //! A want of open files or memory, and another program that holds the file or a folder over it, say
 //! nothing of who may write it: the read gives nothing now, and a later look asks again
 //! ([`Unopened::Wanting`], [`Unopened::Locked`]). The importer marks no file that another program
-//! holds either ([`super::importer`], The read), so the file is found meanwhile.
+//! holds either ([`super::importer`], The read), so the file is found meanwhile. What lies under a
+//! folder that another program holds is not looked at until that program lets it go, or is refused
+//! where another account could be the one that holds it ([`super::importer`], A folder that another
+//! program holds).
 //!
 //! A place holds until the places change ([`Places::ticked`]): a mark moves the byte from which its
 //! file may be shown ([`Place::from`]). A reader asks for the place again at each look, and holds
@@ -121,7 +124,8 @@ struct Left {
     /// Whether a whole tick was made, by an importer that runs.
     looked: bool,
     /// What it says of a transcript of which it found nothing: none listed, not sure, as it refused
-    /// a folder or could not read one, or not looked at, as it ended before it was through them.
+    /// a folder or could not read one, or not looked at, as it ended before it was through them or
+    /// another program held one.
     rest: Finding,
     /// The finding of each transcript of which it found something, by its key.
     of: BTreeMap<String, Finding>,
@@ -133,7 +137,7 @@ pub enum Finding {
     /// The file that it is bound to.
     At(Place),
     /// No whole tick was made yet, the last one did not get to it, as another program holds its
-    /// file or the tick ended early, or the importer went.
+    /// file or a folder where it lies or may lie, or as the tick ended early, or the importer went.
     #[default]
     NotLooked,
     /// The importer took no file under a listed folder for it: none bears its name, or none that
@@ -284,16 +288,10 @@ impl Hold {
         Self(places)
     }
 
-    /// A tick ended: it was whole where `whole` says so, it refused a folder or could not read one
-    /// where `unsure` does, and `of` holds the finding of each transcript of which it found
-    /// something, by its key.
-    pub(super) fn leave(&self, whole: bool, unsure: bool, of: BTreeMap<String, Finding>) {
+    /// A tick ended: it was whole where `whole` says so, `of` holds the finding of each transcript of
+    /// which it found something, by its key, and `rest` is what it says of any other.
+    pub(super) fn leave(&self, whole: bool, rest: Finding, of: BTreeMap<String, Finding>) {
         let looked = whole || self.0.left().looked;
-        let rest = if unsure {
-            Finding::NotSure
-        } else {
-            Finding::NoneListed
-        };
         self.0.swap(Left { looked, rest, of });
     }
 
@@ -480,6 +478,8 @@ mod tests {
     use std::io::Write as _;
 
     use hive_adapter::{Observed, Resume};
+    use hive_core::clock::SimulatedClock;
+    use hive_core::time::Timestamp;
     use hive_testkit::runner::home::Home;
     use serde_json::Value;
 
@@ -597,6 +597,7 @@ mod tests {
         home: Home,
         projects: PathBuf,
         kept: Kept,
+        clock: SimulatedClock,
         importer: Option<Importer>,
     }
 
@@ -611,6 +612,7 @@ mod tests {
                 home,
                 projects,
                 kept: Kept::default(),
+                clock: SimulatedClock::new(Timestamp::from_unix_millis(1_000_000_000).unwrap()),
                 importer: None,
             };
             world.start();
@@ -639,7 +641,9 @@ mod tests {
 
         fn start(&mut self) {
             self.importer = Some(
-                Importer::start(self.home.folder(), HARNESS, no_resume, &mut self.kept).unwrap(),
+                Importer::start(self.home.folder(), HARNESS, no_resume, &mut self.kept)
+                    .unwrap()
+                    .with_clock(Arc::new(self.clock.clone())),
             );
         }
 
@@ -1345,12 +1349,15 @@ mod tests {
     /// A file that another program holds so that it does not open now is locked, and reads once it
     /// is let go: by an open that shares nothing, of the file and of its folder, by an oplock, and
     /// by a lock on its bytes, which its open passes and its read does not. A tick that finds the
-    /// file held marks nothing, so it is shown from its start then, with what was appended
-    /// meanwhile. A tick that finds a folder over it held marks it, as nothing under that folder can
-    /// be looked at.
+    /// file or a folder over it held marks nothing, so it is shown from its start then, with what was
+    /// appended meanwhile. While the folder is held the file is not looked at, and any other
+    /// transcript may lie there; a hold of longer than a minute refuses both.
     #[cfg(windows)]
     #[test]
     fn a_file_that_another_program_holds_is_locked_and_comes_back() {
+        use hive_core::time::Duration;
+
+        use super::super::importer::HELD_MOST;
         use crate::daemon::home::testing::oplock;
 
         let (mut world, session) = World::read_once("import-find-locked");
@@ -1389,11 +1396,30 @@ mod tests {
         drop(shut);
         assert_eq!(read(&world.ticked(&session, 0)), Ok(lines(KEY, &[1, 2])));
 
-        let shut = Shut::new(session.parent().unwrap());
+        let folder = session.parent().unwrap();
+        others_may_write(folder, false);
+        append(&session, &line(KEY, 3));
+        let shut = Shut::new(folder);
+        world.tick();
+        for key in [KEY, OTHER] {
+            assert_eq!(world.find(key), Finding::NotLooked);
+        }
+        drop(shut);
+        let whole = lines(KEY, &[1, 2, 3]);
+        assert_eq!(read(&world.ticked(&session, 0)), Ok(whole.clone()));
+        assert_eq!(world.find(OTHER), Finding::NoneListed);
+
+        let shut = Shut::new(folder);
+        world.tick();
+        let most = u64::try_from(HELD_MOST.as_millis()).unwrap();
+        world
+            .clock
+            .advance(Duration::from_millis(most + 1).unwrap());
         world.tick();
         assert_eq!(world.find(KEY), Finding::Refused);
+        assert_eq!(world.find(OTHER), Finding::NotSure);
         drop(shut);
-        world.ticked(&session, lines(KEY, &[1, 2]).len());
+        world.ticked(&session, whole.len());
     }
 
     /// A file whose mode does not let the user read it is refused, and reads once it does.
@@ -1623,10 +1649,11 @@ mod tests {
         fs::remove_file(link).unwrap();
     }
 
-    /// The count moves with each tick, one that does not read the list of folders as well, which
-    /// leaves what was found as it was and did not look at the rest until the list reads. The places of an importer that went are found no more, and a
-    /// reader that holds them learns that nobody looks; those of one that starts in the same home
-    /// before the other went are found, and stay when that one goes.
+    /// The count moves with each tick, one that does not read the list of folders as well: that one
+    /// leaves what was found as it was, and says of the rest that it is not looked at until the list
+    /// reads. The places of an importer that went are found no more, and a reader that holds them
+    /// learns that nobody looks; those of one that starts in the same home before the other went are
+    /// found, and stay when that one goes.
     #[test]
     fn the_places_live_as_long_as_the_importer() {
         let (mut world, session) = World::read_once("import-find-places");

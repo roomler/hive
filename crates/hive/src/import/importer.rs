@@ -81,7 +81,10 @@
 //! marked or passed over: it is said once, the other transcripts are read, its session takes no other
 //! file meanwhile, and a later tick reads it whole. Where the judgement refuses it, or its rights do
 //! not read either, as under an oplock, it is refused, so that no other account hides a grant behind
-//! such a hold.
+//! such a hold. A program can come to hold the folder of a transcript as well, after the walk looked
+//! into it: the read then asks of that folder what the walk asks of a held one
+//! ([`walk::held_by_the_user`]). Where nobody but a program of the user or of the system can hold it,
+//! the transcript waits as well, and otherwise it is refused.
 //!
 //! # What a tick holds open
 //!
@@ -190,6 +193,31 @@
 //! folder `import` of the home that alone was made anew by a copy, whose birth is then no first
 //! listing.
 //!
+//! # A folder that another program holds
+//!
+//! On Windows a program can hold a folder too, so that it does not open to be listed, as an
+//! indexer, a scanner or a backup of the user's own does for a moment. Nothing under it is found
+//! meanwhile, and a right that another account gets on something under it is not seen. So the
+//! importer waits for it, with no mark, only where nobody but a program of the user or of the
+//! system can be the one that holds it, as the walk says ([`walk`]), and for [`HELD_MOST`] at most
+//! by its clock, from the first look that found it held to one that finds it open or gone, or its
+//! listed folder away or off the list: a tick that does not come to it, as the folder above it is
+//! held or refused, ends no hold. It says once that the folder waits. A session whose bound file
+//! lies under it keeps its binding and takes no other file, a marked folder over it keeps its mark,
+//! and the readers learn of the transcripts that it hides that they are not looked at yet. The
+//! first look after the hold judges the folder and everything under it as any look does, before a
+//! byte of it is read, and what was written meanwhile is read then.
+//!
+//! A folder that is held for longer, and one that another account could hold, is refused and marked
+//! as any refused folder is, and what is written under it until it passes again is passed over.
+//! So is one that was held as the machine went to sleep and is held still at the first look after
+//! it, where the sleep took longer than that: the clock went on. Three things are not seen: that an
+//! account whose right to list the folder was taken away holds it still by a handle from before;
+//! that a hold went on through a stop and a start, as the time of its first look is not kept in the
+//! home; and a transcript under it that no session was bound to, so that another file of its session
+//! elsewhere is taken. And holds that are let go between two looks, so that no look finds the
+//! folder free, count as one hold.
+//!
 //! # From where a file may be shown
 //!
 //! After each tick the importer leaves which file it bound to each transcript, for the readers of
@@ -251,6 +279,8 @@ use std::time::Duration;
 
 use hive_adapter::{Observed, Resume};
 use hive_claude::transcript::file::{self, Of};
+use hive_core::clock::Clock;
+use hive_core::time::Timestamp;
 use serde_json::Value;
 use tokio::sync::oneshot;
 
@@ -262,7 +292,7 @@ use super::memory::{Binding, Memory};
 use super::progress::{KIND, Progress, Progressed};
 use super::walk::{self, Found, Judge, Looked, Refused, Walked, What};
 use crate::daemon::ids::read_ids;
-use crate::daemon::sources::Deadline;
+use crate::daemon::sources::{Deadline, SystemClock};
 
 /// The most parts of one file that one tick reads. A part is small, at most
 /// [`follow::PART_LINES_MOST`] lines (the module doc of [`follow`], The size of a part), so a tick
@@ -282,6 +312,11 @@ pub const PROGRESS_TICKS: u64 = 12;
 /// The ticks from one look at the head of a transcript that did not grow to the next: a minute at
 /// [`TICK`].
 pub const HEAD_TICKS: u64 = 12;
+
+/// How long a folder that another program holds may wait: one minute, well past what an indexer, a
+/// scanner or a backup needs for one folder. A right that another account gets on something under it
+/// is not seen meanwhile, so the wait has an end.
+pub const HELD_MOST: Duration = Duration::from_secs(60);
 
 /// One part of a transcript, for the adapter of its harness.
 #[derive(Clone, Copy, Debug)]
@@ -373,6 +408,11 @@ pub struct Importer {
     looks: folders::Looks,
     /// The folders and the transcripts under each listed folder that its last tick passed over.
     refused: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+    /// The clock that times how long a folder that another program holds waits, read only while one
+    /// is held.
+    clock: Arc<dyn Clock>,
+    /// The folders that another program holds (the module doc, A folder that another program holds).
+    holdings: BTreeMap<Identity, Holding>,
     /// Which file each transcript is, as the last tick left it for the readers beside the
     /// importer.
     places: Hold,
@@ -436,6 +476,8 @@ impl Importer {
             said: BTreeSet::new(),
             looks: folders::Looks::default(),
             refused: BTreeMap::new(),
+            clock: Arc::new(SystemClock),
+            holdings: BTreeMap::new(),
             places: Hold::new(home, harness),
         })
     }
@@ -449,6 +491,14 @@ impl Importer {
             hive_claude::transcript::resume::again,
             keep,
         )
+    }
+
+    /// This importer with the clock `clock` in the place of the system's: it times how long a folder
+    /// that another program holds waits.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// The progress of each transcript as the importer holds it.
@@ -511,6 +561,10 @@ impl Importer {
         let mut wanting: Option<io::Error> = None;
         // Whether a folder was refused or did not read, so that a transcript may lie in it.
         let mut unsure = false;
+        // The folders that another program holds and that the tick waits for.
+        let mut waited: BTreeSet<Identity> = BTreeSet::new();
+        // No look comes to what lies under a folder that is off the list.
+        self.let_go(|_, holding| !listed.contains(&holding.listed));
         for folder in listed {
             if wanting.is_some() {
                 break;
@@ -523,6 +577,24 @@ impl Importer {
                 Looked::Walked { mut walked, .. } => {
                     self.went_right(&topic);
                     wanting = walked.wanting.take();
+                    for mut under in std::mem::take(&mut walked.refused) {
+                        let held = |identity: &Identity| walked.held.contains(identity);
+                        if let Some(identity) = under.identity.filter(held) {
+                            if self.waits_for(
+                                identity,
+                                (&folder, &under.path),
+                                &under.above,
+                                &mut ticked,
+                            ) {
+                                waited.insert(identity);
+                                // A marked folder over it keeps its mark.
+                                refused_under.push(under.above);
+                                continue;
+                            }
+                            under.error = held_too_long(&under.error);
+                        }
+                        walked.refused.push(under);
+                    }
                     unsure |= !walked.refused.is_empty();
                     entered.extend(walked.entered.iter().copied());
                     for under in &walked.refused {
@@ -552,8 +624,16 @@ impl Importer {
                 Looked::Refused {
                     identity,
                     own,
-                    error,
+                    held,
+                    mut error,
                 } => {
+                    if let Some(identity) = identity.filter(|_| held) {
+                        if self.waits_for(identity, (&folder, &folder), &[], &mut ticked) {
+                            waited.insert(identity);
+                            continue;
+                        }
+                        error = held_too_long(&error);
+                    }
                     unsure = true;
                     match identity {
                         Some(identity) => {
@@ -572,6 +652,7 @@ impl Importer {
                 }
                 Looked::Unread(error) => {
                     unsure = true;
+                    self.let_go(|_, holding| holding.listed == folder);
                     let line = format!(
                         "the folder {} to import cannot be read: {error}",
                         folder.display()
@@ -619,6 +700,21 @@ impl Importer {
             self.nameless
                 .retain(|identity, _| first.contains_key(identity));
         }
+        // The holds that ended: a look found the folder open, or gone, as the tick entered a folder
+        // over it and did not find the next one on the way to it. What a tick that ended early did
+        // not find may be there.
+        let found = |folder: &Identity| {
+            entered.contains(folder) || refused.contains(folder) || waited.contains(folder)
+        };
+        let ended = |folder: &Identity, holding: &Holding| {
+            let gone = || {
+                let way = holding.above.iter().chain([folder]);
+                let mut steps = holding.above.iter().zip(way.skip(1));
+                steps.any(|(over, next)| entered.contains(over) && !found(next))
+            };
+            entered.contains(folder) || (wanting.is_none() && !found(folder) && gone())
+        };
+        self.let_go(ended);
         // 2. The bound files found, under the name of any transcript: where they lie now.
         let mut holders: BTreeMap<String, usize> = BTreeMap::new();
         for (key, binding) in &mut self.memory.bindings {
@@ -650,6 +746,17 @@ impl Importer {
             self.places.keep(unsure);
             return ticked;
         }
+        // The sessions whose bound file lies where another program hides it.
+        let hidden: BTreeSet<String> = self
+            .memory
+            .bindings
+            .iter()
+            .filter(|(key, binding)| {
+                !holders.contains_key(*key)
+                    && binding.above.iter().any(|folder| waited.contains(folder))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
         // The marks of an older build, before any mark is handed on.
         let settled = self.settle(&first, &readers, keep, &mut ticked);
         let under: Vec<(Identity, &[Identity], bool)> = walks
@@ -689,8 +796,8 @@ impl Importer {
         // The marks are kept before any transcript is read: where they cannot be, the tick reads
         // nothing.
         let mut stalled = !self.write_memory(&mut ticked) || settled.is_err() || desk.wants();
-        // 4. The bindings.
-        let located: BTreeSet<String> = holders.keys().cloned().collect();
+        // 4. The bindings. A session whose bound file is hidden waits for it.
+        let located: BTreeSet<String> = holders.keys().chain(&hidden).cloned().collect();
         let chosen = if stalled {
             BTreeMap::new()
         } else if let Some(chosen) = self.choose(&files, &keys, &readers, &located, &mut ticked) {
@@ -825,13 +932,28 @@ impl Importer {
                 break;
             }
         }
-        let findings = self.findings(
+        let mut findings = self.findings(
             &walks,
             &files,
             &keys,
             &readers,
             stalled || stopped.is_some() || desk.wants(),
         );
+        // A hidden file is not gone, and any other transcript may lie where a program hides it.
+        for key in &hidden {
+            if let Some(found) = findings.get_mut(key)
+                && *found == Finding::Gone
+            {
+                *found = Finding::NotLooked;
+            }
+        }
+        let rest = if unsure {
+            Finding::NotSure
+        } else if waited.is_empty() {
+            Finding::NoneListed
+        } else {
+            Finding::NotLooked
+        };
         // What the judgements of the reads refused, by listed folder. A transcript refused before
         // that this tick found and did not judge stays refused.
         let mut refused_now: Vec<Vec<Refused>> = walks.iter().map(|_| Vec::new()).collect();
@@ -865,7 +987,7 @@ impl Importer {
         }
         // It is no whole tick where the marks were not kept.
         let kept = self.write_memory(&mut ticked);
-        self.places.leave(kept && !stalled, unsure, findings);
+        self.places.leave(kept && !stalled, rest, findings);
         if let Some(error) = desk.wanting.take() {
             ended_early(&mut ticked, &error);
         }
@@ -1089,6 +1211,50 @@ impl Importer {
             counted(passed, "line", "lines")
         ));
         Ok(())
+    }
+
+    /// Whether the folder of the identity `folder` at `path`, under the listed folder `listed` and the
+    /// folders `above`, which a look of the tick found held by a program of the user or of the
+    /// system, waits: for [`HELD_MOST`] from the first look that found it so, which says it. A clock
+    /// that was set back begins that time anew.
+    fn waits_for(
+        &mut self,
+        folder: Identity,
+        (listed, path): (&Path, &Path),
+        above: &[Identity],
+        ticked: &mut Ticked,
+    ) -> bool {
+        let now = self.clock.now();
+        let holding = self.holdings.entry(folder).or_insert_with(|| Holding {
+            listed: listed.to_owned(),
+            path: path.to_owned(),
+            above: above.to_vec(),
+            since: now,
+        });
+        holding.since = holding.since.min(now);
+        let waits = now
+            .since(holding.since)
+            .is_none_or(|held| u128::from(held.as_millis()) <= HELD_MOST.as_millis());
+        if waits {
+            let topic = held_topic(&holding.path);
+            let line = format!(
+                "the folder {} waits, as another program holds it: what lies under it is read once that program lets it go",
+                path.display()
+            );
+            self.say(ticked, &topic, line);
+        }
+        waits
+    }
+
+    /// Forgets each hold of a folder that `ended` says ended: a hold after it begins its own time and
+    /// is said again.
+    fn let_go(&mut self, ended: impl Fn(&Identity, &Holding) -> bool) {
+        for (_, held) in self
+            .holdings
+            .extract_if(.., |folder, holding| ended(folder, holding))
+        {
+            self.said.remove(&held_topic(&held.path));
+        }
     }
 
     /// A folder that a tick refused, which the user or the system owns: marked anew, so that its
@@ -1611,6 +1777,34 @@ fn named(reader: &Reader<'_>, of: &Of) -> io::Result<Option<bool>> {
     Ok(file::names_its_own(of, &part))
 }
 
+/// A folder that another program holds, as the looks of the importer found it.
+struct Holding {
+    /// The listed folder whose walk found it, which it may be itself.
+    listed: PathBuf,
+    /// Where it lay when a look first found it held.
+    path: PathBuf,
+    /// The identities of the folders above it then, from the listed folder to the one that holds it:
+    /// none for a listed folder.
+    above: Vec<Identity>,
+    /// When that was.
+    since: Timestamp,
+}
+
+/// The topic of what the importer says of the folder at `path` while it waits for the program that
+/// holds it ([`Importer::say`]).
+fn held_topic(path: &Path) -> String {
+    format!("held {}", path.display())
+}
+
+/// Why a folder that did not open with `error` is refused after the wait for the program that holds
+/// it.
+fn held_too_long(error: &io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("another program holds it for longer than a minute: {error}"),
+    )
+}
+
 /// What the importer says of the transcript `key` where another program holds its file.
 fn waits(key: &str) -> String {
     format!(
@@ -1765,16 +1959,22 @@ impl<'a> Reader<'a> {
     }
 
     /// Whether the transcript, which did not open with `error`, waits for another program that holds
-    /// it: a look beside that program finds the file that the walk found, and its judgement passes.
-    /// A look that the system has no more open files or memory for says neither, and is the error.
+    /// it: a look beside that program finds the file that the walk found, and its judgement passes; or
+    /// the program holds its folder ([`Reader::folder_waits`]). A look that the system has no more open
+    /// files or memory for says neither, and is the error.
     fn waits(&self, error: &io::Error) -> io::Result<bool> {
         let path = &self.found.path;
         let (true, Some(folder), Some(name)) = (held(error), path.parent(), path.file_name())
         else {
             return Ok(false);
         };
+        let opened = match Handle::listed(folder) {
+            Ok(opened) => opened,
+            Err(again) if wanting(&again) => return Err(again),
+            Err(again) => return self.folder_waits(folder, &again),
+        };
         let beside = || {
-            let file = Handle::listed(folder)?.beside(name)?;
+            let file = opened.beside(name, Kind::File)?;
             if file.identity()? != self.found.identity {
                 return Ok(false);
             }
@@ -1784,6 +1984,28 @@ impl<'a> Reader<'a> {
         match beside() {
             Err(again) if wanting(&again) => Err(again),
             looked => Ok(looked.unwrap_or(false)),
+        }
+    }
+
+    /// Whether the transcript waits for another program that holds its folder `folder`, which did not
+    /// open with `error`: the question of the walk to a held folder passes
+    /// ([`walk::held_by_the_user`]). Where another folder lies at its path by now, the transcript is
+    /// gone from there, which is the error, as a want of open files or memory is.
+    fn folder_waits(&self, folder: &Path, error: &io::Error) -> io::Result<bool> {
+        // The folder above it, but where it is the listed folder itself.
+        let above = match folder.parent() {
+            Some(above) if self.found.above.len() > 1 => match Handle::listed_beside(above) {
+                Ok(above) => Some(above),
+                Err(again) if wanting(&again) => return Err(again),
+                Err(_) => return Ok(false),
+            },
+            _ => None,
+        };
+        let beside = || Handle::listed_beside(folder);
+        match walk::held_by_the_user((folder, error), beside, above.as_ref(), self.judge)? {
+            None => Ok(false),
+            Some(identity) if self.found.above.last() == Some(&identity) => Ok(true),
+            Some(_) => Err(gone()),
         }
     }
 
@@ -1808,7 +2030,7 @@ impl<'a> Reader<'a> {
     /// or finds nothing, with its owner where the look reads it. A look that finds another file, or
     /// none at its path, leaves it gone. An open or a look that failed because the system has no
     /// more open files or memory refuses nothing, and neither does another program that holds a file
-    /// whose judgement passes ([`Reader::waits`]).
+    /// whose judgement passes, or its folder ([`Reader::waits`]).
     fn unopened(&self, error: io::Error) -> io::Error {
         if wanting(&error) {
             return self.want(error);
@@ -1989,6 +2211,7 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
+    use hive_core::clock::SimulatedClock;
     use hive_core::id::{NodeId, PersonId, ProjectId, RANDOM_BYTES};
     use hive_core::time::Timestamp;
     use hive_testkit::runner::home::Home;
@@ -3418,13 +3641,19 @@ mod tests {
         }
     }
 
-    /// A home with the folder to import `projects`, the grants of its tests, a keeper and an
-    /// importer.
+    /// A clock that stands at `millis` until a test moves it.
+    fn clock_at(millis: i64) -> SimulatedClock {
+        SimulatedClock::new(Timestamp::from_unix_millis(millis).unwrap())
+    }
+
+    /// A home with the folder to import `projects`, the grants of its tests, a keeper, a clock that
+    /// a test moves and an importer that reads it.
     struct World {
         home: Home,
         projects: PathBuf,
         grants: Grants,
         kept: Logged,
+        clock: SimulatedClock,
         importer: Importer,
     }
 
@@ -3442,13 +3671,16 @@ mod tests {
             std::fs::create_dir_all(&folder).unwrap();
             assert!(folders::add(home.folder(), "claude-code", &folder).unwrap());
             let mut kept = Logged::default();
-            let importer =
-                Importer::start(home.folder(), "claude-code", no_resume, &mut kept).unwrap();
+            let clock = clock_at(1_000_000_000);
+            let importer = Importer::start(home.folder(), "claude-code", no_resume, &mut kept)
+                .unwrap()
+                .with_clock(Arc::new(clock.clone()));
             let mut world = Self {
                 home,
                 projects: folder,
                 grants: Grants::default(),
                 kept,
+                clock,
                 importer,
             };
             if !projects.is_empty() {
@@ -3481,7 +3713,8 @@ mod tests {
             self.kept.dies = false;
             self.importer =
                 Importer::start(self.home.folder(), "claude-code", no_resume, &mut self.kept)
-                    .unwrap();
+                    .unwrap()
+                    .with_clock(Arc::new(self.clock.clone()));
             died
         }
 
@@ -3490,7 +3723,8 @@ mod tests {
             self.importer.stop(&mut self.kept);
             self.importer =
                 Importer::start(self.home.folder(), "claude-code", no_resume, &mut self.kept)
-                    .unwrap();
+                    .unwrap()
+                    .with_clock(Arc::new(self.clock.clone()));
         }
 
         /// A stop of the importer, and a start from the log and from the memory as it was kept
@@ -3504,7 +3738,8 @@ mod tests {
             memory.write(self.home.folder(), "claude-code").unwrap();
             self.importer =
                 Importer::start(self.home.folder(), "claude-code", no_resume, &mut self.kept)
-                    .unwrap();
+                    .unwrap()
+                    .with_clock(Arc::new(self.clock.clone()));
         }
 
         /// The lines that the keeper took, in their order.
@@ -4261,11 +4496,13 @@ mod tests {
 
     /// The judgement of the grants of a test, which holds the file `hold` as [`shut`] does at the
     /// judgement of the folder `at` by the walk: after the walk opened what lies before that folder
-    /// and before any read.
+    /// and before any read. Where `another` gives bytes, a new file with them is put at that path
+    /// first and is the one that is held.
     struct HoldingAt<'a> {
         grants: &'a Grants,
         at: PathBuf,
         hold: PathBuf,
+        another: Option<Vec<u8>>,
         held: RefCell<Option<Shut>>,
     }
 
@@ -4276,6 +4513,15 @@ mod tests {
 
         fn judge(&self, handle: &Handle, path: &Path, what: What) -> io::Result<()> {
             if what == What::Folder && path == self.at && self.held.borrow().is_none() {
+                if let Some(bytes) = &self.another {
+                    let folder = self.hold.is_dir();
+                    std::fs::rename(&self.hold, self.hold.with_extension("aside")).unwrap();
+                    if folder {
+                        std::fs::create_dir(&self.hold).unwrap();
+                    } else {
+                        std::fs::write(&self.hold, bytes).unwrap();
+                    }
+                }
                 *self.held.borrow_mut() = Some(shut(&self.hold));
             }
             self.grants.judge(handle, path, what)
@@ -4300,6 +4546,7 @@ mod tests {
             grants: &world.grants,
             at: world.projects.join("p-two"),
             hold: session.clone(),
+            another: None,
             held: RefCell::new(None),
         };
         let ticked = world.importer.tick_by(&mut world.kept, &holding);
@@ -4503,6 +4750,653 @@ mod tests {
         }
     }
 
+    /// Gives the folder or the file at `path` a DACL that lets the user and the system do all, and
+    /// beside them what the entries `theirs` grant.
+    #[cfg(windows)]
+    fn granted_to(path: &Path, theirs: &str) {
+        use crate::daemon::home::testing::acl;
+
+        let down = if path.is_dir() { "OICI" } else { "" };
+        acl::set_dacl(
+            path,
+            &format!(
+                "D:P(A;{down};FA;;;{})(A;{down};FA;;;SY){theirs}",
+                acl::user_text()
+            ),
+        );
+    }
+
+    /// Writes line 1 of the transcript at `path`, whose folders it makes.
+    #[cfg(windows)]
+    fn begun(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, n(path, 1)).unwrap();
+    }
+
+    /// What the importer says of the folder at `path` while it waits for the program that holds it.
+    #[cfg(windows)]
+    fn folder_waits(path: &Path) -> String {
+        format!(
+            "the folder {} waits, as another program holds it: what lies under it is read once that program lets it go",
+            path.display()
+        )
+    }
+
+    #[cfg(windows)]
+    impl World {
+        /// Moves the clock by `millis` milliseconds.
+        fn pass(&self, millis: u64) {
+            self.clock
+                .advance(hive_core::time::Duration::from_millis(millis).unwrap());
+        }
+    }
+
+    /// A folder that a program of the user holds waits: nothing is refused or marked for it, every
+    /// other folder is read, and what was written meanwhile to each transcript under it, the one of
+    /// a worker deeper down among them, is read once that program lets it go. It is said once for
+    /// each hold.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_that_a_program_of_the_user_holds_waits_and_loses_nothing() {
+        let mut world = World::new("import-held-folder", &["p-one"]);
+        let folder = world.projects.join("p-one");
+        granted_to(&folder, "");
+        let session = world.session("p-one");
+        let second = folder.join(OTHER);
+        let worker = session
+            .with_extension("")
+            .join("subagents")
+            .join("agent-a0000000000000001.jsonl");
+        let free = world
+            .projects
+            .join("p-two")
+            .join("30000000-0000-4000-8000-000000000003.jsonl");
+        for path in [&second, &worker, &free] {
+            begun(path);
+        }
+        let all = [session, second, worker, free];
+        assert_eq!(world.tick(), (3, 0, Vec::new()));
+        let before = world.importer.memory.clone();
+        for k in 2..=3 {
+            let held = shut(&folder);
+            for path in &all {
+                append(path, &n(path, k));
+            }
+            assert_eq!(world.tick(), (1, 0, vec![folder_waits(&folder)]));
+            world.pass(5_000);
+            assert_eq!(world.tick(), (0, 0, Vec::new()));
+            assert_eq!(world.importer.memory.marked, before.marked);
+            assert_eq!(world.importer.memory.bindings, before.bindings);
+            drop(held);
+            assert_eq!(world.tick(), (3, 0, Vec::new()));
+        }
+        let sorted = |bytes: &[u8]| {
+            let mut lines: Vec<Vec<u8>> = bytes
+                .split_inclusive(|&byte| byte == b'\n')
+                .map(<[u8]>::to_vec)
+                .collect();
+            lines.sort();
+            lines
+        };
+        let whole: Vec<u8> = all
+            .iter()
+            .flat_map(|path| lines_of(path, &[1, 2, 3]))
+            .collect();
+        assert_eq!(sorted(&world.lines()), sorted(&whole));
+    }
+
+    /// The wait for a held folder has an end: one that is held for longer than a minute by the clock
+    /// is refused and marked, said once, and so stays until it opens, and what was written until
+    /// then is passed over. A tick that finds the folder free ends the hold, so that a later one
+    /// waits its own minute, and a clock that was set back begins the minute anew.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_that_is_held_for_longer_than_a_minute_is_refused_and_marked() {
+        let mut world = World::new("import-held-most", &["p-one"]);
+        let folder = world.projects.join("p-one");
+        granted_to(&folder, "");
+        let session = world.session("p-one");
+        for k in 2..=3 {
+            let held = shut(&folder);
+            append(&session, &n(&session, k));
+            assert_eq!(world.tick(), (0, 0, vec![folder_waits(&folder)]), "{k}");
+            world.pass(40_000);
+            assert_eq!(world.tick(), (0, 0, Vec::new()), "{k}");
+            drop(held);
+            assert_eq!(world.tick(), (1, 0, Vec::new()), "{k}");
+        }
+        let held = shut(&folder);
+        append(&session, &n(&session, 4));
+        assert_eq!(world.tick(), (0, 0, vec![folder_waits(&folder)]));
+        world.pass(30_000);
+        assert_eq!(world.tick(), (0, 0, Vec::new()));
+        let back = clock_at(5_000);
+        world.importer.clock = Arc::new(back.clone());
+        world.clock = back;
+        assert_eq!(world.tick(), (0, 0, Vec::new()));
+        world.pass(60_000);
+        assert_eq!(world.tick(), (0, 0, Vec::new()));
+        world.pass(1);
+        let (parts, back, said) = world.tick();
+        assert_eq!((parts, back, said.len()), (0, 0, 1), "{said:?}");
+        assert!(
+            said[0].contains(&*folder.to_string_lossy())
+                && said[0].contains("is passed over")
+                && said[0].contains("for longer than a minute"),
+            "{said:?}"
+        );
+        append(&session, &n(&session, 5));
+        assert_eq!(world.tick(), (0, 0, Vec::new()));
+        drop(held);
+        let (parts, back, said) = world.tick();
+        assert_eq!((parts, back), (0, 1), "{said:?}");
+        append(&session, &n(&session, 6));
+        assert_eq!(world.tick().0, 1);
+        assert_eq!(world.lines(), lines_of(&session, &[1, 2, 3, 6]));
+    }
+
+    /// A held folder waits only where no other account can be the one that holds it. One that another
+    /// account may list, traverse or delete, by a right on it or on the folder above it, is refused
+    /// at once and marked, a folder of the walk as a listed one, and what was written meanwhile is
+    /// passed over. A right that lets no one hold a folder keeps none from its wait.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_folder_that_another_account_could_hold_is_refused_and_marked() {
+        let cases = [
+            ("no right", "", "", true),
+            ("its attributes", "(A;;0x120080;;;BU)", "", true),
+            ("to list", "(A;;0x1;;;BU)", "", false),
+            ("to traverse", "(A;;0x20;;;BU)", "", false),
+            ("to read", "(A;;GR;;;BU)", "", false),
+            ("to delete it", "(A;;0x10000;;;BU)", "", false),
+            ("to delete a child above", "", "(A;;0x40;;;BU)", false),
+        ];
+        for listed in [false, true] {
+            for (at, (right, theirs, above, waits)) in cases.into_iter().enumerate() {
+                let case = format!("{right}, listed {listed}");
+                let mut world = World::new(&format!("import-held-right-{listed}-{at}"), &[]);
+                let projects = world.home.folder().join("up").join("projects");
+                let sub = projects.join("p-one").join("sub");
+                let session = sub.join(SESSION);
+                begun(&session);
+                let folder = if listed { &projects } else { &sub };
+                let over = folder.parent().unwrap();
+                for path in [over, folder] {
+                    granted_to(path, "");
+                }
+                assert!(folders::add(world.home.folder(), "claude-code", &projects).unwrap());
+                assert_eq!(world.tick().0, 1, "{case}");
+
+                granted_to(over, above);
+                granted_to(folder, theirs);
+                let held = shut(folder);
+                append(&session, &n(&session, 2));
+                let (parts, back, said) = world.tick();
+                assert_eq!((parts, back, said.len()), (0, 0, 1), "{case}: {said:?}");
+                assert_eq!(said[0] == folder_waits(folder), waits, "{case}: {said:?}");
+                assert!(
+                    said[0].contains(&*folder.to_string_lossy()),
+                    "{case}: {said:?}"
+                );
+                drop(held);
+                for path in [over, folder] {
+                    granted_to(path, "");
+                }
+                let (parts, back, said) = world.tick();
+                let expected = if waits { (1, 0) } else { (0, 1) };
+                assert_eq!((parts, back), expected, "{case}: {said:?}");
+                append(&session, &n(&session, 3));
+                assert_eq!(world.tick().0, 1, "{case}");
+                let read: &[u32] = if waits { &[1, 2, 3] } else { &[1, 3] };
+                assert_eq!(world.lines(), lines_of(&session, read), "{case}");
+            }
+        }
+    }
+
+    /// A program that comes to hold a folder after the walk looked into it, and before the reads of
+    /// the tick, is asked for as one that the walk finds: where no other account can be the one that
+    /// holds the folder, each grown transcript in it and one that no tick read yet wait with no mark,
+    /// the next look finds the folder held, and nothing is lost; and where one could be, each is
+    /// refused and marked. A worker deeper down, whose own folder opens, is read in the same tick.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_that_is_held_between_the_walk_and_the_reads_waits_as_one_that_the_walk_finds() {
+        let cases = [
+            ("no right", false, "", "", true),
+            ("no right, listed", true, "", "", true),
+            ("to list", false, "(A;;0x1;;;BU)", "", false),
+            ("to list, listed", true, "(A;;0x1;;;BU)", "", false),
+            (
+                "to delete a child above",
+                false,
+                "",
+                "(A;;0x40;;;BU)",
+                false,
+            ),
+        ];
+        for (at, (case, listed, theirs, above, waited)) in cases.into_iter().enumerate() {
+            let mut world = World::new(&format!("import-held-between-{at}"), &[]);
+            let projects = world.home.folder().join("up").join("projects");
+            let sub = projects.join("p-one").join("sub");
+            let folder = if listed { &projects } else { &sub };
+            let over = folder.parent().unwrap();
+            let last = projects.join("p-two");
+            std::fs::create_dir_all(&last).unwrap();
+            let names = [SESSION, OTHER, "30000000-0000-4000-8000-000000000003.jsonl"];
+            let [session, second, fresh] = names.map(|name| folder.join(name));
+            // Of another session, whose lines differ from those of the others.
+            let worker = folder
+                .join("40000000-0000-4000-8000-000000000004")
+                .join("subagents")
+                .join("agent-a0000000000000001.jsonl");
+            let all = [&session, &second, &worker];
+            for path in all {
+                begun(path);
+            }
+            for path in [over, folder] {
+                granted_to(path, "");
+            }
+            assert!(folders::add(world.home.folder(), "claude-code", &projects).unwrap());
+            assert_eq!(world.tick().0, 3, "{case}");
+            let before = world.importer.memory.clone();
+
+            granted_to(over, above);
+            granted_to(folder, theirs);
+            begun(&fresh);
+            for path in all.into_iter().chain([&fresh]) {
+                append(path, &n(path, 2));
+            }
+            let holding = HoldingAt {
+                grants: &world.grants,
+                at: last,
+                hold: folder.clone(),
+                another: None,
+                held: RefCell::new(None),
+            };
+            let ticked = world.importer.tick_by(&mut world.kept, &holding);
+            let held = holding.held.take();
+            assert!(held.is_some(), "{case}");
+            assert_eq!(ticked.parts, 1, "{case}: {:?}", ticked.said);
+            let keys = names.map(|name| name.strip_suffix(".jsonl").unwrap());
+            if waited {
+                // The one that no session is bound to is tried before the reads.
+                let mut said = ticked.said;
+                said.sort();
+                assert_eq!(said, keys.map(waits), "{case}");
+                assert_eq!(world.importer.memory.marked, before.marked, "{case}");
+                assert_eq!(world.importer.memory.bindings, before.bindings, "{case}");
+                assert_eq!(world.tick(), (0, 0, vec![folder_waits(folder)]), "{case}");
+            } else {
+                assert_eq!(ticked.said.len(), 3, "{case}: {:?}", ticked.said);
+                for line in &ticked.said {
+                    assert!(line.contains("does not open at its read"), "{case}: {line}");
+                }
+            }
+            drop(held);
+            for path in [over, folder] {
+                granted_to(path, "");
+            }
+            let (parts, back, said) = world.tick();
+            let expected = if waited { (3, 0) } else { (0, 3) };
+            assert_eq!((parts, back), expected, "{case}: {said:?}");
+            for path in [&session, &second, &fresh] {
+                append(path, &n(path, 3));
+            }
+            assert_eq!(world.tick().0, 3, "{case}");
+            let read = world.lines();
+            for (path, before) in [(&session, 1), (&second, 1), (&fresh, 0)] {
+                for k in 1..=3 {
+                    let taken = read
+                        .split_inclusive(|&byte| byte == b'\n')
+                        .any(|line| line == n(path, k));
+                    assert_eq!(taken, waited || k <= before || k == 3, "{case}, line {k}");
+                }
+            }
+        }
+    }
+
+    /// A mark that stands on a folder as a program comes to hold it between the walk and the reads
+    /// is not lost: the walk handed it to each transcript under the folder, and each keeps it while
+    /// it waits, so what was written while the folder was refused is passed over after the hold.
+    #[cfg(windows)]
+    #[test]
+    fn a_mark_on_a_folder_that_is_held_between_the_walk_and_the_reads_stays() {
+        let mut world = World::new("import-held-between-mark", &["p-one"]);
+        let folder = world.projects.join("p-one");
+        granted_to(&folder, "");
+        std::fs::create_dir_all(world.projects.join("p-two")).unwrap();
+        let session = world.session("p-one");
+        let fresh = folder.join(OTHER);
+        world.grants.grant(&folder);
+        append(&session, &n(&session, 2));
+        begun(&fresh);
+        assert_eq!(world.tick().0, 0);
+        world.grants.take(&folder);
+        let holding = HoldingAt {
+            grants: &world.grants,
+            at: world.projects.join("p-two"),
+            hold: folder,
+            another: None,
+            held: RefCell::new(None),
+        };
+        let ticked = world.importer.tick_by(&mut world.kept, &holding);
+        assert!(holding.held.borrow().is_some());
+        drop(holding);
+        assert_eq!(
+            (ticked.parts, ticked.said.len()),
+            (0, 2),
+            "{:?}",
+            ticked.said
+        );
+        let (parts, back, said) = world.tick();
+        assert_eq!((parts, back), (0, 2), "{said:?}");
+        for path in [&session, &fresh] {
+            append(path, &n(path, 3));
+        }
+        assert_eq!(world.tick().0, 2);
+        let mut all = lines_of(&session, &[1, 3]);
+        all.extend(n(&fresh, 3));
+        assert_eq!(world.lines(), all);
+    }
+
+    /// Another folder that comes to the path of the one that the walk looked into, and is held there,
+    /// lets no transcript wait: the file is gone from its path, nothing is refused, marked or said
+    /// for it, and the next look finds it where it lies.
+    #[cfg(windows)]
+    #[test]
+    fn another_folder_that_is_held_at_the_path_of_a_transcript_lets_it_not_wait() {
+        let mut world = World::new("import-held-another-folder", &["p-one"]);
+        let session = world.session("p-one");
+        std::fs::create_dir_all(world.projects.join("p-two")).unwrap();
+        append(&session, &n(&session, 2));
+        let holding = HoldingAt {
+            grants: &world.grants,
+            at: world.projects.join("p-two"),
+            hold: world.projects.join("p-one"),
+            another: Some(Vec::new()),
+            held: RefCell::new(None),
+        };
+        let ticked = world.importer.tick_by(&mut world.kept, &holding);
+        assert!(holding.held.borrow().is_some());
+        drop(holding);
+        assert_eq!((ticked.parts, ticked.said), (0, Vec::new()));
+        assert!(world.importer.memory.marked.is_empty());
+        assert_eq!(world.tick(), (1, 0, Vec::new()));
+        assert_eq!(world.lines(), lines_of(&session, &[1, 2]));
+    }
+
+    /// The minute of a held folder goes on through a tick that does not come to it, as the folder
+    /// above it is held or refused, or as the tick ends early for want of open files.
+    #[cfg(windows)]
+    #[test]
+    fn a_tick_that_does_not_come_to_a_held_folder_ends_no_hold() {
+        for between in ["held", "refused", "early"] {
+            let mut world = World::new(&format!("import-held-over-{between}"), &[]);
+            let over = world.projects.join("p-one");
+            let folder = over.join("sub");
+            let session = folder.join(SESSION);
+            begun(&session);
+            for path in [&over, &folder] {
+                granted_to(path, "");
+            }
+            assert_eq!(world.tick().0, 1, "{between}");
+            let held = shut(&folder);
+            append(&session, &n(&session, 2));
+            assert_eq!(world.tick(), (0, 0, vec![folder_waits(&folder)]));
+            world.pass(40_000);
+            let said = match between {
+                "held" => {
+                    let _over = shut(&over);
+                    world.tick().2
+                }
+                "refused" => {
+                    world.grants.grant(&over);
+                    let said = world.tick().2;
+                    world.grants.take(&over);
+                    said
+                }
+                // At each open on the way to it, at its own and at that beside its holder.
+                _ => {
+                    let mut said = Vec::new();
+                    for opens in 0.. {
+                        let one = open::but_one(opens, || world.tick()).2;
+                        if one.is_empty() {
+                            break;
+                        }
+                        said.extend(one);
+                    }
+                    assert!(said.iter().all(|line| early(std::slice::from_ref(line))));
+                    said
+                }
+            };
+            assert!(!said.is_empty(), "{between}");
+            assert_eq!(early(&said), between == "early", "{between}: {said:?}");
+            assert!(
+                !said.contains(&folder_waits(&folder)),
+                "{between}: {said:?}"
+            );
+            world.pass(20_001);
+            let (parts, _, said) = world.tick();
+            assert_eq!((parts, said.len()), (0, 1), "{between}: {said:?}");
+            assert!(
+                said[0].contains("for longer than a minute"),
+                "{between}: {said:?}"
+            );
+            drop(held);
+            let (parts, back, said) = world.tick();
+            assert_eq!((parts, back), (0, 1), "{between}: {said:?}");
+        }
+    }
+
+    /// The hold of a folder ends where a look finds it gone, by itself or with the folder above it,
+    /// and that of a listed folder and of each folder under it where the listed folder is not there
+    /// or is off the list: held again once it is back, it waits its own minute and is said again.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_that_went_and_came_back_waits_its_own_minute() {
+        for gone in ["folder", "over", "listed", "over listed", "off", "over off"] {
+            let mut world =
+                World::new(&format!("import-held-gone-{}", gone.replace(' ', "-")), &[]);
+            let over = world.projects.join("p-one");
+            let sub = over.join("sub");
+            let session = sub.join(SESSION);
+            begun(&session);
+            for path in [&world.projects, &over, &sub] {
+                granted_to(path, "");
+            }
+            assert_eq!(world.tick().0, 1, "{gone}");
+            let folder = if ["listed", "off"].contains(&gone) {
+                world.projects.clone()
+            } else {
+                sub
+            };
+            let held = shut(&folder);
+            assert_eq!(world.tick(), (0, 0, vec![folder_waits(&folder)]), "{gone}");
+            world.pass(40_000);
+            drop(held);
+            let (home, listed) = (world.home.folder().to_owned(), world.projects.clone());
+            let moved = match gone {
+                "over" => &over,
+                "over listed" => &listed,
+                _ => &folder,
+            };
+            if gone.ends_with("off") {
+                assert!(folders::remove(&home, "claude-code", &listed).unwrap());
+                assert_eq!(world.tick().0, 0, "{gone}");
+                assert!(folders::add(&home, "claude-code", &listed).unwrap());
+            } else {
+                let aside = home.join("aside");
+                std::fs::rename(moved, &aside).unwrap();
+                assert_eq!(world.tick().0, 0, "{gone}");
+                std::fs::rename(&aside, moved).unwrap();
+            }
+            let held = shut(&folder);
+            append(&session, &n(&session, 2));
+            assert_eq!(world.tick(), (0, 0, vec![folder_waits(&folder)]), "{gone}");
+            world.pass(40_000);
+            assert_eq!(world.tick(), (0, 0, Vec::new()), "{gone}");
+            drop(held);
+            assert_eq!(world.tick().0, 1, "{gone}");
+            assert_eq!(world.lines(), lines_of(&session, &[1, 2]), "{gone}");
+        }
+    }
+
+    /// What lies under a held folder is judged anew once it opens, before a byte of it is read: a
+    /// transcript or a folder that another account may write by a right that it got during the hold,
+    /// and holds still, is refused, and what was written to it is never read.
+    #[cfg(windows)]
+    #[test]
+    fn a_right_given_under_a_held_folder_refuses_once_it_opens() {
+        for below in ["transcript", "folder"] {
+            let mut world = World::new(&format!("import-held-below-{below}"), &[]);
+            let folder = world.projects.join("p-one");
+            let sub = folder.join("sub");
+            let session = sub.join(SESSION);
+            begun(&session);
+            granted_to(&folder, "");
+            assert_eq!(world.tick().0, 1, "{below}");
+            let at = if below == "folder" { &sub } else { &session };
+            let held = shut(&folder);
+            granted_to(at, "(A;;FA;;;BU)");
+            append(&session, &n(&session, 2));
+            assert_eq!(world.tick(), (0, 0, vec![folder_waits(&folder)]), "{below}");
+            drop(held);
+            let (parts, back, said) = world.tick();
+            assert_eq!((parts, back, said.len()), (0, 0, 1), "{below}: {said:?}");
+            assert!(said[0].contains("is passed over"), "{below}: {said:?}");
+            granted_to(at, "");
+            let (parts, back, said) = world.tick();
+            assert_eq!((parts, back), (0, 1), "{below}: {said:?}");
+            append(&session, &n(&session, 3));
+            assert_eq!(world.tick().0, 1, "{below}");
+            assert_eq!(world.lines(), lines_of(&session, &[1, 3]), "{below}");
+        }
+    }
+
+    /// The session of a transcript under a held folder takes no other file meanwhile, as a copy that
+    /// lies elsewhere; and a marked folder over a held one keeps its mark, so that a transcript that
+    /// it holds is read on from its end once it opens.
+    #[cfg(windows)]
+    #[test]
+    fn a_session_under_a_held_folder_takes_no_other_file_and_a_mark_over_it_stays() {
+        let mut world = World::new("import-held-copy", &["p-one"]);
+        let folder = world.projects.join("p-one");
+        granted_to(&folder, "");
+        let session = world.session("p-one");
+        let copy = world.session("p-two");
+        let held = shut(&folder);
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(&copy, lines_of(&copy, &[1, 8])).unwrap();
+        append(&session, &n(&session, 2));
+        assert_eq!(world.tick(), (0, 0, vec![folder_waits(&folder)]));
+        drop(held);
+        assert_eq!(world.tick(), (1, 0, vec![twice(&copy, &session)]));
+        assert_eq!(world.lines(), lines_of(&session, &[1, 2]));
+
+        let sub = folder.join("sub");
+        let fresh = sub.join(OTHER);
+        begun(&fresh);
+        world.grants.grant(&folder);
+        assert_eq!(world.tick().0, 0);
+        world.grants.take(&folder);
+        let held = shut(&sub);
+        let (parts, back, said) = world.tick();
+        assert_eq!((parts, back), (0, 0), "{said:?}");
+        assert!(said.contains(&folder_waits(&sub)), "{said:?}");
+        drop(held);
+        let (parts, back, said) = world.tick();
+        assert_eq!((parts, back), (0, 1), "{said:?}");
+        append(&fresh, &n(&fresh, 2));
+        assert_eq!(world.tick().0, 1);
+        let mut all = lines_of(&session, &[1, 2]);
+        all.extend(n(&fresh, 2));
+        assert_eq!(world.lines(), all);
+    }
+
+    /// A want of open files says nothing of a folder that another program holds, at whichever open
+    /// it comes, those of the look beside that program among them, at the walk and at a read: the
+    /// tick ends early, and nothing is refused or marked.
+    #[cfg(windows)]
+    #[test]
+    fn a_want_of_open_files_beside_a_program_that_holds_a_folder_marks_nothing() {
+        for listed in [false, true] {
+            let mut world = World::new(&format!("import-held-folder-want-{listed}"), &["p-one"]);
+            let folder = if listed {
+                world.projects.clone()
+            } else {
+                world.projects.join("p-one")
+            };
+            granted_to(&folder, "");
+            let session = world.session("p-one");
+            append(&session, &n(&session, 2));
+            let before = world.importer.memory.clone();
+            let held = shut(&folder);
+            let mut ended_early = 0;
+            for opens in 0.. {
+                let (parts, back, said) = open::but_one(opens, || world.tick());
+                assert_eq!((parts, back), (0, 0), "{listed}, {opens}: {said:?}");
+                let memory = &world.importer.memory;
+                assert_eq!(memory.marked, before.marked, "{listed}, {opens}: {said:?}");
+                assert_eq!(
+                    memory.bindings, before.bindings,
+                    "{listed}, {opens}: {said:?}"
+                );
+                if !early(&said) {
+                    assert_eq!(said, [folder_waits(&folder)], "{listed}, {opens}");
+                    break;
+                }
+                assert_eq!(said.len(), 1, "{listed}, {opens}: {said:?}");
+                ended_early += 1;
+            }
+            // The open of the folder and the look beside the program that holds it.
+            assert!(ended_early > 1, "{listed}: {ended_early}");
+            drop(held);
+            assert_eq!(world.tick().0, 1, "{listed}");
+            assert_eq!(world.lines(), lines_of(&session, &[1, 2]), "{listed}");
+        }
+
+        let mut world = World::new("import-held-folder-want-read", &["p-one"]);
+        let folder = world.projects.join("p-one");
+        granted_to(&folder, "");
+        std::fs::create_dir_all(world.projects.join("p-two")).unwrap();
+        let session = world.session("p-one");
+        append(&session, &n(&session, 2));
+        let before = world.importer.memory.clone();
+        let mut held_early = 0;
+        for opens in 0.. {
+            let holding = HoldingAt {
+                grants: &world.grants,
+                at: world.projects.join("p-two"),
+                hold: folder.clone(),
+                another: None,
+                held: RefCell::new(None),
+            };
+            let (importer, kept) = (&mut world.importer, &mut world.kept);
+            let ticked = open::but_one(opens, || importer.tick_by(kept, &holding));
+            assert_eq!(ticked.parts, 0, "{opens}: {:?}", ticked.said);
+            assert_eq!(ticked.said.len(), 1, "{opens}: {:?}", ticked.said);
+            let memory = &world.importer.memory;
+            assert_eq!(memory.marked, before.marked, "{opens}: {:?}", ticked.said);
+            assert_eq!(
+                memory.bindings, before.bindings,
+                "{opens}: {:?}",
+                ticked.said
+            );
+            if !early(&ticked.said) {
+                assert_eq!(
+                    ticked.said,
+                    [waits(SESSION.strip_suffix(".jsonl").unwrap())]
+                );
+                break;
+            }
+            held_early += u32::from(holding.held.borrow().is_some());
+        }
+        // The two opens of the folder, the look at the folder above it and the one beside it.
+        assert!(held_early > 3, "{held_early}");
+        assert_eq!(world.tick().0, 1);
+        assert_eq!(world.lines(), lines_of(&session, &[1, 2]));
+    }
+
     /// A want of open files says nothing of a transcript that another program holds either, at
     /// whichever open it comes, those of the look beside that program among them: the tick ends
     /// early, and nothing is refused, marked or given to another file of the session.
@@ -4571,6 +5465,32 @@ mod tests {
         assert!(world.importer.memory.marked.is_empty());
     }
 
+    /// Another file that lies at the path of a transcript at its read is not the one that the walk
+    /// found, also where another program holds it: nothing is said to wait and nothing is marked, and
+    /// the next tick takes it for the file that it is.
+    #[cfg(windows)]
+    #[test]
+    fn another_file_that_a_program_holds_at_the_path_of_a_transcript_does_not_wait() {
+        let mut world = World::new("import-held-another", &["p-one"]);
+        let session = world.session("p-one");
+        std::fs::create_dir_all(world.projects.join("p-two")).unwrap();
+        append(&session, &n(&session, 2));
+        let holding = HoldingAt {
+            grants: &world.grants,
+            at: world.projects.join("p-two"),
+            hold: session.clone(),
+            another: Some(lines_of(&session, &[1, 2, 3])),
+            held: RefCell::new(None),
+        };
+        let ticked = world.importer.tick_by(&mut world.kept, &holding);
+        assert!(holding.held.borrow().is_some());
+        drop(holding);
+        assert_eq!((ticked.parts, ticked.said), (0, Vec::new()));
+        assert!(world.importer.memory.marked.is_empty());
+        assert_eq!(world.tick().0, 1);
+        assert_eq!(world.lines(), lines_of(&session, &[1, 2, 3]));
+    }
+
     /// A transcript that another program comes to hold between the walk and its read waits as one
     /// that the walk found held does, and one that is marked keeps its mark while it waits.
     #[cfg(windows)]
@@ -4592,6 +5512,7 @@ mod tests {
                 grants: &world.grants,
                 at: world.projects.join("p-two"),
                 hold: session.clone(),
+                another: None,
                 held: RefCell::new(None),
             };
             let ticked = world.importer.tick_by(&mut world.kept, &holding);
