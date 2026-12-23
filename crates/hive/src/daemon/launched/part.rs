@@ -112,7 +112,10 @@
 //! A part that stops, or that the daemon drops as a killed daemon would, takes nothing more of the
 //! streams that it followed: the sessions run on in their keepers, and the next start of the part
 //! takes them up again. The followers of a part that stops while its process goes on run on until
-//! their sessions end or their keepers go, each holding a place of its keeper.
+//! their sessions end or their keepers go, each holding a place of its keeper. The stop waits for
+//! the thread of the commands no longer than the grace of the stop of the daemon ([`With::grace`]):
+//! that thread may wait for the writer or for a keeper. One that has not ended by then is said, and
+//! does nothing more once its wait is over.
 //!
 //! A prompt and a stop are kept in the session's folder ([`PENDING`]) before their record is
 //! written, and removed once the part did them or said that it does not, so that a daemon killed, or
@@ -437,8 +440,10 @@ pub(super) struct Running {
     acts: Sender<Act>,
     /// Open while the part runs: the intake takes nothing once it is shut.
     open: Arc<AtomicBool>,
-    /// The thread that does what the commands ask.
-    worker: Option<JoinHandle<()>>,
+    /// The thread that does what the commands ask, and what is dropped as it ends.
+    worker: Option<(JoinHandle<()>, Receiver<()>)>,
+    /// The grace of the stop, for which the stop waits for that thread at most.
+    grace: std::time::Duration,
     /// Held while the part runs: the thread that takes up the kept sessions ends its pause once
     /// this is dropped.
     _awake: Sender<()>,
@@ -759,8 +764,15 @@ impl Launched {
         };
         if let Some(mut running) = running {
             drop(running.acts);
-            if let Some(worker) = running.worker.take() {
-                let _ = worker.join();
+            if let Some((worker, ended)) = running.worker.take() {
+                if ended.recv_timeout(running.grace) == Err(RecvTimeoutError::Timeout) {
+                    running.diagnostics.say(format!(
+                        "launched: a command under way did not end within the grace of the stop, {} ms, and the stop goes on without it",
+                        running.grace.as_millis()
+                    ));
+                } else {
+                    let _ = worker.join();
+                }
             }
         }
     }
@@ -1218,14 +1230,20 @@ impl Part for Launched {
             .running
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let worker = std::thread::Builder::new()
+        let (ends, ended) = mpsc::channel();
+        let thread = std::thread::Builder::new()
             .name("hive-launched".into())
-            .spawn(move || worker.run(before, &taken))?;
+            .spawn(move || {
+                // Dropped as the thread ends, by a panic as well.
+                let _ends: Sender<()> = ends;
+                worker.run(before, &taken);
+            })?;
         *running = Some(Running {
             held,
             acts,
             open: Arc::clone(&open),
-            worker: Some(worker),
+            worker: Some((thread, ended)),
+            grace: with.grace,
             _awake: awake,
             diagnostics: with.diagnostics.clone(),
             launching,

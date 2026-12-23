@@ -659,6 +659,8 @@ struct Daemon {
     clock: Arc<dyn Clock>,
     diagnostics: Diagnostics,
     said: Said,
+    /// The grace of the stop of the daemon.
+    grace: Duration,
     /// The installed fake harness in which each launch puts the script of its session, and the
     /// steps of that script.
     kit: Option<(PathBuf, Vec<Step>)>,
@@ -679,6 +681,7 @@ impl Daemon {
             clock: Arc::new(SystemClock),
             diagnostics,
             said,
+            grace: WAIT,
             kit: None,
         }
     }
@@ -759,7 +762,7 @@ impl Daemon {
             clock: &self.clock,
             port: 0,
             log: &log,
-            grace: Duration::from_secs(1),
+            grace: self.grace,
         })
         .expect("the part starts");
     }
@@ -6624,6 +6627,62 @@ fn a_command_whose_record_is_asked_for_as_the_part_stops_is_done_by_the_next_sta
         }
         daemon.within("nothing of it is kept", || left_pending(&folder) == 0);
     }
+}
+
+/// A part whose thread waits for the writer, as for a hub that a long call holds, stops once the
+/// grace of the daemon has passed, and says that it did not wait. The command stays kept, and the
+/// thread sends nothing once its wait is over.
+#[test]
+fn a_part_whose_thread_waits_for_the_writer_stops_within_the_grace() {
+    let home = Home::new("launched-part-grace").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (mut daemon, launched, session, folder) = one_session(&home, &kit, turns(3));
+    drop(launched);
+    let writer = Holding::before(&daemon.writer);
+    daemon.writer = Arc::clone(&writer) as Arc<dyn Write>;
+    daemon.grace = Duration::from_millis(50);
+    let taken = Arc::new(Taken::default());
+    let mut again = part(every_seam(home.folder()), &kit, &taken);
+    daemon.start(&mut again);
+    daemon.within("the stream is read again", || {
+        taken.count(session) == stream_lines(&folder).len()
+    });
+    writer.holds.store(true, Ordering::SeqCst);
+    let asked = writer.waits.load(Ordering::SeqCst);
+    daemon
+        .ask(&again, "sessions.prompt", Some(session), &text(CARRY))
+        .unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status));
+    daemon.within("the thread of the part asks for the record", || {
+        writer.waits.load(Ordering::SeqCst) > asked
+    });
+    let (stopped, stops) = mpsc::channel();
+    let stopping = std::thread::spawn(move || {
+        again.stop();
+        let _ = stopped.send(());
+        again
+    });
+    let ended = stops.recv_timeout(WAIT);
+    writer.holds.store(false, Ordering::SeqCst);
+    assert_eq!(
+        ended,
+        Ok(()),
+        "the stop waits for a thread that the writer holds"
+    );
+    drop(stopping.join().expect("the thread of the stop"));
+    daemon.within("the stop is said", || {
+        daemon.diagnosed().contains("did not end within the grace")
+    });
+    // The thread holds the writer until it ends.
+    let own = Arc::downgrade(&writer);
+    drop(writer);
+    daemon.writer = Arc::clone(&daemon.memory) as Arc<dyn Write>;
+    daemon.within("the thread of the part ends", || own.strong_count() == 0);
+    assert!(
+        !replayed(&folder, CARRY),
+        "the prompt went out after the stop"
+    );
+    assert_eq!(left_pending(&folder), 1, "{}", daemon.diagnosed());
 }
 
 /// A part that stops while its thread asks the writer for the record of an answer does not take the
