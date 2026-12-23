@@ -84,6 +84,7 @@ A held prompt is not lost. The person is told which part matched, by position an
 - It does not judge meaning. "The password is the name of my dog" passes.
 - It does not see what a person types into an [open terminal](../later.md#remote-control) on a node.
 - It does not clean a transcript the harness has already written. Hive's copy is checked. The harness's own file belongs to the harness.
+- It does not check what the person reads of a [conversation](session.md#the-conversation-read-live). Each value of the vault stands there as its handle. A secret that no handle covers is shown, as the harness shows it.
 - It does not read images. A screenshot can show a key, and a text matcher will not find it.
 
 ## Reused, and what Hive adds

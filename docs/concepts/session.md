@@ -59,6 +59,20 @@ Hive therefore treats it in a specific way:
 - Hive never treats the transcript as its only source. Documented surfaces (the event stream of a session Hive started, hooks, telemetry) come first. See [Harness](harness.md).
 - A versioned importer reads transcripts for what the other surfaces do not carry, and for sessions that ran before Hive was installed. The importer is pinned to harness versions and tested against recorded fixtures.
 
+### The conversation, read live
+
+The person reads what was said in a session of this node in the web UI and in the terminal, while the session runs and for as long as the harness keeps the file after it ended. An in-session worker has a transcript of its own, which is read by the worker.
+
+- **Nothing is kept.** The daemon reads the harness's own file while somebody looks. The text enters no event, no row of the store, no log file and no trace.
+- **Which file.** The file is the one that the importer bound to the session, judged by the rules below before each read and after it. No path that a request or a hook names is opened. What another account could write is not shown, and where only the end of a file is trusted, the page before it says that the lines before are held back.
+- **How it follows.** While somebody views a transcript, the daemon looks at its length four times a second and reads what is new once for all who view it. It judges the file and its folders before it reads, and every 5 seconds while nothing is new, so a right that lets another account write there is said within that time. It looks at no file that nobody views. On Windows no program can put another file over one that is open, so the daemon opens a transcript for the time of a look or of a page and holds it open at no other time. A line is given once it is whole, so words do not come letter by letter.
+- **A file that changes.** A place in a transcript is told by the file alone, so a view goes on after a restart of the daemon. Where the file was cut, written anew or replaced, the view says so and loads it again. Where it cannot be read for a while, the view keeps what it shows, says why, and goes on once it can. Two changes are not told, and the view then holds lines that the file does not hold any more until it is loaded anew: a cut, before the next look, that takes back lines which the view read as it loaded again, and a file that is written anew in its place while it is read.
+- **Values of the vault** stand as their handles in every text. Where the vault guards values that the daemon cannot tell at the moment, no text is shown, and the view names `hive secrets check`.
+- **Text as text.** Markup, escapes of a terminal and marks of direction are shown and never acted on. A long text says its true length. A line of a form that this build does not know is said, with its type.
+- **Who may read.** The person. A process of a session is refused, whatever the settings say, and so is a person who asks in the shell of a session: another terminal works.
+
+### What a transcript holds
+
 What one real transcript already holds, per request: the model and effort, the cache lifetime that was requested, every token class, thinking time, the account fingerprint, and the earlier sessions this one was derived from. The data for the cockpit exists today. What is missing is one place that reads it.
 
 ### The import

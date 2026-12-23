@@ -121,12 +121,16 @@ pub fn parts() -> Vec<Box<dyn Part>> {
         Box::new(super::export::Export::default()),
         Box::new(super::import::Import::default()),
         Box::new(crate::vault::serve::VaultPart::default()),
+        Box::new(crate::transcript::serve::TranscriptPart::default()),
     ]
 }
 
 /// The crates that serve resources beside the server of phase 1.
 pub fn serves() -> Vec<Box<dyn Serve>> {
-    vec![Box::new(crate::vault::serve::SecretsServe)]
+    vec![
+        Box::new(crate::vault::serve::SecretsServe),
+        Box::new(crate::transcript::serve::TranscriptServe),
+    ]
 }
 
 /// The receivers of telemetry, one for each harness whose telemetry the daemon takes
