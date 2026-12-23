@@ -97,7 +97,9 @@ export function followSession(shell: Shell, whose: Whose): Session {
     const knownWith = (running: Call[] | null): Known => ({ tree: tree.item, session, agent: named(session.session.agent), worker, running, at: tree.at, taken });
     const idle = !works(session, worker);
     if (after === undefined) after = idle ? tree.cursor : null;
-    known.value = knownWith(idle ? calls.running() : (known.value?.running ?? null));
+    // What ran in a turn before says nothing of one that began since: no log was read between the two.
+    const before = known.value !== null && works(known.value.session, known.value.worker) ? known.value.running : null;
+    known.value = knownWith(idle ? calls.running() : before);
     tick();
     shell.live.start(tree.cursor, null);
     if (!idle) {

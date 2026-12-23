@@ -84,7 +84,7 @@ function startOf(fields: readonly Field[], lines: number, chars: number, purpose
     const own = shortOf(field.text, mostLines, room);
     const text = own.start ?? field.text;
     const goesOn = own.start === null ? null : own.lines > mostLines ? `goes on, ${many(own.lines, "line")} in all` : "goes on";
-    start.push({ name, text, fields: null, hint: name === field.name ? (goesOn ?? hintOf(field)) : "its name goes on" });
+    start.push({ name, text, fields: null, hint: name === field.name ? (goesOn ?? hintOf(field)) : goesOn === null ? "its name goes on" : "its name and its value go on" });
     left.lines -= Math.min(own.lines, mostLines);
     left.chars -= text.length + (name?.length ?? 0);
   }

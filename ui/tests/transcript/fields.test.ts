@@ -114,6 +114,7 @@ test("the start of a call says how many fields it leaves out, and ends on no nam
   assert.equal(shortPart(part({ a: 1, b: 2, c: 3, d: 4, e: 5, edits: ["one", "two"] })).start!.fields!.at(-1)!.text, '["one","two"]', "a list with room for one line stands as its JSON");
   assert.deepEqual(start({ edits: ["1", "2", "3", "4", "5", "6", "7"], last: 1 }), [["edits", [["1", 1, null], ["2", 1, null], ["3", 1, null], ["4", 1, null]], null], ["last", 1, null], 3]);
   assert.deepEqual(start({ ["n".repeat(1_000)]: "y", command: "ls" }), [["n".repeat(60), 1, "its name goes on"], ["command", 1, null], 0]);
+  assert.deepEqual((start({ ["n".repeat(1_000)]: "y\n".repeat(20), command: "ls" })[0] as unknown[])[2], "its name and its value go on", "a cut name does not hide that the value is cut");
 });
 
 test("a call that is short stands whole, and an empty value and one that was cut before it began are said", () => {
