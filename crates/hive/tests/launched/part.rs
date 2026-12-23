@@ -3628,10 +3628,11 @@ fn a_prompt_sent_before_the_kill_is_done_and_holds_back_none_after_it() {
     assert_eq!(replays(&folder, COUNT), 1);
 }
 
-/// The part says with which version it launched a session, by the harness's own id of it, while it
-/// holds the session and again after a restart, and says nothing of any other.
+/// The part says with which version it launched a session and in which tree it stands, by the
+/// harness's own id of it, while it holds the session and again after a restart, and says nothing of
+/// any other.
 #[test]
-fn the_part_says_the_version_of_the_sessions_that_it_holds_alone() {
+fn the_part_says_the_version_and_the_tree_of_the_sessions_that_it_holds_alone() {
     let home = Home::new("launched-part-version").expect("a folder");
     let _ends = Ends(home.folder().to_owned());
     let kit = installed(home.folder());
@@ -3642,11 +3643,15 @@ fn the_part_says_the_version_of_the_sessions_that_it_holds_alone() {
     let reach: serde_json::Value = serde_json::from_str(&kept.reach).expect("the reach reads");
     let named = reach["session"].as_str().expect("the harness's id");
     let version = HarnessVersion::from_reported(VERSION).ok();
+    let tree = Some(hive_adapter::Tree::new(kept.run, kept.agent, session));
     let versions = launched.versions();
     assert_eq!(versions.of(HARNESS, named), version);
+    assert_eq!(versions.tree(HARNESS, named), tree);
     assert_eq!(versions.of("orchard", named), None, "another harness");
+    assert_eq!(versions.tree("orchard", named), None, "another harness");
     let another = "1b4e28ba-2fa1-41d2-883f-0016d3cca427";
     assert_eq!(versions.of(HARNESS, another), None, "another session");
+    assert_eq!(versions.tree(HARNESS, another), None, "another session");
 
     left_kept(&daemon, launched, &[]);
     assert_eq!(versions.of(HARNESS, named), None, "the part does not run");
@@ -3654,6 +3659,7 @@ fn the_part_says_the_version_of_the_sessions_that_it_holds_alone() {
     let mut again = part(every_seam(home.folder()), &kit, &taken);
     daemon.start(&mut again);
     assert_eq!(again.versions().of(HARNESS, named), version);
+    assert_eq!(again.versions().tree(HARNESS, named), tree);
 
     daemon
         .ask(
@@ -4322,8 +4328,7 @@ fn a_limit_without_its_time_or_of_a_window_that_was_reset_gives_no_reading() {
 }
 
 /// A file of the times that does not read for a moment moves no limit and takes none away: the part
-/// looks again. One that never reads holds the stream for a few looks, once, and its limits have no
-/// time.
+/// reads the stream again. One that never reads is read again once, and its limits have no time.
 #[test]
 fn a_time_that_does_not_read_for_a_moment_is_looked_at_again() {
     let came = at().unix_millis() - 1_000;
@@ -4360,9 +4365,39 @@ fn a_time_that_does_not_read_for_a_moment_is_looked_at_again() {
         assert_eq!(
             said.matches("it is looked at again").count(),
             1,
-            "a session whose times never read waits once: {said}"
+            "a session whose times never read is read again once: {said}"
         );
     }
+}
+
+/// A session whose times do not read holds back no other that the part takes up after it, whose
+/// thread reads the streams of both: the clock stands, so a wait on that thread would never end.
+#[test]
+fn a_session_whose_times_do_not_read_holds_back_no_other() {
+    let came = at().unix_millis() - 1_000;
+    let line = |share| (limit_line("allowed", share, 3_600), Some(came));
+    let home = Home::new("launched-part-limit-others").expect("a folder");
+    let mut sessions = [1, 2].map(|n| (gone_with(&home, n, &[line(0.4)]), n));
+    // The part takes them up in the order of their ids.
+    sessions.sort();
+    let [(first, n), (second, _)] = sessions;
+    let folder = home.folder().join(SESSIONS).join(format!("session-{n}"));
+    std::fs::remove_file(folder.join(ARRIVED)).expect("the times");
+    std::fs::create_dir(folder.join(ARRIVED)).expect("a folder");
+    let mut daemon = Daemon::new(home.folder());
+    daemon.clock = Arc::new(SimulatedClock::new(at()));
+    let taken = Arc::new(Taken::default());
+    let mut launched = part(LaunchSeams::default(), home.folder(), &taken);
+    daemon.start(&mut launched);
+    daemon.within("the other session is given", || {
+        taken.limited(second).len() == 1
+    });
+    assert_eq!(taken.limited(first), [], "{}", daemon.diagnosed());
+    assert!(
+        launched.held().contains(&first),
+        "the session whose times do not read is let go: {}",
+        daemon.diagnosed()
+    );
 }
 
 /// An interrupt goes ahead of a prompt that waits for its keeper, is tried once and is said, and is

@@ -67,6 +67,8 @@ An adapter declares what its harness can do, by the rows of this table and by no
 | fork a session | to confirm | to confirm | to confirm | to confirm | to confirm |
 | takes a session id from Hive | to confirm | to confirm | to confirm | to confirm | to confirm |
 
+The adapter of Claude Code declares three of its cells before a live run has confirmed them, for a session that Hive launches: the interrupt, the answer to a question, and the session id from Hive. It is built and tested on them against the fake harness of the test kit alone. It does not declare the steer in the middle of a turn.
+
 A missing capability degrades one feature, not the adapter. A harness that reports only tokens still gets a cost, from Hive's price table. A harness with no outside permission answers shows its needs-you items as "attach to the terminal". A harness whose hooks cannot change a tool's result still has the [sanitizer](sanitizer.md) refuse the calls that would read a secret, and has what slips through reported.
 
 ## The order of adapters
