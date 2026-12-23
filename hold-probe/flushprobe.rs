@@ -1,5 +1,5 @@
 //! What a flush of a file does to the reads and the writes of the same file, on Windows. A probe, never merged.
-//! flushprobe <folder> <file MiB> <dirty pages> <rounds>
+//! flushprobe <folder> <file MiB> <dirty pages> <rounds> [kinds] [flushes] [pages that the file grows by before each flush]
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
@@ -34,10 +34,11 @@ fn main() {
     let (dir, mib, dirty, rounds) = (&a[1], a[2].parse::<u64>().unwrap(), a[3].parse::<u64>().unwrap(), a[4].parse::<u32>().unwrap());
     let kinds: Vec<&str> = if a.len() > 5 { a[5].split(',').collect() } else { vec!["none", "read-warm", "read-cold", "map-warm", "map-cold", "write-warm", "size", "other-warm", "other-cold"] };
     let flushes: Vec<u32> = if a.len() > 6 { a[6].split(',').map(|x| x.parse().unwrap()).collect() } else { vec![0, 4, 1] };
+    let grow: u64 = a.get(7).map_or(0, |x| x.parse().unwrap());
     let (db, other) = (format!("{dir}/probe-hold.db"), format!("{dir}/probe-hold.other"));
     make(&db, mib); make(&other, mib);
     let pages = mib * 256; let mut rng = Rng(88172645463325252);
-    println!("file {mib} MiB, {dirty} dirty pages of 4 KiB a flush, {rounds} rounds; times in ms");
+    println!("file {mib} MiB, {dirty} dirty pages of 4 KiB and {grow} new ones a flush, {rounds} rounds; times in ms");
     println!("{:<6}{:<12}{:>10}{:>10}{:>8}{:>10}{:>10}{:>10}{:>12}", "flush", "beside", "flush med", "flush max", "ops", "op med", "op p99", "op max", "max/flush");
     for how in &flushes { for kind in &kinds {
         let (mut fl, mut ops, mut share) = (vec![], vec![], 0f64);
@@ -51,6 +52,7 @@ fn main() {
             let map = kind.starts_with("map").then(|| Map::of(&w));
             if let Some(m) = &map { for p in &warm { b[0] ^= unsafe { m.p.add((p * 4096) as usize).read_volatile() }; } }
             for _ in 0..dirty { let p = rng.next(pages); c.seek_write(&b, p * 4096).unwrap(); }
+            if grow > 0 { let end = c.metadata().unwrap().len(); c.set_len(end + grow * 4096).unwrap(); for p in 0..grow { c.seek_write(&b, end + p * 4096).unwrap(); } }
             let done = Arc::new(AtomicBool::new(false)); let went = Arc::new(AtomicBool::new(false));
             let (d, g, k, seed) = (done.clone(), went.clone(), kind.to_string(), rng.next(u64::MAX) | 1);
             let t = std::thread::spawn(move || {

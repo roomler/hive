@@ -413,7 +413,6 @@ impl Hashes {
     }
 
     /// The keys held.
-    #[cfg(test)]
     fn len(&self) -> usize {
         let added: u32 = self.added.values().sum();
         let removed: u32 = self.removed.values().sum();
