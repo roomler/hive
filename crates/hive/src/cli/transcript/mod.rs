@@ -34,7 +34,6 @@
 //! daemon refuses the command from a process of a session, and its sentence is printed as it says it.
 
 pub mod follow;
-mod named;
 mod show;
 pub mod wire;
 
@@ -57,7 +56,7 @@ use hive_tui::transcript::{stream, words};
 use super::answer::terminal::{Own, Terminal};
 use super::client::{Api, Client};
 use super::code::Code;
-use super::look::{self, Fault, Look};
+use super::look::{self, Fault, Look, named};
 use super::out::text::printable;
 use super::out::{Gone, Out, shown};
 use super::words::{Call, Command, Kind, Run, Value, Word};
@@ -81,7 +80,7 @@ pub const COMMAND: Command = Command {
     words: &[
         Word {
             name: "<session>",
-            value: Value::Text("session"),
+            value: Value::Session,
             many: false,
             required: true,
             about: "The session, by its id, the last 8 characters or more of it, or the name of its run.",
@@ -165,11 +164,7 @@ fn act(
     }
     let session = match named::session(&look, parsed.one("<session>").unwrap_or_default()) {
         Ok(session) => session,
-        Err(named::Not::Named(said, code)) => {
-            let _ = writeln!(call.errors, "{command}: {said}");
-            return code;
-        }
-        Err(named::Not::Asked(fault)) => return call.fault(&fault),
+        Err(not) => return not.said(call),
     };
     let wanted = Wanted {
         whose: Whose {
