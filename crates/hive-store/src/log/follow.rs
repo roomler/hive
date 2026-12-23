@@ -1099,6 +1099,9 @@ impl Followers {
     /// again to `Projection::replace`, which marks a projection that cannot take it in place, and
     /// any other to `Projection::apply` where the projection reads its kind.
     fn give(&mut self, event: &Stored, again: bool, alone: &mut BTreeSet<usize>) {
+        if again {
+            crate::probe::again("CAME", event.text.get());
+        }
         for (index, kept) in self.kept.iter_mut().enumerate() {
             if alone.contains(&index) {
                 continue;

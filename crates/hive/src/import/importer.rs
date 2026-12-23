@@ -401,6 +401,8 @@ pub struct Importer {
     nameless: BTreeMap<Identity, u64>,
     /// The ticks so far.
     ticks: u64,
+    /// PROBE: the lengths of each transcript at the last looks, by tick.
+    seen: BTreeMap<String, std::collections::VecDeque<(u64, u64)>>,
     /// What was said and has not gone right since.
     said: BTreeSet<String>,
     /// The answers of the looks over the accounts that the judgements made, which it forgets every
@@ -473,6 +475,7 @@ impl Importer {
             twice: BTreeSet::new(),
             nameless: BTreeMap::new(),
             ticks: 0,
+            seen: BTreeMap::new(),
             said: BTreeSet::new(),
             looks: folders::Looks::default(),
             refused: BTreeMap::new(),
@@ -1509,6 +1512,10 @@ impl Importer {
         }
         let harness = self.harness;
         let mut progress = self.progressed.0.get(key).cloned().unwrap_or_default();
+        let aged = Aged(files, self.aged(key, transcript.length, progress.followed.read));
+        if aged.1 == progress.followed.read && aged.1 < transcript.length {
+            return (false, Ok(()));
+        }
         // The progress after the last part kept.
         let mut last_kept = progress.clone();
         let mut kept_parts = 0;
@@ -1524,7 +1531,7 @@ impl Importer {
             if parts == PARTS_MOST {
                 break Ok(());
             }
-            match follow::look_as(files, &transcript.path, &progress.followed, BOUNDS, same) {
+            match follow::look_as(&aged, &transcript.path, &progress.followed, BOUNDS, same) {
                 Ok(look @ (Look::Same | Look::Gone)) => {
                     gone = matches!(look, Look::Gone);
                     // A file whose length alone was looked at may not open still.
@@ -1642,6 +1649,27 @@ impl Importer {
             Err(error) => Err(error),
         };
         (through, written)
+    }
+
+    /// PROBE: up to where the transcript of `key` is read now: its length as it was found
+    /// `HIVE_PROBE_YOUNG` ticks ago, so that a younger line waits for its hook.
+    fn aged(&mut self, key: &str, length: u64, read: u64) -> u64 {
+        let Some(ticks) = hive_store::probe::switch("HIVE_PROBE_YOUNG") else {
+            return length;
+        };
+        let seen = self.seen.entry(key.to_owned()).or_default();
+        if length < read || seen.back().is_some_and(|(_, last)| *last > length) {
+            seen.clear();
+            return length;
+        }
+        seen.push_back((self.ticks, length));
+        while seen.get(1).is_some_and(|(tick, _)| tick + ticks <= self.ticks) {
+            seen.pop_front();
+        }
+        match seen.front() {
+            Some((tick, old)) if tick + ticks <= self.ticks => read.max(*old),
+            _ => read,
+        }
     }
 
     /// Says once that the file of `transcript`, of `key` by its name, names another session in its
@@ -2074,6 +2102,20 @@ fn gone() -> io::Error {
         io::ErrorKind::NotFound,
         "the file of the transcript is not the one that the walk found",
     )
+}
+
+/// PROBE: the files of a reader, of which nothing after a length is seen.
+struct Aged<'a, 'b>(&'a Reader<'b>, u64);
+
+impl Files for Aged<'_, '_> {
+    fn length(&self, path: &Path) -> io::Result<Option<u64>> {
+        Ok(self.0.length(path)?.map(|length| length.min(self.1)))
+    }
+
+    fn read_at(&self, path: &Path, from: u64, most: usize) -> io::Result<Vec<u8>> {
+        let left = usize::try_from(self.1.saturating_sub(from)).unwrap_or(usize::MAX);
+        self.0.read_at(path, from, most.min(left))
+    }
 }
 
 impl Files for Reader<'_> {

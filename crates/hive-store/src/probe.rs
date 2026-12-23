@@ -642,7 +642,8 @@ impl Drop for Rebuilding {
 /// Says the kind of an event that came again and that a projection does not take in place.
 pub fn again(name: &str, text: &str) {
     let kind = text.split("\"kind\":\"").nth(1).and_then(|rest| rest.split('"').next()).unwrap_or("?");
-    line(&format!("AGAIN {name} takes no {kind}"));
+    let part = |name: &str| text.split(&format!("\"{name}\":\"")).nth(1).and_then(|rest| rest.split('"').next()).unwrap_or("?").to_owned();
+    line(&format!("AGAIN {name} takes no {kind} from {} id {}", part("source"), part("id")));
 }
 
 /// The seconds of the clock of the wall.
