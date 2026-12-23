@@ -7,7 +7,9 @@
 //! | `HomeLock` | B14 | `steps.rs` | the lock of a home, which its daemon holds as long as it runs |
 //! | `make_own_folder`, `write_own`, `read_own` | B14 | `record.rs` | a folder and a file of the home, with the rights of the home, and the reading of a file of the home that refuses a link and a file that is not the user's own |
 //! | `let_others_write` | B14 | the tests of `record.rs` | a file of the home that others may change, on every system: on Windows through the DACL of the file |
-//! | [`is_hive_handler`], [`is_hive_status_line`] | B12 | `harness.rs` | the tests of an entry of a profile of Claude Code |
+//! | [`is_hives_own_handler`], [`is_hives_own_status_line`] | B12 | `harness.rs` | whose an entry of a profile of Claude Code is |
+//! | [`names_profile`] | B12 | `harness.rs` | whether a status line that is not as setup wrote it is of a profile all the same |
+//! | [`wraps_hive`], [`runs_hives_line`] | B12 | `harness.rs` | whether an entry that is not Hive's own runs its program all the same |
 //! | [`read_points`] | B12 | `harness.rs` | the points of Claude Code that the adapter reads and its setup registers |
 //! | [`setup_claude`] | B12 | `command.rs` | the command `hive setup claude`, which alone writes a profile |
 
@@ -22,7 +24,8 @@ pub(crate) use crate::setup::claude::record::{
     read as read_kept, read_http as read_kept_http, record_folder, remove as remove_kept,
 };
 pub(crate) use crate::setup::claude::{home_node, options as claude_options, profile_key};
-pub use hive_claude::setup::{is_hive_handler, is_hive_status_line};
+pub use hive_claude::setup::whose::{names_profile, runs_hives_line};
+pub use hive_claude::setup::{is_hives_own_handler, is_hives_own_status_line, wraps_hive};
 
 use hive_claude::hooks::point::HookPoint;
 

@@ -8,7 +8,8 @@
 //!
 //! So that setup run again, and an upgrade, pass through that refusal, setup first reads, and
 //! never writes, the `settings.json` of each profile, with block B12's own tests of an entry
-//! (`hive_claude::setup::is_hive_handler` and `is_hive_status_line`, through [`super::joins`]):
+//! (`hive_claude::setup::is_hives_own_handler` and `is_hives_own_status_line`, through [`super::joins`]
+//! and [`Known`]), so a hook of another program that ends in Hive's words is no entry of Hive's:
 //!
 //! | The profile's settings | What setup does |
 //! |---|---|
@@ -37,8 +38,9 @@ use hive_core::place::{Folder, Spelling, System};
 
 use super::binary::same_file;
 use super::joins::{
-    Files, OsFiles, home_node, is_hive_handler, is_hive_status_line, profile_key, read_kept,
-    read_kept_http, read_points, record_folder, remove_kept,
+    Files, OsFiles, home_node, is_hives_own_handler, is_hives_own_status_line, names_profile,
+    profile_key, read_kept, read_kept_http, read_points, record_folder, remove_kept,
+    runs_hives_line, wraps_hive,
 };
 use super::layout::Layout;
 use super::shell;
@@ -128,9 +130,51 @@ pub fn parsed(bytes: &[u8]) -> serde_json::Result<Value> {
     serde_json::from_slice(bytes)
 }
 
+/// Which programs are Hive's beside those with its name: what a record of the profile in the home
+/// names, since `hive setup claude` writes the path of the binary that runs it, whatever its name, and
+/// the program that a caller asks about.
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+pub struct Known {
+    programs: Vec<String>,
+}
+
+impl Known {
+    /// Those of the record that `home` keeps of the profile, and `program`.
+    pub fn of(home: &Path, profile: &Path, program: &Path) -> Self {
+        let mut programs =
+            kept_record(home, profile).map_or_else(Vec::new, |record| record.programs());
+        programs.extend(program.to_str().map(str::to_owned));
+        Self { programs }
+    }
+
+    fn programs(&self) -> Vec<&str> {
+        self.programs.iter().map(String::as_str).collect()
+    }
+
+    /// Whether a handler of a hook is Hive's own.
+    pub fn is_hook(&self, handler: &Value) -> bool {
+        is_hives_own_handler(handler, &self.programs())
+    }
+
+    /// Whether a handler of a hook is Hive's own, or wraps its program.
+    pub fn runs_in_hook(&self, handler: &Value) -> bool {
+        self.is_hook(handler) || wraps_hive(handler, &self.programs())
+    }
+
+    /// Whether a status line command is Hive's own.
+    pub fn is_line(&self, command: &str) -> bool {
+        is_hives_own_status_line(command, &self.programs())
+    }
+
+    /// Whether a status line command is Hive's own, or wraps it.
+    pub fn runs_in_line(&self, command: &str) -> bool {
+        self.is_line(command) || runs_hives_line(command, &self.programs())
+    }
+}
+
 /// Reads what the settings of a profile hold of Hive, for the installed program and the home that
 /// the entries name: `None` for the default home, which the entries do not name.
-pub fn read(profile: &Path, program: &Path, home: Option<&Path>) -> Profile {
+pub fn read(profile: &Path, program: &Path, home: Option<&Path>, known: &Known) -> Profile {
     let settings = match settings_of_profile(profile) {
         Ok(Some(settings)) => settings,
         Ok(None) if profile.is_dir() => return Profile::Clear,
@@ -149,7 +193,7 @@ pub fn read(profile: &Path, program: &Path, home: Option<&Path>) -> Profile {
             .flatten()
             .filter_map(|group| group.get("hooks").and_then(Value::as_array))
             .flatten();
-        for handler in handlers.filter(|handler| is_hive_handler(handler)) {
+        for handler in handlers.filter(|handler| known.is_hook(handler)) {
             any = true;
             if handler.get("type").and_then(Value::as_str) == Some("http") {
                 // It names no program: the status line, or the record of the profile, says whose it is.
@@ -174,7 +218,7 @@ pub fn read(profile: &Path, program: &Path, home: Option<&Path>) -> Profile {
         .get("statusLine")
         .and_then(|line| line.get("command"))
         .and_then(Value::as_str)
-        .filter(|command| is_hive_status_line(command));
+        .filter(|command| known.is_line(command));
     let status_set = status.is_some_and(|command| {
         any = true;
         let (named, named_home) = status_names(command);
@@ -229,16 +273,35 @@ pub fn owned(
     home: &Path,
     user: Option<&Path>,
 ) -> Profile {
-    let state = read(profile, program, named_home);
+    let known = Known::of(home, profile, program);
+    let state = read(profile, program, named_home, &known);
+    let default = user.map(|user| user.join(".hive"));
+    // A status line that the person wrote something around is of the home that keeps its record, also
+    // where it is all that is left of Hive.
+    if state == Profile::Clear && changed_line(home, profile).is_some() {
+        let left = settings_of_profile(profile).ok().flatten();
+        let of_another_home = left.is_some_and(|settings| {
+            all_entries(&settings, &known).iter().any(|entry| {
+                matches!(
+                    entry.whose(program, home, default.as_deref()),
+                    Whose::Other(_)
+                )
+            })
+        });
+        if !of_another_home {
+            return Profile::Part(Vec::new());
+        }
+    }
     let (Profile::Other(others) | Profile::Part(others)) = &state else {
         return state;
     };
     let now = settings_of_profile(profile)
         .ok()
         .flatten()
-        .map(|settings| all_entries(&settings))
+        .map(|settings| all_entries(&settings, &known))
         .unwrap_or_default();
-    let default = user.map(|user| user.join(".hive"));
+    // What the person wrote around an entry says nothing of whose the others are.
+    let now: Vec<Entry> = now.into_iter().filter(|entry| !entry.wraps).collect();
     let whose: Vec<Whose> = now
         .iter()
         .map(|entry| entry.whose(program, home, default.as_deref()))
@@ -247,7 +310,7 @@ pub fn owned(
     let foreign = of_a_home_that_stands || whose.contains(&Whose::Unknown);
     let of_record = kept_record(home, profile)
         .and_then(|record| parsed(&record.after).ok())
-        .is_some_and(|after| owners(now).is_subset(&owners(all_entries(&after))));
+        .is_some_and(|after| owners(now).is_subset(&owners(all_entries(&after, &known))));
     // A copy of a home holds the record of the original, whose hooks stay while that stands.
     if (of_record && !of_a_home_that_stands) || (matches!(state, Profile::Part(_)) && !foreign) {
         Profile::Part(others.clone())
@@ -271,6 +334,9 @@ struct Entry {
     command: String,
     /// Whether a shell reads the command, and so a variable or a `~` in it.
     shell: bool,
+    /// Whether it is not Hive's and runs a program of Hive all the same, as a wrapper does: undo
+    /// takes no such entry out, and the program stays for it.
+    wraps: bool,
 }
 
 /// Whose an entry is. Undo takes away only what it can show to be this Hive's.
@@ -282,7 +348,8 @@ enum Whose {
     Other(PathBuf),
     /// It names another program, and so has no part in this one.
     Elsewhere,
-    /// Not known: it may run the program, and names the program or the home by a word that only a
+    /// Not known, or not one that undo takes out: it wraps the program for this home, or it may run
+    /// the program, and names the program or the home by a word that only a
     /// shell resolves, on a share, or by the path of a home that is not there, which may be away for
     /// now.
     Unknown,
@@ -297,7 +364,7 @@ impl Entry {
         let of_this = named.is_some_and(|named| !set_before && same_profile(named, home));
         if self.posts || (!runs && self.program_known()) {
             Whose::Elsewhere
-        } else if runs && of_this {
+        } else if runs && of_this && !self.wraps {
             Whose::This
         } else {
             match named {
@@ -360,8 +427,8 @@ fn plain(word: &Path, shell: bool) -> bool {
         && (!shell || word.exists() || !text.contains(['$', '%', '`']))
 }
 
-/// Each entry of Hive's in the settings.
-fn all_entries(settings: &Value) -> Vec<Entry> {
+/// Each entry in the settings that is Hive's, or that wraps a program of Hive.
+fn all_entries(settings: &Value, known: &Known) -> Vec<Entry> {
     let handlers = settings
         .get("hooks")
         .and_then(Value::as_object)
@@ -378,8 +445,9 @@ fn all_entries(settings: &Value) -> Vec<Entry> {
                 .flatten()
                 .map(move |handler| (point, handler))
         })
-        .filter(|(_, handler)| is_hive_handler(handler))
+        .filter(|(_, handler)| known.runs_in_hook(handler))
         .map(|(point, handler)| {
+            let wraps = !known.is_hook(handler);
             let posts = handler.get("type").and_then(Value::as_str) == Some("http");
             let names = hook_names(handler).unwrap_or_else(|| {
                 let command = handler.get("command").and_then(Value::as_str);
@@ -388,33 +456,45 @@ fn all_entries(settings: &Value) -> Vec<Entry> {
             });
             let command = handler.get("command").and_then(Value::as_str);
             let shell = handler.get("args").is_none();
-            let command = command.unwrap_or_default();
-            (point.clone(), names, posts, command, shell)
+            let mut command = command.unwrap_or_default().to_owned();
+            if wraps && !shell {
+                // The wrapper is the command, and the program stands among its words.
+                let args = handler.get("args").and_then(Value::as_array);
+                for word in args.into_iter().flatten().filter_map(Value::as_str) {
+                    command.push(' ');
+                    command.push_str(word);
+                }
+            }
+            (point.clone(), names, posts, command, shell, wraps)
         });
     let status = settings
         .get("statusLine")
         .and_then(|line| line.get("command"))
         .and_then(Value::as_str)
-        .filter(|command| is_hive_status_line(command))
+        .filter(|command| known.runs_in_line(command))
         .map(|command| {
             (
                 "statusLine".to_owned(),
                 status_names(command),
                 false,
-                command,
+                command.to_owned(),
                 true,
+                !known.is_line(command),
             )
         });
     handlers
         .chain(status)
-        .map(|(place, (program, home), posts, command, shell)| Entry {
-            place,
-            program: path_of(&program).display().to_string(),
-            home: home.map(|home| path_of(&home)),
-            posts,
-            command: command.to_owned(),
-            shell,
-        })
+        .map(
+            |(place, (program, home), posts, command, shell, wraps)| Entry {
+                place,
+                program: path_of(&program).display().to_string(),
+                home: home.map(|home| path_of(&home)),
+                posts,
+                command,
+                shell,
+                wraps,
+            },
+        )
         .collect()
 }
 
@@ -606,7 +686,8 @@ impl Look {
             Err(why) => return Runs::Unknown(why),
         };
         let (mut others, mut mine, mut maybe) = (Vec::new(), Vec::new(), Vec::new());
-        for entry in all_entries(&settings) {
+        let known = Known::of(&self.home, profile, program);
+        for entry in all_entries(&settings, &known) {
             match entry.whose(program, &self.home, self.default_home.as_deref()) {
                 Whose::This => push_once(&mut mine, entry.stands(profile)),
                 Whose::Other(home) if !others.contains(&home) => others.push(home),
@@ -1243,6 +1324,71 @@ pub fn line_before(folder: &Path) -> Option<String> {
     serde_json::from_slice(record.chained.as_deref()?).ok()
 }
 
+/// The command of the status line in settings.
+fn line_in(settings: &Value) -> Option<&str> {
+    settings.get("statusLine")?.get("command")?.as_str()
+}
+
+/// Whether the settings of a profile hold a status line.
+pub fn has_line(profile: &Path) -> bool {
+    let settings = settings_of_profile(profile).ok().flatten();
+    settings.is_some_and(|settings| line_in(&settings).is_some())
+}
+
+/// The status line of a profile as it stands and as setup wrote it, where the person changed it and it
+/// is still the one of this profile, by its key: with a word before it, or within another command.
+/// `None` where the home keeps no record of the profile.
+fn changed_line(home: &Path, profile: &Path) -> Option<(String, String)> {
+    let after = parsed(&kept_record(home, profile)?.after).ok()?;
+    let set = line_in(&after)?;
+    let settings = settings_of_profile(profile).ok()??;
+    let now = line_in(&settings)?;
+    (now != set && names_profile(now, set)).then(|| (now.to_owned(), set.to_owned()))
+}
+
+/// The status line of the person that the home keeps of a profile whose settings do not hold it: its
+/// only copy. With `replaced`, only where another one, which is not Hive's, or none stands there.
+pub fn line_not_back(home: &Path, profile: &Path, replaced: bool) -> Option<String> {
+    let record = kept_record(home, profile)?;
+    let before: String = serde_json::from_slice(record.chained.as_deref()?).ok()?;
+    let settings = settings_of_profile(profile).ok().flatten();
+    let now = settings.as_ref().and_then(line_in);
+    let after = parsed(&record.after).ok();
+    let is_hives = now.is_some() && now == after.as_ref().and_then(line_in);
+    (now != Some(before.as_str()) && !(replaced && is_hives)).then_some(before)
+}
+
+/// The records in the home of the profiles that stand, of `profiles`, whose status line of the person
+/// is not back ([`line_not_back`]).
+pub fn lines_kept(home: &Path, profiles: &[&Path]) -> Vec<(PathBuf, PathBuf, String)> {
+    let standing = profiles.iter().filter(|profile| profile.is_dir());
+    standing
+        .filter_map(|profile| {
+            let line = line_not_back(home, profile, false)?;
+            let folder = records_of(home, profile).into_iter().next()?;
+            Some((profile.to_path_buf(), folder, line))
+        })
+        .collect()
+}
+
+/// The status lines of persons that the records in the home keep, but for those of `profiles` and
+/// those in `folders`: they go with the home.
+pub fn lines_with_the_home(
+    home: &Path,
+    profiles: &[&Path],
+    folders: &[PathBuf],
+) -> Vec<(PathBuf, String)> {
+    let taken: Vec<PathBuf> = profiles
+        .iter()
+        .flat_map(|profile| records_of(home, profile))
+        .collect();
+    record_folders(home)
+        .into_iter()
+        .filter(|folder| !taken.contains(folder) && !folders.contains(folder))
+        .filter_map(|folder| line_before(&folder).map(|line| (folder, line)))
+        .collect()
+}
+
 /// Removes records of block B12 that [`stale`] named.
 pub fn forget(folders: &[PathBuf]) -> io::Result<()> {
     folders
@@ -1252,15 +1398,25 @@ pub fn forget(folders: &[PathBuf]) -> io::Result<()> {
 
 /// Why neither undo nor another setup of the profile comes to its end under `home`, with what the
 /// person does first: its status line is Hive's, and the home keeps no record of what stood there
-/// before, which another home may ([`keeps`]). `None` where nothing stands in the way.
+/// before, which another home may ([`keeps`]), or the person changed the line that setup wrote, and
+/// then both are said. `None` where nothing stands in the way.
 pub fn standing(profile: &Path, home: &Path, user: Option<&Path>, call: &Call) -> Option<String> {
     let file = profile.join(SETTINGS);
+    if let Some((now, set)) = changed_line(home, profile) {
+        return Some(format!(
+            "the status line of Hive in {} was changed since setup: the command of statusLine is {} there, and first has to be {} again, as setup wrote it",
+            file.display(),
+            Value::String(now),
+            Value::String(set)
+        ));
+    }
     let settings = parsed(&fs::read(&file).ok()?).ok()?;
+    let known = Known::of(home, profile, &call.program);
     let command = settings
         .get("statusLine")?
         .get("command")?
         .as_str()
-        .filter(|command| is_hive_status_line(command))?;
+        .filter(|command| known.runs_in_line(command))?;
     if keeps(home, profile) {
         return None;
     }
@@ -1307,6 +1463,9 @@ pub fn words(profile: &Path, undo: bool) -> Vec<OsString> {
 
 #[cfg(test)]
 mod tests {
+    /// An invented key in the header of a hook of the form http.
+    const HOOK_KEY: &str = "Bearer an-invented-key-of-forty-three-characters-0";
+
     use hive_testkit::runner::home::Home;
     use serde_json::json;
 
@@ -1358,10 +1517,13 @@ mod tests {
         let home = Home::new("setup-harness-clear").expect("a folder of the test");
         let program = home.folder().join("bin").join("hive");
         let profile = home.folder().join("profile");
-        assert_eq!(read(&profile, &program, None), Profile::NoFolder);
+        assert_eq!(
+            read(&profile, &program, None, &Known::default()),
+            Profile::NoFolder
+        );
         fs::create_dir_all(&profile).expect("the profile is made");
         assert_eq!(
-            read(&profile, &program, None),
+            read(&profile, &program, None, &Known::default()),
             Profile::Clear,
             "a profile without settings is clear"
         );
@@ -1370,7 +1532,10 @@ mod tests {
             &json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "notify-send done"}]}]},
                     "statusLine": {"type": "command", "command": "the-person's-line"}}),
         );
-        assert_eq!(read(&profile, &program, None), Profile::Clear);
+        assert_eq!(
+            read(&profile, &program, None, &Known::default()),
+            Profile::Clear
+        );
     }
 
     #[test]
@@ -1379,12 +1544,15 @@ mod tests {
         let program = home.folder().join("bin").join("hive");
         let text = program.to_str().expect("a path of the test is text");
         let profile = profile_with(&home, &settings_of(text, None));
-        assert_eq!(read(&profile, &program, None), Profile::Set);
+        assert_eq!(
+            read(&profile, &program, None, &Known::default()),
+            Profile::Set
+        );
         let named = home.folder().join("home");
         let named_text = named.to_str().expect("text");
         let profile = profile_with(&home, &settings_of(text, Some(named_text)));
         assert_eq!(
-            read(&profile, &program, Some(&named)),
+            read(&profile, &program, Some(&named), &Known::default()),
             Profile::Set,
             "the entries name the home that is not the default one"
         );
@@ -1393,10 +1561,33 @@ mod tests {
         settings["statusLine"]["command"] = json!(format!("{quoted} statusline --profile {KEY}"));
         let profile = profile_with(&home, &settings);
         assert_eq!(
-            read(&profile, &program, None),
+            read(&profile, &program, None, &Known::default()),
             Profile::Set,
             "a status line that quotes the binary names it"
         );
+    }
+
+    #[test]
+    fn a_program_of_another_name_is_hives_where_it_is_known() {
+        let home = Home::new("setup-harness-named").expect("a folder of the test");
+        let program = home.folder().join("bin").join("hive");
+        let other = home.folder().join("old").join("hive-0.1");
+        let profile = profile_with(
+            &home,
+            &settings_of(other.to_str().expect("a path of the test is text"), None),
+        );
+        let none = Known::default();
+        assert_eq!(
+            read(&profile, &program, None, &none),
+            Profile::Clear,
+            "entries of a program that nothing names are none of Hive's"
+        );
+        let known = Known::of(home.folder(), &profile, &other);
+        assert!(matches!(
+            read(&profile, &program, None, &known),
+            Profile::Other(_) | Profile::Part(_)
+        ));
+        assert_eq!(read(&profile, &other, None, &known), Profile::Set);
     }
 
     #[test]
@@ -1406,7 +1597,7 @@ mod tests {
         let other = home.folder().join("old").join("hive");
         let other_text = other.to_str().expect("text").to_owned();
         let profile = profile_with(&home, &settings_of(&other_text, None));
-        let Profile::Part(named) = read(&profile, &program, None) else {
+        let Profile::Part(named) = read(&profile, &program, None, &Known::default()) else {
             panic!("the entries name another program and this home");
         };
         assert!(
@@ -1417,7 +1608,12 @@ mod tests {
         let profile = profile_with(&home, &settings_of(text, None));
         assert!(
             matches!(
-                read(&profile, &program, Some(&home.folder().join("home"))),
+                read(
+                    &profile,
+                    &program,
+                    Some(&home.folder().join("home")),
+                    &Known::default()
+                ),
                 Profile::Other(_)
             ),
             "entries for the default home are other for a home that is named"
@@ -1429,7 +1625,7 @@ mod tests {
             .remove("SessionEnd");
         let profile = profile_with(&home, &settings);
         assert_eq!(
-            read(&profile, &program, None),
+            read(&profile, &program, None, &Known::default()),
             Profile::Part(Vec::new()),
             "entries that miss a point that the adapter reads are not whole"
         );
@@ -1437,21 +1633,24 @@ mod tests {
         settings["statusLine"]["command"] = json!("the-person's-line");
         let profile = profile_with(&home, &settings);
         assert_eq!(
-            read(&profile, &program, None),
+            read(&profile, &program, None, &Known::default()),
             Profile::Part(Vec::new()),
             "the hooks are this program's where the status line is the person's"
         );
         // The hooks over HTTP name no program: the status line beside them says whose they are.
         let mut settings = settings_of(text, None);
         for (_, groups) in settings["hooks"].as_object_mut().expect("an object") {
-            *groups = json!([{"hooks": [{"type": "http", "url": "http://127.0.0.1:1/hooks/claude-code"}]}]);
+            *groups = json!([{"hooks": [{"type": "http", "url": "http://127.0.0.1:1/hooks/claude-code", "headers": {"Authorization": HOOK_KEY}}]}]);
         }
         let profile = profile_with(&home, &settings);
-        assert_eq!(read(&profile, &program, None), Profile::Part(Vec::new()));
+        assert_eq!(
+            read(&profile, &program, None, &Known::default()),
+            Profile::Part(Vec::new())
+        );
         settings["statusLine"]["command"] = json!("the-person's-line");
         let profile = profile_with(&home, &settings);
         assert_eq!(
-            read(&profile, &program, None),
+            read(&profile, &program, None, &Known::default()),
             Profile::Other(Vec::new()),
             "nothing says that they are this program's"
         );
@@ -1465,11 +1664,11 @@ mod tests {
         fs::create_dir_all(&profile).expect("the profile is made");
         fs::write(profile.join(SETTINGS), b"{ \"hooks\": ").expect("the settings are written");
         assert!(
-            matches!(read(&profile, &program, None), Profile::Unreadable(why) if why.contains("no JSON"))
+            matches!(read(&profile, &program, None, &Known::default()), Profile::Unreadable(why) if why.contains("no JSON"))
         );
         fs::write(profile.join(SETTINGS), b"[1, 2]").expect("the settings are written");
         assert!(
-            matches!(read(&profile, &program, None), Profile::Unreadable(why) if why.contains("no JSON object"))
+            matches!(read(&profile, &program, None, &Known::default()), Profile::Unreadable(why) if why.contains("no JSON object"))
         );
     }
 
@@ -1597,7 +1796,7 @@ mod tests {
         // The form over HTTP names no program: the record of the profile says whose it is.
         let mut over_http = settings_of(text, named(&home).as_deref());
         for (_, groups) in over_http["hooks"].as_object_mut().expect("an object") {
-            *groups = json!([{"hooks": [{"type": "http", "url": "http://127.0.0.1:1/hooks/claude-code"}]}]);
+            *groups = json!([{"hooks": [{"type": "http", "url": "http://127.0.0.1:1/hooks/claude-code", "headers": {"Authorization": HOOK_KEY}}]}]);
         }
         keep(&over_http);
         over_http["statusLine"]["command"] = json!("the-person's-line");
@@ -1614,7 +1813,7 @@ mod tests {
         assert_eq!(stale(&home, &[], &[]), record);
         // The hooks of another daemon over HTTP are not of the record, which is stale.
         for (_, groups) in over_http["hooks"].as_object_mut().expect("an object") {
-            *groups = json!([{"hooks": [{"type": "http", "url": "http://127.0.0.1:2/hooks/claude-code"}]}]);
+            *groups = json!([{"hooks": [{"type": "http", "url": "http://127.0.0.1:2/hooks/claude-code", "headers": {"Authorization": HOOK_KEY}}]}]);
         }
         let profile = profile_with(&test, &over_http);
         assert_eq!(owned(&profile), Profile::Other(Vec::new()));
@@ -1715,7 +1914,24 @@ mod tests {
             );
             let behind = shell(format!("true && {typed} hook claude-code --home {theirs}"));
             assert_eq!(behind, Runs::ForOthers(vec![other.clone()]), "{typed}");
+            // Undo takes no such line out, so it is not one of this home's to take.
+            let wrapped = shell(format!(
+                "true && {typed} hook claude-code --home \"{mine}\""
+            ));
+            assert_eq!(wrapped, Runs::Maybe(vec!["Stop".to_owned()]), "{typed}");
         }
+        // A wrapper in the form with no shell names the program among its words.
+        let nice = test.folder().join("nice");
+        let wrapped = |program: &Path| {
+            runs(&json!({"hooks": {"Stop": [{"hooks": [
+                {"type": "command", "command": nice, "args": [program, "hook", "claude-code"]}
+            ]}]}}))
+        };
+        assert_ne!(wrapped(&program), Runs::No);
+        assert_eq!(
+            wrapped(&test.folder().join("elsewhere").join("hive")),
+            Runs::No
+        );
         let longer = shell(format!("{text}-of-another hook claude-code"));
         assert_eq!(longer, Runs::No, "a longer name is another program");
         let other_program = test.folder().join("elsewhere").join("hive");
@@ -1736,7 +1952,7 @@ mod tests {
             assert_eq!(shell(command.clone()), maybe, "{command}");
             let state = owned(&look.profiles[0], &program, Some(&home), &home, Some(&user));
             assert!(
-                matches!(state, Profile::Other(_)),
+                matches!(state, Profile::Other(_) | Profile::Clear),
                 "undo leaves it: {command}: {state:?}"
             );
         }
@@ -1788,7 +2004,10 @@ mod tests {
         // A blank file holds no settings, as block B12 has it.
         fs::write(&file, b"\xEF\xBB\xBF \n").expect("the settings");
         assert_eq!(look.runs(&look.profiles[0], &program), Runs::No);
-        assert_eq!(read(&look.profiles[0], &program, None), Profile::Clear);
+        assert_eq!(
+            read(&look.profiles[0], &program, None, &Known::default()),
+            Profile::Clear
+        );
         fs::remove_file(&file).expect("the settings go");
         // A link to what is away for now is no profile without settings.
         #[cfg(unix)]
@@ -1804,7 +2023,7 @@ mod tests {
             std::os::unix::fs::symlink(&away, &linked).expect("a link");
             assert!(matches!(look.runs(&linked, &program), Runs::Unknown(_)));
             assert!(matches!(
-                read(&linked, &program, None),
+                read(&linked, &program, None, &Known::default()),
                 Profile::Unreadable(_)
             ));
         }

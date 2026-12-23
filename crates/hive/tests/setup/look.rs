@@ -1217,7 +1217,7 @@ fn undo_without_the_harness_keeps_the_program_for_a_profile_that_nothing_names()
 /// The person took Hive's entries out of a profile by hand, so their own status line stands in the
 /// record of that profile alone: undo says it before the record goes.
 #[test]
-fn undo_says_the_status_line_of_the_person_before_its_only_copy_goes() {
+fn undo_says_the_status_line_of_the_person_and_keeps_its_only_copy() {
     let copies = Copies::new();
     let layout = Layout::new(&copies, THIS);
     let home = layout.test.folder().join("prefix").join("home");
@@ -1246,12 +1246,7 @@ fn undo_says_the_status_line_of_the_person_before_its_only_copy_goes() {
     let undo = layout.undo(&layout.first, &["--config-dir", second]);
     assert_eq!(undo.status.code(), Some(0), "{}", said(&undo));
     assert!(said(&undo).contains("mine --with words"), "{}", said(&undo));
-    assert!(
-        !home.join("setup").join("claude").exists() || {
-            let mut left = fs::read_dir(home.join("setup").join("claude")).expect("the folder");
-            left.next().is_none()
-        }
-    );
+    assert_eq!(records(&home), 1, "the home keeps it: {}", said(&undo));
 }
 
 /// A profile that holds hooks of two homes: `hive setup claude --undo` would leave the whole of it, so
@@ -1323,4 +1318,230 @@ fn undo_without_the_prefix_stops_for_a_profile_that_nothing_names() {
     assert!(said(&undo).contains("--config-dir"), "{}", said(&undo));
     assert!(layout.program.exists(), "{}", said(&undo));
     assert_eq!(layout.settings(), before, "nothing is taken back");
+}
+
+/// A hook of another program that ends in the words of Hive's is none of undo's: undo takes the
+/// program away, ends well, and leaves the file as it was.
+#[test]
+fn undo_ends_well_beside_a_hook_of_another_program_that_ends_in_hives_words() {
+    let copies = Copies::new();
+    let layout = Layout::new(&copies, THIS);
+    let file = layout.second.join("settings.json");
+    let whole = format!(
+        "{:#}\n",
+        json!({"hooks": {"Stop": [
+            {"hooks": [{"type": "command", "command": "/opt/other/watcher hook claude-code"}]},
+            {"hooks": [{"type": "command", "command": "watcher", "args": ["hook", "claude-code"]}]},
+            {"hooks": [{"type": "http", "url": "http://127.0.0.1:1/hooks/claude-code"}]}
+        ]}})
+    );
+    fs::write(&file, &whole).expect("the settings");
+    let undo = layout.undo(&layout.second, &[]);
+    assert_eq!(undo.status.code(), Some(0), "{}", said(&undo));
+    assert!(!layout.program.exists(), "{}", said(&undo));
+    let left = fs::read_to_string(&file).expect("the settings");
+    assert_eq!(left, whole, "{}", said(&undo));
+}
+
+/// How many records of profiles a home keeps.
+fn records(home: &Path) -> usize {
+    fs::read_dir(home.join("setup").join("claude")).map_or(0, Iterator::count)
+}
+
+/// A layout whose first profile was set up over a status line of the person's, `mine --with words`,
+/// with its settings as setup wrote them; with `http`, the hooks are of the form over HTTP.
+fn over_a_line_of_the_person(copies: &Copies, http: bool) -> (Layout, Value) {
+    let drawn = Drawn {
+        recorded: true,
+        ..THIS
+    };
+    let layout = Layout::new(copies, drawn);
+    let home = layout.test.folder().join("prefix").join("home");
+    let file = layout.first.join("settings.json");
+    let before = json!({"statusLine": {"type": "command", "command": "mine --with words"}});
+    for undo in [&["--undo"][..], &[]] {
+        let words = [&["setup", "claude"], undo].concat();
+        let ran = run(&layout.program, words, &home, &layout.first);
+        assert_eq!(ran.status.code(), Some(0), "{}", said(&ran));
+        if !undo.is_empty() {
+            fs::write(&file, before.to_string()).expect("the settings");
+        }
+    }
+    if http {
+        let wrote = fs::read(&file).expect("the settings");
+        over_http(&file);
+        for entry in fs::read_dir(home.join("setup").join("claude")).expect("the records") {
+            let after = entry.expect("a record").path().join("after.json");
+            if fs::read(&after).expect("a record") == wrote {
+                over_http(&after);
+            }
+        }
+    }
+    let set = serde_json::from_slice(&fs::read(&file).expect("the settings")).expect("JSON");
+    (layout, set)
+}
+
+/// Where the person put a word before Hive's status line, or put it into another command, undo
+/// changes nothing, says the line as it is and as it has to be, and takes the profile for no other
+/// Hive's. Once the line is back, undo puts the person's own there.
+#[test]
+fn undo_says_what_a_changed_status_line_has_to_be_and_then_ends() {
+    let copies = Copies::new();
+    for http in [false, true] {
+        let (layout, set) = over_a_line_of_the_person(&copies, http);
+        let home = layout.test.folder().join("prefix").join("home");
+        let file = layout.first.join("settings.json");
+        let line = set["statusLine"]["command"].as_str().expect("a line");
+        for changed in [
+            format!("nice {line}"),
+            format!("HIVE_HOME=/srv/hive {line}"),
+            format!("{line} | cut -c1-80"),
+            format!("sh -c \"{line}\""),
+        ] {
+            let mut now = set.clone();
+            now["statusLine"]["command"] = json!(changed);
+            let whole = now.to_string();
+            fs::write(&file, &whole).expect("the settings");
+            for more in [&[][..], &["--remove-home"]] {
+                let undo = layout.undo(&layout.first, more);
+                let says = said(&undo);
+                assert_eq!(undo.status.code(), Some(1), "{changed}: {says}");
+                assert!(!says.contains("belongs to another Hive"), "{says}");
+                for shown in [json!(changed), json!(line)] {
+                    assert!(says.contains(&shown.to_string()), "{shown}: {says}");
+                }
+                let left = fs::read_to_string(&file).expect("the settings");
+                assert_eq!(left, whole, "{says}");
+                assert!(layout.program.exists(), "{says}");
+                assert_eq!(records(&home), 2, "{says}");
+            }
+        }
+        fs::write(&file, set.to_string()).expect("the settings");
+        let undo = layout.undo(&layout.first, &[]);
+        assert_eq!(undo.status.code(), Some(0), "{}", said(&undo));
+        let left: Value =
+            serde_json::from_slice(&fs::read(&file).expect("the settings")).expect("JSON");
+        assert_eq!(left["statusLine"]["command"], "mine --with words");
+        assert!(!layout.program.exists(), "{}", said(&undo));
+    }
+}
+
+/// The only copy of the person's own status line stays while the settings do not hold it, on every way
+/// on which the person takes Hive's entries out by hand: undo says it each time, and also before it
+/// goes with the home. Once the settings hold it again, undo keeps no record.
+#[test]
+fn undo_keeps_the_only_copy_of_the_persons_status_line_until_the_settings_hold_it() {
+    let copies = Copies::new();
+    let mine = "mine --with words";
+    for http in [false, true] {
+        for steps in [&["hooks", "statusLine"][..], &["both"]] {
+            let (layout, set) = over_a_line_of_the_person(&copies, http);
+            let home = layout.test.folder().join("prefix").join("home");
+            let file = layout.first.join("settings.json");
+            let second = layout.second.to_str().expect("a path of the test is text");
+            let undo = |more: &[&str]| {
+                let undo = layout.undo(
+                    &layout.first,
+                    &[&["--config-dir", second][..], more].concat(),
+                );
+                (undo.status.code(), said(&undo))
+            };
+            let mut now = set.clone();
+            let line = set["statusLine"]["command"].as_str().expect("a line");
+            now["statusLine"]["command"] = json!(format!("nice {line}"));
+            fs::write(&file, now.to_string()).expect("the settings");
+            assert_eq!(undo(&[]).0, Some(1));
+            for step in steps {
+                let root = now.as_object_mut().expect("an object");
+                root.retain(|key, _| *step != "both" && key != step);
+                fs::write(&file, now.to_string()).expect("the settings");
+                let (code, says) = undo(&[]);
+                let ended = *step != "hooks";
+                assert_eq!(code, Some(i32::from(!ended)), "{step}: {says}");
+                assert_eq!(layout.program.exists(), !ended, "{step}: {says}");
+                assert!(says.contains(mine) || !ended, "{step}: {says}");
+                assert!(records(&home) >= 1, "{step}: {says}");
+            }
+            // Another undo takes the only copy no more than the first.
+            let (_, says) = undo(&[]);
+            assert!(says.contains(mine), "{says}");
+            assert_eq!(records(&home), 1, "{says}");
+            if http {
+                let (_, says) = undo(&["--remove-home"]);
+                assert!(says.contains(mine), "it is said before it goes: {says}");
+            } else {
+                now["statusLine"] = json!({"type": "command", "command": mine});
+                fs::write(&file, now.to_string()).expect("the settings");
+                let (code, says) = undo(&[]);
+                assert_eq!(code, Some(0), "{says}");
+                assert_eq!(records(&home), 0, "{says}");
+            }
+        }
+    }
+}
+
+/// Where another command of the person's stands in the place of Hive's status line, or none, undo leaves
+/// that as it is, and says the line that stood there before setup and why it is not put back.
+#[test]
+fn undo_says_the_line_before_setup_where_it_does_not_put_it_back() {
+    let copies = Copies::new();
+    for http in [false, true] {
+        for another in [Some("another of mine"), None] {
+            for more in [&[][..], &["--remove-home"]] {
+                let (layout, mut now) = over_a_line_of_the_person(&copies, http);
+                let file = layout.first.join("settings.json");
+                match another {
+                    Some(another) => now["statusLine"]["command"] = json!(another),
+                    None => {
+                        now.as_object_mut().expect("an object").remove("statusLine");
+                    }
+                }
+                fs::write(&file, now.to_string()).expect("the settings");
+                let undo = layout.undo(&layout.first, more);
+                let says = said(&undo);
+                assert_eq!(undo.status.code(), Some(0), "{says}");
+                assert!(says.contains("mine --with words"), "{says}");
+                let left: Value =
+                    serde_json::from_slice(&fs::read(&file).expect("the settings")).expect("JSON");
+                assert_eq!(left["statusLine"]["command"].as_str(), another, "{says}");
+                assert!(!left.to_string().contains("claude-code"), "{left}");
+            }
+        }
+    }
+}
+
+/// A hook of the person's that wraps Hive's program beside Hive's own makes the profile no other
+/// Hive's: undo takes Hive's own out, puts the person's status line back, leaves the wrapper and keeps
+/// the program for it, and ends once the wrapper is gone.
+#[test]
+fn undo_takes_hives_own_beside_a_hook_that_wraps_the_program() {
+    let copies = Copies::new();
+    for http in [false, true] {
+        let (layout, mut now) = over_a_line_of_the_person(&copies, http);
+        let file = layout.first.join("settings.json");
+        let program = layout.program.to_str().expect("a path of the test is text");
+        let wrapper = format!("nice \"{}\" hook claude-code", program.replace('\\', "/"));
+        now["hooks"]["Stop"]
+            .as_array_mut()
+            .expect("a list")
+            .push(json!({"hooks": [{"type": "command", "command": wrapper}]}));
+        fs::write(&file, now.to_string()).expect("the settings");
+        let undo = layout.undo(&layout.first, &[]);
+        let says = said(&undo);
+        assert_eq!(undo.status.code(), Some(1), "{says}");
+        assert!(!says.contains("belongs to another Hive"), "{says}");
+        assert!(says.contains("Stop (line "), "{says}");
+        assert!(layout.program.exists(), "{says}");
+        let left: Value =
+            serde_json::from_slice(&fs::read(&file).expect("the settings")).expect("JSON");
+        let hook =
+            json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": wrapper}]}]}});
+        assert_eq!(left["hooks"], hook["hooks"], "{says}");
+        assert_eq!(left["statusLine"]["command"], "mine --with words");
+        fs::write(&file, json!({"statusLine": left["statusLine"]}).to_string())
+            .expect("the settings");
+        let undo = layout.undo(&layout.first, &[]);
+        assert_eq!(undo.status.code(), Some(0), "{}", said(&undo));
+        assert!(!layout.program.exists(), "{}", said(&undo));
+    }
 }
