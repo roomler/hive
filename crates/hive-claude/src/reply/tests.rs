@@ -1,8 +1,21 @@
+use std::sync::Arc;
+
+use hive_adapter::{Adapter as _, Cx, Input, Known, Tree};
+use hive_core::clock::{SeededEntropy, SimulatedClock};
+use hive_core::event::Source;
+use hive_core::id::{ExternalId, NodeId, RANDOM_BYTES, SessionId};
 use hive_core::name::RuleName;
-use serde_json::value::RawValue;
+use hive_core::spine::EndCause;
+use hive_core::time::Timestamp;
+use hive_rules::contract::{
+    Action, Answered, Ask, Done, Rule, RuleList as _, Runner, SanitizerRules, Subject, Unreachable,
+    Verdict,
+};
+use hive_rules::list::Ordered;
+use serde_json::value::{RawValue, to_raw_value};
 
 use super::*;
-use crate::adapter::declaration;
+use crate::adapter::{ClaudeCode, declaration};
 use crate::hooks::point::HookPoint;
 
 /// The token of a tested version of Claude Code.
@@ -144,7 +157,7 @@ fn each_point_replies_in_the_form_of_its_hook() {
             "result-rewritten",
             Point::ToolResultBack,
             rewritten(
-                r#"{"stdout":"the result, cut","stderr":"","interrupted":false}"#,
+                r#"{"interrupted":false,"stderr":"","stdout":"the result, cut"}"#,
                 &["one"],
             ),
         ),
@@ -364,6 +377,114 @@ fn a_rewrite_of_the_input_of_a_call_that_is_no_object_is_refused() {
         value["hookSpecificOutput"]["updatedToolOutput"],
         Value::from("a text")
     );
+}
+
+/// What Hive knows where the log holds nothing.
+struct Nothing;
+
+impl Known for Nothing {
+    fn session(&self, _: &ExternalId) -> Option<Tree> {
+        None
+    }
+    fn ended(&self, _: SessionId) -> Option<EndCause> {
+        None
+    }
+    fn started(&self, _: SessionId) -> bool {
+        false
+    }
+}
+
+/// A rule that sets the model of a call and leaves the rest of its input as the harness gave it.
+struct SetsTheModel(RuleName);
+
+impl Rule for SetsTheModel {
+    fn name(&self) -> &RuleName {
+        &self.0
+    }
+    fn points(&self) -> &[Point] {
+        &[Point::ToolAboutToRun]
+    }
+    fn runs(&self) -> Runner {
+        Runner::Code
+    }
+    fn reports_only(&self) -> bool {
+        false
+    }
+    fn unreachable(&self) -> Unreachable {
+        Unreachable::Open
+    }
+    fn answered(&self) -> Answered {
+        Answered::Node
+    }
+    fn evaluate(&self, ask: &Ask) -> Option<Verdict> {
+        let Subject::ToolCall { input, .. } = &ask.subject else {
+            return None;
+        };
+        let mut keys: BTreeMap<String, Box<RawValue>> =
+            serde_json::from_str(input.get()).expect("an object");
+        let model = RawValue::from_string(r#""haiku""#.to_owned()).expect("a text");
+        keys.insert("model".to_owned(), model);
+        Some(Verdict::Act(Action::Rewrite {
+            with: to_raw_value(&keys).expect("an object"),
+        }))
+    }
+}
+
+/// What a rule rewrites reaches the harness as the rule gave it, from the bytes of the hook over the
+/// list to the bytes of the reply, also where this build could not read it into a value: half of a
+/// surrogate pair, a number past any double, a number of more digits than a double holds, and a
+/// deep nesting. A rewrite that the list says was applied is never left out.
+#[test]
+fn a_rewrite_reaches_the_harness_byte_for_byte() {
+    let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
+    for value in [
+        r#""whole""#,
+        r#""cut \ud83d""#,
+        "1e400",
+        "123456789012345678901234567890",
+        "1.10",
+        &deep,
+    ] {
+        let hook = format!(
+            r#"{{"hook_event_name":"PreToolUse","session_id":"s","cwd":"/work/shop","tool_name":"Agent","tool_use_id":"toolu_01","tool_input":{{"model":"opus","prompt":{value}}}}}"#
+        );
+        let (clock, entropy) = (SimulatedClock::new(Timestamp::MIN), SeededEntropy::new(7));
+        let node = NodeId::new(Timestamp::MIN, [3; RANDOM_BYTES]);
+        let cx = Cx::new(node, &clock, &entropy, &Nothing);
+        let version = crate::versions::reported(Some(crate::versions::TESTED[0].0));
+        let ask = ClaudeCode::observing()
+            .observe(
+                Input::new(&Source::Hook, hook.as_bytes()).with_stated(version.as_ref()),
+                &cx,
+            )
+            .expect("the adapter reads a hook")
+            .ask
+            .unwrap_or_else(|| panic!("the call asks: {value}"));
+        let rules: Vec<Arc<dyn Rule>> = vec![Arc::new(SetsTheModel(rule()))];
+        let list = Ordered::new(SanitizerRules::of_this_build(), rules).expect("a list");
+        let answer = list.answer(&ask);
+        let done: Vec<_> = answer.matched.iter().map(|matched| matched.done).collect();
+        assert_eq!(done, [Done::Applied], "{value}");
+        let reply = reply(ask.point, &answer, Some(&token()));
+        assert_eq!(
+            String::from_utf8(reply).expect("UTF-8"),
+            format!(
+                r#"{{"hookSpecificOutput":{{"hookEventName":"PreToolUse","updatedInput":{{"model":"haiku","prompt":{value}}}}}}}"#
+            )
+        );
+        // The result of a call is carried in the same way.
+        let result = super::reply(
+            Point::ToolResultBack,
+            &rewritten(value, &[]),
+            Some(&token()),
+        );
+        assert_eq!(
+            String::from_utf8(result).expect("UTF-8"),
+            format!(
+                r#"{{"hookSpecificOutput":{{"hookEventName":"PostToolUse","updatedToolOutput":{value}}}}}"#
+            )
+        );
+    }
 }
 
 /// An answer whose way to go this build cannot give refuses where its point can refuse, and goes

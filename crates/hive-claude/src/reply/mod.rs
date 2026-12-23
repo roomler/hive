@@ -19,7 +19,12 @@
 //! `SubagentStop`). A rule that adds context there makes the agent take one more step.
 //!
 //! `updatedInput` replaces the whole input of the call, so a rewrite that is no JSON object would
-//! leave the call without the input that the rule meant: the call is refused instead. A way to go
+//! leave the call without the input that the rule meant: the call is refused instead.
+//!
+//! A rewrite stands in the reply byte for byte as the rule gave it, and is never read into a value
+//! and written again: a number keeps its digits, and half of a surrogate pair, a number past any
+//! double and a deep nesting, all of which a harness can give and this build does not read, are no
+//! reason to lose the rewrite while the log says that it was applied. A way to go
 //! that a later contract adds has no form here until this module names it, and it is refused where
 //! the point can refuse ([`UNREAD`]), so an answer that this build cannot give never lets pass what
 //! the list may have stopped.
@@ -36,6 +41,8 @@ use std::collections::BTreeMap;
 
 use hive_adapter::{Capability, Tested};
 use hive_rules::contract::{Answer, Can, Go, Point};
+use serde::Serialize;
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 #[cfg(test)]
@@ -99,14 +106,47 @@ pub fn reply(point: Point, answer: &Answer, tested: Option<&Tested>) -> Vec<u8> 
         Go::Refused { reason, .. } if can.refuse => refused(point, name, reason),
         Go::Held { reason, .. } if can.hold => held(point, name, reason),
         // A refusal or a hold that the point cannot take is left out, and the rest is given.
-        Go::Refused { .. } | Go::Held { .. } | Go::On => went_on(point, name, can, answer),
+        Go::Refused { .. } | Go::Held { .. } | Go::On => {
+            return match went_on(point, name, can, answer) {
+                Ok(went) => went.map_or_else(Vec::new, |went| written(&went)),
+                Err(NotAnInput) => refused(point, name, NOT_AN_INPUT)
+                    .map_or_else(Vec::new, |value| written(&value)),
+            };
+        }
         // A way to go that a later contract adds has no form here until this module names it.
         _ => unread(point, name, can),
     };
-    value.map_or_else(Vec::new, |value| {
-        serde_json::to_vec(&value).unwrap_or_default()
-    })
+    value.map_or_else(Vec::new, |value| written(&value))
 }
+
+/// The bytes of a reply. Its keys are texts and its parts are JSON already, so none fails.
+fn written(reply: &impl Serialize) -> Vec<u8> {
+    serde_json::to_vec(reply).unwrap_or_default()
+}
+
+/// The reply of an answer that goes on and adds something.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WentOn<'a> {
+    hook_specific_output: Added<'a>,
+}
+
+/// What an answer that goes on adds, each part under its key in the page. A rewrite is the raw text
+/// of the rule (the module doc).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Added<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    additional_context: Option<String>,
+    hook_event_name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    updated_input: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    updated_tool_output: Option<&'a RawValue>,
+}
+
+/// A rewrite of the input of a call that is no JSON object, at a point that can refuse.
+struct NotAnInput;
 
 /// The reply of an answer whose way to go this build cannot give: the refusal of [`UNREAD`] where
 /// the point can refuse, and otherwise nothing.
@@ -185,30 +225,34 @@ fn held(point: Point, name: &str, reason: &str) -> Option<Value> {
 }
 
 /// The reply of an answer that goes on: its rewrite and its context where the point takes them,
-/// and nothing where it adds neither. A rewrite of the input of a call that is no object is the
-/// refusal of [`NOT_AN_INPUT`] where the point can refuse, and is left out where it cannot.
-fn went_on(point: Point, name: &str, can: Can, answer: &Answer) -> Option<Value> {
-    let mut members = Map::new();
-    if can.rewrite
-        && let Some(rewritten) = &answer.rewritten
-        && let Ok(value) = serde_json::from_str::<Value>(rewritten.get())
-    {
+/// and nothing where it adds neither. A rewrite of the input of a call that is no object is
+/// [`NotAnInput`] where the point can refuse, and is left out where it cannot.
+fn went_on<'a>(
+    point: Point,
+    name: &'a str,
+    can: Can,
+    answer: &'a Answer,
+) -> Result<Option<WentOn<'a>>, NotAnInput> {
+    let mut added = Added {
+        additional_context: (can.add_context && !answer.context.is_empty())
+            .then(|| answer.context.join("\n\n")),
+        hook_event_name: name,
+        updated_input: None,
+        updated_tool_output: None,
+    };
+    if let Some(rewritten) = answer.rewritten.as_deref().filter(|_| can.rewrite) {
         match point {
-            Point::ToolResultBack => {
-                members.insert("updatedToolOutput".to_owned(), value);
-            }
-            _ if value.is_object() => {
-                members.insert("updatedInput".to_owned(), value);
-            }
-            _ if can.refuse => return refused(point, name, NOT_AN_INPUT),
+            Point::ToolResultBack => added.updated_tool_output = Some(rewritten),
+            // A raw value has no blanks around it.
+            _ if rewritten.get().starts_with('{') => added.updated_input = Some(rewritten),
+            _ if can.refuse => return Err(NotAnInput),
             _ => {}
         }
     }
-    if can.add_context && !answer.context.is_empty() {
-        members.insert(
-            "additionalContext".to_owned(),
-            Value::from(answer.context.join("\n\n")),
-        );
-    }
-    (!members.is_empty()).then(|| specific(name, members))
+    let adds = added.additional_context.is_some()
+        || added.updated_input.is_some()
+        || added.updated_tool_output.is_some();
+    Ok(adds.then_some(WentOn {
+        hook_specific_output: added,
+    }))
 }
