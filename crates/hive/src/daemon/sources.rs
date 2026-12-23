@@ -111,7 +111,53 @@ impl Entropy for SystemEntropy {
 /// for the tick that closes the runs whose sessions ended (the module doc of `listen.rs`), for the
 /// tick that looks on the clock for the scheduler (`Hub::schedule_wait`), and for the next scan of
 /// the files of the registry (`defined.rs`). It runs on the timer of the runtime of tokio.
-pub struct Deadline(Pin<Box<tokio::time::Sleep>>);
+pub struct Deadline(Timer);
+
+/// What a deadline waits for.
+enum Timer {
+    /// The timer of the runtime.
+    Real(Pin<Box<tokio::time::Sleep>>),
+    /// The hand of a test.
+    #[cfg(test)]
+    Hand(Hand),
+    /// What a test asks at each look at the deadline.
+    #[cfg(test)]
+    Once(Box<dyn FnMut() -> bool + Send>),
+}
+
+/// The hand of a test on its deadlines: no time ends them, and all of them end once the test says so.
+#[cfg(test)]
+#[derive(Clone, Default, Debug)]
+pub struct Hand(std::sync::Arc<std::sync::Mutex<(bool, Vec<std::task::Waker>)>>);
+
+#[cfg(test)]
+impl Hand {
+    /// A deadline that ends with the hand.
+    pub fn deadline(&self) -> Deadline {
+        Deadline(Timer::Hand(self.clone()))
+    }
+
+    /// Ends every deadline of the hand, those that wait and those that come.
+    pub fn pass(&self) {
+        let wakers = {
+            let mut state = self.0.lock().expect("no test panics under it");
+            state.0 = true;
+            core::mem::take(&mut state.1)
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    /// Whether the hand passed. Until it has, the waker of `cx` is woken when it does.
+    fn passed(&self, cx: &mut Context<'_>) -> bool {
+        let mut state = self.0.lock().expect("no test panics under it");
+        if !state.0 {
+            state.1.push(cx.waker().clone());
+        }
+        state.0
+    }
+}
 
 impl Deadline {
     /// A deadline `wait` from now.
@@ -120,12 +166,19 @@ impl Deadline {
         reason = "the one timer of real time, with which the socket of the daemon bounds what a client may hold"
     )]
     pub fn after(wait: Duration) -> Self {
-        Self(Box::pin(tokio::time::sleep(wait)))
+        Self(Timer::Real(Box::pin(tokio::time::sleep(wait))))
+    }
+
+    /// A deadline of a test that has passed at the first look at which `passed` says so. It wakes
+    /// nobody, so it is for a wait that looks again by itself.
+    #[cfg(test)]
+    pub fn once(passed: impl FnMut() -> bool + Send + 'static) -> Self {
+        Self(Timer::Once(Box::new(passed)))
     }
 
     /// Whether the deadline has passed. Until it has, the waker of `cx` is woken when it does.
     pub fn passed(&mut self, cx: &mut Context<'_>) -> bool {
-        self.0.as_mut().poll(cx).is_ready()
+        Pin::new(self).poll(cx).is_ready()
     }
 }
 
@@ -133,7 +186,19 @@ impl Future for Deadline {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        self.0.as_mut().poll(cx)
+        match &mut self.0 {
+            Timer::Real(sleep) => sleep.as_mut().poll(cx),
+            #[cfg(test)]
+            Timer::Hand(hand) => match hand.passed(cx) {
+                true => Poll::Ready(()),
+                false => Poll::Pending,
+            },
+            #[cfg(test)]
+            Timer::Once(passed) => match passed() {
+                true => Poll::Ready(()),
+                false => Poll::Pending,
+            },
+        }
     }
 }
 
