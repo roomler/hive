@@ -31,7 +31,7 @@ use hive::daemon::launched::part::{
 use hive::daemon::launched::spawn::{AGAIN_MOST, KeeperSpawn};
 use hive::daemon::live::{Growth, Watch};
 use hive::daemon::parts::{Known, Log, Part, With};
-use hive::daemon::served::{Decided, Flight, Handing, PartJob, Write, Writing};
+use hive::daemon::served::{Decided, Flight, Handing, OverStore, PartJob, Write, Writing};
 use hive::daemon::sources::SystemClock;
 use hive_adapter::{
     AdapterLevel, Capability, Cx, HarnessVersion, Known as KnownSessions, Launch, Observed, Tree,
@@ -128,19 +128,6 @@ fn events(reader: &dyn Reader) -> Vec<String> {
         .collect()
 }
 
-/// The writer of the store as a job holds it.
-struct Writes<'a>(&'a mut MemoryStore);
-
-impl Writing for Writes<'_> {
-    fn view(&self, read: &mut dyn FnMut(&dyn Reader)) {
-        read(&self.0.reader());
-    }
-
-    fn writer(&mut self) -> &mut dyn Writer {
-        self.0
-    }
-}
-
 impl Memory {
     fn new() -> Arc<Self> {
         let store = |seed| {
@@ -160,7 +147,8 @@ impl Memory {
     fn run<T>(&self, job: impl FnOnce(&mut dyn Writing) -> T) -> T {
         let mut stores = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         stores.commit();
-        job(&mut Writes(&mut stores.written))
+        let reader = stores.written.reader();
+        job(&mut OverStore::new(&mut stores.written, reader))
     }
 
     /// The kinds of the events that the jobs wrote, in their order.
@@ -3365,16 +3353,6 @@ impl Writer for Refusing {
     }
 }
 
-impl Writing for Refusing {
-    fn view(&self, read: &mut dyn FnMut(&dyn Reader)) {
-        read(&self.0.reader());
-    }
-
-    fn writer(&mut self) -> &mut dyn Writer {
-        self
-    }
-}
-
 /// A command whose record the store did not write is kept no more, so that no start does it.
 #[test]
 fn a_command_whose_record_is_not_written_is_not_kept() {
@@ -3387,7 +3365,12 @@ fn a_command_whose_record_is_not_written_is_not_kept() {
     let mut refusing = Refusing(MemoryStore::new(StoreId::new(
         hive_core::clock::Draw::given(at(), [21; RANDOM_BYTES]),
     )));
-    assert!(prompt.record(&mut refusing).is_err());
+    let reader = refusing.0.reader();
+    assert!(
+        prompt
+            .record(&mut OverStore::new(&mut refusing, reader))
+            .is_err()
+    );
     assert_eq!(
         left_pending(&folder),
         0,
