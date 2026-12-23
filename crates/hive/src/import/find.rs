@@ -794,9 +794,12 @@ mod tests {
             world.tick();
             assert_eq!(world.find(KEY), Finding::NoneListed, "{text}");
         }
-        fs::remove_file(&session).unwrap();
+        // The new file is there before the old one goes: on Linux it could get the inode of the old
+        // one and the time of its birth, and pass for the file whose line named another session.
+        let old = session;
         let session = world.path("p-two", KEY);
         write(&session, &line(KEY, 1));
+        fs::remove_file(old).unwrap();
         others_may_write(&session, true);
         world.tick();
         assert_eq!(world.find(KEY), Finding::Refused);
