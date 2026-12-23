@@ -1415,6 +1415,31 @@ struct Switched {
     clock: Arc<dyn Clock>,
 }
 
+/// Raises an item of the inbox for each budget that the job of a hook wrote as reached, where the
+/// setting of the inbox is on (`hub/spawned.rs`).
+fn over_budget<S: Store>(
+    (switched, spawned): (Option<&Switched>, Option<&Spawned>),
+    tree: &Tree,
+    writer: &mut S,
+    (ingest, node): (Ingest, NodeId),
+    around: &Around<'_>,
+) -> Result<Vec<Appended>, StoreError> {
+    let Some((Switched { sanitizer, .. }, spawned)) = switched.zip(spawned) else {
+        return Ok(Vec::new());
+    };
+    let words = items::Around {
+        node,
+        clock: around.clock,
+        entropy: around.entropy,
+        sanitizer: sanitizer.as_ref(),
+    };
+    let raised = (spawned.items(tree, writer, &words)).map_err(StoreError::new)?;
+    if raised.is_empty() {
+        return Ok(Vec::new());
+    }
+    (ingest.take_given(raised.into(), tree, writer, around)).map_err(not_taken)
+}
+
 /// Adds to the events of an observation the reports of what its requests for a permission would do,
 /// where the setting of the inbox is on (`inbox.rs`, A call that is not shown). With it off, no
 /// words of a call reach the store.
@@ -4287,6 +4312,14 @@ where
                         .take_given_of(Some(named), handed, &viewed.tree, writer, &around)
                         .map_err(not_taken)?
                 };
+                let around = taking.around(places.as_ref(), declarations.as_ref());
+                decided.extend(over_budget(
+                    (inbox.as_ref(), spawned.as_ref()),
+                    &viewed.tree,
+                    writer,
+                    (ingest, node),
+                    &around,
+                )?);
                 // The answer of the daemon did not reach the harness: a permission that it refused
                 // waits for the person, unless the shim refused it too.
                 if corrected {
@@ -4394,6 +4427,13 @@ where
             }
             // What the inbox raises and what falls due, after the events of the input (`inbox.rs`).
             let around = taking.around(places.as_ref(), declarations.as_ref());
+            appended.extend(over_budget(
+                (inbox.as_ref(), spawned.as_ref()),
+                &viewed.tree,
+                writer,
+                (ingest, node),
+                &around,
+            )?);
             appended.extend(inboxed(
                 inbox.as_ref(),
                 &mut viewed,

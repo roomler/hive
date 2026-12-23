@@ -279,7 +279,7 @@ pub fn of_refusal(
 }
 
 /// The budget that refused the work, at its place, where the event of it names one.
-fn stands(refusal: &Refusal) -> Option<Budget> {
+pub(super) fn stands(refusal: &Refusal) -> Option<Budget> {
     let place = match &refusal.reached.as_ref()?.budget {
         BudgetPlace::Run {} => Place::Run(refusal.run?),
         BudgetPlace::Project { project } => Place::Project(*project),

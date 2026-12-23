@@ -433,6 +433,13 @@ impl World {
         store
     }
 
+    /// The runs and the sessions of the log.
+    pub fn tree(&self) -> Tree {
+        let mut tree = Tree::default();
+        rebuild(&mut tree, &self.log(&self.lost).reader()).expect("the store in memory reads");
+        tree
+    }
+
     /// The facts of a spawn of the session 31 at `at`. They are read twice, by the lines of cost and by the
     /// sums that are kept of them, and say the same.
     pub fn facts(&self, at: Timestamp) -> Result<Facts, NoFacts> {

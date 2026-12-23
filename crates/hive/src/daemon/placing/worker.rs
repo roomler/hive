@@ -60,9 +60,9 @@ use hive_core::time::Timestamp;
 use hive_registry::kinds::project::project_of;
 use hive_registry::problem;
 use hive_registry::registry::{Origin, Snapshot};
-use hive_router::budget::{Budget, Place, Work, line};
+use hive_router::budget::{Budget, Holding, Place, Spending, Work, line};
 #[cfg(test)]
-use hive_router::budget::{Spending as _, Spent, Unpriced};
+use hive_router::budget::{Spent, Unpriced};
 use hive_router::contract::{For, Request, Router};
 use hive_router::enforce::accounts::Line;
 use hive_router::enforce::files::{Limited, OfFile, Unread, limited, of_days, of_run, steps};
@@ -78,12 +78,15 @@ use hive_store::projections::tree::Tree;
 
 use super::budgets::Told;
 use super::files::Stands;
+use super::item::Estimated;
 use super::kept::{Asked, Kept};
 use super::line::Lines;
 use super::prices::Prices;
 use super::runs::Runs;
 use super::spent::{Holds, Spends, Weighed};
+use super::step::stands;
 use super::types::Types;
+use crate::enforce::record::Refusal;
 use crate::enforce::worker::{Known, Outcome, outcome};
 use crate::enforce::{Becomes, Spawn, WorkerType};
 
@@ -577,6 +580,23 @@ impl Facts {
         prices.by(model, self.model.as_ref())
     }
 
+    /// What of the budget that refused the worker is an estimate, by the budgets of `holding` as they
+    /// stood, or `None` where the budget is not reached or all that it spent is known.
+    pub fn estimated(&self, refusal: &Refusal, holding: &Holding) -> Option<Estimated> {
+        let budget = stands(refusal)?;
+        let standing = holding.standing.iter().find(|one| one.budget == budget)?;
+        let money = standing.spent.estimate;
+        let weighed = Weighed {
+            spends: &self.spends,
+            holds: &Holds::default(),
+        };
+        let unpriced = weighed.unpriced(budget.place, standing.day).into_iter();
+        (money > Money::ZERO).then(|| Estimated {
+            money,
+            models: unpriced.filter_map(|one| one.model).collect(),
+        })
+    }
+
     /// How many definitions of types do not read, where a budget holds the work.
     pub fn unread_types(&self) -> usize {
         self.types.unread()
@@ -706,7 +726,6 @@ mod tests {
     use hive_core::cost::Money;
     use hive_core::event::budget::BudgetPlace;
     use hive_core::placement::Tier;
-    use hive_router::budget::Spending;
 
     use super::super::world::{
         World, account_id, agent_id, at, declares, id_of, model, project_id, project_of_tree,
@@ -1593,6 +1612,16 @@ mod tests {
                     (refusal.bound.spent, refusal.bound.unpriced.get()),
                     (Money::ZERO, 1)
                 );
+                // The item of the inbox reads what of it is an estimate, and for which models.
+                let facts = world.facts(at(10)).expect("the facts of a test");
+                let estimated = facts.estimated(refusal, &got.holding);
+                let estimated = estimated.unwrap_or_else(|| panic!("{case}: no estimate"));
+                assert!(
+                    estimated.money >= refusal.bound.cap,
+                    "{case}: {estimated:?}"
+                );
+                let models = estimated.models.iter().map(DialSetting::as_str);
+                assert_eq!(models.collect::<Vec<_>>(), [named], "{case}: {RULES}");
             }
             // The price that the person gives the model takes the place of the estimate.
             world.new = vec![(12, agent, at(6), "claude-opus-99", 2_000_000)];

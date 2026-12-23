@@ -77,6 +77,7 @@ use hive_core::placement::DialSetting;
 use hive_core::time::Timestamp;
 use hive_rules::contract::{Ask, Rule, SaidBy, StartsOn};
 
+use super::item::Estimated;
 use super::spent::Holds;
 use super::worker::Facts;
 use crate::enforce::worker::{Outcome, Record};
@@ -305,6 +306,19 @@ impl Desk {
         };
         let by = given.and_then(|model| Some((model.clone(), facts.price_by(model)?)));
         (by, facts.unread_types())
+    }
+
+    /// Of the open ask: what of the reached budget that refused the spawn is an estimate, where any of it is.
+    pub fn estimated(&self) -> Option<Estimated> {
+        let state = self.state();
+        let Open {
+            facts, answered, ..
+        } = state.open.as_ref()?;
+        let (_, outcome) = answered.as_ref()?;
+        match &outcome.record {
+            Some(Record::Refused(refusal)) => facts.estimated(refusal, &outcome.holding),
+            _ => None,
+        }
     }
 
     /// Closes the open ask with what became of the call. It gives what the router answered, or `None`
