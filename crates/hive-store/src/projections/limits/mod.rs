@@ -16,23 +16,26 @@
 //!    tree takes it;
 //! 2. else the account of the session's placement: the last placement that Hive decided for the
 //!    session at the level `enforce` and that names an account (`placement.decided`), by time and
-//!    then by id, as for a session that Hive launched, whose reports name no account;
+//!    then by id, as for a session that Hive launched, whose reports name no account. A decision is
+//!    for the session where its agent is the one that the start of the session names, as the tree
+//!    takes it; one for another agent, such as a worker that the session hosts, or in a session
+//!    whose start has not come, gives the session no account;
 //! 3. else the account of the profile whose key the reading names (`StatusRead::profile`), by the
 //!    map from the key of a profile to its account that the reader gives ([`Known`]): the daemon
 //!    derives it from the person's accounts file (B11, B14). The map is applied when the projection
 //!    is read, as the list of accounts is, so a reading taken before the file named its profile
 //!    reads as that account's once the file does.
 //!
-//! The readings of a session that has none of the three wait, and a report or a placement that
-//! comes later moves them to the account it gives. A session waits for nothing else: a reading
+//! The readings of a session that has none of the three wait, and a report, a placement or a start
+//! that comes later moves them to the account it gives. A session waits for nothing else: a reading
 //! after its end reads the account as well as one before it. A harness learns the
 //! limits from the answers that its session got, so a session that waits may report an old share
 //! at a new time; until its window resets a share only grows, so of the readings of statuses of
 //! one window of an account with one reset time, each is read with the largest share of those at
 //! or before its point (`Limits::grown`).
 //!
-//! A group of runs that folds takes the reports, the placements and the readings of the statuses of
-//! its sessions ([`Parted`]), and the windows of the accounts stay, as the world does
+//! A group of runs that folds takes the starts, the reports, the placements and the readings of the
+//! statuses of its sessions ([`Parted`]), and the windows of the accounts stay, as the world does
 //! (`docs/concepts/storage.md`, retention): a reading of a status stays filed under the account of
 //! its session, and one of a session that waits for an account waits with the world, under the
 //! profile that it names. One that names no profile is read by no map, and leaves with its
@@ -86,7 +89,7 @@ use hive_core::account::{Account, Limit, LimitReading, LimitWindow, Share};
 use hive_core::event::placement::Level;
 use hive_core::event::session::ReportOn;
 use hive_core::event::{Data, ReadEvent};
-use hive_core::id::{ProfileKey, SessionId};
+use hive_core::id::{AgentId, ProfileKey, SessionId};
 use hive_core::placement::AccountRef;
 use hive_core::time::{Duration, Timestamp};
 use uuid::Uuid;
@@ -102,6 +105,8 @@ use crate::projections::cost::{Kept, Point};
 pub const KINDS: &[&str] = &[
     "account.limit_observed",
     "session.status_read",
+    "session.started",
+    "session.met",
     "session.reported",
     "placement.decided",
 ];
@@ -211,6 +216,11 @@ struct StatusLimits {
     profile: Option<ProfileKey>,
 }
 
+/// Where a start of a session stands among its starts, the first of which stands: a start before a
+/// meeting (`session.met`), whatever their times, and of two of one sort the earlier, as the tree
+/// takes them.
+type Start = (bool, Point);
+
 /// The projection of limits.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Limits {
@@ -228,9 +238,13 @@ pub struct Limits {
     reports: BTreeMap<SessionId, BTreeMap<Precedence, AccountRef>>,
     /// The session and the place of each report that states an account, by its id.
     report_homes: BTreeMap<Uuid, (SessionId, Precedence)>,
-    /// The account that each placement decided at the level `enforce` names, by the session and
-    /// the point of the decision.
-    placements: BTreeMap<SessionId, BTreeMap<Point, AccountRef>>,
+    /// The agent that each start of a session names, by which a decision is the session's own.
+    starts: BTreeMap<SessionId, BTreeMap<Start, AgentId>>,
+    /// The session and the place of each start, by its id.
+    start_homes: BTreeMap<Uuid, (SessionId, Start)>,
+    /// The account that each placement decided at the level `enforce` names, with the agent that it
+    /// is for, by the session and the point of the decision.
+    placements: BTreeMap<SessionId, BTreeMap<Point, (AgentId, AccountRef)>>,
     /// The session and the point of each such placement, by its id.
     placement_homes: BTreeMap<Uuid, (SessionId, Point)>,
     /// The readings of the statuses of sessions that folded while they waited for an account, by
@@ -468,16 +482,20 @@ impl Limits {
     }
 
     /// The account of a session as the events give it: that of the first report on its start that
-    /// states one, else that of the last placement decided for it at the level `enforce` that
-    /// names one (the module doc). The profile is the reader's, and is not looked at here.
+    /// states one, else that of the last placement decided for its own agent at the level `enforce`
+    /// that names one (the module doc). The profile is the reader's, and is not looked at here.
     fn account_of(&self, session: SessionId) -> Option<&AccountRef> {
         self.reports
             .get(&session)
             .and_then(|reports| reports.values().next())
             .or_else(|| {
+                let own = self.starts.get(&session)?.values().next()?;
                 self.placements
-                    .get(&session)
-                    .and_then(|placements| placements.values().next_back())
+                    .get(&session)?
+                    .values()
+                    .rev()
+                    .find(|(agent, _)| agent == own)
+                    .map(|(_, account)| account)
             })
     }
 
@@ -687,6 +705,18 @@ impl Limits {
                 self.refile(session);
             }
         }
+        if let Some((session, start)) = self.start_homes.remove(&id) {
+            let before = self.account_of(session).cloned();
+            if let Some(starts) = self.starts.get_mut(&session) {
+                starts.remove(&start);
+                if starts.is_empty() {
+                    self.starts.remove(&session);
+                }
+            }
+            if self.account_of(session) != before.as_ref() {
+                self.refile(session);
+            }
+        }
         if let Some((session, place)) = self.report_homes.remove(&id) {
             let before = self.account_of(session).cloned();
             if let Some(reports) = self.reports.get_mut(&session) {
@@ -755,8 +785,8 @@ impl Limits {
         }
     }
 
-    /// Forgets the sessions of a group that folded: the reports and the placements that give
-    /// their account, and their readings of a status, with where each one is. The windows of the
+    /// Forgets the sessions of a group that folded: the starts, the reports and the placements that
+    /// give their account, and their readings of a status, with where each one is. The windows of the
     /// accounts are the world and stay: a reading of a session with an account stays filed under
     /// it, and the readings of a session that waits for an account wait with the world, for the
     /// map of profiles to name them.
@@ -765,6 +795,9 @@ impl Limits {
             let account = self.account_of(*session).cloned();
             for place in self.reports.remove(session).unwrap_or_default().into_keys() {
                 self.report_homes.remove(&place.3);
+            }
+            for start in self.starts.remove(session).unwrap_or_default().into_keys() {
+                self.start_homes.remove(&start.1.1);
             }
             for point in self
                 .placements
@@ -793,7 +826,7 @@ impl Limits {
     }
 
     /// How much the projection holds of the sessions that stand: the sessions, and their readings
-    /// of a status, reports and placements by their id. The windows are the world, and are not
+    /// of a status, starts, reports and placements by their id. The windows are the world, and are not
     /// counted here.
     pub fn kept(&self) -> Kept {
         let sessions: BTreeSet<&SessionId> = self
@@ -801,10 +834,14 @@ impl Limits {
             .keys()
             .chain(self.reports.keys())
             .chain(self.placements.keys())
+            .chain(self.starts.keys())
             .collect();
         Kept {
             sessions: sessions.len(),
-            events: self.status_homes.len() + self.report_homes.len() + self.placement_homes.len(),
+            events: self.status_homes.len()
+                + self.start_homes.len()
+                + self.report_homes.len()
+                + self.placement_homes.len(),
             reports: 0,
         }
     }
@@ -833,6 +870,7 @@ impl Limits {
         self.statuses.contains_key(&session)
             || self.reports.contains_key(&session)
             || self.placements.contains_key(&session)
+            || self.starts.contains_key(&session)
     }
 }
 
@@ -1076,7 +1114,7 @@ impl Projection for Limits {
     }
 
     fn version(&self) -> u32 {
-        4
+        5
     }
 
     fn reads(&self) -> Reads {
@@ -1124,6 +1162,18 @@ impl Projection for Limits {
                 self.status_homes.insert(id, (session, point));
                 self.file_status(session, point);
             }
+            Data::SessionStarted(_) | Data::SessionMet(_) => {
+                let (Some(agent), Some(session)) = (event.agent, event.session) else {
+                    return;
+                };
+                let before = self.account_of(session).cloned();
+                let start = (matches!(event.data, Data::SessionMet(_)), point);
+                self.starts.entry(session).or_default().insert(start, agent);
+                self.start_homes.insert(id, (session, start));
+                if self.account_of(session) != before.as_ref() {
+                    self.refile(session);
+                }
+            }
             Data::SessionReported(report) => {
                 let (
                     Some(session),
@@ -1147,16 +1197,19 @@ impl Projection for Limits {
                 }
             }
             Data::PlacementDecided(decided) => {
-                let (Some(session), Level::Enforce, Some(account)) =
-                    (event.session, decided.level, &decided.placement.account)
-                else {
+                let (Some(agent), Some(session), Level::Enforce, Some(account)) = (
+                    event.agent,
+                    event.session,
+                    decided.level,
+                    &decided.placement.account,
+                ) else {
                     return;
                 };
                 let before = self.account_of(session).cloned();
                 self.placements
                     .entry(session)
                     .or_default()
-                    .insert(point, account.clone());
+                    .insert(point, (agent, account.clone()));
                 self.placement_homes.insert(id, (session, point));
                 if self.account_of(session) != before.as_ref() {
                     self.refile(session);
@@ -1189,6 +1242,8 @@ impl Projection for Limits {
         self.status_homes.clear();
         self.reports.clear();
         self.report_homes.clear();
+        self.starts.clear();
+        self.start_homes.clear();
         self.placements.clear();
         self.placement_homes.clear();
         self.waiting.clear();
@@ -1789,15 +1844,72 @@ pub(crate) mod tests {
         EventId::new(at(0), random(6, number))
     }
 
-    /// A session of the tests of statuses, by its number.
+    /// The id that the harness gives a session of the tests, by the number of the session: from
+    /// the number 100 on, and none below it, where Hive named the session.
+    fn harness_id(number: u8) -> Option<ExternalId> {
+        (number >= 100)
+            .then(|| ExternalId::from_reported(&format!("session-{number}")).expect("an id"))
+    }
+
+    /// A session of the tests of statuses, by its number: the one derived from the id that its
+    /// harness gives it, or a made one ([`harness_id`]).
     fn session(number: u8) -> SessionId {
-        SessionId::new(at(0), random(5, number))
+        let harness = "claude-code".parse().expect("a name");
+        harness_id(number).map_or_else(
+            || SessionId::new(at(0), random(5, number)),
+            |id| SessionId::derived(&harness, None, &id),
+        )
+    }
+
+    /// The agent of each session of the tests, for the number 1, or another agent.
+    fn agent(number: u8) -> AgentId {
+        AgentId::new(at(0), random(3, number))
     }
 
     impl Log {
-        /// An event of a session at a time, from a source, with a made id or the id given.
+        /// An event of a session and of its own agent, as [`Log::of_agent`].
         fn of_session(
             &mut self,
+            millis: u64,
+            number: u8,
+            source: Source,
+            id: Option<EventId>,
+            data: Data,
+        ) -> Uuid {
+            self.of_agent(agent(1), millis, number, source, id, data)
+        }
+
+        /// The start of a session by its agent, or by the agent given.
+        fn started(&mut self, millis: u64, number: u8, agent: AgentId) -> Uuid {
+            let data = hive_core::event::session::Started {
+                harness: "claude-code".parse().expect("a name"),
+                workspace: hive_core::id::WorkspaceId::new(at(0), random(8, 1)),
+                harness_id: harness_id(number),
+            };
+            let id = harness_id(number).map(|harness_id| {
+                EventId::derived(&hive_core::event::EventKey {
+                    session: session(number),
+                    kind: hive_core::event::KindName::of::<hive_core::event::session::Started>(),
+                    harness_id,
+                })
+            });
+            self.of_agent(agent, millis, number, Source::Hive, id, data.into())
+        }
+
+        /// A meeting of a session that its harness named, which says no start.
+        fn met(&mut self, millis: u64, number: u8, agent: AgentId) -> Uuid {
+            let data = hive_core::event::session::Met {
+                harness: "claude-code".parse().expect("a name"),
+                harness_id: harness_id(number).expect("a session that its harness named"),
+            };
+            self.of_agent(agent, millis, number, Source::Hive, None, data.into())
+        }
+
+        /// An event of a session and an agent at a time, from a source, with a made id or the id
+        /// given.
+        fn of_agent(
+            &mut self,
+            agent: AgentId,
             millis: u64,
             number: u8,
             source: Source,
@@ -1812,7 +1924,7 @@ pub(crate) mod tests {
                 node: NodeId::new(when, random(4, 1)),
                 source,
                 run: Some(hive_core::id::RunId::new(at(0), random(2, 1))),
-                agent: Some(hive_core::id::AgentId::new(at(0), random(3, 1))),
+                agent: Some(agent),
                 session: Some(session(number)),
                 turn: None,
                 actor: None,
@@ -1914,13 +2026,15 @@ pub(crate) mod tests {
             level: Level,
             account: Option<AccountRef>,
         ) -> Uuid {
-            self.placed_as(None, millis, number, level, account)
+            self.placed_as(None, agent(1), millis, number, level, account)
         }
 
-        /// A placement, as [`Log::placed`], under the id `id` where it is given.
+        /// A placement, as [`Log::placed`], for the agent `agent` and under the id `id` where it is
+        /// given.
         fn placed_as(
             &mut self,
             id: Option<EventId>,
+            agent: AgentId,
             millis: u64,
             number: u8,
             level: Level,
@@ -1949,7 +2063,8 @@ pub(crate) mod tests {
                     workspace: None,
                 },
             };
-            self.of_session(
+            self.of_agent(
+                agent,
                 millis,
                 number,
                 Source::Hive,
@@ -1987,6 +2102,7 @@ pub(crate) mod tests {
             &[(&five, 200_000, Some(5 * HOUR))],
             Some(profile(2)),
         );
+        log.started(0, 2, agent(1));
         log.placed(0, 2, Level::Enforce, Some(b.clone()));
         log.status_of(
             2 * MINUTE,
@@ -1994,6 +2110,7 @@ pub(crate) mod tests {
             &[(&five, 300_000, Some(5 * HOUR))],
             Some(profile(2)),
         );
+        log.started(0, 3, agent(1));
         log.placed(0, 3, Level::Enforce, Some(b.clone()));
         log.report(0, 3, Source::Hook, Some(a.clone()));
         log.status_of(
@@ -2053,6 +2170,7 @@ pub(crate) mod tests {
         let (a, b) = (by_print('a'), by_print('b'));
         let mut log = Log::default();
         log.status(0, 1, &[(&five, 100_000, Some(5 * HOUR))]);
+        log.started(0, 1, agent(1));
         log.placed(0, 1, Level::Shadow, Some(a.clone()));
         log.placed(0, 1, Level::Advise, Some(a.clone()));
         log.placed(MINUTE, 1, Level::Enforce, None);
@@ -2065,6 +2183,66 @@ pub(crate) mod tests {
             "the last placement at enforce that names an account"
         );
         check_order_of_arrival(store, Limits::default, Limits::clone, &log.texts);
+    }
+
+    /// A decision for another agent than the one that the start of the session names, as for a
+    /// worker that the session hosts, gives the session no account, whenever it comes: alone, after
+    /// the session's own, and in a session with no start. The start that stands says the agent: a
+    /// start before a meeting, and of two starts the earlier; and where an event takes the start
+    /// back, the readings move again.
+    #[test]
+    fn a_decision_for_a_hosted_worker_gives_its_host_no_account() {
+        let five = LimitWindow::FiveHour {};
+        let (own, of_worker) = (by_print('a'), by_print('b'));
+        let worker = agent(2);
+        let mut log = Log::default();
+        let read = [(&five, 100_000, Some(5 * HOUR))];
+        // Session 1 has a decision for its worker alone, and session 2 one of its own before it.
+        for number in [1, 2] {
+            log.started(0, number, agent(1));
+            log.status(MINUTE, number, &read);
+        }
+        log.placed(0, 2, Level::Enforce, Some(own.clone()));
+        // Session 3 has no start. Session 104 was met under the agent 2 before its start came.
+        log.status(MINUTE, 3, &read);
+        log.placed(0, 3, Level::Enforce, Some(own.clone()));
+        log.met(0, 104, worker);
+        log.started(HOUR, 104, agent(1));
+        log.status(MINUTE, 104, &read);
+        // Of the two starts of session 5 the earlier names the agent 1.
+        log.started(MINUTE, 5, worker);
+        log.started(0, 5, agent(1));
+        log.status(MINUTE, 5, &read);
+        let sessions = [1, 2, 3, 104, 5];
+        for number in sessions {
+            let of_worker = Some(of_worker.clone());
+            log.placed_as(None, worker, 2 * MINUTE, number, Level::Enforce, of_worker);
+        }
+        let limits = log.limits();
+        assert_eq!(
+            limits.accounts(&[]),
+            core::slice::from_ref(&own),
+            "no reading is of the account of a worker: Limits::account_of in crates/hive-store/src/projections/limits/mod.rs"
+        );
+        for number in sessions {
+            let account = (number == 2).then_some(&own);
+            assert_eq!(
+                limits.account_of(session(number)),
+                account,
+                "session {number}"
+            );
+        }
+        check_order_of_arrival(store, Limits::default, Limits::clone, &log.texts);
+
+        // The start of a session is taken back, and its readings wait again.
+        let mut log = Log::default();
+        let start = log.started(0, 1, agent(1));
+        log.placed(0, 1, Level::Enforce, Some(own.clone()));
+        log.status(MINUTE, 1, &read);
+        let mut limits = log.limits();
+        assert_eq!(limits.accounts(&[]), [own]);
+        limits.take_back(start);
+        assert!(limits.accounts(&[]).is_empty(), "the reading waits");
     }
 
     /// A reading of a session that nothing gives an account waits; it reads as the account of its
@@ -2091,6 +2269,7 @@ pub(crate) mod tests {
             core::slice::from_ref(&c),
             "the map names the profile: the same projection reads it as that account"
         );
+        log.started(0, 1, agent(1));
         let placed = log.placed(MINUTE, 1, Level::Enforce, Some(b.clone()));
         let mut limits = log.limits();
         assert_eq!(limits.accounts_known(known), core::slice::from_ref(&b));
@@ -2098,7 +2277,14 @@ pub(crate) mod tests {
         // The placement again, at another level: the reading reads as the profile's again.
         let mut again = Log::default();
         let id = EventId::try_from(placed.to_string()).expect("the id of an event");
-        again.placed_as(Some(id), MINUTE, 1, Level::Shadow, Some(b.clone()));
+        again.placed_as(
+            Some(id),
+            agent(1),
+            MINUTE,
+            1,
+            Level::Shadow,
+            Some(b.clone()),
+        );
         let mut store = store();
         store
             .append(again.texts.clone())
@@ -2257,6 +2443,7 @@ pub(crate) mod tests {
         log.report(0, 1, Source::Hook, Some(a.clone()));
         log.status(MINUTE, 1, &[(&five, 300_000, Some(5 * HOUR))]);
         log.status(20 * MINUTE, 1, &[(&five, 200_000, Some(5 * HOUR))]);
+        log.started(0, 2, agent(1));
         log.placed(0, 2, Level::Enforce, Some(b.clone()));
         log.status(3 * MINUTE, 2, &[(&five, 400_000, Some(5 * HOUR))]);
         log.status_of(4 * MINUTE, 3, &[(&five, 500_000, None)], Some(profile(1)));
@@ -2585,6 +2772,7 @@ pub(crate) mod tests {
         let (a, b, c) = (by_print('a'), by_print('b'), by_print('c'));
         let mut log = Log::default();
         log.reading(0, "status_line", limit(&a, &named, 500_000, Some(3 * HOUR)));
+        log.started(0, 1, agent(1));
         log.placed(0, 1, Level::Enforce, Some(a.clone()));
         log.status(HOUR, 1, &[(&named, 550_000, Some(4 * HOUR))]);
         log.reading(2 * HOUR, "status_line", limit(&a, &named, 600_000, None));
