@@ -357,6 +357,18 @@ mod tests {
         Undone::NotSent(why(&Asked::NoDaemon))
     }
 
+    /// A port of the loopback address at which nothing listens, for as long as the socket is held: it
+    /// is bound and never listens, so the system refuses a connection to it, and gives the port to no
+    /// other test, as it may give the port of a listener that was dropped.
+    fn quiet() -> (tokio::net::TcpSocket, u16) {
+        let socket = tokio::net::TcpSocket::new_v4().expect("a socket");
+        socket
+            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .expect("a port");
+        let port = socket.local_addr().expect("an address").port();
+        (socket, port)
+    }
+
     /// Writes an `api.json` of invented keys that names `port`.
     fn names(home: &Path, port: u16) {
         let file = ApiFile {
@@ -656,15 +668,15 @@ mod tests {
                 matches!(answer, Err(Undone::NotKnown(_))),
                 "{method}: {answer:?}"
             );
-            // The next call finds nothing that listens, and none of it goes out.
+            // The next call finds nothing that listens, and none of it goes out. It is sent to a port
+            // of its own, as that of the daemon that ended may be another test's by now.
+            let (_held, port) = quiet();
+            names(home.folder(), port);
             assert_eq!(asker.call(&an_ask(method)), Err(no_daemon()));
         }
         // A daemon that holds the lock of the home and does not listen may read the call later.
         let home = Home::new("tui-api-starts").expect("a home");
-        let port = {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
-            listener.local_addr().expect("an address").port()
-        };
+        let (_held, port) = quiet();
         names(home.folder(), port);
         let lock = HomeLock::take(home.folder()).expect("the lock of the home");
         let mut asker = Asker::new(home.folder());
@@ -764,10 +776,7 @@ mod tests {
     #[test]
     fn only_a_connection_that_is_not_made_says_that_no_daemon_runs() {
         let home = Home::new("tui-api-none").expect("a home");
-        let port = {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
-            listener.local_addr().expect("an address").port()
-        };
+        let (_held, port) = quiet();
         names(home.folder(), port);
         let mut asker = Asker::new(home.folder());
         asker.wait = Duration::from_millis(300);
