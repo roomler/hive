@@ -56,9 +56,11 @@
 //! - **The encrypted file's.** The age file of the vault leaves one plain block when a value is
 //!   added, and one at every read.
 //!
-//! Two later changes close them: the launcher of B32 builds the environment block itself and
-//! wipes it after the spawn, and B29 measures an allocator of the binary that zeroes each block
-//! given back against the budget of a hook, and takes it where the budget holds.
+//! The start of a session that Hive launches makes neither of the first two: the keeper of the
+//! session builds the block of its environment itself and overwrites it after the start. On
+//! Windows the system makes a copy of its own on the way there, which nothing overwrites. A later
+//! change measures an allocator of the binary that zeroes each block given back against the budget
+//! of a hook, and takes it where the budget holds.
 
 use std::process::Command;
 
