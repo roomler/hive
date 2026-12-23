@@ -3,17 +3,20 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use hive_core::id::{NodeId, RANDOM_BYTES};
+use hive_core::id::{ExternalId, NodeId, RANDOM_BYTES};
 use hive_core::name::RuleName;
+use hive_core::placement::DialSetting;
 use hive_core::strategy::{self as generate, config};
 use hive_core::time::Timestamp;
 use proptest::prelude::*;
 use proptest::sample::{Index, select, subsequence};
+use serde_json::value::RawValue;
 
+use super::defined::{Act, Defined, Definition, When};
 use super::{Ordered, Origin, Unreachables, unreached_reason};
 use crate::contract::{
-    Action, Answer, Answered, Ask, Can, Go, ListError, Point, Rule, RuleList, Runner,
-    SanitizerRules, Subject, Through, Unreachable, Verdict,
+    Action, Answer, Answered, Ask, Can, Go, ListError, Point, Rule, RuleList, Runner, SaidBy,
+    SanitizerRules, StartsOn, Subject, Through, Unreachable, Verdict,
 };
 
 crate::rules_suite!(Ordered);
@@ -89,6 +92,107 @@ fn ask_at(point: Point, can: Can) -> Ask {
     );
     ask.can = can;
     ask
+}
+
+/// Rewrites a call that spawns a worker into one that names no model, and says what the worker starts
+/// on then where `says` does.
+struct TakesTheModel {
+    name: RuleName,
+    says: Option<StartsOn>,
+}
+
+impl Rule for TakesTheModel {
+    fn name(&self) -> &RuleName {
+        &self.name
+    }
+    fn points(&self) -> &[Point] {
+        &[Point::ToolAboutToRun]
+    }
+    fn runs(&self) -> Runner {
+        Runner::Code
+    }
+    fn reports_only(&self) -> bool {
+        false
+    }
+    fn unreachable(&self) -> Unreachable {
+        Unreachable::Open
+    }
+    fn answered(&self) -> Answered {
+        Answered::Home
+    }
+    fn evaluate(&self, _: &Ask) -> Option<Verdict> {
+        let with = RawValue::from_string("{}".to_owned())
+            .unwrap_or_else(|error| panic!("an object is JSON: {error}"));
+        Some(Verdict::Act(Action::Rewrite { with }))
+    }
+    fn starts_on(&self, _: &Ask) -> Option<StartsOn> {
+        self.says.clone()
+    }
+}
+
+/// A rule of the file on a model reads what the rule before it left: the worker whose model that one
+/// took out of the call, since the definition names it, is refused all the same.
+#[test]
+fn a_rule_of_the_file_reads_the_model_that_a_rewrite_left() {
+    let on = |model: &str| StartsOn::Model {
+        model: DialSetting::from_reported(model).unwrap_or_else(|error| panic!("{error:?}")),
+        by: SaidBy::Definition,
+    };
+    let denies = |model: &str| {
+        let definition = Definition {
+            name: named("no-such-model"),
+            at: vec![Point::ToolAboutToRun],
+            when: When {
+                input: vec![model.to_owned()],
+                ..When::default()
+            },
+            act: Act::Deny {
+                reason: "not here".to_owned(),
+            },
+            unreachable: Unreachable::Open,
+            reports: false,
+        };
+        Defined::new(definition).unwrap_or_else(|error| panic!("a rule of the test: {error:?}"))
+    };
+    let input = RawValue::from_string(r#"{"model":"model-a"}"#.to_owned())
+        .unwrap_or_else(|error| panic!("the input is JSON: {error}"));
+    // By the call the worker starts on the model-a, and by the rewrite on the model-b or as before.
+    for (says, denied, refused) in [
+        (Some(on("model-b")), "model-b", true),
+        (Some(on("model-b")), "model-a", false),
+        (None, "model-a", true),
+        (Some(StartsOn::NotKnown), "model-a", false),
+    ] {
+        for can_rewrite in [true, false] {
+            let list = Ordered::of(
+                sanitizer(Vec::new()),
+                vec![Arc::new(TakesTheModel {
+                    name: named("takes"),
+                    says: says.clone(),
+                })],
+                vec![Arc::new(denies(denied))],
+            )
+            .unwrap_or_else(|error| panic!("the list is made: {error}"));
+            let mut ask = ask_at(
+                Point::ToolAboutToRun,
+                Can::new(true, true, can_rewrite, true),
+            );
+            ask.subject = Subject::ToolCall {
+                tool: ExternalId::from_reported("Agent").unwrap_or_else(|_| panic!("a tool")),
+                class: None,
+                input: input.clone(),
+            };
+            ask.starts_on = Some(on("model-a"));
+            let is_refused = matches!(list.answer(&ask).go, Go::Refused { .. });
+            // Where nothing may be rewritten the worker starts as the call asked for it.
+            let wanted = if can_rewrite {
+                refused
+            } else {
+                denied == "model-a"
+            };
+            assert_eq!(is_refused, wanted, "{says:?}, {denied}, {can_rewrite}");
+        }
+    }
 }
 
 #[test]

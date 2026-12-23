@@ -21,6 +21,14 @@
 //!   input as the harness wrote it, with the escapes of a JSON string, so that a text with a quote
 //!   in it is found where the harness wrote one.
 //!
+//! **The model of a worker.** A call that spawns a worker need not name the model that the worker
+//! starts on, since the definition of its type or the agent that spawns it may give one. Where the
+//! ask says it ([`Ask::starts_on`]), a text of `input` is looked for in the name of that model too.
+//! So a rule that refuses a model refuses the worker whose definition names it, and it reads what a
+//! rule before it left. A rule that allows is the one that does not match by it: this can refuse and
+//! hold more than the call alone, and it never allows more. Where nobody knows the model no text is
+//! found in it.
+//!
 //! # The action
 //!
 //! `allow`, `deny` with a reason, `hold` with a reason, `add_context` with a text, or a template
@@ -32,7 +40,7 @@ use hive_core::name::{HarnessName, RuleName, TemplateName};
 use hive_core::time::Duration;
 
 use crate::contract::{
-    Action, Answered, Ask, Point, Rule, Runner, Subject, Typed, Unreachable, Verdict,
+    Action, Answered, Ask, Point, Rule, Runner, StartsOn, Subject, Typed, Unreachable, Verdict,
 };
 
 /// What a definition says of its rule, as the daemon reads it from the file.
@@ -195,10 +203,19 @@ impl Defined {
             | Subject::ToolResult { output: raw, .. }
             | Subject::Spawn { input: raw, .. } => {
                 let raw = raw.get();
-                self.escaped.iter().any(|needle| raw.contains(needle))
+                self.escaped.iter().any(|needle| raw.contains(needle)) || self.names_the_model(ask)
             }
             Subject::Lifecycle => false,
         }
+    }
+
+    /// Whether a text of the input stands in the name of the model that a worker starts on (the
+    /// module doc). A rule that allows never matches by that.
+    fn names_the_model(&self, ask: &Ask) -> bool {
+        let model = ask.starts_on.as_ref().and_then(StartsOn::model);
+        let texts = &self.definition.when.input;
+        self.definition.act != Act::Allow
+            && model.is_some_and(|model| texts.iter().any(|text| model.as_str().contains(text)))
     }
 }
 
@@ -289,8 +306,9 @@ pub fn fits(pattern: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contract::Through;
+    use crate::contract::{SaidBy, Through};
     use hive_core::id::{ExternalId, NodeId, RANDOM_BYTES};
+    use hive_core::placement::DialSetting;
     use hive_core::time::Timestamp;
     use proptest::prelude::*;
     use serde_json::value::{RawValue, to_raw_value};
@@ -533,6 +551,65 @@ mod tests {
             typed: Typed::Person,
         };
         assert!(found.holds(&ask(Point::PromptSubmitted, None, prompt)));
+    }
+
+    /// The ask of a call that spawns a worker and names no model, where the worker starts on `on`.
+    fn spawns(on: Option<StartsOn>) -> Ask {
+        let input = serde_json::json!({ "prompt": "x", "subagent_type": "reviewer" });
+        let mut ask = ask(Point::ToolAboutToRun, None, call("Agent", None, &input));
+        ask.starts_on = on;
+        ask
+    }
+
+    fn defined_on(model: &str) -> StartsOn {
+        StartsOn::Model {
+            model: DialSetting::from_reported(model).unwrap_or_else(|error| panic!("{error:?}")),
+            by: SaidBy::Definition,
+        }
+    }
+
+    #[test]
+    fn a_text_is_looked_for_in_the_model_that_a_worker_starts_on_and_never_to_allow_it() {
+        let when = |tool: &str| When {
+            tool: vec![tool.to_owned()],
+            input: vec!["model-b".to_owned(), "model-c-2".to_owned()],
+            ..When::default()
+        };
+        let reason = || "not here".to_owned();
+        let acts = [
+            deny(),
+            Act::Hold { reason: reason() },
+            Act::AddContext { text: reason() },
+        ];
+        for act in acts {
+            let refuses = rule(when("Agent"), act.clone());
+            for (on, holds) in [
+                (Some(defined_on("a-model-b-7")), true),
+                (Some(defined_on("model-c-2")), true),
+                (Some(defined_on("model-c")), false),
+                (Some(StartsOn::NotKnown), false),
+                (None, false),
+            ] {
+                assert_eq!(refuses.holds(&spawns(on.clone())), holds, "{act:?}: {on:?}");
+            }
+            // Every other part of the condition holds as before.
+            let other = rule(when("Bash"), act.clone());
+            assert!(
+                !other.holds(&spawns(Some(defined_on("model-b")))),
+                "{act:?}"
+            );
+        }
+        // The call that names the model is allowed as before, and the definition alone allows nothing.
+        let allows = rule(when("Agent"), Act::Allow);
+        assert!(!allows.holds(&spawns(Some(defined_on("model-b")))));
+        let input = serde_json::json!({ "model": "model-b" });
+        let mut named = ask(Point::ToolAboutToRun, None, call("Agent", None, &input));
+        assert!(allows.holds(&named));
+        named.starts_on = Some(StartsOn::NotKnown);
+        assert!(allows.holds(&named));
+        // A rule with no text says nothing of a model.
+        let any = rule(When::default(), deny());
+        assert!(any.holds(&spawns(None)));
     }
 
     #[test]

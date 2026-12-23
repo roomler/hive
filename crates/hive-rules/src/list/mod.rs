@@ -192,7 +192,9 @@ fn apply(
             item: Some(item.clone()),
         })),
         Action::Rewrite { with } if can.rewrite => {
+            let starts_on = rule.starts_on(ask);
             ask.subject = ask.subject.rewritten(with).ok_or(())?;
+            ask.starts_on = starts_on.or(ask.starts_on.take());
             answer.rewritten = Some(with.clone());
             Ok(None)
         }
