@@ -32,7 +32,9 @@ use serde_json::value::RawValue;
 
 use super::testing::{Cutting, FULL, Hubbed, NOT_COMMITTED, PORT, hub_with};
 use super::{Answer, Request, Served};
-use crate::cli::hook::{ANSWER_WAIT, HARNESS_VERSION};
+use crate::cli::hook::{
+    ANSWER_WAIT, Around, Delivered, HARNESS_VERSION, WAITED_ANSWER_WAIT, deliver,
+};
 use crate::daemon::ruled::{Launches, Since};
 use crate::daemon::spool::Note;
 use crate::daemon::stamp::{STAMP, Stamp};
@@ -41,6 +43,7 @@ use crate::rules::fallback::CLOSED_WAIT;
 use crate::rules::ids::RuleEntropy;
 use crate::rules::making::{Definitions, NoProfiles};
 use crate::rules::order::Settings;
+use crate::rules::table::{self, Table};
 
 /// The bound of an ask in the tests: long enough for a cold thread of the asker on a loaded
 /// machine. No rule of the tests hangs.
@@ -513,7 +516,7 @@ enum Does {
     Waits(Mutex<std::sync::mpsc::Receiver<()>>),
 }
 
-/// A rule at the points where a call is about to run and where its result came back.
+/// A rule at the points of a call, and at the ends of a turn and of a sub-agent.
 struct Toy {
     name: RuleName,
     unreachable: Unreachable,
@@ -525,7 +528,12 @@ impl Rule for Toy {
         &self.name
     }
     fn points(&self) -> &[Point] {
-        &[Point::ToolAboutToRun, Point::ToolResultBack]
+        &[
+            Point::ToolAboutToRun,
+            Point::ToolResultBack,
+            Point::AgentSaysDone,
+            Point::WorkerStopped,
+        ]
     }
     fn runs(&self) -> Runner {
         Runner::Code
@@ -776,6 +784,139 @@ fn a_point_where_the_harness_takes_no_refusal_is_due_as_an_open_one() {
         let answer = hub.posted_ago_of("claude-code", &states, (1, ago, MOST), input);
         assert_eq!(answer.status, status, "{ago:?}: {answer:?}");
     }
+}
+
+/// What a daemon whose list gives no answer says at a point that a rule closes, and what the shim
+/// says there with no daemon, by one table: a call is refused each time, and the end of a turn or
+/// of a sub-agent once. The end that comes after a refused one is let go, and the log and the daemon
+/// say so.
+#[test]
+fn the_daemon_and_the_shim_refuse_an_end_that_no_rule_answered_once() {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let call = r#","tool_name":"Bash","tool_input":{},"tool_use_id":"toolu_1""#;
+    let worker = r#","agent_id":"a1","agent_type":"Explore""#;
+    for (name, more, before, refuses) in [
+        ("PreToolUse", call, false, true),
+        ("PreToolUse", call, true, true),
+        ("Stop", "", false, true),
+        ("Stop", "", true, false),
+        ("SubagentStop", worker, false, true),
+        ("SubagentStop", worker, true, false),
+    ] {
+        let case = format!("{name}, refused before: {before}");
+        let input = format!(
+            r#"{{"hook_event_name":"{name}","session_id":"asked","cwd":"/work/shop","prompt_id":"p1"{more},"stop_hook_active":{before}}}"#
+        );
+        let home = Home::new("asked-end").expect("a home of the test");
+        let rules = first_and(&home, Unreachable::Closed, Does::Panics);
+        let table = Table::of(&rules.asker().in_force(), &Definitions::default());
+        table::publish(home.folder(), &table).expect("the table is written");
+        let mut hub = hub(Arc::new(ClaudeCode::observing()), Some(rules));
+        hub.hub.launched_by(Launched::with("asked", tested));
+        let (diagnostics, said) = crate::daemon::diagnostics::Diagnostics::new();
+        hub.hub.diagnostics = diagnostics;
+        let (token, first) = (hub.token.clone(), stamp(1).text());
+        let headers = [(STAMP, first.as_str()), (HARNESS_VERSION, tested)];
+        let answer = hub.ask(
+            "POST",
+            "/hooks/claude-code",
+            &token,
+            &headers,
+            input.as_bytes(),
+        );
+        assert_eq!(answer.status, 200, "{case}: {answer:?}");
+        let done = if refuses {
+            Done::Unreached
+        } else {
+            Done::Unable
+        };
+        assert_eq!(hub.decided(), [("first".to_owned(), done)], "{case}");
+        let said = said.taken();
+        assert_eq!(
+            said.contains("the end is let go"),
+            !refuses,
+            "{case}: {said}"
+        );
+
+        let mut by_the_shim = Vec::new();
+        let around = Around {
+            stamp: Some(stamp(2)),
+            stated: HarnessVersion::from_reported(tested).ok(),
+            ..Around::here("claude-code", &[])
+        };
+        let delivered = deliver(
+            "claude-code",
+            home.folder(),
+            &mut input.as_bytes(),
+            &mut by_the_shim,
+            &around,
+        );
+        assert!(matches!(delivered, Delivered::Spooled(_)), "{delivered:?}");
+
+        // An input that comes too late for the list is left to its shim, and counted as what the
+        // shim does.
+        let rules = first_and(&home, Unreachable::Closed, Does::Nothing);
+        let mut late = self::hub(Arc::new(ClaudeCode::observing()), Some(rules));
+        late.hub.launched_by(Launched::with("asked", tested));
+        let count = late.hub.count_in(home.folder());
+        let states = [(HARNESS_VERSION, tested)];
+        let of = (3, WAITED_ANSWER_WAIT, MOST);
+        let left = late.posted_ago_of("claude-code", &states, of, input.as_bytes());
+        assert_eq!(left.status, 503, "{case}: {left:?}");
+        late.hub.write_late().expect("a home").run();
+        assert!(!count.waits());
+        let days = crate::daemon::ruled::late::read(home.folder()).expect("the count reads");
+        let asks: Vec<_> = days.values().flat_map(|points| points.values()).collect();
+        let [asks] = asks[..] else {
+            panic!("{case}: one point: {days:?}");
+        };
+        let counted = if refuses { (0, 1) } else { (1, 0) };
+        assert_eq!((asks.passed, asks.refused), counted, "{case}");
+        assert_eq!(
+            String::from_utf8_lossy(&answer.body),
+            String::from_utf8_lossy(&by_the_shim),
+            "{case}"
+        );
+        assert_eq!(!by_the_shim.is_empty(), refuses, "{case}");
+    }
+}
+
+/// A session whose rule hangs ends its turn at the second try: the daemon says of the first end that
+/// it was refused, and within the same minute that the second is let go, and says neither again.
+#[test]
+fn the_second_of_two_ends_is_said_to_be_let_go_though_the_first_was_said_to_be_refused() {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let home = Home::new("asked-two-ends").expect("a home of the test");
+    let rules = first_and(&home, Unreachable::Closed, Does::Panics);
+    let mut hub = hub(Arc::new(ClaudeCode::observing()), Some(rules));
+    hub.hub.launched_by(Launched::with("asked", tested));
+    let count = hub.hub.count_in(home.folder());
+    let (diagnostics, said) = crate::daemon::diagnostics::Diagnostics::new();
+    hub.hub.diagnostics = diagnostics;
+    let token = hub.token.clone();
+    let ends = [(1, false), (2, true), (3, false), (4, true)];
+    let lines = ends.map(|(n, before)| {
+        let input = format!(
+            r#"{{"hook_event_name":"Stop","session_id":"asked","cwd":"/work/shop","prompt_id":"p{n}","stop_hook_active":{before}}}"#
+        );
+        let stamp = stamp(n).text();
+        let headers = [(STAMP, stamp.as_str()), (HARNESS_VERSION, tested)];
+        let answer = hub.ask("POST", "/hooks/claude-code", &token, &headers, input.as_bytes());
+        assert_eq!((answer.status, answer.body.is_empty()), (200, before));
+        let said = said.taken();
+        let refused = said.contains("which fails closed, refused the point");
+        (refused, said.contains("since an end was refused before"))
+    });
+    let nothing = (false, false);
+    assert_eq!(lines, [(true, false), (false, true), nothing, nothing]);
+    assert!(count.waits());
+    hub.hub.write_late().expect("a home").run();
+    let days = crate::daemon::ruled::late::read(home.folder()).expect("the count reads");
+    let asks: Vec<_> = days.values().flat_map(|points| points.values()).collect();
+    assert!(
+        matches!(asks[..], [asks] if (asks.passed, asks.refused) == (2, 2)),
+        "{days:?}"
+    );
 }
 
 /// A rule closes its own point alone, where it fails closed and the harness takes a refusal.
