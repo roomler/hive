@@ -2,10 +2,15 @@
 // (`./say.ts`), from the API, loaded again at the pace of the shell as the live stream of events marks
 // the run stale.
 //
-// The tree of the run names the agent, its session and its end. Which tools run is not in it: the calls and
-// their ends are read from the log (`./calls.ts`), after what was read before. The log is a list from its
-// start. So a session whose turn is done when the view opens is read from now on, since no call of it runs,
-// and one that works is read from its start once.
+// The tree of the run names the agent, its session and its end, and is known as soon as it is there. Which
+// tools run is not in it: the calls and their ends are read from the log (`./calls.ts`), after what was read
+// before. The log is a list from its start. So a session whose turn is done when the view opens is read from
+// now on, since no call of it runs, and one that works is read from its start once. That may take a while,
+// and until then the page knows whose conversation it is and not which tools run.
+//
+// The log is asked for the session alone, or for a worker for the run alone, and the page picks the calls of
+// the agent itself: the daemon finds the events of a session or of a run by themselves, and for a list that is
+// narrowed by an agent or a kind as well it reads the whole log.
 //
 // The live stream of the page is started here as a tab starts it, for every project: a conversation is of
 // one session, whatever projects are chosen. A page that is hidden gives that stream back at once
@@ -25,7 +30,7 @@ import { Pacer } from "../../shell/live/pacer.ts";
 import { RETRY_MS } from "../../shell/live/store.ts";
 import { nextMinute } from "../../shell/words.ts";
 import type { Whose } from "../place.ts";
-import { type Call, CALL_KINDS, Calls } from "./calls.ts";
+import { type Call, Calls } from "./calls.ts";
 
 /** The events of one page of the log. */
 const EVENTS_MOST = 1_000;
@@ -38,7 +43,8 @@ export interface Known {
   agent: AgentView | null;
   /** The in-session worker whose conversation it is, or `null`. */
   worker: AgentView | null;
-  running: Call[];
+  /** The calls that run, or `null` until the log was read. */
+  running: Call[] | null;
   /** The `at` of the tree, and the reading of the clock of the page when it came. */
   at: string;
   taken: number;
@@ -88,22 +94,25 @@ export function followSession(shell: Shell, whose: Whose): Session {
     if (session === undefined) throw new Error("the tree of the run does not hold the session");
     const named = (id: string): AgentView | null => tree.item.agents.find((view) => view.agent.id === id) ?? null;
     const worker = whose.agent === null ? null : named(whose.agent);
-    if (after === undefined) after = works(session, worker) ? null : tree.cursor;
-    if (works(session, worker)) {
+    const knownWith = (running: Call[] | null): Known => ({ tree: tree.item, session, agent: named(session.session.agent), worker, running, at: tree.at, taken });
+    const idle = !works(session, worker);
+    if (after === undefined) after = idle ? tree.cursor : null;
+    known.value = knownWith(idle ? calls.running() : (known.value?.running ?? null));
+    tick();
+    shell.live.start(tree.cursor, null);
+    if (!idle) {
       // The calls of a worker stand under the session that its harness names, which may be one of its own.
-      const of = whose.agent === null ? { session: whose.session, agent: session.session.agent } : { run, agent: whose.agent };
-      const query = { ...of, kind: [...CALL_KINDS], limit: EVENTS_MOST };
+      const query = { ...(whose.agent === null ? { session: whose.session } : { run }), limit: EVENTS_MOST };
+      const agent = whose.agent ?? session.session.agent;
       for (;;) {
         const page: EventPage = await shell.api.get("events.list", { query: { ...query, ...(after === null ? {} : { after }) } }, signal);
-        calls.take(page.items);
+        calls.take(page.items, agent);
         after = page.next ?? page.cursor;
         if (page.next == null) break;
       }
+      known.value = knownWith(calls.running());
     }
-    known.value = { tree: tree.item, session, agent: named(session.session.agent), worker, running: calls.running(), at: tree.at, taken };
     behind.value = false;
-    tick();
-    shell.live.start(tree.cursor, null);
   }
 
   /** Moves the time shown, at each whole minute of the daemon's time. */

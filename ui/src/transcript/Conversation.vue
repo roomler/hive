@@ -1,7 +1,8 @@
 <!-- One conversation: whose it is, its items, and what Hive says of them. The items are the harness's own
 file, read as it grows (`./read/follow.ts`), and are drawn as text alone (`./list/`). What Hive says stands
 above and below them, outside every box of a text. The line at the top stays in sight, with the way back
-that the view gives it.
+that the view gives it, the run, the agent and where the session stands. In a narrow window it is two lines
+high and leaves out the project, and the agent where it is that of the session: the lines under it name both.
 
 What is not shown is said where it is missing: the records of the harness's own that are passed over, the
 lines before the first, a line that the harness is still writing, a file that was cut or replaced, and that
@@ -19,7 +20,7 @@ import { followed } from "./door.ts";
 import List from "./list/List.vue";
 import { many } from "./model/row.ts";
 import { followSession } from "./now/follow.ts";
-import { nowOf } from "./now/say.ts";
+import { nowOf, stateOf } from "./now/say.ts";
 import { namesOf, type Whose } from "./place.ts";
 import { Conversation, type Dropped, PAGE_MS, type StreamState } from "./read/follow.ts";
 import { transcriptFrames } from "./read/frames.ts";
@@ -62,16 +63,25 @@ const zone = computed(() => zoneOr(shell.installation.value.zone));
 const known = session.known;
 const today = computed(() => (session.now.value === null ? "" : dayOf(session.now.value, zone.value)));
 
-/** Whose conversation it is: the agent, its session and its run. */
+/** Whose conversation it is: the run as the Cockpit names it, the agent, its session, where it stands now, and
+ * the model that it was started with, where Hive knows it. */
 const about = computed(() => {
   if (known.value === null) return null;
   const { tree, session: view, agent, worker } = known.value;
   const name = agent?.agent.name ?? "an agent";
+  const state = stateOf(view, worker);
+  const at = state?.at == null ? null : Date.parse(state.at);
+  const started = worker === null ? view.session.started_at : (worker.started_at ?? null);
   return {
-    title: visible(worker?.agent.name ?? name),
-    of: worker !== null ? `in-session worker of ${visible(name)}` : `session ${view.session.generation} of the agent`,
+    project: visible(tree.run.project_path),
     run: visible(tree.run.run.name),
-    started: timeOfDay(Date.parse(view.session.started_at), zone.value),
+    agent: visible(worker?.agent.name ?? name),
+    worker: worker !== null,
+    what: worker !== null ? "in-session worker" : `session ${view.session.generation}`,
+    of: visible(name),
+    started: started === null ? null : timeOfDay(Date.parse(started), zone.value),
+    model: worker === null && view.session.placement?.model != null ? visible(view.session.placement.model) : null,
+    state: state === null ? null : { words: state.words, at: at === null ? "" : `${state.over ? "at" : "since"} ${timeOfDay(at, zone.value)}` },
   };
 });
 /** The conversation of the session that a worker runs in. */
@@ -157,12 +167,15 @@ const start = computed(() => {
 <template>
   <div ref="top" class="top">
     <slot />
-    <h2 v-if="about !== null"><bdi>{{ about.title }}</bdi></h2>
+    <template v-if="about !== null">
+      <h2><span class="project"><bdi>{{ about.project }}</bdi> / </span><bdi>{{ about.run }}</bdi>{{ " " }}<bdi :class="['agent', { worker: about.worker }]">{{ about.agent }}</bdi></h2>
+      <span v-if="about.state !== null" class="state">{{ about.state.words }} {{ about.state.at }}</span>
+    </template>
     <a v-if="host !== null" class="host" :href="views?.address('transcript', host)" @click="openHost">Its session</a>
   </div>
   <header class="about">
     <p v-if="about !== null" class="of">
-      <span>{{ about.of }}</span> <span>run <bdi>{{ about.run }}</bdi></span> <span>started {{ about.started }}</span>
+      <span>{{ about.what }} of <bdi>{{ about.of }}</bdi></span> <span>run <bdi>{{ about.project }}/{{ about.run }}</bdi></span> <span v-if="about.started !== null">started {{ about.started }}<template v-if="about.model !== null">{{ " " }}with <bdi>{{ about.model }}</bdi></template></span>
     </p>
     <p v-if="talk.loaded.value && !empty" class="said-of">
       The words stand as the harness wrote them, as text alone.
@@ -203,11 +216,15 @@ const start = computed(() => {
 <style>
 /* The list keeps the place of the person itself, and the browser does not move the page beside it. */
 :root:has(.conversation) { overflow-anchor: none; scroll-padding: 4em 0 5em; }
-.conversation { max-width: 72rem; }
+.conversation { --top: 2.25em; max-width: 72rem; }
 /* One line that stays in sight: the way back, and whose words these are. */
-.conversation .top { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 1em; height: 2.25em; background: var(--surface); border-bottom: 1px solid var(--line); white-space: nowrap; }
-.conversation h2 { font-size: 1.05em; margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.conversation .top a { flex: none; }
+.conversation .top { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 0 1em; height: var(--top); background: var(--surface); border-bottom: 1px solid var(--line); white-space: nowrap; }
+.conversation h2 { display: flex; gap: 0 0.3em; min-width: 0; font-size: 1.05em; margin: 0; }
+.conversation h2 > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.conversation h2 .project, .conversation h2 .agent { font-weight: 400; }
+.conversation h2 .agent { margin-left: 0.5em; }
+.conversation .top a, .conversation .top .state { flex: none; }
+.conversation .top .state { color: var(--muted); font-variant-numeric: tabular-nums; }
 .conversation .top .host { margin-left: auto; }
 .conversation p { margin: 0.25em 0; }
 .conversation .of { display: flex; flex-wrap: wrap; gap: 0 1.5em; }
@@ -217,7 +234,7 @@ const start = computed(() => {
 /* A row: Hive's words, then each text in a box. The room between two rows is inside them, so that their
    heights add up. */
 .conversation .row { padding-bottom: 1em; min-width: 0; }
-.conversation .by { position: sticky; top: 2.25em; z-index: 1; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 1em; padding: 0.25em 0; background: var(--surface); }
+.conversation .by { position: sticky; top: var(--top); z-index: 1; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 1em; padding: 0.25em 0; background: var(--surface); }
 .conversation .by p { margin: 0; }
 .conversation .by time { color: var(--muted); font-variant-numeric: tabular-nums; }
 .conversation .who { font-weight: 600; }
@@ -244,6 +261,16 @@ const start = computed(() => {
 .conversation .person .text { border-left-color: var(--focus); border-left-width: 6px; background: var(--raised); }
 .conversation .caller .text { border-left-style: double; border-left-width: 6px; }
 .conversation .name { font-weight: 600; }
+
+@media (max-width: 40rem) {
+  :root:has(.conversation) { scroll-padding-top: 6em; }
+  .conversation { --top: 3.75em; }
+  .conversation .top { flex-wrap: wrap; align-content: center; }
+  .conversation .top::after { content: ""; order: 1; flex-basis: 100%; }
+  .conversation h2, .conversation .top .state { order: 2; }
+  .conversation h2 { flex: 1 1 0; }
+  .conversation h2 .project, .conversation h2 .agent:not(.worker) { display: none; }
+}
 
 /* The foot stays in sight, over the last lines. */
 .conversation .foot { position: sticky; bottom: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 1.5em; padding: 0.25em 0; background: var(--surface); border-top: 1px solid var(--line); }

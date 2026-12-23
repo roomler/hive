@@ -338,7 +338,7 @@ test("what a tool was given stands as names and values, wide and narrow, and a l
     })()`);
     await tab.click(".conversation .top .host");
     await tab.waitAddress(`/ui/${PLACE}`);
-    await tab.waitFor(() => document.querySelector(".conversation h2")?.textContent === "coordinator", null);
+    await tab.waitFor(() => document.querySelector(".conversation h2 .agent")?.textContent === "coordinator", null);
     await atEnd(tab, await lastOf(running));
     /** The names of the calls in sight, and what is wrong with how they are drawn. */
     const drawn = (): Promise<{ calls: string[]; wrong: string[] }> =>
@@ -509,13 +509,13 @@ test("a worker shows its own conversation, a reload keeps the address, and the w
   await within(60, async (running, tab) => {
     await open(running, tab, `${PLACE}/${WORKER}`);
     await atEnd(tab, await lastOf(running, WORKER));
-    await tab.waitFor(() => document.querySelector(".conversation .top h2")?.textContent === "developer", null);
+    await tab.waitFor(() => document.querySelector(".conversation h2 .agent")?.textContent === "developer", null);
     await tab.reload();
     await atEnd(tab, await lastOf(running, WORKER));
     assert.equal(await tab.address(), `/ui/${PLACE}/${WORKER}`);
     await tab.click(".conversation .top .host");
     await tab.waitAddress(`/ui/${PLACE}`);
-    await tab.waitFor(() => document.querySelector(".conversation h2")?.textContent === "coordinator", null);
+    await tab.waitFor(() => document.querySelector(".conversation h2 .agent")?.textContent === "coordinator", null);
     await atEnd(tab, await lastOf(running));
     await tab.reload();
     await tab.wait(".conversation .top .back");
@@ -525,6 +525,50 @@ test("a worker shows its own conversation, a reload keeps the address, and the w
     assert.deepEqual(await tab.texts(".conversation .back"), ["To the start of Hive"]);
     await tab.goto("/ui/transcript/nobody");
     await tab.waitFor(() => (document.querySelector(".conversation .problem")?.textContent ?? "").startsWith("The address names no conversation."), null);
+  });
+});
+
+test("the head says the run, the agent and where the session stands, and stays in sight, wide and narrow", async () => {
+  await within(60, async (running, tab) => {
+    for (const [place, agent] of [[PLACE, "coordinator"], [`${PLACE}/${WORKER}`, "developer"]] as const) {
+      await tab.size(1280, 800);
+      await open(running, tab, place);
+      await tab.wait(".conversation .top .state");
+      await tab.wait(".conversation [data-item]");
+      assert.match((await tab.texts(".conversation .about .of"))[0]!, /run shop-backend\/export\b.* started \d\d:\d\d/);
+      for (const width of [1280, 320]) {
+        await tab.size(width, 800);
+        await scrollBy(tab, -900);
+        const { shown, wrong } = await tab.run<{ shown: string; wrong: string[] }>(`(() => {
+          const top = document.querySelector(".conversation .top");
+          const box = top.getBoundingClientRect();
+          const parts = [...top.querySelectorAll("a, h2 > *, .state")].filter((one) => one.checkVisibility()).map((one) => ({ text: one.textContent.trim(), own: one.getBoundingClientRect() }));
+          const wrong = box.top === 0 ? [] : ["the head is out of sight"];
+          for (const [n, { text, own }] of parts.entries()) {
+            if (own.width < 20 || own.left < box.left - 1 || own.right > box.right + 1 || own.top < box.top - 1 || own.bottom > box.bottom + 1) wrong.push(\`\${text} is not in the head\`);
+            for (const other of parts.slice(n + 1)) if (own.left < other.own.right - 1 && other.own.left < own.right - 1 && own.top < other.own.bottom - 1 && other.own.top < own.bottom - 1) wrong.push(\`\${text} lies over \${other.text}\`);
+          }
+          for (const by of document.querySelectorAll(".conversation .by")) {
+            const own = by.getBoundingClientRect();
+            // It leaves with the last text of its row, over the room that the row keeps below it.
+            const ends = by.parentElement.getBoundingClientRect().bottom - Number.parseFloat(getComputedStyle(by.parentElement).paddingBottom);
+            if (own.top < box.bottom - 1 && ends > box.bottom + own.height + 1) wrong.push("the head covers who said an item");
+          }
+          return { shown: parts.map((one) => one.text).join(" "), wrong };
+        })()`);
+        assert.deepEqual(wrong, [], `${agent}, ${width} pixels`);
+        const short = agent === "coordinator" ? "export" : "export developer";
+        assert.ok(shown.includes(width === 1280 ? `shop-backend / export ${agent}` : ` ${short} `) && / (since|at) \d\d:\d\d/.test(shown), shown);
+        assert.equal(shown.includes("shop-backend"), width === 1280);
+        // The head leaves out names in a narrow window, and the line under it holds each of them.
+        const under = await tab.run<string>('document.querySelector(".conversation .about .of").innerText');
+        assert.ok(under.replaceAll(/\s+/g, " ").startsWith(`${agent === "coordinator" ? "session 1" : "in-session worker"} of coordinator run shop-backend/export`), under);
+        for (const scheme of ["light", "dark"] as const) {
+          await tab.scheme(scheme);
+          assert.deepEqual(await tab.contrast(), [], `${width} pixels in the ${scheme} scheme`);
+        }
+      }
+    }
   });
 });
 
