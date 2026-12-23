@@ -57,6 +57,18 @@
 //! In memory, each form is wiped once it is tagged and each HMAC once it is bound, and the key, the
 //! anchors, the tags and the bitmap are wiped when the matcher is dropped.
 //!
+//! # Where it goes
+//!
+//! A process of Hive that holds no vault, as the keeper of a launched session does, is handed the
+//! matcher by the daemon ([`Matcher::handed`]): the bytes of the key, the prints, and an HMAC of
+//! the prints under the key, over the channel that the process reads its specification from. They go
+//! into no argument, no environment and no file, since whoever reads them can test a guess of a whole
+//! value. The bytes are wiped when they are dropped, and [`Matcher::from_handed`] makes a matcher of
+//! them that finds what the first one finds, and none of any other bytes, one of them changed or
+//! prints taken out among them. A process that is given no matcher so has nothing to search a text
+//! with, and holds the text. The copy is one of its moment: a value that is stored or changed later
+//! is found once the matcher is handed again.
+//!
 //! # Without its key
 //!
 //! Where the key is missing, the prints cannot be read, and no matcher is made: the vault never
@@ -109,9 +121,9 @@
 //! a chunk of a stream, the characters of that group beyond the edge are not in the span, and one
 //! of them can hold up to 4 bits of the value: no widening can take them in. A caller that matches
 //! a stream carries over from each chunk a tail of at least the longest form of any handle and the
-//! widening, and matches the tail and the next chunk as one text, so that a value cut by the edge
-//! is found whole and nothing beside its span holds a bit of it. The stream sanitizer of B29 is
-//! built that way.
+//! widening ([`Matcher::longest`]), and matches the tail and the next chunk as one text, so that a
+//! value cut by the edge is found whole and nothing beside its span holds a bit of it. The stream
+//! sanitizer of B29 is built that way.
 //!
 //! It never gives a single hit or the form that hit: the hits of one occurrence can show how a
 //! value repeats, which its prints do not. In base64 at the start of a stream, `UUUUUUUUUUUU` gives
@@ -196,7 +208,7 @@ mod watch {
 use std::collections::BTreeSet;
 
 use hive_core::handle::Handle;
-use zeroize::Zeroize as _;
+use zeroize::{Zeroize as _, Zeroizing};
 
 pub use forms::Form;
 pub use keyed::MatchKey;
@@ -282,6 +294,24 @@ pub struct Matcher {
     /// One bit for each value of the low 16 bits of an anchor.
     bitmap: Box<[u64; BITMAP_WORDS]>,
     handles: usize,
+    longest: usize,
+}
+
+/// A matcher as bytes, for the one process of Hive that it is handed to: the key, the HMAC of the
+/// prints under it ([`MatchKey`]), and the prints as `known.json` holds them. Its `Debug` shows nothing of it, and a drop wipes it.
+pub struct Handed(Zeroizing<Vec<u8>>);
+
+impl Handed {
+    /// The bytes, for the channel of that process and for nothing else.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl core::fmt::Debug for Handed {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Handed(..)")
+    }
 }
 
 impl Matcher {
@@ -306,13 +336,53 @@ impl Matcher {
             .map(|print| &print.handle)
             .collect::<BTreeSet<_>>()
             .len();
+        let longest = prints.iter().map(reach).max().unwrap_or(0);
         Self {
             key,
             prints,
             anchors,
             bitmap,
             handles,
+            longest,
         }
+    }
+
+    /// The matcher as bytes that a process of Hive makes it of again, and nothing else is given
+    /// ([`crate::matcher`], where it goes).
+    pub fn handed(&self) -> Handed {
+        let prints = Zeroizing::new(Known::text_of(Some(self.key.id()), &self.prints));
+        // Written into bytes that stand already, so that no growth leaves a copy of the key behind.
+        let mut bytes = Zeroizing::new(vec![0; 64 + prints.len()]);
+        let (key, rest) = bytes.split_at_mut(32);
+        key.copy_from_slice(self.key.bytes());
+        let (seal, rest) = rest.split_at_mut(32);
+        seal.copy_from_slice(&self.key.seal(&prints));
+        rest.copy_from_slice(&prints);
+        Handed(bytes)
+    }
+
+    /// The matcher of the bytes that [`Matcher::handed`] gave, whole and as they were, or `None`
+    /// for any others. Whoever is given `None` guards nothing, and has to hold what it would have
+    /// searched: an empty matcher in its place would say of every text that it holds no value. The
+    /// bytes given are the caller's to wipe.
+    pub fn from_handed(bytes: &[u8]) -> Option<Self> {
+        let (key, rest) = bytes.split_first_chunk::<32>()?;
+        let (seal, prints) = rest.split_first_chunk::<32>()?;
+        let key = MatchKey::from_bytes(*key);
+        if key.seal(prints) != *seal {
+            return None;
+        }
+        Some(Self::of(key, Known::from_text(prints)?))
+    }
+
+    /// The most bytes that a form of a guarded value takes in a text, with the characters that its
+    /// span reaches beside it, and 0 for a matcher that guards none.
+    ///
+    /// It counts the bytes of the form and not those of a text that writes it with escapes, in which
+    /// a value takes more, six for each of its own in a string of JSON. Whoever searches such a text,
+    /// or keeps a tail of a stream of it, counts these bytes once the escapes are taken out.
+    pub fn longest(&self) -> usize {
+        self.longest
     }
 
     /// Where `text` holds a known value in any form: for each handle, one span for each run of its
@@ -482,6 +552,15 @@ impl core::fmt::Debug for Matcher {
             .field("handles", &self.handles)
             .field("prints", &self.prints.len())
             .finish_non_exhaustive()
+    }
+}
+
+/// The bytes of a text that the span of one hit of `print` takes where nothing cuts it.
+fn reach(print: &Print) -> usize {
+    match print.form {
+        // The length is what a file said.
+        Form::Base64 { .. } => print.len.saturating_add(2 * REACH),
+        Form::Plain | Form::Url { .. } | Form::Hex { .. } => print.len,
     }
 }
 

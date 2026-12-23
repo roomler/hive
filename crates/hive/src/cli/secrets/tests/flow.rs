@@ -246,7 +246,7 @@ impl Test {
             (_, Stores::NamedNone) => Err(BackendError::NoStore(
                 "vault.toml of the home names no store of the system".to_owned(),
             )),
-            (By::Person | By::Helper, stores) => Ok(Box::new(TestStore(
+            (By::Person | By::Helper | By::Matcher, stores) => Ok(Box::new(TestStore(
                 Store(std::sync::Arc::clone(&self.joined.memory)),
                 stores,
             ))),

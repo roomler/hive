@@ -10,7 +10,8 @@
 //! |---|---|
 //! | `hive secrets`, for a person at a terminal | the person's own, which may ask the person |
 //! | `hive secrets helper`, in a process that a harness started | the person's own, which never asks |
-//! | the daemon ([`serve`]), and `hive secrets list` | none: they read the book and the grants, and no value |
+//! | the daemon, for the matcher of the sanitizer | the person's own, which never asks |
+//! | the commands of the daemon ([`serve`]), and `hive secrets list` | none: they read the book and the grants, and no value |
 //!
 //! No function here prints or logs a value, and no error holds one: [`said`] puts an error of the
 //! vault into words, from what the error holds, which is never a byte of a value.
@@ -48,7 +49,8 @@ pub const FOLDER: &str = "vault";
 /// order of bytes that some editors write first. Blank lines and comments after `#` are read as
 /// TOML reads them; any other line refuses the file, as does a text in another encoding, such as
 /// the UTF-16 that Windows PowerShell 5.1 writes, and a vault whose file does not read is not
-/// opened by the person or the helper. The daemon and the list do not read it.
+/// opened by the person, the helper or the sanitizer. The commands of the daemon and the list do not
+/// read it.
 pub const SETTINGS: &str = "vault.toml";
 
 /// The most bytes of [`SETTINGS`] that are read.
@@ -67,7 +69,11 @@ pub enum By {
     Person,
     /// `hive secrets helper`, in a process that a harness started: the store never asks.
     Helper,
-    /// The daemon and `hive secrets list`, which read the book and the grants and no value.
+    /// The daemon, for the matcher of the sanitizer ([`Vault::matcher`]), which reads the key of the
+    /// matcher and no value: the store never asks.
+    Matcher,
+    /// The commands of the daemon and `hive secrets list`, which read the book and the grants and no
+    /// value.
     Book,
 }
 
@@ -171,18 +177,28 @@ pub fn settings(bytes: &[u8]) -> Result<System, NotOpened> {
     Ok(system.unwrap_or(System::Own))
 }
 
+/// Whether the store of the system may ask the person where the vault is opened `by`, or `None`
+/// where no store is opened.
+fn asking(by: By) -> Option<Interaction> {
+    match by {
+        By::Person => Some(Interaction::Allowed),
+        By::Helper | By::Matcher => Some(Interaction::Refused),
+        By::Book => None,
+    }
+}
+
 /// The store of the system of a vault opened `by`, as [`SETTINGS`] of `home` says, or why none
-/// answers.
-fn store_of(home: &Path, by: By) -> Result<Result<Box<dyn Backend>, BackendError>, NotOpened> {
-    let interaction = match by {
-        By::Person => Interaction::Allowed,
-        By::Helper => Interaction::Refused,
-        By::Book => {
-            return Ok(Err(BackendError::Unavailable(READS_NONE.to_owned())));
-        }
+/// answers. `open` opens it, as [`system::open`] does.
+fn store_of(
+    home: &Path,
+    by: By,
+    open: impl FnOnce(&SystemPlace, Interaction) -> Result<Box<dyn Backend>, BackendError>,
+) -> Result<Result<Box<dyn Backend>, BackendError>, NotOpened> {
+    let Some(interaction) = asking(by) else {
+        return Ok(Err(BackendError::Unavailable(READS_NONE.to_owned())));
     };
     Ok(match system_of(home)? {
-        System::Own => system::open(&SystemPlace::Own, interaction),
+        System::Own => open(&SystemPlace::Own, interaction),
         System::None => Err(BackendError::NoStore(NAMES_NONE.to_owned())),
     })
 }
@@ -232,7 +248,7 @@ fn away(why: &BackendError, kept: &[Handle]) -> String {
 /// add alone.
 pub fn open(home: &Path, by: By) -> Result<Vault, NotOpened> {
     let node = node(home)?;
-    let system = store_of(home, by)?;
+    let system = store_of(home, by, system::open)?;
     open_over(home, node, system).map_err(NotOpened::Vault)
 }
 
@@ -244,7 +260,7 @@ pub fn standing(home: &Path, by: By) -> Result<Option<Vault>, NotOpened> {
         return Ok(None);
     }
     let node = node(home)?;
-    let system = store_of(home, by)?;
+    let system = store_of(home, by, system::open)?;
     standing_over(home, node, system).map_err(NotOpened::Vault)
 }
 

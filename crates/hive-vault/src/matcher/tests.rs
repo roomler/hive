@@ -899,6 +899,126 @@ fn a_matcher_wiped_holds_nothing_of_its_key_or_its_prints() {
 }
 
 #[test]
+fn a_matcher_handed_over_shows_nothing_and_is_wiped() {
+    let token = handle("invented/token");
+    let matcher = matcher(&[(&token, b"an-invented-token-0042")]);
+    let handed = matcher.handed();
+    assert_eq!(format!("{handed:?}"), "Handed(..)");
+    assert!(handed.as_bytes().starts_with(key().bytes()));
+    // The type that wipes its bytes when it is dropped.
+    let _: &Zeroizing<Vec<u8>> = &handed.0;
+}
+
+#[test]
+fn bytes_that_were_not_handed_give_no_matcher() {
+    let token = handle("invented/token");
+    let handed = matcher(&[(&token, b"an-invented-token-0042")]).handed();
+    let bytes = handed.as_bytes();
+    assert!(Matcher::from_handed(bytes).is_some());
+    for cut in 0..bytes.len() {
+        assert!(Matcher::from_handed(&bytes[..cut]).is_none(), "{cut} bytes");
+    }
+    // One byte changed, of the key, of the seal and of each part of the prints.
+    for at in 0..bytes.len() {
+        let mut other = bytes.to_vec();
+        other[at] ^= 1;
+        assert!(Matcher::from_handed(&other).is_none(), "byte {at}");
+    }
+    assert!(Matcher::from_handed(&[bytes, b"\n"].concat()).is_none());
+}
+
+/// Prints that read as such, under the seal of others: each is a matcher that finds less, and is
+/// given to nobody.
+#[test]
+fn a_matcher_that_was_handed_with_other_prints_is_none() {
+    let (one, two) = (handle("invented/one"), handle("invented/two"));
+    let guards = matcher(&[
+        (&one, b"an-invented-token-0042"),
+        (&two, b"another-invented-1"),
+    ]);
+    let handed = guards.handed();
+    let (front, text) = handed.as_bytes().split_at(64);
+    let known = Known::from_text(text).unwrap();
+    assert!(Matcher::from_handed(&[front, &known.to_text()].concat()).is_some());
+    let with = |prints: Vec<Print>| Known::text_of(known.key(), &prints);
+    let all = known.prints().to_vec();
+    let mut swapped = all.clone();
+    swapped.swap(0, 1);
+    let mut crossed = all.clone();
+    let tag = crossed[0].tag;
+    crossed[0].tag = crossed[1].tag;
+    crossed[1].tag = tag;
+    for (case, prints) in [
+        ("none", Vec::new()),
+        ("one taken out", all[1..].to_vec()),
+        (
+            "those of one handle",
+            all.iter()
+                .filter(|print| print.handle == one)
+                .cloned()
+                .collect(),
+        ),
+        ("two swapped", swapped),
+        ("the tags of two swapped", crossed),
+    ] {
+        let text = with(prints);
+        assert!(Known::from_text(&text).is_some(), "{case} reads");
+        assert!(
+            Matcher::from_handed(&[front, &text].concat()).is_none(),
+            "{case}"
+        );
+    }
+    // The copy of a matcher with another key, each part of which is whole.
+    let other = Matcher::of(MatchKey::from_bytes([9; 32]), Known::default()).handed();
+    let (key, rest) = other.as_bytes().split_at(32);
+    assert!(Matcher::from_handed(other.as_bytes()).is_some());
+    assert!(Matcher::from_handed(&[key, &handed.as_bytes()[32..]].concat()).is_none());
+    assert!(Matcher::from_handed(&[&handed.as_bytes()[..32], rest].concat()).is_none());
+}
+
+/// A length that a file says of a form is no length that the matcher counts with.
+#[test]
+fn a_form_as_long_as_a_file_can_say_gives_a_matcher() {
+    let token = handle("invented/token");
+    let mut prints = Known::prints_of(&key(), &token, b"an-invented-token-0042").unwrap();
+    for print in &mut prints {
+        print.len = usize::MAX;
+    }
+    let mut known = Known::under(key().id());
+    known.put(&token, prints);
+    let matcher = Matcher::of(key(), known);
+    assert_eq!(matcher.longest(), usize::MAX);
+    assert_eq!(matcher.find(b"an-invented-token-0042"), []);
+}
+
+/// Of all the forms of a value the longest is never one of base64, whose margin is then in no
+/// length. So each form is asked alone, against the span that it gives in the middle of a text.
+#[test]
+fn the_longest_of_one_form_alone_is_the_span_that_it_gives() {
+    let token = handle("invented/token");
+    let value: &[u8] = b"an invented/token\xff";
+    for form in Form::ALL {
+        let mut known = known(&[(&token, value)]);
+        let print = known.prints().iter().find(|print| print.form == form);
+        let print = print.cloned().unwrap();
+        known.put(&token, vec![print]);
+        let matcher = Matcher::of(key(), known);
+        let text = join(&[b"wxyz", &reference::form(value, form), b"wxyz"]);
+        let spans = matcher.find(&text);
+        assert_eq!(spans.len(), 1, "{form:?}");
+        assert_eq!(matcher.longest(), spans[0].end - spans[0].start, "{form:?}");
+    }
+}
+
+#[test]
+fn a_matcher_that_guards_nothing_is_handed_over_and_takes_no_bytes() {
+    let empty = Matcher::empty();
+    assert_eq!(empty.longest(), 0);
+    let handed = Matcher::from_handed(empty.handed().as_bytes()).unwrap();
+    assert_eq!((handed.handles(), handed.longest()), (0, 0));
+}
+
+#[test]
 fn the_forms_are_wiped_when_dropped_and_never_grown() {
     let value: &[u8] = b"invented value/\xab\xcd key";
     for (form, bytes) in forms::of(value) {
@@ -1054,7 +1174,35 @@ proptest! {
             .into_iter()
             .map(|span| (span.start, span.end, span.handle))
             .collect();
+        // Handed to another process, it gives the same spans.
+        let handed = Matcher::from_handed(matcher.handed().as_bytes()).unwrap();
+        prop_assert_eq!(handed.handles(), matcher.handles());
+        prop_assert_eq!(handed.longest(), matcher.longest());
+        prop_assert_eq!(handed.find(&text), matcher.find(&text));
         prop_assert_eq!(spans, joined(widened));
+    }
+
+    /// The longest is the longest span of one form that stands alone in a text, as the tests' own
+    /// encoders write the forms, and no form gives a longer one.
+    #[test]
+    fn the_longest_is_the_longest_span_of_one_form(
+        values in proptest::collection::vec(proptest::collection::vec(any::<u8>(), MIN_LEN..40), 1..4),
+    ) {
+        let handles: Vec<Handle> = (0..values.len()).map(|n| handle(&format!("v{n}"))).collect();
+        let pairs: Vec<(&Handle, &[u8])> =
+            handles.iter().zip(&values).map(|(h, v)| (h, v.as_slice())).collect();
+        let longest = pairs
+            .iter()
+            .flat_map(|(_, value)| Form::ALL.map(|form| {
+                let bytes = reference::form(value, form).len();
+                match form {
+                    Form::Base64 { .. } => bytes + 6,
+                    _ => bytes,
+                }
+            }))
+            .max()
+            .unwrap();
+        prop_assert_eq!(matcher(&pairs).longest(), longest);
     }
 
     #[test]
