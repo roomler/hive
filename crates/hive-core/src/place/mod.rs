@@ -12,7 +12,8 @@
 //! - [`mounts::Mounts`] reads the mount table of a Linux node, so that one folder reached through
 //!   two bind mounts has one source.
 //! - [`reach`] says whether a path that a file names may be asked of the file system of the node: not
-//!   where its text leads to another machine.
+//!   where its text leads to another machine. [`links`] works out where it leads through the links on
+//!   its way, one at a time.
 //! - What only the file system of the node can tell, a symbolic link, a junction, a short name of
 //!   eight and three letters, the true case of a name, a folder of a drive seen through WSL, is
 //!   told by the resolver of the ingest (`hive_store::ingest::places`), which reads the file system
@@ -60,6 +61,7 @@
 
 pub use crate::event::workspace::{Folder, FolderError, System};
 
+pub mod links;
 pub mod mounts;
 pub mod reach;
 
