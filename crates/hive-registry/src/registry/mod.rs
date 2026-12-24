@@ -110,8 +110,8 @@
 //! checks the checkout against the roots that were added since, makes it a root, and swaps in the
 //! snapshot that stands with the files of the checkout: the files of the other roots, and what was
 //! said of them, are taken over from that snapshot as they are, and a change of theirs is the next
-//! scan's. So a listing of the home that takes long holds no session that adds
-//! its checkout, and a listing of the checkout holds no reader of the registry and no scan.
+//! scan's. So a listing of the home that takes long holds no session that adds its checkout, and a
+//! listing of the checkout holds no reader of the registry and no scan.
 //!
 //! What a scan or another add put in first stands. A scan that ended between the two phases stands
 //! in the snapshot that the checkout is added to, and a scan that began before the checkout was
@@ -119,7 +119,11 @@
 //! this one adds nothing and gives the snapshot that stands. [`Registry::add_repository`] is the
 //! same two phases, for a caller that owns the registry.
 //!
-//! What it asks of the file system does not grow with the roots. Two spellings name one checkout
+//! A daemon that starts adds the checkouts that it knew. It reads each by itself and adds those that were
+//! read by then together ([`Registry::add_read`]), with one snapshot: to make one takes longer with each
+//! root, so that one for each of a thousand would take seconds.
+//!
+//! What an add asks of the file system does not grow with the roots. Two spellings name one checkout
 //! where their folders have one canonical path, and the registry keeps the canonical path of each
 //! root beside it, as it was asked last: when the root was added, and at each scan since. So an add
 //! asks for the path of its own checkout, and again for that of a root alone whose kept path is the
@@ -331,6 +335,24 @@ pub struct Added {
     pub root: Root,
 }
 
+/// A checkout after the first phase of its add ([`Registry::read_repository`]).
+#[derive(Debug)]
+pub enum ReadCheckout {
+    /// It is a root already.
+    Root(Added),
+    /// It was read, and is a root once it is added ([`Registry::add_read`]).
+    New(Box<CheckoutRead>),
+}
+
+/// A checkout that was read and is no root yet.
+#[derive(Debug)]
+pub struct CheckoutRead {
+    new: Listed,
+    alone: scan::Alone,
+    /// How many roots it was held against.
+    checked: usize,
+}
+
 /// The definitions of a daemon, kept current by scans.
 #[derive(Debug)]
 pub struct Registry {
@@ -360,9 +382,12 @@ impl Listed {
         Self { root, place }
     }
 
-    /// Whether the two are repositories whose paths, as they were asked last, are one.
+    /// Whether the two may be one: repositories of one spelling, or whose paths were one as they were asked
+    /// last.
     fn may_be(&self, other: &Self) -> bool {
-        self.root.in_repository() && other.root.in_repository() && self.place == other.place
+        let one_path =
+            || self.root.in_repository() && other.root.in_repository() && self.place == other.place;
+        self.root == other.root || one_path()
     }
 
     /// The first of `like` that is this root: by its spelling, or by its path, which is asked for now.
@@ -438,7 +463,8 @@ impl Registry {
             return self.current();
         }
         let alone = scan::alone(&self.kinds, &new.root, files);
-        self.end_add(new, alone).snapshot
+        self.end_add([(new, alone)].into_iter());
+        self.current()
     }
 
     /// The roots past the first `checked` that have the spelling of the checkout `new`, or had its path when
@@ -446,7 +472,7 @@ impl Registry {
     fn like(&self, checked: usize, new: &Listed) -> Vec<Root> {
         let since = self.roots.get(checked..).unwrap_or_default();
         (since.iter())
-            .filter(|known| known.root == new.root || known.may_be(new))
+            .filter(|known| known.may_be(new))
             .map(|known| known.root.clone())
             .collect()
     }
@@ -460,33 +486,88 @@ impl Registry {
         checkout: &Path,
         files: &dyn Files,
     ) -> Added {
+        match Self::read_repository(registry, checkout, files) {
+            ReadCheckout::Root(added) => added,
+            ReadCheckout::New(read) => Self::add_read(registry, vec![*read], files).remove(0),
+        }
+    }
+
+    /// The first phase of [`Registry::add_repository_shared`]: the checkout, checked against the roots and
+    /// read. A caller that adds many reads each by itself, so that one that does not answer holds up no
+    /// other, and adds those that were read together ([`Registry::add_read`]).
+    pub fn read_repository(
+        registry: &Mutex<Self>,
+        checkout: &Path,
+        files: &dyn Files,
+    ) -> ReadCheckout {
         let new = Listed::asked(Root::Repository(checkout.to_owned()), files);
-        let mut read = None;
-        // The roots of a registry only grow, so the ones added since are those past the ones that
-        // were checked.
-        let mut checked = 0;
-        loop {
+        let (like, checked, kinds) = {
+            let held = locked(registry);
+            (held.like(0, &new), held.roots.len(), held.kinds.clone())
+        };
+        if let Some(root) = new.first_of(like, files) {
+            return ReadCheckout::Root(Added {
+                snapshot: locked(registry).current(),
+                new: false,
+                root,
+            });
+        }
+        let alone = scan::alone(&kinds, &new.root, files);
+        ReadCheckout::New(Box::new(CheckoutRead {
+            new,
+            alone,
+            checked,
+        }))
+    }
+
+    /// The second phase of [`Registry::add_repository_shared`], for all that were read: one snapshot is made
+    /// with the files of all of them, however many they are. It says of each what became of it, in their
+    /// order.
+    pub fn add_read(
+        registry: &Mutex<Self>,
+        read: Vec<CheckoutRead>,
+        files: &dyn Files,
+    ) -> Vec<Added> {
+        let mut added: BTreeMap<usize, Added> = BTreeMap::new();
+        let mut left: Vec<(usize, CheckoutRead)> = read.into_iter().enumerate().collect();
+        while !left.is_empty() {
+            let (mut new, mut like) = (Vec::new(), Vec::new());
             let mut held = locked(registry);
-            let like = held.like(checked, &new);
-            if like.is_empty()
-                && let Some(alone) = read.take()
-            {
-                return held.end_add(new, alone);
+            for (at, mut one) in std::mem::take(&mut left) {
+                // The roots of a registry only grow, so the ones added since are those past the ones that
+                // were checked. Of two spellings among those that were read, the second is held against the
+                // first once that is a root.
+                let since = held.like(one.checked, &one.new);
+                one.checked = held.roots.len();
+                let twice = (new.iter())
+                    .any(|(_, other): &(usize, CheckoutRead)| other.new.may_be(&one.new));
+                if since.is_empty() && !twice {
+                    new.push((at, one));
+                } else {
+                    like.push((at, one, since));
+                }
             }
-            checked = held.roots.len();
-            let kinds = held.kinds.clone();
+            let named: Vec<(usize, Root)> = (new.iter())
+                .map(|(at, one)| (*at, one.new.root.clone()))
+                .collect();
+            held.end_add(new.into_iter().map(|(_, one)| (one.new, one.alone)));
+            let snapshot = held.current();
             drop(held);
-            if let Some(root) = new.first_of(like, files) {
-                return Added {
-                    snapshot: locked(registry).current(),
-                    new: false,
-                    root,
-                };
-            }
-            if read.is_none() {
-                read = Some(scan::alone(&kinds, &new.root, files));
+            let is = |root: Root, new: bool| Added {
+                snapshot: Arc::clone(&snapshot),
+                new,
+                root,
+            };
+            added.extend(named.into_iter().map(|(at, root)| (at, is(root, true))));
+            for (at, one, since) in like {
+                if let Some(root) = one.new.first_of(since, files) {
+                    added.insert(at, is(root, false));
+                } else {
+                    left.push((at, one));
+                }
             }
         }
+        added.into_values().collect()
     }
 
     /// The repositories that are roots.
@@ -586,18 +667,17 @@ impl Registry {
         }
     }
 
-    /// Makes a checkout whose files were read, and which is none of the roots, a root, and swaps
-    /// in the snapshot that stands with its files (the module doc, A checkout added in two phases).
-    fn end_add(&mut self, new: Listed, alone: scan::Alone) -> Added {
-        let root = new.root.clone();
-        let snapshot = scan::with_root(&self.kinds, &self.current, root.clone(), alone);
-        self.roots.push(new);
-        self.current = Arc::new(snapshot);
-        Added {
-            snapshot: self.current(),
-            new: true,
-            root,
+    /// Makes checkouts whose files were read, and which are none of the roots, roots, and swaps in the
+    /// snapshot that stands with their files (the module doc, A checkout added in two phases).
+    fn end_add(&mut self, new: impl Iterator<Item = (Listed, scan::Alone)>) {
+        let (listed, alone): (Vec<Listed>, Vec<scan::Alone>) = new.unzip();
+        if listed.is_empty() {
+            return;
         }
+        let roots = listed.iter().map(|new| new.root.clone()).zip(alone);
+        let snapshot = scan::with_roots(&self.kinds, &self.current, roots);
+        self.roots.extend(listed);
+        self.current = Arc::new(snapshot);
     }
 }
 
