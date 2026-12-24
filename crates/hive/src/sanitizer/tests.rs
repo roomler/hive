@@ -6,13 +6,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use hive_core::clock::SimulatedClock;
-use hive_core::event::secret::{Delivery, Door as At};
+use hive_core::event::secret::{self, Delivery, Door as At};
 use hive_core::handle::Handle;
 use hive_core::id::{NodeId, PersonId, ProjectId};
 use hive_core::strategy::examples;
 use hive_core::time::{Duration, Timestamp};
 use hive_rules::sanitizer::{MaskedEvent, event};
-use hive_store::contract::{Checked, NotPassed, Passed, Sanitizer as _};
+use hive_store::contract::{Checked, NoSanitizer, NotPassed, Passed, Sanitizer};
 use hive_testkit::runner::home::Home;
 use hive_vault::backends::Secret;
 use hive_vault::folder::Files as _;
@@ -20,8 +20,8 @@ use hive_vault::matcher::{Known, MatchKey, Matcher};
 use hive_vault::vault::Add;
 
 use super::{
-    AGAIN_MS, Closed, FAULT, Guarded, HomeSanitizer, LOST, MAKES, Mark, OVERTAKEN, READING, SILENT,
-    Values, VaultOf, WITHIN, lock, seen,
+    AGAIN_MS, Closed, FAULT, Guarded, HomeSanitizer, LOST, MAKES, Mark, OVERTAKEN, READING,
+    Reading, SILENT, Searched, Values, VaultOf, WITHIN, lock, seen,
 };
 use crate::vault::{self, By};
 
@@ -136,6 +136,32 @@ pub(crate) fn guarding() -> (HomeSanitizer, Arc<Told>, SimulatedClock) {
 /// A sanitizer over `told`, for which one waits as long as `limit`.
 fn over(told: &Arc<Told>, clock: &SimulatedClock, limit: std::time::Duration) -> HomeSanitizer {
     HomeSanitizer::waiting(Box::new(Arc::clone(told)), Arc::new(clock.clone()), limit)
+}
+
+/// The sanitizer of a home, which counts the bytes of the bodies that it searches.
+pub(crate) struct Counted {
+    sanitizer: HomeSanitizer,
+    bytes: AtomicUsize,
+}
+
+impl Counted {
+    pub(crate) fn over(sanitizer: &HomeSanitizer) -> Self {
+        Self {
+            sanitizer: sanitizer.clone(),
+            bytes: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes.load(Ordering::Relaxed)
+    }
+}
+
+impl Sanitizer for Counted {
+    fn check(&self, door: secret::Door, body: &[u8]) -> Checked {
+        self.bytes.fetch_add(body.len(), Ordering::Relaxed);
+        self.sanitizer.check(door, body)
+    }
 }
 
 /// Returns once `many` read the vault, or fails the test.
@@ -273,6 +299,48 @@ fn what_a_harness_gave_comes_back_only_once_it_was_searched() {
     told.guards(&[]);
     assert!(closed(&sanitizer).is_some());
     assert_eq!(input("a line"), None);
+}
+
+/// A part of a text that was searched as a whole passes without another search, and one in which something
+/// was masked is held without one. Where the reading does not say it, the body is searched.
+#[test]
+fn a_part_of_a_text_that_was_searched_is_not_searched_again() {
+    let (sanitizer, _, _) = guarding();
+    sanitizer.ready();
+    let said = |word: &str| serde_json::json!({ "said": word }).to_string();
+    let came = format!("[{},{}]", said("a word"), said(VALUE));
+    let read = format!("[{},{}]", said("a word"), said(HANDLE));
+    let reading = |whole| Reading {
+        came: came.as_bytes(),
+        read: read.as_bytes(),
+        whole,
+    };
+    let now = Checked::Rewritten(said(HANDLE).into_bytes());
+    let cases = [
+        (Some(true), said("a word"), Checked::Clean, false),
+        (Some(true), said(VALUE), Checked::Held, false),
+        (Some(false), said("a word"), Checked::Clean, true),
+        (Some(false), said(VALUE), Checked::Held, false),
+        (Some(true), said("other words"), Checked::Clean, true),
+        (None, said("a word"), Checked::Clean, true),
+        (None, said(VALUE), now, true),
+    ];
+    for (whole, body, checked, searched) in cases {
+        let counted = Counted::over(&sanitizer);
+        let passes = Searched {
+            reading: whole.map(reading),
+            sanitizer: &counted,
+        };
+        assert_eq!(passes.check(At::Stored {}, body.as_bytes()), checked);
+        let bytes = if searched { body.len() } else { 0 };
+        assert_eq!(counted.bytes(), bytes, "whole {whole:?}: {body}");
+    }
+    // A home without a sanitizer passes nothing of which no reading speaks.
+    let passes = Searched {
+        reading: None,
+        sanitizer: &NoSanitizer,
+    };
+    assert_eq!(passes.check(At::Stored {}, b"a word"), Checked::Unchecked);
 }
 
 /// A job of thousands of events looks at the vault once: a change of it is seen by the next job.
