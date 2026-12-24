@@ -285,11 +285,19 @@ fn a_sketch_that_no_longer_loads_fails_with_its_page_and_line() {
         router.wrong
     );
 
-    // A sketch of a later kind is held to its grammar, at its page and line too.
+    // A sketch of a later kind is held to its grammar, at its page and line too, and one of a
+    // built kind as well: the file does not read, whichever of the two its kind is.
     let swarm = judge(&kinds, &found[1]);
+    let state = kinds
+        .later_kinds()
+        .iter()
+        .find(|later| later.kind == "swarm")
+        .map_or("loads".to_owned(), |later| {
+            format!("waits for {}", later.block)
+        });
     assert_eq!(
         swarm.listed,
-        "yaml .hive/swarms/feature.yaml: waits for B43, swarm"
+        format!("yaml .hive/swarms/feature.yaml: {state}, swarm")
     );
     assert_eq!(swarm.wrong.len(), 1, "{:?}", swarm.wrong);
     assert!(

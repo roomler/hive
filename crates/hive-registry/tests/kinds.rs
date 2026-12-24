@@ -249,37 +249,48 @@ fn a_kind_added_through_the_interface_loads_like_ours() {
 
 #[test]
 fn a_file_of_a_later_kind_is_not_built_yet() {
+    // The files are made from the list of the later kinds, so that a block that builds its kind
+    // changes its own line of the list and nothing here.
+    let kinds = every();
     let memory = Memory::new();
     let home = PathBuf::from("home");
-    write_all(
-        &memory,
-        &home,
-        &[
-            ("connectors.toml", "[x]\n"),
-            ("sanitizer.toml", "[x]\n"),
-            ("schedules.toml", "[x]\n"),
-            ("swarms/review.yaml", "a: 1\n"),
-            ("templates/release.yaml", "a: 1\n"),
-            ("workflows/ship.yaml", "a: 1\n"),
-        ],
-    );
-    let snapshot = load(&every(), &[Root::Home(home)], &memory);
-    let codes: Vec<(Code, Severity)> = snapshot
-        .problems()
-        .iter()
-        .map(|problem| (problem.code, problem.severity))
-        .collect();
-    assert_eq!(codes, [(Code::NotBuilt, Severity::Warning); 6]);
+    let mut wanted = Vec::new();
+    for later in kinds.later_kinds() {
+        for pattern in later.patterns {
+            if pattern.scope == Scope::Installation {
+                let file = pattern.glob.replace('*', "one");
+                write_all(
+                    &memory,
+                    &home,
+                    &[(file.as_str(), "a file that is not read")],
+                );
+                wanted.push((file, later));
+            }
+        }
+    }
+    let snapshot = load(&kinds, &[Root::Home(home)], &memory);
+    assert_eq!(snapshot.problems().len(), wanted.len());
     // No file of a later kind is read: the snapshot holds the shipped files alone.
     assert_eq!(snapshot.files(), shipped_files());
-    // The warning names the kind and the block that builds it.
-    let swarm = snapshot
-        .problems()
-        .iter()
-        .find(|problem| problem.file.contains("review.yaml"));
-    assert!(swarm.is_some_and(
-        |problem| problem.message.contains("swarm") && problem.message.contains("B43")
-    ));
+    for (file, later) in wanted {
+        let name = file.rsplit('/').next().unwrap_or_default();
+        let problem = snapshot
+            .problems()
+            .iter()
+            .find(|problem| problem.file.ends_with(name) && problem.message.contains(later.kind))
+            .unwrap_or_else(|| panic!("{file}: nothing is said of it"));
+        assert_eq!(
+            (problem.code, problem.severity),
+            (Code::NotBuilt, Severity::Warning),
+            "{file}"
+        );
+        // The warning names the block that builds the kind.
+        assert!(
+            problem.message.contains(later.block),
+            "{file}: {}",
+            problem.message
+        );
+    }
 }
 
 #[test]
@@ -290,25 +301,42 @@ fn account_and_landscape_files_are_refused_in_a_repository() {
     let personal = [("accounts.toml", "[x]\n"), ("landscapes/lab.toml", "[x]\n")];
     write_all(&memory, &home, &personal);
     write_all(&memory, &repository.join(".hive"), &personal);
+    let kinds = every();
+    let landscape_is_later = kinds
+        .later_kinds()
+        .iter()
+        .any(|later| later.kind == "landscape");
     let snapshot = load(
-        &every(),
+        &kinds,
         &[Root::Home(home), Root::Repository(repository)],
         &memory,
     );
+    // The home's landscape waits for its block, or its text gives no definition once the kind is
+    // built. What is said of it then is the matter of that kind.
+    let (landscape, others): (Vec<_>, Vec<_>) =
+        said(&snapshot).into_iter().partition(|(file, _, code, _)| {
+            file == "landscapes/lab.toml" && *code != Code::PersonalFile
+        });
+    assert!(!landscape.is_empty());
+    if landscape_is_later {
+        assert_eq!(
+            landscape,
+            [(
+                "landscapes/lab.toml".to_owned(),
+                1,
+                Code::NotBuilt,
+                Severity::Warning
+            )]
+        );
+    }
     assert_eq!(
-        said(&snapshot),
+        others,
         [
             (
                 "home/accounts.toml".to_owned(),
                 1,
                 Code::UnknownKey,
                 Severity::Error
-            ),
-            (
-                "landscapes/lab.toml".to_owned(),
-                1,
-                Code::NotBuilt,
-                Severity::Warning
             ),
             (
                 ".hive/accounts.toml".to_owned(),
@@ -324,10 +352,12 @@ fn account_and_landscape_files_are_refused_in_a_repository() {
             ),
         ]
     );
-    // No personal file of the repository is read. Of the home's, the accounts file is read, and
-    // its text gives no definition, and the landscape waits for its block: the snapshot holds the
-    // shipped files and the home's accounts file.
-    assert_eq!(snapshot.files(), shipped_files() + 1);
+    // No personal file of the repository is read. The snapshot holds the shipped files and those of
+    // the home whose kind is built: the accounts, and the landscape once its block built it.
+    assert_eq!(
+        snapshot.files(),
+        shipped_files() + if landscape_is_later { 1 } else { 2 }
+    );
 }
 
 #[test]
