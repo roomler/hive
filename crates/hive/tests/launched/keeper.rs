@@ -147,11 +147,15 @@ fn on_one_processor() {
 /// The file in the folder of the harness that wakes the helper as `late`.
 const WAKE: &str = "wake";
 
+/// What the harness that plays `late` writes once the first bytes of a line reached it, which it then leaves
+/// where they are until it is woken: a line longer than the pipe is under way from then on.
+const BEGUN: &str = r#"{"begun":true}"#;
+
 /// A program of the tests below, which plays a harness that writes a line of [`LONG`] bytes, or
 /// sixteen as `many` and none as `quiet`, `deaf` or `late`, and a short one, and waits for the end of
-/// its input, or as `deaf` reads none of it. As `late` it reads it once the file [`WAKE`] is in its
-/// folder, and writes for each line how long it is and whether it is of one letter alone.
-/// Without its variable it passes at once.
+/// its input, or as `deaf` reads none of it. As `late` it says once a line began to reach it ([`BEGUN`]),
+/// reads it once the file [`WAKE`] is in its folder, and writes for each line how long it is and whether it
+/// is of one letter alone. Without its variable it passes at once.
 #[test]
 #[ignore = "a helper program that the tests of this file start; it does nothing without its variable"]
 fn noisy() {
@@ -180,11 +184,14 @@ fn noisy() {
         return;
     }
     if role == "late" {
+        let mut input = std::io::stdin().lock();
+        input.fill_buf().expect("the first bytes of a line");
+        println!("{BEGUN}");
         let (_held, pause) = mpsc::channel::<()>();
         while !Path::new(WAKE).exists() {
             let _ = pause.recv_timeout(Duration::from_millis(20));
         }
-        for line in std::io::stdin().lock().lines() {
+        for line in input.lines() {
             let line = line.expect("a line of text");
             let first = line.chars().next();
             let whole = line.chars().all(|letter| Some(letter) == first);
@@ -585,6 +592,12 @@ fn playing(role: &str, home: &Home) -> (Started, Reach, BufReader<TcpStream>) {
     (started, reach, follower)
 }
 
+/// Waits until the harness that plays `late` says that a line began to reach it.
+fn begun(follower: &mut BufReader<TcpStream>) {
+    let (_, line) = told(follower);
+    assert_eq!(String::from_utf8_lossy(&line), BEGUN);
+}
+
 /// A line of `bytes` times this letter.
 fn a_line_like(letter: char, bytes: usize) -> Ask {
     Ask::Send {
@@ -636,12 +649,8 @@ fn a_prompt_tried_again_behind_its_first_try_is_written_once() {
         line: prompt.clone(),
         by: Some("record-1".into()),
     };
-    let mut first = asked(&reach, &send());
-    first
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_secs(1)))
-        .expect("a bound");
-    assert!(read_tell(&mut first).is_err(), "the harness reads already");
+    let first = asked(&reach, &send());
+    begun(&mut follower);
     let mut again = asked(&reach, &send());
     again
         .get_ref()
@@ -751,12 +760,8 @@ fn an_end_finds_its_way_past_any_number_of_lines_that_are_not_read() {
 fn a_line_whose_sender_went_while_it_waited_is_not_written() {
     let home = Home::new("launched-keeper-late-line").expect("a folder");
     let (mut started, reach, mut follower) = playing("late", &home);
-    let mut first = asked(&reach, &a_line_like('a', 200_000));
-    first
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_secs(1)))
-        .expect("a bound of the reads");
-    assert!(read_tell(&mut first).is_err(), "the harness reads already");
+    let first = asked(&reach, &a_line_like('a', 200_000));
+    begun(&mut follower);
     let line = |line: String| Ask::Send { line, by: None };
     let prompt = |id: &str| {
         let id = ExternalId::from_reported(id).expect("an id");
@@ -767,7 +772,12 @@ fn a_line_whose_sender_went_while_it_waited_is_not_written() {
     let again = prompt("prompt-again");
     let long = again.len();
     let mut waits = asked(&reach, &line(again));
-    drop((first, gone, late));
+    // The end of each connection itself, and not of this process's hold on it alone: a process that another
+    // test starts at this moment holds a copy until it runs its own program.
+    for sender in [&first, &gone, &late] {
+        let shut = sender.get_ref().shutdown(std::net::Shutdown::Both);
+        shut.expect("the sender goes");
+    }
     std::fs::write(home.folder().join(WAKE), "").expect("the harness wakes");
     assert_eq!(told(&mut waits).0, Tell::Sent);
     let mut last = asked(&reach, &a_line_like('d', 11));
@@ -797,6 +807,7 @@ fn lines_sent_at_once_reach_the_harness_whole() {
     for sending in &mut sending {
         assert_eq!(told(sending).0, Tell::Sent);
     }
+    begun(&mut follower);
     for _ in &sending {
         let (_, line) = told(&mut follower);
         assert_eq!(
