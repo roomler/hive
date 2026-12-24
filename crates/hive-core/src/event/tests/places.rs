@@ -544,6 +544,7 @@ pub(in crate::event) const NAMED: &[(&str, &str, What)] = &[
     ("task.item_checked", "/evidence(script)/output", Label),
     ("task.item_checked", "/evidence(verifier)/review", Label),
     ("task.check_failed", "/output", Label),
+    ("task.retitled", "/title", Label),
     ("plan.matched", "/shape(swarm)/swarm", SWARM),
     ("plan.matched", "/shape(workflow)/workflow", WORKFLOW),
     ("plan.matched", "/source(drafted)/draft", Label),

@@ -2719,6 +2719,58 @@
         "data",
         "actor"
       ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "$ref": "#/$defs/Actor"
+        },
+        "data": {
+          "$ref": "#/$defs/task.retitled"
+        },
+        "kind": {
+          "const": "task.retitled"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "run",
+        "actor"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "$ref": "#/$defs/Actor"
+        },
+        "data": {
+          "$ref": "#/$defs/task.item_unchecked"
+        },
+        "kind": {
+          "const": "task.item_unchecked"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "run",
+        "actor"
+      ]
     }
   ],
   "required": [
@@ -11555,6 +11607,49 @@
         "task",
         "item",
         "evidence"
+      ]
+    },
+    "task.item_unchecked": {
+      "description": "`task.item_unchecked`: a person took the tick of an item of a checklist back, a kind that only\nHive writes.\n\nThe actor is a person. The event names the tick that it takes back by the id of that event\n(`task.item_checked`), so that a tick given later stands whatever the order in which the two\ncome. It takes back that tick and no other: one that names a tick of another task or of\nanother item takes nothing back, which only a reader of both events can see. It moves no\nstatus, so a task that was done with that item is done with an item open, which the record\nlists ([`Task::contradictions`](crate::task::Task::contradictions)) until a `task.updated`\nmoves it. Serialised as `{\"task\":\"<id>\",\"item\":\"<id>\",\"tick\":\"<id>\"}`.",
+      "type": "object",
+      "properties": {
+        "item": {
+          "description": "The item.",
+          "$ref": "#/$defs/ChecklistItemId"
+        },
+        "task": {
+          "description": "The task.",
+          "$ref": "#/$defs/TaskId"
+        },
+        "tick": {
+          "description": "The tick that is taken back: the id of the event `task.item_checked`.",
+          "$ref": "#/$defs/EventId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "task",
+        "item",
+        "tick"
+      ]
+    },
+    "task.retitled": {
+      "description": "`task.retitled`: a task that Hive keeps was given another title, a kind that only Hive writes.\n\nThe title of a task is that of its latest such event, by the time and then the id of the event,\nor that of its creation where none came. The actor is a person, an agent, a schedule or a rule:\nwho changed it. Serialised as `{\"task\":\"<id>\",\"title\":\"sha256:...\"}`.",
+      "type": "object",
+      "properties": {
+        "task": {
+          "description": "The task.",
+          "$ref": "#/$defs/TaskId"
+        },
+        "title": {
+          "description": "What to do, in a few words, as it is said now, as a body.",
+          "$ref": "#/$defs/BodyRef"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "task",
+        "title"
       ]
     },
     "task.updated": {

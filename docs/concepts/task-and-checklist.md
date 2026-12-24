@@ -27,7 +27,7 @@ A checklist item is small and checkable. Each item records **who may check it** 
 
 An agent ticking its own box is the weakest evidence. Items that matter name a script, a verifier or the person.
 
-The person's answer on a review item is the decision, and the tick is its effect, for the same task, item and person. An answer that is overturned later leaves the tick, and Hive shows the difference until a tick can be taken back.
+The person's answer on a review item is the decision, and the tick is its effect, for the same task, item and person. An answer that is overturned later leaves the tick, and Hive shows the difference until the person takes the tick back. That is an event of its own, `task.item_unchecked`, which names the tick, and only a person causes it.
 
 ## How it fits
 

@@ -1430,6 +1430,8 @@ fn subject(data: &Data) -> Option<Named> {
         | Data::TaskUpdated(_)
         | Data::TaskItemChecked(_)
         | Data::TaskCheckFailed(_)
+        | Data::TaskRetitled(_)
+        | Data::TaskItemUnchecked(_)
         | Data::TemplateRan(_)
         | Data::LoopIteration(_)
         | Data::WorkflowStepFinished(_)

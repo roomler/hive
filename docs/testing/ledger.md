@@ -79,6 +79,8 @@ Row `kind`. The current version of each kind of the ledger of kinds, by its gold
 | `task.check_failed` | task, version 1 | [crates/hive-core/golden/task.check_failed/v1.jsonl](../../crates/hive-core/golden/task.check_failed/v1.jsonl) | tested |
 | `task.created` | task, version 2 | [crates/hive-core/golden/task.created/v2.jsonl](../../crates/hive-core/golden/task.created/v2.jsonl) | tested |
 | `task.item_checked` | task, version 1 | [crates/hive-core/golden/task.item_checked/v1.jsonl](../../crates/hive-core/golden/task.item_checked/v1.jsonl) | tested |
+| `task.item_unchecked` | task, version 1 | [crates/hive-core/golden/task.item_unchecked/v1.jsonl](../../crates/hive-core/golden/task.item_unchecked/v1.jsonl) | tested |
+| `task.retitled` | task, version 1 | [crates/hive-core/golden/task.retitled/v1.jsonl](../../crates/hive-core/golden/task.retitled/v1.jsonl) | tested |
 | `task.updated` | task, version 1 | [crates/hive-core/golden/task.updated/v1.jsonl](../../crates/hive-core/golden/task.updated/v1.jsonl) | tested |
 | `template.ran` | template, version 1 | [crates/hive-core/golden/template.ran/v1.jsonl](../../crates/hive-core/golden/template.ran/v1.jsonl) | tested |
 | `timer.cancelled` | timer, version 1 | [crates/hive-core/golden/timer.cancelled/v1.jsonl](../../crates/hive-core/golden/timer.cancelled/v1.jsonl) | tested |

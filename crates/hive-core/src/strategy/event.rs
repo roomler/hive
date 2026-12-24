@@ -473,7 +473,18 @@ fn task_kinds() -> Vec<Generator> {
             took,
             output,
         });
-    vec![kind(created), kind(updated), kind(checked), kind(failed)]
+    let retitled =
+        (id(TaskId::new), body_ref()).prop_map(|(task, title)| task::Retitled { task, title });
+    let unchecked = (id(TaskId::new), id(ChecklistItemId::new), event_id())
+        .prop_map(|(task, item, tick)| task::ItemUnchecked { task, item, tick });
+    vec![
+        kind(created),
+        kind(updated),
+        kind(checked),
+        kind(failed),
+        kind(retitled),
+        kind(unchecked),
+    ]
 }
 
 /// The generators of the data of the analysis family. A rejection has no commit, and a workspace
@@ -777,7 +788,7 @@ pub const ALSO_HIVE: [&str; 3] = ["agent.started", "agent.finished", "session.en
 /// record of a workspace, the progress of an import, the events of a timer, the record of the
 /// definitions of a run, and the confirmation and the lapse of standing rules alone hold their
 /// source in their own checks.
-pub const ONLY_HIVE: [&str; 49] = [
+pub const ONLY_HIVE: [&str; 51] = [
     "session.launched",
     "placement.decided",
     "schedule.fired",
@@ -827,6 +838,8 @@ pub const ONLY_HIVE: [&str; 49] = [
     "needs_you.rules_lapsed",
     "secret.passed",
     "secret.allowed",
+    "task.retitled",
+    "task.item_unchecked",
 ];
 
 /// The named sources of a harness: every named source but Hive.

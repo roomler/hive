@@ -406,3 +406,8 @@ secret.passed /secret(pattern)/project ProjectId
 secret.allowed /pattern PatternName definition of a pattern of the sanitizer
 secret.allowed /project ProjectId
 secret.allowed /within ProjectId
+task.retitled /task TaskId
+task.retitled /title BodyRef label
+task.item_unchecked /item ChecklistItemId
+task.item_unchecked /task TaskId
+task.item_unchecked /tick EventId
