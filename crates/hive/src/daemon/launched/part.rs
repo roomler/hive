@@ -162,6 +162,12 @@
 //! that thread may wait for the writer or for a keeper. One that has not ended by then is said, and
 //! does nothing more once its wait is over.
 //!
+//! A session that a budget holds is launched with the most that it may spend, and its harness holds it to that
+//! ([`hive_claude::launch::args::Arg::MaxBudget`]). Once its stream says that it has spent it, the part keeps
+//! that in the session's folder ([`SPENT`]) and says it in the daemon's log. The session runs on and does
+//! nothing more, so it is given no prompt, also after a restart of the daemon. That it has spent its budget is no
+//! failure of it: nothing is written of one, and a stop ends it as it ends any other.
+//!
 //! A prompt and a stop are kept in the session's folder ([`PENDING`]) before their record is
 //! written, and removed once the part did them or said that it does not, so that a daemon killed, or
 //! a part stopped, between the record and the act does not lose the command: the part that starts
@@ -210,6 +216,7 @@ use hive_claude::launch::control::{
 };
 use hive_claude::launch::rules::Hook;
 use hive_claude::launch::spawn::{Held, Spawn, Untold, WrittenBefore};
+use hive_claude::launch::stream;
 use hive_core::actor::Actor;
 use hive_core::clock::{Clock, Entropy};
 use hive_core::event::session::Ended;
@@ -375,6 +382,10 @@ pub struct Kept {
 /// The file in a session's folder in which the part keeps what it needs for the limits that the
 /// session's stream tells ([`Limits`]).
 pub const LIMITS: &str = "limits.json";
+
+/// The file in a session's folder which says that the session has spent what its budget left it when it was
+/// launched ([`hive_adapter::Launch::cap`]), as its stream said once.
+pub const SPENT: &str = "spent";
 
 /// What the part keeps for the limits in the stream of a session. A session that an earlier build
 /// launched has none, and its limits are of no known account.
@@ -629,6 +640,13 @@ pub(super) struct Holding {
     tested: Option<Tested>,
     /// Whether a stop ended it, and it is held only until its stream was taken to its end.
     pub(super) stopped: bool,
+}
+
+impl Holding {
+    /// Whether the session has spent what its budget left it ([`SPENT`]).
+    pub(super) fn has_spent(&self) -> bool {
+        !absent(&self.folder.join(SPENT))
+    }
 }
 
 /// What a command asks of a session, done once its record is kept.
@@ -1128,6 +1146,26 @@ impl SessionSink {
 }
 
 impl SessionSink {
+    /// Keeps that the session has spent what its budget left it, and says it once. A stream that is read again
+    /// says it again, which changes nothing.
+    fn spent(&self) {
+        let Some(holding) = holding(&self.shared, self.session) else {
+            return;
+        };
+        if holding.has_spent() {
+            return;
+        }
+        let session = self.session;
+        self.diagnostics.say(format!(
+            "launched: the session {session} has spent what its budget left it when it was launched; its harness does nothing more, and it takes no prompt; a stop ends it"
+        ));
+        if let Err(error) = crate::daemon::home::write_own_file(&holding.folder, SPENT, b"") {
+            self.diagnostics.say(format!(
+                "launched: that the session {session} has spent its budget is not kept, so a prompt that it takes is lost: {error}"
+            ));
+        }
+    }
+
     /// Leaves the rest of a reading that this thread does itself, for `why`, so that the stream is
     /// read again later. It is marked before the reading ends, so that no thread takes the stream
     /// for given.
@@ -1181,6 +1219,9 @@ impl Sink for SessionSink {
         }
         if asker && let Some(why) = cut_here(&self.shared) {
             return self.cut(why);
+        }
+        if stream::spent(&observed) {
+            self.spent();
         }
         let (_awake, pauses) = mpsc::channel();
         let mut again = Again::default();
@@ -3510,6 +3551,10 @@ impl Worker {
             Ok(None) => return not_sent("the session ended"),
             Err(shut) => return shut,
         };
+        // It was recorded before the session said so.
+        if matches!(steer, Steer::Prompt { .. }) && holding.has_spent() {
+            return not_sent("the session has spent what its budget left it");
+        }
         let Some(tested) = &holding.tested else {
             return not_sent("its version is not tested");
         };
@@ -4549,6 +4594,7 @@ fn keep(folder: &Path, kept: &Kept) -> io::Result<()> {
 fn forget(folder: &Path) {
     let _ = fs::remove_file(folder.join(KEPT));
     let _ = fs::remove_file(folder.join(LIMITS));
+    let _ = fs::remove_file(folder.join(SPENT));
 }
 
 #[cfg(test)]
