@@ -5613,7 +5613,7 @@
                 "type": "null"
               }
             ],
-            "description": "The share per hour that recent readings show, or `null` with too few of them."
+            "description": "The share per hour that the readings of the hour before the newest show, or `null` with too few\nof them, where the newest is more than an hour older than the `at` of the answer, and once the\nwindow has reset."
           },
           "limit": {
             "$ref": "#/components/schemas/Limit",
@@ -5636,7 +5636,7 @@
                 "type": "null"
               }
             ],
-            "description": "When the window is used up at that rate, or `null` where it is not before its reset."
+            "description": "When the window is used up at that rate, or `null` without a rate, and where that time lies\nbefore the `at` of the answer or not before the reset. Of a window that is read whole it is the\ntime of the first reading that read it whole, until the reset."
           }
         },
         "required": [
@@ -9951,7 +9951,7 @@
                 "type": "null"
               }
             ],
-            "description": "Its prompt cache, or `null` until a request writes to it."
+            "description": "Its prompt cache, or `null` until a request writes to it. A session that uses several models has\none for each, and this is the one that a request wrote or renewed last."
           },
           "compactions": {
             "$ref": "#/components/schemas/Count",
@@ -12394,7 +12394,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.37.0"
+    "version": "1.38.0"
   },
   "openapi": "3.1.1",
   "paths": {

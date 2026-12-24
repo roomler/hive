@@ -519,7 +519,8 @@ pub struct SessionView {
     pub since: Timestamp,
     /// What it waits for, where its state is `idle`.
     pub idle_for: Option<IdleFor>,
-    /// Its prompt cache, or `null` until a request writes to it.
+    /// Its prompt cache, or `null` until a request writes to it. A session that uses several models has
+    /// one for each, and this is the one that a request wrote or renewed last.
     pub cache: Option<CacheView>,
     /// Its context, or `null` before its first request.
     pub context: Option<ContextView>,
@@ -691,9 +692,13 @@ pub struct LimitView {
     pub read_at: Timestamp,
     /// The share used at the `at` of the answer: none once the reset time has passed.
     pub used_now: Share,
-    /// The share per hour that recent readings show, or `null` with too few of them.
+    /// The share per hour that the readings of the hour before the newest show, or `null` with too few
+    /// of them, where the newest is more than an hour older than the `at` of the answer, and once the
+    /// window has reset.
     pub burn_per_hour: Option<Share>,
-    /// When the window is used up at that rate, or `null` where it is not before its reset.
+    /// When the window is used up at that rate, or `null` without a rate, and where that time lies
+    /// before the `at` of the answer or not before the reset. Of a window that is read whole it is the
+    /// time of the first reading that read it whole, until the reset.
     pub used_up_at: Option<Timestamp>,
 }
 
