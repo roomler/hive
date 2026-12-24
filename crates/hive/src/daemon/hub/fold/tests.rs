@@ -4073,13 +4073,19 @@ fn ends_after(heard: &[Note], sessions: &[SessionId], place: &str) {
     }
 }
 
-/// With #751: a session that the person resumes by hand three days after it ended, once its
-/// group folded, its run closed an hour after its end, and the daemon started again. The resume
+/// With #751: a session that the person resumes by hand three days after it ended, or that a
+/// harness starts anew then under its old id, once its group folded, its run closed an hour after its end, and the daemon started again. The resume
 /// brings the group back through the door, and its run closes again an hour after the second end.
 /// The log is that of a hub that never folded, and so is every answer, of the hub that folded and
 /// of a start that rebuilds the whole log without a fold.
 #[test]
 fn a_session_resumed_after_a_restart_reads_as_its_log_rebuilt() {
+    for source in ["resume", "startup"] {
+        reads_as_its_log_rebuilt(source);
+    }
+}
+
+fn reads_as_its_log_rebuilt(source: &str) {
     let hooks = session_of_the_week();
     let (first, _) = hooks[0];
     let (mut logs, mut answers) = (Vec::new(), Vec::new());
@@ -4112,7 +4118,8 @@ fn a_session_resumed_after_a_restart_reads_as_its_log_rebuilt() {
                 at: after(resumed_at, i64::try_from(n).expect("a count")),
                 seed,
             };
-            let input = input.replace("\"source\":\"startup\"", "\"source\":\"resume\"");
+            let again = format!("\"source\":\"{source}\"");
+            let input = input.replace("\"source\":\"startup\"", &again);
             post(&bench, &mut hub, &stamp, &input);
         }
         let ended_again = bench.clock.now();
@@ -4132,7 +4139,7 @@ fn a_session_resumed_after_a_restart_reads_as_its_log_rebuilt() {
     }
     assert!(
         (logs[0].iter()).any(|text| text.contains("\"kind\":\"session.resumed\"")),
-        "the hooks resume the session"
+        "the hooks resume the session: {source}"
     );
     assert_eq!(starts_of(&logs[1]), starts_of(&logs[0]), "no second start");
     assert_eq!(logs[1], logs[0], "the log is the same, folded or not");
