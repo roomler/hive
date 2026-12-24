@@ -32,6 +32,7 @@ use std::fs;
 use std::path::Path;
 
 use hive_core::id::SessionId;
+use hive_core::time::Timestamp;
 
 use super::kept::in_this_boot;
 use super::{Process, Role, Seen, Watched};
@@ -75,7 +76,11 @@ impl Watched {
             }
             match self.processes.role(process) {
                 Role::Harness => {
-                    self.name(&[session], Seen::Runs(process));
+                    // Hive started it, before any harness could take the session up, and the record says no
+                    // time by which the hooks are ordered.
+                    if self.name(&[session], Seen::Runs(process), Timestamp::MIN) {
+                        self.changed();
+                    }
                     self.by_a_keeper.insert(session);
                 }
                 Role::Other => self.is_misnamed(session, process),

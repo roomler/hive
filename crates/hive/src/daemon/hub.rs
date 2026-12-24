@@ -3859,11 +3859,23 @@ where
                     event.session.map(|session| Start { session, resumed })
                 })
                 .collect();
+            // And those that end, for the process that says so.
+            let ended: Vec<(SessionId, Timestamp)> = (events.iter())
+                .filter(|event| matches!(event.data, Data::SessionEnded(_)))
+                .filter_map(|event| Some((event.session?, event.at)))
+                .collect();
             let watched = |process: Option<(u32, Vec<SessionId>)>| {
                 let mut watch = lock(&watch);
-                watch.started(&started, process.as_ref().map(|(id, _)| *id), fired);
+                // An input that was taken before was told to the watch then, and the spool names no
+                // process of it.
+                if process.is_some() || !again {
+                    watch.started(&started, process.as_ref().map(|(id, _)| *id), fired);
+                }
                 if let Some((id, sessions)) = process {
                     watch.watch(&sessions, id, fired);
+                    for &(session, at) in &ended {
+                        watch.reported_end(session, id, at);
+                    }
                 }
             };
             if again {
@@ -4335,7 +4347,10 @@ where
             let tree = tree_of(&followers);
             let mut watch = lock(&self.watch);
             let looked = watch.look(|session| done(tree, session));
-            watch.forget_starts(|session| end_of(tree, session));
+            watch.forget_starts(|session| {
+                let held = tree.run_and_agent(session);
+                held.map(|_| end_of(tree, session))
+            });
             looked
         };
         if looked.is_empty() {
@@ -4475,16 +4490,16 @@ where
                 let Some(session) = session else {
                     continue;
                 };
-                if done(tree, session) || tree.launched(session) {
-                    // The watch does not follow it by this record, and its process is a session's
-                    // all the same while it runs.
-                    watch.name_record(session, record);
-                    continue;
-                }
                 let written = record
                     .updated_ms
                     .and_then(|millis| Timestamp::from_unix_millis(millis).ok())
                     .unwrap_or(now);
+                if done(tree, session) || tree.launched(session) {
+                    // The watch does not follow it by this record, and its process is a session's
+                    // all the same while it runs.
+                    watch.name_record(session, record, written);
+                    continue;
+                }
                 watch.watch_record(session, record, written);
             }
         }

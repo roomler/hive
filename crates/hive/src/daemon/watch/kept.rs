@@ -14,23 +14,37 @@
 //! after the next boot. The file holds the boot and, for each session that the watch holds under a
 //! process ([`Held::Under`](super::Held::Under)), the id of that process and the time at which the
 //! system made it, in the unit of `sources::Process`, which together name one process and never a
-//! later one under its id; the time at which the hook or the record that named it first was written,
-//! by which the watch orders a later hook of another process that runs as well; and whether that was
-//! a record of the harness and not a hook. The file keeps the first alone, as a hook that names the
-//! same process again writes nothing: after a start the next hook, or a record written since, says
-//! anew which of the two holds the session. A session held as gone or as unanswered is held under no
-//! process that has a time, and is not in the file. So the file is as long as the list of the
-//! sessions whose harnesses run on the node.
+//! later one under its id; the time of the hook or the record that named it, by which the watch orders
+//! a later hook of another process that runs as well; and whether that was a record of the harness and
+//! not a hook. A hook that names the same process again writes nothing: after a start the next hook, or
+//! a record written since, says anew which of the two holds the session. A session held as gone or as
+//! unanswered is held under no process that has a time.
+//!
+//! Beside them the file holds:
+//!
+//! - every process that was named as the harness of a session and runs, with the time of the first hook or
+//!   record that named it, by which the watch orders a start that named no harness and comes late from the
+//!   spool. Without it a program below an earlier harness that still runs would be the person's until the
+//!   next hook or record of that harness (`watch.rs`, Every process that was named);
+//! - each session whose last start named no harness, for as long as the watch keeps that start, with its time
+//!   and the processes that were named for the session before it (`watch.rs`, A start that names no harness).
+//!   Without it the next hook or record of one of those would hold the session;
+//! - the time of the last end of a session whose hook named its harness, while a process that was named for the
+//!   session runs or such a start stands. Without it the end of one earlier harness would take that start away
+//!   while another one runs.
+//!
+//! A file of an earlier build says none of these. The file is as long as the lists of the sessions that the
+//! harnesses on the node run, and ran in the processes that they still run in.
 //!
 //! # When it is written
 //!
 //! The file is written whole beside its place and moved onto it, so that a reader finds the old one
-//! or the new one. It is written where the process of a session changed: at a hook by the call that
-//! changed it, before the lock of the watch is let go, and at a tick of the ends, which may watch the
-//! processes of many records, once for all of them, before the lock of the hub is let go. So whoever
-//! asks the watch finds no session held that the file does not hold, but where the write failed, or
-//! where the file that is there could not be read yet (The start). A hook that finds its session held
-//! under the process that it names writes nothing, and costs what it cost before.
+//! or the new one. It is written where the process of a session changed, or another process was named
+//! for one, or one reported its end: at a hook by the call that changed it, before the lock of the watch is
+//! let go, and at a tick of the ends, which may watch the processes of many records, once for all of them,
+//! before the lock of the hub is let go. So whoever asks the watch finds no session held that the file does
+//! not hold, but where the write failed, or where the file that is there could not be read yet (The start).
+//! A hook that finds its session held under the process that it names writes nothing.
 //!
 //! The hook that names the process of a session first, or a new one, so waits for one write of a
 //! small file, and for no sync of the disk: what a loss of power takes from the file is void after
@@ -95,8 +109,12 @@
 //! A read that the system refuses says nothing of the file, as where another program holds it for a
 //! moment or the daemon has too many files open. The start says so once and goes on, and each tick
 //! reads again, holds then what the start would have held, and asks of it at once. A session that a
-//! hook or a record named since stays as they named it. Until a read passes nothing is written, so
-//! that no file that is good is lost to one that the daemon could not read.
+//! hook or a record named since stays as they named it, but where the last start of it named no harness,
+//! by the file or since: what came before the file read is laid over the file in the order of its times. Until a read passes nobody can
+//! say that no session has one, so the daemon knows no session that its hooks or its record alone name,
+//! and ends none as its process goes, but those of which a start named the harness since. The silence
+//! of one whose process is gone ends it then (`quiet.rs`, `unseen.rs`). Until a read passes nothing is
+//! written either, so that no file that is good is lost to one that the daemon could not read.
 //!
 //! # A restart of the system
 //!
@@ -141,6 +159,7 @@
 //! give. Neither is a wall against a process of the user that means to pass for the person:
 //! `holder.rs` says how far the tree of processes goes (The limits).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -154,7 +173,7 @@ use hive_core::time::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{AskedOnce, Held, Hold, OfTheSystem, Processes, Watched};
+use super::{AskedOnce, Held, Hold, Naming, OfTheSystem, Processes, Unnamed, Watched};
 use crate::daemon::diagnostics::Diagnostics;
 use crate::daemon::harness::Role;
 use crate::daemon::home::{NotOwn, create_own, held_by_none, read_own};
@@ -184,6 +203,28 @@ struct KeptWatch {
     boot: Option<Uuid>,
     /// The sessions, each with the process of its harness.
     held: Vec<KeptHold>,
+    /// Every process that was named as the harness of a session and that ran at the last look.
+    #[serde(default)]
+    named: Vec<KeptNaming>,
+    /// The sessions whose last start named no harness.
+    #[serde(default)]
+    unnamed: BTreeMap<SessionId, Unnamed>,
+    /// The time of the last end of each session whose hook named a process.
+    #[serde(default)]
+    reported: BTreeMap<SessionId, Timestamp>,
+}
+
+/// One process of [`KeptWatch`] that was named as the harness of a session.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+struct KeptNaming {
+    /// The session.
+    session: SessionId,
+    /// The id of the process.
+    process: u32,
+    /// The time at which the system made it, in the unit of `sources::Process`.
+    made: u64,
+    /// When the first hook that named it was fired, or the record that did was written.
+    since: Timestamp,
 }
 
 /// One session of [`KeptWatch`].
@@ -223,6 +264,7 @@ impl KeptHold {
                 made: self.made,
             }),
             fired: self.fired.min(now),
+            since: self.fired.min(now),
             found_gone: false,
             record: self.by_record.then_some(self.made),
             untold: true,
@@ -306,20 +348,21 @@ impl Watched {
     /// Reads the file that the daemon before left, where no read has passed yet, and holds each
     /// session that it names and that the watch does not hold, as one of which the system has not
     /// told ([`Watched::ask_of_the_untold`]). It keeps each process that the file names beside, also
-    /// where a hook named another one since (`watch.rs`, Every process that was named). A read that
+    /// where a hook named another one since (`watch.rs`, Every process that was named). A session whose
+    /// last start named no harness, by the file or by a hook since, stays held by none. A read that
     /// the system refuses is said once, and the next call tries again (the module doc, The start).
     pub(super) fn take_up(&mut self) {
         let Some(keeping) = (self.keeping.as_mut()).filter(|keeping| keeping.read != Reading::Done)
         else {
             return;
         };
-        let held = match read(&keeping.path) {
-            Ok(None) => Vec::new(),
-            Ok(Some(kept)) if in_this_boot(kept.boot, keeping.boot) => kept.held,
+        let kept = match read(&keeping.path) {
+            Ok(None) => None,
+            Ok(Some(kept)) if in_this_boot(kept.boot, keeping.boot) => Some(kept),
             Ok(Some(_)) => {
                 // Another boot of the system: nothing that the file names runs.
                 keeping.behind = true;
-                Vec::new()
+                None
             }
             Err(Unread::NoWatch(why)) => {
                 keeping.said.say(format!(
@@ -327,7 +370,7 @@ impl Watched {
                     keeping.path.display()
                 ));
                 keeping.behind = true;
-                Vec::new()
+                None
             }
             Err(Unread::Refused(error)) => {
                 if std::mem::replace(&mut keeping.read, Reading::Refused) == Reading::ToCome {
@@ -341,11 +384,71 @@ impl Watched {
         };
         keeping.read = Reading::Done;
         let started = keeping.started;
-        for kept in held {
-            (self.named)
-                .entry((kept.session, kept.process, kept.made))
-                .or_insert(Shown::Unsaid);
+        // What came before the file read is laid over what the file says, in the order of its times.
+        let unjudged = std::mem::take(&mut self.unjudged);
+        self.unnamed.clear();
+        if let Some(kept) = kept {
+            self.take_up_what_was_kept(kept, started);
+        }
+        for (fired, start) in unjudged.into_values() {
+            self.started(&[start], None, fired);
+        }
+    }
+
+    /// Holds what `kept`, the file of the daemon before, says, beside what the hooks and the records said since
+    /// the start at `started`.
+    fn take_up_what_was_kept(&mut self, kept: KeptWatch, started: Timestamp) {
+        // A file of an earlier build names no process but those that hold a session.
+        let holding = kept.held.iter().map(|hold| KeptNaming {
+            session: hold.session,
+            process: hold.process,
+            made: hold.made,
+            since: hold.fired,
+        });
+        for kept in holding.chain(kept.named) {
+            let since = kept.since.min(started);
+            let naming = Naming {
+                since,
+                shown: Shown::Unsaid,
+            };
+            let key = (kept.session, kept.process, kept.made);
+            let naming = self.named.entry(key).or_insert(naming);
+            naming.since = naming.since.min(since);
+        }
+        for (session, at) in kept.reported {
+            self.last_end(session, at);
+        }
+        for (session, mut kept) in kept.unnamed {
+            kept.fired = kept.fired.min(started);
+            let begun = self.begun.get(&session);
+            if begun.is_some_and(|begun| *begun >= kept.fired) {
+                continue;
+            }
+            self.unnamed.insert(session, kept);
+            // What a hook or a record named since holds the session where it would have held it after that
+            // start.
+            if let Some(&hold) = self.sessions.get(&session) {
+                let seen = hold.held.process().map_or(Seen::Gone, Seen::Runs);
+                if self.may_hold(session, seen, hold.fired) {
+                    self.unnamed.remove(&session);
+                } else {
+                    self.sessions.remove(&session);
+                }
+                self.changed();
+            }
+        }
+        for kept in kept.held {
             (self.sessions.entry(kept.session)).or_insert_with(|| kept.hold(started));
+        }
+        let held = self
+            .sessions
+            .iter()
+            .map(|(&session, hold)| (session, hold.held));
+        let first: Vec<_> = held
+            .map(|(session, held)| self.named_first(session, held))
+            .collect();
+        for (hold, first) in self.sessions.values_mut().zip(first) {
+            hold.since = first.map_or(hold.since, |first| first.min(hold.since));
         }
     }
 
@@ -372,10 +475,10 @@ impl Watched {
                     Role::Untold => return true,
                     Role::Harness => {
                         let key = (*session, process.id, process.made);
-                        if let Some(shown) = named.get_mut(&key)
-                            && *shown == Shown::Unsaid
+                        if let Some(naming) = named.get_mut(&key)
+                            && naming.shown == Shown::Unsaid
                         {
-                            *shown = asked.shown(&**processes, process);
+                            naming.shown = asked.shown(&**processes, process);
                         }
                         true
                     }
@@ -395,9 +498,34 @@ impl Watched {
             }
             holds
         });
+        // The others that the file named hold no session, and count as a session's all the same.
+        named.retain(|&(session, id, made), naming| {
+            if naming.shown != Shown::Unsaid || !more() {
+                return true;
+            }
+            let process = Process { id, made };
+            match asked.of(&**processes, id) {
+                Seen::Unanswered => true,
+                Seen::Runs(runs) if runs == process => {
+                    match asked.role(&**processes, process) {
+                        Role::Untold => {}
+                        Role::Harness => naming.shown = asked.shown(&**processes, process),
+                        Role::Other => misnamed.push((session, process)),
+                    }
+                    true
+                }
+                Seen::Runs(_) | Seen::Gone | Seen::Refused => false,
+            }
+        });
         for (session, process) in misnamed {
             self.is_misnamed(session, process);
         }
+    }
+
+    /// When the daemon started, where the file that the one before left has not read yet.
+    pub(super) fn unread_since(&self) -> Option<Timestamp> {
+        let keeping = self.keeping.as_ref()?;
+        (keeping.read != Reading::Done).then_some(keeping.started)
     }
 
     /// Says that the process of a session changed, or that it let go of one: the file lags behind
@@ -424,6 +552,16 @@ impl Watched {
             held: (self.sessions.iter())
                 .filter_map(|(session, hold)| KeptHold::of(*session, hold))
                 .collect(),
+            named: (self.named.iter())
+                .map(|(&(session, process, made), naming)| KeptNaming {
+                    session,
+                    process,
+                    made,
+                    since: naming.since,
+                })
+                .collect(),
+            unnamed: self.unnamed.clone(),
+            reported: self.reported.clone(),
         };
         match write(&keeping.path, &kept) {
             Ok(()) => {
