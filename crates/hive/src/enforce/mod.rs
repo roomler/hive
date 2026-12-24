@@ -34,6 +34,11 @@
 //! refuses it or is said, as for a worker. Nothing else becomes of the call: no worker of it is placed
 //! here.
 //!
+//! **A worker that runs in the cloud** ([`Spawn::cloud`]) leaves no request in a transcript of this
+//! machine, so no budget counts what it spends. Where a budget holds the work, its call is refused at
+//! `enforce` and the coordinator reads the same at `advise`. Its tier is never applied, since nobody
+//! can say that the call sets it there.
+//!
 //! **What it does not read.** Claude Code starts workers in other ways as well: a skill may run in a
 //! worker of its own, and a message wakes a worker that had finished. No such worker is placed here, and
 //! none is stopped by a reached budget (`docs/concepts/router.md` says what holds for each).
@@ -78,6 +83,12 @@ const EFFORT: &str = "effort";
 /// The member of the call that names the type of the worker.
 const TYPE: &str = "subagent_type";
 
+/// The member of the call that says where the worker runs apart from its session.
+const ISOLATION: &str = "isolation";
+
+/// What [`ISOLATION`] says of a worker that runs in the cloud, in a session of its own.
+const CLOUD: &str = "remote";
+
 /// A worker that a session is about to spawn.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Spawn {
@@ -96,6 +107,8 @@ pub struct Spawn {
     pub model: Option<String>,
     /// The effort that the call names.
     pub effort: Option<String>,
+    /// Whether the worker runs in the cloud, as the call says it.
+    pub cloud: bool,
     /// Whether the call runs a script that starts workers ([`SCRIPT`]). It names no type, no model and
     /// no effort, and nothing but a refusal and an advice can become of it.
     pub script: bool,
@@ -304,6 +317,7 @@ fn spawn_of(ask: &Ask, level: Level) -> Option<(Call, Spawn)> {
         },
         model: own(call.said(MODEL)),
         effort: own(call.said(EFFORT)),
+        cloud: own(call.said(ISOLATION)).as_deref() == Some(CLOUD),
         script,
     };
     Some((call, spawn))
