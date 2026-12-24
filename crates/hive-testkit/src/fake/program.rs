@@ -116,7 +116,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use hive_testkit::fake::args::{self, Role};
+use hive_testkit::fake::args::{self, Role, Vars};
 use hive_testkit::fake::carry::{self, Carry, Commands, Wire};
 use hive_testkit::fake::claude::settings::{Settings, Shells, Waited};
 use hive_testkit::fake::claude::stream::KeySource;
@@ -196,9 +196,9 @@ fn note(line: &str) {
     let _ = io::stderr().write_all(format!("{line}\n").as_bytes());
 }
 
-/// The dialect that the environment names.
-fn dialect() -> Result<Box<dyn Dialect>, String> {
-    match std::env::var(args::DIALECT).ok().as_deref() {
+/// The dialect that the variables name.
+fn dialect(vars: &Vars) -> Result<Box<dyn Dialect>, String> {
+    match vars.get(args::DIALECT).as_deref() {
         None | Some("native") => Ok(Box::new(Native)),
         Some(claude::HARNESS) => Ok(Box::new(Claude)),
         Some(other) => Err(format!(
@@ -245,7 +245,11 @@ fn given(started: &Started) -> Result<Option<Given>, String> {
 
 /// One session, to its exit code.
 fn session(flags: &[String]) -> i32 {
-    let dialect = match dialect() {
+    let vars = match Vars::of_this_program() {
+        Ok(vars) => vars,
+        Err(why) => return refused(USAGE, &why),
+    };
+    let dialect = match dialect(&vars) {
         Ok(dialect) => dialect,
         Err(why) => return refused(USAGE, &why),
     };
@@ -253,7 +257,9 @@ fn session(flags: &[String]) -> i32 {
         Ok(started) => started,
         Err(why) => return refused(USAGE, &why),
     };
-    let installed = std::env::var_os(args::HOME).map(|folder| Installed::at(folder.into()));
+    let installed = vars
+        .os(args::HOME)
+        .map(|folder| Installed::at(folder.into()));
     let version = installed.as_ref().and_then(Installed::version);
     let what = install::what_of(flags);
     if started.version_only {
@@ -285,8 +291,8 @@ fn session(flags: &[String]) -> i32 {
             ),
         };
     }
-    if std::env::var_os(args::CASE).is_some() {
-        return case(flags);
+    if vars.os(args::CASE).is_some() {
+        return case(flags, &vars);
     }
     let Some(installed) = installed else {
         return refused(
@@ -322,11 +328,11 @@ fn session(flags: &[String]) -> i32 {
         Ok(given) => given,
         Err(why) => return refused(USAGE, &why),
     };
-    let (ends, mut surfaces) = match args::ends(&|name| std::env::var(name).ok()) {
+    let (ends, mut surfaces) = match args::ends(&|name| vars.get(name)) {
         Ok(ends) => ends,
         Err(why) => return refused(USAGE, &why),
     };
-    let end_wait = match args::end_wait(&|name| std::env::var(name).ok()) {
+    let end_wait = match args::end_wait(&|name| vars.get(name)) {
         Ok(wait) => wait.unwrap_or(END_WAIT),
         Err(why) => return refused(USAGE, &why),
     };
@@ -352,7 +358,7 @@ fn session(flags: &[String]) -> i32 {
             let reader = stream.reader();
             (Box::new(stream), Box::new(reader))
         } else {
-            match self::dialect() {
+            match self::dialect(&vars) {
                 Ok(reader) => (dialect, reader),
                 Err(why) => return refused(USAGE, &why),
             }
@@ -380,7 +386,7 @@ fn session(flags: &[String]) -> i32 {
     let commands = wire.commands();
     let (events, taken) = mpsc::channel();
     let mut conductor = None;
-    if let Ok(address) = std::env::var(args::CONDUCTOR) {
+    if let Some(address) = vars.get(args::CONDUCTOR) {
         match Conductor::connect(
             &address,
             events.clone(),
@@ -424,7 +430,7 @@ fn session(flags: &[String]) -> i32 {
 /// A case of Claude Code, in the place of a script, to its exit code (`claude/play.rs`). It runs
 /// in the folder of the process, and reads its standard input for the answer to its question of
 /// trust alone.
-fn case(flags: &[String]) -> i32 {
+fn case(flags: &[String], vars: &Vars) -> i32 {
     let folder = match std::env::current_dir() {
         Ok(folder) => folder,
         Err(error) => {
@@ -434,7 +440,7 @@ fn case(flags: &[String]) -> i32 {
             );
         }
     };
-    let setup = match claude::play::setup(flags, &|name| std::env::var(name).ok(), &folder) {
+    let setup = match claude::play::setup(flags, &|name| vars.get(name), &folder) {
         Ok(setup) => setup,
         Err(why) => return refused(USAGE, &why),
     };
