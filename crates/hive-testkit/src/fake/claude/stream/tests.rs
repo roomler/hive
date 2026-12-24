@@ -237,12 +237,79 @@ fn the_flags_of_the_stream_are_taken_and_held_to_the_rules_of_claude_code() {
         headless(&["--agents", ROLES, "--agent", "developer"]),
         headless(&["--agent", "reviewer"]),
         headless(&["--effort"]),
+        headless(&["--max-budget-usd"]),
+        headless(&["--max-budget-usd", "0"]),
+        headless(&["--max-budget-usd", "0.000000"]),
+        headless(&["--max-budget-usd", "two"]),
+        vec!["--session-id", "s1", "--max-budget-usd", "2"],
     ] {
         assert!(
             Claude.started(&args(&refused)).is_err(),
             "{refused:?} is taken"
         );
     }
+}
+
+/// A process counts what it spends from its own start, and the end of the turn that reaches its cap says so, as
+/// does the end of each later one. A process that has room left, or no cap, ends its turns as before.
+#[test]
+fn a_process_that_has_spent_its_cap_says_so_at_the_end_of_each_turn() {
+    let prompt = |text: &str| Step::Prompt {
+        text: text.into(),
+        nobody: false,
+    };
+    let turns = || {
+        of_claude(vec![
+            (0, Step::Start { resumed_from: None }),
+            (0, prompt("The first part.")),
+            (1000, request(100, 20, 800)),
+            (2000, Step::Stop),
+            (3000, prompt("The second part.")),
+            (4000, request(100, 30, 800)),
+            (5000, Step::Stop),
+            (6000, prompt("The third part.")),
+            (7000, request(100, 1, 800)),
+            (8000, Step::Stop),
+            (9000, Step::End { exit: 0 }),
+        ])
+    };
+    let ends = |most: Option<&'static str>, going_on: u64| {
+        let flags = headless(&most.map_or_else(Vec::new, |most| vec!["--max-budget-usd", most]));
+        let (lines, _) = played(turns(), &flags, KeySource::None, going_on);
+        lines
+            .into_iter()
+            .filter(|line| line["type"] == json!("result"))
+            .map(|line| {
+                let answers = line.get("result").is_some();
+                assert_eq!(line["is_error"], json!(!answers), "{line}");
+                (
+                    line["subtype"].as_str().unwrap_or("?").to_owned(),
+                    answers,
+                    line["total_cost_usd"].clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let went = |cost: f64| ("success".to_owned(), true, json!(cost));
+    let over = |cost: f64| ("error_max_budget_usd".to_owned(), false, json!(cost));
+    // Twenty tokens, then thirty, then one, at ten micro-dollars each.
+    assert_eq!(
+        ends(Some("0.000500"), 0),
+        [went(0.0002), over(0.0005), over(0.00051)],
+        "the second turn reaches the cap"
+    );
+    assert_eq!(
+        ends(Some("0.000501"), 0),
+        [went(0.0002), went(0.0005), over(0.00051)],
+        "one micro-dollar more leaves room for the third"
+    );
+    assert_eq!(
+        ends(Some("0.000500"), 4),
+        [went(0.0003), went(0.00031)],
+        "a process that goes on counts from its own start"
+    );
+    let free = ("success".to_owned(), true, json!(0));
+    assert_eq!(ends(None, 0), [free.clone(), free.clone(), free]);
 }
 
 #[test]

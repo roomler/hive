@@ -26,6 +26,11 @@
 //! | a permission that the harness denies | `system` `permission_denied`, with the tool and the `tool_use_id` |
 //! | a limit | `rate_limit_event` |
 //! | the end of a turn | `result` `success`: the time of the turn, its requests, the sum of their usage and the denials of the turn |
+//! | the end of a turn, where the process has spent what `--max-budget-usd` gives it | `result` `error_max_budget_usd`, an error with no answer, and so at the end of each later turn |
+//!
+//! What a process spends is counted from its own start, at one invented price ([`TOKEN_MICROS`]) and by the
+//! output of its requests alone. The script is played as it stands, whatever was spent: the end of a turn alone
+//! says it, where the real harness starts no request more.
 //!
 //! Every other step writes no line. A session with a parent writes none at all: Claude Code hosts a
 //! sub-agent inside the session of its parent, and the stream of that session is the parent's.
@@ -36,9 +41,10 @@
 //! [`input`].
 
 use std::ffi::OsStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError};
 
+use hive_core::cost::Money;
 use serde_json::{Map, Value, json};
 
 use super::{Claude, HARNESS};
@@ -57,6 +63,7 @@ pub const FLAGS: &[&str] = &[
     "--permission-prompt-tool",
     "--permission-mode",
     "--effort",
+    "--max-budget-usd",
     "--agents",
     "--agent",
     "--settings",
@@ -78,6 +85,9 @@ pub const MODES: &[&str] = &[
     "bypassPermissions",
 ];
 
+/// What a token of the output of a request costs, in micro-dollars: an invented price, the same for every model.
+pub const TOKEN_MICROS: u64 = 10;
+
 /// The variable that holds the key of an API account.
 pub const KEY: &str = "ANTHROPIC_API_KEY";
 
@@ -98,7 +108,8 @@ pub fn speaks(started: &Started) -> bool {
 /// Holds the flags of the stream to the rules that Claude Code holds them to: each form is the
 /// stream, the stream of input needs the stream of output, the stream of output needs `-p` and
 /// `--verbose`, a replay needs both streams, the prompt tool is the standard input and needs the
-/// stream of input, a mode is one of [`MODES`], the roles are a JSON object of roles each with a
+/// stream of input, a mode is one of [`MODES`], the most to spend is a number of dollars above nothing in a
+/// session with `-p`, the roles are a JSON object of roles each with a
 /// description and a prompt, and the role taken is one of them.
 pub fn check(started: &Started) -> Result<(), String> {
     for (flag, form) in [
@@ -151,6 +162,16 @@ pub fn check(started: &Started) -> Result<(), String> {
             MODES.join(", ")
         ));
     }
+    if let Some(most) = &started.max_budget {
+        if !started.print {
+            return Err("`--max-budget-usd` needs `-p`".into());
+        }
+        if most_of(started).is_none_or(|most| most == Money::ZERO) {
+            return Err(format!(
+                "`--max-budget-usd {most}` is no number of dollars above nothing"
+            ));
+        }
+    }
     let roles = roles(started)?;
     if let Some(agent) = &started.agent
         && !roles.contains(agent)
@@ -160,6 +181,11 @@ pub fn check(started: &Started) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// The most that the process may spend, where `--max-budget-usd` gives it as a number.
+fn most_of(started: &Started) -> Option<Money> {
+    Money::from_dollars(started.max_budget.as_deref()?).ok()
 }
 
 /// The names of the roles that `--agents` gives, in their order, or why its text is no roles.
@@ -221,6 +247,8 @@ pub struct Stream {
     key: KeySource,
     /// Whether the process has said `init`.
     initialised: AtomicBool,
+    /// What the process has spent since it started, in micro-dollars.
+    spent: AtomicU64,
     /// The requests that the process wrote and that no answer has come to yet, shared with the
     /// dialect that reads its standard input ([`Stream::reader`]).
     open: Arc<input::Open>,
@@ -233,6 +261,7 @@ impl Stream {
             started,
             key,
             initialised: AtomicBool::new(false),
+            spent: AtomicU64::new(0),
             open: Arc::default(),
         }
     }
@@ -245,6 +274,7 @@ impl Stream {
             started: self.started.clone(),
             key: self.key,
             initialised: AtomicBool::new(false),
+            spent: AtomicU64::new(0),
             open: Arc::clone(&self.open),
         }
     }
@@ -280,6 +310,8 @@ impl Stream {
                 lines.push(line("user", 0, user(json!(text))));
             }
             Step::Request(usage) => {
+                let costs = usage.output.saturating_mul(TOKEN_MICROS);
+                self.spent.fetch_add(costs, Ordering::SeqCst);
                 let content = json!([{ "type": "text", "text": ANSWER }]);
                 let message = message(script, said.count, usage.model.as_deref(), content);
                 let mut fields = assistant(message);
@@ -363,7 +395,14 @@ impl Stream {
                 );
                 lines.push(line("rate_limit_event", 0, fields));
             }
-            Step::Stop => lines.push(line("result", 0, result(said))),
+            Step::Stop => {
+                let mut fields = result(said);
+                if let Some(most) = most_of(&self.started) {
+                    let spent = self.spent.load(Ordering::SeqCst);
+                    capped(&mut fields, spent, most);
+                }
+                lines.push(line("result", 0, fields));
+            }
             _ => {}
         }
         lines
@@ -511,6 +550,19 @@ fn result(said: &Said<'_>) -> Map<String, Value> {
     fields.insert("usage".into(), usage_of(&usages));
     fields.insert("permission_denials".into(), Value::Array(denials));
     fields
+}
+
+/// Says in the fields of a `result` what a process under a cap has spent, and that it has reached the cap where
+/// it has: the turn ended so gives no answer.
+fn capped(fields: &mut Map<String, Value>, spent: u64, most: Money) {
+    let dollars = format!("{}.{:06}", spent / 1_000_000, spent % 1_000_000);
+    let dollars = dollars.parse::<f64>().unwrap_or_default();
+    fields.insert("total_cost_usd".into(), json!(dollars));
+    if spent >= most.micros() {
+        fields.insert("subtype".into(), json!("error_max_budget_usd"));
+        fields.insert("is_error".into(), json!(true));
+        fields.remove("result");
+    }
 }
 
 /// An id in the form of a UUID, the same for the same session, step and line wherever it is

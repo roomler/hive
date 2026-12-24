@@ -92,6 +92,8 @@ pub struct Started {
     pub permission_mode: Option<String>,
     /// The effort, where a flag named one.
     pub effort: Option<String>,
+    /// The most that the process may spend, as the number of dollars that a flag gave.
+    pub max_budget: Option<String>,
     /// The roles that the session may take, as the JSON text that a flag gave.
     pub agents: Option<String>,
     /// The role that the session takes, where a flag named one.
