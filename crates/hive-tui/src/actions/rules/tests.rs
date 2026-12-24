@@ -74,6 +74,20 @@ pub(super) fn answer() -> Value {
 fn hashed(mut item: Value) -> Value {
     let declared: DeclaredRules = serde_json::from_value(item.clone()).expect("an answer");
     item["declared"] = json!(declared.spelled().reference());
+    written(item, &declared)
+}
+
+/// `item`, which reads as `declared`, with each member that this build writes and that the item leaves out, as one
+/// that a revision of the API adds beside the confirmed form. The page confirms only what it writes again word for
+/// word, so an answer of the tests holds each of them. What the item holds stays as it is.
+pub(super) fn written(mut item: Value, declared: &DeclaredRules) -> Value {
+    let again = json!(declared);
+    let members = item.as_object_mut().expect("an answer");
+    for (name, value) in again.as_object().expect("an answer") {
+        if !members.contains_key(name) {
+            members.insert(name.clone(), value.clone());
+        }
+    }
     item
 }
 
