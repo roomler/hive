@@ -35,10 +35,11 @@
 //!
 //! - no mark stands on the file, on its session or on a folder over it, and none that an older build
 //!   set and that is doubted still;
-//! - the file bore a name of its session where a tick last found it, under a folder that is on the
-//!   list now;
-//! - and that very file lies there at the moment when a reader asks, under the very folders under
-//!   which that tick found it, each by its identity, so that no folder with a mark came over it.
+//! - the file bore a name of its session where a tick last found it, under a folder that was on the
+//!   list as the importer started;
+//! - and at the moment when a reader asks that folder is on the list still, and that very file lies
+//!   there, under the very folders under which that tick found it, each by its identity, so that no
+//!   folder with a mark came over it.
 //!
 //! Every other transcript is [`Finding::NotLooked`] until then, one that was moved, removed or
 //! replaced since the last tick among them, as the tick finds what became of it. What another
@@ -133,6 +134,10 @@ pub fn of(home: &Path, harness: &str) -> Option<Arc<Places>> {
 
 /// Which file each transcript is, as the last tick of an importer left it.
 pub struct Places {
+    /// The home of the importer.
+    home: PathBuf,
+    /// The harness whose transcripts it reads.
+    harness: &'static str,
     /// What the last tick left, swapped whole.
     left: Mutex<Arc<Left>>,
     /// The ticks so far.
@@ -244,18 +249,26 @@ pub enum Unopened {
 impl Places {
     /// What the last tick of the importer left of the transcript of `key`, which
     /// `hive_claude::transcript::file::Of::key` gives. Before the first whole tick it looks whether
-    /// the file that the memory names lies there.
+    /// the file that the memory names lies there, and whether its folder is on the list.
     pub fn find(&self, key: &str) -> Finding {
         let left = self.left();
         if !left.looked {
             let remembered = left.remembered.get(key);
             return remembered
-                .filter(|remembered| remembered.lies_there())
+                .filter(|remembered| {
+                    self.lists(&remembered.place.listed) && remembered.lies_there()
+                })
                 .map_or(Finding::NotLooked, |remembered| {
                     Finding::At(remembered.place.clone())
                 });
         }
         left.of.get(key).unwrap_or(&left.rest).clone()
+    }
+
+    /// Whether the folder `listed` is on the list now. One that does not read lists none.
+    fn lists(&self, listed: &Path) -> bool {
+        folders::listed(&self.home, self.harness)
+            .is_ok_and(|folders| folders.iter().any(|folder| folder == listed))
     }
 
     /// The harness's ids of the workers of the session `session`, the harness's id of it, that have
@@ -320,6 +333,8 @@ impl Hold {
             ..Left::default()
         };
         let places = Arc::new(Places {
+            home: home.to_owned(),
+            harness,
             left: Mutex::new(Arc::new(left)),
             ticked: watch::Sender::new(0),
         });
@@ -2043,6 +2058,27 @@ mod tests {
             let found = world.find(KEY);
             assert!(expected(&world, &found), "{name}: {found:?}");
         }
+    }
+
+    /// A folder that the person takes off the list while a start reads the log is read no more at
+    /// once, and is read again where they put it back. A list that does not read lists none.
+    #[test]
+    fn a_folder_taken_off_the_list_before_the_first_tick_is_read_no_more() {
+        let (mut world, session) = World::read_once("import-find-off-the-list");
+        world.restart();
+        let before = world.place(&session, 0);
+        let home = world.home.folder().to_owned();
+        assert!(folders::remove(&home, HARNESS, &world.projects).unwrap());
+        assert_eq!(world.find(KEY), Finding::NotLooked);
+        assert!(folders::add(&home, HARNESS, &world.projects).unwrap());
+        assert_eq!(world.place(&session, 0), before);
+        let list = folders::list_file(&home, HARNESS);
+        fs::remove_file(&list).unwrap();
+        fs::create_dir(&list).unwrap();
+        assert_eq!(world.find(KEY), Finding::NotLooked);
+        fs::remove_dir(&list).unwrap();
+        world.tick();
+        assert_eq!(world.find(KEY), Finding::Gone);
     }
 
     /// A file on which a mark stands, on it, on its session or on a folder over it, is given by no
