@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { type Port, Reading } from "../../src/transcript/list/reading.ts";
 
 const WINDOW = 600;
-/** What stands above and below the list on the page. */
+/** What stands above and below the list on the page at first. */
 const ABOVE = 200;
 const UNDER = 50;
 
@@ -17,6 +17,9 @@ class Page implements Port {
   y = 0;
   first = 0;
   end = 0;
+  above = ABOVE;
+  under = UNDER;
+  window = WINDOW;
   /** The true height of a row. */
   readonly truth = (row: number): number => this.changed.get(row) ?? 40 + ((row * 37) & 127);
   readonly changed = new Map<number, number>();
@@ -31,15 +34,15 @@ class Page implements Port {
   }
 
   #total(): number {
-    return ABOVE + this.reading.heights.top(this.reading.heights.end) + UNDER;
+    return this.above + this.reading.heights.top(this.reading.heights.end) + this.under;
   }
   /** A page that turned lower than the window stands is moved up by the browser. */
-  scrolled = (): number => (this.y = Math.max(0, Math.min(this.y, this.#total() - WINDOW)));
-  below = (): number => Math.max(0, this.#total() - WINDOW - this.y);
-  height = (): number => WINDOW;
-  start = (): number => ABOVE - this.y;
+  scrolled = (): number => (this.y = Math.max(0, Math.min(this.y, this.#total() - this.window)));
+  below = (): number => Math.max(0, this.#total() - this.window - this.y);
+  height = (): number => this.window;
+  start = (): number => this.above - this.y;
   to = (y: number): void => {
-    this.y = Math.max(0, Math.min(y, this.#total() - WINDOW));
+    this.y = Math.max(0, Math.min(y, this.#total() - this.window));
   };
 
   /** Draws the rows that the reading chose, until the same rows stay, as the list does. */
@@ -56,11 +59,20 @@ class Page implements Port {
     }
   }
 
-  /** The person scrolls by `by`. */
-  scroll(by: number): void {
+  /** The person scrolls by `by`: by the bar, of which the browser says nothing, or with what it tells. */
+  scroll(by: number, hand = false): void {
     this.to(this.y + by);
-    this.reading.scrolled(this);
+    this.reading.scrolled(this, hand);
     this.draw();
+  }
+
+  /** What stands above and below the list grows, or shrinks first, which moves a page at its end up. */
+  reshapes(above: number, under: number): void {
+    this.above += Math.min(above, 0);
+    this.under += Math.min(under, 0);
+    this.scrolled();
+    this.above += Math.max(above, 0);
+    this.under += Math.max(under, 0);
   }
 
   /** Lines come: `older` at the start and `newer` at the end. */
@@ -219,6 +231,38 @@ test("the button goes to the end, and a page that holds less than a window follo
   short.draw();
   short.comes(0, 40);
   assert.equal(short.below(), 0, "nothing was below it");
+});
+
+test("a page that the browser moved, as a line went under the list and one came over it, follows its end on", () => {
+  for (const [above, under] of [[25, -9], [25, -25], [-9, 25]] as const) {
+    const page = new Page(3_000);
+    page.reshapes(above, under);
+    assert.ok(page.below() > 2, "the end is out of sight, though nobody moved the page");
+    assert.equal(page.reading.scrolled(page, false), false);
+    assert.deepEqual([page.below(), page.reading.follows], [0, true], `${above} above and ${under} below`);
+    page.draw();
+    page.comes(0, 2);
+    assert.deepEqual([page.below(), page.reading.below], [0, 0]);
+    page.scroll(-120);
+    assert.equal(page.reading.follows, false, "a page that keeps its shape is moved by the person alone");
+  }
+  const grown = new Page(3_000);
+  grown.window += 400;
+  grown.reshapes(25, -9);
+  assert.equal(grown.reading.scrolled(grown, false), false);
+  assert.deepEqual([grown.below(), grown.reading.follows], [0, true], "a window that grew moves the page up as well");
+  for (const [by, hand, why] of [
+    [-120, true, "a person who turned the wheel moved it, whatever came meanwhile"],
+    [-ABOVE - UNDER - 1, false, "no line that went can have moved it so far"],
+    [-1_000_000, false, "nor to its start"],
+  ] as const) {
+    const page = new Page(3_000);
+    page.reshapes(25, 0);
+    page.scroll(by, hand);
+    assert.equal(page.reading.follows, false, why);
+    page.comes(0, 2);
+    assert.equal(page.reading.below, 2);
+  }
 });
 
 test("a jump holds against a glide that began before it, and the next move of the person ends the hold", () => {

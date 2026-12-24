@@ -183,6 +183,36 @@ test("a conversation opens at its end, and new lines come by themselves and stay
   });
 });
 
+test("a conversation at its end stays there where a line goes under it and one comes over it before the browser draws", async () => {
+  await within(400, async (running, tab) => {
+    await open(running, tab);
+    await atEnd(tab, await lastOf(running));
+    await live(tab);
+    // The page gets lower and is measured, so the browser moves it up, and higher before it tells of that move.
+    const moved = await tab.run<number>(`(() => {
+      const before = scrollY;
+      document.querySelector(".conversation .foot").style.display = "none";
+      const after = document.documentElement.scrollHeight && scrollY;
+      document.querySelector(".conversation .about").style.paddingBottom = "80px";
+      return before - after;
+    })()`);
+    assert.ok(moved >= 1, `the browser moved the page by ${moved}`);
+    await atEnd(tab, await lastOf(running));
+    await tell(running, "append 3");
+    await atEnd(tab, await lastOf(running));
+    assert.deepEqual(await tab.texts(".conversation .below [role=status]"), [""], "nothing came below the window");
+    // A jump that no key and no wheel tells of is the person's, though a line comes over the list with it.
+    await tab.run(`(() => {
+      document.querySelector(".conversation .about").style.paddingBottom = "120px";
+      window.scrollTo(0, 0);
+    })()`);
+    await tab.run("new Promise((drawn) => requestAnimationFrame(() => requestAnimationFrame(() => drawn(true))))");
+    await tell(running, "append 1");
+    await tab.waitFor(() => document.querySelector(".conversation .below [role=status]")?.textContent === "1 new item below.", null);
+    assert.equal((await seen(tab)).scrolled, 0, "the page stays where the person went");
+  });
+});
+
 test("a person who scrolled up is not pulled down, is told of what came, and goes to the end with one key", async () => {
   await within(400, async (running, tab) => {
     await open(running, tab);

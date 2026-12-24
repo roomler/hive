@@ -17,7 +17,11 @@
 //   asked for before a jump to the start and come after it leave the page at the start as well.
 //
 // A move of the page that this module made brings an event of the scroll as well, which is told from the
-// person's by the place that it set.
+// person's by the place that it set. The browser moves the page too: up, where a line under the list goes and
+// the page is lower than it stands. Where a line over the list comes before the event of that move, the end is
+// out of sight and the move looks like the person's. It is the page's own where the page has another shape
+// than when it was looked at last, the person touched nothing, and the move is no longer than one of the
+// browser can be (`Reading.scrolled`). The end is followed on then.
 
 import { Heights } from "./heights.ts";
 
@@ -55,6 +59,9 @@ export class Reading {
   #at = { row: 0, into: 0 };
   /** Where the page stood when it was looked at last. */
   #last = 0;
+  /** Where the list started then and how far down the page went, both from the top of the page, the height of the
+   * window, and how much of the page stood outside the list. */
+  #shape = { start: 0, end: 0, height: 0, outside: 0 };
   /** Where the person jumped to, while a glide that began before may still run. */
   #held: "start" | "end" | null = null;
 
@@ -85,8 +92,10 @@ export class Reading {
     if (row <= this.#at.row) this.#at = { ...this.#at, row: this.#at.row + 1 };
   }
 
-  /** The page was scrolled, or its window changed. Gives whether the person moved it. */
-  scrolled(port: Port): boolean {
+  /** The page was scrolled, or its window changed. Gives whether the person moved it. `hand`: whether they
+   * used a moment ago what a page is moved with. A browser may say nothing of a drag of the bar, so a move
+   * without it is theirs as well where the page kept its shape. */
+  scrolled(port: Port, hand: boolean): boolean {
     // The last step of a glide may be a part of a pixel, and it is taken back as well.
     if (this.#held !== null && port.scrolled() !== this.#last) {
       this.jump(port, this.#held);
@@ -94,6 +103,11 @@ export class Reading {
     }
     const y = port.scrolled();
     const [last, moved] = [this.#last, Math.abs(y - this.#last) >= 1];
+    const itself = this.#looks(port);
+    if (this.follows && !hand && y < last && last - y <= itself && port.below() > NEAR) {
+      this.settle(port);
+      return false;
+    }
     this.#last = y;
     if (moved) {
       if (port.below() <= NEAR) this.follows = true;
@@ -123,6 +137,7 @@ export class Reading {
     const wanted = this.follows ? port.scrolled() + port.below() : atStart ? 0 : port.scrolled() + port.start() + this.#place();
     if (Math.abs(wanted - port.scrolled()) >= 1) port.to(wanted);
     this.#last = port.scrolled();
+    this.#looks(port);
     if (atStart) this.#keep(port);
     // A page whose end is in sight has nothing below it to be pulled to. Whether it is in sight is known only
     // once the rows down to the end were measured: before that they may be taken to be lower than they are.
@@ -167,6 +182,19 @@ export class Reading {
   #place(): number {
     const { row, into } = this.#at;
     return this.heights.top(row) + (into < 0 ? into : Math.min(into, Math.max(0, this.heights.height(row) - 1)));
+  }
+
+  /** Takes the shape of the page. Gives how far the browser may have moved the page up by itself since it was
+   * looked at last. It does so only where the end of the page came nearer than the page stands: not at all where
+   * the shape is the same, and else by no more than what stood outside the list, all of which may have gone, and
+   * what the window grew by. The rows of the list are no part of it: they are measured in the turn in which they
+   * are drawn, and the place that the browser gives the page then is taken there (`settle`). */
+  #looks(port: Port): number {
+    const [before, height] = [this.#shape, port.height()];
+    const [start, end] = [port.scrolled() + port.start(), port.scrolled() + port.below()];
+    this.#shape = { start, end, height, outside: end + height - this.heights.top(this.heights.end) };
+    const same = Math.abs(start - before.start) < 1 && Math.abs(end - before.end) < 1;
+    return same ? 0 : before.outside + Math.max(0, height - before.height);
   }
 
   #keep(port: Port): void {
