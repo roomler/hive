@@ -73,7 +73,8 @@
 //! ago. The control takes the end of the stream as it stands then ([`super::spawn::Spawn::written`]), once,
 //! so that a stream that grows meanwhile does not put it off, and holds back each request that it reads
 //! before that end. Each leaves the control with the line that closed it, and nobody is asked of it. Those
-//! that still wait at that end are told there, as those that come after it are told as they come.
+//! that still wait at that end are told there, as those that come after it are told as they come. Of a session
+//! that is gone none is told ([`super::spawn::Lines::over`]).
 //!
 //! An answer to no request that waits, one already answered, one that the session closed, or one
 //! of another session, sends nothing and is refused with [`ControlError::Gone`]: what it answers
@@ -159,6 +160,13 @@ pub trait Observing: Send + Sync {
     /// anybody was asked. It is called on the thread that found it so, which holds no lock of the control.
     fn unasked(&self, request: &Unheard, names: bool) {
         let _ = (request, names);
+    }
+
+    /// Whoever gives the stream gave up before the reading came to where the stream stood when the session
+    /// was taken up, so whether `request` still waits is not known, and nobody was told of it. It is called on
+    /// the thread that gave the stream.
+    fn left(&self, request: &Unheard) {
+        let _ = request;
     }
 }
 
@@ -253,6 +261,8 @@ struct Early {
     observing: Arc<dyn Observing>,
     sink: Arc<dyn Sink>,
     line: Vec<u8>,
+    /// Whether the request is whole ([`Waiting::whole`]).
+    whole: bool,
 }
 
 /// Whether what a line said holds the request of a permission.
@@ -287,16 +297,24 @@ impl Early {
 
     /// Tells the context that the request `waiting` of the call `call` waits no longer and nobody was told.
     fn unasked(&self, call: &str, waiting: &Waiting) {
-        let request = Unheard {
+        self.observing
+            .unasked(&self.unheard(call), waiting.names(call));
+    }
+
+    /// What names the request of the call `call`.
+    fn unheard(&self, call: &str) -> Unheard {
+        Unheard {
             session: self.session.clone(),
             call: call.to_owned(),
-        };
-        self.observing.unasked(&request, waiting.names(call));
+        }
     }
 
     /// What the line says now, or `None` where it still tells no request, as where Hive does not hold its
-    /// call open.
+    /// call open, or where the request is not whole: told under its call, it would seem to take an answer.
     fn look(&self) -> Option<Observed> {
+        if !self.whole {
+            return None;
+        }
         observed(
             &self.declaration,
             &self.session,
@@ -452,7 +470,7 @@ impl ClaudeControl {
             sink,
             key,
             open: Arc::clone(&self.open),
-            until: 0,
+            until: AtomicU64::new(0),
             behind: AtomicBool::new(false),
             limited: Mutex::default(),
         });
@@ -872,7 +890,7 @@ struct Reader {
     /// before the sink takes what it says.
     open: Open,
     /// Where the stream ended as the session was taken up, by its bytes, and 0 for one that starts.
-    until: u64,
+    until: AtomicU64,
     /// Whether the reading has not come to `until` yet.
     behind: AtomicBool,
     /// The last reading of each window, by its time and the share by which it was ordered.
@@ -882,8 +900,8 @@ struct Reader {
 impl Reader {
     /// Opens or closes the requests that wait in the session, as the line says, and tells the context of
     /// those that it closes before anybody was told of them. Gives the call and the id of the request that
-    /// the line opens.
-    fn wait(&self, line: &[u8], held_back: bool) -> Option<(String, String)> {
+    /// the line opens, and whether that request is whole.
+    fn wait(&self, line: &[u8], held_back: bool) -> Option<(String, String, bool)> {
         let waits = stream::waits(line)?;
         let mut opened = None;
         let mut gone: Vec<(String, Asked)> = Vec::new();
@@ -897,7 +915,7 @@ impl Reader {
                 } else {
                     call
                 };
-                opened = Some((call.clone(), waiting.request.clone()));
+                opened = Some((call.clone(), waiting.request.clone(), waiting.whole));
                 let asked = Asked {
                     waiting,
                     answering: false,
@@ -1040,7 +1058,8 @@ impl Reader {
 
 impl Lines for Reader {
     fn line(&self, at: u64, line: &[u8]) {
-        let of_the_past = at < self.until;
+        let until = self.until.load(Ordering::SeqCst);
+        let of_the_past = at < until;
         if !of_the_past {
             // The line that reached the end may have been given to a reader before this one.
             self.caught_up();
@@ -1056,8 +1075,8 @@ impl Lines for Reader {
         let input = Input::new(&Source::LaunchStream, line).with_stated(stated.as_ref());
         let observed = observed(&self.declaration, &self.session, &*self.observing, input);
         if let Some(mut observed) = observed {
-            let early = opened.filter(|_| of_the_past || !requests(&observed));
-            if let Some((call, request)) = &early {
+            let early = opened.filter(|(.., whole)| of_the_past || !whole || !requests(&observed));
+            if let Some((call, request, whole)) = &early {
                 let kept = Early {
                     declaration: self.declaration.clone(),
                     session: self.session.clone(),
@@ -1065,10 +1084,11 @@ impl Lines for Reader {
                     observing: Arc::clone(&self.observing),
                     sink: Arc::clone(&self.sink),
                     line: line.to_vec(),
+                    whole: *whole,
                 };
                 self.keep(call, request, Some(Arc::new(kept)));
             }
-            if of_the_past && early.is_some() {
+            if early.is_some() {
                 observed
                     .events
                     .retain(|event| !matches!(event.data, Data::PermissionRequested(_)));
@@ -1080,7 +1100,7 @@ impl Lines for Reader {
                 .collect();
             self.sink.take(observed);
             // Kept before it is said, so that no look comes too early for it.
-            if let Some((call, request)) = early
+            if let Some((call, request, _)) = early
                 && !of_the_past
                 && !self.observing.unheard()
             {
@@ -1088,8 +1108,34 @@ impl Lines for Reader {
             }
         }
         let ends = u64::try_from(line.len()).map_or(u64::MAX, |len| at.saturating_add(len));
-        if of_the_past && ends.saturating_add(1) >= self.until {
+        if of_the_past && ends.saturating_add(1) >= until {
             self.caught_up();
+        }
+    }
+
+    /// Holds back each request from now on, and tells none: nothing waits in a session that is gone.
+    fn over(&self) {
+        self.until.store(u64::MAX, Ordering::SeqCst);
+        self.behind.store(true, Ordering::SeqCst);
+    }
+
+    /// Leaves each request of which nobody was told. Where the session is gone none waits any more. Where only
+    /// the reading was given up, those that it held back may wait or not, and the context hears of them
+    /// ([`Observing::left`]); one that it did not hold back is still looked at.
+    fn left(&self) {
+        let over = self.until.load(Ordering::SeqCst) == u64::MAX;
+        let left: Vec<(String, Asked)> = {
+            let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+            let calls = open.get_mut(&self.key);
+            let left = calls.map(|calls| calls.extract_if(.., |_, asked| over || asked.held_back));
+            left.into_iter().flatten().collect()
+        };
+        for (call, asked) in left {
+            if over {
+                asked.gone(&call);
+            } else if let Some(early) = &asked.early {
+                self.observing.left(&early.unheard(&call));
+            }
         }
     }
 }
@@ -1193,7 +1239,7 @@ impl Control for ClaudeControl {
             sink,
             key: held.session.clone(),
             open: Arc::clone(&self.open),
-            until,
+            until: AtomicU64::new(until),
             behind: AtomicBool::new(until > 0),
             limited: Mutex::default(),
         });

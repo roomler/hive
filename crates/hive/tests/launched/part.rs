@@ -5123,15 +5123,16 @@ fn asking_of(
     (daemon, launched, session, folder, taken)
 }
 
-/// Writes that the turn `turn` of the own agent of `session` started, or that it ended, into the log of
-/// `daemon` as the hooks tell it.
-fn the_turn(daemon: &Daemon, session: SessionId, turn: TurnId, data: Data) {
-    written(daemon, session, turn, Source::Hook, data);
-}
-
-/// Writes `data`, which `source` told of the turn `turn` of the own agent of `session`, into the log of
-/// `daemon`.
-fn written(daemon: &Daemon, session: SessionId, turn: TurnId, source: Source, data: Data) {
+/// Writes `data`, which `source` told of the turn `turn` of `session`, into the log of `daemon`: of the
+/// `worker`, or else of the own agent of the session.
+fn written(
+    daemon: &Daemon,
+    session: SessionId,
+    worker: Option<AgentId>,
+    turn: TurnId,
+    source: Source,
+    data: Data,
+) {
     let mut stores = daemon
         .memory
         .0
@@ -5163,7 +5164,7 @@ fn written(daemon: &Daemon, session: SessionId, turn: TurnId, source: Source, da
         node: of_the_session.node,
         source,
         run: of_the_session.run,
-        agent: of_the_session.agent,
+        agent: worker.or(of_the_session.agent),
         session: Some(session),
         turn: Some(turn),
         actor: None,
@@ -5214,6 +5215,10 @@ fn a_request_that_a_session_wrote_before_its_call_is_held_reaches_the_intake_lat
             "prompt-2",
             vec![starts("prompt-1"), starts("prompt-2"), ends("prompt-1")],
         ),
+        (
+            "prompt-1",
+            vec![starts("prompt-1"), starts("worker-prompt")],
+        ),
         ("hive-untold", vec![]),
         ("prompt-1", vec![ends("prompt-1")]),
     ] {
@@ -5222,7 +5227,8 @@ fn a_request_that_a_session_wrote_before_its_call_is_held_reaches_the_intake_lat
 }
 
 /// The request of the test above. Where its call is `lost`, it is raised in the turn of that name, after
-/// the log took `told` of the turns so named, and where it is not, the daemon holds the call later.
+/// the log took `told` of the turns so named, one of a worker where its name says so, and where it is not,
+/// the daemon holds the call later.
 fn asked_early(lost: Option<&str>, told: Vec<(&str, Data)>) {
     let comes = lost.is_none();
     let home = Home::new("launched-part-early").expect("a folder");
@@ -5264,7 +5270,11 @@ fn asked_early(lost: Option<&str>, told: Vec<(&str, Data)>) {
         TurnId::derived(session, &id)
     };
     for (prompt, data) in told {
-        the_turn(&daemon, session, turn(prompt), data);
+        let worker = ExternalId::from_reported("a worker").expect("an id of an agent");
+        let worker = prompt
+            .starts_with("worker")
+            .then(|| AgentId::worker(session, &worker));
+        written(&daemon, session, worker, turn(prompt), Source::Hook, data);
     }
     daemon.within(
         "the request reaches the intake: look at Listener in crates/hive/src/daemon/launched/part.rs",
@@ -5338,13 +5348,77 @@ fn a_request_of_a_session_that_ended_is_not_raised() {
     assert_eq!(taken.requested(session), Vec::<String>::new());
 }
 
+/// A part that starts again and whose keeper gives the stream on no further than to a request says of that one
+/// that nobody was asked, and that whether it waits is not known.
+#[test]
+fn a_request_whose_stream_is_not_read_to_where_it_stood_is_said_in_the_daemons_log() {
+    let home = Home::new("launched-part-rest").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let steps = vec![
+        Step::Start { resumed_from: None },
+        Step::Await(Awaited::FollowUp),
+        asks("call-1", "Bash"),
+        asks("call-2", "Bash"),
+        Step::Await(Awaited::FollowUp),
+        Step::End { exit: 0 },
+    ];
+    let daemon = Daemon::new(home.folder()).with_kit(&kit, steps);
+    let taken = Arc::new(Taken::default());
+    let first = part_into(
+        home.folder(),
+        &kit,
+        Arc::clone(&taken) as Arc<dyn Intake>,
+        AGAIN_MOST,
+    );
+    let (daemon, launched, session, folder, _) = asking_of(&home, daemon, first, taken);
+    daemon.within("the session asks twice", || {
+        let lines = stream_lines(&folder);
+        lines
+            .iter()
+            .filter(|line| line.contains("can_use_tool"))
+            .count()
+            == 2
+    });
+    drop(launched);
+    let (own, _) = lossy_keeper(&folder, Loses::Rest);
+    let taken = Arc::new(Taken::default());
+    let mut again = part_into(
+        home.folder(),
+        &kit,
+        Arc::clone(&taken) as Arc<dyn Intake>,
+        AGAIN_MOST,
+    );
+    daemon.start(&mut again);
+    daemon.within(
+        "the daemon's log says so: look at left in crates/hive/src/daemon/launched/part.rs",
+        || {
+            daemon
+                .diagnosed()
+                .contains("its call call-1, and whether it still waits is not known")
+        },
+    );
+    assert!(!daemon.diagnosed().contains("call-2, and whether"));
+    assert_eq!(taken.requested(session), Vec::<String>::new());
+    std::fs::write(folder.join(REACH), own).expect("the keeper answers again");
+}
+
 /// A launched session asks for permissions of calls that the daemon does not hold, and its turn ends before
 /// the part looks for them. Nobody is asked any more, and the daemon's log says so of each once. It says
 /// nothing of one that the log of the session holds, as of each that was asked before a restart, after
 /// which the stream is read again: neither of one that names its call nor of one that cannot. An id of
-/// two lines stays in the one line of the log.
+/// two lines stays in the one line of the log, and one that is too long is cut there.
 #[test]
 fn a_request_that_closes_before_the_person_is_asked_is_said_in_the_daemons_log() {
+    // Only a request that the stream told can be one that names no call.
+    for (source, unread) in [(Source::LaunchStream, 0), (Source::Hook, 1)] {
+        closed_unasked(source, unread);
+    }
+}
+
+/// The log of the test above holds a request without its call that `source` told, and the daemon's log says
+/// `unread` times that nobody was asked of the one that names no call.
+fn closed_unasked(source: Source, unread: usize) {
     let home = Home::new("launched-part-unasked").expect("a folder");
     let _ends = Ends(home.folder().to_owned());
     let kit = installed(home.folder());
@@ -5354,6 +5428,7 @@ fn a_request_that_closes_before_the_person_is_asked_is_said_in_the_daemons_log()
         asks("call-1", "Bash"),
         asks("call-2", &"B".repeat(300)),
         asks("call-3", "Bash"),
+        asks(&"z".repeat(300), "Bash"),
         // The last that closes, so that the others were looked for once it is said.
         asks("call-4\nof two lines", "Bash"),
         Step::Stop,
@@ -5371,21 +5446,25 @@ fn a_request_that_closes_before_the_person_is_asked_is_said_in_the_daemons_log()
         helper(&kit, AGAIN_MOST),
         &[Capability::AnswerPermission],
     );
-    let (daemon, _launched, session, folder, taken) = asking_of(&home, daemon, launched, taken);
+    let (daemon, launched, session, folder, taken) = asking_of(&home, daemon, launched, taken);
     daemon.within("the turn of the session ends", || {
         std::fs::read_to_string(folder.join(STREAM))
             .is_ok_and(|stream| stream.contains(r#""type":"result""#))
     });
     let word = |word: &str| ExternalId::from_reported(word).expect("a word");
     let turn = TurnId::derived(session, &word("prompt-1"));
-    for (harness_id, tool) in [(Some(word("call-1")), "Bash"), (None, "unread")] {
+    let told = [
+        (Some(word("call-1")), "Bash", Source::LaunchStream),
+        (None, "unread", source),
+    ];
+    for (harness_id, tool, source) in told {
         let requested = Requested {
             harness_id,
             class: None,
             tool: word(tool),
         };
         let data = Data::PermissionRequested(requested);
-        written(&daemon, session, turn, Source::LaunchStream, data);
+        written(&daemon, session, None, turn, source, data);
     }
     let pass = || clock.advance(hive_core::time::Duration::from_millis(1_000).expect("a duration"));
     let says = |call: &str| {
@@ -5402,11 +5481,35 @@ fn a_request_that_closes_before_the_person_is_asked_is_said_in_the_daemons_log()
     pass();
     assert_eq!(
         ["call-1", "call-2", "call-3", r"call-4\nof two lines"].map(says),
-        [0, 0, 1, 1],
+        [0, unread, 1, 1],
         "{}",
         daemon.diagnosed()
     );
+    assert_eq!(
+        says(&"z".repeat(300)),
+        0,
+        "an id that is too long is not cut"
+    );
+    assert_eq!(says(&"z".repeat(ExternalId::MAX_LEN)), unread);
     assert_eq!(taken.requested(session), Vec::<String>::new());
+    // Every request is of the past to the next part, and nothing but its end wakes the look at it.
+    drop(launched);
+    let taken = Arc::new(Taken::default());
+    let mut again = part_observing(
+        HeldLater::default(),
+        every_seam(home.folder()),
+        Arc::clone(&taken) as Arc<dyn Intake>,
+        helper(&kit, AGAIN_MOST),
+        &[Capability::AnswerPermission],
+    );
+    daemon.start(&mut again);
+    daemon.within(
+        "the next part says it again: look at unasked in crates/hive/src/daemon/launched/part.rs",
+        || {
+            pass();
+            says("call-3") == 2
+        },
+    );
 }
 
 /// A launched session asks for two permissions and then a question. The person's yes and no, each
@@ -6319,10 +6422,10 @@ fn an_answer_in_the_reading_after_a_restart_goes_to_no_request_that_the_session_
 
 /// A part that starts again reads the stream of its session from the start. A request that the session
 /// closed before is given to nobody a second time, though the daemon still holds its call, and one that
-/// still waits is given once.
+/// still waits is given once. Where the session ended while no part ran, none is given.
 #[test]
 fn a_part_that_starts_again_tells_only_the_requests_that_still_wait() {
-    for asks_again in [false, true] {
+    for (asks_again, ends) in [(false, false), (true, false), (true, true)] {
         let home = Home::new("launched-part-past").expect("a folder");
         let _ends = Ends(home.folder().to_owned());
         let kit = installed(home.folder());
@@ -6359,6 +6462,10 @@ fn a_part_that_starts_again_tells_only_the_requests_that_still_wait() {
                     .any(|line| line.contains("\"type\":\"result\""))
         });
         drop(launched);
+        if ends {
+            drop(Ends(home.folder().to_owned()));
+        }
+        let expected = if ends { 1 } else { expected };
         let past = stream_lines(&folder).len();
         let taken = Arc::new(Taken::default());
         let mut again = part(&taken);
@@ -6369,10 +6476,15 @@ fn a_part_that_starts_again_tells_only_the_requests_that_still_wait() {
             "what still waits is told: look at caught_up in crates/hive-claude/src/launch/control.rs, and at written in spawn.rs",
             waits,
         );
+        if ends {
+            daemon.within("the part lets the session go", || {
+                !folder.join(REACH).exists()
+            });
+        }
         assert_eq!(
             taken.requested(session),
             vec!["call-1"; expected - 1],
-            "asks again: {asks_again}"
+            "asks again: {asks_again}, ends: {ends}"
         );
     }
 }
@@ -6468,6 +6580,8 @@ enum Loses {
     Word,
     /// The keeper is not asked, and refuses.
     Ask,
+    /// The keeper gives the stream on up to the first request of a permission, and then refuses.
+    Rest,
 }
 
 /// Puts a way to the keeper of the session in `folder` in its place, which proves itself and then
@@ -6511,6 +6625,11 @@ fn lossy_keeper(folder: &Path, loses: Loses) -> (Vec<u8>, Arc<AtomicUsize>) {
                 Loses::Word => {
                     pass(&mut from_far, None);
                     let _ = (&near).write_all(b"{\"tell\":\"later\"}\n");
+                }
+                Loses::Rest => {
+                    while !pass(&mut from_far, Some(&near)).contains("can_use_tool") {}
+                    let refused = Tell::Refused { why: "no".into() };
+                    let _ = hive::daemon::launched::keeper::write_tell(&mut &near, &refused, &[]);
                 }
                 Loses::Ask => {
                     let refused = Tell::Refused { why: "no".into() };

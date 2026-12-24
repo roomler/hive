@@ -393,6 +393,8 @@ fn follow(
     kept.took(folder, from);
     std::thread::Builder::new().spawn(move || {
         let gave_up = |why: String| {
+            // First, since whoever sees that the follow broke may take the session up again at once.
+            lines.left();
             spawn.gave(&process, from, Given::Broken);
             diagnostics.say(format!(
                 "The daemon follows the launched session in {process} no more: {why}"
@@ -458,6 +460,7 @@ fn follow(
             match asked_again(&*clock, most, &reach, &Ask::Follow { from: next }) {
                 Ok(again) => connection = again,
                 Err(error) if gone(&error) && keeper_ended(reach.keeper) => {
+                    lines.over();
                     return gave_up(match replay(&process, next, &*lines) {
                         Ok(()) => {
                             spawn.gave(&process, from, Given::Whole);
@@ -851,7 +854,10 @@ impl Spawn for KeeperSpawn {
         if !gone(&error) || keeper.is_some_and(|id| !keeper_ended(id)) {
             return Err(error);
         }
-        replay(process, from, &*lines)?;
+        lines.over();
+        let read = replay(process, from, &*lines);
+        lines.left();
+        read?;
         self.gave(process, from, Given::Whole);
         Err(io::Error::new(
             io::ErrorKind::NotConnected,
