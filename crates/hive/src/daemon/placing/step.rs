@@ -7,7 +7,8 @@
 //! - **A refusal** of a budget is `budget.refused` in the envelope of the ask, and before it
 //!   `budget.reached` where the budget is reached and no event says so yet ([`of_refusal`]). The log
 //!   as the writer sees it is asked, in the job that writes, so one is written for a budget and a day,
-//!   or for a run, until its cap changes.
+//!   or for a run, until its cap changes. A refusal of work of which nobody knows the tier has the first of
+//!   the two alone ([`of_reached`]), since the second names the tier.
 //! - **A worker whose call has its result** ([`ran`]) is decided by `placement.decided` in its own
 //!   envelope, in the batch of that result and at the time of the call ([`of_worker`]). Shadow mode may
 //!   have decided the worker at its start, before the result came, and of two decisions the first by its
@@ -39,7 +40,7 @@ use hive_claude::sessions::profile_of;
 use hive_claude::versions::worker;
 use hive_core::account::Account;
 use hive_core::clock::{Clock, Entropy, draw};
-use hive_core::event::budget::BudgetPlace;
+use hive_core::event::budget::{BudgetPlace, Reached};
 use hive_core::event::placement::{Decided, Level};
 use hive_core::event::{Data, Event, EventFields, EventId, Source};
 use hive_core::id::{AgentId, ExternalId, NodeId, RunId, SessionId, TurnId};
@@ -58,7 +59,7 @@ use super::desk::{Desk, Went, stopped, unheld};
 use super::worker::NoFacts;
 use crate::cli::hook::starts_workers;
 use crate::daemon::ruled::{NotReached, SAID_EVERY_MS, late};
-use crate::enforce::record::Refusal;
+use crate::enforce::record::{ReachedBudget, Refusal};
 use crate::enforce::worker::Record;
 use crate::enforce::{NAME, SCRIPT, SPAWNS};
 use crate::rules::hook::{Decided as Asking, NotRecorded, decisions};
@@ -240,43 +241,66 @@ pub fn of_refusal(
     (told, zone, accounts): (&Told, &Zone, &[Account]),
     made: (&dyn Clock, &dyn Entropy),
 ) -> Result<Vec<Event>, NotRecorded> {
-    let now = made.0.now();
-    let mut events = Vec::new();
-    let reached = match (&refusal.reached, stands(refusal)) {
-        (Some(reached), Some(budget)) => {
-            let day = reached.day.map(|day| zone.day(day.from));
-            match told.reached(&budget, day, zone, accounts) {
-                Some(said) => Some(said),
-                None => {
-                    let stood = Stood {
-                        node: stood.node,
-                        run: refusal.run,
-                        agent: None,
-                        session: None,
-                        turn: None,
-                    };
-                    let event = event(stood, now, Data::BudgetReached(reached.clone()), made)?;
-                    let id = event.id;
-                    events.push(event);
-                    Some(id)
-                }
-            }
-        }
-        _ => None,
+    let around = (told, zone, accounts);
+    let (reached, first) = match &refusal.reached {
+        Some(reached) => said((reached, refusal.run), stood.node, around, made)?,
+        None => (None, None),
     };
-    events.push(event(
-        stood,
-        now,
-        Data::BudgetRefused(refusal.refused(reached)),
-        made,
-    )?);
-    Ok(events)
+    let refused = Data::BudgetRefused(refusal.refused(reached));
+    let refused = event(stood, made.0.now(), refused, made)?;
+    Ok(first.into_iter().chain([refused]).collect())
 }
 
-/// The budget that refused the work, at its place, where the event of it names one.
-fn stands(refusal: &Refusal) -> Option<Budget> {
-    let place = match &refusal.reached.as_ref()?.budget {
-        BudgetPlace::Run {} => Place::Run(refusal.run?),
+/// The event of the budget that `alone` refused work of which nobody knows the tier, on `node`, or `None`
+/// where `told` holds one that stands. The log has no kind for that refusal.
+///
+/// # Errors
+///
+/// As [`of_refusal`].
+pub fn of_reached(
+    alone: &ReachedBudget,
+    node: NodeId,
+    around: (&Told, &Zone, &[Account]),
+    made: (&dyn Clock, &dyn Entropy),
+) -> Result<Option<Event>, NotRecorded> {
+    Ok(said((&alone.reached, alone.run), node, around, made)?.1)
+}
+
+/// The id of the event that says that a budget is `reached`, which stands in `run` where it is one of a run,
+/// and the event itself where `told` holds none that stands.
+fn said(
+    (reached, run): (&Reached, Option<RunId>),
+    node: NodeId,
+    (told, zone, accounts): (&Told, &Zone, &[Account]),
+    made: (&dyn Clock, &dyn Entropy),
+) -> Result<(Option<EventId>, Option<Event>), NotRecorded> {
+    let Some(budget) = stands(reached, run) else {
+        return Ok((None, None));
+    };
+    let day = reached.day.map(|day| zone.day(day.from));
+    if let Some(said) = told.reached(&budget, day, zone, accounts) {
+        return Ok((Some(said), None));
+    }
+    let stood = Stood {
+        node,
+        run,
+        agent: None,
+        session: None,
+        turn: None,
+    };
+    let event = event(
+        stood,
+        made.0.now(),
+        Data::BudgetReached(reached.clone()),
+        made,
+    )?;
+    Ok((Some(event.id), Some(event)))
+}
+
+/// The budget that is `reached`, at its place, where the event of it names one.
+fn stands(reached: &Reached, run: Option<RunId>) -> Option<Budget> {
+    let place = match &reached.budget {
+        BudgetPlace::Run {} => Place::Run(run?),
         BudgetPlace::Project { project } => Place::Project(*project),
         BudgetPlace::Account {
             account: AccountRef::Listed { account },
@@ -285,7 +309,7 @@ fn stands(refusal: &Refusal) -> Option<Budget> {
     };
     Some(Budget {
         place,
-        cap: refusal.bound.cap,
+        cap: reached.cap,
     })
 }
 
@@ -641,6 +665,41 @@ mod tests {
             panic!("{next:?}");
         };
         assert_eq!(names(work), Some(reached.id), "{RULES}");
+    }
+
+    #[test]
+    fn a_reached_budget_is_written_once_also_where_no_refusal_stands_beside_it() {
+        let project = BudgetPlace::Project {
+            project: project_id(1),
+        };
+        let (_world, refusal) = refused("step-alone", project, None, 1_000_000);
+        let alone = ReachedBudget {
+            reached: refusal.reached.clone().expect("a reached budget"),
+            run: refusal.run,
+        };
+        let (clock, ids) = (StampClock(at(10)), Counts::default());
+        let (zone, accounts) = (Zone::utc(), World::accounts());
+        let write = |told: &Told| {
+            let around = (told, &zone, accounts.as_slice());
+            let node = super::super::world::node();
+            of_reached(&alone, node, around, (&clock, &ids)).expect("an event of a test")
+        };
+        let first = write(&Told::default()).expect("the first is written");
+        assert!(matches!(first.data, Data::BudgetReached(_)), "{RULES}");
+        assert_eq!((first.run, first.session), (None, None), "{RULES}");
+        let told = told(std::slice::from_ref(&first));
+        assert_eq!(write(&told), None, "one of the day stands: {RULES}");
+        // A refusal beside it names that one.
+        let around = (&told, &zone, accounts.as_slice());
+        let next = of_refusal(&refusal, stood(), around, (&clock, &ids));
+        let next = next.expect("events of a test");
+        let names: Vec<_> = (next.iter())
+            .map(|event| match &event.data {
+                Data::BudgetRefused(refused) => refused.reached,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(names, [Some(first.id)], "{RULES}");
     }
 
     #[test]

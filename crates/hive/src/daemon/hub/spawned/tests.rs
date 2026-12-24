@@ -640,8 +640,8 @@ fn a_spawn_over_a_budget_is_refused_and_the_log_names_the_budget_once() {
 
 /// Nobody knows the routes of the project, since its file of them never loaded, and its day is reached. The
 /// budget alone refuses the call, once and in its own words, whether the call starts a worker or a script of
-/// some: nothing is said of the routes, nothing is held, and the call is not rewritten. The log has no kind
-/// for the refusal of a worker that has no tier.
+/// some: nothing is said of the routes, nothing is held, and the call is not rewritten. The log says once that
+/// the budget is reached. It has no kind for the refusal of a worker that has no tier.
 #[test]
 fn a_reached_budget_alone_refuses_a_worker_whose_routes_nobody_knows() {
     for level in [Level::Advise, Level::Enforce] {
@@ -681,7 +681,7 @@ fn a_reached_budget_alone_refuses_a_worker_whose_routes_nobody_knows() {
                 }
                 assert_eq!(played.desk.stands(), (0, 0), "{case}");
             }
-            assert_eq!(played.enforced(), Vec::<&str>::new(), "{case}");
+            assert_eq!(played.enforced(), ["reached"], "of both calls, {case}");
         }
     }
 }
