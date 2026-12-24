@@ -657,6 +657,65 @@ fn a_project_whose_files_disagree_is_none_in_which_a_rule_holds() {
     }
 }
 
+/// Of two files that disagree about a project one may stand, and the tree holds the project by that one: the
+/// file of a main checkout goes before that of its worktree, and that of a folder which the home lists before
+/// one that was only found. Which of the two that is, a session can change with a file or a `.git` of its own.
+/// So the project is in the list only where they agree, with the one path that they give, and with it what
+/// lies below it.
+#[test]
+fn a_project_that_one_file_holds_in_the_tree_against_another_is_none_in_which_a_rule_holds() {
+    let of = |last: char, name: &str, parent: &str| {
+        format!(
+            "id = \"{}\"\nname = \"{name}\"\nparent = \"{parent}\"\n",
+            id(last)
+        )
+    };
+    let listing = "[[workspace]]\npath = \"/work/one\"\n";
+    let git = "gitdir: /work/one/.git/worktrees/two\n";
+    let whole = ["top", "top/shop", "top/shop/part"];
+    for (listing, git) in [(listing, ""), ("", git), (listing, git)] {
+        for (of_two, held) in [
+            (of('2', "shop", "top"), &whole[..]),
+            (of('2', "store", "top"), &["top"]),
+            (of('4', "shop", "top"), &["top"]),
+        ] {
+            let mut files = vec![
+                ("home/inbox.toml", in_projects("\"top\"")),
+                (
+                    "home/projects/top/project.toml",
+                    format!("id = \"{}\"\n{listing}", id('1')),
+                ),
+                ("/work/one/.hive/project.toml", of('2', "shop", "top")),
+                ("/work/two/.hive/project.toml", of_two.clone()),
+                ("/work/part/.hive/project.toml", of('3', "part", "top/shop")),
+            ];
+            if !git.is_empty() {
+                files.push(("/work/one/.git/HEAD", "ref: refs/heads/main\n".to_owned()));
+                files.push(("/work/two/.git", git.to_owned()));
+            }
+            for roots in [
+                ["/work/one", "/work/two", "/work/part"],
+                ["/work/part", "/work/two", "/work/one"],
+            ] {
+                let laid = laid(&files, &roots);
+                let tree = project::tree(&laid).projects;
+                let stands = tree.iter().any(|one| one.id.to_string() == id('2'));
+                assert!(
+                    stands,
+                    "the premise: the tree holds it by the file that stands: {of_two}, {listing:?}, {git:?}"
+                );
+                let paths = projects(&laid).into_iter().map(|at| at.path);
+                assert_eq!(
+                    paths.collect::<Vec<_>>(),
+                    held,
+                    "a rule is confirmed for a project of which a file says something else: placed in crates/hive-registry/src/kinds/inbox/mod.rs, {of_two}"
+                );
+                assert_eq!(self::held(&laid), held);
+            }
+        }
+    }
+}
+
 /// A rule is declared for what either of two files says that disagree about a project, so that one that asks
 /// goes on asking. Nothing is confirmed until they agree, since the later one of them does not read.
 #[test]
