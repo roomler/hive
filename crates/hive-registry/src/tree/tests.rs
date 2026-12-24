@@ -26,7 +26,7 @@ fn text_of(project: usize) -> String {
 }
 
 /// The id of a project.
-fn id(project: usize) -> ProjectId {
+pub(super) fn id(project: usize) -> ProjectId {
     text_of(project)
         .parse()
         .unwrap_or_else(|_| panic!("{project} makes an id"))
@@ -38,7 +38,7 @@ const NONE: &str = "none";
 /// Loads a home and repositories. A file is the folder of its root, and its text. A folder that starts
 /// with `projects/` is one that the home keeps. A root whose text is [`NONE`] has no project file. Each of
 /// `trees` is a worktree, with its main checkout.
-fn loaded(files: &[(String, String)], trees: &[(&str, &str)]) -> Snapshot {
+pub(super) fn loaded(files: &[(String, String)], trees: &[(&str, &str)]) -> Snapshot {
     let (memory, roots) = written(files, trees);
     load(&Kinds::new().with(ProjectKind), &roots, &memory)
 }
@@ -73,7 +73,7 @@ type Texts<'a> = Vec<(&'a str, usize, &'a str)>;
 type Trees<'a> = Vec<(&'a str, &'a str)>;
 
 /// The snapshot of files written by hand: the folder, the project whose id the file gives, and the rest.
-fn world(files: &[(&str, usize, &str)]) -> Snapshot {
+pub(super) fn world(files: &[(&str, usize, &str)]) -> Snapshot {
     world_with(files, &[])
 }
 
@@ -102,7 +102,7 @@ fn world_with(files: &[(&str, usize, &str)], trees: &[(&str, &str)]) -> Snapshot
 }
 
 /// The origin of a checkout.
-fn checkout(folder: &str) -> Origin {
+pub(super) fn checkout(folder: &str) -> Origin {
     Origin::Root(Root::Repository(PathBuf::from(folder)))
 }
 
@@ -129,11 +129,11 @@ fn own(project: usize) -> String {
     format!("/of/{project}")
 }
 
-fn handle(text: &str) -> Handle {
+pub(super) fn handle(text: &str) -> Handle {
     Handle::try_from(text.to_owned()).unwrap_or_else(|_| panic!("{text} is a handle"))
 }
 
-fn landscape(text: &str) -> LandscapeName {
+pub(super) fn landscape(text: &str) -> LandscapeName {
     text.parse()
         .unwrap_or_else(|_| panic!("{text} names a landscape"))
 }
@@ -760,7 +760,7 @@ const ASKED: [&str; 7] = [
 
 /// What a drawn file says: whether it seals, and which entries of each list it has.
 #[derive(Clone, Debug)]
-struct Drawn {
+pub(super) struct Drawn {
     /// Whether the home keeps it. That counts for the first file of a project alone.
     kept: bool,
     sealed: bool,
@@ -790,7 +790,7 @@ fn drawn() -> impl Strategy<Value = Drawn> {
 }
 
 /// A drawn tree: for each project the one that its parent is drawn from, and one to three checkouts.
-fn projects() -> impl Strategy<Value = Vec<(usize, Vec<Drawn>)>> {
+pub(super) fn projects() -> impl Strategy<Value = Vec<(usize, Vec<Drawn>)>> {
     proptest::collection::vec(
         (
             any::<proptest::sample::Index>(),
@@ -809,6 +809,15 @@ fn projects() -> impl Strategy<Value = Vec<(usize, Vec<Drawn>)>> {
 
 /// The snapshot of a drawn tree.
 fn snapshot_of(projects: &[(usize, Vec<Drawn>)]) -> Snapshot {
+    snapshot_with(projects, &|_, _| String::new())
+}
+
+/// The snapshot of a drawn tree, with more lines under `[limits]` for each file, by its project and its
+/// place among the files of that.
+pub(super) fn snapshot_with(
+    projects: &[(usize, Vec<Drawn>)],
+    more: &dyn Fn(usize, usize) -> String,
+) -> Snapshot {
     let mut paths: Vec<String> = vec![String::new()];
     let mut files = Vec::new();
     for (at, (parent, drawn)) in projects.iter().enumerate() {
@@ -832,11 +841,12 @@ fn snapshot_of(projects: &[(usize, Vec<Drawn>)]) -> Snapshot {
                 }
             };
             let text = format!(
-                "id = \"{}\"\nname = \"p{project}\"\n{parent}sealed = {}\n[limits]\n{}{}{}",
+                "id = \"{}\"\nname = \"p{project}\"\n{parent}sealed = {}\n[limits]\n{}{}{}{}",
                 text_of(project),
                 one.sealed,
                 list("handles", &one.handles),
                 list("landscapes", &one.landscapes),
+                more(project, n),
                 match one.kept && n == 0 {
                     true => listing(&own(project)),
                     false => String::new(),
@@ -854,7 +864,7 @@ fn snapshot_of(projects: &[(usize, Vec<Drawn>)]) -> Snapshot {
 }
 
 /// What the work of a project is given of all that may be asked for: each handle and each landscape.
-fn given(snapshot: &Snapshot, project: usize) -> Vec<(&'static str, bool)> {
+pub(super) fn given(snapshot: &Snapshot, project: usize) -> Vec<(&'static str, bool)> {
     let grants = granted(snapshot, project, &own(project));
     assert!(
         matches!(grants, Ok(_) | Err(NotKnown::NotKept)),
