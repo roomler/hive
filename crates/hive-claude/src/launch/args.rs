@@ -131,6 +131,9 @@ pub enum Arg {
     AddDir(PathBuf),
     /// `--mcp-config <file>`: the connectors of the role and the project (B55).
     McpConfig(PathBuf),
+    /// `--settings <file>`: the settings of the session's own folder, which hold the hooks of a
+    /// launched session and nothing else ([`super::rules`]).
+    Settings(PathBuf),
     /// `--strict-mcp-config`: no MCP server but those of `--mcp-config`.
     StrictMcpConfig,
 }
@@ -160,6 +163,7 @@ impl Arg {
             | Self::PermissionPromptStdio
             | Self::Agent(_) => Effect::Neutral,
             Self::PermissionMode(Mode::Default | Mode::Plan | Mode::DontAsk)
+            | Self::Settings(_)
             | Self::StrictMcpConfig => Effect::Narrows,
             Self::PermissionMode(mode) => Effect::Widens(Widening::Mode(*mode)),
             Self::Agents(_) => Effect::Widens(Widening::Agents),
@@ -187,6 +191,7 @@ impl Arg {
             Self::Agent(_) => "--agent",
             Self::AddDir(_) => "--add-dir",
             Self::McpConfig(_) => "--mcp-config",
+            Self::Settings(_) => "--settings",
             Self::StrictMcpConfig => "--strict-mcp-config",
         }
     }
@@ -207,7 +212,9 @@ impl Arg {
             Self::Model(setting) | Self::Effort(setting) => Some(Value::Text(setting.reported())),
             Self::Agent(role) => Some(Value::Text(Cow::Borrowed(role.as_str()))),
             Self::Agents(json) => Some(Value::Text(Cow::Borrowed(json))),
-            Self::AddDir(path) | Self::McpConfig(path) => Some(Value::Path(path)),
+            Self::AddDir(path) | Self::McpConfig(path) | Self::Settings(path) => {
+                Some(Value::Path(path))
+            }
         }
     }
 

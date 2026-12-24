@@ -15,25 +15,28 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use hive_adapter::suite::{Asking, Controls, Recording, StandIn, Take};
-use hive_adapter::{Adapter, Cx, HarnessVersion, Known, Launch, Tree};
+use hive_adapter::{Adapter, Cx, HarnessVersion, Known, Launch, Observed, Sink, Tree};
 use hive_claude::adapter::{ClaudeCode, harness};
 use hive_claude::launch::args::Definition;
 use hive_claude::launch::control::{Definitions, Logins, Observing, Seams};
 use hive_claude::launch::env::{EnvPlan, Login};
+use hive_claude::launch::rules::Hook;
 use hive_claude::launch::spawn::{Lines, Plan, Spawn};
 use hive_claude::setup::{Entries, Form, STATUS_WORDS};
 use hive_claude::steer::QUESTION_TOOL;
 use hive_core::clock::{SeededEntropy, SimulatedClock};
 use hive_core::event::Source;
-use hive_core::id::{ExternalId, NodeId, RANDOM_BYTES, SessionId};
-use hive_core::placement::{AccountRef, DialSetting};
+use hive_core::id::{ExternalId, NodeId, RANDOM_BYTES, SessionId, WorkspaceId};
+use hive_core::placement::{AccountRef, DialSetting, Placement, PlacementFields};
 use hive_core::spine::EndCause;
 use hive_core::time::Timestamp;
 use hive_testkit::fake::claude::HARNESS;
 use hive_testkit::fake::claude::stream::{KeySource, Stream};
 use hive_testkit::fake::dialect::Started;
-use hive_testkit::fake::install::{Install, Installed};
+use hive_testkit::fake::install::{Folder, Install, Installed};
+use hive_testkit::fake::script::{Awaited, SCRIPT, Script, Step, Timed, ToolEnd};
 use hive_testkit::runner::home::Home;
+use hive_testkit::runner::process::Deadline;
 use hive_testkit::suite::{Brief, Fixture};
 use serde_json::{Value, json};
 
@@ -121,15 +124,30 @@ fn folders_in(home: &Path) -> (PathBuf, PathBuf) {
 /// The adapter that controls the harness that `spawn` starts, whose sessions have their folders in
 /// `home`.
 fn controlling(home: &Path, spawn: Arc<dyn Spawn>, store: Arc<Store>) -> ClaudeCode {
-    ClaudeCode::controlling(Seams {
+    ClaudeCode::controlling(seams(
+        home,
+        spawn,
+        store,
+        Hook {
+            binary: home.join("hive"),
+            home: home.to_owned(),
+        },
+    ))
+}
+
+/// The seams of the control of that adapter, whose launches give their sessions `hook`.
+fn seams(home: &Path, spawn: Arc<dyn Spawn>, store: Arc<Store>, hook: Hook) -> Seams {
+    Seams {
         spawn,
         logins: Arc::new(OwnLogin),
         definitions: Arc::new(NoDefinition),
         // Windows starts a program by its whole name alone, and a launch refuses any other.
         program: home.join(format!("claude{}", std::env::consts::EXE_SUFFIX)),
         sessions: home.join("sessions"),
+        hook,
+        managed: Vec::new(),
         observing: store,
-    })
+    }
 }
 
 /// A line `can_use_tool` of the call `call` of the tool `tool`.
@@ -533,6 +551,8 @@ mod as_a_program {
             // What an earlier process of the session wrote went to the lines of its own launch.
             let session = plan.session.reported().into_owned();
             let before = self.folder()?.stream(&session).len();
+            #[cfg(windows)]
+            through_the_shell(&plan.args)?;
             self.install.start(&plan.args)?;
             self.follow(&session, before, lines)?;
             Ok(session)
@@ -586,6 +606,196 @@ mod as_a_program {
             true,
         )
         .speaking(HARNESS, Brief::FirstPrompt)
+    }
+
+    /// The version of the harness of the test below, which the declaration tests.
+    const VERSION: &str = "2.1.347";
+
+    /// The harness's id of the session of the test below, invented.
+    const NEW: &str = "2f6c1a7e-4b0d-4d58-9e63-7a1b5c8d0e24";
+
+    /// A sink that keeps nothing: the test below reads the stream that the harness wrote.
+    struct Nowhere;
+
+    impl Sink for Nowhere {
+        fn take(&self, _: Observed) {}
+    }
+
+    /// Has the hooks of the settings file that the words `args` name run their batch file by the shell of
+    /// Windows, before the words that the launch gave them. A harness starts a hook that names its
+    /// words as a program, which a batch file is not, and the program of Hive, for which the batch
+    /// file of a test stands, is one. A hook that names a program stays as it is.
+    #[cfg(windows)]
+    fn through_the_shell(args: &[String]) -> io::Result<()> {
+        let Some(file) = args
+            .iter()
+            .position(|word| word == "--settings")
+            .and_then(|at| args.get(at + 1))
+        else {
+            return Ok(());
+        };
+        let mut settings: Value = serde_json::from_slice(&std::fs::read(file)?)?;
+        let hooks = settings["hooks"].as_object_mut().into_iter().flatten();
+        for (_, groups) in hooks {
+            for group in groups.as_array_mut().into_iter().flatten() {
+                for hook in group["hooks"].as_array_mut().into_iter().flatten() {
+                    let program = hook["command"].as_str().unwrap_or_default().to_owned();
+                    if !program.ends_with(".cmd") {
+                        continue;
+                    }
+                    let given = hook["args"].as_array().cloned().unwrap_or_default();
+                    // Behind `call` the shell takes a path with a space as it is quoted.
+                    let before = ["/d", "/c", "call", program.as_str()].map(Value::from);
+                    hook["args"] = before.into_iter().chain(given).collect();
+                    hook["command"] = std::env::var("ComSpec").map_err(io::Error::other)?.into();
+                }
+            }
+        }
+        std::fs::write(file, settings.to_string())
+    }
+
+    /// Writes the stand-in of Hive's program into `folder`, which answers every hook with `answer`
+    /// and keeps its latest input beside itself, and gives its path.
+    fn answering(folder: &Path, answer: &str) -> PathBuf {
+        std::fs::create_dir_all(folder).expect("a folder of the program");
+        std::fs::write(folder.join("answer.json"), answer).expect("the answer");
+        #[cfg(windows)]
+        let (name, text) = (
+            "hive.cmd",
+            "@findstr \"^\" > \"%~dp0input.json\"\r\n@type \"%~dp0answer.json\"\r\n",
+        );
+        #[cfg(unix)]
+        let (name, text) = (
+            "hive",
+            "#!/bin/sh\nhere=$(dirname \"$0\")\ncat > \"$here/input.json\"\ncat \"$here/answer.json\"\n",
+        );
+        let program = folder.join(name);
+        std::fs::write(&program, text).expect("the program");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))
+                .expect("a program that runs");
+        }
+        program
+    }
+
+    /// The hook that a launch gives its session runs before a call, and the harness waits for its
+    /// answer: a refusal by a rule stops the call, and an empty answer lets it run. The entries of
+    /// the profile alone could not do that, since they do not wait.
+    #[test]
+    fn a_refusal_by_a_rule_stops_the_call_of_a_launched_session() {
+        for refuses in [true, false] {
+            let home = Home::new("claude-rule").expect("a folder of a test");
+            let (workspace, profile) = folders_in(home.folder());
+            let refusal = json!({ "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": "a rule refuses the call",
+            } });
+            let answer = if refuses {
+                refusal.to_string()
+            } else {
+                String::new()
+            };
+            let program = answering(&home.folder().join("the program"), &answer);
+            let kit = hive_testkit::fake::args::program().unwrap_or_else(|why| panic!("{why:?}"));
+            let install = Arc::new(
+                Folder::with_dialect(home.folder().join("kit"), kit, HARNESS)
+                    .expect("the installed harness"),
+            );
+            install.install(Some(
+                HarnessVersion::from_reported(VERSION).expect("a version"),
+            ));
+            install.script(Script {
+                script: SCRIPT,
+                harness: HARNESS.into(),
+                version: Some(VERSION.into()),
+                session: NEW.into(),
+                parent: None,
+                model: "claude-orchard-1".into(),
+                workspace: "orchard".into(),
+                start_ms: at().unix_millis(),
+                steps: [
+                    Step::Start { resumed_from: None },
+                    Step::Await(Awaited::FollowUp),
+                    Step::Tool {
+                        id: "coordinator.t1".into(),
+                        name: "Bash".into(),
+                        input: "cargo test".into(),
+                        takes_ms: 100,
+                        ends: ToolEnd::Result { text: "ok".into() },
+                    },
+                    Step::Await(Awaited::Stop),
+                ]
+                .into_iter()
+                .zip(0..)
+                .map(|(step, turn_of)| Timed {
+                    at_ms: turn_of * 1000,
+                    turn_of,
+                    step,
+                })
+                .collect(),
+            });
+            let adapter = ClaudeCode::controlling(seams(
+                home.folder(),
+                Arc::new(Installation {
+                    install: Arc::clone(&install) as Arc<dyn Install>,
+                    followers: Mutex::default(),
+                }),
+                Arc::default(),
+                Hook {
+                    binary: program.clone(),
+                    home: home.folder().to_owned(),
+                },
+            ));
+            let control = adapter.control().expect("the adapter controls");
+            let version = HarnessVersion::from_reported(VERSION).expect("a version");
+            let tested = adapter
+                .declaration()
+                .tested(&version)
+                .expect("a tested version");
+            let harness_id = ExternalId::from_reported(NEW).expect("an id");
+            let mut launch = Launch::new(
+                SessionId::derived(&harness(), None, &harness_id),
+                Placement::new(PlacementFields::Observed {
+                    harness: harness(),
+                    node: NodeId::new(at(), [3; RANDOM_BYTES]),
+                    workspace: WorkspaceId::new(at(), [4; RANDOM_BYTES]),
+                    model: Some(
+                        DialSetting::try_from("claude-orchard-1".to_owned()).expect("a model"),
+                    ),
+                    effort: None,
+                    account: None,
+                })
+                .expect("a placement"),
+                workspace,
+                profile,
+                "Pick the apples.".to_owned(),
+            );
+            launch.harness_id = Some(harness_id);
+            control
+                .launch(launch, &tested, Arc::new(Nowhere))
+                .expect("the session is launched");
+            let folder = Installed::at(install.folder().expect("a folder").to_owned());
+            let said = || String::from_utf8_lossy(&folder.stream(NEW)).into_owned();
+            let deadline = Deadline::after(Duration::from_secs(60));
+            let (_open, pause) = mpsc::channel::<()>();
+            while !said().contains("tool_result") {
+                assert!(install.runs(NEW), "the harness ended: {}", said());
+                assert!(!deadline.passed(), "the call did not end: {}", said());
+                let _ = pause.recv_timeout(LOOKED_AGAIN);
+            }
+            assert_eq!(
+                said().contains("a rule refuses the call"),
+                refuses,
+                "look at settings in crates/hive-claude/src/launch/rules.rs: {}",
+                said()
+            );
+            let input = std::fs::read(program.with_file_name("input.json")).expect("a hook ran");
+            let input: Value = serde_json::from_slice(&input).expect("the input reads");
+            assert_eq!(input["session_id"], NEW, "{input}");
+        }
     }
 
     hive_testkit::harness_suite!(fixture);

@@ -20,6 +20,9 @@
 //!   the launch has one, which names the session's own model and no effort ([`render::agents`]);
 //! - the connectors of the role and the project, where the person defined any, in a file of the
 //!   session's own folder that `--mcp-config` names ([`render::write_connectors`]);
+//! - the hooks that wait, at each point where a rule of the person can act, in a settings file of
+//!   the session's own folder that `--settings` names ([`rules`]), and beside the profile's hooks,
+//!   which report the session;
 //! - no flag that widens what the session may do, unless the person's definition asks for it
 //!   ([`args::render`]).
 //!
@@ -32,6 +35,7 @@ pub mod args;
 pub mod control;
 pub mod env;
 pub mod profile;
+pub mod rules;
 pub mod spawn;
 pub mod stream;
 
@@ -122,6 +126,10 @@ pub enum Refused {
     NoBrief,
     /// The profile has not been set up for Hive (B12's setup), so its hooks would not report.
     NotSetUp,
+    /// This settings file keeps Hive's hooks from running (`disableAllHooks`, or in the managed
+    /// settings `allowManagedHooksOnly`), so no hook would report the session and no rule would act
+    /// in it.
+    HooksOff(Where),
     /// This settings file is there and does not read as JSON.
     Unread(Where),
     /// This settings file sets this variable, which overrides what Hive sets in one place.
@@ -167,6 +175,15 @@ impl fmt::Display for Refused {
             Self::NotSetUp => {
                 f.write_str("the profile is not set up for Hive: run `hive setup claude` on it first")
             }
+            Self::HooksOff(Where::Managed) => write!(
+                f,
+                "{} keep Hive's hooks from running, so no hook would report the session and no rule would act in it: ask the administrator of the machine to allow the hooks of the user",
+                Where::Managed
+            ),
+            Self::HooksOff(at) => write!(
+                f,
+                "{at} turns every hook off, so no hook would report the session and no rule would act in it: take `disableAllHooks` out"
+            ),
             Self::Unread(at) => write!(f, "{at} does not read as JSON"),
             Self::Overridden(at, name) => write!(
                 f,
@@ -361,6 +378,7 @@ pub fn plan(
         args.push(Arg::Agents(render::agents(role)));
         args.push(Arg::Agent(role.name.clone()));
     }
+    args.push(Arg::Settings(rules::file(&folder)));
     if definition.connectors.is_some() {
         args.push(Arg::McpConfig(render::connectors_file(&folder)));
     }

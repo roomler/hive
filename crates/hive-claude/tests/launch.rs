@@ -22,6 +22,7 @@ use hive_adapter::{
     Observed, OpenCall, OpenRequest, Reach, Sink, Steer, Tested, Tree,
 };
 use hive_claude::adapter::{declaration, harness};
+use hive_claude::hooks::point::HookPoint;
 use hive_claude::launch::args::{Arg, Asked, Definition, Effect, Mode, Widening, render};
 use hive_claude::launch::control::{
     AsksAQuestion, ClaudeControl, Definitions, Judged, Logins, Observing, Seams, ShownAnother,
@@ -32,11 +33,13 @@ use hive_claude::launch::env::{
     make_anthropic_folder, only_its_user,
 };
 use hive_claude::launch::profile::{HELPER, LOCAL, PROJECT, Settings, Where};
+use hive_claude::launch::rules::{self, Hook};
 use hive_claude::launch::spawn::{Held, Lines, Plan as SpawnPlan, Spawn};
 use hive_claude::launch::{
     COMMAND_LINE_MOST, Refused, Start, command_line_length, folder, is_uuid, native, plan,
 };
 use hive_claude::render::{RoleDefinition, agents, connectors_file, connectors_folder};
+use hive_claude::setup::launched::Launched;
 use hive_claude::setup::{Entries, Form, STATUS_WORDS};
 use hive_claude::steer::{DENIED, QUESTION_TOOL};
 use hive_core::clock::{SeededEntropy, SimulatedClock};
@@ -116,6 +119,7 @@ fn palette() -> Vec<Arg> {
         | Arg::Agent(_)
         | Arg::AddDir(_)
         | Arg::McpConfig(_)
+        | Arg::Settings(_)
         | Arg::StrictMcpConfig => (),
     };
     let mut args = vec![
@@ -134,6 +138,7 @@ fn palette() -> Vec<Arg> {
         Arg::Agent(role("reviewer")),
         Arg::AddDir("elsewhere".into()),
         Arg::McpConfig("mcp.json".into()),
+        Arg::Settings("hooks.json".into()),
         Arg::StrictMcpConfig,
     ];
     args.extend(Mode::ALL.into_iter().map(Arg::PermissionMode));
@@ -1039,6 +1044,7 @@ fn a_launch_is_refused_for_the_first_check_that_fails_in_their_order() {
             project: Some(b"{,}".to_vec()),
             local: None,
             root_local: None,
+            managed: Vec::new(),
         },
     };
     let mut seen = Vec::new();
@@ -1303,6 +1309,8 @@ struct Recorder {
     lines: Mutex<Option<Arc<dyn Lines>>>,
     /// The kind of the error of each attach from now, where one fails.
     attach_fails: Mutex<Option<std::io::ErrorKind>>,
+    /// The texts that the environment of the latest process that it started states.
+    stated: Mutex<Vec<(String, String)>>,
 }
 
 impl Recorder {
@@ -1315,6 +1323,7 @@ impl Recorder {
             meanwhile: Mutex::default(),
             lines: Mutex::default(),
             attach_fails: Mutex::default(),
+            stated: Mutex::default(),
         })
     }
 
@@ -1328,6 +1337,7 @@ impl Recorder {
             meanwhile: Mutex::default(),
             lines: Mutex::default(),
             attach_fails: Mutex::default(),
+            stated: Mutex::default(),
         })
     }
 
@@ -1383,6 +1393,15 @@ impl Spawn for Recorder {
     }
 
     fn start(&self, plan: &SpawnPlan, lines: Arc<dyn Lines>) -> std::io::Result<String> {
+        *self.stated.lock().unwrap() = plan
+            .env
+            .set
+            .iter()
+            .filter_map(|(name, value)| match value {
+                EnvValue::Text(text) => Some(((*name).to_owned(), text.clone())),
+                _ => None,
+            })
+            .collect();
         self.see(format!("start {}", plan.args.join(" ")));
         *self.lines.lock().unwrap() = Some(lines);
         Ok("process-1".into())
@@ -1562,9 +1581,19 @@ fn control_seeing(
             definitions: Arc::new(NoRole),
             program,
             sessions: scratch.0.join("sessions"),
+            hook: hook(scratch),
+            managed: Vec::new(),
             observing,
         },
     )
+}
+
+/// What the hooks of a session of these tests run, by paths with a space.
+fn hook(scratch: &Scratch) -> Hook {
+    Hook {
+        binary: scratch.0.join("the program").join("hive"),
+        home: scratch.0.join("the home"),
+    }
 }
 
 /// A launch in the scratch folder, under the harness id `NEW`, whose brief has the id `OLD`.
@@ -1626,6 +1655,220 @@ fn a_launch_makes_its_folder_first_and_sends_the_brief_under_its_id() {
             process: "process-1".into(),
         }
     );
+}
+
+/// The hooks that a launch gives its session: at each point where a rule can act, one command
+/// that the harness waits for, which names the daemon's own program and home whatever the profile
+/// names, in a file for its user alone that is there before the process starts, and is written
+/// again at a resume.
+#[test]
+fn a_launch_gives_its_session_a_hook_that_waits_at_each_point_of_a_rule() {
+    let scratch = Scratch::new("control-rules");
+    let spawn = Recorder::reporting(Some(VERSION));
+    let control = control(&scratch, Arc::clone(&spawn));
+    control
+        .launch(launch_in(&scratch), &token(VERSION), Arc::new(Nowhere))
+        .unwrap();
+    let file = rules::file(&folder(&scratch.0.join("sessions"), &id(NEW)));
+    let hook = hook(&scratch);
+    let group = json!([{ "hooks": [{
+        "type": "command",
+        "command": hook.binary,
+        "args": ["hook", "claude-code", "--launched", "--home", hook.home],
+        "timeout": 5,
+    }] }]);
+    let written: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(
+        written,
+        json!({ "hooks": {
+            "UserPromptSubmit": group,
+            "PreToolUse": group,
+            "PermissionRequest": group,
+            "PostToolUse": group,
+            "SubagentStart": group,
+            "SubagentStop": group,
+            "Stop": group,
+        } }),
+        "look at settings in crates/hive-claude/src/launch/rules.rs"
+    );
+    let handler = &written["hooks"]["PreToolUse"][0]["hooks"][0];
+    assert!(
+        !hive_claude::setup::is_hive_handler(handler),
+        "setup takes the hook of a launch for one of its own: look at hook_words in crates/hive-claude/src/setup/mod.rs"
+    );
+    assert!(
+        only_its_user(file.parent().unwrap()).unwrap(),
+        "the folder of the hooks is not for its user alone: look at write in crates/hive-claude/src/launch/rules.rs"
+    );
+    let seen = spawn.seen();
+    assert!(
+        seen[1].contains(&format!("--settings {}", file.display())),
+        "{}",
+        seen[1]
+    );
+    assert_eq!(
+        *spawn.stated.lock().unwrap(),
+        [
+            ("HIVE_HARNESS_VERSION".to_owned(), VERSION.to_owned()),
+            ("HIVE_LAUNCHED_SESSION".to_owned(), stated(&scratch, NEW)),
+        ],
+        "look at launched in crates/hive-claude/src/launch/env.rs"
+    );
+    // The hook of setup reads it, and stands down where the launch gave a hook and nowhere else.
+    let said = Launched::read(&stated(&scratch, NEW)).expect("the hook of setup reads it");
+    for point in HookPoint::READ {
+        assert_eq!(
+            said.gives(*point),
+            written["hooks"].get(point.name()).is_some(),
+            "{}: look at points in crates/hive-claude/src/launch/rules.rs",
+            point.name()
+        );
+    }
+}
+
+/// What a launch states to the hooks of the session `session`: its id, its own folder, and the
+/// points at which it has a hook of the launch.
+fn stated(scratch: &Scratch, session: &str) -> String {
+    let own = folder(&scratch.0.join("sessions"), &id(session));
+    let own = own.to_str().expect("the folder is a text");
+    Launched::new(session, own, rules::points()).text()
+}
+
+/// The id that a session states to its hooks is the one that they then state: the old id of a
+/// resume, and the new one of a fork.
+#[test]
+fn a_resume_and_a_fork_state_the_id_under_which_their_session_runs() {
+    for (fork, under) in [(false, OLD), (true, NEW)] {
+        let scratch = Scratch::new(if fork { "rules-fork" } else { "rules-resume" });
+        let spawn = Recorder::reporting(Some(VERSION));
+        let _ = control(&scratch, Arc::clone(&spawn));
+        let mut declared = declaration();
+        for capability in [Capability::Resume, Capability::Fork] {
+            declared
+                .capabilities
+                .insert(capability, BTreeSet::from([AdapterLevel::Exec]));
+        }
+        let control = ClaudeControl::new(
+            declared,
+            Seams {
+                spawn: Arc::clone(&spawn) as Arc<dyn Spawn>,
+                logins: Arc::new(OwnLogin),
+                definitions: Arc::new(NoRole),
+                program: program(),
+                sessions: scratch.0.join("sessions"),
+                hook: hook(&scratch),
+                managed: Vec::new(),
+                observing: Arc::new(Standing),
+            },
+        );
+        let mut launch = launch_in(&scratch);
+        launch.harness_id = fork.then(|| id(NEW));
+        let launched = control
+            .carry(
+                CarryOver::Resume {
+                    launch,
+                    from: id(OLD),
+                    fork,
+                },
+                &token(VERSION),
+                Arc::new(Nowhere),
+            )
+            .unwrap();
+        assert_eq!(launched.harness_id, id(under));
+        let said = spawn.stated.lock().unwrap().clone();
+        assert!(
+            said.contains(&("HIVE_LAUNCHED_SESSION".to_owned(), stated(&scratch, under))),
+            "fork: {fork}, {said:?}"
+        );
+        assert!(rules::file(&folder(&scratch.0.join("sessions"), &id(under))).is_file());
+    }
+}
+
+/// A settings file that keeps the hooks from running refuses the launch and is named: no hook
+/// would report the session, and no rule would act in it.
+#[test]
+fn settings_that_turn_the_hooks_off_refuse_the_launch() {
+    let refused = |settings: &Settings| {
+        plan(
+            &launch(None),
+            &Start::New(id(NEW)),
+            &Definition::default(),
+            &Login::Profile,
+            settings,
+            &program(),
+            &sessions(),
+        )
+        .err()
+    };
+    let set = |key: &str, value: bool| serde_json::to_vec(&json!({ key: value })).unwrap();
+    let own = || profile(set_up(&json!({})));
+    for (off, at) in [(true, Some(Where::Profile)), (false, None)] {
+        let settings = profile(set_up(&json!({ "disableAllHooks": off })));
+        assert_eq!(refused(&settings), at.map(Refused::HooksOff));
+    }
+    for (at, settings) in [
+        (
+            Where::Project,
+            Settings {
+                project: Some(set("disableAllHooks", true)),
+                ..own()
+            },
+        ),
+        (
+            Where::Local,
+            Settings {
+                local: Some(set("disableAllHooks", true)),
+                ..own()
+            },
+        ),
+        (
+            Where::RootLocal,
+            Settings {
+                root_local: Some(set("disableAllHooks", true)),
+                ..own()
+            },
+        ),
+    ] {
+        assert_eq!(refused(&settings), Some(Refused::HooksOff(at)));
+        assert!(Refused::HooksOff(at).to_string().contains(&at.to_string()));
+    }
+    let managed = |bytes: Vec<u8>| Settings {
+        managed: vec![b"{}".to_vec(), bytes],
+        ..own()
+    };
+    for key in ["disableAllHooks", "allowManagedHooksOnly"] {
+        assert_eq!(
+            refused(&managed(set(key, true))),
+            Some(Refused::HooksOff(Where::Managed)),
+            "{key}"
+        );
+        assert_eq!(refused(&managed(set(key, false))), None, "{key}");
+    }
+    assert_eq!(refused(&managed(b"{,}".to_vec())), None);
+    // Outside the managed settings the harness reads no such key.
+    let project = Settings {
+        project: Some(set("allowManagedHooksOnly", true)),
+        ..own()
+    };
+    assert_eq!(refused(&project), None);
+}
+
+/// A settings file that sets what the launch states to its hooks refuses the launch.
+#[test]
+fn settings_that_state_a_launch_of_their_own_refuse_the_launch() {
+    for name in ["HIVE_HARNESS_VERSION", "HIVE_LAUNCHED_SESSION"] {
+        let refusal = plan(
+            &launch(None),
+            &Start::New(id(NEW)),
+            &Definition::default(),
+            &Login::Profile,
+            &profile(set_up(&json!({ "env": { name: "x" } }))),
+            &program(),
+            &sessions(),
+        )
+        .err();
+        assert_eq!(refusal, Some(Refused::Overridden(Where::Profile, name)));
+    }
 }
 
 /// A launch whose brief is empty sends no first prompt: the session waits for its first prompt,
@@ -1792,6 +2035,8 @@ fn a_steer_sends_one_line_and_a_prompt_carries_its_id() {
             definitions: Arc::new(NoRole),
             program: program(),
             sessions: scratch.0.join("sessions"),
+            hook: hook(&scratch),
+            managed: Vec::new(),
             observing: Arc::new(Standing),
         },
     );
@@ -3267,6 +3512,8 @@ fn a_launch_writes_its_connectors_for_its_user_alone_before_it_starts() {
             definitions: Arc::clone(&definitions) as Arc<dyn Definitions>,
             program: program(),
             sessions: scratch.0.join("sessions"),
+            hook: hook(&scratch),
+            managed: Vec::new(),
             observing: Arc::new(Standing),
         },
     );

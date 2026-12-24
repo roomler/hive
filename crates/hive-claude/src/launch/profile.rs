@@ -4,7 +4,9 @@
 //! Hive sets in one place.
 //!
 //! Hive's setup must stand, so that the hooks of the profile report the session: the hook is the
-//! one writer of the end of a turn, and a launch passes no hooks of its own (D9). A variable that a
+//! one writer of the end of a turn, and the hooks that a launch adds stand only where a rule can act
+//! ([`super::rules`]). For the same reason a file that turns every hook off, with `disableAllHooks`,
+//! refuses the launch, naming the file. A variable that a
 //! settings file sets reaches the session whatever the launch removes from its environment, and
 //! whichever of the files sets it: the profile's, the workspace's shared project settings
 //! (`.claude/settings.json`), or its local ones (`.claude/settings.local.json`), under the
@@ -32,7 +34,10 @@
 //! The managed settings of an administrator (the files of managed settings, the property list of
 //! macOS, the registry of Windows and the settings that a server manages) are outside this check by
 //! design: they are the policy of whoever runs the machine, which ranks above every file of the
-//! person and of the workspace.
+//! person and of the workspace. One thing is asked of the files of them: where one turns every hook
+//! off, or lets no hook run but its own (`allowManagedHooksOnly`), the launch is refused and says
+//! so, since no hook would report the session and no rule would act in it. A file of them that does
+//! not read is passed over.
 //!
 //! A file that reads as JSON and is not an object is refused as one that does not read: Claude
 //! Code passes over such a file, and a launch never guesses what it meant.
@@ -48,6 +53,12 @@ use super::Refused;
 use super::env::overriding;
 use crate::hooks::point::HookPoint;
 use crate::setup::is_hive_handler;
+
+/// The setting that turns every hook off, those of a launch among them.
+const HOOKS_OFF: &str = "disableAllHooks";
+
+/// The managed setting that lets no hook run but those of the managed settings.
+const MANAGED_ONLY: &str = "allowManagedHooksOnly";
 
 /// The file of the profile's user settings, under the profile.
 pub const SETTINGS: &str = "settings.json";
@@ -77,6 +88,8 @@ pub enum Where {
     /// The local project settings at the root of the workspace's repository, the main checkout's
     /// where the workspace is a worktree: [`LOCAL`] under that root.
     RootLocal,
+    /// A file of the settings that the administrator of the machine manages.
+    Managed,
 }
 
 impl fmt::Display for Where {
@@ -86,6 +99,7 @@ impl fmt::Display for Where {
             Self::Project => write!(f, "the workspace's {PROJECT}"),
             Self::Local => write!(f, "the workspace's {LOCAL}"),
             Self::RootLocal => write!(f, "the {LOCAL} at the root of the workspace's repository"),
+            Self::Managed => write!(f, "the managed settings of the machine"),
         }
     }
 }
@@ -102,6 +116,8 @@ pub struct Settings {
     /// The local project settings at the root of the workspace's repository, where that root is
     /// not the workspace.
     pub root_local: Option<Vec<u8>>,
+    /// The files of managed settings that are there.
+    pub managed: Vec<Vec<u8>>,
 }
 
 /// Reads one file's bytes as a JSON object, passing over a byte order mark. Text that is not JSON,
@@ -117,7 +133,8 @@ fn read(bytes: &[u8], at: Where) -> Result<Value, Refused> {
 /// Checks the settings of a launch, in this order: the profile's settings are there
 /// ([`Refused::NotSetUp`] where not), every file that is there reads as a JSON object
 /// ([`Refused::Unread`]), Hive's setup stands in the profile's, a handler of Hive's hook at each
-/// point that setup writes ([`Refused::NotSetUp`]), and no file's `env` names a variable that
+/// point that setup writes ([`Refused::NotSetUp`]), no file turns every hook off
+/// ([`Refused::HooksOff`]), and no file's `env` names a variable that
 /// overrides the model, the effort or the login, in any case ([`Refused::Overridden`]), and no file
 /// of the workspace sets `apiKeyHelper` ([`Refused::Helper`]).
 pub fn check(settings: &Settings) -> Result<(), Refused> {
@@ -138,7 +155,19 @@ pub fn check(settings: &Settings) -> Result<(), Refused> {
     {
         return Err(Refused::NotSetUp);
     }
+    let on = |value: &Value, key: &str| value.get(key).and_then(Value::as_bool) == Some(true);
+    let kept_off = settings
+        .managed
+        .iter()
+        .filter_map(|bytes| read(bytes, Where::Managed).ok())
+        .any(|value| on(&value, HOOKS_OFF) || on(&value, MANAGED_ONLY));
+    if kept_off {
+        return Err(Refused::HooksOff(Where::Managed));
+    }
     for (at, value) in &read_all {
+        if on(value, HOOKS_OFF) {
+            return Err(Refused::HooksOff(*at));
+        }
         let named = value
             .get("env")
             .and_then(Value::as_object)

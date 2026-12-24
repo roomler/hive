@@ -102,6 +102,14 @@ pub fn is_mcp_config(config: &str) -> bool {
 pub fn write_connectors(folder: &Path, config: &str) -> io::Result<PathBuf> {
     make_own_folder(&connectors_folder(folder))?;
     let file = connectors_file(folder);
+    write_own(&file, config)?;
+    Ok(file)
+}
+
+/// Writes a file of a session whole, on the systems that have file modes as a file for its user
+/// alone. On Windows it has the rights that its folder hands down, which a folder of a session gives
+/// its user alone ([`make_own_folder`]).
+pub fn write_own(file: &Path, text: &str) -> io::Result<()> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -109,15 +117,14 @@ pub fn write_connectors(folder: &Path, config: &str) -> io::Result<PathBuf> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    let mut written = options.open(&file)?;
+    let mut written = options.open(file)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         written.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-    written.write_all(config.as_bytes())?;
-    written.sync_all()?;
-    Ok(file)
+    written.write_all(text.as_bytes())?;
+    written.sync_all()
 }
 
 #[cfg(test)]

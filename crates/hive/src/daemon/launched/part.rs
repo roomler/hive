@@ -160,6 +160,7 @@ use hive_claude::launch::control::{
     AsksAQuestion, Came, ClaudeControl, Definitions, Judged, Logins, Observing, Seams, account,
     id_of,
 };
+use hive_claude::launch::rules::Hook;
 use hive_claude::launch::spawn::{Held, Spawn, Untold, WrittenBefore};
 use hive_core::clock::{Clock, Entropy};
 use hive_core::event::session::Ended;
@@ -1258,6 +1259,11 @@ impl Part for Launched {
                     .clone()
                     .unwrap_or_else(|| Arc::new(NotGiven)),
                 program: given.seams.program.clone().unwrap_or_default(),
+                hook: Hook {
+                    binary: given.keeper.program.clone(),
+                    home: with.home.to_owned(),
+                },
+                managed: given.seams.managed.clone(),
                 sessions: sessions.clone(),
                 observing: Arc::new(Answering {
                     shared: Arc::clone(&self.shared),
