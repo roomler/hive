@@ -37,6 +37,8 @@ No session.
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
 No decision of the router is recorded.
+-- hive tasks (0)
+No task.
 == after 638 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  11:00
@@ -191,6 +193,12 @@ flowchart TB
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
 No decision of the router is recorded.
+-- hive tasks (0)
+ #  id        list  owner  run   checked  open for  status  moved
+ 1  ce30f5d8  hive  -      ep-7        -  -         todo    1h00m
+ 2  8a780de2  hive  -      ep-7        -  -         todo    1h00m
+ 3  b34edf0f  hive  -      ep-7        -  -         todo    1h00m
+ 4  9e35c1df  hive  -      ep-7        -  -         todo    1h00m
 == after 1915 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  12:00
@@ -357,6 +365,12 @@ flowchart TB
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
 No decision of the router is recorded.
+-- hive tasks (0)
+ #  id        list  owner  run   checked  open for  status  moved
+ 1  ce30f5d8  hive  -      ep-7        -  -         todo    2h00m
+ 2  8a780de2  hive  -      ep-7        -  -         todo    2h00m
+ 3  b34edf0f  hive  -      ep-7        -  -         todo    2h00m
+ 4  9e35c1df  hive  -      ep-7        -  -         todo    2h00m
 == after 2906 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  13:00
@@ -547,6 +561,12 @@ flowchart TB
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
 No decision of the router is recorded.
+-- hive tasks (0)
+ #  id        list  owner  run   checked  open for  status  moved
+ 1  ce30f5d8  hive  -      ep-7        -  -         todo    3h00m
+ 2  8a780de2  hive  -      ep-7        -  -         todo    3h00m
+ 3  b34edf0f  hive  -      ep-7        -  -         todo    3h00m
+ 4  9e35c1df  hive  -      ep-7        -  -         todo    3h00m
 == after 3980 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  14:00
@@ -732,6 +752,12 @@ flowchart TB
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
 No decision of the router is recorded.
+-- hive tasks (0)
+ #  id        list  owner     run   checked  open for  status  moved
+ 1  ce30f5d8  hive  -         ep-7        -  -         todo    4h00m
+ 2  8a780de2  hive  -         ep-7        -  -         todo    4h00m
+ 3  b34edf0f  hive  render-4  ep-7        -  -         done      54m
+ 4  9e35c1df  hive  reader-4  ep-7        -  -         done      40m
 == after 4303 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  14:34
@@ -921,6 +947,12 @@ flowchart TB
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
 No decision of the router is recorded.
+-- hive tasks (0)
+ #  id        list  owner     run   checked  open for  status  moved
+ 1  ce30f5d8  hive  -         ep-7        -  -         todo    4h34m
+ 2  8a780de2  hive  -         ep-7        -  -         todo    4h34m
+ 3  b34edf0f  hive  render-4  ep-7        -  -         done    1h28m
+ 4  9e35c1df  hive  reader-4  ep-7        -  -         done    1h14m
 == after 4734 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  15:00
@@ -1113,6 +1145,12 @@ flowchart TB
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
 No decision of the router is recorded.
+-- hive tasks (0)
+ #  id        list  owner     run   checked  open for  status  moved
+ 1  ce30f5d8  hive  -         ep-7        -  -         todo    5h00m
+ 2  8a780de2  hive  -         ep-7        -  -         todo    5h00m
+ 3  b34edf0f  hive  render-4  ep-7        -  -         done    1h54m
+ 4  9e35c1df  hive  reader-4  ep-7        -  -         done    1h40m
 == after 5699 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  16:00
@@ -1309,6 +1347,12 @@ flowchart TB
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
 No decision of the router is recorded.
+-- hive tasks (0)
+ #  id        list  owner     run   checked  open for  status  moved
+ 1  ce30f5d8  hive  -         ep-7        -  -         todo    6h00m
+ 2  8a780de2  hive  -         ep-7        -  -         todo    6h00m
+ 3  b34edf0f  hive  render-4  ep-7        -  -         done    2h54m
+ 4  9e35c1df  hive  reader-4  ep-7        -  -         done    2h40m
 == after 6386 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  16:42
@@ -1506,6 +1550,12 @@ flowchart TB
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
 No decision of the router is recorded.
+-- hive tasks (0)
+ #  id        list  owner     run   checked  open for  status  moved
+ 1  ce30f5d8  hive  -         ep-7        -  -         todo    6h42m
+ 2  8a780de2  hive  -         ep-7        -  -         todo    6h42m
+ 3  b34edf0f  hive  render-4  ep-7        -  -         done    3h36m
+ 4  9e35c1df  hive  reader-4  ep-7        -  -         done    3h22m
 == after 6692 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  17:00
@@ -1709,6 +1759,12 @@ flowchart TB
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
 No decision of the router is recorded.
+-- hive tasks (0)
+ #  id        list  owner     run   checked  open for  status  moved
+ 1  ce30f5d8  hive  finish    ep-7        -  -         done       1m
+ 2  8a780de2  hive  -         ep-7        -  -         todo    7h00m
+ 3  b34edf0f  hive  render-4  ep-7        -  -         done    3h54m
+ 4  9e35c1df  hive  reader-4  ep-7        -  -         done    3h40m
 == after 7444 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  18:00
@@ -1916,6 +1972,13 @@ flowchart TB
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
 No decision of the router is recorded.
+-- hive tasks (0)
+ #  id        list  owner      run   checked  open for  status  moved
+ 1  ce30f5d8  hive  finish     ep-7        -  -         done    1h01m
+ 2  8a780de2  hive  thumbnail  ep-7        -  -         done      21m
+ 3  b34edf0f  hive  render-4   ep-7        -  -         done    4h54m
+ 4  9e35c1df  hive  reader-4   ep-7        -  -         done    4h40m
+ 5  dd42c49c  hive  -          ep-7        -  -         todo      <1m
 == after 8217 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  19:00
@@ -2130,6 +2193,13 @@ flowchart TB
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
 No decision of the router is recorded.
+-- hive tasks (0)
+ #  id        list  owner        run   checked  open for  status  moved
+ 1  ce30f5d8  hive  finish       ep-7        -  -         done    2h01m
+ 2  8a780de2  hive  thumbnail    ep-7        -  -         done    1h21m
+ 3  b34edf0f  hive  render-4     ep-7        -  -         done    5h54m
+ 4  9e35c1df  hive  reader-4     ep-7        -  -         done    5h40m
+ 5  dd42c49c  hive  second-pass  ep-7        -  -         done      13m
 == after 8530 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  20:00
@@ -2348,6 +2418,14 @@ flowchart TB
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
 No decision of the router is recorded.
+-- hive tasks (0)
+ #  id        list  owner        run   checked  open for  status  moved
+ 1  ce30f5d8  hive  finish       ep-7        -  -         done    3h01m
+ 2  8a780de2  hive  thumbnail    ep-7        -  -         done    2h21m
+ 3  b34edf0f  hive  render-4     ep-7        -  -         done    6h54m
+ 4  9e35c1df  hive  reader-4     ep-7        -  -         done    6h40m
+ 5  dd42c49c  hive  second-pass  ep-7        -  -         done    1h13m
+ 6  f836efcd  hive  -            ep-7        -  -         todo      30m
 == after 9261 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  21:00
@@ -2574,6 +2652,15 @@ flowchart TB
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
 No decision of the router is recorded.
+-- hive tasks (0)
+ #  id        list  owner        run   checked  open for  status  moved
+ 1  ce30f5d8  hive  finish       ep-7        -  -         done    4h01m
+ 2  8a780de2  hive  thumbnail    ep-7        -  -         done    3h21m
+ 3  b34edf0f  hive  render-4     ep-7        -  -         done    7h54m
+ 4  9e35c1df  hive  reader-4     ep-7        -  -         done    7h40m
+ 5  dd42c49c  hive  second-pass  ep-7        -  -         done    2h13m
+ 6  f836efcd  hive  -            ep-7        -  -         todo    1h30m
+ 7  c61ee09a  hive  -            ep-7        -  -         todo      10m
 == after 10709 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  22:00
@@ -2802,6 +2889,16 @@ flowchart TB
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
 No decision of the router is recorded.
+-- hive tasks (0)
+ #  id        list  owner        run   checked  open for  status  moved
+ 1  ce30f5d8  hive  finish       ep-7        -  -         done    5h01m
+ 2  8a780de2  hive  thumbnail    ep-7        -  -         done    4h21m
+ 3  b34edf0f  hive  render-4     ep-7        -  -         done    8h54m
+ 4  9e35c1df  hive  reader-4     ep-7        -  -         done    8h40m
+ 5  dd42c49c  hive  second-pass  ep-7        -  -         done    3h13m
+ 6  f836efcd  hive  voice        ep-7        -  -         done       1m
+ 7  c61ee09a  hive  reshoot      ep-7        -  -         done       8m
+ 8  bdc70994  hive  coordinator  ep-7        -  -         doing     <1m
 == after 10789 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  22:25
@@ -3030,3 +3127,13 @@ flowchart TB
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
 No decision of the router is recorded.
+-- hive tasks (0)
+ #  id        list  owner        run   checked  open for  status  moved
+ 1  ce30f5d8  hive  finish       ep-7        -  -         done    5h26m
+ 2  8a780de2  hive  thumbnail    ep-7        -  -         done    4h46m
+ 3  b34edf0f  hive  render-4     ep-7        -  -         done    9h19m
+ 4  9e35c1df  hive  reader-4     ep-7        -  -         done    9h05m
+ 5  dd42c49c  hive  second-pass  ep-7        -  -         done    3h38m
+ 6  f836efcd  hive  voice        ep-7        -  -         done      26m
+ 7  c61ee09a  hive  reshoot      ep-7        -  -         done      33m
+ 8  bdc70994  hive  coordinator  ep-7        -  -         doing     25m

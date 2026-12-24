@@ -37,6 +37,8 @@ No session.
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
 No decision of the router is recorded.
+-- hive tasks (0)
+No task.
 == after 10 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  10:00
@@ -95,6 +97,8 @@ flowchart TB
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
 No decision of the router is recorded.
+-- hive tasks (0)
+No task.
 == after 13 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  10:02
@@ -155,6 +159,8 @@ flowchart TB
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
 No decision of the router is recorded.
+-- hive tasks (0)
+No task.
 == after 14 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  10:10
@@ -217,6 +223,8 @@ flowchart TB
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
 No decision of the router is recorded.
+-- hive tasks (0)
+No task.
 == after 18 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  10:12
@@ -281,6 +289,8 @@ flowchart TB
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
 No decision of the router is recorded.
+-- hive tasks (0)
+No task.
 == after 19 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  10:12
@@ -346,6 +356,8 @@ flowchart TB
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
 No decision of the router is recorded.
+-- hive tasks (0)
+No task.
 == after 20 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  10:12
@@ -413,3 +425,5 @@ flowchart TB
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
 No decision of the router is recorded.
+-- hive tasks (0)
+No task.

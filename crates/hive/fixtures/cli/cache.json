@@ -27,3 +27,5 @@
 [{"at":"2030-01-09T10:12:50.000Z","cursor":"m1-d933a0f14d53638e.20","items":[],"narrowed":null,"next":null}]
 -- hive why --json (0)
 {"at":"2030-01-09T10:12:50.000Z","cursor":"m1-d933a0f14d53638e.20","items":[],"narrowed":null,"next":null}
+-- hive tasks --json (0)
+{"at":"2030-01-09T10:12:50.000Z","cursor":"m1-d933a0f14d53638e.20","items":[],"narrowed":null,"next":null}

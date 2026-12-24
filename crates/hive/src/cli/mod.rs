@@ -108,6 +108,7 @@ pub const COMMANDS: &[Command] = &[
     steer::COMMAND,
     answer::COMMAND,
     transcript::COMMAND,
+    tasks::COMMAND,
     DAEMON,
     TUI,
     OPEN,
