@@ -65,6 +65,13 @@
 //!   seals of the accounts, which stand in another file: no file of routes that does not read is a way past
 //!   a cap or a list. The log records no refusal of such a worker, since a refusal names the tier of the
 //!   work.
+//! - **Where the files of the project make its launches wait** (`hive_router::rules::ways::Why`), as a file
+//!   of routes that never loaded does, the worker is refused at `enforce` until the files change
+//!   ([`waits`]). A session can write such a file, so a worker that started as it was asked for would be
+//!   free of each pin. The coordinator reads the reason, which names the file. At `advise` it reads the
+//!   same and the worker starts. So does one whose placement is only advised, as a fork, since no route
+//!   was held against it either. A reached budget and the accounts of the project are said before that.
+//!   The log has no kind for the refusal ([`Record::NoRoutes`]).
 //! - **What nobody could ask is said.** A worker starts also where a project file that holds it does not
 //!   read, or where nobody knows the account of its session or a run above it. The decision records it,
 //!   and the coordinator reads what the worker was not held to: in the words of an advice, and beside a
@@ -108,6 +115,7 @@ use hive_router::enforce::{
     tier_of,
 };
 use hive_router::rules::Rules;
+use hive_router::rules::ways::Why;
 use hive_router::tiers::UNPRICED;
 use hive_store::projections::cost::day::Zone;
 use hive_tui::page::words;
@@ -240,20 +248,7 @@ pub enum Record {
 
 /// What becomes of a spawn, or `None` where Hive leaves it as it is.
 pub fn outcome(known: &Known<'_>) -> Option<Outcome> {
-    if !known.launched || known.level == Level::Shadow {
-        return None;
-    }
-    let For::Worker { placement, .. } = &known.request.for_ else {
-        return None;
-    };
-    let parent = account_of(placement);
-    let asked = Asks {
-        known,
-        starts: Starts::of(known),
-        holding: of_worker(known.work, known.limits, parent),
-        lists: known.limits.lists(parent),
-        of_tier: None,
-    };
+    let (asked, parent) = asks(known)?;
     let Some(router) = known.router else {
         let held = asked.held(parent, None).or_else(|| asked.uncounted());
         return held.or_else(|| (!known.script).then(|| asked.no_routes()));
@@ -289,6 +284,35 @@ pub fn outcome(known: &Known<'_>) -> Option<Outcome> {
         // where one is known.
         Err(Refused::NoAccount { parent: None } | Refused::Unread { .. } | Refused::ByHand) => None,
     }
+}
+
+/// What becomes of the spawn while the files of the project make its launches wait, for the reason `why`
+/// (the module doc). It is asked in the place of [`outcome`], with no router in `known`. `None` where
+/// nothing does, as there, and for a call that runs a script where nothing else holds it.
+pub fn waits(known: &Known<'_>, why: &Why) -> Option<Outcome> {
+    let (asked, parent) = asks(known)?;
+    let held = asked.held(parent, None).or_else(|| asked.uncounted());
+    held.or_else(|| (!known.script).then(|| asked.waits_for_files(why)))
+}
+
+/// What a spawn is asked with, and the account of its session. `None` where nothing becomes of it: in a
+/// session that the person started, in shadow, and for a request that is no worker's.
+fn asks<'a>(known: &'a Known<'a>) -> Option<(Asks<'a>, Option<&'a AccountRef>)> {
+    if !known.launched || known.level == Level::Shadow {
+        return None;
+    }
+    let For::Worker { placement, .. } = &known.request.for_ else {
+        return None;
+    };
+    let parent = account_of(placement);
+    let asked = Asks {
+        known,
+        starts: Starts::of(known),
+        holding: of_worker(known.work, known.limits, parent),
+        lists: known.limits.lists(parent),
+        of_tier: None,
+    };
+    Some((asked, parent))
 }
 
 /// The tier that the rules gave the work, before a budget lowered it, where they gave it one.
@@ -842,6 +866,19 @@ impl Asks<'_> {
             "The router places this worker nowhere, so it starts as it was asked for: {}.",
             self.why_no_routes()
         );
+        self.goes_on(text, Some(Record::NoRoutes), None, None)
+    }
+
+    /// The outcome of a worker while the files of the project make its launches wait.
+    fn waits_for_files(&self, why: &Why) -> Outcome {
+        let why = format!("{why}, so nobody knows which rule holds this work.");
+        if self.known.level == Level::Enforce && self.known.only_advised().is_none() {
+            let text = format!(
+                "Hive starts no worker here yet: {why} Once that is mended the same call starts it."
+            );
+            return self.stops(text, Some(Record::NoRoutes));
+        }
+        let text = format!("The router would start no worker here yet: {why}");
         self.goes_on(text, Some(Record::NoRoutes), None, None)
     }
 
