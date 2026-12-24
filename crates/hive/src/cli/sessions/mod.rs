@@ -17,10 +17,15 @@
 //! person says so: `waiting`, or `idle for you`. On a terminal that takes colour, that state is
 //! marked ([`Mark::Waiting`]).
 //!
+//! The title of a session, where its harness keeps one, stands in quotes on a line of its own under the
+//! row ([`titles`]).
+//!
 //! `--run`, `--state` and `--needs-you` narrow as the API does, a run named by its id or its name.
 //! `--limit` and `--next` page as the API does, and the text says the `--next` of the page after it
 //! on its last line, the token whole, as `hive runs` keeps it. With `--json` it prints the page of `GET /v1/sessions` as the daemon gave it,
 //! and asks nothing more.
+
+mod titles;
 
 use hive_api::contract::views::{
     IdleFor, NodePage, NodeView, One, RunTree, RunView, SessionPage, SessionState, SessionView,
@@ -86,7 +91,7 @@ pub const COMMAND: Command = Command {
 };
 
 /// The routes that it asks: the page, the tree of each of its runs and the nodes for the names,
-/// and the run of a name.
+/// and the run of a name. The titles are not named here, since the list does without them.
 pub const ASKS: &[&str] = &["sessions.list", "runs.tree", "nodes.list", "runs.list"];
 
 /// The names that a list of sessions shows: the trees of their runs, and the nodes.
@@ -356,7 +361,9 @@ fn run(call: &mut Call<'_, '_>) -> Code {
         Ok(names) => names,
         Err(fault) => return call.fault(&fault),
     };
+    let titles = titles::of(look, &page.typed.items);
     let text = marked(&render(&page.typed, &names), &page.typed, call.out);
+    let text = titles::under(&text, &page.typed.items, &titles);
     super::out::shown(call.out.text(&text))
 }
 
