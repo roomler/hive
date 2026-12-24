@@ -447,7 +447,7 @@ B29 = [
   "crates/hive/tests/canary.rs",
 ]
 
-B30 = ["crates/hive-rules/src/sanitizer/**", "crates/hive-registry/src/kinds/sanitizer/**", "crates/hive/src/cli/sanitize/**"]
+B30 = ["crates/hive-rules/src/sanitizer/**", "crates/hive-registry/src/kinds/sanitizer/**", "crates/hive/src/cli/sanitize/**", "crates/hive/src/sanitizer/**"]
 
 B31 = ["crates/hive-router/src/accounts/**", "crates/hive-registry/src/kinds/accounts/**", "tools/lint/no-credential-reads/**"]
 

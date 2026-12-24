@@ -18,7 +18,7 @@ Cluster: seeing and steering · Related: [Event](event.md), [Knowledge base](kno
 
 The rule in one line: **what you would review goes in a file, what happened goes in the database.**
 
-Nothing is written to the database, to the blob store or to the index before it has passed the [sanitizer](sanitizer.md). A plan is history: it is recorded as events, and a drafted workflow becomes a definition only when the person saves it as a file.
+Nothing is written to the database, to the blob store or to the index before it has passed the [sanitizer](sanitizer.md). Where the sanitizer cannot ask for the values of the vault, no body is stored. An event is, with its names checked against the values that the daemon knew last, or unchecked where it knew none, and the daemon says so. A plan is history: it is recorded as events, and a drafted workflow becomes a definition only when the person saves it as a file.
 
 ## The database
 

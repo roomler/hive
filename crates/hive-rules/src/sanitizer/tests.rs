@@ -31,7 +31,7 @@ pub(super) fn handle(text: &str) -> SecretRef {
     SecretRef::Handle { handle }
 }
 
-fn pattern(name: &str) -> SecretRef {
+pub(super) fn pattern(name: &str) -> SecretRef {
     SecretRef::Pattern {
         pattern: name
             .parse()
@@ -126,7 +126,7 @@ impl Planted {
     }
 
     /// Finds `text` as the pattern `name` does.
-    fn and_pattern(mut self, text: &str, name: &str) -> Self {
+    pub(super) fn and_pattern(mut self, text: &str, name: &str) -> Self {
         self.forms
             .push((text.as_bytes().to_vec(), 0, pattern(name)));
         self

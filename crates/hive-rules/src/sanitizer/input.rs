@@ -10,14 +10,21 @@
 //!
 //! **The words are never an identity.** They are alike for every string that they stand for, so two
 //! folders of which nothing else is left would be one. The answer tells which strings were withheld
-//! ([`Input::withheld`]) and gives the line without them as well ([`Input::absent`]).
+//! ([`Input::withheld`]) and gives the line without them as well ([`Input::emptied`]). The words of a
+//! pattern are alike for all that it finds, and so is `[masked]`, which stands where a handle would
+//! hold a value itself. So a string in which such words were put is told among them. Its text stays in
+//! the line, for whoever reads it and knows nothing by it. A handle stands for one value alone, so a
+//! string with one stays what it is. It does not say how the text wrote the value: a folder with the
+//! value in it and one with its hex are one, and so are two ids that differ in nothing but the three
+//! characters beside a value in base64, which its hit takes in.
 
 use std::ops::Range;
 
 use hive_core::handle::SecretRef;
 
-use super::mask::{Finder, Held, Masked, Rewritten, Share, WORK, WORK_LEAST, Why};
+use super::mask::{BARE, Finder, Held, Masked, Place, Rewritten, Share, WORK, WORK_LEAST, Why};
 use super::mask::{mask, mask_within, words_of};
+use super::places::tokens;
 use super::strings::{by_strings, whole};
 
 /// The most secrets that the words in the place of a held text name.
@@ -30,14 +37,17 @@ pub struct Input {
     withheld: Vec<Withheld>,
 }
 
-/// A string that was withheld.
+/// A string that was withheld, or in which words were put that are alike for different values.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Withheld {
-    /// The bytes of the words that stand for it, with their quotation marks.
+    /// The bytes of the string as it stands there now, with its quotation marks.
     pub at: Range<usize>,
+    /// What the person is told of it: the words that say why it was withheld, or those that were put in
+    /// it. They hold no value, and nothing else of the string.
+    pub words: String,
     /// The secrets that were found in it, each once.
     pub secrets: Vec<SecretRef>,
-    /// Whether it can be left out: it is neither the name of a member nor the whole line.
+    /// Whether an empty string can take its place: it is not the name of a member.
     leaves: bool,
 }
 
@@ -52,27 +62,27 @@ impl Input {
         self.text
     }
 
-    /// What was withheld, in the order of the text.
+    /// What was withheld, in the order of the text: nothing is known by one of these strings.
     pub fn withheld(&self) -> &[Withheld] {
         &self.withheld
     }
 
-    /// The line with `null` in the place of each string that was withheld, as where the field was
-    /// never there, or `None` where the line cannot do without one of them: it is the name of a
-    /// member, or the whole line.
-    pub fn absent(&self) -> Option<Vec<u8>> {
+    /// The line with an empty string in the place of each one that was withheld, for whoever knows
+    /// something by it. No id, no folder and no name of Hive is empty, and no count is a string, so a
+    /// reader refuses the field and says so. A field that is not there would say something else: a hook
+    /// without the id of a sub-agent is one of the session's own agent, and a count that is missing is
+    /// zero. The name of a member keeps its words, by which no reader asks for one. Of a line that was
+    /// withheld as a whole nothing but an empty string is left.
+    pub fn emptied(&self) -> Vec<u8> {
         let mut text = Vec::with_capacity(self.text.len());
         let mut copied = 0;
-        for withheld in &self.withheld {
-            if !withheld.leaves {
-                return None;
-            }
+        for withheld in self.withheld.iter().filter(|withheld| withheld.leaves) {
             text.extend(&self.text[copied..withheld.at.start]);
-            text.extend(b"null");
+            text.extend(b"\"\"");
             copied = withheld.at.end;
         }
         text.extend(&self.text[copied..]);
-        Some(text)
+        text
     }
 }
 
@@ -82,20 +92,19 @@ pub fn input(line: &[u8], finder: &dyn Finder) -> Option<Input> {
     let held = match mask(line, finder) {
         Masked::Clean => return None,
         Masked::Rewritten(rewritten) => {
-            return Some(Input {
-                text: rewritten.text,
-                withheld: Vec::new(),
-            });
+            return Some(told(rewritten.text, &rewritten.places, Vec::new()));
         }
         Masked::Held(held) => held,
     };
     let read = string_by_string(line, finder);
     Some(read.unwrap_or_else(|| {
-        let mut text = quoted(&withheld(&held, finder)).into_bytes();
+        let words = withheld(&held, finder);
+        let mut text = quoted(&words).into_bytes();
         let withheld = Withheld {
             at: 0..text.len(),
+            words,
             secrets: held.found().to_vec(),
-            leaves: false,
+            leaves: true,
         };
         text.extend(&line[line.trim_ascii_end().len()..]);
         Input {
@@ -120,17 +129,26 @@ fn string_by_string(line: &[u8], finder: &dyn Finder) -> Option<Input> {
         input.text.extend(&line[copied..was.start]);
         copied = was.end;
         let start = input.text.len();
+        let leaves = token.scalar || !is_name(&line[was.end..]);
         match masked {
             Masked::Clean => input.text.extend(&line[was]),
-            Masked::Rewritten(part) => input.text.extend(part.text),
+            Masked::Rewritten(part) => {
+                let at = start..start + part.text.len();
+                let alike = part
+                    .places
+                    .iter()
+                    .filter(|place| is_alike(&part.text, place));
+                input.withheld.extend(put_in(at, &part.text, alike, leaves));
+                input.text.extend(part.text);
+            }
             Masked::Held(held) => {
-                let words = quoted(&withheld(&held, finder));
-                input.text.extend(words.as_bytes());
-                let next = line[was.end..].trim_ascii_start().first();
+                let words = withheld(&held, finder);
+                input.text.extend(quoted(&words).as_bytes());
                 input.withheld.push(Withheld {
                     at: start..input.text.len(),
+                    words,
                     secrets: held.found().to_vec(),
-                    leaves: token.scalar || next != Some(&b':'),
+                    leaves,
                 });
             }
         }
@@ -155,6 +173,76 @@ fn string_by_string(line: &[u8], finder: &dyn Finder) -> Option<Input> {
     }
 }
 
+/// Whether what follows a string says that it is the name of a member.
+fn is_name(behind: &[u8]) -> bool {
+    behind.trim_ascii_start().first() == Some(&b':')
+}
+
+/// Whether what stands in `place` of `text` is alike for different values: the words of a pattern, or
+/// those for a secret that is not named.
+fn is_alike(text: &[u8], place: &Place) -> bool {
+    let words = &text[place.at.clone()];
+    let words = words.strip_prefix(b"\"").unwrap_or(words);
+    // The first bytes of both.
+    words.starts_with(BARE.trim_end_matches(']').as_bytes())
+}
+
+/// The string at `at` in which the words of `places` of `text` were put, or `None` where there are none.
+fn put_in<'p>(
+    at: Range<usize>,
+    text: &[u8],
+    places: impl Iterator<Item = &'p Place>,
+    leaves: bool,
+) -> Option<Withheld> {
+    let mut words: Vec<String> = Vec::new();
+    let mut secrets: Vec<SecretRef> = Vec::new();
+    for place in places {
+        let put = String::from_utf8_lossy(&text[place.at.clone()]);
+        let put = put.trim_matches('"');
+        if !words.iter().any(|word| word == put) {
+            words.push(put.to_owned());
+        }
+        for secret in &place.secrets {
+            if !secrets.contains(secret) {
+                secrets.push(secret.clone());
+            }
+        }
+    }
+    (!words.is_empty()).then(|| Withheld {
+        at,
+        words: words.join(" and "),
+        secrets,
+        leaves,
+    })
+}
+
+/// The line `text` of which `withheld` is known, and in which `places` were masked: each string in which
+/// words were put there that are alike for different values is withheld as well.
+fn told(text: Vec<u8>, places: &[Place], mut withheld: Vec<Withheld>) -> Input {
+    let alike: Vec<&Place> = places
+        .iter()
+        .filter(|place| is_alike(&text, place))
+        .collect();
+    // What is no JSON has no strings, and no adapter reads it.
+    let strings = if alike.is_empty() {
+        None
+    } else {
+        tokens(&text)
+    };
+    let mut alike = alike.into_iter().peekable();
+    for token in strings.into_iter().flatten() {
+        let at = whole(&text, &token);
+        let mut inside = Vec::new();
+        while let Some(place) = alike.next_if(|place| place.at.start < at.end) {
+            inside.push(place);
+        }
+        let leaves = !is_name(&text[at.end..]);
+        withheld.extend(put_in(at, &text, inside.into_iter(), leaves));
+    }
+    withheld.sort_by_key(|one| one.at.start);
+    Input { text, withheld }
+}
+
 /// `input` as it is written once more, with what was withheld where it stands then, or `None` where a
 /// value was found over the words.
 fn moved(input: Input, rewritten: Rewritten) -> Option<Input> {
@@ -173,10 +261,7 @@ fn moved(input: Input, rewritten: Rewritten) -> Option<Input> {
         }
         one.at = start..start + one.at.len();
     }
-    Some(Input {
-        text: rewritten.text,
-        withheld,
-    })
+    Some(told(rewritten.text, &rewritten.places, withheld))
 }
 
 /// What stands for a text that is held: why, and the secrets that were found in it, unless their
@@ -206,7 +291,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::super::mask::{LAYERS, Masked, WORK, mask};
-    use super::super::tests::{Planted, handle};
+    use super::super::tests::{Planted, handle, pattern};
     use super::{Input, input};
 
     const HANDLE: &str = "vault:acme/reports-db";
@@ -230,11 +315,9 @@ mod tests {
     }
 
     /// The line without what was withheld.
-    fn absent(line: &str, finder: &Planted) -> Option<Value> {
-        let text = given(line, finder).absent()?;
-        Some(read(
-            &String::from_utf8(text).unwrap_or_else(|why| panic!("{why}")),
-        ))
+    fn emptied(line: &str, finder: &Planted) -> Value {
+        let text = String::from_utf8(given(line, finder).emptied());
+        read(&text.unwrap_or_else(|why| panic!("{why}")))
     }
 
     fn read(line: &str) -> Value {
@@ -315,9 +398,9 @@ mod tests {
         assert_eq!(passed(&came, &finder), format!("\"{DEEP}\""));
     }
 
-    /// What was withheld is told by its place, and the line can be read as one that never held it.
+    /// What was withheld is told by its place, and an empty string can stand there.
     #[test]
-    fn what_was_withheld_is_told_and_can_count_as_absent() {
+    fn what_was_withheld_is_told_and_can_be_emptied() {
         let finder = Planted::one(VALUE);
         let came = json!({
             "cwd": deep(),
@@ -330,20 +413,97 @@ mod tests {
             .collect();
         assert_eq!(words, [format!("\"{DEEP}\"").as_bytes(); 2]);
         assert_eq!(
-            absent(&came.to_string(), &finder),
-            Some(json!({ "cwd": null, "session_id": HANDLE, "message": [null, "a word"] }))
+            emptied(&came.to_string(), &finder),
+            json!({ "cwd": "", "session_id": HANDLE, "message": ["", "a word"] })
         );
         // One without a string that was withheld is what it is.
         let clean = json!({ "cwd": VALUE });
         assert!(given(&clean.to_string(), &finder).withheld().is_empty());
         assert_eq!(
-            absent(&clean.to_string(), &finder),
-            Some(json!({ "cwd": HANDLE }))
+            emptied(&clean.to_string(), &finder),
+            json!({ "cwd": HANDLE })
         );
-        // Nothing can be left out of the name of a member, or of a line that gave way whole.
-        let named = json!({ deep(): "a word" }).to_string();
-        assert_eq!(absent(&named, &finder), None);
-        assert_eq!(absent(&format!("a {} b", deep()), &finder), None);
+        // The name of a member stays with its words, and all beside it is what it is.
+        let named = json!({ "cwd": "/srv", "said": { deep(): deep() } }).to_string();
+        assert_eq!(
+            emptied(&named, &finder),
+            json!({ "cwd": "/srv", "said": { DEEP: "" } })
+        );
+        let line = format!("a {} b\r\n", deep());
+        assert_eq!(given(&line, &finder).emptied(), b"\"\"\r\n");
+    }
+
+    /// Two values that one pattern finds take the same words, so nothing is known by a string that holds
+    /// them. It is told and can be emptied, and its text stays for whoever reads it. A string with a
+    /// handle is what it is.
+    #[test]
+    fn what_a_pattern_masked_is_no_identity() {
+        let finder = Planted::one(VALUE)
+            .and_pattern("key-one", "api-key")
+            .and_pattern("key-two", "api-key")
+            .and_pattern("123456789012", "number");
+        let looks = "[masked: looks like api-key]";
+        // Once as a line that is masked as a whole, and once string by string.
+        for beside in ["a word".to_owned(), deep()] {
+            for key in ["key-one", "key-two"] {
+                let came = json!({
+                    "a": format!("/srv/{key}/{key}"),
+                    "b": VALUE,
+                    "c": 123_456_789_012_u64,
+                    "d": beside,
+                });
+                let now = given(&came.to_string(), &finder);
+                let line: Value = serde_json::from_slice(now.text()).expect("the line stays JSON");
+                assert_eq!(line["a"], format!("/srv/{looks}/{looks}"));
+                assert_eq!(line["b"], HANDLE);
+                let words = now.withheld().iter().map(|one| one.words.as_str());
+                let words: Vec<&str> = words.filter(|words| *words != DEEP).collect();
+                assert_eq!(words, [looks, "[masked: looks like number]"]);
+                assert_eq!(now.withheld()[0].secrets, [pattern("api-key")]);
+                let first = &now.text()[now.withheld()[0].at.clone()];
+                assert_eq!(first, line["a"].to_string().as_bytes());
+                let emptied = emptied(&came.to_string(), &finder);
+                assert_eq!((&emptied["a"], &emptied["c"]), (&json!(""), &json!("")));
+                assert_eq!(emptied["b"], HANDLE);
+            }
+        }
+        // Of two patterns in one string both are told, with what each found.
+        for beside in ["a word".to_owned(), deep()] {
+            let came = json!({ "a": "key-one 123456789012", "d": beside }).to_string();
+            let now = given(&came, &finder);
+            let first = &now.withheld()[0];
+            assert_eq!(
+                first.words,
+                format!("{looks} and [masked: looks like number]")
+            );
+            assert_eq!(first.secrets, [pattern("api-key"), pattern("number")]);
+        }
+        // The name of a member keeps the words.
+        let named = json!({ "key-one": 1 }).to_string();
+        assert_eq!(emptied(&named, &finder), json!({ looks: 1 }));
+        // Of a line that a value goes through from string to string, each string is told.
+        let finder = Planted::one(VALUE).and_pattern("7,8,9,10", "numbers");
+        for beside in ["a word".to_owned(), deep()] {
+            let came = json!({ "a": [7, 8, 9, 10], "b": beside, "c": "a word" });
+            let emptied = emptied(&came.to_string(), &finder);
+            assert!(!emptied.to_string().contains("masked"), "{emptied}");
+            assert_eq!(emptied["c"], "a word");
+        }
+        // Words that stood there when the line came are its own.
+        let finder = Planted::one(VALUE);
+        let quoted = json!({ "a": looks, "b": VALUE }).to_string();
+        assert!(given(&quoted, &finder).withheld().is_empty());
+    }
+
+    /// The words for a secret whose name holds a value are alike for each such secret.
+    #[test]
+    fn a_secret_that_is_not_named_is_no_identity() {
+        let finder = Planted::new(&[("reports-db-one", "vault:acme/reports-db-one")]);
+        let came = json!({ "cwd": "/srv/reports-db-one", "n": 1 }).to_string();
+        let now = given(&came, &finder);
+        assert_eq!(now.withheld().len(), 1);
+        assert_eq!(now.withheld()[0].words, "[masked]");
+        assert_eq!(emptied(&came, &finder), json!({ "cwd": "", "n": 1 }));
     }
 
     /// Where a value takes marks of JSON between two strings, the places of what was withheld are

@@ -1,0 +1,496 @@
+//! The sanitizer of a home: the one function that masks a text (`hive_rules::sanitizer`) over the
+//! values that the vault of the home guards (B30, `docs/concepts/sanitizer.md`).
+//!
+//! It stands at two doors of what Hive stores. The store asks it for each body
+//! ([`hive_store::contract::Sanitizer`]). A job of the writer of the store takes the values once
+//! ([`HomeSanitizer::known`]) and masks the text of each of its events by them
+//! ([`hive_rules::sanitizer::event()`]).
+//!
+//! **It follows the vault.** The values that it finds are those that the vault guards at the time
+//! of the text. It looks at the files of the vault before each body and once for each job, by
+//! their length, their time and their id, and where one of them changed the matcher is made again.
+//! A home whose person made no vault has a matcher that finds nothing, and no store of the system
+//! is opened for it.
+//!
+//! **No job waits for the vault.** The matcher needs its key, which a store of the system holds,
+//! and such a store can take long or not answer at all. So the matcher is made on a thread apart.
+//! Whoever takes a text in calls [`HomeSanitizer::ready`] first, on a thread of its own and with no
+//! lock of the daemon held, and waits for it, but no longer than [`WITHIN`]. A vault that took longer
+//! is waited for no more until it changes, so a store that hangs holds up the texts of one moment and
+//! not each that comes. A job of the writer of the store never waits. One that finds the vault changed
+//! has it read as well, and goes on as where the sanitizer is closed. A vault that changes while an
+//! earlier reading of it still waits for the store is read beside that one, so that what a person does
+//! about a store that never answers takes hold, up to [`MAKES`] at once. So such a store keeps a few
+//! threads of the daemon and no more.
+//!
+//! **Closed is not empty.** Where a vault stands and its matcher cannot be made, as where the
+//! system would have to ask the person before it gives the key, or where the folder of the vault
+//! holds its files and lost the one with its id, the sanitizer is closed, and
+//! [`HomeSanitizer::closed`] says why. A body is then unchecked, and no store takes it. An event
+//! passes, since a run without its events is told wrong, checked against the values that were found
+//! last where there are any. It tries again once a file of the vault changes, and after
+//! [`AGAIN_MS`], since a store that was locked says nothing when it opens.
+//!
+//! It holds no value: the matcher keeps keyed fingerprints (`hive_vault::matcher`).
+
+use std::fs::Metadata;
+use std::io;
+use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, SystemTime};
+
+use hive_core::clock::Clock;
+use hive_core::event::secret;
+use hive_core::handle::SecretRef;
+use hive_core::time::Timestamp;
+use hive_rules::sanitizer::{Finder, Hit, Input, Masked, input, mask};
+use hive_store::contract::{Checked, Sanitizer};
+use hive_vault::matcher::Matcher;
+use hive_vault::vault::Vault;
+
+use crate::vault::{self, By, NotOpened};
+
+#[cfg(test)]
+pub(crate) mod tests;
+
+/// How long a sanitizer that is closed waits before it tries again without a change of the vault,
+/// in milliseconds.
+pub const AGAIN_MS: i64 = 10_000;
+
+/// How long whoever takes a text in waits for the matcher to be made. A store that is there answers
+/// in far less, and this leaves time for one that the system starts first. The shim of a hook waits
+/// less, and keeps the hook in the spool.
+pub const WITHIN: Duration = Duration::from_secs(5);
+
+/// How many make the matcher at once, each after a change of the vault that the one before it did
+/// not see.
+pub const MAKES: usize = 8;
+
+/// How many readings that began after somebody came may end before a change of the vault, for one that
+/// waits on: a vault that changes under each reading would keep it waiting without end.
+const OVERTAKEN: u64 = 3;
+
+/// What a sanitizer says while the matcher of a vault that changed is made.
+const READING: &str = "the vault changed, and is being read";
+
+/// What it says once somebody waited [`WITHIN`] for that.
+const SILENT: &str = "the store that keeps the key of the vault does not answer";
+
+/// What a sanitizer says of a folder of a vault that lost the file with its id, or that the system
+/// does not let the daemon look at.
+const LOST: &str = "the folder of the vault is there, and no vault stands in it: its file vault.json \
+                    is missing, or the folder cannot be looked at";
+
+/// What a sanitizer says where the making of the matcher stopped on a fault.
+const FAULT: &str = "the making of the matcher stopped on a fault of this build";
+
+/// The files of a vault whose change can change what its matcher finds, or whether it is made.
+const FILES: [&str; 4] = ["vault.json", "handles.json", "known.json", "key.json"];
+
+/// The values of one matcher, as the functions that mask ask for them.
+#[derive(Debug)]
+pub struct Values(Matcher);
+
+impl Finder for Values {
+    fn find(&self, text: &[u8]) -> Vec<Hit> {
+        self.0
+            .find(text)
+            .into_iter()
+            .map(|span| Hit {
+                start: span.start,
+                end: span.end,
+                secret: SecretRef::Handle {
+                    handle: span.handle,
+                },
+            })
+            .collect()
+    }
+
+    fn longest(&self) -> usize {
+        self.0.longest()
+    }
+}
+
+/// The values against which the texts of one job are checked ([`HomeSanitizer::known`]). Whoever takes
+/// older ones is given the reason with them, since a value that came into the vault since then passes,
+/// and that is to be said.
+#[must_use]
+#[derive(Clone, Debug)]
+pub enum Known {
+    /// Those that the vault guards now.
+    Now(Arc<Values>),
+    /// The vault could not be asked.
+    Before {
+        /// Those that were found last, or `None` where there are none, as where the vault is the first of
+        /// its home: an event then passes unchecked.
+        values: Option<Arc<Values>>,
+        /// Why it could not be asked.
+        why: Closed,
+    },
+}
+
+/// Why no matcher could be made of a vault that stands, in words that hold no value.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Closed(pub String);
+
+/// What a file was when it was looked at, or `None` where it was not there.
+type Seen = Option<(u64, Option<SystemTime>, u64)>;
+
+/// What the files of a vault were when they were looked at: another mark says that one changed.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Mark(Vec<Seen>);
+
+/// Where the matcher comes from.
+pub trait Guarded: Send + Sync {
+    /// The files that the matcher is made of, as they are now.
+    fn mark(&self) -> Mark;
+
+    /// The matcher as the vault stands now: an empty one where the person made no vault.
+    fn matcher(&self) -> Result<Matcher, Closed>;
+}
+
+/// The vault of a home.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct VaultOf(pub PathBuf);
+
+impl VaultOf {
+    /// The matcher of the vault as `standing` opens it: for the matcher, so that no store of the system
+    /// asks the person.
+    fn matcher_of(
+        &self,
+        standing: impl FnOnce(&Path, By) -> Result<Option<Vault>, NotOpened>,
+    ) -> Result<Matcher, Closed> {
+        match standing(&self.0, By::Matcher) {
+            // The first add of the person writes the file with the id before any other of them.
+            Ok(None) if self.mark().0[..FILES.len()].iter().any(Option::is_some) => {
+                Err(Closed(LOST.to_owned()))
+            }
+            Ok(None) => Ok(Matcher::empty()),
+            Ok(Some(vault)) => vault.matcher().map_err(|error| Closed(vault::said(&error))),
+            Err(error) => Err(Closed(error.to_string())),
+        }
+    }
+}
+
+impl Guarded for VaultOf {
+    fn mark(&self) -> Mark {
+        let folder = vault::folder(&self.0);
+        let files = FILES.map(|name| folder.join(name));
+        let settings = self.0.join(vault::SETTINGS);
+        Mark(
+            files
+                .iter()
+                .chain([&settings])
+                .map(|file| seen(file))
+                .collect(),
+        )
+    }
+
+    fn matcher(&self) -> Result<Matcher, Closed> {
+        self.matcher_of(vault::standing)
+    }
+}
+
+/// What `file` is now. One that is there and cannot be looked at is none of those that were seen
+/// before, so that the matcher is made again and says why.
+fn seen(file: &Path) -> Seen {
+    match std::fs::metadata(file) {
+        Ok(found) => Some((found.len(), found.modified().ok(), id(&found))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => Some((u64::MAX, None, 0)),
+    }
+}
+
+/// The id of a file on its disk, which another file that takes its name does not have, where the
+/// system gives one without opening the file.
+#[cfg(unix)]
+fn id(found: &Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::ino(found)
+}
+
+/// The time at which the file was made stands in for its id on Windows.
+#[cfg(windows)]
+fn id(found: &Metadata) -> u64 {
+    std::os::windows::fs::MetadataExt::creation_time(found)
+}
+
+/// What the last making gave.
+struct Held {
+    mark: Mark,
+    at: Timestamp,
+    values: Result<Arc<Values>, Closed>,
+    /// The values of the last matcher that was made, which is that of `values` where it is open.
+    last: Option<Arc<Values>>,
+}
+
+/// The sanitizer of a home. A clone of it is the same one.
+#[derive(Clone)]
+pub struct HomeSanitizer(Arc<Of>);
+
+/// What the clones of a sanitizer share.
+struct Of {
+    guarded: Box<dyn Guarded>,
+    clock: Arc<dyn Clock>,
+    /// How long one waits: [`WITHIN`].
+    within: Duration,
+    /// Who makes the matcher, so that it is made once for each change. Held only to read or to write
+    /// what it holds, and to look at the files of the vault.
+    making: Mutex<Making>,
+    /// Told where a making ended.
+    made: Condvar,
+    /// Held only to read or to write what it holds, and taken after `making` where one holds both.
+    held: Mutex<Option<Held>>,
+    /// Why it was closed when the person was told last ([`HomeSanitizer::news`]), or `None` where it was
+    /// open.
+    told: Mutex<Option<Closed>>,
+}
+
+/// Who makes the matcher, and who waits for it.
+#[derive(Default)]
+struct Making {
+    /// How many were begun, which is the number of the last one.
+    begun: u64,
+    /// The number of the last one whose matcher was taken: one that was begun before it and ends
+    /// after it read an older vault.
+    taken: u64,
+    /// The vault as the last one saw it, while it runs.
+    reads: Option<Mark>,
+    /// How many run.
+    runs: usize,
+    /// The vault for which somebody waited in vain, and for which nobody waits again.
+    late: Option<Mark>,
+}
+
+impl Making {
+    /// Whether nobody reads the vault as `mark` says that it is, and there is room for one more.
+    fn is_free(&self, mark: &Mark) -> bool {
+        self.reads.as_ref() != Some(mark) && self.runs < MAKES
+    }
+}
+
+impl HomeSanitizer {
+    /// The sanitizer over the vault of `home`. Nothing is read until the first text.
+    pub fn of(home: &Path, clock: Arc<dyn Clock>) -> Self {
+        Self::over(Box::new(VaultOf(home.to_owned())), clock)
+    }
+
+    /// The sanitizer over what `guarded` gives.
+    pub fn over(guarded: Box<dyn Guarded>, clock: Arc<dyn Clock>) -> Self {
+        Self::waiting(guarded, clock, WITHIN)
+    }
+
+    /// The same, for which one waits as long as `within`.
+    fn waiting(guarded: Box<dyn Guarded>, clock: Arc<dyn Clock>, within: Duration) -> Self {
+        Self(Arc::new(Of {
+            guarded,
+            clock,
+            within,
+            making: Mutex::default(),
+            made: Condvar::new(),
+            held: Mutex::new(None),
+            told: Mutex::default(),
+        }))
+    }
+
+    /// Has the vault read where it changed since the last reading, or where a closed sanitizer waited
+    /// long enough, and waits for that. It waits [`WITHIN`] at the most for each reading, not at all for
+    /// a vault that took longer before, and for no more than [`OVERTAKEN`] readings.
+    pub fn ready(&self) {
+        if self.0.stale().is_none() {
+            return;
+        }
+        let mut making = lock(&self.0.making);
+        let most = making.begun + OVERTAKEN;
+        // Another may have read it while this one waited, and it may have changed once more.
+        while let Some(mark) = self.0.stale() {
+            if making.taken >= most {
+                return;
+            }
+            self.reads(&mut making, &mark);
+            if making.runs == 0 || making.late.as_ref() == Some(&mark) {
+                return;
+            }
+            let (after, ended) = (self.0.made.wait_timeout(making, self.0.within))
+                .unwrap_or_else(PoisonError::into_inner);
+            making = after;
+            if ended.timed_out() {
+                making.late = Some(mark);
+                return;
+            }
+        }
+    }
+
+    /// Has the vault read on a thread apart, unless one reads it now as `mark` says that it is, or
+    /// [`MAKES`] read it already. The mark was taken before: a change that comes between the two is seen
+    /// by the next look.
+    fn reads(&self, making: &mut Making, mark: &Mark) {
+        if !making.is_free(mark) {
+            return;
+        }
+        making.begun += 1;
+        making.runs += 1;
+        making.reads = Some(mark.clone());
+        let (of, mark, number) = (self.clone(), mark.clone(), making.begun);
+        let apart = thread::Builder::new().name("matcher".to_owned());
+        if apart.spawn(move || of.takes(mark, number)).is_err() {
+            // A thread that the system refuses leaves the sanitizer as it is, for the next look.
+            making.runs -= 1;
+            making.reads = None;
+        }
+    }
+
+    /// Makes the matcher of the vault as `mark` says that it is, the `number`th that was begun, and
+    /// takes it, unless one that was begun later was taken before.
+    fn takes(&self, mark: Mark, number: u64) {
+        // A fault is held as any reason is, or each look would run into it again at once.
+        let values = panic::catch_unwind(AssertUnwindSafe(|| self.0.guarded.matcher()))
+            .unwrap_or_else(|_| Err(Closed(FAULT.to_owned())))
+            .map(|made| Arc::new(Values(made)));
+        // The time of the answer: a store can take longer to say no than a closed one waits.
+        let at = self.0.clock.now();
+        let mut making = lock(&self.0.making);
+        making.runs -= 1;
+        if making.begun == number {
+            making.reads = None;
+        }
+        if making.taken < number {
+            making.taken = number;
+            let mut held = lock(&self.0.held);
+            let before = held.take().and_then(|held| held.last);
+            *held = Some(Held {
+                mark,
+                at,
+                last: values.as_ref().ok().cloned().or(before),
+                values,
+            });
+        }
+        drop(making);
+        self.0.made.notify_all();
+    }
+
+    /// The values that the vault guards now, or why they cannot be asked for. It never waits for
+    /// the vault: one that changed is read on a thread apart, and closed until it was read.
+    pub fn values(&self) -> Result<Arc<Values>, Closed> {
+        match self.known() {
+            Known::Now(values) => Ok(values),
+            Known::Before { why, .. } => Err(why),
+        }
+    }
+
+    /// The values against which the texts of one job are checked. It never waits for the vault, as
+    /// [`HomeSanitizer::values`].
+    ///
+    /// A job takes them once, since a look at the vault costs more than the check of an event, and
+    /// a job of an import holds thousands.
+    pub fn known(&self) -> Known {
+        let behind = self.behind();
+        let held = lock(&self.0.held);
+        let why = match held.as_ref().map(|held| &held.values) {
+            Some(Err(why)) => why.clone(),
+            Some(Ok(values)) => match behind {
+                None => return Known::Now(Arc::clone(values)),
+                Some(why) => why,
+            },
+            None => behind.unwrap_or_else(|| Closed(READING.to_owned())),
+        };
+        let last = held.as_ref().and_then(|held| held.last.clone());
+        Known::Before {
+            // A matcher that guards nothing would say of every text that it holds no value.
+            values: last.filter(|last| last.longest() > 0),
+            why,
+        }
+    }
+
+    /// What the person is to be told by a job with the values `known`: that the sanitizer closed, that it
+    /// is closed for another reason, or that it opened again, each once however many jobs ask. A vault
+    /// that is being read is no news, unless somebody waited for it in vain.
+    pub fn news(&self, known: &Known) -> Option<String> {
+        let (closed, checked) = match known {
+            Known::Now(_) => (None, true),
+            Known::Before { values, why } => (Some(why), values.is_some()),
+        };
+        let mut told = lock(&self.0.told);
+        if told.as_ref() == closed || closed.is_some_and(|why| why.0 == READING) {
+            return None;
+        }
+        *told = closed.cloned();
+        let names = if checked {
+            "checked against the values that were known last"
+        } else {
+            "not checked"
+        };
+        Some(match closed {
+            Some(Closed(why)) => format!(
+                "the sanitizer is closed: {why}. Until it opens no body is stored, and the names in \
+                 events are {names}"
+            ),
+            None => "the sanitizer is open again".to_owned(),
+        })
+    }
+
+    /// Why the sanitizer is closed, or `None` where it checks.
+    pub fn closed(&self) -> Option<Closed> {
+        self.values().err()
+    }
+
+    /// Masks a text that is no event.
+    pub fn mask(&self, text: &[u8]) -> Result<Masked, Closed> {
+        Ok(mask(text, &*self.values()?))
+    }
+
+    /// A line or a file that a harness gave, with each value masked and with words in the place of what
+    /// cannot be searched to its end ([`hive_rules::sanitizer::input()`]), or `None` while the
+    /// sanitizer is closed. It is for a text that is kept or shown: whoever takes an id or a folder from
+    /// it asks the function itself, which says where the words stand.
+    pub fn input(&self, given: &[u8]) -> Option<Vec<u8>> {
+        let values = self.values().ok()?;
+        Some(input(given, &*values).map_or_else(|| given.to_vec(), Input::into_text))
+    }
+
+    /// Why what is held is not what the vault holds now, or `None` where it is. The vault is then read on
+    /// a thread apart.
+    fn behind(&self) -> Option<Closed> {
+        let mark = self.0.stale()?;
+        let mut making = lock(&self.0.making);
+        self.reads(&mut making, &mark);
+        let late = making.late.as_ref() == Some(&mark);
+        let why = if late { SILENT } else { READING };
+        Some(Closed(why.to_owned()))
+    }
+}
+
+impl Of {
+    /// The files of the vault as they are now, where the matcher has to be made: nothing was made
+    /// yet, one of them changed, or a closed one waited long enough.
+    fn stale(&self) -> Option<Mark> {
+        let mark = self.guarded.mark();
+        let now = self.clock.now();
+        let fresh = lock(&self.held).as_ref().is_some_and(|held| {
+            held.mark == mark && (held.values.is_ok() || !waited(held.at, now))
+        });
+        (!fresh).then_some(mark)
+    }
+}
+
+/// What a lock holds, also after a thread that held it panicked: what it holds is written whole.
+fn lock<T>(held: &Mutex<T>) -> MutexGuard<'_, T> {
+    held.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether [`AGAIN_MS`] passed from `at` to `now`. A clock that was set back counts as passed.
+fn waited(at: Timestamp, now: Timestamp) -> bool {
+    !(0..AGAIN_MS).contains(&(now.unix_millis() - at.unix_millis()))
+}
+
+impl Sanitizer for HomeSanitizer {
+    fn check(&self, _door: secret::Door, body: &[u8]) -> Checked {
+        match self.mask(body) {
+            Ok(Masked::Clean) => Checked::Clean,
+            Ok(Masked::Rewritten(rewritten)) => Checked::Rewritten(rewritten.into_text()),
+            Ok(Masked::Held(_)) => Checked::Held,
+            Err(Closed(_)) => Checked::Unchecked,
+        }
+    }
+}

@@ -778,7 +778,11 @@ fn a_path_that_spells_a_handle_through_escapes_never_becomes_that_of_another_sec
         let now: Value = serde_json::from_str(&now.text).expect("JSON");
         now["data"]["kind"]["path"].clone()
     };
-    assert_eq!(path(&format!("out/{PLANTED}")), "out/vault_acme_reports_db");
+    // The word of a handle without its colon begins none.
+    for before in ["out/", "vault/"] {
+        let named = format!("{before}vault_acme_reports_db");
+        assert_eq!(path(&format!("{before}{PLANTED}")), named);
+    }
     for begins in [
         "vault%3Aacme%2F",
         "vault%253aacme%252f",

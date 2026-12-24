@@ -10,6 +10,7 @@ pub mod enforce;
 pub mod import;
 pub mod node;
 pub mod rules;
+pub mod sanitizer;
 pub mod scheduler;
 pub mod selftest;
 pub mod setup;

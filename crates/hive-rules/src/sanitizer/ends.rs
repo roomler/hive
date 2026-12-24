@@ -164,15 +164,21 @@ mod tests {
     }
 
     /// Of two values side by side each stands in brackets, also where the second begins with no sign of
-    /// a handle.
+    /// a handle, or the first ends in none.
     #[test]
     fn two_handles_side_by_side_are_told_apart() {
-        let finder = Planted::new(&[(VALUE, HANDLE), ("(planted value 02", "vault:b/c")]);
-        let Masked::Rewritten(now) = mask(b"Planted value 01(planted value 02.", &finder) else {
-            panic!("both are found");
-        };
-        let now = String::from_utf8(now.into_text()).expect("a text");
-        assert_eq!(now, format!("[{HANDLE}][vault:b/c]."));
+        for (first, second) in [
+            (VALUE, "(planted value 02"),
+            ("planted value 03)", "Planted value 02"),
+        ] {
+            let finder = Planted::new(&[(first, HANDLE), (second, "vault:b/c")]);
+            let Masked::Rewritten(now) = mask(format!("{first}{second}.").as_bytes(), &finder)
+            else {
+                panic!("both are found");
+            };
+            let now = String::from_utf8(now.into_text()).expect("a text");
+            assert_eq!(now, format!("[{HANDLE}][vault:b/c]."));
+        }
     }
 
     #[test]
@@ -189,6 +195,7 @@ mod tests {
             r"C:\srv\<>",
             // Through more layers than one.
             r#"{"a":"\\\\u00e4<>"}"#,
+            r"<>\\\\\\\\\\\\\\\\n",
             "?a=<>%25252520b",
             "?a=<>%5Cu0020b",
         ] {
