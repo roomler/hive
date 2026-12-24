@@ -103,8 +103,8 @@ pub const BINDINGS: &[Binding] = &[
 ];
 
 /// The bindings of the key line, by their keys, in the order in which their words give way where
-/// the line does not fit: those of the keys that move first, and that of `q` last. The words of
-/// the keys of the extensions give way after them, the last first.
+/// the line does not fit: those of the keys that move first. The words of the keys of the extensions
+/// give way after them, the last first, and those of [`LAST`] after all others.
 pub const GIVE_WAY: &[&str] = &[
     "j k",
     "g G",
@@ -115,9 +115,10 @@ pub const GIVE_WAY: &[&str] = &[
     "x",
     "?",
     "p",
-    "i",
-    "q",
 ];
+
+/// The bindings whose words give way last, in their order: how to the inbox, and how to leave.
+pub const LAST: &[&str] = &["i", "q"];
 
 /// The key that opens a conversation, as the key line names it. It is named only where the
 /// installation gives conversations ([`crate::page::Page::conversations`]).
@@ -447,7 +448,7 @@ mod tests {
                 "the key line names the first key of {command:?}"
             );
         }
-        let mut order: Vec<&str> = GIVE_WAY.to_vec();
+        let mut order: Vec<&str> = [GIVE_WAY, LAST].concat();
         let mut keys: Vec<&str> = BINDINGS.iter().map(|binding| binding.keys).collect();
         order.sort_unstable();
         keys.sort_unstable();

@@ -90,8 +90,8 @@ pub trait Panel: Send {
 
     /// The route that the panel wants to read now, a path with its query, or `None` for none. The
     /// cockpit asks for it with `GET`, so it is one that changes nothing. It calls this after the panel
-    /// opened, after each [`Panel::hears`], and after a conflict ([`Panel::conflicts`]), so a panel names
-    /// its route once for each time that it wants it read.
+    /// opened, after each [`Panel::hears`], after a conflict ([`Panel::conflicts`]) and after each
+    /// [`Panel::read`], so a panel names its route once for each time that it wants it read.
     fn reads(&mut self) -> Option<String> {
         None
     }
@@ -109,6 +109,16 @@ pub trait Panel: Send {
     /// rest.
     fn conflicts(&mut self, why: &str) {
         let _ = why;
+    }
+
+    /// Hears that the daemon refused the call of [`PanelStep::Send`] and did nothing of it, with the status of
+    /// its answer and what it says.
+    /// Gives whether the panel stays, to say why itself: it then reads its route anew, as after a conflict,
+    /// and takes no key until the keys rest. One that does not closes, and the refusal is said as of every
+    /// call.
+    fn refused(&mut self, status: u16, why: &str) -> bool {
+        let _ = (status, why);
+        false
     }
 
     /// What a key does. Esc closes every panel before it reaches this.
@@ -156,8 +166,8 @@ pub enum PanelStep {
     /// The panel closes, and the cockpit calls the API.
     Ask(Ask),
     /// The cockpit calls the API, and the panel stays until the call ends. Until then it takes no key but
-    /// Esc and Ctrl+C. After a conflict it stays and hears of it ([`Panel::conflicts`]). After every other
-    /// end it closes, and what became of the call is said as of every call. Where the person closed it
+    /// Esc and Ctrl+C. After a conflict it stays and hears of it ([`Panel::conflicts`]), and after a refusal
+    /// where it says so ([`Panel::refused`]). After every other end it closes, and what became of the call is said as of every call. Where the person closed it
     /// before, a conflict is said so as well.
     Send(Ask),
 }

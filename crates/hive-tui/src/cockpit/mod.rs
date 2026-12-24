@@ -182,8 +182,8 @@ pub enum Input {
 pub enum Undone {
     /// Nothing of it went to the daemon.
     NotSent(String),
-    /// The daemon refused it, and did nothing of it.
-    Refused(String),
+    /// The daemon refused it with this status, and did nothing of it.
+    Refused(u16, String),
     /// The daemon did nothing of it, since something changed under it.
     Conflict(String),
     /// The daemon may have read it, and so may have taken it.
@@ -530,6 +530,8 @@ impl Cockpit {
                         }
                         draw(&mut effects);
                     }
+                    // Something may have changed while the answer was under way.
+                    self.panel_reads(&mut effects);
                 }
             }
             Input::Answered { what, answer } => {
@@ -560,10 +562,17 @@ impl Cockpit {
         }
         if self.held.as_ref() == Some(&what) {
             self.held = None;
-            if let (Err(Undone::Conflict(why)), Some(Overlay::Panel(panel))) =
-                (answer, &mut self.view.overlay)
-            {
-                panel.conflicts(why);
+            let stays = match (answer, &mut self.view.overlay) {
+                (Err(Undone::Conflict(why)), Some(Overlay::Panel(panel))) => {
+                    panel.conflicts(why);
+                    true
+                }
+                (Err(Undone::Refused(status, why)), Some(Overlay::Panel(panel))) => {
+                    panel.refused(*status, why)
+                }
+                _ => false,
+            };
+            if stays {
                 self.rest = Rest::Undrawn;
                 self.panel_reads(effects);
                 self.says(effects);
@@ -590,7 +599,7 @@ impl Cockpit {
         }
         let said = match answer {
             Ok(()) => TAKEN.to_owned(),
-            Err(Undone::Refused(why) | Undone::Conflict(why)) => format!("Refused. {why}"),
+            Err(Undone::Refused(_, why) | Undone::Conflict(why)) => format!("Refused. {why}"),
             Err(Undone::NotKnown(why)) => format!("{UNKNOWN} {why}"),
             Err(Undone::NotSent(why)) => format!("Not sent: {why}."),
         };
@@ -783,12 +792,23 @@ impl Cockpit {
         }
     }
 
-    /// Makes the call of an extension.
-    fn calls(&mut self, ask: Ask, effects: &mut Vec<Effect>) {
+    /// Makes the call of an extension, and gives the name by which it ends. A call is known by its name, so
+    /// one that has the name of another that got no answer yet gets a number: the end of the one is never
+    /// taken for that of the other.
+    fn calls(&mut self, mut ask: Ask, effects: &mut Vec<Effect>) -> String {
+        let what = ask.what.clone();
+        for n in 2.. {
+            if !self.unanswered.contains(&ask.what) {
+                break;
+            }
+            ask.what = format!("{what} ({n})");
+        }
+        let what = ask.what.clone();
         self.outcomes.push(Outcome::of(&ask.what, WAITING, false));
         self.unanswered.push(ask.what.clone());
         draw(effects);
         effects.push(Effect::Ask(ask));
+        what
     }
 
     /// Asks for what the open panel wants to read. The answer to a read before it is dropped then.
@@ -895,11 +915,10 @@ impl Cockpit {
                 draw(effects);
                 effects.push(Effect::Talk(Talk::Older(before)));
             }
-            Step::Ask(ask) => self.calls(ask, effects),
-            Step::Send(ask) => {
-                self.held = Some(ask.what.clone());
+            Step::Ask(ask) => {
                 self.calls(ask, effects);
             }
+            Step::Send(ask) => self.held = Some(self.calls(ask, effects)),
             Step::Say(said) => {
                 self.note = Some(Outcome::of("", &said, false));
             }
@@ -1662,12 +1681,21 @@ mod tests {
                 Ok(body) => String::from_utf8(body).expect("text"),
                 Err(why) => format!("{why:?}"),
             };
+            self.wants |= said == "again";
             core::mem::replace(&mut self.said, said) != self.said
         }
 
         fn conflicts(&mut self, why: &str) {
             self.wants = true;
             self.said = format!("conflict: {why}");
+        }
+
+        fn refused(&mut self, status: u16, why: &str) -> bool {
+            self.wants = why == "Look again.";
+            if self.wants {
+                self.said = format!("refused {status}: {why}");
+            }
+            self.wants
         }
 
         fn on_key(&mut self, key: Key) -> PanelStep {
@@ -1745,6 +1773,19 @@ mod tests {
     }
 
     #[test]
+    fn a_panel_that_wants_to_read_again_as_its_answer_comes_is_asked_at_once() {
+        let mut cockpit = asking();
+        let first = readings(&typed(&mut cockpit, Key::Char('r'), at(0)));
+        let came = Input::Read(first[0], Ok(b"again".to_vec()));
+        let second = readings(&cockpit.on(came, at(100)));
+        assert_eq!(second.len(), 1);
+        assert_ne!(second, first);
+        let came = Input::Read(second[0], Ok(b"one".to_vec()));
+        assert!(readings(&cockpit.on(came, at(200))).is_empty());
+        assert_eq!(open(&cockpit).as_deref(), Some("one"));
+    }
+
+    #[test]
     fn the_keys_rest_after_an_answer_that_changed_what_a_panel_asks() {
         for (said, sends) in [("one", true), ("two", false)] {
             let mut cockpit = asking();
@@ -1767,7 +1808,7 @@ mod tests {
     }
 
     #[test]
-    fn a_panel_stays_until_its_call_ends_and_hears_of_a_conflict_alone() {
+    fn a_panel_stays_until_its_call_ends_and_hears_of_a_conflict() {
         let sending = || {
             let mut cockpit = asking();
             typed(&mut cockpit, Key::Char('r'), at(0));
@@ -1792,7 +1833,7 @@ mod tests {
 
         for answer in [
             Ok(()),
-            Err(Undone::Refused("No.".to_owned())),
+            Err(Undone::Refused(422, "No.".to_owned())),
             Err(Undone::NotKnown("it broke".to_owned())),
         ] {
             let mut cockpit = sending();
@@ -1800,6 +1841,14 @@ mod tests {
             assert_eq!(open(&cockpit), None);
             assert_eq!(outcome(&cockpit).map(|(of, ..)| of), Some(what.as_str()));
         }
+
+        // A refusal that the panel says itself leaves it open, and it reads its route anew.
+        let mut cockpit = sending();
+        let refused = Err(Undone::Refused(422, "Look again.".to_owned()));
+        let effects = answers(&mut cockpit, &what, refused, at(4_000));
+        assert_eq!(readings(&effects).len(), 1);
+        assert_eq!(open(&cockpit).as_deref(), Some("refused 422: Look again."));
+        assert!(cockpit.unanswered().is_empty() && cockpit.unseen().is_empty());
 
         // Of a panel that the person closed meanwhile, the conflict is said as of every call.
         let mut cockpit = sending();
@@ -1812,6 +1861,40 @@ mod tests {
             "another panel hears nothing"
         );
         assert_eq!(cockpit.unseen(), [format!("{what}: Refused. It changed.")]);
+    }
+
+    #[test]
+    fn the_end_of_a_call_is_not_taken_for_that_of_another_one_of_its_name() {
+        let mut cockpit = asking();
+        let mut sent = Vec::new();
+        for from in [0, 5_000, 10_000] {
+            typed(&mut cockpit, Key::Char('r'), at(from));
+            let effects = typed(&mut cockpit, Key::Enter, at(from + 1_000));
+            sent.extend(effects.into_iter().filter_map(|effect| match effect {
+                Effect::Ask(ask) => Some(ask.what),
+                _ => None,
+            }));
+            if from < 10_000 {
+                typed(&mut cockpit, Key::Esc, at(from + 2_000));
+            }
+        }
+        let what = pause().what;
+        assert_eq!(
+            sent,
+            [what.clone(), format!("{what} (2)"), format!("{what} (3)")]
+        );
+        let conflict = Err(Undone::Conflict("It changed.".to_owned()));
+        let effects = answers(&mut cockpit, &sent[0], conflict, at(12_000));
+        assert!(readings(&effects).is_empty());
+        assert_eq!(
+            open(&cockpit).as_deref(),
+            Some(""),
+            "the third is under way"
+        );
+        assert_eq!(cockpit.unanswered(), &sent[1..]);
+        answers(&mut cockpit, &sent[2], Ok(()), at(13_000));
+        assert_eq!(open(&cockpit), None);
+        assert_eq!(cockpit.unanswered(), &sent[1..2]);
     }
 
     #[test]
@@ -2194,7 +2277,7 @@ mod tests {
         // Of three, the second quit leaves with the last one unseen, and the binary is told of it.
         let mut cockpit = two_calls();
         cockpit.unanswered.push("stop of c".to_owned());
-        let refused = || Err(Undone::Refused("No.".to_owned()));
+        let refused = || Err(Undone::Refused(422, "No.".to_owned()));
         for what in ["stop of a", "stop of b", "stop of c"] {
             answers(&mut cockpit, what, refused(), at(1_000));
         }
@@ -2392,7 +2475,10 @@ mod tests {
         let effects = typed(&mut cockpit, Key::Enter, after_ms(asked, 1));
         assert_eq!(effects, [Effect::Draw], "the rest of a paste");
         let effects = typed(&mut cockpit, Key::Enter, after_ms(asked, 1 + SETTLE_MS));
-        assert!(effects.contains(&Effect::Ask(pause())), "{effects:?}");
+        // The first one has no answer yet, so this one has a name of its own.
+        let mut second = pause();
+        second.what.push_str(" (2)");
+        assert!(effects.contains(&Effect::Ask(second)), "{effects:?}");
 
         // Esc and Ctrl+C leave at once.
         let mut cockpit = asking();
@@ -2555,7 +2641,7 @@ mod tests {
         assert!(cockpit.unanswered().is_empty());
         // The daemon did not: the person stays, and reads why.
         let mut cockpit = quits();
-        let refused = Undone::Refused("No.".to_owned());
+        let refused = Undone::Refused(422, "No.".to_owned());
         let effects = cockpit.on(answered(Err(refused)), at(1_200));
         assert_eq!(effects, [Effect::Draw]);
         cockpit.drawn(at(1_200), WHOLE);
@@ -2596,7 +2682,7 @@ mod tests {
     #[test]
     fn what_became_of_a_call_stands_until_the_next_key_whatever_loads_meanwhile() {
         let title = "The setting steer of the installation is off.";
-        let refused = || Undone::Refused(title.to_owned());
+        let refused = || Undone::Refused(422, title.to_owned());
         let not_known = || Undone::NotKnown("the connection broke".to_owned());
         let broken = || Asked::Broken("the connection broke".to_owned());
         let unknown = format!("{UNKNOWN} the connection broke");
