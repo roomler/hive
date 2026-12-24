@@ -89,7 +89,8 @@ impl State {
 pub enum Outcome {
     /// The harness decided it, as `permission.decided` says.
     Decided(PermissionVerdict),
-    /// The harness did not decide it, and its turn or its session ended. Never shown as allowed.
+    /// The harness did not decide it, and what waited on it ended ([`super::record`]). Never shown as
+    /// allowed.
     Undecided,
     /// Neither its turn nor its session has ended, and the harness decided nothing yet.
     Pending,

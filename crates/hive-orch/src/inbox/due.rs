@@ -9,8 +9,9 @@
 //!
 //! The cause of an item goes away with the earliest of these: the end of its session, for a
 //! permission, a question or a session that was done, which wait on their session; the harness's
-//! decision of the request, or the end of the request's turn, for a permission; a new turn of its
-//! session after it was raised, for a session that was done. Any other kind outlives its session:
+//! decision of the request, or what ends the request undecided ([`Inbox::ended`]), for a permission; a
+//! new turn of its session after it was raised, for a session that was done. An end that the session went
+//! on after, before the item was raised, takes nothing away. Any other kind outlives its session:
 //! a failure of a crashed session sits at the session that its crash ended, and an exposed secret
 //! is still live after the session that showed it. Where both the deadline and a cause have
 //! passed, the earlier decides, and the cause where they fall at one time.
@@ -49,21 +50,24 @@ pub enum Due {
 
 /// The event that took the cause of an item away, the earliest by time and then by id.
 pub fn cause(inbox: &Inbox, entry: &Entry) -> Option<Key> {
+    let asked = match &entry.raised.kind {
+        NeedsYouKind::Permission { request } => inbox.request(*request),
+        _ => None,
+    };
     let waits_on_session = matches!(
         entry.raised.kind,
         NeedsYouKind::Permission { .. } | NeedsYouKind::Question {} | NeedsYouKind::Done {}
     );
+    // What the inbox holds of a request says when its session ended for it.
     let session = entry
         .session
-        .filter(|_| waits_on_session)
-        .and_then(|session| inbox.session_ended(session));
+        .filter(|_| waits_on_session && asked.is_none())
+        .and_then(|session| inbox.session_ended(session, entry.raised_at));
     let own = match &entry.raised.kind {
         NeedsYouKind::Permission { request } => {
             let decided = inbox.decided(*request).map(|(key, _)| key);
-            let turn = inbox
-                .request(*request)
-                .and_then(|asked| inbox.turn_ended(asked.turn));
-            decided.into_iter().chain(turn).min()
+            let ended = asked.and_then(|asked| inbox.ended(asked));
+            decided.into_iter().chain(ended).min()
         }
         NeedsYouKind::Done {} => entry
             .session

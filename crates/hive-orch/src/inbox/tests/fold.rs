@@ -295,9 +295,9 @@ fn the_fold_forgets_what_no_longer_waits_and_keeps_what_waits() {
                 None,
                 "the request of a folded run goes"
             );
-            assert_eq!(inbox.session_ended(session(1)), None);
+            assert_eq!(inbox.session_ended(session(1), at(5 * DAY)), None);
             assert!(
-                inbox.session_ended(session(2)).is_some(),
+                inbox.session_ended(session(2), at(5 * DAY)).is_some(),
                 "a cause stays with its item"
             );
             assert!(!followed.holds(&Key::Session(session(1))));
@@ -323,8 +323,8 @@ fn the_fold_forgets_what_no_longer_waits_and_keeps_what_waits() {
         "what closed has gone once its group folded"
     );
     let inbox = followed.get::<Inbox>().unwrap();
-    assert_eq!(inbox.session_ended(session(2)), None);
-    assert_eq!(inbox.session_ended(session(3)), None);
+    assert_eq!(inbox.session_ended(session(2), at(5 * DAY)), None);
+    assert_eq!(inbox.session_ended(session(3), at(5 * DAY)), None);
 
     // A restart over the log, in batches of one and of more, gives the same projections and rows.
     restarts(&whole);
@@ -385,6 +385,29 @@ fn follow(stages: &[Vec<String>]) -> Followers {
     followed
 }
 
+/// What a worker of a folded run asked, its end and that the session went on go with the run.
+#[test]
+fn the_fold_forgets_the_ends_of_the_workers_of_a_run() {
+    let (without, _) = stages();
+    let mut with = without.clone();
+    with[0].extend([
+        ends::of_worker(&requested(4, 9, (1, 1), Some("a9"), "Bash"), 1, "w1"),
+        ends::finished(5, 1, "w1"),
+        ends::resumed(6, 1),
+    ]);
+    let inbox = |stages: &[Vec<String>]| {
+        let followed = follow(stages);
+        followed.get::<Inbox>().expect("the inbox").clone()
+    };
+    assert_ne!(
+        inbox(&with[..1]),
+        inbox(&without[..1]),
+        "it holds them till the fold"
+    );
+    assert_eq!(inbox(&with), inbox(&without));
+    restarts(&with.concat());
+}
+
 /// A late event at the session of the failure brings its group back after the failure was
 /// answered and forgotten: the failure comes back answered and does not wait again, whether the
 /// person answered it at its session, as Hive writes it, or at the installation, which names no
@@ -438,7 +461,7 @@ fn an_item_raised_elsewhere_keeps_the_session_of_its_request() {
     let inbox = followed.get::<Inbox>().expect("the inbox is followed");
     assert!(inbox.request(request).is_some(), "the request stays");
     assert_eq!(inbox.outcome(request), Outcome::Undecided);
-    assert!(inbox.session_ended(session(2)).is_some());
+    assert!(inbox.session_ended(session(2), at(5 * DAY)).is_some());
     assert!(!followed.holds(&Key::Session(session(2))));
     restarts(&whole);
 }

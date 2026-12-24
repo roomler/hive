@@ -35,6 +35,8 @@ An answer in words is kept as the person wrote it, or not at all. Where the sani
 
 The question of a permission shows the call as the session asked for it, since the person grants a call and not a tool. The item offers the yes only where it shows the whole call. Where the harness gave no call to show, where the sanitizer held it back or masked a part of it, or where it is longer than the API gives of one text, the question says so, and the refusal is the only option. The person then reads the call in the session and allows it there, or refuses it here.
 
+The item of a permission goes once the harness decided the request, or once what asked has ended: the turn, where its own agent asked, the worker, where a worker inside the session did, and in each case the session. A worker in the background goes on after the turn that launched it, and so does the item of what it asks. Where the harness reports no end of a worker, the item stands until the session ends.
+
 An item's options do not change once it is raised. The recommendation and the choice of an answer name an option by its place in the list, and rest on that.
 
 ## Ordered by what waiting costs
