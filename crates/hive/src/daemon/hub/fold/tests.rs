@@ -4725,5 +4725,6 @@ fn the_start_reads_the_keys_in_one_pass() {
 mod ahead;
 mod apart;
 mod before;
+mod given;
 mod ready;
 mod soak;

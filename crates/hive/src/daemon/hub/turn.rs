@@ -269,6 +269,7 @@ pub(super) fn with_the_turn_kept<S: Store, A, B, T>(
 
 #[cfg(test)]
 mod tests {
+    use core::ops::ControlFlow;
     use core::time::Duration;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
@@ -280,7 +281,7 @@ mod tests {
 
     use super::super::testing::{PORT, hub_with};
     use super::super::{Given, Hub, Request, Served, lock};
-    use super::{Turn, with_the_turn};
+    use super::{Turn, with_the_turn, with_the_turn_kept};
     use crate::daemon::hook_key::{Ask, Keys};
     use crate::daemon::keep::testing::Holding;
 
@@ -452,6 +453,34 @@ mod tests {
         assert!(!with_the_turn(&hub, |_| true, |hub| free(hub)));
         assert!(with_the_turn(&hub, |_| false, |hub| free(hub)));
         assert!(free(&lock(&hub)), "the turn is free after the call");
+    }
+
+    /// A call in three parts, as a step of the fold is one, has the turn in each of them, also while it
+    /// holds no lock of the hub and in the last, where it hands over what it did, and lets it go then.
+    #[test]
+    fn a_call_in_three_parts_has_the_turn_in_each_of_them() {
+        let (hub, _) = served();
+        let turn = Arc::clone(&lock(&hub).turn);
+        let taken = || turn.free().is_none();
+        let had = with_the_turn_kept(
+            &hub,
+            |_| ControlFlow::<[bool; 3], _>::Continue(taken()),
+            |begun| (begun, taken()),
+            |_, (begun, apart)| [begun, apart, taken()],
+        );
+        assert_eq!(had, [true; 3], "the first part, the one between, the last");
+        assert!(!taken(), "the turn is free after the call");
+        let broke = with_the_turn_kept(
+            &hub,
+            |_| ControlFlow::<_, ()>::Break(taken()),
+            |()| (),
+            |_, ()| false,
+        );
+        assert!(
+            broke,
+            "a call that ends with its first part has the turn in it"
+        );
+        assert!(!taken(), "the turn is free after a call that ended so");
     }
 
     /// The turn goes to the job that waits for it, and not to a call that comes after the job: calls

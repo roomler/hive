@@ -271,6 +271,7 @@ use super::inbox::serve::Shown;
 use super::inbox::{self as items, InForce, Unwritten};
 use super::keep::{Busy, Keeper};
 use super::live::{Ending, Growth, OwnReader, Place, Places, Room, Watch};
+use super::memory::{GivesBack, give_back};
 use super::open::{Opens, Outstanding, opens};
 use super::opened::Used;
 use super::parts::Serve;
@@ -422,6 +423,8 @@ pub struct Hub<S: Store> {
     home: Option<PathBuf>,
     /// The receivers of telemetry, one for each harness (`parts::receivers`).
     receivers: Vec<Arc<dyn Receiver>>,
+    /// What gives the memory that the daemon let go back to the system (`memory.rs`).
+    pub(super) gives_back: GivesBack,
     /// The files of the web UI that it serves: those of the build (`ui::ASSETS`).
     assets: &'static [ui::Asset],
     /// The places of the live streams (`live.rs`).
@@ -1817,6 +1820,7 @@ where
             )),
             home: given.home,
             receivers: parts::receivers(),
+            gives_back: Arc::new(give_back),
             assets: ui::ASSETS,
             places: Places::new(),
             room,
@@ -2393,6 +2397,10 @@ where
     /// again ([`Hub::refold`], the module doc, A fold that fails).
     pub fn rebuilt(&mut self, rebuilt: Rebuilt) {
         let Rebuilt { followers, failed } = rebuilt;
+        // The projections whose place it takes go, or what it built before it failed.
+        if let Some(fold) = &mut self.fold {
+            fold.ticks.let_go = true;
+        }
         match failed {
             Some(error) if self.unfolded.is_none() => {
                 self.diagnostics.say(format!("{UNREBUILT}: {error}"));
@@ -2409,7 +2417,7 @@ where
                 // writer's view takes it at its next catch up, so that the next search of the fold
                 // finds every group that ended past the hold, folds it under the mark of the
                 // rebuild and forgets it in both copies (`hub/fold.rs`).
-                if let Some(fold) = &self.fold {
+                if let Some(fold) = &mut self.fold {
                     fold.seed.again();
                 }
                 match failed {

@@ -148,6 +148,7 @@ pub use self::ready::{Ready, Wanted, lend};
 use super::turn::{Apart, with_the_turn_kept};
 use super::{Beside, Given, Hub, Parts, Seed, Took, Viewed, Viewing, Waiting, lock, projected};
 use crate::daemon::listen::CLOSE_EVERY;
+use crate::daemon::memory::GivesBack;
 use crate::daemon::quiet::Spent;
 use crate::daemon::router::Routing;
 use crate::daemon::taken::HOLD_MS;
@@ -199,6 +200,9 @@ pub(super) struct Ticks {
     counted: bool,
     /// Whether the tick that stands counts, and `None` between two ticks.
     counts: Option<bool>,
+    /// Whether memory was let go since the daemon last gave it back ([`Hub::lets_go`]): a group folded
+    /// or a rebuild ended. What the start lets go is given back once the daemon serves.
+    pub(super) let_go: bool,
 }
 
 /// A minute, the wait of the tick of the ends after a tick that folded no group, in milliseconds.
@@ -1502,6 +1506,7 @@ where
             Folds::default()
         });
         fold.ticks.folded = fold.ticks.folded.saturating_add(folds.folded.len());
+        fold.ticks.let_go |= !folds.folded.is_empty();
         for (run, error) in folds.failed.iter().filter(|(run, _)| tried.contains(run)) {
             fold.failed.insert(*run);
             self.diagnostics.say(format!(
@@ -1770,6 +1775,17 @@ where
         self.fold
             .as_ref()
             .is_some_and(|fold| fold.ticks.counts == Some(false))
+    }
+
+    /// What gives back to the system the memory that the hub let go (`memory.rs`), on a tick that
+    /// counts, where a group folded or a rebuild ended since the last time. So a run of ticks
+    /// back to back asks for it about once a minute, and a daemon that rests does not ask.
+    pub(in crate::daemon) fn lets_go(&mut self) -> Option<GivesBack> {
+        let ticks = &mut self.fold.as_mut()?.ticks;
+        if ticks.counts == Some(false) || !core::mem::take(&mut ticks.let_go) {
+            return None;
+        }
+        Some(Arc::clone(&self.gives_back))
     }
 
     /// Ends a tick of the ends (`listen.rs`), and gives the wait before the next: [`AGAIN_MS`]

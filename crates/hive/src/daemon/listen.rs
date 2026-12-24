@@ -305,7 +305,9 @@
 //! the rows of a group nor while it lets the group go (`step_apart`). The job of the writer of a
 //! step, which writes their rows within a budget of 20 ms and leaves the rest to the next step, is
 //! waited for outside the lock of the hub before the next step, so that the answers of the hooks go
-//! between two steps (the module doc of `hub/fold.rs`). The start makes the hub
+//! between two steps (the module doc of `hub/fold.rs`). Once the daemon serves, and on a tick after a
+//! fold or a rebuild, once a minute at the most, it has the C library of Linux give the memory that
+//! it let go back to the system (`memory.rs`). The start makes the hub
 //! that folds (`Hub::folding`), whose projections take the log by the rebuild that folds as it goes,
 //! from a reader that reads the log ahead on a thread of its own (`SqliteStore::log_ahead`).
 //! A tick that folded a group comes again `AGAIN_MS`, two seconds, after it ends, and one that
@@ -517,6 +519,7 @@ use super::kept::{self, KEPT_FILE, Kept, Took, read_kept, write_kept};
 use super::live::{self, Feeding, Live, OwnReader, Ran};
 use super::lock::{HomeLock, NotTaken};
 use super::logs::{Rotating, Rotation, Stamped, says};
+use super::memory::GivesBack;
 use super::parts::{self, Part, Stands, With};
 use super::paths::Own;
 use super::readings;
@@ -2780,8 +2783,12 @@ async fn drain_on_the_tick(tick: mpsc::SyncSender<()>, every: Duration) {
 
 /// The tick of the ends: a minute after the last tick, or `AGAIN_MS` after one that folded a group
 /// (`Hub::ticked`), the hub takes a tick ([`tick_of_the_ends`]), on the timer of the daemon. It
-/// runs until the runtime of the serving ends, or the home is another.
-async fn close_on_the_tick(hub: Arc<Mutex<Hub<SqliteStore>>>, stands: Stands) {
+/// runs until the runtime of the serving ends, or the home is another. Before the first, the memory
+/// that the start let go is given back to the system (`memory.rs`).
+pub(super) async fn close_on_the_tick(hub: Arc<Mutex<Hub<SqliteStore>>>, stands: Stands) {
+    // What the start let go, at once: a page that is free and in the swap costs a read to give back.
+    let gives = on_the_hub_alone(&hub, |hub| Arc::clone(&hub.gives_back)).await;
+    given_back(gives).await;
     let mut wait = CLOSE_EVERY;
     loop {
         Deadline::after(wait).await;
@@ -2854,6 +2861,9 @@ pub(super) async fn tick_of_the_ends(hub: &Arc<Mutex<Hub<SqliteStore>>>) -> Dura
         write_late_apart(hub).await;
         forget_apart(hub).await;
     }
+    // The memory of what folded since the last time goes back to the system (`memory.rs`).
+    let gives = on_the_hub_alone(hub, Hub::lets_go).await;
+    given_back(gives.flatten()).await;
     // A tick that folded a group comes again after `AGAIN_MS`, and one that folded none after a
     // minute, so that what stands unfolded past the hold is what the hooks ended in a tick and that
     // wait (`hub/fold.rs`, The tick).
@@ -2866,6 +2876,14 @@ async fn a_step_of_the_fold(hub: &Arc<Mutex<Hub<SqliteStore>>>) -> Option<Option
     tokio::task::spawn_blocking(move || step_apart(&hub))
         .await
         .ok()
+}
+
+/// Runs `gives`, what gives the memory that the daemon let go back to the system (`memory.rs`), on a
+/// thread that may block and with no lock of the daemon held.
+async fn given_back(gives: Option<GivesBack>) {
+    if let Some(gives) = gives {
+        let _ = tokio::task::spawn_blocking(move || gives()).await;
+    }
 }
 
 /// The write of the count of the asks that no rule answered, on the tick of the ends and off the lock
