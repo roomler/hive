@@ -13,6 +13,7 @@ use super::rule::rule_kinds;
 use super::secret::secret_kinds;
 use super::skill::skill_kinds;
 use super::status::status_kinds;
+use super::steer::steer_kinds;
 use super::timer::timer_kinds;
 use super::workspace::workspace_kinds;
 use super::{
@@ -774,6 +775,7 @@ pub fn generators() -> Vec<Generator> {
     kinds.extend(import_kinds());
     kinds.extend(timer_kinds());
     kinds.extend(budget_kinds());
+    kinds.extend(steer_kinds());
     kinds
 }
 
@@ -786,9 +788,9 @@ pub const ALSO_HIVE: [&str; 3] = ["agent.started", "agent.finished", "session.en
 /// say: the one place that names them. Such a kind has no key, and its events name the source
 /// `hive`. This is no check on a source when an event is made, since a source is an open name: the
 /// record of a workspace, the progress of an import, the events of a timer, the record of the
-/// definitions of a run, and the confirmation and the lapse of standing rules alone hold their
-/// source in their own checks.
-pub const ONLY_HIVE: [&str; 51] = [
+/// definitions of a run, the confirmation and the lapse of standing rules, and the turn of the
+/// setting steer alone hold their source in their own checks.
+pub const ONLY_HIVE: [&str; 52] = [
     "session.launched",
     "placement.decided",
     "schedule.fired",
@@ -836,6 +838,7 @@ pub const ONLY_HIVE: [&str; 51] = [
     "budget.refused",
     "needs_you.rules_confirmed",
     "needs_you.rules_lapsed",
+    "steer.switched",
     "secret.passed",
     "secret.allowed",
     "task.retitled",

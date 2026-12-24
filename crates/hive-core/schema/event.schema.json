@@ -2771,6 +2771,40 @@
         "run",
         "actor"
       ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "$ref": "#/$defs/Actor"
+        },
+        "agent": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/steer.switched"
+        },
+        "kind": {
+          "const": "steer.switched"
+        },
+        "run": {
+          "type": "null"
+        },
+        "session": {
+          "type": "null"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "actor"
+      ]
     }
   ],
   "required": [
@@ -5545,6 +5579,13 @@
       "maxLength": 16,
       "minLength": 16,
       "pattern": "^[0-9a-f]{16}$"
+    },
+    "HomeMark": {
+      "description": "Which home on which machine an event is about, as a digest that says neither.\n\nThe daemon makes it from the id of the event, what the system says of the machine and the place\nof the home ([`HomeMark::of`]). A home that is copied or moved takes its files with it, the id\nof its node and its log among them, and this no longer fits it. The id of the event is in it so\nthat no two events hold one value: the log gives no mark by which the machine is known again.\n\nIt is the SHA-256 as 64 lowercase hexadecimal digits after `sha256:`. It is no reference to a\nbody, since no body is behind it. Serialised as that text.",
+      "type": "string",
+      "maxLength": 71,
+      "minLength": 71,
+      "pattern": "^sha256:[0-9a-f]{64}$"
     },
     "Hosting": {
       "description": "How a worker is hosted.\n\nSerialised as `\"in_session\"` or `\"own_session\"`. A role file spells the second `own-session`\n(`docs/concepts/agent.md`), and the record stores `own_session`.",
@@ -11418,6 +11459,31 @@
       "additionalProperties": false,
       "required": [
         "skill"
+      ]
+    },
+    "steer.switched": {
+      "description": "`steer.switched`: the person turned the setting steer of the installation on or off.\n\nWith steer on, an answer that is given through Hive goes into a running session, so turning it on\ngives a right. A session runs as the person's user and can write every file of the home, so the\nyes stands in the log and in no file, as the confirmation of the standing rules does\n([`super::needs::RulesConfirmed`]).\n\nWho turned it and when are the envelope's actor and time. The actor is a person: a rule, a\nschedule or an agent turns nothing on. Hive alone writes it, so its source is `hive`, and no\nhook, no stream and no transcript may bring one. It sits at the installation and in no run,\nsince no session takes part in it, and it has no key.\n\nHow a reader counts these events:\n\n- Steer is off where there is none.\n- Only one whose `node` is the reader's own counts. The last one stands: the one with the later\n  `at`, and of two at one time the one that says off.\n- One that says on holds only where its `place` is that of the reader's home on the reader's\n  machine. The node alone does not tell: its id is kept in a file of the home, and is copied\n  with it. So a home that was copied or moved is off until the person turns it on there.\n- After one that a build cannot read in full, as one of a later version, steer is off. To pass\n  over it would leave on what the event may have turned off.\n\nA writer gives it a time that is never before that of the last one that it holds, so that a clock\nthat was set back leaves no \"on\" standing after a later \"off\".\n\nSerialised as `{\"on\":true,\"place\":\"sha256:...\"}`.",
+      "type": "object",
+      "properties": {
+        "on": {
+          "description": "Whether steer is on from here.",
+          "type": "boolean"
+        },
+        "place": {
+          "description": "The home and the machine for which it holds. An event that turns steer on names it, and one\nthat turns it off may leave it out, since off holds everywhere.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HomeMark"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "on"
       ]
     },
     "task.check_failed": {
