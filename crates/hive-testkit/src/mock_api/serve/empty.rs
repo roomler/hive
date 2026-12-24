@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use hive_api::contract::error::Problem;
 use hive_api::contract::query::Paging;
 use hive_api::contract::views::SiftedPage;
-use hive_core::cost::Count;
+use hive_core::cost::{Count, Money};
 use hive_core::event::{Data, Event};
 use hive_core::id::{ProjectId, RunId, SessionId};
 
@@ -48,7 +48,7 @@ pub(crate) fn empty_runs(
 }
 
 /// Whether an event says no more of a run than that it, its agent or its session started, was seen
-/// or ended.
+/// or ended, or that a reading of its status stated no cost and no context.
 fn only_says_that_it_ran(event: &Event) -> bool {
     matches!(
         &event.data,
@@ -61,7 +61,9 @@ fn only_says_that_it_ran(event: &Event) -> bool {
             | Data::SessionReported(_)
             | Data::SessionEnded(_)
             | Data::WorkspaceRecorded(_)
-    )
+    ) || matches!(&event.data, Data::SessionStatusRead(read)
+        if read.harness_cost.is_none_or(|cost| cost == Money::ZERO)
+            && read.context.is_none_or(|context| context == Count::ZERO))
 }
 
 impl Shared {
@@ -114,6 +116,7 @@ impl Shared {
 
 #[cfg(test)]
 mod tests {
+    use hive_core::event::ReadEvent;
     use serde_json::json;
 
     use super::*;
@@ -157,10 +160,51 @@ mod tests {
             .expect("a turn of the seed");
         turn["id"] = json!("01b8fb63-5000-7001-8000-000000000001");
         turn["run"] = json!(view.run.id);
-        let mut texts = seed.texts.clone();
-        texts.push(turn.to_string());
         let mut taken = taken;
         taken.push(true);
-        assert_eq!(names(&of(&texts, &taken, &views)), Vec::<&str>::new());
+        let with = |kind: &str, source: &str, turn_too: bool, data: serde_json::Value| {
+            let mut event = turn.clone();
+            event["kind"] = json!(kind);
+            event["source"] = json!(source);
+            event["version"] = json!(1);
+            event["data"] = data;
+            if !turn_too {
+                event["turn"] = serde_json::Value::Null;
+            }
+            let text = event.to_string();
+            let read: ReadEvent = text.parse().expect("an event");
+            assert!(matches!(read, ReadEvent::Read(_)), "it reads: {text}");
+            let mut texts = seed.texts.clone();
+            texts.push(text);
+            names(&of(&texts, &taken, &views)) == ["teaser-1"]
+        };
+        let shown = "the run is no empty one: only_says_that_it_ran";
+        assert!(
+            !with("turn.started", "hook", true, turn["data"].clone()),
+            "a turn, {shown}"
+        );
+        let decided = json!({"harness_id": "c1", "tool": "Bash", "verdict": "allow"});
+        assert!(
+            !with("permission.decided", "telemetry", true, decided),
+            "a decision, {shown}"
+        );
+        let failed = json!({"harness_id": "r1", "error": "overloaded_error"});
+        assert!(
+            !with("model_request.failed", "telemetry", true, failed),
+            "a failed request, {shown}"
+        );
+        for (cost, context, empty) in [
+            (None, None, true),
+            (Some(0), Some(0), true),
+            (Some(1), None, false),
+            (None, Some(1), false),
+        ] {
+            let read = json!({"harness_version": null, "model": null, "effort": null, "harness_cost": cost, "context": context, "context_window": 200_000, "limits": [], "cache": null, "profile": null});
+            assert_eq!(
+                with("session.status_read", "status_line", false, read),
+                empty,
+                "a reading of the cost {cost:?} and the context {context:?}"
+            );
+        }
     }
 }

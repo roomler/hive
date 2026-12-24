@@ -820,19 +820,15 @@ pub(crate) fn empty_run(state: &Projected<'_>, run: &Run) -> bool {
     whole && sessions.iter().all(|session| nothing_asked(state, session))
 }
 
-/// Whether nothing that was kept of a session says that something was asked in it.
+/// Whether nothing that was kept of a session says that something was asked in it: nothing of the
+/// requests of the model and of its cost, no call and no end of a call, and nothing that moved it
+/// but its start and its end.
 fn nothing_asked(state: &Projected<'_>, session: &Session) -> bool {
     let id = session.id;
-    let amounts = state.cost.session_amounts(id);
-    // A session with no request in the log may still state what it cost, in a reading of its status.
-    amounts.requests == 0
-        && amounts.money == 0
-        && state.cost.compactions(id) == 0
-        && (state.time.track(id)).is_none_or(|track| {
-            track.requests.is_empty() && track.calls.is_empty() && track.ends.is_empty()
-        })
-        && (state.tree.states(id, state.activity).iter())
-            .all(|step| matches!(step.state, State::Starting | State::Ended))
+    !state.cost.asked_in(id)
+        && !state.activity.moved_beyond_its_ends(id)
+        && (state.time.track(id))
+            .is_none_or(|track| track.calls.is_empty() && track.ends.is_empty())
 }
 
 fn between(from: Timestamp, to: Timestamp) -> Duration {
