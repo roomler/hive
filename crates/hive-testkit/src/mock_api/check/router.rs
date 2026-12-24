@@ -242,6 +242,19 @@ fn logged(item: &RouterSessionView, views: &Views) -> Vec<String> {
         (
             None,
             decision @ RouterDecision::Refused {
+                why: RouterRefusal::Waits { file, said },
+            },
+        ) => {
+            let blank = |text: &str| text.trim().is_empty();
+            if blank(said) || file.as_deref().is_some_and(blank) {
+                wrong.push(format!(
+                    "the decision is {decision:?}: waits says why in words and names the file to mend, or null where no single file is at fault (RouterRefusal::Waits)"
+                ));
+            }
+        }
+        (
+            None,
+            decision @ RouterDecision::Refused {
                 why: RouterRefusal::Other,
             },
         ) => wrong.push(format!(
@@ -488,6 +501,26 @@ mod tests {
             names(&wrong, "the harness of no_dial"),
             "a refusal no_dial names the harness of the session, as its placement gives it, where held() in check/router.rs gives {wrong:?}"
         );
+        let waits = |file: Option<&str>, said: &str| RouterDecision::Refused {
+            why: RouterRefusal::Waits {
+                file: file.map(str::to_owned),
+                said: said.to_owned(),
+            },
+        };
+        for (file, said, right) in [
+            (Some("router.toml"), "it never loaded", true),
+            (None, "the project files disagree", true),
+            (None, "", false),
+            (Some(" "), "it never loaded", false),
+        ] {
+            refused[undecided].decision = waits(file, said);
+            let wrong = held(&refused, &views);
+            assert_eq!(
+                wrong.is_empty(),
+                right,
+                "a session that waits says why, and names a file or none, where held() in check/router.rs gives {wrong:?} for {file:?} and {said:?}"
+            );
+        }
         let mut later = right.clone();
         later[undecided].decision = RouterDecision::Other;
         assert!(

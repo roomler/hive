@@ -7126,6 +7126,31 @@
             "type": "object"
           },
           {
+            "description": "The launch of the session waits, because nobody knows which rules hold for it: a router file in\nreach never loaded, no project file declares the project or one above it, or the project files\ndisagree. No dial helps. Serialised as\n`{\"kind\":\"waits\",\"file\":\"<path>\",\"said\":\"the router file <path> never loaded\"}`.",
+            "properties": {
+              "file": {
+                "description": "The file to mend, as the problems of the registry name it, or `null` where no single file is\nat fault.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "waits",
+                "type": "string"
+              },
+              "said": {
+                "description": "Why, in words, never empty.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "said"
+            ],
+            "type": "object"
+          },
+          {
             "description": "A reason that this build does not know, from a later revision.",
             "properties": {
               "kind": {
@@ -10899,7 +10924,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.28.0"
+    "version": "1.31.0"
   },
   "openapi": "3.1.1",
   "paths": {
