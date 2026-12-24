@@ -898,14 +898,14 @@ fn the_decision_of_a_worker_says_what_it_was_held_to() {
         let place = BoundPlace::Project { project: project() };
         let said = got.lowered.iter().map(|one| {
             assert!(one.day.is_some() && one.pin.is_none(), "{one:?}");
-            (one.place.clone(), one.spent, one.held, one.cure)
+            (one.place.clone(), one.spent, one.held, &one.cure)
         });
         let (spent, held) = (micros(95_000_000), micros(3_000_000));
         assert_eq!(
             said.collect::<Vec<_>>(),
             [
-                (place.clone(), spent, held, BudgetCure::Cap),
-                (place, spent, held, BudgetCure::Wait),
+                (place.clone(), spent, held, &BudgetCure::Cap),
+                (place, spent, held, &BudgetCure::Wait),
             ],
             "{level:?}"
         );
