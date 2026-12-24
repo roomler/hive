@@ -11,6 +11,7 @@ use hive_api::contract::MAJOR;
 use hive_api::contract::door::{ApiFile, Token};
 use hive_api::contract::proof::{NONCE, Nonce, PROOF, ProofKey};
 use hive_core::clock::SimulatedClock;
+use hive_core::event::placement::Level;
 use hive_core::time::Timestamp;
 use hive_rules::contract::Unreachable;
 use hive_rules::list::defined::{Act, Definition, When};
@@ -21,6 +22,7 @@ use crate::daemon::home::write_api_file;
 use crate::daemon::stamp::SEED_BYTES;
 use crate::rules::daemon::Rules;
 use crate::rules::making::{Definitions, NoProfiles};
+use crate::rules::order::Settings;
 
 /// The input of a hook of a test.
 const INPUT: &[u8] = br#"{"hook_event_name":"SessionStart","session_id":"one","cwd":"/work/shop","source":"startup"}"#;
@@ -1912,5 +1914,131 @@ fn a_daemon_that_gives_no_answer_of_the_rules_leaves_a_closed_point_closed() {
                 "{what}: {delivered:?}"
             );
         }
+    }
+}
+
+/// Publishes in `home` the table of a list whose router is at `level`, with a rule that closes the point of a
+/// call where `closes` says so.
+fn publish_the_router(home: &Path, level: Option<Level>, closes: bool) {
+    let rule = Definition {
+        name: "no-worker".parse().expect("a name of a rule"),
+        at: vec![Point::ToolAboutToRun],
+        when: When::default(),
+        act: Act::Deny {
+            reason: "no worker runs in the test".to_owned(),
+        },
+        unreachable: Unreachable::Closed,
+        reports: false,
+    };
+    let definitions = Definitions {
+        settings: Settings {
+            router: level,
+            ..Settings::default()
+        },
+        rules: if closes { vec![rule] } else { Vec::new() },
+    };
+    let (_rules, said) =
+        Rules::start(home, Ok(definitions), Arc::new(NoProfiles), false).expect("the asker starts");
+    assert_eq!(said, Vec::<String>::new(), "the table is written");
+}
+
+/// What the harness reads of a call that no daemon answered: whether it is refused, and the words. `None` where
+/// it reads nothing.
+fn words(output: &[u8]) -> Option<(bool, String)> {
+    let read: serde_json::Value = serde_json::from_slice(output).ok()?;
+    let said = read.get("hookSpecificOutput")?;
+    assert_eq!(said["hookEventName"], "PreToolUse", "{read}");
+    let is_refused = said["permissionDecision"] == "deny";
+    let of = if is_refused {
+        "permissionDecisionReason"
+    } else {
+        "additionalContext"
+    };
+    Some((is_refused, said[of].as_str()?.to_owned()))
+}
+
+/// Where no daemon answers about a call that starts workers, the router refuses it at enforce, with words that
+/// ask for it again, and at advise the call goes on and says that nothing holds what it starts. Every other call,
+/// and every call of a session that a person started, goes on with no word, and nothing waits longer for it.
+#[test]
+fn with_no_daemon_a_call_of_a_worker_goes_by_the_level_of_the_router() {
+    let launch = of_the_launch(1, TESTED);
+    let no_seed = Around {
+        stamp: None,
+        ..of_the_launch(1, TESTED)
+    };
+    let by_hand = around(1);
+    let untested = of_the_launch(1, "1.0.0");
+    let (enforce, advise) = (Some(Level::Enforce), Some(Level::Advise));
+    let refused = Some((true, "nothing was started. Make the same call again"));
+    let (of_worker, of_script) = (Some((false, "holds it:")), Some((false, "holds them:")));
+    for (what, level, around, tool, says) in [
+        ("an agent", enforce, &launch, "Agent", refused),
+        ("its old name", enforce, &launch, "Task", refused),
+        ("a script", enforce, &launch, "Workflow", refused),
+        ("no seed", enforce, &no_seed, "Agent", refused),
+        ("an agent, advised", advise, &launch, "Agent", of_worker),
+        ("a script, advised", advise, &launch, "Workflow", of_script),
+        ("no seed, advised", advise, &no_seed, "Agent", of_worker),
+        ("a router that is off", None, &launch, "Agent", None),
+        ("another tool", enforce, &launch, "Bash", None),
+        ("a session of the person", enforce, &by_hand, "Agent", None),
+        ("the same, advised", advise, &by_hand, "Agent", None),
+        ("an untested version", enforce, &untested, "Agent", None),
+    ] {
+        let call = call_in("one", tool);
+        let home = Home::new("shim-unheld-none").expect("a home of the test");
+        let (_, output) = shim_of(home.folder(), &call, around);
+        assert_eq!(output, b"", "{what}: no table says what the router does");
+        let home = Home::new("shim-unheld").expect("a home of the test");
+        publish_the_router(home.folder(), level, false);
+        let (delivered, output) = shim_of(home.folder(), &call, around);
+        let said = words(&output);
+        assert_eq!(said.is_some(), says.is_some(), "{what}: {said:?}");
+        let (is_refused, text) = said.unwrap_or_default();
+        let (refuses, holds) = says.unwrap_or_default();
+        assert_eq!(is_refused, refuses, "{what}: {text}");
+        assert!(text.contains(holds), "{what}: {text}");
+        assert_eq!(text.contains(NO_ANSWER), says.is_some(), "{what}: {text}");
+        // The drain learns of the shim that the call was refused, and by which rule.
+        if let Delivered::Spooled(_) = delivered {
+            let kept = spool::waiting(home.folder()).expect("the spool reads");
+            let closed = kept.last().and_then(|hook| hook.note.closed.clone());
+            assert_eq!(closed.as_deref(), refuses.then_some("router"), "{what}");
+        }
+        if says.is_some() {
+            let home = Home::new("shim-unheld-rule").expect("a home of the test");
+            publish_the_router(home.folder(), level, true);
+            let (_, output) = shim_of(home.folder(), &call, around);
+            let by_a_rule = refusal(&output).contains("no-worker");
+            assert!(by_a_rule, "{what}: a rule closes the point");
+        }
+    }
+}
+
+/// So the shim does where a daemon is up and its answer does not come in time or is none, and it adds nothing
+/// to one that comes.
+#[test]
+fn the_shim_refuses_a_worker_where_the_daemon_gives_no_answer_and_adds_nothing_to_one() {
+    for (status, refuses) in [
+        (None, true),
+        (Some("503 Service Unavailable"), true),
+        (Some("400 Bad Request"), true),
+        (Some("200 OK"), false),
+    ] {
+        let daemon = Daemon::start(status.map(|status| answer(status, "{}")));
+        publish_the_router(daemon.home.folder(), Some(Level::Enforce), false);
+        let mut around = of_the_launch(1, TESTED);
+        if status.is_none() {
+            around.waited = Duration::from_millis(1);
+        }
+        let (_, output) = shim_of(daemon.home.folder(), &call_in("one", "Agent"), &around);
+        let said = words(&output);
+        assert_eq!(
+            said.map(|(refused, _)| refused),
+            refuses.then_some(true),
+            "{status:?}"
+        );
+        assert_eq!(output == b"{}", !refuses, "{status:?}");
     }
 }

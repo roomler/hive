@@ -76,6 +76,11 @@
 //!   the time that it waited, from which the drain records the decision. Where nothing listens there
 //!   is no answer to wait for, and it refuses at once. It refuses as well where the daemon refused
 //!   the input, or the system gave no seed: no rule was asked then either.
+//! - At a call that starts workers ([`starts_workers`]) whose point no rule closes, the table says what the
+//!   router does of a call that nobody asked it about. At `enforce` it closes the call as a rule closes a point:
+//!   the shim refuses it, with words that ask for it again, since a worker that starts past a reached budget may
+//!   spend for hours. At `advise` the call goes on, and the shim writes for the agent that nothing holds what it
+//!   starts ([`Unheld`]).
 //! - The end of a turn or of a sub-agent is refused once. Where its input says that an end was
 //!   refused before (`stop_hook_active`), the shim lets it go and names the rule in the frame
 //!   ([`Note::let_go`]). With no daemon nothing else would ever let the agent end, and it would work
@@ -88,8 +93,8 @@
 //! # It never fails the harness
 //!
 //! The shim ends with the code 0 whatever came of the input, and writes nothing to the harness
-//! but an answer of the daemon and the refusal of a rule that closes the point: the harness goes on
-//! as if no hook were set. A harness reads the code 2 as a block of what its hook was about
+//! but an answer of the daemon, the refusal of a rule that closes the point and the words that nothing holds a
+//! worker: the harness goes on as if no hook were set. A harness reads the code 2 as a block of what its hook was about
 //! (`cli/mod.rs`), and the shim never ends with it.
 //!
 //! # What it drops it counts
@@ -118,18 +123,20 @@ use hive_claude::setup::{LAUNCHED_VERSION, LAUNCHED_WORD, TIMEOUT};
 use hive_core::clock::Clock;
 use hive_core::name::RuleName;
 use hive_core::time::Timestamp;
-use hive_rules::contract::Point;
+use hive_rules::contract::{Answer, Go, Point};
 
 use super::client::{ANSWER_MOST, Answered, read_answer};
 use super::statusline;
 use crate::daemon::home::{make_own_folder, read_api_file, read_own, write_own};
 use crate::daemon::hub::{HOOK_MOST, HOOKS};
+use crate::daemon::placing::desk::{stopped, unheld};
 use crate::daemon::sources::{SystemClock, created, nonce_bytes, seed_bytes};
 use crate::daemon::spool::{self, BOUND, Bound, Kept, Note, SPOOL};
 use crate::daemon::stamp::{STAMP, Stamp};
 use crate::daemon::watch::HARNESS_PROCESS;
-use crate::enforce::{SCRIPT, SPAWNS};
-use crate::rules::fallback::{CLOSED_WAIT, Fallback, fallback};
+use crate::enforce::{NAME, SCRIPT, SPAWNS};
+use crate::rules::fallback::{CLOSED_WAIT, Fallback, fallback, fallback_of_workers};
+use crate::rules::table;
 
 pub mod launched;
 #[cfg(test)]
@@ -300,7 +307,7 @@ impl Around {
     /// rule closes: [`Around::closed`], cut at a point that the harness waits for as the first is.
     pub fn waits_for(&self, harness: &str, body: &[u8], clock: &dyn Clock) -> (Duration, Duration) {
         let of_workers = || {
-            let is_one = self.stated.is_some() && calls_workers(harness, body);
+            let is_one = self.stated.is_some() && called(harness, body).is_some();
             is_one.then_some(HookPoint::PreToolUse)
         };
         let Some(point) = waited(harness, body).or_else(of_workers) else {
@@ -348,9 +355,9 @@ pub fn starts_workers(tool: &str) -> bool {
     tool == SCRIPT || SPAWNS.contains(&tool)
 }
 
-/// Whether `body` is the input of the harness `harness` before a call that starts workers
+/// The tool of `body`, where it is the input of the harness `harness` before a call that starts workers
 /// ([`starts_workers`]). An input that does not read is none.
-fn calls_workers(harness: &str, body: &[u8]) -> bool {
+fn called(harness: &str, body: &[u8]) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct Called {
         hook_event_name: String,
@@ -360,10 +367,11 @@ fn calls_workers(harness: &str, body: &[u8]) -> bool {
     // Most inputs are before no call of a tool, and are not read as one.
     let holds = (body.windows(point.len())).any(|part| part == point.as_bytes());
     if harness != CLAUDE_CODE || !holds {
-        return false;
+        return None;
     }
-    let called = serde_json::from_slice::<Called>(body);
-    called.is_ok_and(|called| called.hook_event_name == point && starts_workers(&called.tool_name))
+    let called = serde_json::from_slice::<Called>(body).ok()?;
+    let starts = called.hook_event_name == point && starts_workers(&called.tool_name);
+    starts.then_some(called.tool_name)
 }
 
 /// The keys of an input that say which end it is and of which session. Every other key is passed
@@ -421,7 +429,11 @@ pub fn stated(
     HarnessVersion::from_reported(env(LAUNCHED_VERSION)?.to_str()?).ok()
 }
 
-/// A point that a rule closes while no daemon answers: the rule, and what a refusal there needs.
+/// What the agent reads as the cause where no daemon answered about a call that starts workers.
+const NO_ANSWER: &str = "the daemon gave no answer in time";
+
+/// A point that a rule closes while no daemon answers, or a call that the router closes then: the rule, and
+/// what a refusal there needs.
 struct Closed {
     adapter: ClaudeCode,
     point: Point,
@@ -433,7 +445,8 @@ struct Closed {
 
 impl Closed {
     /// The point of `body`, an input of a harness of the version `version`, where that version is
-    /// tested, the harness takes a refusal at the point, and a rule of the table of `home` closes it.
+    /// tested, the harness takes a refusal at the point, and a rule of the table of `home` closes it, or closes
+    /// the call that starts workers.
     fn of(home: &Path, version: &HarnessVersion, body: &[u8]) -> Option<Self> {
         let adapter = ClaudeCode::observing();
         let (point, tested) = adapter.hooked(body, Some(version))?;
@@ -442,7 +455,11 @@ impl Closed {
         if !can.and(point.most()).refuse {
             return None;
         }
-        match fallback(home, point) {
+        let closed = match called(CLAUDE_CODE, body) {
+            Some(_) => fallback_of_workers(home, point),
+            None => fallback(home, point),
+        };
+        match closed {
             Fallback::Open => None,
             Fallback::Closed(rule) => Some(Self {
                 adapter,
@@ -462,7 +479,47 @@ impl Closed {
             return Vec::new();
         }
         let can = self.adapter.declaration().points[&self.point];
-        let answer = Fallback::Closed(self.rule.clone()).answer(self.point, can);
+        let mut answer = Fallback::Closed(self.rule.clone()).answer(self.point, can);
+        if let Go::Refused { by, reason } = &mut answer.go
+            && by.as_str() == NAME
+        {
+            *reason = stopped(NO_ANSWER);
+        }
+        self.adapter.reply(self.point, &answer, Some(&self.tested))
+    }
+}
+
+/// A call that starts workers, of which the router was not asked, and which it does not close.
+struct Unheld {
+    adapter: ClaudeCode,
+    point: Point,
+    tested: Tested,
+    /// Whether the call runs a script of workers.
+    script: bool,
+}
+
+impl Unheld {
+    /// The call of `body`, an input of a harness of the version `version`, where that version is tested, the
+    /// call starts workers, and the table of `home` holds the rule of the router.
+    fn of(home: &Path, version: &HarnessVersion, body: &[u8]) -> Option<Self> {
+        let tool = called(CLAUDE_CODE, body)?;
+        let adapter = ClaudeCode::observing();
+        let (point, tested) = adapter.hooked(body, Some(version))?;
+        let asks = table::read(home)?.holds_the_router();
+        Some(Self {
+            adapter,
+            point,
+            tested: tested.filter(|_| asks)?,
+            script: tool == SCRIPT,
+        })
+    }
+
+    /// What the harness reads: that the call goes on, with the words for the agent.
+    fn reply(&self) -> Vec<u8> {
+        let answer = Answer {
+            context: vec![unheld(self.script, NO_ANSWER)],
+            ..Answer::go_on()
+        };
         self.adapter.reply(self.point, &answer, Some(&self.tested))
     }
 }
@@ -560,8 +617,11 @@ fn handed(
     }
     let stated = around.stated.as_ref();
     let Some(stamp) = around.stamp else {
-        if let Some(closed) = stated.and_then(|version| Closed::of(home, version, body)) {
-            let _ = output.write_all(&closed.reply());
+        let closed = stated.and_then(|version| Closed::of(home, version, body));
+        let reply = closed.map(|closed| closed.reply());
+        let unheld = || Some(Unheld::of(home, stated?, body)?.reply());
+        if let Some(reply) = reply.or_else(unheld) {
+            let _ = output.write_all(&reply);
             let _ = output.flush();
         }
         return Delivered::Dropped(Dropped::NoSeed);
@@ -620,6 +680,9 @@ fn handed(
         } else {
             note.closed = rule;
         }
+    } else if let Some(unheld) = stated.and_then(|version| Unheld::of(home, version, &body)) {
+        let _ = output.write_all(&unheld.reply());
+        let _ = output.flush();
     }
     if matches!(&came, Ok(answered) if matches!(answered.status, 400 | 404 | 405 | 413)) {
         return Delivered::Dropped(Dropped::Refused);
