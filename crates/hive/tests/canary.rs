@@ -50,8 +50,10 @@
 //! - **Every command of `hive` that reads** (`COMMANDS` of `cli/mod.rs`), its two outputs, and again
 //!   with `--json` where it has that. A look reads, and is run as it is. [`FORMS`] says of each form of
 //!   every other command what it is run with, or why it is not: it writes, starts a daemon, or draws
-//!   on a terminal. A row may stand there before its command does. What the hooks of the sessions
-//!   print is read from the files in which the harness writes how each of its hooks ended.
+//!   on a terminal. A row may stand there before its command does. The archives of
+//!   the tools that Hive replaces are planted for the commands that read them ([`Place::archives`]).
+//!   What the hooks of the sessions print is read from the files in which the harness writes how each
+//!   of its hooks ended.
 //! - **The conversation of every session.** The daemon reads it from the harness's own file, where the
 //!   values stand in plain. Its page, its live stream from the first line on and `hive transcript`
 //!   hold the handle in the place of the value. Where the vault does not open, each says so and gives
@@ -318,6 +320,18 @@ const FORMS: &[(&str, Asks)] = &[
         Asks::With(&["import transcripts {projects} --no-wait"]),
     ),
     ("import check", Asks::With(&["import check {projects}"])),
+    (
+        "import archive handoffs",
+        Asks::With(&["import archive handoffs {handoffs}"]),
+    ),
+    (
+        "import archive coordinator",
+        Asks::With(&["import archive coordinator {coordinator}"]),
+    ),
+    (
+        "import archive registry",
+        Asks::With(&["import archive registry {registry}"]),
+    ),
     ("completions bash", Asks::With(&["completions bash"])),
     ("completions zsh", Asks::With(&["completions zsh"])),
     ("completions fish", Asks::With(&["completions fish"])),
@@ -445,6 +459,60 @@ impl Place {
             home,
             projects,
             work,
+        }
+    }
+
+    /// The folder of the archive `kind` of a tool that Hive replaces.
+    fn archive(&self, kind: &str) -> PathBuf {
+        self.root.join("archives").join(kind)
+    }
+
+    /// Writes a small archive of each kind that `hive import archive` reads, with `value` in the text
+    /// of a document, in the name of a file, in the command line of a session and as an entry that has
+    /// not the form of its archive, which the error of a reader of JSON quotes.
+    fn archives(&self, value: &str) {
+        let key = format!("# The till\nSession `{WITH_GRANT}`\n\n## Goal\nThe key is {value}.\n");
+        let state = json!({
+            "hub": { "sessionId": WITH_GRANT },
+            "workers": [{ "id": "W-1", "generations": [{ "n": 1, "sessionId": WITHOUT_GRANT }] }],
+        });
+        let entry = json!({
+            "session_id": WITHOUT_GRANT,
+            "source": "resume",
+            "continues": WITH_GRANT,
+            "claude_cmdline": format!("claude --key {value}"),
+        });
+        let torn = json!(value);
+        for (kind, file, text) in [
+            ("handoffs", "shop/2026-03-01-1015-till.md".to_owned(), &key),
+            ("handoffs", format!("shop/2026-03-02-0900-{value}.md"), &key),
+            (
+                "coordinator",
+                "shop/state.json".to_owned(),
+                &state.to_string(),
+            ),
+            ("coordinator", "shop/workers/W-1/brief.md".to_owned(), &key),
+            (
+                "coordinator",
+                format!("shop/workers/W-1/mailbox/{value}.md"),
+                &key,
+            ),
+            (
+                "registry",
+                format!("{WITHOUT_GRANT}.json"),
+                &entry.to_string(),
+            ),
+            (
+                "registry",
+                format!("{AFTER_TELEMETRY}.json"),
+                &torn.to_string(),
+            ),
+        ] {
+            let path = self.archive(kind).join(file);
+            let folder = path.parent().expect("a file of an archive has a folder");
+            fs::create_dir_all(folder).unwrap_or_else(|why| panic!("a folder is made: {why}"));
+            // The path may hold the value, so no failure shows it.
+            fs::write(&path, text).unwrap_or_else(|why| panic!("a file of {kind}: {why}"));
         }
     }
 
@@ -778,9 +846,9 @@ struct Ids {
 }
 
 impl Ids {
-    /// The ids that stand in the events `logged`, and the handles, the folder of the transcripts and
-    /// the port of the suite. The use of the grant names a run, an agent and a session that the test
-    /// made up for it ([`use_of`]), and of those the daemon knows nothing more.
+    /// The ids that stand in the events `logged`, and the handles, the folders of the transcripts
+    /// and of the archives, and the port of the suite. The use of the grant names a run, an agent and
+    /// a session that the test made up for it ([`use_of`]), and of those the daemon knows nothing more.
     fn of(place: &Place, logged: &[Value]) -> Self {
         let named = |name: &str| -> BTreeSet<String> {
             logged
@@ -806,6 +874,7 @@ impl Ids {
         } else {
             BTreeSet::new()
         };
+        let archive = |kind: &str| [place.archive(kind).display().to_string()].into();
         let of = BTreeMap::from([
             ("run", named("run")),
             ("agent", named("agent")),
@@ -814,6 +883,9 @@ impl Ids {
             ("item", items),
             ("handle", [GRANTED, PASTED].map(segment).into()),
             ("projects", [place.projects.display().to_string()].into()),
+            ("handoffs", archive("handoffs")),
+            ("coordinator", archive("coordinator")),
+            ("registry", archive("registry")),
             ("port", [api.port.to_string()].into()),
         ]);
         Self { serves, of }
@@ -2115,6 +2187,7 @@ fn no_planted_value_reaches_what_hive_keeps_also_after_a_forced_crash() {
         "the import read the transcripts"
     );
     said.push(("every event of the log".to_owned(), pages));
+    place.archives(&pasted);
     let ids = Ids::of(&place, &logged);
     assert!(
         ids.serves.contains(&Resource::Secrets),
