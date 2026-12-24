@@ -18,10 +18,10 @@
 //            writes what it found under the folder, a folder for each crate. On a night it mutates
 //            what changed in the pure cores since the commit of the last night on the schedule
 //            whose lane mutants passed, which the history of the nights names (`--in-diff`), so
-//            that a night whose lane failed or did not run leaves its lines to the next. A night
-//            whose diff holds more mutants than its one shard runs in its time limit is stopped
-//            there, leaves nothing and fails the lane, and the base stays, so the week judges
-//            those lines whole. In the week it mutates every pure core whole. A shard <k>/<n> is
+//            that a night whose lane failed or did not run leaves its lines to the next. It writes
+//            ran.json after each crate, and a shard whose mutants outgrow its time is stopped some
+//            minutes before the limit of its job and keeps what it found until then. The lane
+//            fails, and the base stays, so the week judges those lines whole. In the week it mutates every pure core whole. A shard <k>/<n> is
 //            the k-th of n slices of the mutants of each crate, from 0, and the plan of the night
 //            gives the shards (plan.mjs).
 //   judge    reads what the shards found, a folder of each, and writes the result
@@ -40,7 +40,7 @@
 // A mutant that times out counts as caught, and one that does not build is not counted. What
 // cargo-mutants writes is read from the lists of mutants.out; its lock.json names the machine that
 // ran it, and is never uploaded.
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { isMain } from "../ci/main.mjs";
@@ -209,7 +209,7 @@ export function mutantOf(line) {
 /**
  * The result of the lane, in the form of lane.mjs, from what the shards found.
  * @param {{ system: string, night: string, week: boolean }} of
- * @param {{ shard: string, crates: Record<string, { code: number | null, mutated: boolean, lists: Record<string, string[]> }> }[]} shards
+ * @param {{ shard: string, planned?: string[], stopped?: boolean, crates: Record<string, { code: number | null, mutated: boolean, stopped?: boolean, found?: number | null, lists: Record<string, string[]> }> }[]} shards
  * @param {{ crates: Record<string, { floor: number, same: { file: string, mutant: string, reason: string }[] }> }} config
  * @param {number} expected the shards that the run had
  * @param {string} [ended] the result of the job of the shards, as `needs` gives it: `cancelled` where the time limit stopped a shard and none failed
@@ -218,6 +218,18 @@ export function resultOf({ system, night, week }, shards, config, expected, ende
   const failures = [];
   const without = `${expected - shards.length} of ${expected} shards`;
   if (shards.length < expected) failures.push(ended === "cancelled" ? `${system}: ran out of its time: ${without} stopped at the limit of the job, and the mutants that survived there stand in the log of the shard alone` : `${system}: ${without} left nothing: their job ended before cargo-mutants did`);
+  // A crate that a shard did not finish is judged by its survivors alone: its share is of a part.
+  const unfinished = new Set();
+  for (const s of [...shards].sort((a, b) => a.shard.localeCompare(b.shard, "en", { numeric: true }))) {
+    const missing = (s.planned ?? []).filter((crate) => !Object.hasOwn(s.crates, crate));
+    const cut = Object.entries(s.crates).filter(([, ran]) => ran.stopped);
+    for (const crate of [...missing, ...cut.map(([crate]) => crate)]) unfinished.add(crate);
+    for (const [crate, ran] of cut) {
+      const tested = LISTS.reduce((sum, list) => sum + (ran.lists[list] ?? []).length, 0);
+      failures.push(`${system}: ran out of its time: shard ${s.shard} stopped in ${crate} after ${tested} ${typeof ran.found === "number" ? `of ${ran.found} ` : ""}mutants`);
+    }
+    if (missing.length) failures.push(`${system}: ${s.stopped ? "ran out of its time" : "ended early"}: shard ${s.shard} did not reach ${missing.join(", ")}`);
+  }
   /** @type {Record<string, { caught: number, missed: number, timeout: number, unviable: number, share: number }>} */
   const shares = {};
   const survivors = [];
@@ -230,7 +242,7 @@ export function resultOf({ system, night, week }, shards, config, expected, ende
       if (ran === undefined) continue;
       // cargo-mutants ends with 0 where every mutant was caught, 2 where one survived and 3 where
       // one timed out: anything else is no answer, such as tests that fail without a mutant (4).
-      if (ran.mutated && ![0, 2, 3].includes(ran.code ?? -1)) failures.push(`${system}: ${crate}, shard ${shard.shard}: cargo-mutants ended with ${ran.code === null ? "a signal" : `code ${ran.code}`}`);
+      if (ran.mutated && !ran.stopped && ![0, 2, 3].includes(ran.code ?? -1)) failures.push(`${system}: ${crate}, shard ${shard.shard}: cargo-mutants ended with ${ran.code === null ? "a signal" : `code ${ran.code}`}`);
       for (const list of LISTS) {
         for (const line of ran.lists[list] ?? []) {
           const m = mutantOf(line);
@@ -244,9 +256,9 @@ export function resultOf({ system, night, week }, shards, config, expected, ende
     shares[crate] = { ...counts, share: viable ? (counts.caught + counts.timeout) / viable : 1 };
     // In the week every core is mutated whole, so a crate with a core that yields no viable mutant
     // means that the expression of its cores matches none, or that none of them builds.
-    if (week && viable === 0) failures.push(`${system}: ${crate} yields no viable mutant in the week: the expression of its cores matches none, or none of them builds`);
+    if (week && viable === 0 && !unfinished.has(crate)) failures.push(`${system}: ${crate} yields no viable mutant in the week: the expression of its cores matches none, or none of them builds`);
     const floor = config.crates[crate]?.floor ?? 0;
-    if (week && shares[crate].share < floor) failures.push(`${system}: ${crate} caught ${(shares[crate].share * 100).toFixed(1)} % of its mutants, under its floor of ${(floor * 100).toFixed(1)} %`);
+    if (week && shares[crate].share < floor && !unfinished.has(crate)) failures.push(`${system}: ${crate} caught ${(shares[crate].share * 100).toFixed(1)} % of its mutants, under its floor of ${(floor * 100).toFixed(1)} %`);
   }
   if (!week) failures.push(...survivors.map((s) => `${system}: a mutant survives: ${s}`));
   return { lane: "mutants", system, night, passed: failures.length === 0, failures, flaky: [], reports: [], shares, survivors };
@@ -303,12 +315,71 @@ function configIn(root) {
 }
 
 /**
- * Runs one shard of every crate with a pure core.
+ * The lists of what cargo-mutants wrote for a crate so far, and how many mutants it had to test, or
+ * null where it ended before it knew. cargo-mutants adds a mutant to its list as it judges it, so
+ * the lists of a run that was stopped hold what it found.
+ * @param {string} made the folder mutants.out
+ */
+function listsIn(made) {
+  /** @type {Record<string, string[]>} */
+  const lists = {};
+  for (const list of LISTS) {
+    const file = path.join(made, `${list}.txt`);
+    lists[list] = fs.existsSync(file) ? fs.readFileSync(file, "utf8").split(/\r?\n/).filter((l) => l.trim()) : [];
+  }
+  const all = path.join(made, "mutants.json");
+  let found = null;
+  try {
+    const read = fs.existsSync(all) ? JSON.parse(fs.readFileSync(all, "utf8")) : null;
+    if (Array.isArray(read)) found = read.length;
+  } catch {
+    // A file that was cut as it was written tells no number.
+  }
+  return { lists, found };
+}
+
+/**
+ * Runs the crates of a shard one after the other, and writes what it found to the file RAN before
+ * the first crate and after each, so that a shard that ends early leaves what it had. Where the
+ * shard is told to stop, the crate in hand is kept as far as it came, and no other is begun.
+ * @param {{ crate: string, folder: string, argv: string[] | null }[]} work each crate with its folder, and its command, or null where nothing changed in it
+ * @param {string} shard
+ * @param {string} out
+ * @param {{ spawn: (argv: string[]) => Promise<number | null>, stopped: () => boolean }} io what runs a command, and whether the shard was told to stop
+ */
+export async function runCrates(work, shard, out, { spawn, stopped }) {
+  /** @type {Record<string, { code: number | null, mutated: boolean, stopped?: boolean, found?: number | null, lists: Record<string, string[]> }>} */
+  const crates = {};
+  const planned = work.map((w) => w.crate);
+  const keep = () => fs.writeFileSync(path.join(out, RAN), `${JSON.stringify({ shard, planned, stopped: stopped(), crates }, null, 2)}\n`);
+  for (const { crate, argv } of work) if (argv === null) crates[crate] = { code: 0, mutated: false, lists: {} };
+  keep();
+  for (const { crate, folder, argv } of work) {
+    if (argv === null) continue;
+    if (stopped()) break;
+    process.stdout.write(`${argv.join(" ")}\n`);
+    const code = await spawn(argv);
+    const made = path.join(folder, "mutants.out");
+    const { lists, found } = listsIn(made);
+    fs.rmSync(made, { recursive: true, force: true });
+    crates[crate] = { code, mutated: true, ...(stopped() ? { stopped: true, found } : {}), lists };
+    keep();
+  }
+  keep();
+}
+
+/**
+ * Runs one shard of every crate with a pure core. The step of the workflow stops it with SIGINT
+ * some minutes before the limit of its job (`timeout`), which reaches cargo-mutants as well: it
+ * ends its builds and its tests, and the shard keeps what it had. The clock is that of `timeout`,
+ * and none is read here.
  * @param {string} root
  * @param {{ shard: string, week: boolean, out: string }} how
  */
-function run(root, { shard, week, out }) {
+async function run(root, { shard, week, out }) {
   if (!/^\d+\/\d+$/.test(shard) || Number(shard.split("/")[0]) >= Number(shard.split("/")[1])) throw new Error(`a shard is <k>/<n>, k from 0 to n - 1, not ${shard}`);
+  let told = false;
+  process.on("SIGINT", () => (told = true));
   const config = configIn(root);
   const cores = coresIn(root);
   let base = null;
@@ -318,36 +389,24 @@ function run(root, { shard, week, out }) {
     process.stdout.write(base === null ? "No night on the schedule before this one whose lane mutants passed: nothing changed to mutate.\n" : `The night mutates what changed in the pure cores since ${base}.\n`);
   }
   fs.mkdirSync(out, { recursive: true });
-  /** @type {Record<string, { code: number | null, mutated: boolean, lists: Record<string, string[]> }>} */
-  const crates = {};
-  for (const crate of [...new Set(cores.map((c) => c.crate))].sort()) {
+  const work = [...new Set(cores.map((c) => c.crate))].sort().map((crate) => {
     const mine = cores.filter((c) => c.crate === crate);
     const folder = path.join(out, crate);
     fs.mkdirSync(folder, { recursive: true });
     let diff = null;
     if (!week) {
       const text = base === null ? "" : execFileSync("git", ["diff", `${base}...HEAD`, "--", ...mine.map((c) => c.file)], { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
-      if (!text.trim()) {
-        crates[crate] = { code: 0, mutated: false, lists: {} };
-        continue;
-      }
+      if (!text.trim()) return { crate, folder, argv: null };
       diff = path.join(folder, "night.diff");
       fs.writeFileSync(diff, text);
     }
-    const argv = argsOf(crate, mine, config.crates[crate] ?? {}, { shard, out: folder, diff });
-    process.stdout.write(`${argv.join(" ")}\n`);
-    const code = spawnSync(argv[0], argv.slice(1), { cwd: root, stdio: "inherit" }).status;
-    const made = path.join(folder, "mutants.out");
-    /** @type {Record<string, string[]>} */
-    const lists = {};
-    for (const list of LISTS) {
-      const file = path.join(made, `${list}.txt`);
-      lists[list] = fs.existsSync(file) ? fs.readFileSync(file, "utf8").split(/\r?\n/).filter((l) => l.trim()) : [];
-    }
-    fs.rmSync(made, { recursive: true, force: true });
-    crates[crate] = { code, mutated: true, lists };
-  }
-  fs.writeFileSync(path.join(out, RAN), `${JSON.stringify({ shard, crates }, null, 2)}\n`);
+    return { crate, folder, argv: argsOf(crate, mine, config.crates[crate] ?? {}, { shard, out: folder, diff }) };
+  });
+  const started = (/** @type {string[]} */ argv) =>
+    new Promise((/** @type {(code: number | null) => void} */ done, failed) => {
+      spawn(argv[0], argv.slice(1), { cwd: root, stdio: "inherit" }).on("error", failed).on("close", done);
+    });
+  await runCrates(work, shard, out, { spawn: started, stopped: () => told });
 }
 
 if (isMain(import.meta.url)) {
@@ -357,7 +416,7 @@ if (isMain(import.meta.url)) {
     for (const c of coresIn(root)) process.stdout.write(`${c.file}${c.functions.length ? ` ${c.functions.join(" ")}` : ""}\n`);
   } else if (command === "run") {
     const flags = flagsOf(rest, ["shard", "week", "out"]);
-    run(root, { shard: flags.shard ?? "0/1", week: flags.week === "true", out: path.resolve(root, flags.out ?? "mutants-out") });
+    await run(root, { shard: flags.shard ?? "0/1", week: flags.week === "true", out: path.resolve(root, flags.out ?? "mutants-out") });
   } else if (command === "judge") {
     const at = rest.findIndex((a) => a.startsWith("--"));
     const folders = at < 0 ? rest : rest.slice(0, at);
