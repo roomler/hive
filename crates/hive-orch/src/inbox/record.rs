@@ -19,9 +19,17 @@
 //! The confirmations of the standing rules sit at the installation and in no group, so the fold leaves
 //! them ([`Confirmations`]).
 //!
+//! A request that nobody decided ends with the first of these at its time or after it
+//! ([`Inbox::ended`]): an end of its turn, where the agent that asks is the one whose turn it is; the
+//! end of that agent, where it is a worker inside the session; and an end of its session. A worker names
+//! the turn that launched it and goes on after that turn, so the end of the turn says nothing of what the
+//! worker asks. A turn can end more than once, where a hook of the person keeps the agent going, and so
+//! can a session, which goes on under its id. So an end before the request ends nothing of it. Where the
+//! harness reports no end of a worker, its request waits until the session ends.
+//!
 //! What waits is indexed, so that the hook pairs a request and the tick looks for what falls due
 //! over what stands, never over every item ever raised: the items that wait, by their numbers, and
-//! the requests that no item is about and whose turn and session have not ended. Each index is a
+//! the requests that no item is about and that have not ended. Each index is a
 //! function of the set of events, as the rest of the state is.
 //!
 //! The inbox parts its state by group ([`Parted`]): as a group folds, it forgets the items of the
@@ -55,7 +63,8 @@
 //! ([`Parted::step_back`]): the inbox forgets every event of the group, those of items that wait
 //! too, and keeps what the events of other groups say of the same items, and what it keeps apart of
 //! a session that folded from the group as a part, whose events do not come again. Three cases are
-//! left to a rebuild: a request or a turn of the group that a session outside it names too, since
+//! left to a rebuild: a request or a turn of the group that a session outside it names too, or the
+//! end of a worker that names a session of another group than that of its own run, since
 //! each then holds what the other's events say; an answer, an expiry, a withdrawal or a
 //! deferral that comes again about an item of which the inbox holds no raise, since that item may
 //! have folded as closed by it; and a raise that comes again, or an event that may have been one,
@@ -92,7 +101,9 @@ pub const READS: &[&str] = &[
     "tool.called",
     "turn.started",
     "turn.ended",
+    "agent.finished",
     "session.launched",
+    "session.resumed",
     "session.ended",
 ];
 
@@ -243,6 +254,8 @@ struct OfSession {
     decided: BTreeSet<ExternalId>,
     /// Its turns.
     turns: BTreeSet<TurnId>,
+    /// The workers inside it that ended.
+    workers: BTreeSet<AgentId>,
     /// The items raised at it.
     items: BTreeSet<NeedsYouId>,
 }
@@ -257,8 +270,7 @@ pub struct Inbox {
     order: Vec<(Timestamp, NeedsYouId)>,
     /// The items that wait, in the order of their numbers.
     waits: BTreeSet<(Timestamp, NeedsYouId)>,
-    /// The requests that no item is about and whose turn and session have not ended, by time and
-    /// then by id.
+    /// The requests that no item is about and that have not ended, by time and then by id.
     open: BTreeSet<(Timestamp, EventId)>,
     /// What it holds of each session.
     of_session: BTreeMap<SessionId, OfSession>,
@@ -274,7 +286,12 @@ pub struct Inbox {
     decisions: BTreeMap<(SessionId, ExternalId), BTreeMap<Key, PermissionVerdict>>,
     asked_by: BTreeMap<EventId, BTreeSet<NeedsYouId>>,
     turns_started: BTreeMap<SessionId, BTreeSet<Key>>,
-    turns_ended: BTreeMap<TurnId, BTreeSet<Key>>,
+    /// The ends of each turn, each with the agent whose turn it is.
+    turns_ended: BTreeMap<TurnId, BTreeMap<Key, Option<AgentId>>>,
+    /// The ends of each worker inside a session, each with the run at which it stands: with that run it comes
+    /// again from the log.
+    workers_ended: BTreeMap<AgentId, BTreeMap<Key, Option<RunId>>>,
+    sessions_resumed: BTreeMap<SessionId, BTreeSet<Key>>,
     sessions_ended: BTreeMap<SessionId, BTreeSet<Key>>,
     launched: BTreeSet<SessionId>,
     confirmations: Confirmations,
@@ -287,7 +304,7 @@ impl Inbox {
     pub const NAME: &'static str = "inbox";
 
     /// The version of what it computes.
-    pub const VERSION: u32 = 4;
+    pub const VERSION: u32 = 5;
 
     /// An empty inbox.
     pub fn new() -> Self {
@@ -405,24 +422,44 @@ impl Inbox {
         if let Some((_, verdict)) = self.decided(request) {
             return Outcome::Decided(verdict);
         }
-        let ended = self.requests.get(&request).is_some_and(|asked| {
-            self.turn_ended(asked.turn).is_some() || self.session_ended(asked.session).is_some()
-        });
-        if ended {
+        let asked = self.requests.get(&request);
+        if asked.is_some_and(|asked| self.ended(asked).is_some()) {
             Outcome::Undecided
         } else {
             Outcome::Pending
         }
     }
 
-    /// The earliest end of a turn.
-    pub fn turn_ended(&self, turn: TurnId) -> Option<Key> {
-        self.turns_ended.get(&turn)?.first().copied()
+    /// The event that ended the wait of a request which nobody decided, the earliest by time and then
+    /// by id, as the module says.
+    pub fn ended(&self, asked: &Request) -> Option<Key> {
+        let turn = self.turns_ended.get(&asked.turn).and_then(|ends| {
+            let mut ends = ends.iter();
+            let of_it = |(key, agent): &(&Key, &Option<AgentId>)| {
+                key.0 >= asked.at && **agent == asked.agent
+            };
+            ends.find(of_it).map(|(&key, _)| key)
+        });
+        let first = |ends: &BTreeSet<Key>| ends.iter().find(|(at, _)| *at >= asked.at).copied();
+        let worker = asked.agent.and_then(|agent| {
+            let mut ends = self.workers_ended.get(&agent)?.keys();
+            ends.find(|(at, _)| *at >= asked.at).copied()
+        });
+        let session = self.sessions_ended.get(&asked.session);
+        turn.into_iter()
+            .chain(worker)
+            .chain(session.and_then(first))
+            .min()
     }
 
-    /// The earliest end of a session.
-    pub fn session_ended(&self, session: SessionId) -> Option<Key> {
-        self.sessions_ended.get(&session)?.first().copied()
+    /// The end of a session for what was raised at it at `raised`: its earliest end that the session did
+    /// not go on after until then.
+    pub fn session_ended(&self, session: SessionId, raised: Timestamp) -> Option<Key> {
+        let resumed = self.sessions_resumed.get(&session);
+        let last = resumed.and_then(|all| all.iter().rfind(|(at, _)| *at <= raised));
+        let mut ends = self.sessions_ended.get(&session)?.iter();
+        ends.find(|end| last.is_none_or(|last| *end > last))
+            .copied()
     }
 
     /// The earliest start of a turn of a session after a time.
@@ -442,9 +479,9 @@ impl Inbox {
             .unwrap_or_default()
     }
 
-    /// The requests that no item is about yet, that the harness has not decided, and whose turn
-    /// and session have not ended, in the order of time and then of id: what
-    /// [`super::source::permissions`] raises items for.
+    /// The requests that no item is about yet, that the harness has not decided and that have not
+    /// ended, in the order of time and then of id: what [`super::source::permissions`] raises items
+    /// for.
     pub fn unasked(&self) -> Vec<&Request> {
         self.open
             .iter()
@@ -504,25 +541,21 @@ impl Inbox {
                     let of = self.of_session.entry(session).or_default();
                     of.requests.insert(event.id);
                     of.turns.insert(turn);
-                    let before = self.requests.insert(
-                        event.id,
-                        Request {
-                            event: event.id,
-                            at: event.at,
-                            run: event.run,
-                            agent: event.agent,
-                            session,
-                            turn,
-                            harness_id: requested.harness_id.clone(),
-                            tool: requested.tool.clone(),
-                            class: requested.class.clone(),
-                        },
-                    );
-                    if let Some(before) = before {
+                    let asked = Request {
+                        event: event.id,
+                        at: event.at,
+                        run: event.run,
+                        agent: event.agent,
+                        session,
+                        turn,
+                        harness_id: requested.harness_id.clone(),
+                        tool: requested.tool.clone(),
+                        class: requested.class.clone(),
+                    };
+                    let ended = self.ended(&asked).is_some();
+                    if let Some(before) = self.requests.insert(event.id, asked) {
                         self.open.remove(&(before.at, before.event));
                     }
-                    let ended =
-                        self.turn_ended(turn).is_some() || self.session_ended(session).is_some();
                     if !ended && !self.asked_by.contains_key(&event.id) {
                         self.open.insert(key);
                     }
@@ -577,11 +610,18 @@ impl Inbox {
             Data::TurnEnded(_) => {
                 if let Some(turn) = event.turn {
                     self.turn_of(event.session, turn);
-                    self.turns_ended.entry(turn).or_default().insert(key);
-                    let requests = &self.requests;
-                    self.open.retain(|(_, request)| {
-                        requests.get(request).is_none_or(|asked| asked.turn != turn)
-                    });
+                    let ends = self.turns_ended.entry(turn).or_default();
+                    ends.insert(key, event.agent);
+                    self.close(|asked| asked.turn == turn);
+                }
+            }
+            Data::AgentFinished(finished) => {
+                if let (Some(agent), Some(worker)) = (event.agent, &finished.worker) {
+                    let of = self.of_session.entry(worker.session).or_default();
+                    of.workers.insert(agent);
+                    let ends = self.workers_ended.entry(agent).or_default();
+                    ends.insert(key, event.run);
+                    self.close(|asked| asked.agent == Some(agent));
                 }
             }
             Data::SessionLaunched(_) => {
@@ -590,20 +630,46 @@ impl Inbox {
                     self.launched.insert(session);
                 }
             }
+            Data::SessionResumed(_) => {
+                if let Some(session) = event.session {
+                    self.of_session.entry(session).or_default();
+                    let resumed = self.sessions_resumed.entry(session).or_default();
+                    resumed.insert(key);
+                }
+            }
             Data::SessionEnded(_) => {
                 if let Some(session) = event.session {
                     self.of_session.entry(session).or_default();
                     self.sessions_ended.entry(session).or_default().insert(key);
-                    let requests = &self.requests;
-                    self.open.retain(|(_, request)| {
-                        requests
-                            .get(request)
-                            .is_none_or(|asked| asked.session != session)
-                    });
+                    self.close(|asked| asked.session == session);
                 }
             }
             _ => {}
         }
+    }
+
+    /// Takes the requests of which `of` that ended out of those that stand open.
+    fn close(&mut self, of: impl Fn(&Request) -> bool) {
+        let ended = |(_, request): &&(Timestamp, EventId)| {
+            let asked = self.requests.get(request).filter(|asked| of(asked));
+            asked.is_some_and(|asked| self.ended(asked).is_some())
+        };
+        let ended: Vec<_> = self.open.iter().filter(ended).copied().collect();
+        for one in ended {
+            self.open.remove(&one);
+        }
+    }
+
+    /// Puts the requests of which `of` that have not ended, and that no item is about, among those that
+    /// stand open.
+    fn reopen(&mut self, of: impl Fn(&Request) -> bool) {
+        let stands = |asked: &&Request| {
+            of(asked) && !self.asked_by.contains_key(&asked.event) && self.ended(asked).is_none()
+        };
+        let stand: Vec<_> = (self.requests.values().filter(stands))
+            .map(|asked| (asked.at, asked.event))
+            .collect();
+        self.open.extend(stand);
     }
 
     /// Takes in a raise: the earliest raise of an item decides its number.
@@ -679,7 +745,18 @@ impl Inbox {
                 keys = (event.session).and_then(|session| self.turns_started.get_mut(&session));
             }
             Data::TurnEnded(_) => {
-                keys = event.turn.and_then(|turn| self.turns_ended.get_mut(&turn));
+                if let Some(ends) = event.turn.and_then(|turn| self.turns_ended.get_mut(&turn)) {
+                    ends.retain(|(_, held), _| *held != event.id);
+                }
+            }
+            // The id of such an end names the worker and its session, so every text of it names them.
+            Data::AgentFinished(_) => {
+                if let Some(ends) = (event.agent).and_then(|of| self.workers_ended.get_mut(&of)) {
+                    ends.retain(|(_, held), _| *held != event.id);
+                }
+            }
+            Data::SessionResumed(_) => {
+                keys = (event.session).and_then(|session| self.sessions_resumed.get_mut(&session));
             }
             Data::SessionEnded(_) => {
                 keys = (event.session).and_then(|session| self.sessions_ended.get_mut(&session));
@@ -702,6 +779,13 @@ impl Inbox {
             keys.retain(|(_, held)| *held != event.id);
         }
         self.take(event);
+        // An end that comes again at another time may end no more what it ended.
+        match &event.data {
+            Data::TurnEnded(_) => self.reopen(|asked| event.turn == Some(asked.turn)),
+            Data::AgentFinished(_) => self.reopen(|asked| event.agent == asked.agent),
+            Data::SessionEnded(_) => self.reopen(|asked| event.session == Some(asked.session)),
+            _ => {}
+        }
         true
     }
 
@@ -883,6 +967,7 @@ impl Inbox {
             requests: of_requests,
             decided,
             turns,
+            workers,
             items: of_items,
         } = of;
         for item in &of_items {
@@ -898,7 +983,9 @@ impl Inbox {
             decisions,
             calls,
             turns_ended,
+            workers_ended,
             turns_started,
+            sessions_resumed,
             sessions_ended,
             launched,
             // Of the items, which went above. The order of the numbers is kept.
@@ -929,7 +1016,11 @@ impl Inbox {
             calls.remove(turn);
             turns_ended.remove(turn);
         }
+        for worker in &workers {
+            workers_ended.remove(worker);
+        }
         turns_started.remove(&session);
+        sessions_resumed.remove(&session);
         sessions_ended.remove(&session);
         launched.remove(&session);
     }
@@ -1064,9 +1155,19 @@ impl Parted for Inbox {
                 requests.insert(*request);
             }
         }
+        // The end of a worker says in what it holds alone which session the worker is in, and comes again with
+        // the group of its run. That is the group of the session, or the one is left without the other.
+        let comes_again = |((_, event), run): (&Key, &Option<RunId>)| {
+            came(*event) || run.is_some_and(|run| group.runs.contains(&run))
+        };
         let elsewhere = (self.of_session.iter()).any(|(session, of)| {
-            !sessions.contains(session)
-                && !(of.requests.is_disjoint(&requests) && of.turns.is_disjoint(&turns))
+            let is_of_it = sessions.contains(session);
+            let mut ends = (of.workers.iter())
+                .filter_map(|worker| self.workers_ended.get(worker))
+                .flatten();
+            ends.any(|end| comes_again(end) != is_of_it)
+                || !is_of_it
+                    && !(of.requests.is_disjoint(&requests) && of.turns.is_disjoint(&turns))
         });
         if self.unplaced || closes_unraised || elsewhere {
             return false;
@@ -1101,6 +1202,8 @@ impl Parted for Inbox {
             decisions: _,
             turns_started: _,
             turns_ended: _,
+            workers_ended: _,
+            sessions_resumed: _,
             sessions_ended: _,
             launched: _,
             // Of no group: each that comes again is taken in place.

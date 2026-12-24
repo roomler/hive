@@ -22,6 +22,7 @@ use proptest::prelude::*;
 use uuid::Uuid;
 
 use super::confirmed::{confirmed, elsewhere, lapsed, own, taken_out};
+use super::ends::{finished, of_worker, resumed};
 use super::fold::{answered_at, ended, started};
 use super::*;
 use crate::inbox::confirm::given;
@@ -207,8 +208,10 @@ fn followers(named: bool) -> Followers {
 
 /// The log of the tests: the life of two runs, with the log of the order of arrival over their
 /// sessions, an item that both sessions raise, answered in one of them, in the other and at the
-/// installation, and an item of the installation about a request of the first session. At the end the person
-/// confirms the standing rules twice on this node, with a lapse from the first time, and once on another one.
+/// installation, and an item of the installation about a request of the first session. In the second
+/// session its own agent and a worker each ask what nobody decides, before the worker ends and the session
+/// goes on and ends. At the end the person confirms the standing rules twice on this node, with a lapse from
+/// the first time, and once on another one.
 fn events() -> Vec<Value> {
     let mut texts = started(0, 1);
     texts.extend(started(0, 2));
@@ -222,6 +225,12 @@ fn events() -> Vec<Value> {
     let request = request_id(9, 9, 1, Some("call-9"));
     let about = json!({"kind": "permission", "request": request});
     texts.push(raised(10, 8, At::Installation, about, None));
+    texts.push(requested(10, 10, (2, 3), Some("call-10"), "Bash"));
+    let of_the_worker = requested(10, 11, (2, 3), Some("call-11"), "Bash");
+    texts.push(of_worker(&of_the_worker, 2, "a1"));
+    texts.push(finished(11, 2, "a1"));
+    texts.push(turn_ended(11, (2, 3)));
+    texts.push(resumed(11, 2));
     texts.extend(ended(11, 2));
     texts.extend([
         confirmed(12, 60),
@@ -379,6 +388,8 @@ fn each_event_comes_again(named: bool) {
         "session.launched",
         OF_RULES[0],
         OF_RULES[1],
+        "session.resumed",
+        "agent.finished",
     ];
     let [first, second] = runs(&events);
     let mut taken = BTreeSet::new();
@@ -703,9 +714,9 @@ fn an_item_of_a_folded_part_waits_on_where_the_rest_is_taken_again() {
 
 /// What two groups say of one request or one turn is held by both, so a group that would take away
 /// what the other said is left to the whole log: where a session reports on the request of another,
-/// where two sessions name one turn, and where an item raised at a run alone is about the request of
-/// a session of another run. An item raised at a run alone about a request that nobody holds goes
-/// with its run, and so does what it was about.
+/// where two sessions name one turn, where the end of a worker names a session of another run, and where
+/// an item raised at a run alone is about the request of a session of another run. An item raised at a
+/// run alone about a request that nobody holds goes with its run, and so does what it was about.
 #[test]
 fn a_request_of_two_groups_is_left_to_the_whole_log() {
     let request = request_id(1, 1, 1, Some("call-1"));
@@ -717,6 +728,9 @@ fn a_request_of_two_groups_is_left_to_the_whole_log() {
     let read = |text: String| -> Value { serde_json::from_str(&text).expect("JSON") };
     let asked = read(requested(1, 1, (1, 1), Some("call-1"), "Bash"));
     let call = |s: u8, call: &str| read(called(1, s, (s, 1), Some(call), "Bash"));
+    let asked_in_the_other = read(requested(1, 2, (2, 1), Some("call-2"), "Bash"));
+    let mut of_another_run = read(finished(2, 2, "w2"));
+    of_another_run["run"] = json!(run(1));
     let cases = [
         (
             "a report",
@@ -724,6 +738,12 @@ fn a_request_of_two_groups_is_left_to_the_whole_log() {
             1,
         ),
         ("a turn", vec![call(1, "call-1"), call(2, "call-2")], 1),
+        ("the end of a worker", vec![of_another_run.clone()], 1),
+        (
+            "a session of such a worker",
+            vec![asked_in_the_other, of_another_run],
+            1,
+        ),
         ("a raise", vec![at_a_run(2), asked], 1),
         ("a raise of no request", vec![at_a_run(1)], 0),
     ];
@@ -746,6 +766,60 @@ fn a_request_of_two_groups_is_left_to_the_whole_log() {
         };
         kept.catch_up(&counted).expect("the store in memory reads");
         assert_eq!(counted.gave.get().passes, passes, "{case}: look at {AGAIN}");
+        as_rebuilt(&kept, &[], &store, case);
+    }
+}
+
+/// The end of a turn, of a worker or of a session that comes again at a time before a request ends it no more,
+/// and the inbox takes it in place: the request waits as in a rebuild. One that an item is about needs no
+/// second item.
+#[test]
+fn an_end_that_comes_again_before_a_request_ends_it_no_more() {
+    let own = requested(2, 1, (1, 1), Some("call-1"), "Bash");
+    let of_the_worker = of_worker(&own, 1, "w1");
+    let request = request_id(2, 1, 1, Some("call-1"));
+    let about = json!({"kind": "permission", "request": request});
+    let item = raised(2, 1, At::Turn(1, 1), about, None);
+    let ends = [
+        ("a turn", &own, turn_ended(3, (1, 1))),
+        ("a worker", &of_the_worker, finished(3, 1, "w1")),
+        ("a session", &own, session_ended(3, 1)),
+    ];
+    let with_and_without =
+        |(case, asked, end)| [None, Some(&item)].map(|of| (case, asked, end, of));
+    let ends = ends.iter().map(|(case, asked, end)| (*case, *asked, end));
+    for (case, asked, end, of) in ends.flat_map(with_and_without) {
+        let mut store = store();
+        let mut log = started(0, 1);
+        log.push(asked.clone());
+        log.extend(of.cloned());
+        log.push(end.clone());
+        store.append(log).expect("the log is appended");
+        let reader = store.reader();
+        let mut kept = followers(true);
+        kept.catch_up(&reader).expect("the store in memory reads");
+        let waits = |kept: &Followers| {
+            let inbox = kept.get::<Inbox>().expect("the inbox is followed");
+            inbox.unasked().len()
+        };
+        assert_eq!(waits(&kept), 0, "the premise: {case} ended");
+        let mut end: Value = serde_json::from_str(end).expect("JSON");
+        end["at"] = json!(at(1));
+        store
+            .append(vec![end.to_string()])
+            .expect("the text is appended");
+        let counted = Counted {
+            reader: &reader,
+            gave: Cell::default(),
+        };
+        kept.catch_up(&counted).expect("the store in memory reads");
+        assert_eq!(counted.gave.get().passes, 0, "{case}: look at {AGAIN}");
+        let unasked = usize::from(of.is_none());
+        assert_eq!(
+            waits(&kept),
+            unasked,
+            "Inbox::reopen: {case}, an item: {of:?}"
+        );
         as_rebuilt(&kept, &[], &store, case);
     }
 }
