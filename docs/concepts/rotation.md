@@ -96,6 +96,21 @@ The agent writes the nine sections in one turn, and a text of its own above them
 
 The headings are the ones already in use across about eight hundred existing handoffs, so those can be imported without rewriting them.
 
+## What a pack holds
+
+A pack has the same nine sections, read from the transcript line by line:
+
+| Section | What stands there |
+|---|---|
+| Goal | the first prompt of the session |
+| Done | the tasks that are done, and the summary that the harness kept when it last compacted the session |
+| In flight | the open tasks, the calls that had no result, and the last words of the agent |
+| Files | the files that the session changed, and those that it read |
+| Verification | the last commands, each with how it ended |
+| Next | the last prompts |
+
+No transcript says in a form that code can read what was decided, what did not work and what is open. A session that began with a handoff or a pack has them from there, and its goal, so these go on through any number of generations and no document stands within another. Each part has a bound, and where something was cut the pack says so. Each text passes the [sanitizer](sanitizer.md) whole, before it is cut.
+
 ## What this replaces
 
 One owner for one job. Today the same job is spread across "Pack & Clear", "Handoff & Clear", "Use latest handoff", a guard that makes exits wait for a handoff, an idle timer, account-switch packs and a restore tool for use after a reboot. Each of them works out again what counts as a handoff, whether the cache is warm and which login is active.
