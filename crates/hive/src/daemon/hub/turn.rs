@@ -33,13 +33,17 @@
 //!   to the writer among it, is as though it had come before the step.
 //! - **The turn goes in the order in which it was asked for.** Calls that follow one another without
 //!   a pause would otherwise take it again and again before a job that waits for it, and with the job
-//!   waits every hook behind it.
+//!   waits every hook behind it. Whoever lets it go wakes the next in the line alone: were all
+//!   woken, a hundred that wait would come for the lock of the line at each turn, and all but one in
+//!   vain.
 //! - **While the hub writes its store itself**, as at the start of the daemon, a job runs inside the
 //!   call that handed it, which has the turn already, so it takes none.
 
 use core::ops::{ControlFlow, Deref, DerefMut};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::thread::{self, Thread};
 
 use hive_store::contract::Store;
 use hive_store::log::follow::Followers;
@@ -50,10 +54,11 @@ use super::{Hub, lock};
 #[derive(Default)]
 pub(super) struct Turn {
     line: Mutex<Line>,
-    /// Told whenever the turn goes to the next in the line.
-    moved: Condvar,
     /// Whether the jobs of the writer run on a thread of their own.
     apart: AtomicBool,
+    /// How many times a thread that waited woke.
+    #[cfg(test)]
+    woken: core::sync::atomic::AtomicUsize,
 }
 
 /// Those who have the turn and who wait for it, by the numbers that they drew.
@@ -63,6 +68,9 @@ struct Line {
     next: u64,
     /// The number whose turn it is. It is `next` where the turn is free.
     now: u64,
+    /// The threads that wait, one for each number between the two, in their order. None leaves
+    /// before its turn.
+    waits: VecDeque<Thread>,
 }
 
 /// The turn at the projections, which goes to the next in the line with this.
@@ -70,8 +78,14 @@ struct Has<'a>(&'a Turn);
 
 impl Drop for Has<'_> {
     fn drop(&mut self) {
-        lock(&self.0.line).now += 1;
-        self.0.moved.notify_all();
+        let next = {
+            let mut line = lock(&self.0.line);
+            line.now += 1;
+            line.waits.pop_front()
+        };
+        if let Some(next) = next {
+            next.unpark();
+        }
     }
 }
 
@@ -106,8 +120,16 @@ impl Turn {
         let mut line = lock(&self.line);
         let drawn = line.next;
         line.next += 1;
+        if line.now != drawn {
+            line.waits.push_back(thread::current());
+        }
+        // A thread may wake before its turn, by a call to wake it that was meant for another wait.
         while line.now != drawn {
-            line = (self.moved.wait(line)).unwrap_or_else(PoisonError::into_inner);
+            drop(line);
+            thread::park();
+            #[cfg(test)]
+            let _ = self.woken.fetch_add(1, Ordering::SeqCst);
+            line = lock(&self.line);
         }
         Has(self)
     }
@@ -258,7 +280,7 @@ mod tests {
 
     use super::super::testing::{PORT, hub_with};
     use super::super::{Given, Hub, Request, Served, lock};
-    use super::with_the_turn;
+    use super::{Turn, with_the_turn};
     use crate::daemon::hook_key::{Ask, Keys};
     use crate::daemon::keep::testing::Holding;
 
@@ -456,6 +478,82 @@ mod tests {
         drop(release);
         job.join().expect("the job ends");
         assert!(turn.free().is_some(), "the turn is free after the job");
+    }
+
+    /// Lets the other threads run for a while, in which one that woke before its turn would show.
+    fn others_run() {
+        for _ in 0..1_000 {
+            thread::yield_now();
+        }
+    }
+
+    /// Has `count` threads wait for `turn`, which the caller has as the first that drew a number, in
+    /// the order of their own, from 1 on. Each tells its number once it has the turn, and those that
+    /// `panics` names panic with it.
+    fn in_line(
+        turn: &Arc<Turn>,
+        count: u64,
+        panics: fn(u64) -> bool,
+    ) -> (mpsc::Receiver<u64>, Vec<thread::JoinHandle<()>>) {
+        let (tells, told) = mpsc::channel();
+        let threads = (1..=count).map(|n| {
+            let (of_all, tells) = (Arc::clone(turn), tells.clone());
+            let waits = thread::spawn(move || {
+                let _has = of_all.wait();
+                let _ = tells.send(n);
+                others_run();
+                assert!(!panics(n), "the test ends thread {n} with the turn");
+            });
+            while lock(&turn.line).next <= n {
+                thread::yield_now();
+            }
+            waits
+        });
+        let threads = threads.collect();
+        (told, threads)
+    }
+
+    /// Whoever lets the turn go wakes the next in the line and nobody else, and the line keeps its
+    /// order to its end, also where one that has the turn panics.
+    #[test]
+    fn a_turn_that_goes_wakes_the_next_in_the_line_alone() {
+        let ways: [fn(u64) -> bool; 2] = [|_| false, |n| n == 1 || n == 4];
+        for panics in ways {
+            let turn = Arc::new(Turn::default());
+            let has = turn.free().expect("nobody has the turn");
+            let (told, threads) = in_line(&turn, 8, panics);
+            drop(has);
+            for n in 1..=8 {
+                assert_eq!(told.recv_timeout(WAIT), Ok(n), "who has the turn");
+            }
+            for (n, thread) in (1..).zip(threads) {
+                assert_eq!(thread.join().is_err(), panics(n), "thread {n}");
+            }
+            let woken = turn.woken.load(Ordering::SeqCst);
+            assert!(woken <= 8, "the eight that waited woke {woken} times");
+            assert!(turn.free().is_some(), "the turn is free after them all");
+        }
+    }
+
+    /// A thread that wakes before its turn waits on, and has the turn once it comes.
+    #[test]
+    fn a_thread_that_wakes_before_its_turn_waits_on() {
+        let turn = Arc::new(Turn::default());
+        let has = turn.free().expect("nobody has the turn");
+        let (told, threads) = in_line(&turn, 2, |_| false);
+        threads[1].thread().unpark();
+        while turn.woken.load(Ordering::SeqCst) == 0 {
+            thread::yield_now();
+        }
+        others_run();
+        assert_eq!(told.try_recv(), Err(mpsc::TryRecvError::Empty));
+        drop(has);
+        for n in 1..=2 {
+            assert_eq!(told.recv_timeout(WAIT), Ok(n), "who has the turn");
+        }
+        for thread in threads {
+            thread.join().expect("the thread ends");
+        }
     }
 
     /// Where the hub writes its store itself, a job runs inside the call that handed it, which has
