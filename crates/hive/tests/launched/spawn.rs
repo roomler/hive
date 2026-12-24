@@ -1051,13 +1051,16 @@ fn an_end_of_a_session_whose_keeper_was_killed_is_done_only_where_its_tree_ended
     let installed = installed(&home, waiting(true));
     let orphans = Orphans::of(&installed);
     let plan = plan(&installed, &home);
-    let (lines, _heard) = heard();
+    let (lines, first) = heard();
     let process = spawn().start(&plan, lines).expect("the session starts");
     let orphan = the_orphan(&orphans);
     let reach: Reach = serde_json::from_slice(
         &std::fs::read(plan.folder.join(REACH)).expect("the reach of the keeper"),
     )
     .expect("a reach");
+    // The orphan may stand before the keeper has written a line of the stream: a line is heard once the
+    // file holds it, and a keeper killed before that leaves none for the take-up again below.
+    let _ = next(&first, 1);
     kill(reach.keeper);
     // Windows closes the port of a killed process a moment before the process counts as ended.
     assert!(
