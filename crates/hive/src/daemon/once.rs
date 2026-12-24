@@ -4,8 +4,9 @@
 //! (`hive_api::contract::command`), and the daemon answers it as before. What it answered stands in its
 //! memory (`served.rs`, `Ledger`), and that goes with the daemon. For most commands a second run does
 //! no harm: an answer to an item that has one is refused, and a budget is set to what it is. A launch or
-//! a prompt acts anew each time: the same brief would run in a second session. So the commands of
-//! [`ACTS`] stand in the file [`FILE`] of the home as well.
+//! a prompt acts anew each time: the same brief would run in a second session. So do a new task and a
+//! message to an agent, which would be there twice. So the commands of [`ACTS`] stand in the file
+//! [`FILE`] of the home as well.
 //!
 //! # The file
 //!
@@ -39,9 +40,10 @@
 //!
 //! What came of a command is asked before the part that does it. A part that refuses one at once, as a stop
 //! of a session that is gone since, so does not hide that it was done. The door stands before both: with
-//! steer off it refuses each of the four, also one that was done while steer was on. So does the question
-//! whose a launch is (`inbox/sender.rs`): while the daemon does not know which process runs a live session,
-//! as after a start, it refuses one that was done as well, and says to look at the sessions first.
+//! steer off it refuses each of those of a session and that of a message, also one that was done while steer
+//! was on. So does the question whose a launch is (`inbox/sender.rs`): while the daemon does not know which
+//! process runs a live session, as after a start, it refuses one that was done as well, and says to look at
+//! the sessions first.
 //!
 //! In what this file answers, that nothing was done is said only where the file proves it, with the code
 //! `command_refused`. Where nobody knows, the answer says so with the code `internal`, as it does after a
@@ -62,8 +64,11 @@
 //! nobody knows either from then on.
 //!
 //! Where a start finds no file, or an empty one, beside a log that holds a session that Hive launched, what
-//! the file said is lost: the commands of [`ACTS`] are for those sessions alone. The file is made anew and
-//! is not whole up to that start. Where the log holds no such session, there was no command to lose.
+//! the file said is lost: the commands of a session are for those sessions alone. The file is made anew and
+//! is not whole up to that start. Where the log holds no such session, there was no command to lose. No
+//! daemon takes a new task or a message yet. The one that does looks for a task that Hive made as well, since
+//! one can be there without such a session, and counts the events of both among those by which the log
+//! records a command ([`last_act`]).
 //!
 //! The clock of the daemon may have been set back before that start. A command of before then has an id that
 //! was made after the start, and is not told from a new one until the clock has come there again. So the
@@ -125,11 +130,13 @@ pub const FILE: &str = "commands.jsonl";
 
 /// The routes whose command acts each time that it runs. A test holds that each other command of the
 /// contract is named as one that does not.
-pub const ACTS: [&str; 4] = [
+pub const ACTS: [&str; 6] = [
     "sessions.launch",
     "sessions.prompt",
     "sessions.interrupt",
     "sessions.stop",
+    "kept-tasks.create",
+    "messages.send",
 ];
 
 /// The most bytes of the file that a start reads: far more than the commands of a person fill in a day.

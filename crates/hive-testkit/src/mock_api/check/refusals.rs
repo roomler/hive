@@ -53,6 +53,11 @@ fn fitting(route: &str) -> String {
         "account-order.skip" => {
             r#"{"account":"019af463-8f9b-7abc-8abc-0123456789ab","skipped":true,"until":null}"#
         }
+        "kept-tasks.change" => r#"{"seen":"019af463-8f9b-7abc-8abc-0123456789ab","status":"doing"}"#,
+        "kept-tasks.tick" => {
+            r#"{"seen":"019af463-8f9b-7abc-8abc-0123456789ab","evidence":{"kind":"agent","commit":null}}"#
+        }
+        "kept-tasks.untick" => r#"{"tick":"019af463-8f9b-7abc-8abc-0123456789ab"}"#,
         "secrets.rotated" => r#"{"guard":"guarded"}"#,
         "secrets.scope" => {
             r#"{"scope":{"projects":{"kind":"every"},"roles":{"kind":"every"},"nodes":{"kind":"every"}}}"#
@@ -1227,6 +1232,7 @@ mod tests {
                 format!("/v1/sessions/{session}/interrupt"),
             ),
             ("sessions.stop", format!("/v1/sessions/{session}/stop")),
+            ("messages.send", "/v1/messages".to_owned()),
         ] {
             want.push((id, "POST", path.clone()));
             want.push((id, "POST", format!("{path}?nothing=1")));

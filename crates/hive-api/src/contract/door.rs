@@ -29,7 +29,7 @@
 //! the person's. A request never names its actor, and no header changes it.
 //!
 //! A request that passes the four rules to a command of a session, launch, prompt, interrupt or
-//! stop, is refused `422 command_refused` while the installation's setting steer is off
+//! stop, or to the command that sends a message to an agent, is refused `422 command_refused` while the installation's setting steer is off
 //! ([`Door::steer`], [`super::launch::off`]): after its credential, and before the values of its
 //! path, its query and its body, as a route of a resource that the server does not serve is
 //! answered `501` before them. The door holds the setting off unless the server turns it on.
@@ -415,7 +415,7 @@ pub struct Door {
     /// The one-time codes that wait to be used.
     pub codes: Codes,
     /// Whether the installation's setting steer is on. While it is off, the commands of a
-    /// session ([`super::launch::COMMANDS`]) are refused `422 command_refused`. Off, unless the
+    /// session and that of a message ([`super::launch::COMMANDS`]) are refused `422 command_refused`. Off, unless the
     /// server turns it on.
     pub steer: bool,
     /// The token of `api.json`, with the actor it stands for, which never gives way.
@@ -585,7 +585,7 @@ pub fn admit<'a>(door: &Door, asked: &Asked<'a>) -> Admitted<'a> {
                 let actor = credential(door, asked)?.0;
                 if launch::needs_setting(route) && !door.steer {
                     Reached::Refused {
-                        problem: launch::off(),
+                        problem: launch::off(route),
                         allow: Vec::new(),
                     }
                 } else {
@@ -1162,7 +1162,9 @@ mod tests {
     use crate::contract::account_order::{OrderBody, SkipBody};
     use crate::contract::budgets::BudgetBody;
     use crate::contract::inbox::{AnswerRequest, ConfirmRulesRequest, DeferRequest};
+    use crate::contract::kept_tasks::{ChangeTask, CreateTask, TickLine, UntickLine};
     use crate::contract::launch::{LaunchBody, PromptBody};
+    use crate::contract::messages::SendMessage;
     use crate::contract::project_moves::ConfirmMove;
     use crate::contract::routes::ROUTES;
     use crate::contract::secrets::{RotatedBody, ScopeBody, StoreBody, UseBody};
@@ -1351,7 +1353,7 @@ mod tests {
             {
                 assert_eq!(
                     (problem, allow),
-                    (launch::off(), Vec::new()),
+                    (launch::off(expected), Vec::new()),
                     "the case \"{}\" on {} {}: a command of a session is refused while the setting steer is off, and the door of the test holds it off",
                     case.name,
                     case.method,
@@ -1416,7 +1418,7 @@ mod tests {
             for credential in [&token(), &page] {
                 assert_eq!(
                     ask(&door, &path, Some(credential)),
-                    Ok(Err(launch::off())),
+                    Ok(Err(launch::off(route_by_id(id)))),
                     "{id} while the setting steer is off"
                 );
             }
@@ -1942,7 +1944,8 @@ mod tests {
         let code = Code::from_bytes([3; 32]);
         let code = code.as_str();
         type Held = fn(&str, &str, &str);
-        let rows: [(&str, Held, String, String); 15] = [
+        let line = r#"{"text":"x","by":{"kind":"agent"}}"#;
+        let rows: [(&str, Held, String, String); 20] = [
             (
                 "sessions.launch",
                 an_object_alone::<LaunchBody>,
@@ -2010,6 +2013,36 @@ mod tests {
                 an_object_alone::<SkipBody>,
                 format!(r#"{{"account":"{ID}","skipped":true,"until":null}}"#),
                 format!(r#"["{ID}",true,null]"#),
+            ),
+            (
+                "kept-tasks.create",
+                an_object_alone::<CreateTask>,
+                format!(r#"{{"run":"{ID}","title":"x","checklist":[{line}]}}"#),
+                format!(r#"["{ID}","x",null,null,[{line}],null]"#),
+            ),
+            (
+                "kept-tasks.change",
+                an_object_alone::<ChangeTask>,
+                format!(r#"{{"seen":"{ID}","title":"x"}}"#),
+                format!(r#"["{ID}","x"]"#),
+            ),
+            (
+                "kept-tasks.tick",
+                an_object_alone::<TickLine>,
+                format!(r#"{{"seen":"{ID}","evidence":{{"kind":"agent"}}}}"#),
+                format!(r#"["{ID}",{{"kind":"agent"}}]"#),
+            ),
+            (
+                "kept-tasks.untick",
+                an_object_alone::<UntickLine>,
+                format!(r#"{{"tick":"{ID}"}}"#),
+                format!(r#"["{ID}"]"#),
+            ),
+            (
+                "messages.send",
+                an_object_alone::<SendMessage>,
+                format!(r#"{{"to":"{ID}","message":"nudge","text":"x"}}"#),
+                format!(r#"["{ID}","nudge","x"]"#),
             ),
             // The empty list reads as an answer that says nothing, and `[0]` as the first option.
             (

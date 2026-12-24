@@ -914,8 +914,9 @@ fn the_door_tells_by_the_route_what_only_the_person_does() {
     // confirm are the person's, and a request that has a daemon serve one of them moves it to the list above. The
     // commands of the vault say what `hive secrets` did already, and a use of a secret is judged by its grant. The
     // commands of the tasks that Hive keeps and that of a message are an agent's as well as the person's. No
-    // daemon serves them yet, so each is `501 not_built` and done in nobody's name. The request that has a daemon
-    // serve them has their routes ask who sent each (`Serve::asks_sender`), and says so here.
+    // daemon serves them yet, so each is `501 not_built`, that of a message refused while steer is off, and all
+    // are done in nobody's name. The request that has a daemon serve them has their routes ask who sent each
+    // (`Serve::asks_sender`), and says so here.
     let not_asked_about = [
         "account-order.set",
         "account-order.skip",
@@ -947,7 +948,10 @@ fn the_door_tells_by_the_route_what_only_the_person_does() {
         .collect();
     named.sort_unstable();
     assert_eq!(posts, named);
-    for id in hive_api::contract::launch::COMMANDS {
+    // Each command of a session is the person's. A message needs steer too, and an agent sends it.
+    let of_a_session = (hive_api::contract::launch::COMMANDS.iter())
+        .filter(|id| **id != hive_api::contract::launch::MESSAGE);
+    for id in of_a_session {
         assert!(steered.contains(id), "{id} is the person's");
     }
 }

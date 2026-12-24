@@ -8,7 +8,10 @@
 //! - A command never names its actor. Its actor is the actor of the credential that passed the door
 //!   ([`crate::contract::door::admit`]), and the event that records it carries that actor. No type
 //!   of a request has a field `actor`, and a test holds that over the schema of the body of every
-//!   route. The door reads no header that names an actor.
+//!   route. The door reads no header that names an actor. The commands of a task that Hive keeps and that
+//!   of a message differ in one thing: where the process of a session sends one, its actor is the agent of
+//!   that session, whatever credential it carries ([`crate::contract::kept_tasks`],
+//!   [`crate::contract::messages`]).
 //! - A command carries the header [`COMMAND`]: a UUID of version 7 that the client makes once per
 //!   command ([`command_id`]). The server keeps the answer of each for at least
 //!   [`KEPT_HOURS`]. The same id again gives the same answer. The same id with another path or body,
@@ -17,8 +20,10 @@
 //!   happens twice.
 //! - A command that the server takes is answered `202` with [`Accepted`]: the event that records
 //!   it, and the cursor after which that event appears on the live stream. The command that sets a
-//!   budget says more beside it ([`crate::contract::budgets`]). The one that says that a project moved is
-//!   recorded by no event, and its answer names none ([`crate::contract::project_moves`]). A command that a check
+//!   budget says more beside it ([`crate::contract::budgets`]), and the one that makes a task names the
+//!   task ([`crate::contract::kept_tasks`]). The one that says that a project moved is
+//!   recorded by no event, and its answer names none ([`crate::contract::project_moves`]). A change of a
+//!   task may be recorded by two, and its answer names the later one ([`crate::contract::kept_tasks`]). A command that a check
 //!   before writing refuses, such as an answer that does not fit its question, is
 //!   `422 command_refused`, with the rule in the message.
 //! - The codes `command_conflict` and `command_refused` and the answer `202`
@@ -29,8 +34,8 @@
 //! - Beside the two routes of the door, only a command takes a `POST`, and a route is a command
 //!   where it answers `202` ([`crate::contract::routes::Answer::is_command`]). Every other `POST`
 //!   is `405`, or `501` under a reserved resource and for a command of a resource that the server
-//!   does not serve yet ([`crate::contract::door::Reached::Refused`]). A command of a session
-//!   is `422 command_refused` at the door while the setting steer is off.
+//!   does not serve yet ([`crate::contract::door::Reached::Refused`]). A command of a session, and
+//!   that of a message, is `422 command_refused` at the door while the setting steer is off.
 //! - The command `use` of `secrets` is the one exception to the rule of the actor: its event
 //!   carries the tree of the grant that it names and no actor ([`crate::contract::secrets`]).
 
