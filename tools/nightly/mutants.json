@@ -1,6 +1,22 @@
 {
   "about": "The lane of mutation testing, crate by crate (tools/nightly/mutants.mjs). A crate with a pure core that is not listed here is mutated against its unit tests alone, with a floor of 0. tests: the test targets that run against each mutant beside the unit tests of the crate. floor: the share of the viable mutants that the tests catch, which the lane of the week holds; it is set at the first week that measures the crate, a little under what that week found, and it is only raised. same: the mutants that change nothing a test can see, each with its file, the mutant as cargo-mutants names it without its place, and its reason; the lane passes them and leaves them out of the share.",
   "crates": {
+    "hive-rules": {
+      "tests": [],
+      "floor": 0,
+      "same": [
+        {
+          "file": "crates/hive-rules/src/sanitizer/mask.rs",
+          "mutant": "replace + with * in Covers<'a>::beside_known",
+          "reason": "The covers inside the part are then read from its first byte on, so one that begins there is read twice. The second time its end is no longer behind what is done, and it is passed over."
+        },
+        {
+          "file": "crates/hive-rules/src/sanitizer/mask.rs",
+          "mutant": "replace > with >= in Covers<'a>::beside_known",
+          "reason": "It takes in a cover that ends where what is done ends. Such a cover begins before that place, so nothing is left before it, and what is done ends where it did."
+        }
+      ]
+    },
     "hive-store": {
       "tests": [],
       "floor": 0.97,
