@@ -6,7 +6,8 @@
 // answer is held against its own shape, with no member more and none less ([`knows`]), and the form is
 // built from the members one by one, in the order in which the contract writes them ([`formOf`]). A
 // member that the contract gains is no part of either until the page shows it, and the answer that
-// holds it then confirms nothing.
+// holds it then confirms nothing. One such member may stand there and say nothing: an empty list of what
+// falls to another project ([`noneFalls`]).
 
 import type { DeclaredRules, RuleDoes, RuleFolder, RuleProject, RuleReach, RuleRepository, SpelledRule } from "../../../../api/generated.ts";
 
@@ -88,8 +89,17 @@ const answer = only({
   gone: list(rule),
 });
 
+/** `value` without its list `falls`, where that is empty. A later revision names there each folder that falls to
+ * another project with the next confirmation, so an empty list says that none does, and there is nothing to
+ * show of it. A list that names one stays, and so does whatever is no list: the page does not know those. */
+function noneFalls(value: unknown): unknown {
+  if (typeof value !== "object" || value === null) return value;
+  const { falls, ...known } = value as Record<string, unknown>;
+  return Array.isArray(falls) && falls.length === 0 ? known : value;
+}
+
 /** Whether this page knows every member of `item`, so that what it shows of it is the whole. */
-export const knows: Shape = answer;
+export const knows: Shape = (item) => answer(noneFalls(item));
 
 /** The order in which the form writes two texts: that of their characters, which is not that of the units of
  * a string where one of them needs two. */
