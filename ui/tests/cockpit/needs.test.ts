@@ -10,11 +10,11 @@ import { after, before, test } from "node:test";
 import { defineComponent, h } from "vue";
 
 import { Api, Refused, type Send } from "../../src/api/client.ts";
-import type { InboxItemView, InboxItemViewPage, SessionView, Words } from "../../src/api/generated.ts";
+import type { InboxItemView, InboxItemViewPage, SanitizerState, SessionView, Words } from "../../src/api/generated.ts";
 import { all } from "../../src/shell/live/marks.ts";
 import { type Inbox, load, type Loaded } from "../../src/tabs/cockpit/load.ts";
 import { needsOf, pageOf, type Seen } from "../../src/tabs/cockpit/model/page.ts";
-import { cutHere, INBOX_UNREAD, MAY_GO_ON, MISSING, type NeedRow, NO_QUESTION, NO_TEXT, NO_THEN, PARTIAL, READ_FIRST, READ_IN_SESSION } from "../../src/tabs/cockpit/model/rows.ts";
+import { cutHere, INBOX_UNREAD, MAY_GO_ON, MISSING, type NeedRow, NO_QUESTION, NO_TEXT, NO_THEN, PARTIAL, READ_FIRST, READ_IN_SESSION, SANITIZER_OTHER } from "../../src/tabs/cockpit/model/rows.ts";
 import type { CockpitPart } from "../../src/tabs/cockpit/parts.ts";
 import { fixtures, replay } from "../kit/record.ts";
 import { Renderer } from "../kit/render.ts";
@@ -405,8 +405,8 @@ after(async () => {
 });
 
 /** The HTML of the panel, a line for each block. */
-async function draw(rows: NeedRow[], unread: boolean, parts: CockpitPart[] = []): Promise<string> {
-  const html = await renderer.render("/src/tabs/cockpit/panels/NeedsYou.vue", { rows, more: false, unread, parts });
+async function draw(rows: NeedRow[], unread: boolean, parts: CockpitPart[] = [], sanitizer: string[] = []): Promise<string> {
+  const html = await renderer.render("/src/tabs/cockpit/panels/NeedsYou.vue", { rows, more: false, unread, sanitizer, parts });
   return html.split(/<!--[^>]*-->/).join("").replace(/<(section|h2|p|ol|li)\b/g, "\n<$1").trim();
 }
 
@@ -453,6 +453,30 @@ test("a row says what became of an item that waits no more, is then no alarm and
   }
   const { loaded: sessions } = await twoWait();
   assert.deepEqual(needsOf(sessions, seen(sessions)).map((row) => [row.state, row.waits]), [[null, true], [null, true]], "a session that waits has no state of an item");
+});
+
+test("a closed sanitizer stands above the rows and keeps the panels where nothing has run, and a state that is not known is no open one", async () => {
+  const loaded = await holding({ read: "not_served" });
+  const why = "the store that keeps the key of the vault does not answer <b>";
+  assert.deepEqual(pageOf(loaded, seen(loaded)).sanitizer, []);
+  const shut: Loaded = { ...loaded, sanitizer: { closed: { since: later(loaded, -72), why } } };
+  const { needs, sanitizer } = pageOf(shut, seen(shut));
+  assert.deepEqual(sanitizer, [`Sanitizer closed 1h12m, no body stored: make the vault answer (hive doctor). Why: ${why}`]);
+  const html = await draw(needs, false, [], sanitizer);
+  const [title = "", said = "", list = ""] = html.split("\n").slice(1);
+  assert.match(title, /Needs you/);
+  assert.ok(said.includes('class="alarm sanitizer"') && !said.includes("role=") && said.includes("does not answer &lt;b&gt;"), html);
+  assert.ok(list.startsWith("<ol"), html);
+  assert.match(await draw([], false, [], sanitizer), /no body stored[^]*Nothing needs you/);
+  assert.doesNotMatch(await draw(needs, false), /sanitizer/i);
+  const none = { ...loaded.live, items: [] };
+  const bare: Loaded = { ...shut, live: none, ended: none, needs: { ...loaded.needs, items: [] }, accounts: { ...loaded.accounts, items: [] }, trees: new Map(), everEnded: none };
+  assert.equal(pageOf(bare, seen(bare)).nothing, false);
+  assert.equal(pageOf({ ...bare, sanitizer: null }, seen(bare)).nothing, true);
+  const rotate: SanitizerState = { rotate: { count: 1, first: [{ handle: "vault:acme/reports-db" }] } };
+  for (const other of [{ later: { n: 1 } } as SanitizerState, rotate]) {
+    assert.deepEqual(pageOf({ ...loaded, sanitizer: other }, seen(loaded)).sanitizer, [SANITIZER_OTHER]);
+  }
 });
 
 test("a panel whose inbox was not read says so, and never that nothing needs the person", async () => {

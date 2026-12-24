@@ -31,7 +31,7 @@ const of = (panel: PanelName): CockpitPart[] => props.parts.filter((part) => par
     </p>
     <p v-if="page.nothing" class="nothing">Nothing has run on this installation yet. A session of a harness with the hooks of Hive appears here as it starts.</p>
     <div v-else class="panels">
-      <NeedsYou :rows="page.needs" :more="page.more.needs" :unread="page.inboxUnread" :parts="of('needs')" />
+      <NeedsYou :rows="page.needs" :more="page.more.needs" :unread="page.inboxUnread" :sanitizer="page.sanitizer" :parts="of('needs')" />
       <Runs :runs="page.runs" :live="page.live" :quiet="page.quiet" :more="page.more" :parts="of('runs')" @open="(run) => emit('open', run)" />
       <Limits :accounts="page.limits" :parts="of('limits')" />
       <Spend :spend="page.spend" :parts="of('spend')" />

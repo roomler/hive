@@ -299,6 +299,12 @@ export const NO_THEN = "what the agent then does is missing";
 /** What Needs you says where the read of the inbox failed: its rows are the sessions that wait, and
  * an item of no session has none. */
 export const INBOX_UNREAD = "The inbox could not be read, so what waits may be missing here. Below are the sessions that wait. The tab asks again.";
+/** What Needs you says of a closed sanitizer above its rows: for how long, what that costs, what the person
+ * does, and why. The terminal cockpit says the same. */
+export const sanitizerClosed = (lasts: string, why: string): string => `Sanitizer closed ${lasts}, no body stored: make the vault answer (hive doctor). Why: ${why}`;
+/** What it says of a state that this page does not show, which is not taken for an open sanitizer: one of a later
+ * revision, and the secrets to rotate, which have no words of their own yet. */
+export const SANITIZER_OTHER = "The daemon says something of the sanitizer that this page does not show: a newer hive shows it.";
 /** What the foot of Runs says where the API cut the list of live runs. */
 export const MORE_LIVE = "More runs are live than are shown here.";
 /** What the foot of Runs says where the API cut the list of the runs that ended since the start
@@ -326,6 +332,9 @@ export interface CockpitPage {
   needs: NeedRow[];
   /** The read of the inbox failed: Needs you says so, and never that nothing needs the person. */
   inboxUnread: boolean;
+  /** What the sanitizer cannot do now, a line for each thing, above the rows of Needs you. It is empty while the
+   * sanitizer does all that it is for. */
+  sanitizer: string[];
   runs: RunBlock[];
   /** How many runs are live and not quiet, of those that the page shows. */
   live: number;

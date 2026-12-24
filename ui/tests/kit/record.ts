@@ -7,8 +7,7 @@
 // runs it, since it has the mock.
 //
 // What is recorded is what the loader of the Cockpit asks ([`../../src/tabs/cockpit/load.ts`]),
-// through the client of the page, with every ended run of the day opened, and `GET
-// /v1/installation` before it, which the shell asks. So a change of the loader that asks another
+// through the client of the page, with every ended run of the day opened. So a change of the loader that asks another
 // route or another query finds no fixture, and the recording is made again.
 //
 // The checkpoints recorded are every checkpoint of `nightly-import`, `ep-8-plan` and `cache`, whose
@@ -337,7 +336,7 @@ async function record(mock: Mock, log: string, after: number, narrowed: boolean)
   const answers: { asked: string; answer: unknown }[] = [];
   const api = new Api(mock.sender(answers), { token: () => null });
   const look = new Api(mock.sender([]), { token: () => null });
-  const installation = await api.get("installation.get");
+  const installation = await look.get("installation.get");
   const live = await look.get("runs.list", { query: { ended: false } });
   const ended = await look.get("runs.list", { query: { ended: true } });
   const projects = await look.get("projects.list");

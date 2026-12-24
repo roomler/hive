@@ -47,6 +47,8 @@ import {
   NO_RUN_TODAY,
   type NeedRow,
   type RunBlock,
+  SANITIZER_OTHER,
+  sanitizerClosed,
   type SpendPanel,
   type SpendRow,
   type TodayCache,
@@ -75,6 +77,7 @@ export function pageOf(loaded: Loaded, seen: Seen): CockpitPage {
     head: headOf(loaded, seen),
     needs: needsOf(loaded, seen),
     inboxUnread: loaded.inbox.read === "failed",
+    sanitizer: sanitizerOf(loaded, seen),
     runs: runsOf(loaded, seen),
     live: loaded.live.items.filter((view) => !isQuiet(view, seen)).length,
     quiet: loaded.live.items.filter((view) => isQuiet(view, seen)).length,
@@ -83,8 +86,15 @@ export function pageOf(loaded: Loaded, seen: Seen): CockpitPage {
     spend: spendOf(loaded, seen),
     cache: cacheOf(loaded, seen),
     today: todayOf(loaded),
-    nothing: nothingOf(loaded),
+    nothing: nothingOf(loaded) && loaded.sanitizer === null,
   };
+}
+
+/** What Needs you says of the sanitizer above its rows, a line for each thing, and none where it does all that it is for. */
+export function sanitizerOf(loaded: Pick<Loaded, "sanitizer">, seen: Pick<Seen, "now">): string[] {
+  if (loaded.sanitizer === null) return [];
+  const closed = loaded.sanitizer.closed;
+  return [closed == null ? SANITIZER_OTHER : sanitizerClosed(since(Date.parse(closed.since), seen.now), visible(closed.why))];
 }
 
 /** Whether nothing has run on the installation and no account is known (D49): the load holds no

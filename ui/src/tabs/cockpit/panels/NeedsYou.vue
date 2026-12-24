@@ -7,7 +7,8 @@ in a box of its own, and what Hive says of them, the number of an option, the re
 answer in force, stands outside every box. Where words are missing or were cut, the row says so before
 the parts, in which the person answers. Where the API cut a list, the
 count says `+` and the foot says that there are more. Where the read of the inbox failed, the panel
-says so and never that nothing needs the person. An item that waits no more says what became of it, is
+says so and never that nothing needs the person. While the sanitizer is closed, a line above the rows
+says for how long, what the person does, and why. It is no live region, since its minutes change. An item that waits no more says what became of it, is
 no alarm and is left out of the count. A part beside a row is given the session, the `id`, and the item
 with its state, each where the row has one, with the agent, the run and the node by which the person
 tells the session from another. -->
@@ -16,12 +17,13 @@ import type { CockpitPart } from "../parts.ts";
 import { ELSEWHERE, INBOX_UNREAD, MORE_ITEMS, MORE_NEEDS, type NeedRow, NO_QUESTION, NO_TEXT, NO_THEN } from "../model/rows.ts";
 import Words from "./Words.vue";
 
-defineProps<{ rows: NeedRow[]; more: boolean; unread: boolean; parts: CockpitPart[] }>();
+defineProps<{ rows: NeedRow[]; more: boolean; unread: boolean; sanitizer: string[]; parts: CockpitPart[] }>();
 </script>
 
 <template>
   <section aria-labelledby="needs-title" class="panel needs">
     <h2 id="needs-title">Needs you ({{ rows.filter((row) => row.waits).length }}{{ more ? "+" : "" }})</h2>
+    <p v-for="(said, at) in sanitizer" :key="at" class="alarm sanitizer">{{ said }}</p>
     <p v-if="unread" class="alarm" role="status">{{ INBOX_UNREAD }}</p>
     <p v-if="rows.length === 0 && !unread" class="empty">Nothing needs you.</p>
     <ol v-else-if="rows.length > 0">
