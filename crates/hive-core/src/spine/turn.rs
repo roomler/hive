@@ -18,7 +18,8 @@ pub struct Turn {
     pub id: TurnId,
     /// The session the turn is in.
     pub session: SessionId,
-    /// Where the prompt came from.
+    /// Where the prompt came from, as the log was told. It is no ground for a right, which follows from the
+    /// credential of a request.
     pub prompted_by: Prompter,
     /// The harness's own id of the turn's prompt, where the harness gives one, so that one turn
     /// seen through two sources is one turn.

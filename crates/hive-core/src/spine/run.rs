@@ -226,7 +226,8 @@ pub enum RunOutcome {
     /// root agent has ended, and nobody said what became of its goal.
     Closed,
     /// The run's plan was rejected, or its item expired before the plan was ready, so no agent of
-    /// the work started. A run that was stopped after its plan was approved is `stopped`.
+    /// the work started. Or a launch opened the run for its session, and the session never began. A run that
+    /// was stopped after its plan was approved is `stopped`.
     NotStarted,
 }
 
