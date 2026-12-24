@@ -751,6 +751,29 @@ fn a_new_starter_goes_on_beside_one_that_was_told() {
     assert_eq!(anew.ended(), Some(0), "the stop waited for it");
 }
 
+/// The home of a test that failed ends a starter that waits between two tries as well, which holds nothing
+/// of the home then: neither it nor its next daemon is left behind and keeps the file of the program.
+#[cfg(windows)]
+#[test]
+fn the_end_of_a_home_of_the_tests_ends_a_starter_that_waits() {
+    let home = Started::new("left");
+    let lock = HomeLock::take(&home.folder).expect("the lock of the home");
+    let program = super::commands::hive();
+    let starter = hive::daemon::background::spawn_starter(program, &home.folder);
+    let mut starter = starter.expect("the starter starts");
+    let log = home.folder.join("logs").join("daemon.log");
+    assert!(
+        until(
+            || std::fs::read_to_string(&log).is_ok_and(|log| log.contains("Another is started in"))
+        ),
+        "it tries again after a failure"
+    );
+    drop(lock);
+    drop(home);
+    let ended = starter.ended().expect("the system says whether it runs");
+    assert_eq!(ended, Some(Some(0)), "the stop waited for it");
+}
+
 /// The starter that a start makes itself, where the Task Scheduler starts nothing, is detached, starts
 /// the daemon again after a failure, and ends with a stop.
 #[cfg(windows)]
@@ -826,6 +849,26 @@ fn is_watched(home: &Path, what: &str) -> u32 {
     daemon
 }
 
+/// A starter that stands watches the daemon that it started, and no other one: a daemon that a person
+/// started beside it is watched by nobody, which a start has to say.
+#[cfg(windows)]
+#[test]
+fn a_starter_watches_no_daemon_but_its_own() {
+    let home = Started::new("own");
+    let _starter = Starter::new(&home.folder);
+    let own = is_watched(&home.folder, "the starter");
+    let by_hand = Started::new("by-hand");
+    let started = run(&by_hand.folder, &["daemon", "start"]);
+    assert_eq!(started.code(), Some(0), "{started:?}");
+    let other = serving(&by_hand.folder).expect("a daemon");
+    assert_ne!(own, other);
+    assert!(
+        !hive::daemon::again::watches(&home.folder, other),
+        "the starter did not start that one"
+    );
+    assert!(hive::daemon::again::stands(&home.folder), "it stands");
+}
+
 /// Waits without a pause until a starter of the home has made its event.
 #[cfg(windows)]
 fn starter_stands(home: &Path) {
@@ -846,6 +889,10 @@ const BESIDE: [u64; 7] = [0, 15, 35, 60, 90, 135, 200];
 /// A start in the moment in which the starter of the home was only just started, as at the logon, leaves
 /// that starter there: the daemon that serves is watched, whether the home has an entry or not, and the
 /// task is not run.
+///
+/// A starter has half a second from the look that finds it to start its daemon. On a machine that holds
+/// it up for longer it is replaced, as it should be, and this test is red then, though the daemon is
+/// watched.
 #[cfg(windows)]
 #[test]
 fn a_start_beside_a_starter_that_was_only_just_started_keeps_the_watch() {

@@ -658,7 +658,8 @@ const RUN_LOOKS: u32 = 30;
 /// well may start nothing: the task starts in a session at the desktop alone, and has no second
 /// instance beside one that runs, for which the Task Scheduler may still take one that has only just
 /// ended. `answers` asks the daemon of the home, which may take seconds beside one that is silent, so
-/// it is asked once for each run, after its looks.
+/// it is asked once for each run, after its looks. A first run that fails is an error. A second one that
+/// fails is none: the first was taken, and what it starts may still come.
 #[cfg_attr(
     not(windows),
     allow(
@@ -672,8 +673,12 @@ fn came(
     answers: &mut dyn FnMut() -> bool,
     pauses: &mut dyn FnMut(),
 ) -> std::io::Result<bool> {
-    for _ in 0..RUNS {
-        run()?;
+    for before in 0..RUNS {
+        match run() {
+            Err(error) if before == 0 => return Err(error),
+            Err(_) => return Ok(false),
+            Ok(()) => {}
+        }
         for _ in 0..RUN_LOOKS {
             if seen() {
                 return Ok(true);
@@ -737,8 +742,10 @@ fn older(
 
 /// Starts the daemon by its task with `run`. A task that this user may not change may be one that
 /// this user may not start either: where `warnings` say so and the Task Scheduler refuses, the
-/// starter is started with `spawn`, and the daemon runs now all the same. It says whether what it started
-/// lives outside the job of this command.
+/// starter is started with `spawn`, and the daemon runs now all the same. A run that the Task Scheduler
+/// did not answer in time ([`within`]) counts as one that was taken: the task is registered, the run may
+/// still come, and the wait for the daemon says whether it did. It says whether what it started lives
+/// outside the job of this command.
 #[cfg_attr(
     not(windows),
     allow(
@@ -753,6 +760,7 @@ fn started(
 ) -> std::io::Result<bool> {
     match run() {
         Err(_) if !warnings.is_empty() => spawn(),
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => Ok(true),
         ran => ran.map(|()| true),
     }
 }
@@ -1596,22 +1604,20 @@ mod tests {
             why: "x".to_owned(),
             remove: "y".to_owned(),
         })];
-        for (warnings, runs, spawns, done) in [
-            (&locked[..], false, true, true),
-            (&locked[..], true, false, true),
-            (&[], false, false, false),
-            (&[], true, false, true),
+        let (refused, late) = (io::ErrorKind::Other, io::ErrorKind::TimedOut);
+        for (warnings, fails, spawns, done) in [
+            (&locked[..], Some(refused), true, true),
+            (&locked[..], Some(late), true, true),
+            (&locked[..], None, false, true),
+            (&[], Some(refused), false, false),
+            // The task is registered, and what was not answered may still start it.
+            (&[], Some(late), false, true),
+            (&[], None, false, true),
         ] {
             let spawned = Cell::new(false);
             let ended = started(
                 warnings,
-                || {
-                    if runs {
-                        Ok(())
-                    } else {
-                        Err(io::Error::other("refused"))
-                    }
-                },
+                || fails.map_or(Ok(()), |kind| Err(io::Error::from(kind))),
                 || {
                     spawned.set(true);
                     Ok(false)
@@ -1621,13 +1627,13 @@ mod tests {
             assert_eq!(
                 (spawned.get(), ended.ok()),
                 (spawns, done.then_some(!spawns)),
-                "{warnings:?}"
+                "{warnings:?}, {fails:?}"
             );
         }
     }
 
-    /// A run of the task that starts nothing is made once more, and then given up. One that the Task
-    /// Scheduler refuses is an error at once.
+    /// A run of the task that starts nothing is made once more, and then given up. A first one that the
+    /// Task Scheduler refuses is an error at once, and a second one is not: the first was taken.
     #[test]
     fn a_task_whose_run_starts_nothing_is_run_once_more() {
         use std::cell::Cell;
@@ -1663,6 +1669,24 @@ mod tests {
             &mut || (),
         );
         assert!(refused.is_err());
+        for kind in [std::io::ErrorKind::Other, std::io::ErrorKind::TimedOut] {
+            let mut runs = 0;
+            let second = came(
+                &mut || {
+                    runs += 1;
+                    if runs == 1 {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::from(kind))
+                    }
+                },
+                &mut || false,
+                &mut || false,
+                &mut || (),
+            );
+            assert_eq!(second.ok(), Some(false), "nothing came yet: {kind:?}");
+            assert_eq!(runs, 2);
+        }
         let answered = came(&mut || Ok(()), &mut || false, &mut || true, &mut || ());
         assert_eq!(answered.ok(), Some(true), "a daemon answers");
     }

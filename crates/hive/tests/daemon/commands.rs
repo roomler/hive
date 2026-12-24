@@ -133,7 +133,12 @@ impl Started {
 
 impl Drop for Started {
     fn drop(&mut self) {
-        if held(&self.folder) {
+        // Between two tries a starter holds nothing of the home, and its next daemon would.
+        #[cfg(windows)]
+        let tries = hive::daemon::again::stands(&self.folder);
+        #[cfg(not(windows))]
+        let tries = false;
+        if tries || held(&self.folder) {
             let _ = run(&self.folder, &["daemon", "stop"]);
         }
         note(&self.folder);

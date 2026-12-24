@@ -55,9 +55,10 @@
 //! that it starts, with the code of a daemon that does not run yet.
 //!
 //! `start` and `install` wait for a daemon that the system started, or another command, as long as that
-//! one starts. Once its process ends before it answers, the start failed, and they say so with the log,
-//! also where another daemon says by then that it starts: what starts a daemon again after a failure may
-//! start one after the other that fails, and each would begin the wait anew.
+//! one starts. They know its process by its word alone: once a process that said that it starts ends
+//! before it answers, the start failed, and they say so with the log, also where another daemon says by
+//! then that it starts: what starts a daemon again after a failure may start one after the other that
+//! fails, and each would begin the wait anew.
 //!
 //! `start` waits on where the daemon that it started ended since the home is held: one that is busy
 //! or stops may hold it, and the command ends once a daemon answers, or once its own time is over.
@@ -638,6 +639,15 @@ struct Watch {
 }
 
 impl Watch {
+    /// The watch of the next daemon that the command starts: what was seen of the one before is gone, and
+    /// the whole bound goes on.
+    fn anew(&self) -> Self {
+        Self {
+            all: self.all,
+            ..Self::default()
+        }
+    }
+
     /// Whether the command waits on: the daemon said something within [`WAIT_MOST`], and the whole wait
     /// is not over.
     fn waits(&self) -> bool {
@@ -813,9 +823,7 @@ fn unanswered(which: &str, seen: &Watch, held: bool, runs: impl FnOnce(&Word) ->
 /// What a command says of the daemon that did not answer, by what [`again`] says of the home.
 fn said_again(again: Option<bool>) -> &'static str {
     match again {
-        Some(true) => {
-            " The entry of the home starts it again after a failure, within a minute at most."
-        }
+        Some(true) => " It is started again after a failure, within a minute at most.",
         Some(false) => " Nothing starts it again.",
         None => "",
     }
@@ -937,10 +945,7 @@ fn start_with(
     let mut more = true;
     let mut seen = Watch::default();
     let waited = loop {
-        seen = Watch {
-            all: seen.all,
-            ..Watch::default()
-        };
+        seen = seen.anew();
         let waited = awaited(
             &mut seen,
             &mut Looks {
@@ -1474,6 +1479,43 @@ mod tests {
         assert_eq!(pauses, 3, "three questions of 5 s");
     }
 
+    /// The hour is that of the command and not of each daemon: where it starts another one, that one has
+    /// what is left of the hour, and all of the bound for silence.
+    #[test]
+    fn a_second_daemon_has_what_the_first_left_of_the_whole_bound() {
+        let mut seen = Watch::default();
+        for look in 0..35_800 {
+            let _ = seen.takes(Some(&word_of(41, look)), 1);
+        }
+        for _ in 0..100 {
+            let _ = seen.takes(None, 1);
+        }
+        let mut seen = seen.anew();
+        assert_eq!(
+            (seen.last, seen.words.len()),
+            (None, 0),
+            "nothing of the first"
+        );
+        assert!(!seen.said_starts && !seen.said_still, "nothing is said yet");
+        let mut left = 0;
+        while seen.waits() {
+            let _ = seen.takes(Some(&word_of(42, left)), 1);
+            left += 1;
+            assert!(left <= 36_000, "the hour begins anew");
+        }
+        assert_eq!(left, 100);
+        assert!(seen.over());
+        let mut silent = Watch {
+            silent: 100,
+            ..Watch::default()
+        }
+        .anew();
+        while silent.waits() {
+            let _ = silent.takes(None, 1);
+        }
+        assert_eq!(silent.all, looks());
+    }
+
     /// A daemon that reads many events says that it starts for minutes before it answers: the wait
     /// goes on for as long as it does, and says once how far it is. The start of a home of 1.8
     /// million events took more than two minutes and was called a failure after fifteen seconds.
@@ -1938,7 +1980,7 @@ mod tests {
             assert_eq!((asked, spawned), (1, u32::from(!by_entry)));
             assert_eq!(pauses, if by_entry { looks() } else { 0 });
             assert_eq!(
-                said.contains("The entry of the home starts it again after a failure"),
+                said.contains("It is started again after a failure"),
                 by_entry,
                 "{said}"
             );
@@ -2087,7 +2129,7 @@ mod tests {
                     "the process {}, said that it starts, and ended",
                     first.get()
                 ),
-                "The entry of the home starts it again after a failure".to_owned(),
+                "It is started again after a failure".to_owned(),
                 format!("{}:", log.display()),
             ] {
                 assert!(errors.contains(&part), "{part}: {errors}");
