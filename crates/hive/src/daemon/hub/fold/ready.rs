@@ -25,10 +25,11 @@
 //! wrote stand among those that wait until it is counted that it took them. Rows that it removed are
 //! those of a group that came back, which memory holds, and whose rows no answer takes.
 //!
-//! **What memory it takes.** The rows read are kept until the request is answered, at most [`MOST`]
-//! bytes of them and the answer to one ask more, and those of all requests together at most
-//! [`MOST_OF_ALL`] and one answer for each request more. What a request asks for past them its last
-//! call reads itself, as one after the other did when each call read its rows.
+//! **What memory it takes.** The rows read are kept until the request is answered, or until they are
+//! read again, before which they go. They are at most [`MOST`] bytes and the answers to what one
+//! look asked for more, and those of all requests together at most [`MOST_OF_ALL`] and as much more
+//! for each request. What a request asks for past them its last call reads itself, as one after the
+//! other did when each call read its rows.
 
 use core::cell::RefCell;
 use core::num::NonZeroUsize;
@@ -275,23 +276,28 @@ impl Wanted {
     /// Reads what the call asked for, with no lock of the hub held, and gives it with what was read
     /// before where that still stands. A read that fails is left to the last call, which says why.
     pub fn read(self) -> Ready {
-        let changes = self.joined.changes();
-        let rounds = self.ready.rounds + 1;
-        let mut ready = if self.ready.changes == changes {
-            self.ready
-        } else {
-            Ready {
+        let Self {
+            mut ready,
+            asks,
+            joined,
+            store,
+        } = self;
+        let changes = joined.changes();
+        let rounds = ready.rounds + 1;
+        if ready.changes != changes {
+            // What was read before goes here, so that a request never holds it beside what it reads.
+            ready = Ready {
                 changes,
-                ..Ready::at_most(self.ready.most)
-            }
-        };
+                ..Ready::at_most(ready.most)
+            };
+        }
         ready.rounds = rounds;
         ready.share.get_or_insert_with(|| Share {
-            all: Arc::clone(&self.joined.read),
+            all: Arc::clone(&joined.read),
             own: 0,
         });
-        for ask in self.asks {
-            if ready.read(self.store.as_ref(), ask).is_err() {
+        for ask in asks {
+            if ready.read(store.as_ref(), ask).is_err() {
                 ready.rounds = ROUNDS;
             }
         }
