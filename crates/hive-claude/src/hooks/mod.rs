@@ -17,7 +17,7 @@
 //! |---|---|---|
 //! | `SessionStart` | `startup` or `clear`: `session.started`, and `session.reported` on it with `derived_from` the empty list and the model where the input names one. `fork`: the same, with `derived_from` none, since the input names no origin. `resume`: `session.resumed`, and before it, where Hive does not hold the start of the session, the start and its report as of `fork`. `compact`, no source, or a word that the reading does not know: nothing where Hive holds the start, and else as `fork` | the start derived from the session's id; the report on the start; the resume made, the first draw of its input |
 //! | `SessionEnd` | `session.ended` as `closed`, through `session::Ended::reported` | derived from `prompt_id`; made where the input names none |
-//! | `UserPromptSubmit` | `turn.started`; and `turn.reported` with the person as its actor, where the context names the person and the prompt does not begin with the tag of a task's notice | derived from `prompt_id`; the report on the start |
+//! | `UserPromptSubmit` | `turn.started`; and `turn.reported` with the person as its actor, where the context names the person, the prompt does not begin with the tag of a task's notice, and Hive did not launch the session ([Whose a prompt is](#whose-a-prompt-is)) | derived from `prompt_id`; the report on the start |
 //! | `UserPromptExpansion` | `skill.loaded` of `command_name` whole, where `expansion_type` is `slash_command` | made |
 //! | `PreToolUse` | `tool.called`, with its class ([`class`]); and, where the turn of the session's own agent ended at or after the time of the input, the closing of that end ([The closings](#the-closings)) | derived from `tool_use_id`; the closing as at that end |
 //! | `PermissionRequest` | `permission.requested`, with the class of its tool, and the call's `tool_use_id` where it is keyed; beside it, and in no event, what the call would do ([`Observed::asked`]) | derived from the `tool_use_id` of its call where Hive launched the session and one call of its agent and tool stands in its turn ([The request of a call](#the-request-of-a-call)); made elsewhere, since the input names no id of its call |
@@ -28,7 +28,7 @@
 //! | `SubagentStop` | `agent.finished` of that worker, as `done`; nothing where `agent_type` is the empty text; a stop that names no type is read as B07 read it | derived from `agent_id` |
 //! | `Stop` | `turn.ended` as `finished`; and the closings of the turn: `permission.decided` as `deny` and `tool.finished` as `refused` for each call that stands | made; each closing derived from the `tool_use_id` of its call |
 //! | `StopFailure` | `turn.ended` as `finished`, and `model_request.failed` with the name of the error where it names one; and the closings of `Stop` | made; the closings as at `Stop` |
-//! | `Interrupt` | `turn.ended` as `interrupted`, with the person as its actor where the context names the person and `source` is `user`; and the closings of the turn: where `reason` is `permission_denied`, `permission.decided` as `deny` and `tool.finished` as `refused` for the call of each request that stands, or for the latest call that stands where no request of the turn stands, and `tool.finished` as `interrupted` for every other call that stands | made; the closings as at `Stop` |
+//! | `Interrupt` | `turn.ended` as `interrupted`, with the person as its actor where the context names the person, `source` is `user` and Hive did not launch the session ([Whose a prompt is](#whose-a-prompt-is)); and the closings of the turn: where `reason` is `permission_denied`, `permission.decided` as `deny` and `tool.finished` as `refused` for the call of each request that stands, or for the latest call that stands where no request of the turn stands, and `tool.finished` as `interrupted` for every other call that stands | made; the closings as at `Stop` |
 //! | `PostCompact` | `session.compacted`, with no sizes and no actor | made |
 //!
 //! Every event of a point inside a worker names the worker as its agent, the agent that
@@ -37,6 +37,14 @@
 //! A point at the depth of a turn whose input names no `prompt_id`, and a point of a call whose
 //! input names no `tool_use_id`, gives nothing, and the skip says why. Every point that is read
 //! names its session in [`Observed::seen`], with the folder of its `cwd`.
+//!
+//! # Whose a prompt is
+//!
+//! The hook of a prompt says what was submitted and not who asked for it. In a session that the person
+//! started by hand it is what they typed. Into a session that Hive launched, Hive hands each prompt and each
+//! interrupt, which a rule or an agent may have asked for, and it writes who did in kinds of its own
+//! (`session.launched`, `session.prompted`, `session.interrupted`). So in such a session no hook names the
+//! person, also where the person took it up by hand: the turn then has no prompter, and none is guessed.
 //!
 //! The harness states no time in a hook, so the time of an event is the clock's. Nor does it state
 //! its own version. Hive's launch states it beside the hooks of a session that it starts
@@ -223,7 +231,7 @@ use hive_core::event::{
     Data, Event, EventFields, EventId, EventKey, Kind, KindName, ReportKey, Source, agent,
     model_request, permission, session, skill, task, tool, turn,
 };
-use hive_core::id::{AgentId, ExternalId, ReportedName, TurnId};
+use hive_core::id::{AgentId, ExternalId, PersonId, ReportedName, TurnId};
 use hive_core::name::AgentName;
 use hive_core::placement::DialSetting;
 use hive_core::spine::{AgentOutcome, AgentRole, EndCause, Hosting, TurnEndCause};
@@ -543,8 +551,7 @@ impl Place<'_> {
             }
             Payload::Interrupted { source, refused } => {
                 let person = self
-                    .cx
-                    .person
+                    .by_hand()
                     .filter(|_| source.as_deref() == Some("user"))
                     .map(|person| Actor::Person { person });
                 self.turn_ended(common, TurnEndCause::Interrupted {}, person, observed);
@@ -794,6 +801,13 @@ impl Place<'_> {
         write(observed, self.of_session(id, ended.into()));
     }
 
+    /// The person, where what this session is told by hand is theirs: the context names them, and Hive did
+    /// not launch the session (the module doc, Whose a prompt is).
+    fn by_hand(&self) -> Option<PersonId> {
+        let launched = self.cx.known.session(&self.session).is_some();
+        self.cx.person.filter(|_| !launched)
+    }
+
     fn prompted(&self, common: &Common, notice: bool, observed: &mut Observed) {
         let Some(agent) = self.agent(common, observed) else {
             return;
@@ -812,8 +826,8 @@ impl Place<'_> {
             return;
         }
         // A prompt that the harness submitted as a task's notice names no prompter, which the core
-        // reads as the harness; a typed one names the person, where the context knows them.
-        let Some(person) = self.cx.person.filter(|_| !notice) else {
+        // reads as the harness; a typed one names the person, where the hook may (`Self::by_hand`).
+        let Some(person) = self.by_hand().filter(|_| !notice) else {
             return;
         };
         let reported = turn::Reported {
