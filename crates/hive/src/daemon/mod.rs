@@ -51,6 +51,7 @@
 //! - [`ui`]: the web UI from inside the binary, and the dev server in the mode of development.
 //! - [`assets`]: which files of the built web UI the build embeds, and their types.
 //! - [`listen`]: the socket, the start and the clean stop.
+//! - `memory`: the memory that the daemon let go, given back to the system.
 //! - `session`: on Windows, the window by which the daemon learns of the end of the session of its
 //!   user, and stops cleanly before it lets the session end.
 //! - [`diagnostics`]: the writer of what the daemon says on its standard error while it serves,
@@ -109,6 +110,7 @@ pub mod listen;
 pub mod live;
 pub mod lock;
 pub mod logs;
+mod memory;
 pub mod open;
 pub mod opened;
 pub mod parts;
