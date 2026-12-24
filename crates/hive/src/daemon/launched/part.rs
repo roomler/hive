@@ -1420,7 +1420,7 @@ impl Part for Launched {
         ));
         let open = Arc::new(AtomicBool::new(true));
         let mut held = BTreeMap::new();
-        for (folder, kept) in kept_in(&sessions, with.diagnostics) {
+        for (folder, kept) in kept_in(&sessions, with.diagnostics)? {
             if !reads(&kept.reach) {
                 with.diagnostics.say(format!(
                     "launched: the reach of the session {} in {} does not read; the session is neither taken up again nor ended",
@@ -1768,26 +1768,73 @@ fn absent(path: &Path) -> bool {
 
 /// What the part kept in each folder of `sessions`, with the folder. A record that does not read
 /// is said in the log and left where it is.
-fn kept_in(sessions: &Path, diagnostics: &Diagnostics) -> Vec<(PathBuf, Kept)> {
-    let Ok(entries) = fs::read_dir(sessions) else {
-        return Vec::new();
-    };
+///
+/// # Errors
+///
+/// Where the folder of the sessions does not list ([`folders_in`]).
+fn kept_in(sessions: &Path, diagnostics: &Diagnostics) -> io::Result<Vec<(PathBuf, Kept)>> {
     let mut kept = Vec::new();
-    for entry in entries.flatten() {
-        let folder = entry.path();
-        let Ok(bytes) = fs::read(folder.join(KEPT)) else {
-            continue;
+    for folder in folders_in(sessions)? {
+        let unread = match fs::read(folder.join(KEPT)) {
+            Ok(bytes) => match serde_json::from_slice::<Kept>(&bytes) {
+                Ok(record) => {
+                    kept.push((folder, record));
+                    continue;
+                }
+                Err(error) => super::unread(&error),
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => error.to_string(),
         };
-        match serde_json::from_slice::<Kept>(&bytes) {
-            Ok(record) => kept.push((folder, record)),
-            Err(error) => diagnostics.say(format!(
-                "launched: the record of a session in {} does not read ({}); the session is not taken up again",
-                folder.display(),
-                super::unread(&error)
-            )),
-        }
+        diagnostics.say(format!(
+            "launched: the record of a session in {} does not read ({unread}); the session is not taken up again",
+            folder.display()
+        ));
     }
-    kept
+    Ok(kept)
+}
+
+/// The folder of the sessions does not list, for this reason, so which sessions Hive launched is not known.
+#[derive(Debug)]
+struct Unlisted(io::Error);
+
+impl std::fmt::Display for Unlisted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let why = &self.0;
+        write!(f, "the folder {SESSIONS} of the home does not list: {why}")
+    }
+}
+
+impl std::error::Error for Unlisted {}
+
+/// Whether `error` is that of a folder of the sessions that does not list ([`folders_in`]), and none of
+/// another cause.
+pub fn unlisted(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<Unlisted>())
+}
+
+/// The folders of the sessions in `sessions`, and none where nothing is there yet. A link whose target is
+/// away is there.
+///
+/// # Errors
+///
+/// Where it does not list whole ([`unlisted`]): which sessions Hive launched is not known then.
+pub fn folders_in(sessions: &Path) -> io::Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(sessions) {
+        Err(_) if absent(sessions) => return Ok(Vec::new()),
+        entries => entries.map_err(does_not_list)?,
+    };
+    whole(entries.map(|entry| Ok(entry?.path())))
+}
+
+/// Every one of `entries`, or the error of the first that does not read: a session could be that one.
+fn whole(entries: impl Iterator<Item = io::Result<PathBuf>>) -> io::Result<Vec<PathBuf>> {
+    entries.collect::<io::Result<_>>().map_err(does_not_list)
+}
+
+/// The error of a folder of the sessions that does not list, for `why`.
+fn does_not_list(why: io::Error) -> io::Error {
+    io::Error::new(why.kind(), Unlisted(why))
 }
 
 /// What [`end_left_tree`] did of the tree of a session whose keeper no longer runs.
@@ -3764,7 +3811,7 @@ impl Attacher {
 /// Waits `millis` by `clock`, in slices of real time of at most [`AGAIN_PACE`], counting only the
 /// time by which the clock moves on, so that a clock set back does not lengthen the pause. False
 /// where `pauses` ends first or the part shuts, which `open` says.
-fn paused(clock: &dyn Clock, millis: u64, pauses: &Receiver<()>, open: &AtomicBool) -> bool {
+pub fn paused(clock: &dyn Clock, millis: u64, pauses: &Receiver<()>, open: &AtomicBool) -> bool {
     let mut last = clock.now();
     let mut passed = 0_u64;
     while passed < millis {
@@ -4059,6 +4106,23 @@ mod tests {
             [holds, (false, None, None)],
             "impl Known for Answered"
         );
+    }
+
+    /// An entry of the folder of the sessions that does not read makes the whole list an error, which says so.
+    /// An error of another cause is none of a folder that does not list.
+    #[test]
+    fn a_list_of_the_sessions_with_an_entry_that_does_not_read_is_no_list() {
+        let read = || Ok(PathBuf::from("one"));
+        let listed = whole([read(), read()].into_iter()).expect("a list");
+        assert_eq!(listed.len(), 2);
+        let error = whole([read(), Err(io::Error::other("it is torn")), read()].into_iter())
+            .expect_err("a session could be the entry that does not read");
+        assert!(unlisted(&error), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "the folder sessions of the home does not list: it is torn"
+        );
+        assert!(!unlisted(&io::Error::other("it is torn")));
     }
 
     /// A clock that moves on by a second at each look, so that no pause by it is long.

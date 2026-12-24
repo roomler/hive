@@ -3292,6 +3292,58 @@ fn a_session_whose_launch_failed_while_its_harness_runs_is_held_until_a_stop_end
     assert!(!folder.join(KEPT).exists(), "a stopped session is kept");
 }
 
+/// A part whose folder of the sessions does not list does not start, and says which folder it is, since a session
+/// that runs could be in it. A link whose target is away is such a folder too. One whose folder is not there yet
+/// starts and holds nothing.
+#[test]
+fn a_part_whose_folder_of_sessions_does_not_list_does_not_start() {
+    /// What is at the place of the folder.
+    #[derive(Clone, Copy, PartialEq)]
+    enum At {
+        File,
+        #[cfg(unix)]
+        LinkToNothing,
+        Nothing,
+    }
+    for at in [
+        At::File,
+        #[cfg(unix)]
+        At::LinkToNothing,
+        At::Nothing,
+    ] {
+        let home = Home::new("launched-part-lists").expect("a folder");
+        let kit = installed(home.folder());
+        let daemon = Daemon::new(home.folder());
+        let sessions = home.folder().join(SESSIONS);
+        match at {
+            At::File => std::fs::write(sessions, "no folder").expect("a file in its place"),
+            #[cfg(unix)]
+            At::LinkToNothing => {
+                std::os::unix::fs::symlink(home.folder().join("away"), sessions).expect("a link");
+            }
+            At::Nothing => {}
+        }
+        let mut launched = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
+        let log = MemoryLog(Arc::clone(&daemon.memory));
+        let started = launched.start(&With {
+            home: &daemon.home,
+            diagnostics: &daemon.diagnostics,
+            writer: &daemon.writer,
+            clock: &daemon.clock,
+            port: 0,
+            log: &log,
+            grace: daemon.grace,
+        });
+        let why = started.err().map(|error| error.to_string());
+        assert_eq!(why.is_some(), at != At::Nothing, "{why:?}");
+        assert!(
+            why.is_none_or(|why| why.contains("the folder sessions of the home does not list")),
+            "it does not name the folder"
+        );
+        assert!(launched.held().is_empty());
+    }
+}
+
 #[test]
 fn a_launch_whose_folder_is_there_already_is_refused_and_starts_no_keeper() {
     let home = Home::new("launched-part-folder").expect("a folder");
