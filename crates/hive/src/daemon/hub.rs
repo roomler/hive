@@ -2492,7 +2492,19 @@ where
                 }
                 // What the folded groups name of the world only grows, and is of the world, so a
                 // rebuild keeps it, and reads no row under the lock of the hub (`Named::seed`).
-                *self.projections() = followers;
+                let mut projections = self.projections();
+                // The rows that wait go in the same hold, before the writer's view can take the
+                // rebuild: the job that holds them would write them and have that view forget their
+                // groups, which the projections then hold for good.
+                if let Some(fold) = &self.fold {
+                    fold.joined.let_all_go();
+                }
+                *projections = followers;
+                drop(projections);
+                #[cfg(test)]
+                if let Some(between) = self.fold.as_ref().and_then(|fold| fold.between.clone()) {
+                    between(fold::Place::Rebuilt);
+                }
                 // The rebuild holds every group of the log, those that folded among them, and the
                 // writer's view takes it at its next catch up, so that the next search of the fold
                 // finds every group that ended past the hold, folds it under the mark of the

@@ -113,8 +113,10 @@
 //! - **The mark** is that of the version of the build, the price table, the zone, the version of
 //!   each projection and the kinds of the build. A rebuild apart, by a new price table or where a
 //!   fold of the log failed, takes the whole log without folding, and the next fold writes the
-//!   groups that ended under the mark of its table. The hub marks the rebuild for the writer's
-//!   view, which takes the rebuilt projections again before its next job (`Seed`), so that the
+//!   groups that ended under the mark of its table. The rows that wait for the writer go as it is
+//!   swapped in, since it holds their groups whole, and a job of a step that wrote rows meanwhile
+//!   leaves their groups in the writer's tree. The hub marks the rebuild for the writer's view,
+//!   which takes the rebuilt projections again before its next job (`Seed`), so that the
 //!   search of the next round finds every group that ended; so does the writer's view wherever it
 //!   would read the whole log itself, with no position after a read that failed, or as the catch
 //!   up rebuilds it after a commit rolled back.
@@ -270,6 +272,9 @@ pub(super) enum Place {
     Made,
     /// The groups left the projections, and the writer has no job of their rows.
     Gone,
+    /// Of no step: a rebuild took the place of the projections, and the writer's view is not told yet
+    /// ([`Hub::rebuilt`]).
+    Rebuilt,
 }
 
 /// Where the search of a round of steps of the fold stands: the groups that
@@ -645,10 +650,11 @@ struct Held {
     again: Vec<Unit>,
     /// The units that the budget of a job left, in their order ([`WRITE_MS`]).
     left: Vec<Unit>,
-    /// Whether a group came back since the writer's tree was last taken from the projections. Until
-    /// then they alone may know it ([`Back::bring`]): the rows that waited go at once, while the job
-    /// that wrote them may not be committed, and those of the store may go by a job behind one that
-    /// was to take the tree and failed.
+    /// Whether a group came back, or a rebuild that holds every group took the place of the
+    /// projections, since the writer's tree was last taken from them. Until then they alone may know
+    /// the group ([`Back::bring`]): the rows that waited go at once, while the job that wrote them may
+    /// not be committed, and those of the store may go by a job behind one that was to take the tree
+    /// and failed.
     gone: bool,
 }
 
@@ -714,7 +720,7 @@ impl Joined {
     }
 
     /// Whether the rows of the group of `run` still wait for the writer under `mark`: a group that
-    /// a bring-back took back waits no more.
+    /// a bring-back took back waits no more, nor does one that a rebuild holds.
     fn waits(&self, mark: &Mark, run: RunId) -> bool {
         matches!(self.held().rows.group_under(mark, run), Ok(Some(_)))
     }
@@ -734,6 +740,20 @@ impl Joined {
             unit.retain(|folded| !runs.contains(&folded.group.run));
             !unit.is_empty()
         });
+    }
+
+    /// Lets go of every row that waits, where a rebuild whose projections hold their groups whole is
+    /// swapped in, under the lock of the projections that go: a write of them that a job still holds
+    /// is not made, and a job that made one leaves the group in the writer's tree ([`Joined::waits`]).
+    /// The word stands from here on ([`Held::gone`]): a job behind that of the rows may have caught up
+    /// before the writer's view is told to take the rebuild ([`Seed::again`]), and finds a group that this
+    /// view forgot neither there nor among the rows.
+    pub(super) fn let_all_go(&self) {
+        let mut held = self.held();
+        held.gone = true;
+        held.rows = MemoryFolds::default();
+        held.again.clear();
+        held.left.clear();
     }
 
     /// Whether a group may stand in the projections alone ([`Held::gone`]). The rows are asked for a
@@ -1588,7 +1608,9 @@ where
     /// the unit waits whole; where that take back fails, the job fails, and the writer rolls all of
     /// it back. It writes no group that a job before it brought back. The writer's view reads
     /// whether each group of the units that it took still ended, as the writer sees it, a part
-    /// through its rest, and forgets those that it wrote. Gives the wait for the job, or `None`
+    /// through its rest, and forgets those that it wrote and whose rows still wait: a group that came
+    /// back meanwhile, as by a rebuild ([`Hub::rebuilt`]), stays in it, so that a later round finds it.
+    /// Gives the wait for the job, or `None`
     /// where no rows wait, the hub does not fold, or the writer refused the job, whose rows then
     /// wait for the next fold.
     fn write_rows(&mut self, units: Vec<(Unit, bool)>) -> Option<Waiting> {
@@ -1669,7 +1691,7 @@ where
                     .flat_map(|run| viewed.tree.ended_of(*run, before))
                     .collect();
                 for group in &kept {
-                    if ended.contains(group) {
+                    if ended.contains(group) && joined.waits(&mark, group.run) {
                         viewed.tree.forget(group);
                         viewed.open.forget(group);
                         viewed.inbox.forget(group);
