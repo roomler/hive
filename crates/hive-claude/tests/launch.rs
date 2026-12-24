@@ -48,7 +48,7 @@ use hive_core::event::permission::PermissionVerdict;
 use hive_core::event::session::CarryHow;
 use hive_core::event::{Data, EventId, EventKey, KindName, Source, permission};
 use hive_core::id::{
-    AgentId, ExternalId, NodeId, RANDOM_BYTES, RunId, SessionId, TurnId, WorkspaceId,
+    AccountId, AgentId, ExternalId, NodeId, RANDOM_BYTES, RunId, SessionId, TurnId, WorkspaceId,
 };
 use hive_core::name::RoleName;
 use hive_core::place::System;
@@ -3200,6 +3200,13 @@ impl Known for HookAsked {
             vec![OpenRequest::new(id("Bash"), tree.agent, turn)],
         )
     }
+
+    fn account(&self, _: SessionId) -> Option<AccountRef> {
+        let at = Timestamp::from_unix_millis(1_790_000_000_000).unwrap();
+        Some(AccountRef::Listed {
+            account: AccountId::new(at, [3; RANDOM_BYTES]),
+        })
+    }
 }
 
 /// The context of the tests, in which Hive holds what [`HookAsked`] holds.
@@ -3763,6 +3770,127 @@ fn a_request_that_closes_while_it_is_looked_at_is_not_told() {
         assert_eq!(told_of(&sink).0, 0, "the call was held: {held}");
         assert_eq!(control.look_again(&|_| true), []);
     }
+}
+
+/// A daemon whose log holds the handle `1` in place of the secret `planted`.
+#[derive(Default)]
+struct Masks(HeldLater);
+
+impl Observing for Masks {
+    fn with(&self, observe: &mut dyn FnMut(&Cx<'_>)) {
+        self.0.with(observe);
+    }
+
+    fn read(
+        &self,
+        line: &[u8],
+        observe: &mut dyn FnMut(&Cx<'_>, &[u8]) -> Observed,
+    ) -> Option<Observed> {
+        let masked = self.masked(std::str::from_utf8(line).unwrap());
+        let mut observed = None;
+        self.with(&mut |cx| observed = Some(observe(cx, masked.as_bytes())));
+        observed
+    }
+
+    fn masked(&self, text: &str) -> String {
+        text.replace("planted", "1")
+    }
+
+    fn unheard(&self) -> bool {
+        self.0.unheard()
+    }
+}
+
+/// What a line of the stream says is read as the context gives the line, whether the look finds its call or
+/// it is raised without it, so that no secret of it reaches the sink but in the words, which the person is
+/// shown past a door of their own. An answer names the call as the log does, and lets the call run that the
+/// session asked for.
+#[test]
+fn a_request_is_told_as_the_context_reads_its_line_and_answered_as_the_session_asked() {
+    for held in [true, false] {
+        let scratch = Scratch::new("control-masks");
+        let daemon = Arc::new(Masks::default());
+        daemon.0.holds.store(held, Ordering::SeqCst);
+        let spawn = Recorder::reporting(Some(VERSION));
+        let control = control_seeing(
+            &scratch,
+            Arc::clone(&spawn) as Arc<dyn Spawn>,
+            program(),
+            &[Capability::AnswerPermission],
+            daemon,
+        );
+        let sink = Arc::new(AnswersAtOnce::default());
+        let given = Arc::clone(&sink) as Arc<dyn Sink>;
+        let launched = control.launch(launch_in(&scratch), &token(VERSION), given);
+        let reach = launched.unwrap().reach;
+        let input = json!({ "command": "echo planted" });
+        spawn.write(&can_use("req-1", "Bash", "toolu_planted", &input));
+        if !held {
+            let unheard = control.look_again(&|_| true);
+            assert_eq!(unheard[0].call, "toolu_planted");
+            assert_eq!(control.raise(&unheard[0], last()), Some(Raised::Named));
+        }
+        assert_eq!(told_of(&sink), (1, vec![input.to_string()]), "{held}");
+        for event in sink
+            .kept
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|said| &said.events)
+        {
+            let Data::PermissionRequested(requested) = &event.data else {
+                continue;
+            };
+            assert_eq!(requested.harness_id, Some(id("toolu_1")), "{held}");
+        }
+        control
+            .steer(&reach, yes("toolu_1"), &token(VERSION))
+            .unwrap();
+        let sent = spawn.seen().pop().unwrap();
+        assert!(sent.contains("echo planted"), "{held}: {sent}");
+        let again = control.steer(&reach, yes("toolu_1"), &token(VERSION));
+        assert!(matches!(again, Err(ControlError::Gone)), "{held}");
+    }
+}
+
+/// Every line of the stream is read as the context gives it, and so is the version that the `init` states
+/// beside each line after it: nothing that the sink takes of the `init`, of a denial and of a limit holds
+/// the secret, and each line gives its events.
+#[test]
+fn an_init_a_denial_and_a_limit_are_told_as_the_context_reads_their_lines() {
+    let scratch = Scratch::new("control-masks-every");
+    let daemon = Arc::new(Masks::default());
+    daemon.0.holds.store(true, Ordering::SeqCst);
+    let (_control, spawn, sink) = read_in(&scratch, daemon);
+    let mut starts = init(&scratch.0, "9.9.9-planted");
+    starts["model"] = json!("planted-model");
+    starts["tools"] = json!(["Bash", "mcp__planted__read"]);
+    let denies = json!({
+        "type": "system", "subtype": "permission_denied", "session_id": NEW,
+        "tool_name": "Bash", "tool_use_id": "toolu_planted",
+    });
+    let limits = json!({ "type": "rate_limit_event", "rate_limit_info": {
+        "status": "allowed", "rateLimitType": "planted_window", "utilization": 0.5,
+        "resetsAt": 1_890_000_000,
+    } });
+    for line in [&starts, &denies, &limits] {
+        spawn.write(line);
+    }
+    let kept = sink.kept.lock().unwrap();
+    let kinds: Vec<Vec<String>> = (kept.iter())
+        .map(|said| (said.events.iter().map(|event| event.data.name().to_owned())).collect())
+        .collect();
+    assert_eq!(kinds.len(), 3, "{kinds:?}");
+    for (kinds, kind) in kinds.iter().zip([
+        "session.given",
+        "permission.decided",
+        "account.limit_observed",
+    ]) {
+        assert!(kinds.iter().any(|told| told == kind), "{kind}: {kinds:?}");
+    }
+    let told = format!("{kept:?}");
+    assert!(told.contains("9.9.9-1"), "the version is stated: {told}");
+    assert!(!told.contains("planted"), "{told}");
 }
 
 /// A request of a worker is raised under the worker, in the turn of the session.

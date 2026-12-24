@@ -138,6 +138,26 @@ pub trait Observing: Send + Sync {
     /// Runs `observe` with the context as it stands now.
     fn with(&self, observe: &mut dyn FnMut(&Cx<'_>));
 
+    /// What `observe` says of `line`, one line of a stream as it came, in the context as it stands now, or
+    /// `None` where nobody observes any more. `observe` reads the bytes that it is given, and may be asked
+    /// more than once. A context with a log that holds no secret gives it the line without them, and here it
+    /// is given the line as it came. The control takes the words of a request from the line as it came, which
+    /// that log does not hold. The sink takes what the line says next, on the same thread.
+    fn read(
+        &self,
+        line: &[u8],
+        observe: &mut dyn FnMut(&Cx<'_>, &[u8]) -> Observed,
+    ) -> Option<Observed> {
+        let mut observed = None;
+        self.with(&mut |cx| observed = Some(observe(cx, line)));
+        observed
+    }
+
+    /// The text `text` of a line as the log names it: here as it came.
+    fn masked(&self, text: &str) -> String {
+        text.to_owned()
+    }
+
     /// What is known of the line of the session `session` that begins at byte `at` of its stream
     /// and tells a limit of the account, read at `now`. A session taken up again is read from the
     /// first byte of its stream, and a limit has no id by which the store would know it again, so a
@@ -276,25 +296,29 @@ fn requests(observed: &Observed) -> bool {
 }
 
 impl Early {
-    /// The line, with what is stated beside it.
-    fn input(&self) -> Input<'_> {
-        Input::new(&Source::LaunchStream, &self.line).with_stated(self.stated.as_ref())
-    }
-
-    /// The request without its call, in the turn `turn`, and whether it names its call.
-    fn unheld(&self, call: &str, waiting: &Waiting, turn: TurnId) -> Option<(Observed, bool)> {
-        let mut observed = None;
-        self.observing.with(&mut |cx: &Cx<'_>| {
-            observed = Some(stream::observe_unheld(
+    /// The request without its call, in the turn `turn`, and whether it names its call, also as the log
+    /// holds it.
+    fn unheld(&self, waiting: &Waiting, turn: TurnId) -> Option<(Observed, bool)> {
+        let mut names = true;
+        let mut observed = self.observing.read(&self.line, &mut |cx, line| {
+            let (call, waiting) = match stream::waits(line) {
+                Some(Waits::Asked(call, waiting)) => (call, waiting),
+                // What is left of the line asks nothing: only that the session waits is told.
+                _ => (String::new(), waiting.unnamed()),
+            };
+            let (observed, named) = stream::observe_unheld(
                 &self.declaration,
-                self.input(),
+                Input::new(&Source::LaunchStream, line).with_stated(self.stated.as_ref()),
                 &self.session,
-                (call, waiting),
+                (&call, &waiting),
                 turn,
                 cx,
-            ));
-        });
-        observed
+            );
+            names &= named;
+            observed
+        })?;
+        as_asked(&mut observed, waiting);
+        Some((observed, names))
     }
 
     /// Tells the context that the request `waiting` of the call `call` waits no longer and nobody was told.
@@ -321,24 +345,38 @@ impl Early {
             &self.declaration,
             &self.session,
             &*self.observing,
-            self.input(),
+            (&self.line, self.stated.as_ref()),
         )
         .filter(requests)
     }
 }
 
-/// What a line of the session `session` says in the context as it stands now.
+/// What a line of the session `session`, beside which the version `stated` is stated, says in the context as
+/// it stands now.
 fn observed(
     declaration: &Declaration,
     session: &ExternalId,
     observing: &dyn Observing,
-    input: Input<'_>,
+    (line, stated): (&[u8], Option<&HarnessVersion>),
 ) -> Option<Observed> {
-    let mut observed = None;
-    observing.with(&mut |cx: &Cx<'_>| {
-        observed = Some(stream::observe(declaration, input, session, cx));
-    });
-    observed
+    let mut observed = observing.read(line, &mut |cx, line| {
+        let input = Input::new(&Source::LaunchStream, line).with_stated(stated);
+        stream::observe(declaration, input, session, cx)
+    })?;
+    if !observed.asked.is_empty()
+        && let Some(Waits::Asked(_, waiting)) = stream::waits(line)
+    {
+        as_asked(&mut observed, &waiting);
+    }
+    Some(observed)
+}
+
+/// Gives the request in `observed` the words of `waiting`, which is read from its line as it came: the
+/// person is shown the call that a yes grants, past the door through which the words go to them.
+fn as_asked(observed: &mut Observed, waiting: &Waiting) {
+    for asked in &mut observed.asked {
+        waiting.input.get().clone_into(&mut asked.words);
+    }
 }
 
 /// Takes the line `early` from the request of `call` in `session`. False where it waits no longer, or
@@ -569,7 +607,7 @@ impl ClaudeControl {
                 .and_then(|asked| Some((asked.waiting.clone(), Arc::clone(asked.early.as_ref()?))))
         };
         let (waiting, early) = waiting?;
-        let (observed, names) = early.unheld(&unheard.call, &waiting, turn)?;
+        let (observed, names) = early.unheld(&waiting, turn)?;
         if observed.events.is_empty() {
             return None;
         }
@@ -584,6 +622,25 @@ impl ClaudeControl {
     /// call was asked for again.
     fn told(&self, session: &str, call: &str, early: &Arc<Early>) -> bool {
         told(&self.open, session, call, early)
+    }
+
+    /// The id under which the call waits in the session that the log names `call`: the same, or the one that
+    /// the log holds masked ([`Observing::masked`]).
+    fn came_as(&self, session: &str, call: &str) -> String {
+        let waiting: Vec<String> = {
+            let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+            let calls = open.get(session).into_iter().flat_map(BTreeMap::keys);
+            calls.cloned().collect()
+        };
+        if waiting.iter().any(|came| came == call) {
+            return call.to_owned();
+        }
+        let mut named =
+            (waiting.into_iter()).filter(|came| self.seams.observing.masked(came) == call);
+        match (named.next(), named.next()) {
+            (Some(came), None) => came,
+            _ => call.to_owned(),
+        }
     }
 
     /// The request that waits in the session under the id of its call, of the tool `tool` where one
@@ -683,7 +740,7 @@ impl ClaudeControl {
         by: Option<&str>,
         line: impl FnOnce(&Waiting) -> Result<String, ControlError>,
     ) -> Result<(), ControlError> {
-        let call = call.reported().into_owned();
+        let call = self.came_as(&held.session, &call.reported());
         let waiting = self.take(&held.session, &call, tool)?;
         let sent = line(&waiting).and_then(|line| {
             let spawn = &self.seams.spawn;
@@ -1045,16 +1102,25 @@ impl Lines for Reader {
             // The line that reached the end may have been given to a reader before this one.
             self.caught_up();
         }
+        // The version is stated beside every later line, so it is named as the log names it.
+        let named = stream::init_version(line, &self.session).map(|named| {
+            let named = self.observing.masked(named?.as_str());
+            HarnessVersion::from_reported(&named).ok()
+        });
         let stated = {
             let mut version = self.version.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(named) = stream::init_version(line, &self.session) {
+            if let Some(named) = named {
                 *version = named;
             }
             version.clone()
         };
         let opened = self.wait(line, of_the_past);
-        let input = Input::new(&Source::LaunchStream, line).with_stated(stated.as_ref());
-        let observed = observed(&self.declaration, &self.session, &*self.observing, input);
+        let observed = observed(
+            &self.declaration,
+            &self.session,
+            &*self.observing,
+            (line, stated.as_ref()),
+        );
         if let Some(mut observed) = observed {
             let early = opened.filter(|(.., whole)| of_the_past || !whole || !requests(&observed));
             if let Some((call, request, whole)) = &early {
