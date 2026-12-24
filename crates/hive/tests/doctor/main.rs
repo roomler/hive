@@ -1,7 +1,8 @@
 //! `hive doctor` on installs of the test: a clean one, which is green, the twenty seeded faults
 //! of the ticket ([`faults`]), each with the finding that the doctor must give and with its advice
-//! followed, the first day of a person whose Claude Code comes after Hive ([`first_day`]), and the
-//! rules of the doctor, that it changes nothing and that its JSON is format 1.
+//! followed, the first day of a person whose Claude Code comes after Hive ([`first_day`]), the
+//! hooks of the tools that Hive replaces ([`leftover`]), and the rules of the
+//! doctor, that it changes nothing and that its JSON is format 1.
 //!
 //! An install is made in folders of the test alone ([`seeded::Clean`]): the person's path,
 //! profile, logon entries and configuration of Claude Code are never read for a fact of the test,
@@ -10,6 +11,7 @@
 
 mod faults;
 mod first_day;
+mod leftover;
 mod seeded;
 
 use std::collections::BTreeSet;

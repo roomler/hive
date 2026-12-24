@@ -14,6 +14,7 @@
 //! | [`store`] | `home`, `database`, `bodies` |
 //! | [`daemon`] | `daemon`, `web`, `harness.claude-code.roundtrip` |
 //! | [`harness`] | `harness.claude-code.version`, `harness.claude-code.hooks` |
+//! | [`super::leftover`] | `harness.claude-code.leftover` |
 //! | [`import`] | `import` |
 //! | [`system`] | `clock`, `long_paths`, `proxy`, `trust` |
 //!
@@ -36,6 +37,7 @@ use std::path::{Path, PathBuf};
 
 use hive_core::place::System;
 
+use super::leftover::leftover;
 use super::machine::Machine;
 use super::report::{Check, Id, Report, State};
 use crate::setup::layout::{Layout, NoLayout};
@@ -87,7 +89,7 @@ impl Given<'_> {
 pub type Run = fn(&Given<'_>, &[Check]) -> Check;
 
 /// The table, in order.
-pub const TABLE: [(Id, Run); 16] = [
+pub const TABLE: [(Id, Run); 17] = [
     (Id::Binary, install::binary),
     (Id::Marks, install::marks),
     (Id::Home, store::home),
@@ -99,6 +101,7 @@ pub const TABLE: [(Id, Run); 16] = [
     (Id::Harness, harness::harness),
     (Id::Hooks, harness::hooks),
     (Id::Roundtrip, daemon::roundtrip),
+    (Id::Leftover, |given, _| leftover(Id::Leftover, given)),
     (Id::Import, import::import),
     (Id::Clock, system::clock),
     (Id::LongPaths, system::long_paths),

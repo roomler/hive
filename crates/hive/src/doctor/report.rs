@@ -63,6 +63,9 @@ pub enum Id {
     /// A hook goes from the harness's command to the daemon and back within the harness's bound.
     #[serde(rename = "harness.claude-code.roundtrip")]
     Roundtrip,
+    /// No hook, status line or plugin of a tool that Hive replaces is installed beside Hive's.
+    #[serde(rename = "harness.claude-code.leftover")]
+    Leftover,
     /// Each folder that is listed for the import of transcripts is there, and the importer takes it.
     Import,
     /// The system's clock is not behind the build.
@@ -77,7 +80,7 @@ pub enum Id {
 
 impl Id {
     /// Every check, in the order of the table.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Binary,
         Self::Marks,
         Self::Home,
@@ -89,6 +92,7 @@ impl Id {
         Self::Harness,
         Self::Hooks,
         Self::Roundtrip,
+        Self::Leftover,
         Self::Import,
         Self::Clock,
         Self::LongPaths,
@@ -473,7 +477,7 @@ mod tests {
     fn harness_ids_start_with_harness_dot() {
         for id in Id::ALL {
             let name = id.to_string();
-            let harness = matches!(id, Id::Harness | Id::Hooks | Id::Roundtrip);
+            let harness = matches!(id, Id::Harness | Id::Hooks | Id::Roundtrip | Id::Leftover);
             assert_eq!(
                 name.starts_with("harness.claude-code."),
                 harness,
