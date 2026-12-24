@@ -10,7 +10,8 @@
 //!
 //! 1. the person's definition of the launch and the login of its account, from their seams;
 //! 2. the settings files that the session would read, the profile's and the workspace's two, read
-//!    as bytes, a file that is not there as none and one that does not read as [`Refused::Unread`];
+//!    as bytes, a file that is not there as none, one that does not read as [`Refused::Unread`], and
+//!    one of the workspace that leads to another machine as [`Refused::Away`];
 //! 3. the plan ([`super::plan`]), which refuses what breaks a rule of a launch;
 //! 4. the folder of Anthropic profiles of the session, made for its user alone and holding no
 //!    profile ([`make_anthropic_folder`]), so that no profile of the machine ranks above the login
@@ -109,7 +110,7 @@ use hive_core::time::Timestamp;
 use super::args::Definition;
 use super::env::{Login, anthropic_folder, make_anthropic_folder};
 use super::profile::{LOCAL, PROJECT, SETTINGS, Settings, Where};
-use super::root::{NoRoot, repository_root};
+use super::root::{NoRoot, repository_root, settings_file};
 use super::rules::{self, Hook};
 use super::spawn::{Held, Lines, Spawn};
 use super::stream::{Waiting, Waits, limits};
@@ -707,19 +708,20 @@ impl ClaudeControl {
 /// read leaves the root unknown, as does a `commondir` to which it leads, and is refused with that
 /// reason ([`Refused::UnreadGit`]). Files of git that lead to another machine leave it unknown too
 /// ([`Refused::Elsewhere`]), and so does a workspace whose own path can be read in more than one way
-/// ([`Refused::Unsure`]).
+/// ([`Refused::Unsure`]). A settings file of the checkout that leads elsewhere is refused as such
+/// ([`Refused::Away`]). The file of the profile is the person's own, and is opened as it stands.
 pub fn settings(profile: &Path, workspace: &Path) -> Result<Settings, Refused> {
-    let read = |path: PathBuf, at: Where| match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(Refused::Unread(at)),
+    let profile = match fs::read(profile.join(SETTINGS)) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return Err(Refused::Unread(Where::Profile)),
     };
     Ok(Settings {
-        profile: read(profile.join(SETTINGS), Where::Profile)?,
-        project: read(workspace.join(PROJECT), Where::Project)?,
-        local: read(workspace.join(LOCAL), Where::Local)?,
+        profile,
+        project: settings_file(workspace, PROJECT, Where::Project)?,
+        local: settings_file(workspace, LOCAL, Where::Local)?,
         root_local: match repository_root(workspace) {
-            Ok(Some(root)) if root != workspace => read(root.join(LOCAL), Where::RootLocal)?,
+            Ok(Some(root)) if root != workspace => settings_file(&root, LOCAL, Where::RootLocal)?,
             Ok(_) => None,
             Err(NoRoot::Unread(_)) => return Err(Refused::UnreadGit),
             Err(NoRoot::Elsewhere) => return Err(Refused::Elsewhere),

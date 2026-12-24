@@ -2359,6 +2359,62 @@ fn the_control_reads_the_local_settings_at_the_root_of_the_repository() {
     }
 }
 
+/// The settings of a workspace whose `.claude` is a link to a folder of this node are those that the
+/// folder holds. A file that leads to a device refuses the launch, and so does one that leads to another
+/// machine, which the tests of `launch::root` hold with no disk.
+#[test]
+fn the_settings_behind_a_link_are_read_where_they_lie_on_this_node() {
+    let look = "look at settings in crates/hive-claude/src/launch/control.rs";
+    let scratch = Scratch::new("settings-link");
+    let (kept, workspace) = (scratch.0.join("kept"), scratch.0.join("shop"));
+    for made in [&kept, &workspace] {
+        fs::create_dir_all(made).unwrap();
+    }
+    fs::write(kept.join("settings.json"), b"{}").unwrap();
+    let link = workspace.join(".claude");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&kept, &link).unwrap();
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/D", "/C", "mklink", "/J"])
+            .args([&link, &kept])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "a junction is made: {made:?}");
+    }
+    let nowhere = scratch.0.join("no profile");
+    let read = settings(&nowhere, &workspace).unwrap();
+    assert_eq!(read.project.as_deref(), Some(&b"{}"[..]), "{look}");
+    assert_eq!(read.local, None, "{look}");
+
+    #[cfg(unix)]
+    {
+        let device = match System::here() {
+            System::Linux => "/proc/self/status",
+            _ => "/dev/fd/0",
+        };
+        std::os::unix::fs::symlink(device, kept.join("settings.local.json")).unwrap();
+        let refused = settings(&nowhere, &workspace).unwrap_err();
+        assert_eq!(refused, Refused::Away(Where::Local), "{look}");
+        assert!(refused.to_string().contains(LOCAL), "{refused}");
+
+        // For a workspace below, the same file is the one at the root of the repository.
+        fs::create_dir_all(workspace.join(".git")).unwrap();
+        let below = workspace.join("below");
+        fs::create_dir_all(&below).unwrap();
+        let refused = settings(&nowhere, &below).unwrap_err();
+        assert_eq!(refused, Refused::Away(Where::RootLocal), "{look}");
+
+        // The project's own file is judged alike.
+        fs::remove_file(kept.join("settings.json")).unwrap();
+        std::os::unix::fs::symlink(device, kept.join("settings.json")).unwrap();
+        let refused = settings(&nowhere, &workspace).unwrap_err();
+        assert_eq!(refused, Refused::Away(Where::Project), "{look}");
+        assert!(refused.to_string().contains(PROJECT), "{refused}");
+    }
+}
+
 /// A seam over the fake harness of the test kit, installed in a folder and speaking the dialect of
 /// Claude Code: each process of a session is the kit's program, started with the plan's flags,
 /// environment and folder, and with a home of the kit of its own. Each line that the process

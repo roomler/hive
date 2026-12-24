@@ -1,4 +1,5 @@
-//! The root of the git repository of a workspace, at which Claude Code keeps its local settings.
+//! The root of the git repository of a workspace, at which Claude Code keeps its local settings, and
+//! the settings files of the two.
 //!
 //! The files of git name it: the `.git` file of a worktree names the folder of the worktree inside the
 //! repository, and that folder's `commondir` the common folder of git. Whoever may write to the
@@ -6,7 +7,8 @@
 //! machine than the one on which the file lies that names it (`hive_core::place::reach`), and each link
 //! on the way is read and judged before it is gone through (`hive_core::place::links`). A repository
 //! that lies elsewhere leaves the root unknown: Claude Code would read the settings there, and Hive
-//! does not know them, so the launch is refused ([`NoRoot::Elsewhere`]).
+//! does not know them, so the launch is refused ([`NoRoot::Elsewhere`]). A settings file of the
+//! checkout is judged alike, and one that lies elsewhere refuses the launch too ([`Refused::Away`]).
 
 use std::fs;
 use std::io::{self, Read as _};
@@ -15,8 +17,13 @@ use std::path::{Path, PathBuf};
 use hive_core::place::links::{Stands, Way};
 use hive_core::place::{Folder, Spelling, System};
 
+use super::Refused;
+use super::profile::Where;
+
 /// The most bytes that a file of git may hold, which names one folder.
 const MOST_BYTES: u64 = 4 * Folder::MOST as u64 + 64;
+/// The most bytes that a settings file may hold.
+const MOST_SETTINGS: u64 = 16 * 1024 * 1024;
 
 /// Why the root of the repository of a workspace is not known.
 #[derive(Debug)]
@@ -44,6 +51,14 @@ pub fn repository_root(folder: &Path) -> Result<Option<PathBuf>, NoRoot> {
     root_on(&Disk, folder)
 }
 
+/// The bytes of the settings file `name` in `folder`, which is the workspace or the root of its
+/// repository, or `None` where none is there. One that leads to another machine is not asked for, and
+/// is refused with that reason (the module doc). One that is no regular file, or holds more than
+/// 16 MiB, does not read.
+pub fn settings_file(folder: &Path, name: &str, at: Where) -> Result<Option<Vec<u8>>, Refused> {
+    settings_on(&Disk, folder, name, at)
+}
+
 /// What the search for the root asks of a file system, so that a test holds what it asks.
 trait Files {
     /// The rules of its paths.
@@ -53,8 +68,8 @@ trait Files {
     fn resolved(&self, folder: &Path) -> Option<Spelling>;
     /// What stands at a path ([`Stands`]), asked of the path itself.
     fn stands(&self, path: &str) -> Stands;
-    /// The text of a regular file.
-    fn text(&self, file: &str) -> io::Result<String>;
+    /// The bytes of a regular file, which are `most` at the most: a longer one does not read.
+    fn bytes(&self, file: &str, most: u64) -> io::Result<Vec<u8>>;
 }
 
 /// The file system of this node.
@@ -95,7 +110,7 @@ impl Files for Disk {
     /// since it was asked what it is holds no launch. On macOS and Linux it follows no link at the last
     /// name. On Windows it is the plain open, by which a store such as OneDrive hands over a file that it
     /// keeps elsewhere.
-    fn text(&self, file: &str) -> io::Result<String> {
+    fn bytes(&self, file: &str, most: u64) -> io::Result<Vec<u8>> {
         let mut options = fs::OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -107,12 +122,41 @@ impl Files for Disk {
         if !opened.metadata()?.is_file() {
             return Err(io::Error::other("no regular file"));
         }
-        let mut text = String::new();
-        opened.take(MOST_BYTES + 1).read_to_string(&mut text)?;
-        if text.len() as u64 > MOST_BYTES {
+        let mut bytes = Vec::new();
+        opened.take(most + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > most {
             return Err(io::Error::other("the file is too long"));
         }
-        Ok(text)
+        Ok(bytes)
+    }
+}
+
+/// The text of a file of git.
+fn text(files: &dyn Files, file: &Spelling) -> io::Result<String> {
+    let bytes = files.bytes(file.text(), MOST_BYTES)?;
+    String::from_utf8(bytes).map_err(io::Error::other)
+}
+
+/// The bytes of the settings file `name` in `folder` on `files` ([`settings_file`]).
+fn settings_on(
+    files: &dyn Files,
+    folder: &Path,
+    name: &str,
+    at: Where,
+) -> Result<Option<Vec<u8>>, Refused> {
+    let top = place(files, folder).ok_or(Refused::Unread(at))?;
+    if is_unsure(&top) {
+        return Err(Refused::Unsure);
+    }
+    let file = top.from_here(name).ok_or(Refused::Unread(at))?;
+    match way(files, &file, &top) {
+        Way::Nothing => Ok(None),
+        Way::To(file, Stands::File) => files
+            .bytes(file.text(), MOST_SETTINGS)
+            .map(Some)
+            .map_err(|_| Refused::Unread(at)),
+        Way::To(..) => Err(Refused::Unread(at)),
+        Way::Elsewhere => Err(Refused::Away(at)),
     }
 }
 
@@ -138,7 +182,7 @@ fn root_on(files: &dyn Files, folder: &Path) -> Result<Option<PathBuf>, NoRoot> 
             Way::To(..) => return Err(NoRoot::Unread(io::Error::other("no regular file"))),
             Way::Elsewhere => return Err(NoRoot::Elsewhere),
         };
-        let named = files.text(git.text()).map_err(NoRoot::Unread)?;
+        let named = text(files, &git).map_err(NoRoot::Unread)?;
         let main = main_checkout(files, &at, &named)?;
         return Ok(Some(main.unwrap_or_else(|| root.to_path_buf())));
     }
@@ -187,8 +231,8 @@ fn main_checkout(
         Way::Nothing => return Ok(None),
         Way::Elsewhere => return Err(NoRoot::Elsewhere),
     };
-    let text = files.text(file.text()).map_err(NoRoot::Unread)?;
-    let common = own.from_here(text.trim()).ok_or(NoRoot::Elsewhere)?;
+    let common = text(files, &file).map_err(NoRoot::Unread)?;
+    let common = own.from_here(common.trim()).ok_or(NoRoot::Elsewhere)?;
     match way(files, &common, &own) {
         Way::To(common, _) => {
             let above = common.ancestors().into_iter().nth(1);
@@ -209,6 +253,7 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
 
+    use super::super::profile::PROJECT;
     use super::*;
 
     /// Where the search is made.
@@ -272,9 +317,12 @@ mod tests {
             }
         }
 
-        fn text(&self, file: &str) -> io::Result<String> {
+        fn bytes(&self, file: &str, most: u64) -> io::Result<Vec<u8>> {
             match self.at(file) {
-                Some(Put::File(text)) => Ok(text.to_owned()),
+                Some(Put::File(text)) if text.len() as u64 > most => {
+                    Err(io::Error::other("the file is too long"))
+                }
+                Some(Put::File(text)) => Ok(text.as_bytes().to_vec()),
                 Some(Put::Unread) => Err(io::Error::other("it does not read")),
                 other => panic!("{file} is read, where {other:?} stands: {SEARCH}"),
             }
@@ -493,18 +541,142 @@ mod tests {
         }
     }
 
-    /// A file is read whole or not at all.
+    /// A settings file of a checkout is read where it lies on this node, or on the share of the checkout,
+    /// through the links on its way, and refuses the launch where it leads elsewhere.
     #[test]
-    fn a_file_of_git_past_its_bound_does_not_read() {
+    fn a_settings_file_that_leads_to_another_machine_is_not_asked_for() {
+        const SETTINGS: &str = "settings_on in crates/hive-claude/src/launch/root.rs";
+        let at = Where::Project;
+        let read = |text: &str| Ok(Some(text.as_bytes().to_vec()));
+        let (away, unread) = (|| Err(Refused::Away(at)), || Err(Refused::Unread(at)));
+        // The checkout, and the links in it by what they lead to: a file here, the folder of that file,
+        // the same two on another machine, and a device.
+        let windows = [
+            r"D:\kept\settings.json",
+            r"D:\kept",
+            r"\\cedar\work\settings.json",
+            r"\\cedar\work",
+            r"\\.\pipe\settings",
+        ];
+        let linux = [
+            "/srv/kept/settings.json",
+            "/srv/kept",
+            "/net/cedar/settings.json",
+            "/net/cedar",
+            "/proc/self",
+        ];
+        // On a share, what lies on that share is here.
+        let shared = [
+            r"\\cedar\work\kept\settings.json",
+            r"\\cedar\work\kept",
+            r"\\birch\work\settings.json",
+            r"\\birch\work",
+            r"\\.\pipe\settings",
+        ];
+        for (system, top, claude, file, to) in [
+            (
+                System::Windows,
+                r"C:\src\shop",
+                r"C:\src\shop\.claude",
+                r"C:\src\shop\.claude\settings.json",
+                windows,
+            ),
+            (
+                System::Linux,
+                "/src/shop",
+                "/src/shop/.claude",
+                "/src/shop/.claude/settings.json",
+                linux,
+            ),
+            (
+                System::Windows,
+                r"\\cedar\work\shop",
+                r"\\cedar\work\shop\.claude",
+                r"\\cedar\work\shop\.claude\settings.json",
+                shared,
+            ),
+        ] {
+            let [here, folder, there, folder_there, device] = to;
+            for (put, said) in [
+                (None, Ok(None)),
+                (Some((claude, Put::Folder)), Ok(None)),
+                (Some((claude, Put::File(""))), Ok(None)),
+                (Some((file, Put::File("own"))), read("own")),
+                (Some((file, Put::Link(here))), read("kept")),
+                (Some((claude, Put::Link(folder))), read("kept")),
+                (Some((file, Put::Link(there))), away()),
+                (Some((claude, Put::Link(folder_there))), away()),
+                (Some((file, Put::Link(device))), away()),
+                (Some((claude, Put::Link(device))), away()),
+                (Some((file, Put::Folder)), unread()),
+                (Some((file, Put::Pipe)), unread()),
+                (Some((file, Put::Unread)), unread()),
+            ] {
+                for resolves in [true, false] {
+                    let kept = [
+                        (top, Put::Folder),
+                        (here, Put::File("kept")),
+                        // Where nothing stands at these, nothing stands below them either.
+                        ("/net", Put::Folder),
+                        ("/proc", Put::Folder),
+                    ];
+                    let files = Noted {
+                        system,
+                        resolves,
+                        put: kept.into_iter().chain(put.clone()).collect(),
+                        asked: RefCell::default(),
+                    };
+                    let bytes = settings_on(&files, Path::new(top), PROJECT, at);
+                    assert_eq!(bytes, said, "{put:?}: {SETTINGS}");
+                    let spelt =
+                        |path: &str| Spelling::of(system, &Folder::new(path).expect("a folder"));
+                    for asked in files.asked.borrow().iter() {
+                        let may = spelt(asked).may_be_asked(&spelt(top));
+                        assert!(may, "{asked} was asked for, {put:?}: {SETTINGS}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The settings of a workspace below a name that Windows reads in two ways, or as a device, are not
+    /// asked for.
+    #[test]
+    fn the_settings_below_a_name_of_two_ways_are_not_asked_for() {
+        let put = |file| (file, Put::File("own"));
+        for (system, top, said) in [
+            (System::Windows, r"C:\src\foo \shop", Err(Refused::Unsure)),
+            (System::Windows, r"C:\src\aux\shop", Err(Refused::Unsure)),
+            (System::Linux, "/src/foo /shop", Ok(Some(b"own".to_vec()))),
+        ] {
+            let files = Noted {
+                system,
+                resolves: true,
+                put: BTreeMap::from([
+                    put(r"C:\src\foo \shop\.claude\settings.json"),
+                    put(r"C:\src\aux\shop\.claude\settings.json"),
+                    put("/src/foo /shop/.claude/settings.json"),
+                ]),
+                asked: RefCell::default(),
+            };
+            let bytes = settings_on(&files, Path::new(top), PROJECT, Where::Project);
+            let look = "settings_on in crates/hive-claude/src/launch/root.rs";
+            assert_eq!(bytes, said, "{top}: {look}");
+            let asked = files.asked.borrow();
+            assert_eq!(asked.is_empty(), said.is_err(), "{asked:?}: {look}");
+        }
+    }
+
+    /// A file is read to its bound and no further.
+    #[test]
+    fn a_file_past_its_bound_does_not_read() {
         let file = std::env::temp_dir().join(format!("hive-launch-bound-{}", std::process::id()));
-        let most = usize::try_from(MOST_BYTES).expect("a count of bytes");
-        let read = [most, most + 1].map(|long| {
-            fs::write(&file, vec![b' '; long]).expect("written");
-            let read = Disk.text(file.to_str().expect("a text"));
-            read.ok().map(|text| text.len())
-        });
+        fs::write(&file, "four").expect("written");
+        let name = file.to_str().expect("a text");
+        let read = [3, 4, 5].map(|most| Disk.bytes(name, most).ok());
         fs::remove_file(&file).expect("the file of the test is taken away");
-        assert_eq!(read, [Some(most), None], "Disk::text: {SEARCH}");
+        let whole = Some(b"four".to_vec());
+        assert_eq!(read, [None, whole.clone(), whole], "Disk::bytes: {SEARCH}");
     }
 
     /// A link is said as itself on a real disk, also one that leads to nothing, and never followed.

@@ -142,6 +142,9 @@ pub enum Refused {
     /// The path of the workspace can be read in more than one way ([`root`]), so the files that the
     /// session would read are not known.
     Unsure,
+    /// This settings file of the checkout leads to another machine, or nobody can tell where it leads
+    /// ([`root`]), so what it sets is not known.
+    Away(Where),
     /// This settings file sets this variable, which overrides what Hive sets in one place.
     Overridden(Where, &'static str),
     /// This settings file of the workspace sets `apiKeyHelper`, whose key ranks above the login of
@@ -203,6 +206,10 @@ impl fmt::Display for Refused {
             ),
             Self::Unsure => f.write_str(
                 "the path of the workspace can be read in more than one way, as with a folder whose name ends in a blank or is that of a device, so the settings that the session would read are not known: launch in a folder with a plain path",
+            ),
+            Self::Away(at) => write!(
+                f,
+                "{at} leads to another machine, or to where nobody can tell, so what it sets is not known: put the file itself there"
             ),
             Self::Overridden(at, name) => write!(
                 f,
