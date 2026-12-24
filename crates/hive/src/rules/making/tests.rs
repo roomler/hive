@@ -306,7 +306,7 @@ fn a_call_with_an_unread_part_is_the_persons_where_no_rule_refused_it() {
 }
 
 #[test]
-fn the_rule_of_the_router_stands_after_the_guard_where_its_level_changes_something() {
+fn the_rules_of_the_router_stand_after_the_guard_where_its_level_changes_something() {
     for (router, stands) in [
         (None, false),
         (Some(Level::Shadow), false),
@@ -324,7 +324,9 @@ fn the_rule_of_the_router_stands_after_the_guard_where_its_level_changes_somethi
             .unwrap_or_else(|error| panic!("the list is made: {error}"));
         let mut wanted = vec![(guard::NAME.to_owned(), Origin::BuiltIn)];
         if stands {
-            wanted.push((crate::enforce::NAME.to_owned(), Origin::BuiltIn));
+            for name in [crate::enforce::NAME, crate::enforce::NOTE] {
+                wanted.push((name.to_owned(), Origin::BuiltIn));
+            }
             // It judges a call, so the rule that ends the list stands too.
             wanted.push((unread::NAME.to_owned(), Origin::BuiltIn));
         }
@@ -385,6 +387,37 @@ fn the_rule_of_the_router_asks_at_the_level_of_the_file() {
         assert_eq!(list.answer(&ask).go, Go::On);
     }
     assert_eq!(levels.asked(), [Level::Advise, Level::Enforce]);
+}
+
+/// What the router could not ask about a worker stands beside the call that it rewrote.
+#[test]
+fn the_list_says_what_the_router_could_not_ask_beside_the_call_that_it_rewrote() {
+    struct Rewrites;
+    impl Spawns for Rewrites {
+        fn becomes(&self, _: &Spawn) -> Option<Becomes> {
+            Some(Becomes::Dial {
+                model: "haiku".to_owned(),
+                effort: None,
+            })
+        }
+        fn unasked(&self, spawn: &Spawn) -> Option<String> {
+            let is_rewritten = spawn.model.as_deref() == Some("haiku");
+            is_rewritten.then(|| "A run is not known.".to_owned())
+        }
+    }
+    let handles = Handles {
+        spawns: Arc::new(Rewrites),
+        ..handles()
+    };
+    let mut definitions = Definitions::default();
+    definitions.settings.router = Some(Level::Enforce);
+    let list = make(SanitizerRules::of_this_build(), &definitions, &handles)
+        .unwrap_or_else(|error| panic!("the list is made: {error}"));
+    let mut ask = spawns_a_worker();
+    ask.can = Can::new(true, true, true, true);
+    let answer = list.answer(&ask);
+    assert!(answer.rewritten.is_some(), "{answer:?}");
+    assert_eq!(answer.context, ["A run is not known."]);
 }
 
 #[test]
