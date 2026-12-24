@@ -4123,6 +4123,9 @@ where
                     // First what the hook says of its harness, so that the file is written once.
                     watch.acts_unnamed(&unnamed, fired);
                     watch.ends_unnamed(&over, fired);
+                    if !(started.is_empty() || unnamed.is_empty()) {
+                        watch.none_named(fired);
+                    }
                     watch.started(&started, process, fired);
                 }
                 if let Some(id) = process {

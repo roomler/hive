@@ -105,6 +105,7 @@ fn write_kept(home: &Home, held: &[(SessionId, u32, u64)]) {
         named: Vec::new(),
         unnamed: BTreeMap::new(),
         reported: BTreeMap::new(),
+        nameless: Nameless::default(),
     };
     write(&file(home), &kept).expect("the file is written");
 }
@@ -602,6 +603,7 @@ fn a_time_of_the_file_after_the_start_holds_no_hook_back() {
         named: Vec::new(),
         unnamed: BTreeMap::new(),
         reported: BTreeMap::new(),
+        nameless: Nameless::default(),
     };
     write(&file(&home), &kept).expect("the file is written");
     let mut watched = start(&home, &told);
@@ -765,6 +767,37 @@ fn a_file_that_does_not_say_who_named_a_process_keeps_the_rest() {
     then.watch(&[session], 41, minute(1));
     assert!(!then.knows(session), "the start stands");
     assert_eq!(then.harnesses(), [(session, under(41, 7))]);
+}
+
+/// How often a hook said that its harness names no process outlives a restart of the daemon and one of the system,
+/// also where the file reads only after the first of the new ones. A home without the file says none.
+#[test]
+fn how_often_no_process_was_named_is_kept_over_a_restart_of_the_system() {
+    let (home, told) = (home(), Arc::new(Told::default()));
+    let counted = |hooks: u64, at: i64| Nameless {
+        hooks,
+        last: Some(minute(at)),
+    };
+    assert_eq!(nameless(home.folder()), Nameless::default());
+    let again = Start {
+        session: draw_session(1),
+        resumed: true,
+    };
+    let mut watched = start(&home, &told);
+    for at in [1, 2, 2] {
+        watched.none_named(minute(at));
+        watched.started(&[again], None, minute(at));
+    }
+    assert_eq!(nameless(home.folder()), counted(2, 2));
+    let closed = shut(&file(&home));
+    let clock = SimulatedClock::new(minute(3));
+    let boot = Some(Uuid::from_u128(0x0c));
+    let (mut then, _lines) = start_on(&home, Arc::clone(&told) as _, boot, &clock);
+    then.none_named(minute(4));
+    drop(closed);
+    then.look(|_| false);
+    then.keep();
+    assert_eq!(nameless(home.folder()), counted(3, 4));
 }
 
 /// After a restart the record of a harness names the process first. A harness that nobody names acts then: it is
@@ -1579,6 +1612,7 @@ fn a_file_that_names_another_process_for_a_session_is_its_only_word() {
         named: Vec::new(),
         unnamed: BTreeMap::new(),
         reported: BTreeMap::new(),
+        nameless: Nameless::default(),
     };
     write(&file(&home), &forged).expect("the file is written");
     let (said, _lines) = Diagnostics::new();
