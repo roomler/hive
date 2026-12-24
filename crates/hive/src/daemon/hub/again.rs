@@ -11,7 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 
 use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
-use hive_core::id::{NodeId, ProjectId, RANDOM_BYTES, RunId};
+use hive_core::event::{Event, EventId, Keying, ReadEvent, ReportKey};
+use hive_core::id::{
+    AgentId, ExternalId, NodeId, ProjectId, RANDOM_BYTES, RunId, SessionId, TurnId,
+};
 use hive_core::name::RunName;
 use hive_core::time::Timestamp;
 use hive_store::contract::{
@@ -25,8 +28,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
-    Activity, Cost, Decisions, Inbox, Limits, Outstanding, Recorded, ShadowLedger, Time, Tree,
-    Unended, Zone, follow_four, followed, no_prices, settled,
+    Activity, Cost, Decisions, Inbox, Limits, Outstanding, Recorded, ShadowLedger, Tasks, Time,
+    Tree, Unended, Zone, follow_four, followed, no_prices, settled,
 };
 
 /// Where an event that comes again is taken.
@@ -197,9 +200,9 @@ fn projections() -> Followers {
     followed("UTC", None)
 }
 
-/// Those of them that take an event that comes again in place or by its group. The ledger of
-/// shadow mode, the inbox and the tasks come to them by changes of their own, and are left out
-/// until then; the timers and the runs analysed read kinds that come once.
+/// Those of them that take an event that comes again in place or by its group in every form of the
+/// tests here. The ledger of shadow mode and the inbox leave a few forms that no adapter writes to
+/// a pass over the log, and the timers and the runs analysed read kinds that come once.
 fn frugal() -> Followers {
     let mut followers = Followers::new();
     (followers.add_parted(Tree::default()))
@@ -208,6 +211,7 @@ fn frugal() -> Followers {
         .and_then(|()| followers.add_parted(Cost::new(no_prices(), Zone::utc())))
         .and_then(|()| followers.add_parted(Time::default()))
         .and_then(|()| followers.add_parted(Limits::default()))
+        .and_then(|()| followers.add(Tasks::default()))
         .and_then(|()| followers.add(Recorded::default()))
         .and_then(|()| followers.add_parted(Outstanding::default()))
         .and_then(|()| followers.add_parted(Unended::default()))
@@ -405,8 +409,9 @@ fn world() -> Vec<Value> {
 }
 
 /// The start of an agent comes again as an event of another kind, and then as the start that it was,
-/// while the sessions of the agent stand without an end: each leaves what nothing sees with the
-/// start and comes in again with it, though no text of the start names a session.
+/// and in another log as a start that this build does not read, twice, and as one that it reads,
+/// twice too, while the sessions of the agent stand without an end: each leaves what nothing sees
+/// with the start and comes in again with it, though no text of the start names a session.
 #[test]
 fn the_sessions_of_an_agent_go_and_come_with_its_start() {
     let mut events = world();
@@ -417,23 +422,35 @@ fn the_sessions_of_an_agent_go_and_come_with_its_start() {
     };
     let other = of("tool.called")[0];
     for (number, start) in of("agent.started").into_iter().enumerate() {
-        let mut store = store();
-        let reader = store.reader();
-        let mut near = frugal();
-        let texts = events.iter().map(Value::to_string).collect();
-        store.append(texts).expect("the store in memory appends");
-        near.catch_up(&reader).expect("the store in memory reads");
-        settled(&near);
-        let mut lost = with(start, other, &SAID);
-        lost["at"] = moved(&start["at"], -1);
-        let mut back = start.clone();
-        back["at"] = moved(&start["at"], -2);
-        for (text, what) in [(lost, "as another kind"), (back, "as a start again")] {
-            (store.append(vec![text.to_string()])).expect("the store in memory appends");
+        let mut unread = start.clone();
+        unread["data"]["later"] = json!(1);
+        let as_another = [
+            (with(start, other, &SAID), "as another kind"),
+            (start.clone(), "as a start again"),
+        ];
+        let as_unread = [
+            (unread.clone(), "as a start that is not read"),
+            (unread, "as a start that is not read once more"),
+            (start.clone(), "as a start that is read"),
+            (start.clone(), "as a start that is read once more"),
+        ];
+        for forms in [&as_another[..], &as_unread] {
+            let mut store = store();
+            let reader = store.reader();
+            let mut near = frugal();
+            let texts = events.iter().map(Value::to_string).collect();
+            store.append(texts).expect("the store in memory appends");
             near.catch_up(&reader).expect("the store in memory reads");
             settled(&near);
-            let when = || format!("the start of the agent {number} comes {what}");
-            as_rebuilt(&near, frugal, &reader, &when);
+            for (step, (text, what)) in (1..).zip(forms) {
+                let mut text = text.clone();
+                text["at"] = moved(&start["at"], -step);
+                (store.append(vec![text.to_string()])).expect("the store in memory appends");
+                near.catch_up(&reader).expect("the store in memory reads");
+                settled(&near);
+                let when = || format!("the start of the agent {number} comes {what}");
+                as_rebuilt(&near, frugal, &reader, &when);
+            }
         }
     }
 }
@@ -462,8 +479,9 @@ fn starts(event: &Value) -> bool {
 
 /// A drawn text of the small world: the event whose id it has, the event that says what it says and
 /// the one that says where, each itself where `None`, its second, whether Hive is its source, and
-/// whether it is in a version that this build does not read.
-type Drawn = (usize, Option<usize>, Option<usize>, i64, bool, bool);
+/// whether this build reads it not, by its version, which no text of an earlier one takes the
+/// place of, or by its data.
+type Drawn = (usize, Option<usize>, Option<usize>, i64, bool, Option<bool>);
 
 /// The drawn texts, of a few ids each time so that most come again and again.
 fn drawn() -> impl Strategy<Value = Vec<Drawn>> {
@@ -475,7 +493,7 @@ fn drawn() -> impl Strategy<Value = Vec<Drawn>> {
             proptest::option::weighted(0.2, other.clone()),
             0..60_i64,
             any::<bool>(),
-            proptest::bool::weighted(0.02),
+            proptest::option::weighted(0.08, proptest::bool::weighted(0.25)),
         );
         proptest::collection::vec(text, 1..50)
     })
@@ -531,8 +549,10 @@ proptest! {
                 let step = i64::try_from(step).expect("few texts");
                 text["at"] = moved(&first, (100 + second - 2 * step) * 1_000);
                 text["source"] = json!(if *hive { "hive" } else { "hook" });
-                if *unread {
-                    text["version"] = json!(1_000);
+                match unread {
+                    Some(true) => text["version"] = json!(1_000),
+                    Some(false) => text["data"]["later"] = json!(1),
+                    None => {}
                 }
                 text.to_string()
             })
@@ -558,4 +578,156 @@ proptest! {
             prop_assert!(four == anew, "{}: the view of the writer differs", when());
         }
     }
+}
+
+/// The event of a text that this build reads.
+fn event_of(text: &Value) -> Event {
+    let raw = serde_json::value::RawValue::from_string(text.to_string()).expect("JSON");
+    match ReadEvent::from_text(raw).expect("an event") {
+        ReadEvent::Read(event) => *event,
+        ReadEvent::Unread(_) => panic!("this build reads {text}"),
+    }
+}
+
+/// One event of every kind whose id is made from what a harness reports, in the session that an
+/// event starts, which is the first of them, and the others as the transcript gives them, all in
+/// one second. A kind that is new comes in by itself, by its [`Keying`].
+fn given(start: &Value) -> Vec<Value> {
+    let of = |part: &str| {
+        start[part]
+            .as_str()
+            .expect("the start of a session names it")
+    };
+    let session: SessionId = of("session").parse().expect("a session");
+    let examples = hive_core::strategy::examples();
+    let of_keying = |keying: Keying| {
+        let of_it = move |event: &&Event| event.data.keying() == keying;
+        examples.iter().filter(of_it)
+    };
+    let started: EventId = of("id").parse().expect("an id");
+    let mut made = BTreeMap::from([("session.started".to_owned(), started)]);
+    let mut texts = vec![start.clone()];
+    let kinds = of_keying(Keying::Occurrence).chain(of_keying(Keying::Report));
+    for example in kinds.filter(|event| event.data.name() != "session.started") {
+        let kind = example.data.name();
+        let (family, _) = kind.split_once('.').expect("a name of two words");
+        let mut text = serde_json::to_value(example).expect("an event is written as JSON");
+        text["at"] = moved(&start["at"], 20 * i64::try_from(texts.len()).expect("few"));
+        text["source"] = json!("transcript_import");
+        let (mut agent, mut in_session) = (start["agent"].clone(), start["session"].clone());
+        let data = &mut text["data"];
+        if example.data.keying() == Keying::Report {
+            let about = format!("{family}.{}", data["on"]["kind"].as_str().expect("a kind"));
+            data["about"] = json!(made[&about].to_string());
+        } else if family == "agent" {
+            let id = ExternalId::from_reported("a-worker").expect("an id");
+            data["worker"] = json!({"session": session, "harness_id": id});
+            if kind == "agent.started" {
+                (data["parent"], data["hosting"]) = (agent, json!("in_session"));
+                (data["step"], data["template"]) = (Value::Null, Value::Null);
+            } else {
+                data["outcome"] = json!("done");
+            }
+            (agent, in_session) = (json!(AgentId::worker(session, &id)), Value::Null);
+            text["actor"] = Value::Null;
+        } else {
+            data["harness_id"] = json!(format!("again-{kind}"));
+        }
+        if !text["turn"].is_null() {
+            let id = ExternalId::from_reported("a-turn").expect("an id");
+            text["turn"] = json!(TurnId::derived(session, &id));
+        }
+        if in_session.is_null() {
+            text["turn"] = Value::Null;
+        }
+        (text["run"], text["agent"], text["session"]) = (start["run"].clone(), agent, in_session);
+        let mut fields = event_of(&text).into_fields();
+        fields.id = match (fields.key(), fields.data.about()) {
+            (Some(key), _) => EventId::derived(&key),
+            (None, Some(about)) => EventId::reported(&ReportKey {
+                about,
+                kind: serde_json::from_value(json!(kind)).expect("the name of a kind"),
+                source: fields.source.clone(),
+            }),
+            (None, None) => unreachable!("{kind} is of an occurrence or a report"),
+        };
+        made.insert(kind.to_owned(), fields.id);
+        let event = Event::new(fields).unwrap_or_else(|why| panic!("{kind}: {why}"));
+        texts.push(serde_json::to_value(&event).expect("an event is written as JSON"));
+    }
+    texts
+}
+
+/// Every event that a second source gives reads that event and nothing else, of whatever kind it
+/// is, in the projections of the hub as in those of the view of the writer: so what the hub does
+/// for it, while others wait for its projections, does not grow with the length of the run.
+#[test]
+fn an_event_that_a_second_source_gives_reads_nothing_but_itself() {
+    let log = GoldenLog::read(&hive_testkit::golden::logs().join("permission")).expect("a log");
+    let mut store = store();
+    let reader = store.reader();
+    let texts: Vec<Value> = log.texts.iter().map(|text| value(text)).collect();
+    let start = texts.iter().find(|text| text["kind"] == "session.started");
+    let given = given(start.expect("a session starts"));
+    let more = given.iter().skip(1).map(Value::to_string);
+    store
+        .append(log.texts.iter().cloned().chain(more).collect())
+        .expect("the store in memory appends");
+    let counted = Counted {
+        reader: &reader,
+        read: Cell::default(),
+    };
+    let mut kept = projections();
+    (kept.catch_up(&counted)).expect("the store in memory reads");
+    settled(&kept);
+    let mut four = Four::default();
+    four.follow(&counted);
+    let one = Read {
+        passes: 0,
+        of_a_group: 0,
+        pages: 1,
+        events: 1,
+    };
+    let mut wrong = Vec::new();
+    for text in &given {
+        let (mut again, mut forms) = (text.clone(), Vec::new());
+        if text["data"]["about"].is_null() && text["source"] != "hook" {
+            again["source"] = json!("hook");
+            again["at"] = moved(&text["at"], 7);
+            forms.push(again.clone());
+        }
+        for earlier in [5, 9] {
+            again["at"] = moved(&text["at"], -earlier);
+            forms.push(again.clone());
+        }
+        for again in forms {
+            store
+                .append(vec![again.to_string()])
+                .expect("the store in memory appends");
+            counted.read.take();
+            kept.catch_up(&counted).expect("the store in memory reads");
+            let of_the_hub = counted.read.take();
+            settled(&kept);
+            four.follow(&counted);
+            let of_the_view = counted.read.take();
+            for (whose, read) in [
+                ("the hub", of_the_hub),
+                ("the view of the writer", of_the_view),
+            ] {
+                if read != one {
+                    wrong.push(format!(
+                        "{} from {} in {whose}: {read:?}",
+                        text["kind"], again["source"]
+                    ));
+                }
+            }
+        }
+        let when = || format!("{} that a second source gives", text["kind"]);
+        assert!(four.is_that_of(&kept), "{}", when());
+        as_rebuilt(&kept, projections, &reader, &when);
+    }
+    assert!(
+        wrong.is_empty(),
+        "more than the event is read: look at {AGAIN}: {wrong:#?}"
+    );
 }

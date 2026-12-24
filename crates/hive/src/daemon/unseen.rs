@@ -63,8 +63,8 @@ use core::num::NonZeroU64;
 use core::ops::Bound;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use hive_core::event::ReadEvent;
-use hive_core::id::SessionId;
+use hive_core::event::{Kind as _, ReadEvent, agent};
+use hive_core::id::{AgentId, SessionId};
 use hive_core::time::Timestamp;
 use hive_store::contract::{Projection, Reads, Stored};
 use hive_store::log::fold::{Before, Group, Key, Parted};
@@ -101,9 +101,11 @@ const MINUTE_MS: i64 = 60 * 1000;
 /// to that change, whatever change the earlier text had. Where the texts name other sessions, or
 /// this build does not read the new one, the earlier session may now stand at an earlier change,
 /// which the projection does not keep: it takes the group of the event again from the log
-/// ([`Parted::step_back`]). So it does where the event names no session: the start of an agent may
-/// be lost or come back with it, and with that each session of the agent leaves or comes in, of
-/// which the event names none to ask the tree of.
+/// ([`Parted::step_back`]). So it does where an event that names no session comes again as another
+/// kind, or as the start of an agent that this build reads only now, or no more: the start of an
+/// agent is lost or comes back with it, and with that each session of the agent leaves or comes
+/// in, of which the event names none to ask the tree of. A start that stays one, as the hook and
+/// the transcript both give the start of a worker, changes nothing here.
 ///
 /// No projection reads another, so the hub hands the tree to the settle, which changes what the
 /// projection holds behind a cell: the hub reads its projections by reference, under its lock.
@@ -111,6 +113,14 @@ const MINUTE_MS: i64 = 60 * 1000;
 pub struct Unended {
     /// What it holds, which the settle changes.
     index: RefCell<Index>,
+    /// The starts of each agent that this build does not read. Where one comes again and is read,
+    /// the sessions of its agent come in (the doc of the type).
+    unread: BTreeMap<AgentId, BTreeSet<Uuid>>,
+}
+
+/// Whether an event is the start of an agent, by the kind that its text states.
+fn starts_agent(event: &Stored) -> bool {
+    (event.stated.kind.as_ref()).is_some_and(|kind| kind.as_str() == agent::Started::NAME)
 }
 
 /// What [`Unended`] holds.
@@ -125,6 +135,12 @@ struct Index {
 }
 
 impl Unended {
+    /// Whether an event is a start of an agent of which this build did not read the text before.
+    fn unread(&self, event: &Stored) -> bool {
+        let starts = event.stated.agent.and_then(|agent| self.unread.get(&agent));
+        starts.is_some_and(|starts| starts.contains(&event.event.id()))
+    }
+
     /// The change of the last event of a session that has no end.
     pub fn last(&self, session: SessionId) -> Option<NonZeroU64> {
         self.index.borrow().last.get(&session).copied()
@@ -201,6 +217,10 @@ impl Projection for Unended {
 
     fn apply(&mut self, stored: &Stored) {
         let ReadEvent::Read(event) = &stored.event else {
+            if let Some(agent) = stored.stated.agent.filter(|_| starts_agent(stored)) {
+                let starts = self.unread.entry(agent).or_default();
+                starts.insert(stored.event.id());
+            }
             return;
         };
         if let Some(session) = event.session {
@@ -215,6 +235,7 @@ impl Projection for Unended {
 
 impl Parted for Unended {
     fn forget(&mut self, group: &Group) {
+        (group.agents.iter()).for_each(|agent| drop(self.unread.remove(agent)));
         let index = self.index.get_mut();
         for session in &group.sessions {
             index.end(*session);
@@ -227,10 +248,18 @@ impl Parted for Unended {
         false
     }
 
-    /// In place, where every text of the id names one session and this build reads the new one.
+    /// In place, where every text of the id names one session and this build reads the new one, and
+    /// where none of them names a session and they are of one kind: it keeps nothing of such an
+    /// event, and the start of an agent, of which this build read the text before too, neither
+    /// comes nor goes.
     fn takes_again(&mut self, event: &Stored, before: &Before) -> bool {
-        let of_session = matches!(&event.event, ReadEvent::Read(event) if event.session.is_some());
-        let taken = of_session && before.same_tree();
+        let read = matches!(event.event, ReadEvent::Read(_));
+        let taken = if event.stated.session.is_some() {
+            read
+        } else {
+            before.same_kind() && (!starts_agent(event) || (read && !self.unread(event)))
+        };
+        let taken = taken && before.same_tree();
         if taken {
             self.apply(event);
         }
