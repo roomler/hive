@@ -281,7 +281,7 @@ fn a_key_that_came_too_soon_leaves_the_question_as_one_that_came_later_does() {
         let mut confirm = Confirm::of(action, held(&steered(), 1));
         assert!(!confirm.passed(Key::Enter));
         assert!(matches!(confirm.on_key(Key::Enter), PanelStep::Ask(_)));
-        for key in [Key::Char('n'), Key::Char('s'), Key::Down] {
+        for key in [Key::Char('n'), Key::Char('s'), Key::Down, Key::Other] {
             let mut confirm = Confirm::of(action, held(&steered(), 1));
             assert!(confirm.passed(key), "{key:?} changes what it asks");
             assert!(!confirm.passed(key), "once");
@@ -326,11 +326,15 @@ fn a_quick_other_key_before_enter_stops_and_pauses_nothing() {
         let asks = (Key::Char(asks), 0);
         let (calls, _) = handed(&[asks, (Key::Enter, SETTLE_MS)]);
         assert!(calls[0].target.ends_with(path), "{calls:?}");
-        for quick in [1, SETTLE_MS - 1] {
-            let (calls, last) = handed(&[asks, (Key::Char('n'), quick)]);
+        for other in [
+            (Key::Char('n'), 1),
+            (Key::Char('n'), SETTLE_MS - 1),
+            (Key::Other, 1),
+        ] {
+            let (calls, last) = handed(&[asks, other]);
             assert!(calls.is_empty() && last.contains(LEFT), "{last}");
             for more in [vec![], vec![(Key::Enter, 1)], vec![(Key::Char('n'), 1)]] {
-                let mut keys = vec![asks, (Key::Char('n'), quick)];
+                let mut keys = vec![asks, other];
                 keys.extend(more);
                 keys.extend([(Key::Enter, SETTLE_MS), (Key::Enter, SETTLE_MS)]);
                 let (calls, last) = handed(&keys);
@@ -411,7 +415,7 @@ fn matches(pattern: &str, path: &str) -> bool {
 const SNAPSHOTS: &str = "src/actions/snapshots";
 
 /// Holds `drawn` against the snapshot `name`, or writes it where `HIVE_SNAPSHOT=write`.
-fn snapshot(name: &str, drawn: &str) {
+pub(super) fn snapshot(name: &str, drawn: &str) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join(SNAPSHOTS)
         .join(name);

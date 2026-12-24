@@ -1,5 +1,5 @@
 //! Steering from the terminal UI (B38, `docs/concepts/cockpit.md`, Panels): stop and pause the
-//! session of the marked row.
+//! session of the marked row, and answer its item of the inbox or put it aside ([`inbox`]).
 //!
 //! Every action is a command of the API, as on the command line (`hive steer`) and in the
 //! browser, and the cockpit sends it through the client of the binary ([`crate::extend`]): this
@@ -20,6 +20,8 @@
 //! ([`Page::session_of`]). Where no row is marked, or the marked row has no live session, a key
 //! says so and does nothing.
 
+pub mod inbox;
+
 use hive_core::id::NodeId;
 
 use crate::draw::layout::{cut_path, wrap};
@@ -34,6 +36,14 @@ pub struct Steer;
 /// The keys of [`Steer`], for the key line.
 pub const BINDINGS: &[Binding] = &[
     Binding {
+        keys: "a",
+        does: "answer",
+    },
+    Binding {
+        keys: "d",
+        does: "put aside",
+    },
+    Binding {
         keys: "s",
         does: "stop",
     },
@@ -44,7 +54,7 @@ pub const BINDINGS: &[Binding] = &[
 ];
 
 /// What a key says where no row is marked.
-pub const CHOOSE: &str = "Choose a row first: a key acts on the session of the marked row.";
+pub const CHOOSE: &str = "Choose a row first: a key acts on the marked row.";
 
 /// What a key says on a row with no live session.
 pub const NO_SESSION: &str = "The marked row has no live session.";
@@ -130,6 +140,13 @@ impl Extension for Steer {
         let action = match key {
             Key::Char('s') => Action::Stop,
             Key::Char('z') => Action::Pause,
+            Key::Char('a' | 'd') => {
+                return Some(match selected {
+                    Some(selected) if key == Key::Char('a') => inbox::answer(selected, page),
+                    Some(selected) => inbox::aside(selected, page),
+                    None => Reply::Say(CHOOSE.to_owned()),
+                });
+            }
             _ => return None,
         };
         let Some(selected) = selected else {
