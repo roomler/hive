@@ -50,6 +50,7 @@ pub mod out;
 pub mod plan;
 pub mod preflight;
 pub mod project;
+pub mod proposals;
 pub mod rotate;
 pub mod route;
 pub mod router;
