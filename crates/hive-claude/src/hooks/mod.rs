@@ -15,7 +15,7 @@
 //!
 //! | Point | Events | Their ids |
 //! |---|---|---|
-//! | `SessionStart` | `startup` or `clear`: `session.started`, and `session.reported` on it with `derived_from` the empty list and the model where the input names one. `fork`: the same, with `derived_from` none, since the input names no origin. `resume`: `session.resumed`, and before it, where Hive does not hold the start of the session, the start and its report as of `fork`. `compact`, no source, or a word that the reading does not know: nothing where Hive holds the start, and else as `fork` | the start derived from the session's id; the report on the start; the resume made, the first draw of its input |
+//! | `SessionStart` | `startup` or `clear`: `session.started`, and `session.reported` on it with `derived_from` the empty list and the model where the input names one. `fork`: the same, with `derived_from` none, since the input names no origin. `resume`: `session.resumed`, and before it, where Hive does not hold the start of the session, the start and its report as of `fork`. `compact`, no source, or a word that the reading does not know: nothing where Hive holds the start, and else as `fork`. Whatever the source, `session.resumed` too where Hive holds an end of the session from the time of the input or before it | the start derived from the session's id; the report on the start; the resume made, the first draw of its input |
 //! | `SessionEnd` | `session.ended` as `closed`, through `session::Ended::reported` | derived from `prompt_id`; made where the input names none |
 //! | `UserPromptSubmit` | `turn.started`; and `turn.reported` with the person as its actor, where the context names the person and the prompt does not begin with the tag of a task's notice | derived from `prompt_id`; the report on the start |
 //! | `UserPromptExpansion` | `skill.loaded` of `command_name` whole, where `expansion_type` is `slash_command` | made |
@@ -49,7 +49,11 @@
 //! Some inputs give nothing, each by a rule. A start of a session whose start Hive holds
 //! ([`hive_adapter::Known::started`]) gives none again: the harness reports a start again when the
 //! session is resumed or compacted, and the folder (`cwd`) may have moved in between, but a session
-//! starts once, and its folder is that of the first start of it that Hive took. The end of a
+//! starts once, and its folder is that of the first start of it that Hive took. A start of a session
+//! that ended gives its resume, whatever the harness calls it ([`hive_adapter::Known::ended_at`]): a
+//! harness may start a session anew under an id that it used before, and with nothing written the
+//! session would stay ended while a process runs in it. The end counts where it is not later than the
+//! input, so a start from before the end, which the spool brings late, gives nothing. The end of a
 //! session that Hive ended ([`hive_adapter::Known::ended`]) gives nothing: Hive wrote that end, as
 //! what it meant. A stop of a sub-agent of an empty type gives nothing: that is an agent that the
 //! harness runs for itself, or a skill that runs forked, and neither started as a worker.
@@ -708,13 +712,15 @@ impl Place<'_> {
     }
 
     fn session_started(&self, source: Option<&str>, model: Option<&str>, observed: &mut Observed) {
+        // The harness calls the start of a session that ended a start, as of any other, where it takes the
+        // id for a new one: it resumes the session. One from before the end came late and resumes nothing.
+        let ended = self.cx.known.ended_at(self.tree.session);
+        let anew = ended.is_some_and(|end| end <= self.cx.clock.now());
         // A resume is written always, under the first draw of its input, so that a resume taken
         // twice under one stamp writes its first time again and nothing new; the start and its
         // report come before it where Hive does not hold the start.
-        let resumed = match source {
-            Some("resume") => Some(self.made("the resume of a session", observed)),
-            _ => None,
-        };
+        let resumed = (source == Some("resume") || anew)
+            .then(|| self.made("the resume of a session", observed));
         if !self.cx.known.started(self.tree.session) {
             self.started_here(source, model, observed);
         }
