@@ -112,10 +112,8 @@
 //!
 //! What the daemon says of the files names how many changed and how many problems they have, and
 //! never what a file holds, since a file may hold a secret: `hive check` names each problem. A
-//! standing rule of the inbox that is held back until the person confirms it (`inbox.rs`) is no
-//! problem of its file, and does nothing while the person who wrote it may think that it does. So
-//! the daemon names where each stands, at the start and after each scan that changed which they
-//! are.
+//! standing rule of the inbox that waits for the person's confirmation is no problem of its file: the
+//! hub, which knows what was confirmed, names where each stands (`inbox/confirmed.rs`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -131,7 +129,7 @@ use hive_core::place::Folder;
 use hive_core::place::{Spelling, System, links};
 use hive_core::placement::DialSetting;
 use hive_registry::file::{Files, Root, Standing, repository_of};
-use hive_registry::kinds::{self, accounts, inbox, prices, project, role, router};
+use hive_registry::kinds::{self, accounts, prices, project, role, router};
 use hive_registry::registry::{Origin, Registry, Snapshot};
 use hive_registry::version::SCAN_EVERY_MS;
 use hive_router::rules::files;
@@ -144,7 +142,8 @@ use hive_store::ingest::attribute::Declarations;
 use hive_store::ingest::places::{Resolution, Resolve};
 
 use super::hub::{Checkouts, first_world, unfiled};
-use super::inbox::{InForce, answers};
+use super::inbox::confirmed::Declares;
+use super::inbox::place;
 use super::router::Policies;
 use crate::rules::file::{self as rules_file, Unread};
 use crate::rules::making::Definitions as RuleDefinitions;
@@ -163,8 +162,8 @@ pub struct Defined {
     pub policies: Arc<dyn Policies>,
     /// The definitions of the list of rules, or why the file of rules gives none.
     pub rules: Result<RuleDefinitions, Unread>,
-    /// The standing rules of the inbox in force (`inbox.rs`, The standing rules).
-    pub standing: Arc<InForce>,
+    /// What the files declare of the standing rules of the inbox (`inbox/confirmed.rs`).
+    pub standing: Arc<Declares>,
 }
 
 impl Defined {
@@ -186,7 +185,7 @@ impl Defined {
                 .into_iter()
                 .filter(|project| project.id != ids.unfiled),
         );
-        let standing = InForce::unconfirmed(inbox::declared(snapshot), &projects);
+        let standing = Declares::of(snapshot, ids.unfiled, places);
         let list = prices::of(snapshot);
         let windows = list
             .as_ref()
@@ -611,8 +610,8 @@ pub struct Watching {
     added: Arc<AtomicU64>,
     /// How many of them the last scan gave the hub.
     given: u64,
-    /// What the daemon said last of the standing rules that are held back ([`held_line`]).
-    held: Option<String>,
+    /// What the files declare of the standing rules, as the hub was given it last.
+    standing: Mutex<Arc<Declares>>,
 }
 
 impl Watching {
@@ -629,7 +628,6 @@ impl Watching {
     ) -> Self {
         let mut registry = Registry::new(kinds::every(), home);
         registry.load(files.as_ref(), clock.now());
-        let held = held_line(&registry.current());
         Self {
             registry: Arc::new(Mutex::new(registry)),
             ids,
@@ -641,7 +639,7 @@ impl Watching {
             person,
             added: Arc::default(),
             given: 0,
-            held,
+            standing: Mutex::default(),
         }
     }
 
@@ -661,26 +659,52 @@ impl Watching {
         self.defined_by(&self.current())
     }
 
-    /// What `snapshot` defines, with every folder asked for again.
+    /// What `snapshot` defines, which the hub is given, with every folder asked for again.
     fn defined_by(&self, snapshot: &Arc<Snapshot>) -> Defined {
         let person = self.person.as_deref();
-        self.once
-            .again(|places| Defined::of(snapshot, self.ids, &self.home, places, person))
+        let defined =
+            (self.once).again(|places| Defined::of(snapshot, self.ids, &self.home, places, person));
+        *self.standing.lock().unwrap_or_else(PoisonError::into_inner) =
+            Arc::clone(&defined.standing);
+        defined
     }
 
-    /// What the daemon says of the files as they stand, at the start: their problems, the profiles
-    /// of the accounts file that have no key, and the standing rules that are held back, where there
-    /// are any, and nothing where there are none.
+    /// Has the registry read the checkout of each of `folders`, the confirmed folders that do not load
+    /// (`inbox/confirmed.rs`), where one stands there. The next [`Watching::scan`] gives what they
+    /// declare.
+    ///
+    /// A session can put a link to another machine in the place of a folder that was confirmed. So the way
+    /// to it is walked first, one name at a time (`inbox/place.rs`), and the files are asked for the folder
+    /// to which that leads, never for the path itself.
+    pub fn read_folders(&self, folders: &[PathBuf]) {
+        let checkouts = self.checkouts(self.person.clone());
+        for folder in folders {
+            let real = place::real(self.places.as_ref(), folder);
+            if let Some(real) = real.and_then(|real| Folder::new(real.to_str()?).ok()) {
+                checkouts.below(&real);
+            }
+        }
+    }
+
+    /// What the files declare of the standing rules where that is something else than the hub was
+    /// given, though no file changed: a folder that a file names came, went or leads elsewhere now.
+    pub fn look(&self) -> Option<Arc<Declares>> {
+        let now = Declares::of(&self.current(), self.ids.unfiled, self.places.as_ref());
+        let mut given = self.standing.lock().unwrap_or_else(PoisonError::into_inner);
+        (**given != now).then(|| {
+            *given = Arc::new(now);
+            Arc::clone(&given)
+        })
+    }
+
+    /// What the daemon says of the files as they stand, at the start: their problems and the profiles
+    /// of the accounts file that have no key, where there are any, and nothing where there are none.
     pub fn said(&self) -> Option<String> {
         let snapshot = self.current();
-        let lines: Vec<String> = [
-            problems_line(&snapshot),
-            self.keyless(&snapshot),
-            self.held.clone(),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        let lines: Vec<String> = [problems_line(&snapshot), self.keyless(&snapshot)]
+            .into_iter()
+            .flatten()
+            .collect();
         (!lines.is_empty()).then(|| lines.join("; "))
     }
 
@@ -746,13 +770,6 @@ impl Watching {
         }
         if let Some(keyless) = self.keyless(&snapshot) {
             line = format!("{line}; {keyless}");
-        }
-        let held = held_line(&snapshot);
-        if held != self.held {
-            if let Some(held) = &held {
-                line = format!("{line}; {held}");
-            }
-            self.held = held;
         }
         Some((self.defined_by(&snapshot), line))
     }
@@ -858,31 +875,6 @@ fn problems_line(snapshot: &Snapshot) -> Option<String> {
     }
 }
 
-/// How many of the standing rules that are held back the daemon names by their places.
-const HELD_NAMED: usize = 10;
-
-/// What the daemon says of the standing rules of the inbox files that are held back until the person
-/// confirms them (`inbox.rs`, The standing rules), or `None` where there is none. It names where
-/// the first of them stand, each by its file and its line, and never what they say.
-fn held_line(snapshot: &Snapshot) -> Option<String> {
-    let held: Vec<String> = inbox::declared(snapshot)
-        .iter()
-        .filter(|declared| answers(&declared.rule))
-        .map(|declared| format!("{} line {}", declared.file, declared.line))
-        .collect();
-    let named = held.get(..HELD_NAMED).unwrap_or(&held).join(", ");
-    let more = match held.len().saturating_sub(HELD_NAMED) {
-        0 => String::new(),
-        more => format!(" and {more} more"),
-    };
-    (!held.is_empty()).then(|| {
-        format!(
-            "hive daemon: of the standing rules of the inbox, {} would answer for the person and are not in force, as each waits for the person's confirmation, which no build asks for yet: {named}{more}",
-            held.len()
-        )
-    })
-}
-
 /// What the daemon says of the profiles of the accounts file that have no key on the node of the
 /// home, their folders resolved on `places` below the person's folder `person`
 /// (`accounts::keys`), or `None` where every profile has one. It names how many there are, and
@@ -920,6 +912,7 @@ mod tests {
     use hive_core::id::{PersonId, RANDOM_BYTES};
     use hive_core::place::Folder;
     use hive_core::time::{Duration, Timestamp};
+    use hive_orch::inbox::rules::Reach;
     use hive_registry::file::Disk as FilesOnDisk;
     use hive_registry::problem::Severity;
     use hive_registry::version::VERIFY_EVERY;
@@ -1053,10 +1046,53 @@ mod tests {
         );
     }
 
-    /// The rules that always ask are in force from the snapshot that stands, and no rule that answers
-    /// is, as no person confirmed one: a session can write the file.
+    /// A confirmed folder is read though no session started in it, and a folder that a file names is
+    /// looked at again though no file changed.
     #[test]
-    fn the_rules_of_the_inbox_file_that_ask_are_in_force_and_none_that_answers() {
+    fn a_folder_is_read_as_it_is_named_and_looked_at_again_where_no_file_changed() {
+        let home = TestHome::new("folders").expect("a home of the test");
+        let (kept, shop) = (home.folder().join("home"), home.folder().join("shop"));
+        let work = home.folder().join("work");
+        std::fs::create_dir_all(&kept).expect("the home");
+        std::fs::create_dir_all(shop.join(".git")).expect("a repository");
+        let text = format!("id = \"{}\"\nname = \"shop\"\n", project_id(2));
+        write(&shop, ".hive/project.toml", &text);
+        let asks = "[[rule]]\nname = \"asks\"\nask = {}\n";
+        write(&kept, "inbox.toml", asks);
+        keep_project(&kept, "kept", 1, &work);
+        let clock = Arc::new(SimulatedClock::new(start()));
+        let mut watching = watching(&kept, &clock);
+        let folders = |standing: &Declares| -> Vec<(String, Vec<bool>)> {
+            let projects = standing.list().projects.iter();
+            projects
+                .map(|one| {
+                    let stands = one.folders.iter().map(|folder| folder.stands);
+                    (one.at.path.clone(), stands.collect())
+                })
+                .collect()
+        };
+        let first = watching.defined().standing;
+        assert_eq!(folders(&first), [("kept".to_owned(), vec![false])]);
+        assert_eq!(watching.look(), None, "nothing came and nothing went");
+        watching.read_folders(&[shop.clone(), home.folder().join("nowhere")]);
+        clock.advance(Duration::from_millis(SCAN_EVERY_MS).expect("an interval"));
+        let (defined, _) = watching.scan().expect("a checkout was added");
+        let both = [
+            ("kept".to_owned(), vec![false]),
+            ("shop".to_owned(), vec![true]),
+        ];
+        assert_eq!(folders(&defined.standing), both);
+        assert_eq!(watching.look(), None);
+        std::fs::create_dir_all(&work).expect("the folder comes");
+        let looked = watching.look().expect("another look");
+        assert_eq!(folders(&looked)[0], ("kept".to_owned(), vec![true]));
+        assert_eq!(watching.look(), None, "the hub was given it");
+    }
+
+    /// The rules of the inbox file are given from the snapshot that stands, each with the projects in
+    /// which it holds, and from the scan that found another.
+    #[test]
+    fn the_rules_of_the_inbox_file_are_given_with_the_projects_in_which_they_hold() {
         let home = TestHome::new("standing").expect("a home of the test");
         let work = home.folder().join("work");
         std::fs::create_dir_all(&work).expect("the folder of the work");
@@ -1080,32 +1116,30 @@ mod tests {
         let mut watching = watching(home.folder(), &clock);
         let shop: ProjectId = project_id(1).parse().expect("an id");
         let named = |defined: &Defined| -> Vec<String> {
-            let rules = defined.standing.rules();
+            let rules = &defined.standing.list().rules;
             for rule in rules {
-                assert_eq!(
-                    rule.scope,
-                    hive_registry::kinds::inbox::Scope::Projects(vec![shop])
-                );
+                assert_eq!(rule.holds_in, Reach::Projects(vec![shop]));
             }
-            rules
-                .iter()
+            (rules.iter())
                 .map(|rule| rule.name.as_str().to_owned())
                 .collect()
         };
-        assert_eq!(named(&watching.defined()), ["never-quietly"]);
+        let first = ["reads", "never-quietly", "half-an-hour"];
+        assert_eq!(named(&watching.defined()), first);
         write(home.folder(), "inbox.toml", &rules("the-same-later"));
         clock.advance(Duration::from_millis(SCAN_EVERY_MS).expect("an interval"));
         let (defined, _) = (0..VERIFY_EVERY)
             .find_map(|_| watching.scan())
             .expect("a scan finds the change");
-        assert_eq!(named(&defined), ["the-same-later"], "from the scan on");
+        let later = ["reads", "the-same-later", "half-an-hour"];
+        assert_eq!(named(&defined), later, "from the scan on");
     }
 
-    /// The rules that ask stand in the order of the registry, those of the home before those of the
-    /// projects, with the project tree of the same snapshot, by which a rule of a project holds in
-    /// those below it.
+    /// The rules stand in the order of the registry, those of the home before those of the projects,
+    /// with the project tree of the same snapshot, by which a rule of a project holds in those below
+    /// it.
     #[test]
-    fn the_rules_that_ask_stand_in_their_order_over_the_tree_of_the_projects() {
+    fn the_standing_rules_stand_in_their_order_over_the_tree_of_the_projects() {
         let home = TestHome::new("ordered").expect("a home of the test");
         for (path, n) in [("clients", 3), ("clients/acme", 4)] {
             let text = format!("id = \"{}\"\n", project_id(n));
@@ -1132,7 +1166,7 @@ mod tests {
         );
         let clock = Arc::new(SimulatedClock::new(start()));
         let defined = watching(home.folder(), &clock).defined();
-        let rules = defined.standing.rules();
+        let rules = &defined.standing.list().rules;
         let clients: ProjectId = project_id(3).parse().expect("an id");
         let declared: Vec<(&str, Option<ProjectId>)> = rules
             .iter()
@@ -1151,59 +1185,17 @@ mod tests {
             tree.iter().any(|project| project.parent == Some(clients)),
             "one project stands below the other"
         );
-        let places = defined.standing.declared();
-        assert_eq!(*defined.standing, InForce::new(places.to_vec(), tree));
-        let lines: Vec<u32> = places.iter().map(|one| one.line).collect();
-        assert!(lines[0] < lines[1], "each at its line: {lines:?}");
-    }
-
-    /// The rules that are held back are said where each stands, and never by what they say: at the
-    /// start, and after a scan that changed which they are, and not after one that changed another
-    /// file.
-    #[test]
-    fn the_rules_that_are_held_back_are_said_at_the_start_and_where_a_scan_changed_them() {
-        let home = TestHome::new("held").expect("a home of the test");
-        let rule = |name: &str, form: &str| format!("[[rule]]\nname = \"{name}\"\n{form}\n");
-        let asks = rule("never-quietly", r#"ask = { consequences = ["deletes"] }"#);
-        let takes = r#"recommended = { kinds = ["question"], after = "30m" }"#;
-        let one = format!("{asks}{}", rule("half-an-hour", takes));
-        write(home.folder(), "inbox.toml", &one);
-        let clock = Arc::new(SimulatedClock::new(start()));
-        let mut watching = watching(home.folder(), &clock);
-        let file = home.folder().join("inbox.toml").display().to_string();
-        let said = watching.said().expect("a line");
-        assert!(
-            said.contains("1 would answer") && said.ends_with(&format!(": {file} line 4")),
-            "{said}"
+        let above: BTreeMap<ProjectId, Option<ProjectId>> = (defined.standing.projects().iter())
+            .map(|at| (at.project, at.parent))
+            .collect();
+        // The project of what belongs to none is no project of a file.
+        let of_files = tree.iter().filter(|project| project.id != ids().unfiled);
+        assert_eq!(
+            above,
+            of_files
+                .map(|project| (project.id, project.parent))
+                .collect()
         );
-        assert!(!said.contains("half-an-hour"), "{said}");
-        let scanned = |watching: &mut Watching| {
-            clock.advance(Duration::from_millis(SCAN_EVERY_MS).expect("an interval"));
-            (0..VERIFY_EVERY)
-                .find_map(|_| watching.scan())
-                .expect("a scan finds the change")
-                .1
-        };
-        keep_project(home.folder(), "shop", 1, &home.folder().join("work"));
-        let another = scanned(&mut watching);
-        assert!(!another.contains("would answer"), "{another}");
-        let reads = rule("reads", r#"yes = { classes = ["read"] }"#);
-        let many = (0..11).map(|n| rule(&format!("take-{n}"), takes));
-        let more = std::iter::once(one + &reads)
-            .chain(many)
-            .collect::<String>();
-        write(home.folder(), "inbox.toml", &more);
-        let changed = scanned(&mut watching);
-        assert!(
-            changed.contains("13 would answer")
-                && changed.contains(&format!("{file} line 7,"))
-                && changed.ends_with(" and 3 more"),
-            "{changed}"
-        );
-        write(home.folder(), "inbox.toml", &asks);
-        let none = scanned(&mut watching);
-        assert!(!none.contains("would answer"), "{none}");
-        assert_eq!(watching.said(), None, "nothing is held back any more");
     }
 
     #[test]
@@ -1925,6 +1917,78 @@ mod tests {
         | Definition::Role { origin, .. }
         | Definition::Prices { origin, .. }) = definition;
         *origin == DefinitionOrigin::Shipped {}
+    }
+
+    /// The files of the disk, which write down each path that the system resolves for them.
+    #[derive(Default)]
+    struct Resolves(Mutex<Vec<PathBuf>>);
+
+    impl Files for Resolves {
+        fn items(&self, folder: &Path) -> std::io::Result<Vec<hive_registry::file::Item>> {
+            FilesOnDisk.items(folder)
+        }
+
+        fn stamp(&self, file: &Path) -> std::io::Result<Option<hive_registry::file::Stamp>> {
+            FilesOnDisk.stamp(file)
+        }
+
+        fn read(&self, file: &Path) -> std::io::Result<Vec<u8>> {
+            FilesOnDisk.read(file)
+        }
+
+        fn canonical(&self, path: &Path) -> std::io::Result<PathBuf> {
+            let mut asked = self.0.lock().expect("no test failed");
+            asked.push(path.to_owned());
+            FilesOnDisk.canonical(path)
+        }
+
+        fn entries(&self, folder: &Path) -> std::io::Result<Vec<hive_registry::file::Item>> {
+            FilesOnDisk.entries(folder)
+        }
+
+        fn standing(&self, path: &Path) -> std::io::Result<Standing> {
+            FilesOnDisk.standing(path)
+        }
+
+        fn read_here(&self, file: &Path) -> std::io::Result<Vec<u8>> {
+            FilesOnDisk.read_here(file)
+        }
+    }
+
+    /// The daemon has the registry read the folders that the person confirmed. A session can put a link to another
+    /// machine in the place of one, so the way there is walked before the system is asked for the folder.
+    #[test]
+    fn nobody_asks_for_a_confirmed_folder_that_is_a_link_to_another_machine_by_now() {
+        use crate::daemon::inbox::place::tests::Watched;
+        let home = TestHome::new("defined-confirmed-away").expect("a home of the test");
+        let at = place::real(&Disk, home.folder()).expect("a folder of the test");
+        let (away, near) = (at.join("away"), at.join("near"));
+        for (n, folder) in [(1, &away), (2, &near)] {
+            let text = format!("id = \"{}\"\nname = \"shop\"\n", project_id(n));
+            write(folder, ".hive/project.toml", &text);
+        }
+        let clock = Arc::new(SimulatedClock::new(start()));
+        let files = Arc::new(Resolves::default());
+        let watched = Arc::new(Watched::with_links_away(std::slice::from_ref(&away)));
+        let watching = Watching::load(
+            &at.join("hive-home"),
+            ids(),
+            clock,
+            Arc::clone(&files) as _,
+            Arc::clone(&watched) as _,
+            None,
+        );
+        watching.read_folders(&[away.clone(), away.join("part"), near.clone()]);
+        let asked = std::mem::take(&mut *files.0.lock().expect("no test failed"));
+        assert!(asked.contains(&near), "the premise: {asked:?}");
+        // By its name, since Windows spells a path that it resolved in another way.
+        let is_there = |path: &&PathBuf| path.iter().any(|name| name == "away");
+        let there = asked.iter().find(is_there);
+        assert_eq!(there, None);
+        assert_eq!(watched.asked_elsewhere(), Vec::<String>::new());
+        let read = watching.registry().repositories();
+        let names: Vec<_> = read.iter().map(|checkout| checkout.file_name()).collect();
+        assert_eq!(names, [near.file_name()]);
     }
 
     /// A file system of a test that resolves no folder, on a node of the system `0`.

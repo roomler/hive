@@ -2806,11 +2806,12 @@ async fn tick_in_the_home(hub: &Arc<Mutex<Hub<SqliteStore>>>, stands: &Stands) -
 /// One tick of the ends: the hub rebuilds its projections apart where they do not follow the log or
 /// price by another table than the registry gave last (`Hub::refold`), closes the runs that are
 /// due, ends the sessions whose harness is gone, where the tick counts (`Hub::tick`), and those
-/// whose transcripts stay quiet, and then writes what falls due in the inbox where its setting is
-/// on (`Hub::fall_due`), folds the groups that ended past the hold, and the job of each is waited
-/// for outside its lock, and then, where the tick counts, writes the count of the asks that no rule
-/// answered and forgets the takes that are due (the module doc, The serving). It gives the wait of
-/// the timer before the next tick (`Hub::ticked`).
+/// whose transcripts stay quiet, settles the standing rules with the store (`Hub::settle_rules`), and
+/// then writes what falls due in the inbox where its setting is on (`Hub::fall_due`), folds the
+/// groups that ended past the hold, and the job of each is waited for outside its lock, and then, where
+/// the tick counts, writes the count of the asks that no rule answered and forgets the takes that are
+/// due (the module doc, The serving). It gives the wait of the timer before the next tick
+/// (`Hub::ticked`).
 pub(super) async fn tick_of_the_ends(hub: &Arc<Mutex<Hub<SqliteStore>>>) -> Duration {
     // The watch of the harnesses and the forget of the takes count the ticks, and run on a
     // tick of a minute at the soonest, while the ticks that fold come back to back
@@ -2833,6 +2834,7 @@ pub(super) async fn tick_of_the_ends(hub: &Arc<Mutex<Hub<SqliteStore>>>) -> Dura
         let kept = waiting.kept().await;
         let _ = on_the_hub(hub, move |hub| hub.lost_quiet(kept)).await;
     }
+    settle_rules(hub).await;
     if let Some(Some(waiting)) = on_the_hub(hub, Hub::fall_due).await {
         let kept = waiting.kept().await;
         let _ = on_the_hub(hub, move |hub| hub.fell_due(kept)).await;
@@ -2967,32 +2969,52 @@ async fn asked(hub: Arc<Mutex<Hub<SqliteStore>>>, firing: Outside, seams: Arc<dy
 /// daemon, the files are scanned on a thread that may block, and where anything changed the hub
 /// takes what they define now, and the daemon says how many files changed (the module doc, The
 /// serving). `rules` take their file again on the same thread, with no lock of the hub held, as
-/// they write their table, and what they say of it is said ([`scanned`]). It runs until the runtime
-/// of the serving ends; a scan that panicked ends it, and the
-/// panic is said as every panic is.
+/// they write their table, and what they say of it is said ([`scanned`]). Before each scan the
+/// registry reads the folders that the person confirmed with the standing rules of the inbox and that
+/// do not load, and after one that changed no file the daemon looks at the folders of the projects
+/// again (`inbox/confirmed.rs`); without a confirmation it does neither. It runs until the runtime of
+/// the serving ends; a scan that panicked ends it, and the panic is said as every panic is.
 async fn scan_on_the_clock(
     mut watching: Watching,
     rules: Option<Arc<Rules>>,
     hub: Arc<Mutex<Hub<SqliteStore>>>,
     diagnostics: Diagnostics,
 ) {
+    let mut first = true;
     loop {
-        Deadline::after(watching.due_in()).await;
+        // The rules that the person confirmed answer nothing before their folders are read, so the
+        // first scan waits for no time.
+        if !first {
+            Deadline::after(watching.due_in()).await;
+        }
+        let folders = on_the_hub(&hub, |hub| hub.folders_to_load())
+            .await
+            .flatten();
         let rules = rules.clone();
-        let Ok((back, defined, said)) = tokio::task::spawn_blocking(move || {
+        let Ok((back, defined, looked, said)) = tokio::task::spawn_blocking(move || {
+            watching.read_folders(folders.as_deref().unwrap_or_default());
             let (defined, said) = scanned(watching.scan(), rules.as_deref());
-            (watching, defined, said)
+            let looks = folders.is_some() && defined.is_none();
+            let looked = looks.then(|| watching.look()).flatten();
+            (watching, defined, looked, said)
         })
         .await
         else {
             return;
         };
         watching = back;
+        if let Some(standing) = looked {
+            let _ = on_the_hub(&hub, move |hub| hub.define_standing(standing)).await;
+            settle_rules(&hub).await;
+        }
         for line in said {
             diagnostics.say(line);
         }
         if let Some(defined) = defined {
             take_defined(&hub, defined).await;
+        }
+        if std::mem::take(&mut first) {
+            let _ = on_the_hub(&hub, Hub::folders_were_read).await;
         }
     }
 }
@@ -3396,6 +3418,7 @@ where
     S::Reader: Reader + Send + Sync + 'static,
 {
     let rebuild = on_the_hub(hub, move |hub| {
+        // The standing rules are compared after this, beside the lock ([`settle_rules`]).
         let rebuild = hub.defined(defined.world, defined.prices);
         hub.declare(defined.declarations);
         hub.define_policies(defined.policies);
@@ -3404,9 +3427,72 @@ where
     })
     .await
     .flatten();
+    settle_rules(hub).await;
     if let Some(rebuild) = rebuild {
         rebuilt_apart(hub, rebuild).await;
     }
+}
+
+/// Compares the standing rules of the inbox with the confirmed ones where that is due, with no lock of the
+/// hub held, and swaps the comparison in under it, so that no request waits while project files as long as
+/// a session can write them are compared (`inbox/confirmed.rs`). Whoever comes meanwhile waits for that one.
+async fn compare_rules<S>(hub: &Arc<Mutex<Hub<S>>>)
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync,
+{
+    let turn = on_the_hub_alone(hub, |hub| {
+        hub.rules_are_due().then(|| hub.turn_to_compare())
+    });
+    let Some(Some(turn)) = turn.await else {
+        return;
+    };
+    let turn = turn.lock_owned().await;
+    let hub = Arc::clone(hub);
+    let _ = tokio::task::spawn_blocking(move || {
+        // It ends with the comparison, also where whoever asked for that is gone.
+        let _turn = turn;
+        while let Some(comparing) = with_the_turn(&hub, |_| false, |hub| hub.rules_to_compare()) {
+            let compared = comparing.run();
+            drop(with_the_turn(
+                &hub,
+                |_| false,
+                move |hub| hub.rules_compared(compared),
+            ));
+        }
+    })
+    .await;
+}
+
+/// Compares the standing rules before the hub takes `owned`, where that asks for the inbox, so that what a
+/// surface reads after a confirmation, or confirms, is of the confirmation and the files that the hub has.
+async fn rules_compared_before<S>(hub: &Arc<Mutex<Hub<S>>>, owned: &Arc<Owned>)
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync,
+{
+    if owned.path == "/v1/inbox" || owned.path.starts_with("/v1/inbox/") {
+        compare_rules(hub).await;
+    }
+}
+
+/// Has the rules compared where that is due ([`compare_rules`]) and the writer do what the standing rules
+/// ask of it (`Hub::settle_rules`), and waits for it outside the lock of the hub: it reads the body of the
+/// last confirmation, and then writes what lapsed from it.
+async fn settle_rules<S>(hub: &Arc<Mutex<Hub<S>>>)
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync + 'static,
+{
+    for _ in 0..2 {
+        compare_rules(hub).await;
+        let Some(Some(waiting)) = on_the_hub(hub, Hub::settle_rules).await else {
+            break;
+        };
+        let kept = waiting.kept().await;
+        let _ = on_the_hub(hub, move |hub| hub.rules_settled(kept)).await;
+    }
+    compare_rules(hub).await;
 }
 
 /// Runs `rebuild` on a thread that may block, with no lock of the hub held, and hands what it
@@ -3584,7 +3670,17 @@ where
         .map(|due| due.left(ruled.clock.now()).min(ruled.most))
         .filter(|left| !left.is_zero())
         .map(Deadline::after);
-    let answer = on_the_hub(&hub, move |hub| hub.answer_kept(kept)).await;
+    let answered = on_the_hub(&hub, move |hub| {
+        (hub.answer_kept(kept), hub.rules_are_left())
+    })
+    .await;
+    let (answer, uncompared) = answered.unzip();
+    if uncompared == Some(true) {
+        // The person confirmed rules. The answer waits for no comparison, and the next question of the
+        // inbox does ([`rules_compared_before`]).
+        let hub = Arc::clone(&hub);
+        tokio::spawn(async move { settle_rules(&hub).await });
+    }
     if let Some(left) = left {
         synced(&hub, left).await;
     }
@@ -3694,6 +3790,8 @@ where
     let body = Arc::new(body);
     let mut ready = Ready::default();
     loop {
+        // Before each call, since files can come while the rows for the next one are read.
+        rules_compared_before(&hub, &owned).await;
         let read = core::mem::take(&mut ready);
         let (owned, body, spawning, after) = (
             Arc::clone(&owned),
@@ -6317,22 +6415,8 @@ mod tests {
             .build()
             .expect("a runtime");
         let (hub, _) = hub_of_cache();
-        let asks = hive_orch::inbox::rules::StandingRule {
-            name: "never-quietly".parse().expect("a name"),
-            project: None,
-            scope: hive_orch::inbox::rules::Scope::Everywhere,
-            form: hive_orch::inbox::rules::Form::Ask {
-                classes: Vec::new(),
-                patterns: Vec::new(),
-                consequences: Vec::new(),
-            },
-        };
-        let declared = hive_registry::kinds::inbox::DeclaredRule {
-            rule: asks,
-            file: "inbox.toml".to_owned(),
-            line: 1,
-        };
-        let standing = Arc::new(crate::daemon::inbox::InForce::new(vec![declared], &[]));
+        let asks = "[[rule]]\nname = \"never-quietly\"\nask = {}\n";
+        let standing = crate::daemon::inbox::confirmed::Declares::of_files(Some(asks), &[]);
         runtime.block_on(take_defined(
             &hub,
             Defined {
@@ -6341,14 +6425,184 @@ mod tests {
                 declarations: Arc::new(hive_store::ingest::attribute::NoDeclarations),
                 policies: Arc::new(crate::daemon::router::NoPolicies),
                 rules: Ok(Definitions::default()),
-                standing: Arc::clone(&standing),
+                standing: Arc::new(standing),
             },
         ));
         let held = hub
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .standing();
-        assert!(Arc::ptr_eq(&held, &standing), "the rules of the scan");
+        assert_eq!(held.names(), ["never-quietly"], "the rules of the scan");
+    }
+
+    /// Looks at each of its questions whether anybody holds the lock of the hub.
+    #[derive(Default)]
+    struct LooksAtTheLock {
+        hub: Mutex<std::sync::Weak<Mutex<Hub<MemoryStore>>>>,
+        asked: std::sync::atomic::AtomicUsize,
+        held: std::sync::atomic::AtomicUsize,
+    }
+
+    impl hive_store::contract::Sanitizer for LooksAtTheLock {
+        fn check(
+            &self,
+            _: hive_core::event::secret::Door,
+            _: &[u8],
+        ) -> hive_store::contract::Checked {
+            let hub = self
+                .hub
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .upgrade();
+            if let Some(hub) = hub {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                let is_held = hub.try_lock().is_err();
+                self.held.fetch_add(usize::from(is_held), Ordering::SeqCst);
+            }
+            hive_store::contract::Checked::Clean
+        }
+    }
+
+    /// The hub of a test that serves, over a keeper of its store, and what its standing rules ask of the lock.
+    fn hub_that_compares() -> (Arc<Mutex<Hub<MemoryStore>>>, Arc<LooksAtTheLock>) {
+        let (hub, _) = hub_over(MemoryStore::new);
+        let looks = Arc::new(LooksAtTheLock::default());
+        {
+            let mut locked = hub.lock().unwrap_or_else(PoisonError::into_inner);
+            locked.compare_with(Arc::clone(&looks) as _);
+            let keeper = |store| crate::daemon::keep::InMemory::start(store, QUEUE_OF_JOBS);
+            drop(locked.hand_over(keeper).expect("a keeper"));
+        }
+        *looks.hub.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&hub);
+        (hub, looks)
+    }
+
+    /// The standing rules of a scan are compared with the confirmed ones with no lock of the hub held. A comparison
+    /// under it held every hook for as long as the project files of a session are long.
+    #[test]
+    fn the_standing_rules_of_a_scan_are_compared_with_no_lock_of_the_hub_held() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let (hub, looks) = hub_that_compares();
+        let asks = "[[rule]]\nname = \"never-quietly\"\nask = {}\n";
+        let standing = crate::daemon::inbox::confirmed::Declares::of_files(Some(asks), &[]);
+        runtime.block_on(take_defined(
+            &hub,
+            Defined {
+                world: hive_api::server::read::World::default(),
+                prices: None,
+                declarations: Arc::new(hive_store::ingest::attribute::NoDeclarations),
+                policies: Arc::new(crate::daemon::router::NoPolicies),
+                rules: Ok(Definitions::default()),
+                standing: Arc::new(standing),
+            },
+        ));
+        let names = |hub: &Arc<Mutex<Hub<MemoryStore>>>| {
+            let standing = hub
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .standing();
+            standing.names().len()
+        };
+        assert_eq!(names(&hub), 1, "the rules of the scan");
+        assert!(looks.asked.load(Ordering::SeqCst) > 0, "the premise");
+        assert_eq!(looks.held.load(Ordering::SeqCst), 0, "asked under the lock");
+    }
+
+    /// A question of the inbox waits for the comparison that is due, so that nobody reads or confirms what a
+    /// confirmation or a scan changed before. Every other request goes on.
+    #[test]
+    fn a_question_of_the_inbox_waits_for_the_comparison_and_no_other_request_does() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let (hub, looks) = hub_that_compares();
+        let asks = "[[rule]]\nname = \"never-quietly\"\nask = {}\n";
+        let standing = crate::daemon::inbox::confirmed::Declares::of_files(Some(asks), &[]);
+        (hub.lock().unwrap_or_else(PoisonError::into_inner)).define_standing(Arc::new(standing));
+        let asks_for = |path: &str| {
+            let owned = Owned {
+                method: "GET".to_owned(),
+                path: path.to_owned(),
+                query: String::new(),
+                headers: Vec::new(),
+            };
+            let ruled = ruling();
+            let since = Since {
+                at: ruled.clock.now(),
+                most: ruled.most,
+            };
+            let serving = served(
+                Arc::clone(&hub),
+                Arc::new(owned),
+                Vec::new(),
+                None,
+                (ruled, since),
+            );
+            assert!(runtime.block_on(serving).is_some(), "{path} is answered");
+            hub.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .rules_are_due()
+        };
+        assert!(asks_for("/v1/sessions"));
+        assert!(asks_for("/v1/inboxes"));
+        assert!(!asks_for("/v1/inbox/rules/declared"));
+        assert_eq!(looks.held.load(Ordering::SeqCst), 0, "asked under the lock");
+    }
+
+    /// Whoever comes while the rules are compared waits for that comparison, and none of them starts one more or
+    /// holds a thread. A flood of hooks would otherwise take every thread on which the hub answers.
+    #[test]
+    fn one_comparison_is_made_at_a_time_and_whoever_waits_for_it_holds_no_thread() {
+        // Two threads that may block: one is the comparison's, and the other answers.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(2)
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let (hub, _) = hub_that_compares();
+        let asks = "[[rule]]\nname = \"never-quietly\"\nask = {}\n";
+        let standing = crate::daemon::inbox::confirmed::Declares::of_files(Some(asks), &[]);
+        let locked = || hub.lock().unwrap_or_else(PoisonError::into_inner);
+        locked().define_standing(Arc::new(standing));
+        assert!(locked().rules_are_left());
+        runtime.block_on(async {
+            let turn = locked().turn_to_compare();
+            let turn = turn.lock_owned().await;
+            assert!(!locked().rules_are_left(), "somebody compares");
+            let waits = |_| {
+                tokio::spawn({
+                    let hub = Arc::clone(&hub);
+                    async move { compare_rules(&hub).await }
+                })
+            };
+            // Whoever came for the turn holds it by a count, so all eight are there once that is up by eight.
+            let turns = locked().turn_to_compare();
+            let nobody = Arc::strong_count(&turns);
+            let waiting: Vec<_> = (0..8).map(waits).collect();
+            let answers = async {
+                while Arc::strong_count(&turns) < nobody + waiting.len() {
+                    tokio::task::yield_now().await;
+                }
+                // Each answer lets them go on, so whoever would hold a thread does so before the last one.
+                for _ in 0..8 {
+                    let due = on_the_hub_alone(&hub, |hub| hub.rules_are_due()).await;
+                    assert_eq!(due, Some(true), "nothing is compared");
+                }
+            };
+            tokio::select! {
+                () = answers => {}
+                () = Deadline::after(WAIT) => panic!("whoever waits holds a thread"),
+            }
+            drop(turn);
+            for one in waiting {
+                one.await.expect("the comparison ends");
+            }
+        });
+        assert!(!locked().rules_are_due() && !locked().rules_are_left());
     }
 
     /// A scan that changes the price table has the projections rebuilt from the log on the reader
@@ -13160,10 +13414,7 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .standing();
-        let names: Vec<&str> = (standing.rules().iter())
-            .map(|rule| rule.name.as_str())
-            .collect();
-        assert_eq!(names, ["never-quietly"]);
+        assert_eq!(standing.names(), ["never-quietly"]);
         let (stop, served) = serving(started);
         stop_serving(stop, &served);
     }
@@ -13761,6 +14012,19 @@ mod tests {
                     let (status, words) = ask("POST", &path, &page, body, known).await;
                     assert_eq!(status, passed, "{command} of the page, {case}: {words}");
                     assert_eq!(words.contains("was withdrawn"), went, "{case}: {words}");
+                }
+                // So is a confirmation of the standing rules, which answer for the person from then
+                // on. The hub of the test has a sanitizer that passes no rules, so one that is taken
+                // for the person's is refused for that.
+                let hash = format!("sha256:{}", "ab".repeat(32));
+                let body = serde_json::json!({ "rules": hash }).to_string();
+                for (bearer, says) in [(&token, says), (&page, None)] {
+                    let path = "/v1/inbox/rules/confirm";
+                    let body = body.clone().into_bytes();
+                    let (status, words) = ask("POST", path, bearer, body, known).await;
+                    assert_eq!(status, 422, "a confirmation, {case}: {words}");
+                    let says = says.unwrap_or("The sanitizer does not pass the standing rules");
+                    assert!(words.contains(says), "a confirmation, {case}: {words}");
                 }
                 // Whose it is comes before what it is about: a session is refused on an item that
                 // no view holds as well.

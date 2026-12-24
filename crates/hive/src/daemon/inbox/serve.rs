@@ -1,6 +1,7 @@
 //! The routes of the inbox (`hive_api::contract::inbox`): the items that wait, in the order of what
 //! their wait costs, one item, its words whole, the standing rules in force, and the two commands of
-//! the person, an answer and a deferral.
+//! the person on an item, an answer and a deferral. Beside them stand the declared rules against those
+//! that the person confirmed last, and the command that confirms them.
 //!
 //! The inbox is served while the installation's setting steer is on, as all that the daemon does
 //! for the inbox (`inbox.rs`, The switch). While it is off, each of its routes answers
@@ -47,6 +48,18 @@
 //! part of them, the whole answer is refused, so that no answer stands whose words are lost or are not
 //! the person's, and the person writes it again without what looks like a secret. The refusal does not
 //! say which part that is.
+//!
+//! # The confirmation of the standing rules
+//!
+//! The person confirms what `inbox.rules.declared` gave, by its hash. The hub holds the canonical
+//! form of what the files declare ([`Confirming::canonical`]), so a request that names another hash
+//! names rules that the person did not see, or that changed since, and confirms nothing. The job stores
+//! the canonical form as a body and then writes `needs_you.rules_confirmed`, which names it, at
+//! the installation. Where the files changed between the request and its job, the event says what the
+//! person saw, and the hub holds the files against that once it is written.
+//!
+//! The last confirmation is the one with the latest time, so the event is written after the one
+//! before it also where the clock of the daemon was set back since.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -54,8 +67,8 @@ use std::sync::Arc;
 use hive_api::contract::door::{BODY_MOST, Reached, no_body};
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::inbox::{
-    AnswerInForce, AnswerRequest, DeferRequest, InboxItemView, ItemState, ItemWords, OptionSaid,
-    RuleTakes, RuleView, Said, WayView, Words as SaidWords,
+    AnswerInForce, AnswerRequest, ConfirmRulesRequest, DeferRequest, InboxItemView, ItemState,
+    ItemWords, OptionSaid, RuleTakes, RuleView, RulesRefused, Said, WayView, Words as SaidWords,
 };
 use hive_api::contract::query::{
     BadParameter, FromPairs, InboxQuery, NoQuery, Paging, ProjectsQuery, split,
@@ -70,12 +83,13 @@ use hive_core::body::BodyRef;
 use hive_core::clock::{Clock, Entropy};
 use hive_core::cost::Money;
 use hive_core::decider::Decider;
-use hive_core::event::Data;
-use hive_core::event::needs::{Answered, Deferred};
+use hive_core::event::needs::{Answered, Deferred, RulesConfirmed};
+use hive_core::event::{Data, Event};
 use hive_core::id::SessionId;
 use hive_core::needs::NeedsYouId;
-use hive_core::time::Timestamp;
+use hive_core::time::{Duration, Timestamp};
 use hive_orch::inbox::answer::{Asked, Refusal, answer, defer};
+use hive_orch::inbox::confirm::given::Counts;
 use hive_orch::inbox::facts::StoreFacts;
 use hive_orch::inbox::item::{Entry, Number, State};
 use hive_orch::inbox::rank::{Facts as _, Pressure, Ranked, Tier, pressure, rank};
@@ -85,6 +99,7 @@ use hive_store::contract::{Appended, Sanitizer, StoreError};
 use hive_store::projections::tree::Tree;
 use uuid::Uuid;
 
+use super::confirmed::Confirming;
 use super::{Around, Standing, Unwritten, Words, event};
 use crate::daemon::parts::Serve;
 use crate::daemon::served::{Command, Decided, Deciding, Reading, Reply, Serving};
@@ -105,6 +120,8 @@ pub struct Shown<'a> {
     pub facts: StoreFacts<'a>,
     /// The standing rules in force.
     pub standing: &'a Standing,
+    /// What the files declare of them, held against what the person confirmed.
+    pub confirming: &'a Confirming,
     /// The sanitizer of the hub, through which the words of an answer pass.
     pub sanitizer: &'a Arc<dyn Sanitizer>,
     /// The entropy of the hub, for the made ids.
@@ -162,6 +179,21 @@ fn answered(
             no_body(body)?;
             rules(state, shown, &query)
         }
+        "inbox.rules.declared" => {
+            read::<NoQuery>(route, query)?;
+            no_body(body)?;
+            let declared = One {
+                cursor: state.cursor.clone(),
+                at: state.at,
+                item: shown.confirming.shown().clone(),
+            };
+            Ok(Reply::Whole(json(200, &declared)))
+        }
+        "inbox.rules.confirm" => {
+            read::<NoQuery>(route, query)?;
+            let body: ConfirmRulesRequest = taken(body, "the hash of the rules that it saw")?;
+            confirm(serving, &body)
+        }
         "inbox.get" | "inbox.words" => {
             let item = item()?;
             read::<NoQuery>(route, query)?;
@@ -201,10 +233,9 @@ fn answered(
             let body: DeferRequest = taken(body, "the time until which the item is put aside")?;
             command(serving, item, Asks::Defer(body.until))
         }
-        // The declared rules and their confirmation, which the daemon does not hold yet.
         _ => Err(Problem::new(
-            ErrorCode::NotBuilt,
-            format!("This build does not serve {} yet.", route.id),
+            ErrorCode::NotFound,
+            "No route of the inbox is at this path.",
         )),
     }
 }
@@ -565,17 +596,16 @@ fn rules(
     let items = standing
         .declared()
         .iter()
-        .filter(|declared| {
-            set.as_ref().is_none_or(|set| {
-                (set.iter()).any(|project| standing.holds(&declared.rule, *project))
-            })
+        .filter(|(rule, _)| {
+            set.as_ref()
+                .is_none_or(|set| (set.iter()).any(|project| standing.holds(rule, *project)))
         })
-        .map(|declared| {
-            let rule = (declared.rule.name.clone(), declared.rule.project);
+        .map(|(declared, line)| {
+            let rule = (declared.name.clone(), declared.project);
             RuleView {
                 file: declared.file.clone(),
-                line: declared.line,
-                says: declared.rule.form.says(),
+                line: *line,
+                says: declared.form.says(),
                 answered: of_rule
                     .iter()
                     .filter(|(of, _)| *of == rule)
@@ -651,6 +681,125 @@ fn command(serving: &Serving<'_>, item: NeedsYouId, asks: Asks) -> Result<Reply,
     )))
 }
 
+/// Why a confirmation is not taken whose sender saw another one in force.
+const SEEN_ANOTHER: &str = "Another confirmation of the rules is in force than the one that this one was held against: read them again.";
+
+/// Why no confirmation is taken where none would count.
+const NEVER_COUNTS: &str = "The log holds an event about the standing rules that this version of Hive does not read and that does not say when it happened, so no confirmation written by it would count: update Hive.";
+
+/// Why the daemon does not take a confirmation of the rules that `request` names, or `None` where
+/// they are those that the files declare and that the person was shown whole.
+fn not_confirmed(confirming: &Confirming, request: &ConfirmRulesRequest) -> Option<Problem> {
+    let shown = confirming.shown();
+    let conflict = |why: &str| Some(Problem::new(ErrorCode::CommandConflict, why));
+    let why = match &shown.refused {
+        Some(RulesRefused::TooLong { .. }) => {
+            "The standing rules with their projects are longer than a person can be shown whole, so nobody can confirm them: take some out, or make them shorter."
+        }
+        Some(RulesRefused::NotPassed {}) => {
+            "The sanitizer does not pass the standing rules as they are, so nobody can be shown them whole: take out what looks like a secret."
+        }
+        Some(RulesRefused::Unread { .. }) => {
+            "A file that may declare standing rules or a project does not read, so nobody knows all of them: hive check names it."
+        }
+        Some(RulesRefused::Other) => "Nobody can confirm the standing rules as they stand.",
+        None if shown.declared.as_ref() != Some(&request.rules) => {
+            return conflict(
+                "The files declare other rules than those that this confirmation names: read them again.",
+            );
+        }
+        None if shown.confirmed.as_ref().map(|given| given.event) != request.seen => {
+            return conflict(SEEN_ANOTHER);
+        }
+        None => return None,
+    };
+    Some(Problem::new(ErrorCode::CommandRefused, why))
+}
+
+/// The confirmation of the declared standing rules by the person, whose job stores what they say and
+/// writes its event.
+fn confirm(serving: &Serving<'_>, request: &ConfirmRulesRequest) -> Result<Reply, Problem> {
+    let (state, shown) = (serving.state, &serving.inbox);
+    let Some(actor @ Actor::Person { .. }) = serving.actor.cloned() else {
+        return Err(Problem::new(
+            ErrorCode::CommandRefused,
+            "The standing rules are confirmed by the person: the processes of a session confirm nothing.",
+        ));
+    };
+    // The job says it, so that a command that comes again is answered as it was the first time.
+    let refusal = not_confirmed(shown.confirming, request);
+    let (rules, text) = (
+        request.rules.clone(),
+        shown.confirming.canonical().to_owned(),
+    );
+    let (node, at) = (state.installation.node, state.at);
+    let (sanitizer, entropy) = (Arc::clone(shown.sanitizer), Arc::clone(shown.entropy));
+    let conflict = problem(&Problem::new(ErrorCode::CommandConflict, CONFLICT), &[]);
+    let known = shown.confirming.last();
+    Ok(Reply::Command(Command::deciding(
+        move |deciding| {
+            if let Some(refusal) = refusal {
+                return Ok(Decided::Refused(problem(&refusal, &[])));
+            }
+            // Of two confirmations sent at once, the second was held against rules that the first
+            // replaced.
+            let (mut counts, mut confirmed) = (Counts::Always, None);
+            deciding.inbox(&mut |inbox| {
+                counts = inbox.confirmation_counts(node);
+                confirmed = inbox.confirmed(node).map(|given| given.event);
+            })?;
+            if confirmed != known {
+                let other = Problem::new(ErrorCode::CommandConflict, SEEN_ANOTHER);
+                return Ok(Decided::Refused(problem(&other, &[])));
+            }
+            let one = Duration::from_millis(1).ok();
+            let after = match counts {
+                Counts::Always => Some(at),
+                Counts::After(last) => one.and_then(|one| last.checked_add(one)),
+                Counts::Never => None,
+            };
+            let Some(after) = after else {
+                let never = Problem::new(ErrorCode::CommandRefused, NEVER_COUNTS);
+                return Ok(Decided::Refused(problem(&never, &[])));
+            };
+            let at = after.max(at);
+            let around = Around {
+                node,
+                clock: &At(at),
+                entropy: entropy.as_ref(),
+                sanitizer: sanitizer.as_ref(),
+            };
+            let unwritten = |error: Unwritten| StoreError::new(error);
+            let words = Words::of(around.sanitizer, &text);
+            let body = (words.body(deciding.blobs(), around.entropy)).map_err(unwritten)?;
+            if body != rules {
+                return Err(StoreError::new(format!(
+                    "the store holds the confirmed rules as {} and not as {}",
+                    body.as_str(),
+                    rules.as_str()
+                )));
+            }
+            let data = Data::NeedsYouRulesConfirmed(RulesConfirmed { rules });
+            let place = (None, None, None, None);
+            let event = event(&around, at, place, Some(actor), data).map_err(unwritten)?;
+            let recorded = append(deciding, &event)?;
+            // The person is told that they confirmed only where every reader of the log says so.
+            let mut counts = false;
+            deciding.inbox(&mut |inbox| {
+                let given = inbox.confirmed(node);
+                counts = given.is_some_and(|given| given.event == event.id);
+            })?;
+            if !counts {
+                return Err(StoreError::new(
+                    "the confirmation of the standing rules was written and is not the last one",
+                ));
+            }
+            Ok(recorded)
+        },
+        conflict,
+    )))
+}
+
 /// Whether the inbox takes what a command asks (`hive_orch::inbox::answer`).
 fn judge(inbox: &Inbox, item: NeedsYouId, asks: &Asks, at: Timestamp) -> Result<Entry, Refusal> {
     match asks {
@@ -717,12 +866,17 @@ fn recorded(
     };
     let place = (entry.run, entry.agent, entry.session, entry.turn);
     let event = event(around, around.clock.now(), place, Some(actor), data).map_err(unwritten)?;
-    let text = serde_json::to_string(&event).map_err(StoreError::new)?;
+    append(deciding, &event).map(Ok)
+}
+
+/// Writes the event `event` of a command.
+fn append(deciding: &mut dyn Deciding, event: &Event) -> Result<Decided, StoreError> {
+    let text = serde_json::to_string(event).map_err(StoreError::new)?;
     match deciding.writer().append(vec![text])?.first() {
-        Some(Appended::New(at)) => Ok(Ok(Decided::Recorded {
+        Some(Appended::New(at)) => Ok(Decided::Recorded {
             event: event.id,
             at: *at,
-        })),
+        }),
         other => Err(StoreError::new(format!(
             "the event of a command of the inbox was not new: {other:?}"
         ))),

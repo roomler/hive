@@ -216,6 +216,7 @@ use hive_api::server::rows::Named;
 use hive_api::server::stream::{Next, Stream};
 use hive_api::server::{self, Answer, Answered, Asking, InstallationFacts, State};
 use hive_claude::sessions::Record;
+use hive_core::body::BodyRef;
 use hive_core::clock::{Clock, Entropy, draw};
 use hive_core::cost::{PriceTable, PriceTableFields};
 use hive_core::event::{Data, Event, EventFields, EventId, Source};
@@ -264,11 +265,12 @@ use super::ends::{Ends, Gone, KeptEnd};
 use super::findings::{Found as Findings, Recorded};
 use super::holder::Whose;
 use super::hook_key::{self, Ask as KeyAsk, Judged, Keys, NotGiven, gone_on};
+use super::inbox::confirmed::{self, Confirming, Declares};
 use super::inbox::held::Holds;
 use super::inbox::refused::{self, Settled};
 use super::inbox::sender::{self, Persons};
 use super::inbox::serve::Shown;
-use super::inbox::{self as items, InForce, Unwritten};
+use super::inbox::{self as items, Unwritten};
 use super::keep::{Busy, Keeper};
 use super::live::{Ending, Growth, OwnReader, Place, Places, Room, Watch};
 use super::open::{Opens, Outstanding, opens};
@@ -495,9 +497,17 @@ pub struct Hub<S: Store> {
     /// The most that the job of a hook waits for the answer of the list in force: [`ASK_MOST`],
     /// but in a test, whose asker answers in its own time on a loaded machine.
     asks_within: core::time::Duration,
-    /// The standing rules of the inbox in force, as the registry gave them last, and since when they
-    /// stand (`inbox.rs`, The standing rules).
+    /// The standing rules of the inbox in force, and since when they stand (`inbox.rs`, The standing
+    /// rules).
     standing: items::Standing,
+    /// What the files declare of them, held against what the person confirmed
+    /// (`inbox/confirmed.rs`), which gives those in force, and what came since that comparison.
+    confirming: confirmed::Comparisons,
+    /// What the hub said last of the rules that wait for the person's confirmation.
+    waits: Option<String>,
+    /// What the hub said of the confirmed projects in which something stops the rules, by project:
+    /// `None` until the confirmed folders were read for the first time.
+    stops: Option<BTreeMap<ProjectId, String>>,
     /// The fold of the projections into the answer rows, where the store keeps them
     /// ([`Hub::folding`], `fold.rs`), or `None`: the projections then hold the whole log.
     fold: Option<Fold<S>>,
@@ -589,8 +599,9 @@ pub struct Given {
     /// hook states counts (`ruled.rs`), or `None` where it knows none: no version then counts, and
     /// no rule answers a session.
     pub launches: Option<Arc<dyn Launches>>,
-    /// The standing rules of the inbox in force (block B11, `defined.rs`); by default none.
-    pub standing: Arc<InForce>,
+    /// What the files declare of the standing rules of the inbox (block B11, `defined.rs`); by
+    /// default nothing.
+    pub standing: Arc<Declares>,
 }
 
 /// Where the hub writes (the module doc).
@@ -1036,6 +1047,9 @@ enum Took {
     Lost,
     /// What fell due in the inbox ([`Hub::fall_due`]).
     Fell,
+    /// What the standing rules asked of the writer ([`Hub::settle_rules`]): the body of a
+    /// confirmation with its text, where they asked for one.
+    Rules(Option<(BodyRef, Option<String>)>),
     /// A command by its id, and what its job decided, or what the ledger kept of it
     /// (`served.rs`).
     Command { id: AnyUuid, decided: Decided },
@@ -1201,6 +1215,7 @@ impl std::fmt::Debug for Took {
             Self::Command { .. } => "Command",
             Self::Written => "Written",
             Self::Read(..) => "Read",
+            Self::Rules(_) => "Rules",
             Self::Lost => "Lost",
             Self::Timers(_) => "Timers",
             Self::Fell => "Fell",
@@ -1356,7 +1371,7 @@ impl<S: Store> Deciding for Decides<'_, S> {
 }
 
 /// What a job of the writer is given for the inbox where the setting steer is on ([`Hub::inbox`]):
-/// the sanitizer of the words of its items, the standing rules in force as the job was handed off,
+/// the sanitizer of the words of its items, the standing rules, which are those in force as the job runs,
 /// and the clock of the daemon, which says what time it is for a deadline and for the wait of a
 /// rule. The job of a hook has another beside it, which says the time that the hook states.
 struct Switched {
@@ -1397,7 +1412,7 @@ fn inboxed<S: Store>(
     view: Viewing<S>,
     (ingest, node): (Ingest, NodeId),
     around: &Around<'_>,
-    refusal: Option<&items::Refusal>,
+    (refusal, seen): (Option<&items::Refusal>, &[SeenSession]),
 ) -> Result<Vec<Appended>, StoreError> {
     let Some(Switched {
         sanitizer,
@@ -1439,7 +1454,11 @@ fn inboxed<S: Store>(
         let new: Vec<_> = raised
             .iter()
             .filter_map(|event| match &event.data {
-                Data::NeedsYouRaised(item) => Some(item.id),
+                Data::NeedsYouRaised(item) => Some(items::Raised {
+                    item: item.id,
+                    at: now,
+                    folder: event.session.and_then(|of| folder_asked_in(seen, of, node)),
+                }),
                 _ => None,
             })
             .collect();
@@ -1449,7 +1468,7 @@ fn inboxed<S: Store>(
                 .map_err(not_taken)?,
         );
         viewed.catch_up(writer, view)?;
-        standing.raised(&new, &viewed.inbox, now);
+        standing.raised(new, &viewed.inbox);
     }
     let refused = match refusal {
         Some(refusal) => items::withdraws(&viewed.inbox, refusal, &words).map_err(unwritten)?,
@@ -1484,6 +1503,15 @@ fn inboxed<S: Store>(
     }
     Ok(appended)
 }
+
+/// The folder of the node `node` in which `session` worked at an input, as the sessions `seen` that
+/// the input names say it.
+fn folder_asked_in(seen: &[SeenSession], session: SessionId, node: NodeId) -> Option<PathBuf> {
+    let seen = seen.iter().find(|seen| seen.session == session)?;
+    let (folder, workspace) = seen.folder.as_ref()?;
+    (*workspace == folder.workspace(node)).then(|| PathBuf::from(folder.as_str()))
+}
+
 /// Why the ingest refused a batch in a way that the same input always gives: the events of a hook
 /// or of a body of telemetry that comes again, from its shim or from the spool, are refused again.
 /// A request so refused is `400 bad_body`, and a drain of the spool moves its file aside
@@ -1778,6 +1806,8 @@ where
         let started = parts.clock.now();
         let growth = Growth::new(None);
         let room = Room::new(growth.ending(), parts.diagnostics.clone());
+        let sanitizer = given.sanitizer.unwrap_or_else(|| Arc::new(NoSanitizer));
+        let confirming = Confirming::new(given.standing, Arc::clone(&sanitizer));
         let mut hub = Self {
             writes: Writes::Own(parts.store),
             flight: Arc::default(),
@@ -1839,11 +1869,14 @@ where
             commands: Arc::default(),
             scheduling: None,
             rows: None,
-            sanitizer: given.sanitizer.unwrap_or_else(|| Arc::new(NoSanitizer)),
+            sanitizer,
             rules: given.rules,
             launches: given.launches,
             asks_within: ASK_MOST,
-            standing: items::Standing::new(given.standing, started),
+            standing: items::Standing::new(Arc::clone(confirming.in_force()), started),
+            confirming: confirmed::Comparisons::new(confirming),
+            waits: None,
+            stops: None,
             fold: None,
             starting: given.starting,
             log: given.log,
@@ -1869,11 +1902,12 @@ where
         }
         hub.catch_up_under_the_lock();
         // Nobody saw an item while the log was read, so the rules stand from here on.
-        hub.standing = items::Standing::new(Arc::clone(hub.standing.rules()), hub.clock.now());
+        hub.standing = items::Standing::new(hub.standing.rules(), hub.clock.now());
         // The writer sees what the projections read, before the first job (the module doc).
         let seed = hub.fold.as_ref().map(|fold| fold.seed.clone());
         let seeded = Viewed::of(&hub.projections(), seed);
         *hub.viewed.lock().unwrap_or_else(PoisonError::into_inner) = seeded;
+        hub.settle_rules_at_the_start();
         hub
     }
 
@@ -2499,18 +2533,195 @@ where
         self.want_shadow();
     }
 
-    /// The standing rules of the inbox in force from now on, as the registry gives them after a
-    /// scan that changed a definition (`inbox.rs`, The standing rules). A job handed off before
-    /// keeps the rules that stood when it was. Where they are not those that stood, none takes a
+    /// What the files declare of the standing rules of the inbox from now on, as the registry gives
+    /// it after a scan that changed a definition (`inbox/confirmed.rs`). Once this returns no rule answers,
+    /// also in a job that was handed off before, until the caller had the rules compared beside the lock of
+    /// the hub ([`Hub::rules_to_compare`]). What is to be written of one that went stands then in
+    /// [`Hub::settle_rules`]. Where the rules in force are not those that stood, none takes a
     /// recommendation at once.
-    pub fn define_standing(&mut self, standing: Arc<InForce>) {
+    pub fn define_standing(&mut self, standing: Arc<Declares>) {
+        self.confirming.declare(standing);
+        self.came_for_the_rules();
+    }
+
+    /// Something came for the standing rules, so none answers before it is compared. A hub that writes its
+    /// store itself serves nobody yet, and compares at once.
+    fn came_for_the_rules(&mut self) {
+        self.standing.hold(self.confirming.is_due());
+        if matches!(self.writes, Writes::Own(_)) {
+            while let Some(comparing) = self.rules_to_compare() {
+                drop(self.rules_compared(comparing.run()));
+            }
+        }
+    }
+
+    /// The comparison of the standing rules with the confirmed ones that is due, for the caller to run
+    /// with no lock of the hub held, in its turn ([`Hub::turn_to_compare`]), and to hand back to
+    /// [`Hub::rules_compared`]. `None` where nothing came since the last.
+    pub fn rules_to_compare(&self) -> Option<confirmed::Comparing> {
+        self.confirming.due()
+    }
+
+    /// Whether a comparison of the standing rules is due.
+    pub fn rules_are_due(&self) -> bool {
+        self.confirming.is_due()
+    }
+
+    /// Whether a comparison of the standing rules is due and nobody makes one.
+    pub fn rules_are_left(&self) -> bool {
+        self.confirming.is_left()
+    }
+
+    /// The turn of whoever compares the standing rules, which they take before the lock of the hub.
+    pub fn turn_to_compare(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.confirming.turn()
+    }
+
+    /// Puts what a comparison gave in force, and gives back what the caller drops with no lock held.
+    pub fn rules_compared(&mut self, compared: confirmed::Compared) -> impl Send + use<S> {
+        let (stands, replaced) = self.confirming.made(compared);
+        if stands {
+            self.stand();
+        }
+        self.standing.hold(self.confirming.is_due());
+        replaced
+    }
+
+    /// Puts in force the standing rules that the last comparison gave ([`Confirming`]), and says which
+    /// wait for the person's confirmation where that changed. While the body of a confirmation is not
+    /// read, which of them wait is not known.
+    fn stand(&mut self) {
+        let confirming = self.confirming.now();
+        (self.standing).define(Arc::clone(confirming.in_force()), self.clock.now());
+        if matches!(confirming.asks(), Some(confirmed::Asks::Body(_))) {
+            return;
+        }
+        let waits = confirming.waits();
+        if waits != self.waits.as_deref() {
+            if let Some(line) = waits {
+                self.diagnostics.say(line.to_owned());
+            }
+            self.waits = waits.map(str::to_owned);
+        }
+        if let Some(said) = &self.stops {
+            let stops = confirming.stops();
+            for (project, line) in stops {
+                if said.get(project) != Some(line) {
+                    self.diagnostics.say(line.clone());
+                }
+            }
+            self.stops = Some(stops.clone());
+        }
+    }
+
+    /// The confirmed folders that do not load, for the registry to read them before its next scan, or
+    /// `None` where the person confirmed no rules, so that no folder matters.
+    pub fn folders_to_load(&self) -> Option<Vec<PathBuf>> {
+        let confirming = self.confirming.now();
+        (confirming.last().is_some()).then(|| confirming.to_load())
+    }
+
+    /// Takes that the registry read the confirmed folders as far as they are there. From now on the
+    /// hub says once of each project what stops the rules in it: before, a folder may only not be read
+    /// yet.
+    pub fn folders_were_read(&mut self) {
+        if self.stops.is_none() {
+            self.stops = Some(BTreeMap::new());
+            self.stand();
+        }
+    }
+
+    /// Hands the writer what the standing rules ask of it, where they ask anything: to read the body
+    /// of the last confirmation, or to write which rules lapsed from it (`inbox/confirmed.rs`). The
+    /// caller hands the wait back to [`Hub::rules_settled`]. Where the keeper takes no job now, the
+    /// next tick asks again, and the rules stay out of force until then.
+    pub fn settle_rules(&mut self) -> Option<Waiting> {
+        let asks = self.confirming.now().asks()?;
+        let viewed = Arc::clone(&self.viewed);
+        let node = self.installation.node;
+        let (clock, entropy) = (Arc::clone(&self.clock), Arc::clone(&self.entropy));
+        let sanitizer = Arc::clone(&self.sanitizer);
+        let job = move |writer: &mut S, view: Viewing<S>| {
+            let (confirmation, rules) = match asks {
+                confirmed::Asks::Body(body) => {
+                    let text = confirmed::text_of(writer, &body)?;
+                    return Ok(Took::Rules(Some((body, text))));
+                }
+                confirmed::Asks::Lapse {
+                    confirmation,
+                    rules,
+                } => (confirmation, rules),
+            };
+            let mut viewed = lock(&viewed);
+            viewed.catch_up(writer, view)?;
+            let around = items::Around {
+                node,
+                clock: clock.as_ref(),
+                entropy: entropy.as_ref(),
+                sanitizer: sanitizer.as_ref(),
+            };
+            let events = confirmed::lapses(&viewed.inbox, confirmation, rules, &around)
+                .map_err(|error: Unwritten| StoreError::new(error))?;
+            let texts: Result<Vec<String>, _> = events.iter().map(serde_json::to_string).collect();
+            let texts = texts.map_err(StoreError::new)?;
+            if !texts.is_empty() {
+                writer.append(texts)?;
+            }
+            Ok(Took::Rules(None))
+        };
+        self.hand_off(job).ok()
+    }
+
+    /// Takes what the writer gave of [`Hub::settle_rules`], and says why where it was not kept.
+    pub fn rules_settled(&mut self, kept: Kept) {
+        match self.follow_kept(kept) {
+            Ok(Took::Rules(Some((body, text)))) => {
+                self.confirming.read(body, text);
+                self.came_for_the_rules();
+            }
+            Ok(_) => {}
+            Err(not) => self.diagnostics.say(format!(
+                "hive daemon: the standing rules of the inbox were not settled with the store, so none that waits for it answers, and the next tick tries again: {not}"
+            )),
+        }
+    }
+
+    /// Settles the standing rules before the daemon serves: the body of the last confirmation is
+    /// read, and then what lapsed while the daemon was off is written. The hub writes its store itself
+    /// then, so each job is answered at once.
+    fn settle_rules_at_the_start(&mut self) {
+        for _ in 0..2 {
+            let Some(mut waiting) = self.settle_rules() else {
+                break;
+            };
+            let took = match waiting.answered.try_recv() {
+                Ok(Ok(took)) => Ok(took),
+                Ok(Err(error)) => Err(NotWritten::Store(error)),
+                Err(_) => Err(NotWritten::Lost),
+            };
+            self.rules_settled(Kept(took, None));
+        }
+        self.stand();
+    }
+
+    /// Puts `standing` in force, whether the person confirmed it or not, until the files or the
+    /// confirmation change.
+    #[cfg(test)]
+    pub(crate) fn put_in_force(&mut self, standing: Arc<items::InForce>) {
         self.standing.define(standing, self.clock.now());
+    }
+
+    /// Has `sanitizer` asked for what the standing rules say, of which no file declares any yet.
+    #[cfg(test)]
+    pub(crate) fn compare_with(&mut self, sanitizer: Arc<dyn Sanitizer>) {
+        let confirming = Confirming::new(Arc::default(), sanitizer);
+        self.confirming = confirmed::Comparisons::new(confirming);
     }
 
     /// The standing rules of the inbox in force.
     #[cfg(test)]
-    pub(crate) fn standing(&self) -> Arc<InForce> {
-        Arc::clone(self.standing.rules())
+    pub(crate) fn standing(&self) -> Arc<items::InForce> {
+        self.standing.rules()
     }
 
     /// Whether a pass of the writer of shadow mode is asked for and not handed over yet: once a job
@@ -2982,6 +3193,7 @@ where
                             },
                         },
                         standing: &self.standing,
+                        confirming: self.confirming.now(),
                         sanitizer: &self.sanitizer,
                         entropy: &self.entropy,
                     },
@@ -3277,7 +3489,7 @@ where
                 .map_err(StoreError::new)?;
                 events.push(event);
             }
-            let seen: Vec<SeenSession> = observed.seen.iter().cloned().map(seen_of).collect();
+            let asked_in: Vec<SeenSession> = observed.seen.iter().cloned().map(seen_of).collect();
             // What an input out of a file names is asked for beside that file alone.
             let beside = file.as_ref().map(|file| places::Beside {
                 places: places.as_ref(),
@@ -3292,7 +3504,7 @@ where
                     .as_deref()
                     .and_then(|checkouts| {
                         let known = (&viewed.tree, &mut viewed.asked);
-                        declared_below(checkouts, &seen, known, node, named)
+                        declared_below(checkouts, &asked_in, known, node, named)
                     })
                     .unwrap_or(declarations)
             };
@@ -3300,7 +3512,10 @@ where
             ingest
                 .take_given_of(
                     Some(&adapter.declaration().harness),
-                    Handed { events, seen },
+                    Handed {
+                        events,
+                        seen: asked_in.clone(),
+                    },
                     &viewed.tree,
                     writer,
                     &around,
@@ -3316,7 +3531,7 @@ where
                 view,
                 (ingest, node),
                 &around,
-                None,
+                (None, &asked_in),
             )?;
             *lock(&giving) = Some(observed);
             Ok(Took::Written)
@@ -3370,7 +3585,9 @@ where
     pub fn asks_whose(&self, asked: &Asked<'_>, body: &[u8]) -> Option<Vec<(SessionId, Held)>> {
         let persons = self.persons(asked)?;
         match persons {
-            Persons::Item(_) | Persons::Prompt(_) => self.token_of_api_json(asked.headers).ok()?,
+            Persons::Item(_) | Persons::Rules | Persons::Prompt(_) => {
+                self.token_of_api_json(asked.headers).ok()?;
+            }
             Persons::Code => {}
             Persons::Page => {
                 // Read as its route reads it, so no body is a code there and none here.
@@ -3383,7 +3600,9 @@ where
         }
         let about = self.about(persons);
         let mut watch = lock(&self.watch);
-        if let (Some(session), Some(home)) = (about, &self.home) {
+        // One look at the records of the keepers tells of every session that Hive launched.
+        let untold = about.into_iter().find(|about| !watch.told_of(*about));
+        if let (Some(session), Some(home)) = (untold, &self.home) {
             watch.ask_the_keepers(session, home);
         }
         Some(watch.harnesses())
@@ -3398,7 +3617,8 @@ where
         let about = self.about(persons);
         let (unheld, closed) = {
             let watch = lock(&self.watch);
-            (about.filter(|about| !watch.knows(*about)), watch.closed())
+            let unheld = about.into_iter().find(|about| !watch.knows(*about));
+            (unheld, watch.closed())
         };
         let not = sender::not_the_persons(whose, persons, unheld, closed);
         if not.is_none()
@@ -3409,16 +3629,24 @@ where
         not.map(|not| server::problem(&not.refuses(), &[]))
     }
 
-    /// The live session that `persons` is about: the one that asked the item, where the view holds
-    /// the item and one asked it, and the one that a prompt goes to.
-    fn about(&self, persons: Persons) -> Option<SessionId> {
+    /// The live sessions that `persons` is about: the one that asked the item, where the view holds
+    /// the item and one asked it, the one that a prompt goes to, and every one for a confirmation of
+    /// the standing rules, since any of them may have written the file that declares them.
+    fn about(&self, persons: Persons) -> Vec<SessionId> {
         let followers = self.projections();
         let session = match persons {
-            Persons::Item(item) => one_of::<Inbox>(&followers).entry(item)?.session?,
-            Persons::Prompt(session) => session,
-            Persons::Code | Persons::Page | Persons::Conversation => return None,
+            Persons::Item(item) => {
+                let entry = one_of::<Inbox>(&followers).entry(item);
+                entry.and_then(|entry| entry.session)
+            }
+            Persons::Prompt(session) => Some(session),
+            Persons::Rules => {
+                return one_of::<Unended>(&followers).between(None, NonZeroU64::MAX);
+            }
+            Persons::Code | Persons::Page | Persons::Conversation => None,
         };
-        (!done(tree_of(&followers), session)).then_some(session)
+        let live = session.filter(|session| !done(tree_of(&followers), *session));
+        live.into_iter().collect()
     }
 
     /// What of that which only the person does a request asks, where the door passes it, or `None`
@@ -3436,6 +3664,7 @@ where
                 "inbox.answer" | "inbox.defer" => {
                     path_value(&params, "item").ok().map(Persons::Item)
                 }
+                "inbox.rules.confirm" => Some(Persons::Rules),
                 "sessions.prompt" => path_value(&params, "session").ok().map(Persons::Prompt),
                 "codes.make" => Some(Persons::Code),
                 _ => None,
@@ -3991,7 +4220,7 @@ where
                         view,
                         (ingest, node),
                         &around,
-                        refusal.as_ref(),
+                        (refusal.as_ref(), &[]),
                     )?);
                 }
                 watched(process);
@@ -4050,6 +4279,7 @@ where
             // The harness of the adapter that read the input, which a session that the batch opens
             // and does not start is met under (`session.met`).
             let named = &adapter.declaration().harness;
+            let asked_in = seen.clone();
             let handed = Handed { events, seen };
             let mut appended = ingest
                 .take_given_of(Some(named), handed, &viewed.tree, writer, &around)
@@ -4093,7 +4323,7 @@ where
                 view,
                 (ingest, node),
                 &around,
-                refusal.as_ref(),
+                (refusal.as_ref(), &asked_in),
             )?);
             drop(hiding);
             drop(kept_ends);
@@ -4493,7 +4723,7 @@ where
                 view,
                 (ingest, node),
                 &around,
-                None,
+                (None, &[]),
             )?;
             Ok(Took::Lost)
         };
@@ -4719,7 +4949,7 @@ where
                 view,
                 (ingest, node),
                 &around,
-                None,
+                (None, &[]),
             )?;
             Ok(Took::Lost)
         };
@@ -4942,6 +5172,8 @@ where
     /// `None` where the setting is off, where the projections hold nothing due, or where the keeper
     /// takes no job now, and the next tick looks again; otherwise it is the wait for the job, which
     /// reads the inbox as the writer sees it, and which the caller hands back to [`Hub::fell_due`].
+    /// Whether a rule may answer where an item was asked is asked of the disk, so the job asks it and not
+    /// the hub.
     pub fn fall_due(&mut self) -> Option<Waiting> {
         let inbox = self.inbox()?;
         let now = self.clock.now();
@@ -4949,7 +5181,7 @@ where
             let followers = self.projections();
             let items = one_of::<Inbox>(&followers);
             if hive_orch::inbox::due::due(items, now).is_empty()
-                && (inbox.standing.takes(items, tree_of(&followers), now)).is_empty()
+                && !inbox.standing.is_due(items, tree_of(&followers), now)
             {
                 return None;
             }
@@ -4969,7 +5201,7 @@ where
                 view,
                 (ingest, node),
                 &around,
-                None,
+                (None, &[]),
             )?;
             Ok(Took::Fell)
         };
@@ -5142,6 +5374,10 @@ where
                 ErrorCode::Internal,
                 "What fell due in the inbox answers no request.",
             ),
+            Took::Rules(_) => refused(
+                ErrorCode::Internal,
+                "What the standing rules asked of the writer answers no request.",
+            ),
             Took::Folded => refused(ErrorCode::Internal, "A fold answers no request."),
         }
     }
@@ -5255,6 +5491,11 @@ where
             self.name_again();
         }
         self.unfold_back(&back);
+        // A confirmation of the standing rules, and a lapse of one, holds from here.
+        let given = one_of::<Inbox>(&self.projections()).confirmed(self.installation.node);
+        if self.confirming.take(given) {
+            self.came_for_the_rules();
+        }
         // The live streams wake to what the log holds now.
         if let Some(reached) = reached {
             // The day of a session that nothing sees runs from here (`unseen.rs`).

@@ -1,6 +1,7 @@
 //! Whose an answer to an item is: a command of the inbox is the person's, and never that of the
-//! processes of a session, and so are a prompt into a session, which answers "done, awaiting you" by
-//! another door, and the way to a page, which answers for the person (`docs/concepts/needs-you.md`).
+//! processes of a session, and so are the confirmation of the standing rules, which answer for the
+//! person from then on, a prompt into a session, which answers "done, awaiting you" by another door,
+//! and the way to a page, which answers for the person (`docs/concepts/needs-you.md`).
 //!
 //! An agent runs as the person's user, so it can read the token of `api.json` and send an answer to
 //! its own request as the person. So the socket asks the system, for each command of the inbox and
@@ -16,7 +17,9 @@
 //!   that session, where its hooks name none that can be a harness, or where the process that they
 //!   named ended: no climb would find that session, so nothing tells its processes from the person's.
 //!   Of a session that Hive launched, its keeper wrote which process that is, and the watch asks that
-//!   record first (`watch/keepers.rs`), so that a restart refuses no prompt of the person;
+//!   record first (`watch/keepers.rs`), so that a restart refuses no prompt of the person. A
+//!   confirmation of the standing rules is about no session: every live one may have written the file
+//!   that declares them. So it is refused while the watch knows no process of any one of them;
 //! - the climb from the sender broke off, the system does not give its environment, and a session
 //!   runs whose own process the system does not show the daemon either (`Watched::closed`), as one
 //!   that the person started in the terminal of an administrator. What such a session starts has more
@@ -95,6 +98,8 @@ use crate::daemon::holder::{Untold, Whose};
 pub enum Persons {
     /// A command on an item of the inbox.
     Item(NeedsYouId),
+    /// The confirmation of the standing rules of the inbox.
+    Rules,
     /// A prompt into a session.
     Prompt(SessionId),
     /// The making of a one-time code, the first step on the way to the credential of a page.
@@ -127,6 +132,17 @@ pub enum NotThePersons {
     MayBeOfASession(SessionId, u32),
     /// It asks for a page, and may come from the processes of such a session.
     PageMayBeOfASession(SessionId, u32),
+    /// It is a confirmation of the standing rules, and comes from the processes of this session, as
+    /// an answer does.
+    RulesOfASession(SessionId, u32),
+    /// It is a confirmation, and the system names no process that sent it.
+    RulesUntold,
+    /// It is a confirmation, and the watch knows no process of this live session, which may have sent
+    /// it.
+    RulesUnheld(SessionId),
+    /// It is a confirmation, and may come from the processes of a session whose harness runs as the
+    /// process of this id with more rights than the daemon.
+    RulesMayBeOfASession(SessionId, u32),
     /// It is a prompt, and comes from the processes of this session, as an answer does.
     PromptOfASession(SessionId, u32),
     /// It is a prompt, and the system names no process that sent it.
@@ -188,6 +204,28 @@ impl NotThePersons {
                     "The system does not say what started the program that asks for a page, and a page answers for the person. It may be the session {session}, which runs as the process {process} with more rights than the daemon. Type hive open by itself in a terminal that no session started and that was not opened as administrator, with no other program around it, or give the address that hive open --print prints there to a browser that is open already, or end that session."
                 ),
             ),
+            Self::RulesOfASession(session, process) => (
+                ErrorCode::CommandRefused,
+                format!(
+                    "The confirmation comes from a process of a session, and only the person confirms the standing rules: it belongs to the process {process}, which runs the session {session}. Confirm them in a terminal that no session started, or in the web UI, which hive open opens there, or end that session."
+                ),
+            ),
+            Self::RulesUntold => (
+                ErrorCode::CommandRefused,
+                "The system names no process that sent the confirmation, so it may be a session's: confirm the rules in the web UI, which hive open opens.".to_owned(),
+            ),
+            Self::RulesUnheld(session) => (
+                ErrorCode::CommandRefused,
+                format!(
+                    "The daemon does not know which process runs the session {session}, so the confirmation of the standing rules may be its own: confirm them in the web UI, which hive open opens."
+                ),
+            ),
+            Self::RulesMayBeOfASession(session, process) => (
+                ErrorCode::CommandRefused,
+                format!(
+                    "The system does not say what started the program that sent the confirmation. It may be the session {session}, which runs as the process {process} with more rights than the daemon. Type the same command by itself in a terminal that no session started, with no other program around it, or confirm the rules in the web UI, which hive open opens there."
+                ),
+            ),
             Self::PromptOfASession(session, process) => (
                 ErrorCode::CommandRefused,
                 format!(
@@ -217,9 +255,9 @@ impl NotThePersons {
 
 /// Why a request for `asked`, which only the person does, is not taken as the person's, or `None`
 /// where it is: `whose` its connection is, the live session that asked the item that it is about, or
-/// into which it is a prompt, where the watch knows no process of that session, `unheld`, and a
-/// session whose harness runs with more rights than the daemon, with the id of its process, where
-/// there is one, `closed`.
+/// into which it is a prompt, or any one where it confirms the standing rules, where the watch knows
+/// no process of that session, `unheld`, and a session whose harness runs with more rights than the
+/// daemon, with the id of its process, where there is one, `closed`.
 pub fn not_the_persons(
     whose: Whose,
     asked: Persons,
@@ -250,6 +288,15 @@ pub fn not_the_persons(
                 closed.map(|(session, process)| NotThePersons::MayBeOfASession(session, process))
             })
         }
+        (Persons::Rules, Whose::Session(session, process)) => {
+            Some(NotThePersons::RulesOfASession(session, process))
+        }
+        (Persons::Rules, Whose::Untold(_)) => Some(NotThePersons::RulesUntold),
+        (Persons::Rules, Whose::NoSession | Whose::Unplaced(..)) => (unheld
+            .map(NotThePersons::RulesUnheld))
+        .or_else(|| {
+            closed.map(|(session, process)| NotThePersons::RulesMayBeOfASession(session, process))
+        }),
         (Persons::Prompt(_), Whose::Session(session, process)) => {
             Some(NotThePersons::PromptOfASession(session, process))
         }
@@ -271,6 +318,7 @@ pub fn not_placed(whose: Whose, asked: Persons) -> Option<String> {
     };
     let what = match asked {
         Persons::Item(item) => format!("a command on the item {item}"),
+        Persons::Rules => "a confirmation of the standing rules".to_owned(),
         Persons::Prompt(session) => format!("a prompt into the session {session}"),
         Persons::Code | Persons::Page | Persons::Conversation => return None,
     };
@@ -403,6 +451,48 @@ mod tests {
                 Some("a terminal"),
             ),
             (
+                NotThePersons::RulesOfASession(session(1), 41),
+                ErrorCode::CommandRefused,
+                &[
+                    "The confirmation",
+                    "a terminal that no session started",
+                    "hive open",
+                    "or end that session",
+                    "the process 41, which runs the session ",
+                    session(1).to_string().as_str(),
+                ],
+                None,
+            ),
+            (
+                NotThePersons::RulesUntold,
+                ErrorCode::CommandRefused,
+                &["the confirmation", "in the web UI, which hive open opens"],
+                Some("a terminal"),
+            ),
+            (
+                NotThePersons::RulesUnheld(session(1)),
+                ErrorCode::CommandRefused,
+                &[
+                    "the confirmation",
+                    "in the web UI, which hive open opens",
+                    session(1).to_string().as_str(),
+                ],
+                Some("a terminal"),
+            ),
+            (
+                NotThePersons::RulesMayBeOfASession(session(1), 41),
+                ErrorCode::CommandRefused,
+                &[
+                    "the confirmation",
+                    "Type the same command by itself in a terminal that no session started",
+                    "no other program around it",
+                    "in the web UI, which hive open opens",
+                    "the process 41 with more rights than the daemon",
+                    session(1).to_string().as_str(),
+                ],
+                None,
+            ),
+            (
                 NotThePersons::PromptOfASession(session(1), 41),
                 ErrorCode::CommandRefused,
                 &[
@@ -465,6 +555,12 @@ mod tests {
                 NotThePersons::AskerUnheld(session(2)),
             ),
             (
+                Persons::Rules,
+                NotThePersons::RulesOfASession(session(1), 41),
+                NotThePersons::RulesUntold,
+                NotThePersons::RulesUnheld(session(2)),
+            ),
+            (
                 Persons::Prompt(session(2)),
                 NotThePersons::PromptOfASession(session(1), 41),
                 NotThePersons::PromptUntold,
@@ -508,6 +604,10 @@ mod tests {
         for (asked, may_be) in [
             (item(), NotThePersons::MayBeOfASession(session(1), 41)),
             (
+                Persons::Rules,
+                NotThePersons::RulesMayBeOfASession(session(1), 41),
+            ),
+            (
                 Persons::Prompt(session(2)),
                 NotThePersons::PromptMayBeOfASession(session(1), 41),
             ),
@@ -542,6 +642,7 @@ mod tests {
         let unplaced = Whose::Unplaced(Untold::Gone, Around::Unread);
         for (asked, not_held) in [
             (item(), NotThePersons::AskerUnheld(session(2))),
+            (Persons::Rules, NotThePersons::RulesUnheld(session(2))),
             (
                 Persons::Prompt(session(2)),
                 NotThePersons::PromptedUnheld(session(2)),
@@ -608,6 +709,11 @@ mod tests {
                 "{said}"
             );
             assert!(said.contains(says), "{said}");
+            let said = not_placed(unplaced, Persons::Rules).expect("a line");
+            assert!(
+                said.contains("a confirmation of the standing rules"),
+                "{said}"
+            );
             assert_eq!(not_placed(unplaced, Persons::Page), None);
             assert_eq!(not_placed(unplaced, Persons::Conversation), None);
         }

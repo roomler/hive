@@ -19,7 +19,7 @@ fn command(n: u8) -> String {
 }
 
 /// The status and the body of `GET target`.
-fn get(hubbed: &mut Hubbed, target: &str) -> (u16, Value) {
+pub(super) fn get(hubbed: &mut Hubbed, target: &str) -> (u16, Value) {
     let token = hubbed.token.clone();
     let answer = hubbed.ask("GET", target, &token, &[], b"");
     let body = serde_json::from_slice(&answer.body).expect("a body of JSON");
@@ -27,13 +27,19 @@ fn get(hubbed: &mut Hubbed, target: &str) -> (u16, Value) {
 }
 
 /// The status and the body of the `n`th command of the case: `body` posted to `target`.
-fn send(hubbed: &mut Hubbed, n: u8, target: &str, body: &Value) -> (u16, Value) {
+pub(super) fn send(hubbed: &mut Hubbed, n: u8, target: &str, body: &Value) -> (u16, Value) {
     let token = hubbed.token.clone();
     send_by(hubbed, &token, n, target, body)
 }
 
 /// As [`send`], under the credential `bearer`.
-fn send_by(hubbed: &mut Hubbed, bearer: &str, n: u8, target: &str, body: &Value) -> (u16, Value) {
+pub(super) fn send_by(
+    hubbed: &mut Hubbed,
+    bearer: &str,
+    n: u8,
+    target: &str,
+    body: &Value,
+) -> (u16, Value) {
     let id = command(n);
     let headers = [("Hive-Command", id.as_str())];
     let body = serde_json::to_vec(body).expect("a body");
@@ -118,7 +124,7 @@ fn with_a_question(
 ) -> (Hubbed, Arc<SimulatedClock>, NeedsYouId) {
     let (mut hubbed, clock) = hubbed(true, sanitizer);
     let (text, item) = recommending(&hubbed, &clock, None, None);
-    hubbed.hub.grow(vec![text]).expect("the log grows");
+    hubbed.hub.grow(launched(text)).expect("the log grows");
     (hubbed, clock, item)
 }
 
@@ -127,15 +133,14 @@ fn the_routes_stand_and_the_installation_names_them_while_steer_is_on() {
     for on in [true, false] {
         let (mut hubbed, _) = hubbed(on, None);
         let expected = if on { 200 } else { 501 };
-        for target in ["/v1/inbox", "/v1/inbox/rules"] {
+        for target in ["/v1/inbox", "/v1/inbox/rules", "/v1/inbox/rules/declared"] {
             let (status, body) = get(&mut hubbed, target);
             assert_eq!(status, expected, "steer {on}, {target}: {body}");
         }
-        // No build serves the declared rules or their confirmation yet.
-        let (status, body) = get(&mut hubbed, "/v1/inbox/rules/declared");
-        assert_eq!(status, 501, "steer {on}: {body}");
+        // Without a body it is refused for that where it is served.
+        let expected = if on { 400 } else { 501 };
         let (status, body) = send(&mut hubbed, 9, "/v1/inbox/rules/confirm", &json!({}));
-        assert_eq!(status, 501, "steer {on}: {body}");
+        assert_eq!(status, expected, "steer {on}: {body}");
         let (_, installation) = get(&mut hubbed, "/v1/installation");
         let text = installation.to_string();
         assert_eq!(text.contains("\"inbox\""), on, "steer {on}: {text}");
@@ -228,7 +233,7 @@ fn an_answer_of_the_person_is_written_where_the_item_was_raised_and_closes_it() 
 fn an_answer_that_did_not_see_the_rule_s_conflicts_and_one_that_did_overturns_it() {
     let (mut hubbed, clock, item) = with_a_question(None);
     let rules = in_force(vec![after_half_an_hour(Scope::Everywhere)], &[]);
-    hubbed.hub.define_standing(Arc::new(rules));
+    hubbed.hub.put_in_force(Arc::new(rules));
     let waits = one(&mut hubbed, item)
         .rule_takes
         .expect("the rule will take it");
@@ -451,15 +456,15 @@ fn of_two_commands_sent_at_once_the_second_is_judged_against_the_first() {
 fn an_item_past_its_deadline_takes_no_answer_and_names_no_rule_after_it() {
     let (mut hubbed, clock) = hubbed(true, None);
     let (text, item) = recommending(&hubbed, &clock, None, Some(ms(20 * 60_000)));
-    hubbed.hub.grow(vec![text]).expect("the log grows");
+    hubbed.hub.grow(launched(text)).expect("the log grows");
     for (wait, takes) in [(20, false), (30, false), (10, true)] {
-        hubbed.hub.define_standing(Arc::new(after_minutes(wait)));
+        hubbed.hub.put_in_force(Arc::new(after_minutes(wait)));
         let named = one(&mut hubbed, item).rule_takes;
         assert_eq!(named.is_some(), takes, "a wait of {wait} minutes");
     }
     // Rules that come into force later leave the person time first, and the item expires before that.
     clock.advance(ms(12 * 60_000));
-    hubbed.hub.define_standing(Arc::new(after_minutes(9)));
+    hubbed.hub.put_in_force(Arc::new(after_minutes(9)));
     let named = one(&mut hubbed, item).rule_takes;
     assert_eq!(
         named, None,
@@ -503,7 +508,7 @@ fn the_pages_of_the_list_give_each_item_once_in_its_order() {
         clock.advance(ms(1_000));
         let question = NeedsYouKind::Question {};
         let (text, _) = recommending_as(question, &hubbed, &clock, None, None, seed);
-        hubbed.hub.grow(vec![text]).expect("the log grows");
+        hubbed.hub.grow(launched(text)).expect("the log grows");
     }
     let until = clock.now().checked_add(ms(60_000)).expect("a time");
     let target = format!("/v1/inbox/{first}/defer");
@@ -622,7 +627,8 @@ fn the_time_that_an_item_names_for_a_rule_is_the_first_at_which_the_tick_takes_i
     let (text, item) = recommending(&before, &clock, None, None);
     let ten_days = ms(10 * 24 * 60 * 60_000);
     for wait in [5, 30] {
-        let (mut hubbed, clock) = hubbed_later(ten_days, vec![text.clone()], after_minutes(wait));
+        let (mut hubbed, clock) =
+            hubbed_later(ten_days, launched(text.clone()), after_minutes(wait));
         let named = one(&mut hubbed, item)
             .rule_takes
             .expect("a rule takes it")
@@ -686,11 +692,11 @@ fn a_rule_that_moved_in_its_file_is_named_there_and_begins_no_new_time() {
         Arc::new(InForce::new(vec![declared], &[]))
     };
     clock.advance(ms(5 * 60 * 60_000));
-    hubbed.hub.define_standing(at_line(1));
+    hubbed.hub.put_in_force(at_line(1));
     let named = |hubbed: &mut Hubbed| one(hubbed, item).rule_takes.expect("a rule takes it").at;
     let first = named(&mut hubbed);
     clock.advance(ms(60_000));
-    hubbed.hub.define_standing(at_line(7));
+    hubbed.hub.put_in_force(at_line(7));
     assert_eq!(named(&mut hubbed), first);
     let (_, body) = get(&mut hubbed, "/v1/inbox/rules");
     let rules: RulePage = serde_json::from_value(body).expect("the rules");
@@ -759,18 +765,19 @@ fn a_rule_that_reaches_a_project_put_below_its_own_leaves_the_person_time() {
         let rule = after_half_an_hour(Scope::Projects(vec![above]));
         Arc::new(in_force(vec![rule], &tree(parent)))
     };
-    hubbed.hub.define_standing(over(None));
+    hubbed.hub.put_in_force(over(None));
     let (text, item) = recommending(&hubbed, &clock, run, None);
-    hubbed.hub.grow(vec![text]).expect("the log grows");
+    hubbed.hub.grow(launched(text)).expect("the log grows");
     clock.advance(ms(5 * 60 * 60_000));
     assert!(one(&mut hubbed, item).rule_takes.is_none(), "the premise");
-    hubbed.hub.define_standing(over(Some(above)));
+    hubbed.hub.put_in_force(over(Some(above)));
     let named = one(&mut hubbed, item).rule_takes.map(|takes| takes.at);
     assert_eq!(named, clock.now().checked_add(ms(15 * 60_000)));
 }
 
 /// A project narrows the list to the items of its runs and of the runs of the projects below it,
-/// and the rules to those that hold in one of them. An item of no run is in no project.
+/// and the rules to those that hold in one of them: one that holds in a project alone, as a confirmed one
+/// does, holds in none below it. An item of no run is in no project.
 #[test]
 fn a_project_narrows_the_items_and_the_rules_to_it_and_those_below_it() {
     let (mut hubbed, clock) = hubbed(true, None);
@@ -797,24 +804,26 @@ fn a_project_narrows_the_items_and_the_rules_to_it_and_those_below_it() {
     let mut world = (*hubbed.hub.world).clone();
     world.projects = vec![(None, tree.to_vec())];
     hubbed.hub.define(world, None);
-    let rules = in_force(
-        vec![after_half_an_hour(Scope::Projects(vec![above]))],
-        &tree,
-    );
-    hubbed.hub.define_standing(Arc::new(rules));
     let (text, _) = recommending(&hubbed, &clock, None, None);
-    hubbed.hub.grow(vec![text]).expect("the log grows");
-    let mut held = |target: &str| {
-        let (status, body) = get(&mut hubbed, target);
-        assert_eq!(status, 200, "{target}: {body}");
-        body["items"].as_array().map(Vec::len)
-    };
-    assert_eq!(held("/v1/inbox"), Some(2));
-    assert_eq!(held("/v1/inbox/rules"), Some(1));
-    for (project, inside) in [(shop, 1), (above, 1), (beside, 0)] {
-        let items = held(&format!("/v1/inbox?project={project}"));
-        assert_eq!(items, Some(inside), "the items of {project}");
-        let rules = held(&format!("/v1/inbox/rules?project={project}"));
-        assert_eq!(rules, Some(inside), "the rules of {project}");
+    hubbed.hub.grow(launched(text)).expect("the log grows");
+    for (scope, in_shop) in [
+        (Scope::Projects(vec![above]), 1),
+        (Scope::Only(vec![above]), 0),
+    ] {
+        let rules = in_force(vec![after_half_an_hour(scope.clone())], &tree);
+        hubbed.hub.put_in_force(Arc::new(rules));
+        let mut held = |target: &str| {
+            let (status, body) = get(&mut hubbed, target);
+            assert_eq!(status, 200, "{target}: {body}");
+            body["items"].as_array().map(Vec::len)
+        };
+        assert_eq!(held("/v1/inbox"), Some(2));
+        assert_eq!(held("/v1/inbox/rules"), Some(1));
+        for (project, inside, holds) in [(shop, 1, in_shop), (above, 1, 1), (beside, 0, 0)] {
+            let items = held(&format!("/v1/inbox?project={project}"));
+            assert_eq!(items, Some(inside), "the items of {project}");
+            let rules = held(&format!("/v1/inbox/rules?project={project}"));
+            assert_eq!(rules, Some(holds), "the rules of {project}, {scope:?}");
+        }
     }
 }
