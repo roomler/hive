@@ -10,10 +10,10 @@ use proptest::prelude::*;
 use proptest::sample::{Index, select};
 use serde_json::{Value, json};
 
-use super::mask::{BARE, LAYERS, WORK, WORK_LEAST};
+use super::mask::{BARE, LAYERS, Share, WORK, WORK_LEAST, search};
 use super::places::{Token, tokens};
 use super::steps;
-use super::views::{Escapes, View, around};
+use super::views::{Escapes, LONGEST, View, around};
 use super::{Finder, Hit, Masked, Place, Rewritten, Why, mask};
 
 /// A value with a quotation mark, a backslash before a letter that is an escape, and a letter past
@@ -482,6 +482,118 @@ fn a_hit_that_cuts_a_character_takes_it_whole() {
         }
     }
     assert_eq!(masked("xäbc€y", &Cutting), "x[masked: looks like cutting]y");
+    // Of a character that was cut before the text began nothing more can be taken.
+    let written = rewritten(b"\xa4bc\xe2\x82\xac y", &Cutting);
+    assert_eq!(written.text(), b"[masked: looks like cutting] y");
+}
+
+/// A value that only the words of a handle and the text beside them make covers what it takes of the text
+/// that came: of a place that it touches the whole, and beside one to the byte. No other place is taken
+/// in, and each secret of those that become one is told.
+#[test]
+fn a_value_that_the_handles_make_covers_what_it_touches_and_no_more() {
+    const OTHER: &str = "another-planted-1";
+    const B: &str = "vault:acme/b";
+    const MADE: &str = "vault:made/c";
+    let came = format!("{EVEN} mid {OTHER}");
+    // The first value takes the bytes 0 to 17, and the second 22 to 39.
+    for (made, text, places) in [
+        // It begins between the two, two bytes behind the first, and right behind the first.
+        (
+            "id vault:acme/b",
+            format!("{HANDLE} m[{B}]"),
+            vec![(0..17, vec![HANDLE]), (19..39, vec![B, MADE])],
+        ),
+        (
+            " mid vault:acme/b",
+            format!("[{HANDLE}][{B}]"),
+            vec![(0..17, vec![HANDLE]), (17..39, vec![B, MADE])],
+        ),
+        // It ends inside the words of the second.
+        (
+            "id vault:acme",
+            format!("{HANDLE} m[{B}]"),
+            vec![(0..17, vec![HANDLE]), (19..39, vec![B, MADE])],
+        ),
+        // It ends between the two, and right before the second.
+        (
+            "db mi",
+            format!("[{HANDLE}]d {B}"),
+            vec![(0..20, vec![HANDLE, MADE]), (22..39, vec![B])],
+        ),
+        (
+            "db mid ",
+            format!("[{HANDLE}][{B}]"),
+            vec![(0..22, vec![HANDLE, MADE]), (22..39, vec![B])],
+        ),
+        // It goes from the one into the other.
+        (
+            "db mid vault",
+            HANDLE.to_owned(),
+            vec![(0..39, vec![HANDLE, B, MADE])],
+        ),
+    ] {
+        let finder = Planted::new(&[(EVEN, HANDLE), (OTHER, B), (made, MADE)]);
+        let written = rewritten(came.as_bytes(), &finder);
+        assert_eq!(String::from_utf8_lossy(written.text()), text, "{made}");
+        let told = written
+            .places()
+            .iter()
+            .map(|place| (place.was.clone(), place.secrets.clone()));
+        let places = places.into_iter();
+        let places = places.map(|(was, names)| (was, names.into_iter().map(handle).collect()));
+        assert_eq!(
+            told.collect::<Vec<_>>(),
+            places.collect::<Vec<_>>(),
+            "{made}"
+        );
+    }
+}
+
+/// A value that ends with the marks before a number takes nothing of the number.
+#[test]
+fn a_number_right_behind_a_value_stays() {
+    let finder = Planted::one("planted0value0one\":");
+    let came = br#"{"planted0value0one":123}"#;
+    assert_eq!(
+        rewritten(came, &finder).text(),
+        br#"{"vault:acme/reports-db":123}"#
+    );
+}
+
+/// A short text counts as one of [`WORK_LEAST`] bytes, so that one with many layers is read to its end.
+#[test]
+fn a_short_text_with_many_layers_is_read_to_its_end() {
+    let many = format!(
+        "{}\\{} %{}",
+        "\\n a line ".repeat(90),
+        "x5c".repeat(6),
+        "25".repeat(6)
+    );
+    assert!(many.len() < 1088, "{}", many.len());
+    assert_eq!(mask(many.as_bytes(), &Planted::one(EVEN)), Masked::Clean);
+}
+
+/// Of a long text the layers under an escape hold as much on each side of it as what is searched for can
+/// take, with room for an escape of each layer, and no more.
+#[test]
+fn an_escape_in_a_long_text_costs_what_stands_beside_it() {
+    let finder = Planted::one(EVEN);
+    let plain = "a line of a text. ".repeat(500);
+    let text = format!("{plain}\\n{plain}");
+    let mut left = usize::MAX;
+    let mut share = Share {
+        least: WORK_LEAST,
+        layers: usize::MAX,
+        left: &mut left,
+    };
+    let mut hits = Vec::new();
+    assert_eq!(
+        search(text.as_bytes(), &finder, &mut hits, &mut share),
+        Ok(())
+    );
+    let side = 2 * finder.longest() + LONGEST * (LAYERS + 1);
+    assert_eq!((hits, usize::MAX - left), (Vec::new(), 2 * side));
 }
 
 #[test]
