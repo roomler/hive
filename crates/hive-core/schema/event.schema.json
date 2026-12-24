@@ -2562,13 +2562,34 @@
           "type": "null"
         },
         "data": {
-          "$ref": "#/$defs/budget.refused"
+          "$ref": "#/$defs/budget.refused.v1"
         },
         "kind": {
           "const": "budget.refused"
         },
         "version": {
           "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/budget.refused"
+        },
+        "kind": {
+          "const": "budget.refused"
+        },
+        "version": {
+          "const": 2
         }
       },
       "required": [
@@ -3237,6 +3258,92 @@
           "const": "template"
         }
       ]
+    },
+    "AskedBound": {
+      "description": "A budget as it stood when it bound a piece of work: it refused the work, lowered its tier, or\nleft an account out. A leaf type.\n\nSerialised as `{\"place\":{\"kind\":\"project\",\"project\":\"<id>\"},\"day\":{\"from\":\"...\",\"until\":\"...\"},\n\"cap\":80000000,\"unit\":\"money\",\"spent\":60000000,\"unpriced\":0,\"held\":15000000,\"pin\":null,\n\"cure\":\"wait\"}`.",
+      "type": "object",
+      "properties": {
+        "cap": {
+          "description": "The cap that it had then.",
+          "$ref": "#/$defs/Money"
+        },
+        "cure": {
+          "description": "What lets a worker through that was asked for on a model with no price: a price for that model.\n\nSerialised as `{\"asked_price\":{\"model\":\"...\"}}`.",
+          "type": "object",
+          "properties": {
+            "asked_price": {
+              "description": "The model that the worker was asked for.",
+              "$ref": "#/$defs/AskedModel"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "asked_price"
+          ]
+        },
+        "day": {
+          "description": "The day that it counted, or `None` for a budget of a run, which has no day.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BudgetDay"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "held": {
+          "description": "What it held then for work that was placed and had not spent yet.",
+          "$ref": "#/$defs/Money"
+        },
+        "pin": {
+          "type": "null"
+        },
+        "place": {
+          "description": "The place of the budget.",
+          "$ref": "#/$defs/BoundPlace"
+        },
+        "spent": {
+          "description": "What its place had spent then, by the requests whose cost is known.",
+          "$ref": "#/$defs/Money"
+        },
+        "unit": {
+          "description": "What the cap and the spend count.",
+          "$ref": "#/$defs/BudgetUnit"
+        },
+        "unpriced": {
+          "description": "The requests of its place whose cost was not known then.",
+          "$ref": "#/$defs/Count"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "place",
+        "cap",
+        "unit",
+        "spent",
+        "unpriced",
+        "held",
+        "cure"
+      ]
+    },
+    "AskedModel": {
+      "description": "The model that a worker was asked for: the one that it would have started on.\n\nSerialised as `{\"model\":\"...\"}`.",
+      "type": "object",
+      "properties": {
+        "model": {
+          "description": "The model by its id, or by the short name that the call used, such as `opus`, where nobody can\nsay which model that name gives, so that the family is known. `None` where nobody knows either.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DialSetting"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
     },
     "Attempt": {
       "description": "Which attempt at a request a retry is: a whole number from 2, for the first retry, to\n4294967295. The first attempt is no retry. A leaf type.\n\nSerialised as the number: `2`.",
@@ -9408,12 +9515,11 @@
       ]
     },
     "budget.refused": {
-      "description": "`budget.refused`: a budget refused a piece of work.\n\nThe envelope says whose work it was, as far as it is known: the run, and the agent and the\nsession that asked for a worker. The budget stands beside it with what was spent at the refusal,\nwhich may be more than when it was reached. Work that waits only for money that is held for\nother work is asked for again and is not refused, so no cure of a refusal is `wait`. It names no\nactor. Serialised as `{\"reached\":\"<id>\",\"work\":\"worker\",\"tier\":\"deep\",\"bound\":{\"place\":\n{\"kind\":\"run\",\"run\":\"<id>\"},\"day\":null,\"cap\":80000000,\"unit\":\"money\",\"spent\":79100000,\n\"unpriced\":0,\"held\":0,\"pin\":null,\"cure\":\"cap\"},\"left_out\":[]}`.",
+      "description": "`budget.refused`: a budget refused a piece of work.\n\nThe envelope says whose work it was, as far as it is known: the run, and the agent and the\nsession that asked for a worker. The budget stands beside it with what was spent at the refusal,\nwhich may be more than when it was reached. Work that waits only for money that is held for\nother work is asked for again and is not refused, so no cure of a refusal is `wait`. It names no\nactor.\n\nThe second version says one more cure: a price for the model that a worker was asked for, which is\nnot the one of its tier ([`BudgetCure::AskedPrice`]). A refusal is written in the lowest version\nthat holds it, so one with any other cure is written in the first, byte for byte as before the\nsecond. Serialised as `{\"reached\":\"<id>\",\"work\":\"worker\",\"tier\":\"deep\",\"bound\":{\"place\":\n{\"kind\":\"run\",\"run\":\"<id>\"},\"day\":null,\"cap\":80000000,\"unit\":\"money\",\"spent\":79100000,\n\"unpriced\":0,\"held\":0,\"pin\":null,\"cure\":\"cap\"},\"left_out\":[]}`, and in the second version with\n`\"cure\":{\"asked_price\":{\"model\":\"...\"}}`.",
       "type": "object",
       "properties": {
         "bound": {
-          "description": "The budget as it stood, and what would have let the work through.",
-          "$ref": "#/$defs/BudgetBound"
+          "$ref": "#/$defs/AskedBound"
         },
         "left_out": {
           "description": "The accounts that were left out before the work was refused, in the order in which they\nwere. Where the budget is an account's, that account is one of them.",
@@ -9423,7 +9529,50 @@
           }
         },
         "reached": {
-          "description": "The budget that refused it: the id of the event `budget.reached`. It is named wherever the\nbudget is reached, whatever the cure, and `None` where the cure is `price` and the money is\nnot spent, since a missing price alone is no reached budget.",
+          "description": "The budget that refused it: the id of the event `budget.reached`. It is named wherever the\nbudget is reached, whatever the cure, and `None` where the cure is a price and the money is\nnot spent, since a missing price alone is no reached budget.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EventId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tier": {
+          "description": "The tier that the rules gave the work.",
+          "$ref": "#/$defs/Tier"
+        },
+        "work": {
+          "description": "What was refused.",
+          "$ref": "#/$defs/BudgetWork"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "work",
+        "tier",
+        "bound",
+        "left_out"
+      ]
+    },
+    "budget.refused.v1": {
+      "description": "The first version of `budget.refused`, which this build writes for every other cure and reads\nthrough the upcast of the second. Serialised as the second is.",
+      "type": "object",
+      "properties": {
+        "bound": {
+          "description": "The budget as it stood.",
+          "$ref": "#/$defs/BudgetBound"
+        },
+        "left_out": {
+          "description": "The accounts that were left out before.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LeftOut"
+          }
+        },
+        "reached": {
+          "description": "The budget that refused it.",
           "anyOf": [
             {
               "$ref": "#/$defs/EventId"

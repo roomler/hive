@@ -726,6 +726,7 @@ pub(in crate::event) const NAMED: &[(&str, &str, What)] = &[
         "/budget(account)/account(fingerprint)/fingerprint",
         Label,
     ),
+    ("budget.refused", "/bound/cure/asked_price/model", Label),
     ("budget.refused", "/bound/pin/rule", RULE),
     (
         "budget.refused",

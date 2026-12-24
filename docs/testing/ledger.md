@@ -20,7 +20,7 @@ Row `kind`. The current version of each kind of the ledger of kinds, by its gold
 | `analysis.proposal_made` | analysis, version 1 | [crates/hive-core/golden/analysis.proposal_made/v1.jsonl](../../crates/hive-core/golden/analysis.proposal_made/v1.jsonl) | tested |
 | `artifact.produced` | artifact, version 1 | [crates/hive-core/golden/artifact.produced/v1.jsonl](../../crates/hive-core/golden/artifact.produced/v1.jsonl) | tested |
 | `budget.reached` | budget, version 1 | [crates/hive-core/golden/budget.reached/v1.jsonl](../../crates/hive-core/golden/budget.reached/v1.jsonl) | tested |
-| `budget.refused` | budget, version 1 | [crates/hive-core/golden/budget.refused/v1.jsonl](../../crates/hive-core/golden/budget.refused/v1.jsonl) | tested |
+| `budget.refused` | budget, version 2 | [crates/hive-core/golden/budget.refused/v2.jsonl](../../crates/hive-core/golden/budget.refused/v2.jsonl) | tested |
 | `budget.set` | budget, version 1 | [crates/hive-core/golden/budget.set/v1.jsonl](../../crates/hive-core/golden/budget.set/v1.jsonl) | tested |
 | `import.progressed` | import, version 1 | [crates/hive-core/golden/import.progressed/v1.jsonl](../../crates/hive-core/golden/import.progressed/v1.jsonl) | tested |
 | `loop.iteration` | loop, version 1 | [crates/hive-core/golden/loop.iteration/v1.jsonl](../../crates/hive-core/golden/loop.iteration/v1.jsonl) | tested |

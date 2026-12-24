@@ -11,19 +11,24 @@
 //! once, for a run or for a budget and its day, until the cap changes, and a needs-you item of the
 //! kind `budget` names it. The second is written for each piece of work that was refused, where
 //! that work stands, and names the first. Work that was refused only because its model has no price
-//! names none, since a missing price reaches no budget. That a refusal names a budget on record, and
-//! that a budget is reached once, span several events and are the findings of a projection. Only Hive
-//! writes these kinds, and none of them has a key.
+//! names none, since a missing price reaches no budget. That model is the one of the tier, or the
+//! one that a worker was asked for, which the second version of the kind says. That a refusal names
+//! a budget on record, and that a budget is reached once, span several events and are the findings
+//! of a projection. Only Hive writes these kinds, and none of them has a key.
 
-use schemars::JsonSchema;
+use std::borrow::Cow;
+
+use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
+use super::kind::{read_kind, sealed};
 use super::{Depth, EventError, EventFields, EventId, Keying, Kind, Version, Who};
 use crate::cost::{Count, Money};
 use crate::decider::PersonDecider;
 use crate::id::{ProjectId, RunId};
 use crate::name::RuleName;
-use crate::placement::{AccountRef, Tier};
+use crate::placement::{AccountRef, DialSetting, Tier};
 use crate::time::Timestamp;
 
 /// Where a budget stands. A leaf type.
@@ -183,14 +188,20 @@ pub struct BudgetDay {
 /// session that asked for a worker. The budget stands beside it with what was spent at the refusal,
 /// which may be more than when it was reached. Work that waits only for money that is held for
 /// other work is asked for again and is not refused, so no cure of a refusal is `wait`. It names no
-/// actor. Serialised as `{"reached":"<id>","work":"worker","tier":"deep","bound":{"place":
+/// actor.
+///
+/// The second version says one more cure: a price for the model that a worker was asked for, which is
+/// not the one of its tier ([`BudgetCure::AskedPrice`]). A refusal is written in the lowest version
+/// that holds it, so one with any other cure is written in the first, byte for byte as before the
+/// second. Serialised as `{"reached":"<id>","work":"worker","tier":"deep","bound":{"place":
 /// {"kind":"run","run":"<id>"},"day":null,"cap":80000000,"unit":"money","spent":79100000,
-/// "unpriced":0,"held":0,"pin":null,"cure":"cap"},"left_out":[]}`.
+/// "unpriced":0,"held":0,"pin":null,"cure":"cap"},"left_out":[]}`, and in the second version with
+/// `"cure":{"asked_price":{"model":"..."}}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Refused {
     /// The budget that refused it: the id of the event `budget.reached`. It is named wherever the
-    /// budget is reached, whatever the cure, and `None` where the cure is `price` and the money is
+    /// budget is reached, whatever the cure, and `None` where the cure is a price and the money is
     /// not spent, since a missing price alone is no reached budget.
     pub reached: Option<EventId>,
     /// What was refused.
@@ -204,30 +215,143 @@ pub struct Refused {
     pub left_out: Vec<LeftOut>,
 }
 
+/// The second version of `budget.refused`, which says the model that a worker was asked for.
+const SECOND: Version = match Version::new(2) {
+    Some(version) => version,
+    None => Version::FIRST,
+};
+
+/// The first version of `budget.refused`, which this build writes for every other cure and reads
+/// through the upcast of the second. Serialised as the second is.
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RefusedV1 {
+    /// The budget that refused it.
+    reached: Option<EventId>,
+    /// What was refused.
+    work: BudgetWork,
+    /// The tier that the rules gave the work.
+    tier: Tier,
+    /// The budget as it stood.
+    bound: BudgetBound,
+    /// The accounts that were left out before.
+    left_out: Vec<LeftOut>,
+}
+
+// The list names the second version alone, so the first says by hand that it is of the list.
+impl sealed::Listed for RefusedV1 {}
+
+impl Kind for RefusedV1 {
+    const NAME: &'static str = Refused::NAME;
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = Refused::DEPTH;
+    const WHO: Who = Refused::WHO;
+    const KEYING: Keying = Refused::KEYING;
+}
+
 impl Kind for Refused {
     const NAME: &'static str = "budget.refused";
-    const VERSION: Version = Version::FIRST;
+    const VERSION: Version = SECOND;
+    const OLDEST: Version = Version::FIRST;
     const DEPTH: (Depth, Depth) = (Depth::Installation, Depth::Turn);
     const WHO: Who = Who::Absent;
     const KEYING: Keying = Keying::Unkeyed;
 
     /// It names a reached budget where a higher cap would let the work through, and where only a price
-    /// would, exactly if the cap is spent. Work that only waits is not refused. Each budget has a day
-    /// exactly where its place has one.
+    /// would, exactly if the cap is spent. Work that only waits is not refused. A worker alone is asked
+    /// for on a model that is not the one of its tier, and no pin holds that model. Each budget has a
+    /// day exactly where its place has one.
     fn check(&self, _event: &EventFields) -> Result<(), EventError> {
-        let named = match self.bound.cure {
+        let as_spent = self.reached.is_some() == self.bound.is_spent();
+        let named = match &self.bound.cure {
             BudgetCure::Cap => self.reached.is_some(),
-            BudgetCure::Price => self.reached.is_some() == self.bound.is_spent(),
+            BudgetCure::Price => as_spent,
             BudgetCure::Wait => false,
+            BudgetCure::AskedPrice(_) => {
+                as_spent && self.work == BudgetWork::Worker && self.bound.pin.is_none()
+            }
         };
-        if !named {
+        if !(named && self.bound.has_its_day()) {
             return Err(EventError::Budget);
         }
-        let of_accounts = self.left_out.iter().filter_map(LeftOut::bound);
-        core::iter::once(&self.bound)
-            .chain(of_accounts)
-            .try_for_each(BudgetBound::check)
+        let mut of_accounts = self.left_out.iter().filter_map(LeftOut::bound);
+        of_accounts.try_for_each(BudgetBound::check)
     }
+
+    /// The second version for a refusal that asks for a price of the model that the worker was asked
+    /// for, and the first for every other.
+    fn version(&self) -> Version {
+        match self.bound.cure {
+            BudgetCure::AskedPrice(_) => SECOND,
+            BudgetCure::Cap | BudgetCure::Price | BudgetCure::Wait => Version::FIRST,
+        }
+    }
+
+    /// The second version says the cure of the second version alone, since this build writes every
+    /// other refusal in the first.
+    fn schema(generator: &mut SchemaGenerator) -> Schema {
+        let mut schema = Self::json_schema(generator);
+        let bound = generator.subschema_for::<AskedBound>();
+        let properties = schema.get_mut("properties");
+        if let Some(properties) = properties.and_then(serde_json::Value::as_object_mut) {
+            properties.insert("bound".to_owned(), bound.to_value());
+        }
+        schema
+    }
+
+    /// The first version, which this build writes for every refusal but one for the price of the model
+    /// that a worker was asked for.
+    fn older_schemas(generator: &mut SchemaGenerator) -> Vec<(Version, Schema)> {
+        vec![(Version::FIRST, RefusedV1::json_schema(generator))]
+    }
+
+    /// The first version holds the same facts, and says no model.
+    fn upcast(version: Version, data: &RawValue) -> Result<Self, EventError> {
+        let old: RefusedV1 = read_kind(version, data)?;
+        Ok(Self {
+            reached: old.reached,
+            work: old.work,
+            tier: old.tier,
+            bound: old.bound,
+            left_out: old.left_out,
+        })
+    }
+}
+
+/// The schema of the budget that refused a worker for the price of the model that it was asked for: a
+/// [`BudgetBound`] with that cure and no pin.
+struct AskedBound;
+
+impl JsonSchema for AskedBound {
+    fn schema_name() -> Cow<'static, str> {
+        "AskedBound".into()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let mut schema = BudgetBound::json_schema(generator);
+        let cure = AskedPrice::json_schema(generator);
+        let properties = schema.get_mut("properties");
+        if let Some(properties) = properties.and_then(serde_json::Value::as_object_mut) {
+            properties.insert("cure".to_owned(), cure.to_value());
+            properties.insert("pin".to_owned(), serde_json::json!({ "type": "null" }));
+        }
+        schema
+    }
+}
+
+/// What lets a worker through that was asked for on a model with no price: a price for that model.
+///
+/// Serialised as `{"asked_price":{"model":"..."}}`.
+// It is the schema of [`BudgetCure::AskedPrice`].
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(
+    dead_code,
+    reason = "it gives the schema of a variant that the enum leaves out"
+)]
+struct AskedPrice {
+    /// The model that the worker was asked for.
+    asked_price: AskedModel,
 }
 
 /// A budget as it stood when it bound a piece of work: it refused the work, lowered its tier, or
@@ -267,13 +391,18 @@ impl BudgetBound {
     }
 
     /// A budget has a day exactly where its place is no run, and the day starts before it ends.
-    pub(crate) fn check(&self) -> Result<(), EventError> {
-        let fits = match (&self.place, &self.day) {
+    fn has_its_day(&self) -> bool {
+        match (&self.place, &self.day) {
             (BoundPlace::Run { .. }, day) => day.is_none(),
             (_, Some(day)) => day.from < day.until,
             (_, None) => false,
-        };
-        if fits {
+        }
+    }
+
+    /// The rules of a budget that bound a tier: it has its day, and what would have let the work
+    /// through is no price of another model than the one of the tier.
+    pub(crate) fn check(&self) -> Result<(), EventError> {
+        if self.has_its_day() && !matches!(self.cure, BudgetCure::AskedPrice(_)) {
             Ok(())
         } else {
             Err(EventError::Budget)
@@ -310,7 +439,10 @@ pub enum BoundPlace {
 /// What would have let the work through that a budget bound.
 ///
 /// Serialised as `"cap"`, `"price"` or `"wait"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
+// Its schema has these three alone. The fourth, `{"asked_price":{"model":"..."}}`, stands in the second
+// version of a refusal and nowhere else, and that version has a schema of its own for it, so no other
+// version of a kind that holds a cure changes its form.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum BudgetCure {
     /// A higher cap, or the next day of a budget of a day.
@@ -319,6 +451,23 @@ pub enum BudgetCure {
     Price,
     /// Time: the budget held the money for other work, which spends it or ends.
     Wait,
+    /// A price for the model that a worker was asked for: the price table has none for it, or nobody
+    /// knows which it is, and no cap lets that through. It is said where that model is not the one of
+    /// the tier, as of a fork, of a worker whose tier no call can name, and of one that the router has
+    /// no tier for.
+    #[schemars(skip)]
+    AskedPrice(AskedModel),
+}
+
+/// The model that a worker was asked for: the one that it would have started on.
+///
+/// Serialised as `{"model":"..."}`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AskedModel {
+    /// The model by its id, or by the short name that the call used, such as `opus`, where nobody can
+    /// say which model that name gives, so that the family is known. `None` where nobody knows either.
+    pub model: Option<DialSetting>,
 }
 
 /// An account that a placement passed over. A leaf type.
@@ -538,10 +687,18 @@ mod tests {
 
     /// A budget as it stood, by its place, its day, its pin and its cure.
     fn bound(place: &str, day: &str, pin: &str, cure: &str) -> String {
+        bound_by(place, day, pin, &format!(r#""{cure}""#))
+    }
+
+    /// The same, with the cure as the text of its value.
+    fn bound_by(place: &str, day: &str, pin: &str, cure: &str) -> String {
         format!(
-            r#"{{"place":{place},"day":{day},"cap":80000000,"unit":"money","spent":79100000,"unpriced":0,"held":500000,"pin":{pin},"cure":"{cure}"}}"#
+            r#"{{"place":{place},"day":{day},"cap":80000000,"unit":"money","spent":79100000,"unpriced":0,"held":500000,"pin":{pin},"cure":{cure}}}"#
         )
     }
+
+    /// The cure of the second version alone.
+    const ASKED: &str = r#"{"asked_price":{"model":"claude-opus-5-6"}}"#;
 
     fn refused(reached: &str, work: &str, bound: &str, left_out: &str) -> String {
         format!(
@@ -551,6 +708,112 @@ mod tests {
 
     fn refusal(data: &str, actor: &str, depth: Depth) -> String {
         text(EVENT, "budget.refused", data, actor, depth)
+    }
+
+    /// The same event in the second version.
+    fn second(event: &str) -> String {
+        let second = event.replace(r#""version":1,"#, r#""version":2,"#);
+        assert_ne!(second, event);
+        second
+    }
+
+    #[test]
+    fn a_refusal_for_the_price_of_the_asked_model_is_of_the_second_version_alone() {
+        let of = |cure: &str| {
+            let bound = bound_by(OF_RUN, "null", "null", cure);
+            refusal(&refused("null", "worker", &bound, ""), "null", Depth::Turn)
+        };
+        for (cure, model) in [
+            (ASKED, Some("claude-opus-5-6")),
+            (r#"{"asked_price":{"model":null}}"#, None),
+        ] {
+            let event = round_trip(&second(&of(cure)));
+            assert_eq!(event.data.version(), SECOND, "{cure}");
+            let crate::event::Data::BudgetRefused(refused) = &event.data else {
+                panic!("{event:?} is no refusal");
+            };
+            let BudgetCure::AskedPrice(asked) = &refused.bound.cure else {
+                panic!("{refused:?} says another cure");
+            };
+            assert_eq!(asked.model.as_ref().map(DialSetting::as_str), model);
+            assert!(read(&of(cure)).is_err(), "{cure} in the first version");
+        }
+        let price = of(r#""price""#);
+        assert_eq!(round_trip(&price).data.version(), Version::FIRST);
+        assert!(read(&second(&price)).is_err(), "one fact has one text");
+        for unread in [
+            r#""asked_price""#,
+            r#"{"asked_price":null}"#,
+            r#"{"asked_price":{"model":null,"tier":"deep"}}"#,
+            r#"{"price":null}"#,
+        ] {
+            assert!(read(&second(&of(unread))).is_err(), "{unread}");
+        }
+        // As with each fact that may be missing, one that is left out reads as `null`, which is written.
+        let left_out = read(&second(&of(r#"{"asked_price":{}}"#))).expect("it reads");
+        let unknown = second(&of(r#"{"asked_price":{"model":null}}"#));
+        assert_eq!(left_out, read(&unknown).expect("it reads"));
+    }
+
+    #[test]
+    fn the_price_of_the_asked_model_is_said_of_a_worker_that_a_budget_refused_and_of_nothing_else()
+    {
+        let reached = format!(r#""{OTHER}""#);
+        let pin = r#"{"rule":"net-and-media","project":null}"#;
+        for (named, work, pin, spent, reads) in [
+            ("null", "worker", "null", 79_999_999, true),
+            (reached.as_str(), "worker", "null", 80_000_000, true),
+            (reached.as_str(), "worker", "null", 79_999_999, false),
+            ("null", "worker", "null", 80_000_000, false),
+            // A session is launched on the model of its tier, and a pin gives a tier.
+            ("null", "launch", "null", 79_999_999, false),
+            ("null", "worker", pin, 79_999_999, false),
+        ] {
+            let bound = bound_by(OF_RUN, "null", pin, ASKED)
+                .replace(r#""spent":79100000"#, &format!(r#""spent":{spent}"#));
+            let event = second(&refusal(
+                &refused(named, work, &bound, ""),
+                "null",
+                Depth::Turn,
+            ));
+            if reads {
+                round_trip(&event);
+            } else {
+                assert_eq!(
+                    read(&event).unwrap_err(),
+                    EventError::Budget,
+                    "{named} {work} {pin} {spent}"
+                );
+            }
+        }
+        // It has its day as every budget has.
+        for (place, day, reads) in [
+            (PROJECT, DAY, true),
+            (PROJECT, "null", false),
+            (OF_RUN, DAY, false),
+        ] {
+            let bound = bound_by(place, day, "null", ASKED);
+            let event = second(&refusal(
+                &refused("null", "worker", &bound, ""),
+                "null",
+                Depth::Turn,
+            ));
+            assert_eq!(read(&event).is_ok(), reads, "{place} {day}");
+        }
+        // No account is left out for it, and a refusal with such an account is of neither version.
+        let left_out = format!(
+            r#"{{"account":null,"why":{{"kind":"budget","bound":{}}}}}"#,
+            bound_by(ACCOUNT, DAY, "null", ASKED)
+        );
+        let whole = bound(OF_RUN, "null", "null", "cap");
+        let event = refusal(
+            &refused(&reached, "worker", &whole, &left_out),
+            "null",
+            Depth::Turn,
+        );
+        for event in [second(&event), event] {
+            assert!(read(&event).is_err(), "{event}");
+        }
     }
 
     #[test]
