@@ -297,6 +297,10 @@ const FORMS: &[(&str, Asks)] = &[
     ("detect <run>", Asks::With(&["detect {run} --all"])),
     ("detect rate", Asks::Left("it writes a rating")),
     ("detect ratings", Asks::With(&["detect ratings"])),
+    (
+        "project show",
+        Asks::Left("it prints what the project files say, and no file holds a value of the vault"),
+    ),
     ("rules", Asks::With(&["rules"])),
     ("check", Asks::With(&["check"])),
     ("db check", Asks::With(&["db check"])),
