@@ -92,6 +92,8 @@ cause: context
 ## Open questions
 ```
 
+The agent writes the nine sections in one turn, and a text of its own above them is no part of the handoff. A section that it left out is taken from a pack, and one that nothing is known of says so. The document passes the [sanitizer](sanitizer.md) before it is stored, and one that cannot be checked is not stored.
+
 The headings are the ones already in use across about eight hundred existing handoffs, so those can be imported without rewriting them.
 
 ## What this replaces

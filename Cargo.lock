@@ -1157,6 +1157,7 @@ dependencies = [
  "hive-api",
  "hive-core",
  "hive-registry",
+ "hive-rules",
  "hive-store",
  "hive-testkit",
  "jiff",
