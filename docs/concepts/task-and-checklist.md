@@ -29,6 +29,28 @@ An agent ticking its own box is the weakest evidence. Items that matter name a s
 
 The person's answer on a review item is the decision, and the tick is its effect, for the same task, item and person. An answer that is overturned later leaves the tick, and Hive shows the difference until the person takes the tick back. That is an event of its own, `task.item_unchecked`, which names the tick, and only a person causes it.
 
+## Who may do what
+
+A new task is `todo`, whoever makes it and whether or not it has an owner already.
+
+| Who | May |
+|---|---|
+| the person | make, give, change, close and drop any task that Hive keeps, and tick the person's own lines |
+| the head of a run, which is an agent that no other started | the same in its run, but for the lines of the person: it ticks none, takes none away, and drops no task that has one open. A line that the person wrote for somebody else to tick is the person's in the same way |
+| any other agent | make a task for itself, move the status of its own task until it is closed, and add lines to it |
+| the owner of a task | tick the lines of the agent |
+
+Nobody closes a task that has an open line, the person included.
+
+- **A script** ticks its line when it ends with the exit code 0, with how long it took and what it printed. Where it fails, that is recorded with its output, the line stays open, and it runs again once the task went back to work and into review.
+- **A verifier** ticks a line that names its role, and only where Hive gave it that role and it never owned the task. It may be a worker of the owner.
+- **A line of the person** is asked for last, once no other line is open and the task is in review.
+- A line is never rewritten. A changed line is a new one with a tick of its own, and the old one goes, with its tick.
+- **A tick stands while the task is worked on for the first time**, also where it goes from review back to work. A task that was done and is taken up again, which a worker cannot do, needs each tick anew, whoever gave it: the earlier ticks judged the work as it stood then. They stay to be read, with their times. A tick names what it judged, so a review or a script that began before the task was taken back ticks nothing after it.
+- The changes and ticks of a task stand in the order in which Hive took them, also where a clock was set back.
+- An agent that ended changes nothing more, and a checklist has 50 lines at the most.
+- A task that mirrors a harness's own list is read only: the harness moves it.
+
 ## How it fits
 
 ```mermaid
@@ -76,7 +98,7 @@ task:
     - { text: "sample file opens in a spreadsheet",  by: person,                                  done: false }
 ```
 
-## Open questions
+## Decided
 
-- Two-way sync with a tracker, or publish only? Publish only is the proposal for a start. Two-way sync means conflicts.
-- Should a coordinator be allowed to mark a task done when a person-checked item is still open? The proposal is no: the task stays `in review`.
+- A tracker is told and never asked: Hive publishes a task to its ticket, and nothing that the tracker says changes a task. A sync in both directions would mean conflicts.
+- A coordinator cannot mark a task done while a line of the person is open. The task stays `in review`.
