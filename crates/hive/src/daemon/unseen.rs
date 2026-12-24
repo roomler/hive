@@ -7,8 +7,9 @@
 //! (`quiet.rs`, The end), the hub ends `lost` each session that came due here and that:
 //!
 //! - the tree holds, started or only met, with no end, and Hive did not launch;
-//! - the watch of the harnesses does not hold: no hook and no record of this node names a live
-//!   process of it, by the id and the time at which the system made the process (`watch.rs`);
+//! - the watch of the harnesses does not hold, and no harness that it knows may still wait in
+//!   (`Watched::may_wait`): no hook and no record of this node names a live process of it, by the id
+//!   and the time at which the system made the process (`watch.rs`);
 //! - no look of the importer read on in its transcripts, or first found them, within the day
 //!   (`Quiet::moved_since`, which counts every look that read, the first after a start among them,
 //!   since what it reads grew while no daemon ran);

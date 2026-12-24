@@ -109,12 +109,12 @@
 //! A read that the system refuses says nothing of the file, as where another program holds it for a
 //! moment or the daemon has too many files open. The start says so once and goes on, and each tick
 //! reads again, holds then what the start would have held, and asks of it at once. A session that a
-//! hook or a record named since stays as they named it, but where the last start of it named no harness,
-//! by the file or since: what came before the file read is laid over the file in the order of its times. Until a read passes nobody can
-//! say that no session has one, so the daemon knows no session that its hooks or its record alone name,
-//! and ends none as its process goes, but those of which a start named the harness since. The silence
-//! of one whose process is gone ends it then (`quiet.rs`, `unseen.rs`). Until a read passes nothing is
-//! written either, so that no file that is good is lost to one that the daemon could not read.
+//! hook or a record named since stays as they named it, but where the last start of it named no harness, by
+//! the file or since: then nothing holds it. Until a read passes nobody can say that no session has one, so
+//! the daemon knows no session that its hooks or its record alone name, and ends none as its process goes,
+//! but those of which a start named the harness since. The silence of one whose process is gone ends it then
+//! (`quiet.rs`, `unseen.rs`). Until a read passes nothing is written either, so that no file that is good is
+//! lost to one that the daemon could not read.
 //!
 //! # A restart of the system
 //!
@@ -264,7 +264,6 @@ impl KeptHold {
                 made: self.made,
             }),
             fired: self.fired.min(now),
-            since: self.fired.min(now),
             found_gone: false,
             record: self.by_record.then_some(self.made),
             untold: true,
@@ -395,8 +394,8 @@ impl Watched {
         }
     }
 
-    /// Holds what `kept`, the file of the daemon before, says, beside what the hooks and the records said since
-    /// the start at `started`.
+    /// Holds what `kept`, the file of the daemon before, says, beside what the hooks and the records said
+    /// since the start at `started`.
     fn take_up_what_was_kept(&mut self, kept: KeptWatch, started: Timestamp) {
         // A file of an earlier build names no process but those that hold a session.
         let holding = kept.held.iter().map(|hold| KeptNaming {
@@ -425,30 +424,13 @@ impl Watched {
                 continue;
             }
             self.unnamed.insert(session, kept);
-            // What a hook or a record named since holds the session where it would have held it after that
-            // start.
-            if let Some(&hold) = self.sessions.get(&session) {
-                let seen = hold.held.process().map_or(Seen::Gone, Seen::Runs);
-                if self.may_hold(session, seen, hold.fired) {
-                    self.unnamed.remove(&session);
-                } else {
-                    self.sessions.remove(&session);
-                }
+            // Neither a hook nor a record that came since says that it runs in another process.
+            if self.sessions.remove(&session).is_some() {
                 self.changed();
             }
         }
         for kept in kept.held {
             (self.sessions.entry(kept.session)).or_insert_with(|| kept.hold(started));
-        }
-        let held = self
-            .sessions
-            .iter()
-            .map(|(&session, hold)| (session, hold.held));
-        let first: Vec<_> = held
-            .map(|(session, held)| self.named_first(session, held))
-            .collect();
-        for (hold, first) in self.sessions.values_mut().zip(first) {
-            hold.since = first.map_or(hold.since, |first| first.min(hold.since));
         }
     }
 

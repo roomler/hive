@@ -1793,6 +1793,73 @@ fn the_end_of_a_session_whose_harness_is_gone_withdraws_its_item_in_the_job_of_t
     assert!(hubbed.hub.fall_due().is_none(), "written once");
 }
 
+/// The person took a session up again while the daemon was down, so the start waited in the spool and named no
+/// process. Its harness asks for a permission and the person is away. An hour without a word ends no such
+/// session and takes no item out of the inbox while the harness runs, in a new process or in the one that ran the
+/// session before. Once it runs no more, the silence ends the session and withdraws the item with it.
+#[test]
+fn an_hour_without_a_word_withdraws_no_item_of_a_harness_that_runs() {
+    for process in ["43", "41"] {
+        let harness = Arc::new(Harness(AtomicBool::new(false)));
+        let (mut hubbed, clock) = hubbed(true, None);
+        hubbed
+            .hub
+            .watch_with(Arc::clone(&harness) as Arc<dyn Processes>);
+        let call = r#","tool_name":"Bash","tool_use_id":"toolu_01","tool_input":{}"#;
+        let request = r#","tool_name":"Bash","tool_input":{}"#;
+        for (seed, point, more, process) in [
+            (1, "SessionStart", r#","source":"startup""#, Some("41")),
+            (2, "SessionStart", r#","source":"resume""#, None),
+            (3, "PreToolUse", call, Some(process)),
+            (4, "PermissionRequest", request, Some(process)),
+        ] {
+            let at = u64::from(seed) * 10;
+            post_by(&mut hubbed, at, seed, point, more, process);
+        }
+        assert_eq!(of_kind(&hubbed, "needs_you.raised").len(), 1, "{process}");
+        let look = |grown: &[&str], clock: &SimulatedClock| crate::daemon::quiet::Look {
+            harness: "claude-code".to_owned(),
+            grown: grown.iter().map(|id| (*id).to_owned()).collect(),
+            found: BTreeSet::new(),
+            began: clock.now(),
+            ended: clock.now(),
+            whole: true,
+            records: hive_claude::sessions::Read::default(),
+        };
+        let ticks = |hubbed: &mut Hubbed| {
+            if let Some(waiting) = hubbed.hub.lose_gone() {
+                hubbed.hub.lost(waiting.kept_now());
+            }
+            if let Some(waiting) = hubbed.hub.lose_quiet() {
+                hubbed.hub.lost_quiet(waiting.kept_now());
+            }
+        };
+        hubbed.hub.looked(look(&["s1"], &clock));
+        for hour in 1..4 {
+            clock.advance(ms(61 * 60_000));
+            hubbed.hub.looked(look(&[], &clock));
+            ticks(&mut hubbed);
+            for kind in ["session.ended", "needs_you.withdrawn"] {
+                let written = of_kind(&hubbed, kind);
+                assert!(
+                    written.is_empty(),
+                    "the harness {process} runs and waits, hour {hour}: {written:?}"
+                );
+            }
+        }
+        let (session, _) = hubbed.hub.watched().harnesses()[0];
+        assert!(!hubbed.hub.watched().knows(session), "{process}: a silence");
+        harness.0.store(true, Ordering::SeqCst);
+        ticks(&mut hubbed);
+        let ended = of_kind(&hubbed, "session.ended");
+        assert_eq!(ended.len(), 1, "{process}: {ended:?}");
+        assert_eq!(ended[0]["data"]["cause"]["kind"], "lost");
+        let withdrawn = of_kind(&hubbed, "needs_you.withdrawn");
+        assert_eq!(withdrawn.len(), 1, "{process}: {withdrawn:?}");
+        assert_eq!(withdrawn[0]["data"]["cause"], ended[0]["id"]);
+    }
+}
+
 /// A request for a permission that a rule refuses raises no item: not in the job of its hook, not
 /// in that of a hook after it, and not after a start of the daemon, which knows it from the log.
 /// The harness has its answer and asks nobody. One that a rule holds, and one that no rule matches,
