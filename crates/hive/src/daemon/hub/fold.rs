@@ -105,7 +105,11 @@
 //! - **What comes back.** The catch up goes through `Followers::catch_up_folded`: the rows of each
 //!   group that its net brings back, or that a rebuild of the parted projections brings back from
 //!   the whole log, are removed by jobs of the writer, at most [`UNFOLD`] groups a job, and the
-//!   rows that wait for the writer go at once.
+//!   rows that wait for the writer go at once. The job of a step may have written those rows by
+//!   then, and had the writer's tree forget the group, while its commit waits for the jobs behind
+//!   it. Nobody finds the group in the rows then, so the door of a job behind it takes the writer's
+//!   tree again from the projections, which hold the group ([`Held::gone`]). So does the door after
+//!   the first of these jobs failed, which was to take that tree.
 //! - **The mark** is that of the version of the build, the price table, the zone, the version of
 //!   each projection and the kinds of the build. A rebuild apart, by a new price table or where a
 //!   fold of the log failed, takes the whole log without folding, and the next fold writes the
@@ -641,6 +645,11 @@ struct Held {
     again: Vec<Unit>,
     /// The units that the budget of a job left, in their order ([`WRITE_MS`]).
     left: Vec<Unit>,
+    /// Whether a group came back since the writer's tree was last taken from the projections. Until
+    /// then they alone may know it ([`Back::bring`]): the rows that waited go at once, while the job
+    /// that wrote them may not be committed, and those of the store may go by a job behind one that
+    /// was to take the tree and failed.
+    gone: bool,
 }
 
 impl Joined {
@@ -715,6 +724,7 @@ impl Joined {
     /// ([`Joined::waits`]).
     fn let_go(&self, runs: &[RunId]) {
         let mut held = self.held();
+        held.gone |= !runs.is_empty();
         let _ = held.rows.unfold(runs);
         held.again.retain_mut(|unit| {
             unit.retain(|folded| !runs.contains(&folded.group.run));
@@ -724,6 +734,18 @@ impl Joined {
             unit.retain(|folded| !runs.contains(&folded.group.run));
             !unit.is_empty()
         });
+    }
+
+    /// Whether a group may stand in the projections alone ([`Held::gone`]). The rows are asked for a
+    /// key before this: they go with this word, under one lock.
+    fn is_gone(&self) -> bool {
+        self.held().gone
+    }
+
+    /// The writer's tree is taken from the projections again, under their lock, so it holds every group
+    /// that came back, and the word goes.
+    fn taken_again(&self) {
+        self.held().gone = false;
     }
 
     /// The hashes of the keys of the rows of the store, under their lock, under which no other lock
@@ -1849,13 +1871,19 @@ where
         let (rows_of, joined) = (fold.rows_of, Arc::clone(&fold.joined));
         for (unit, runs) in back.chunks(UNFOLD).enumerate() {
             let runs = runs.to_vec();
-            let again = (unit == 0).then(|| (Arc::clone(&self.viewed), self.projections_apart()));
+            let again = (unit == 0).then(|| {
+                let viewed = Arc::clone(&self.viewed);
+                (viewed, self.projections_apart(), Arc::clone(&joined))
+            });
             let counts = Counts::of(&joined);
             let counting = counts.clone();
             let job = move |writer: &mut S, view: Viewing<S>| {
                 Counted::of(rows_of(writer), &mut counting.keys()).unfold(&runs)?;
-                if let Some((viewed, projections)) = again {
-                    let taken = Viewed::taken(&projections.lock());
+                if let Some((viewed, projections, joined)) = again {
+                    let projections = projections.lock();
+                    joined.taken_again();
+                    let taken = Viewed::taken(&projections);
+                    drop(projections);
                     lock(&viewed).again(taken, writer, view)?;
                 }
                 Ok(Took::Folded)
@@ -1895,6 +1923,11 @@ impl<S> Back<S> {
     /// The keys that the writer's tree holds are among those brought back: a step may have folded
     /// their group while this job waited, and the job of its rows stands behind this one. The tree
     /// that this job takes from the projections would then not hold the group.
+    ///
+    /// A group that the projections brought back themselves is in the writer's tree once the job that
+    /// removes its rows took that tree again ([`Hub::unfold_back`]). Until then a job takes the tree
+    /// again itself where the word of it stands ([`Held::gone`]). It asks for the word after the rows,
+    /// which go under the same lock.
     pub(super) fn door(
         &self,
         viewed: &mut Viewed,
@@ -1903,11 +1936,12 @@ impl<S> Back<S> {
         events: &[Event],
     ) -> Result<bool, StoreError> {
         let keys = Self::named(&viewed.tree, events);
-        let mut found = false;
+        let (mut missed, mut found) = (false, false);
         for key in keys.iter().filter(|key| !viewed.tree.holds(key)) {
+            missed = true;
             found = found || !self.joined.found(key)?.is_empty();
         }
-        if !found {
+        if !missed || (!found && !self.joined.is_gone()) {
             return Ok(false);
         }
         self.bring(viewed, writer, view, &keys)?;
@@ -1943,9 +1977,7 @@ impl<S> Back<S> {
 
     /// Brings back into the projections each group that `keys` find folded and that they do not hold,
     /// removes its rows in this job, and takes the writer's tree again from the projections, so that
-    /// the job observes its input again. A group that the projections brought back themselves is in
-    /// the writer's tree already, as the job that removed its rows took that tree again
-    /// ([`Hub::unfold_back`]).
+    /// the job observes its input again.
     ///
     /// The events of the groups are read before the lock of the projections, and the projections take
     /// them under it (`fold/before.rs`), so that no request waits for a read as long as a session.
@@ -1975,6 +2007,7 @@ impl<S> Back<S> {
             Counted::of((self.rows_of)(writer), &mut self.counts.keys()).unfold(&back)?;
             self.joined.let_go(&back);
         }
+        self.joined.taken_again();
         let taken = Viewed::taken(&projections);
         drop(projections);
         // The events that were read go once nothing waits for the projections.
