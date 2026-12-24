@@ -2,8 +2,7 @@
 //! exactly that and `hive doctor` knows what was asked.
 //!
 //! Setup writes the record whole before each step that changes the machine and again after it,
-//! readable by its owner alone (`crate::daemon::home::write_own` of block B14, through
-//! [`super::joins`]). So a setup that stops in the middle leaves a record
+//! readable by its owner alone ([`write`]). So a setup that stops in the middle leaves a record
 //! of every step that ended, and the next setup or undo goes on from there. The step of the path
 //! writes the record before each start file as well, so the record names each file that was
 //! written, also where a later one fails. A part that a setup
@@ -19,12 +18,13 @@
 //! by the golden test of this module.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::joins::{make_own_folder, read_own, write_own};
+use super::joins::{create_own, make_own_folder, pause, read_own};
 
 /// The folder of the records of setup in the home. Block B12 keeps its records under
 /// `setup/claude/` in it.
@@ -223,6 +223,11 @@ pub fn read(home: &Path) -> io::Result<Option<Record>> {
 
 /// Writes the record of a home whole, readable by its owner alone, and makes the home and the
 /// folder of the record where they are missing, as the home is made.
+///
+/// It is written whole beside its place, synced to the disk and moved onto it. The file beside has a
+/// name of each process ([`beside`]), since two commands may write the record at once: where a setup is
+/// killed, its `hive setup claude` runs on beside the next setup. So neither moves or removes what
+/// the other is writing, and the record is the whole one of the last.
 pub fn write(home: &Path, record: &Record) -> io::Result<()> {
     let mut text = serde_json::to_vec_pretty(record).map_err(|error| {
         io::Error::new(
@@ -233,22 +238,125 @@ pub fn write(home: &Path, record: &Record) -> io::Result<()> {
     text.push(b'\n');
     make_own_folder(home)?;
     make_own_folder(&home.join(FOLDER))?;
-    write_own(&file(home), &text)
+    let laid = lay(home, std::process::id(), &text)?;
+    put(&laid, home, &pause).inspect_err(|_| {
+        let _ = fs::remove_file(&laid);
+    })
+}
+
+/// The file beside the record that the process `process` writes: `install.json.<process>.new`.
+fn beside(home: &Path, process: u32) -> PathBuf {
+    home.join(FOLDER).join(format!("{FILE}.{process}.new"))
+}
+
+/// Whether `name` is that of a file beside the record, which a write that was killed leaves:
+/// `install.json.<process>.new`, or `install.json.new` of an earlier Hive.
+pub fn is_beside(name: &str) -> bool {
+    name.strip_prefix(FILE)
+        .and_then(|rest| rest.strip_suffix(".new"))
+        .is_some_and(|process| {
+            process.is_empty()
+                || process.strip_prefix('.').is_some_and(|digits| {
+                    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+                })
+        })
+}
+
+/// Writes `text` whole beside the record, for the process `process`, and names the file. One that an
+/// earlier process of the same number left goes first.
+fn lay(home: &Path, process: u32, text: &[u8]) -> io::Result<PathBuf> {
+    let beside = beside(home, process);
+    removed(&beside)?;
+    let mut new = create_own(&beside)?;
+    new.write_all(text)?;
+    new.sync_all()?;
+    Ok(beside)
+}
+
+/// Moves what [`lay`] wrote onto the record. Windows refuses that while another process holds the
+/// record, as one that reads it or moves its own there, so it is tried again after `pause`.
+fn put(laid: &Path, home: &Path, pause: &dyn Fn(Duration)) -> io::Result<()> {
+    let place = file(home);
+    let mut tries = 1;
+    while let Err(error) = fs::rename(laid, &place) {
+        if tries == PUT_TRIES || !is_held(&error) {
+            return Err(error);
+        }
+        tries += 1;
+        pause(PUT_PAUSE);
+    }
+    synced(&home.join(FOLDER))
+}
+
+/// Syncs a folder to the disk, so that a move in it outlasts a loss of power. A file system that
+/// syncs no folder keeps the move as it keeps every other.
+fn synced(folder: &Path) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        options.write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    #[cfg(not(windows))]
+    options.read(true);
+    // EINVAL of Linux and macOS, and ERROR_INVALID_FUNCTION of Windows.
+    let never = if cfg!(windows) { 1 } else { 22 };
+    match options.open(folder).and_then(|folder| folder.sync_all()) {
+        Err(error)
+            if error.kind() == io::ErrorKind::Unsupported
+                || error.raw_os_error() == Some(never) =>
+        {
+            Ok(())
+        }
+        done => done,
+    }
+}
+
+/// How often the record is moved onto its place at the most, while another process holds it.
+const PUT_TRIES: u32 = 20;
+
+/// The pause between two of these tries.
+const PUT_PAUSE: Duration = Duration::from_millis(50);
+
+/// Whether a move failed since another process holds the file, as Windows alone says.
+fn is_held(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+        error.kind() == io::ErrorKind::PermissionDenied
+            || error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.cast_signed())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+/// Removes a file. One that is gone already is no error.
+fn removed(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
 }
 
 /// Removes the record of a home, and its folder where it is empty then. A home without a record
 /// is no error.
 pub fn remove(home: &Path) -> io::Result<()> {
-    let file = file(home);
-    let mut beside = file.clone().into_os_string();
-    beside.push(".new");
-    for path in [file.as_path(), Path::new(&beside)] {
-        match fs::remove_file(path) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
+    removed(&file(home))?;
+    let folder = home.join(FOLDER);
+    let entries = match fs::read_dir(&folder) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name().to_str().is_some_and(is_beside) {
+            removed(&entry.path())?;
         }
     }
-    let folder = home.join(FOLDER);
     let empty = fs::read_dir(&folder).is_ok_and(|mut entries| entries.next().is_none());
     if empty {
         fs::remove_dir(&folder)?;
@@ -376,6 +484,96 @@ mod tests {
             "the folder of the record goes with it where it is empty"
         );
         assert!(home.is_dir(), "the home stays");
+    }
+
+    /// Two processes that write the record at once, one step after the other in each order, end well,
+    /// and the record is the whole one of the last that moved it, also where the other is halfway.
+    #[test]
+    fn two_writers_of_the_record_never_meet() {
+        let home = Home::new("setup-record-two").expect("a folder of the test");
+        let home = home.folder();
+        let [one, two] = ["one", "two"].map(|word| {
+            let mut record = format_1();
+            record.program = PathBuf::from(format!("/work/{word}/bin/hive"));
+            record
+        });
+        let text = |record: &Record| serde_json::to_vec(record).expect("it writes");
+        let no_wait = |_: Duration| unreachable!("nothing holds the record");
+        make_own_folder(&home.join(FOLDER)).expect("the folder of the record");
+        for last_is_one in [false, true] {
+            let ones = lay(home, 1, &text(&one)).expect("one writes");
+            let twos = lay(home, 2, &text(&two)).expect("two writes beside it");
+            let (first, last) = if last_is_one {
+                ((&twos, &two), (&ones, &one))
+            } else {
+                ((&ones, &one), (&twos, &two))
+            };
+            for (laid, record) in [first, last] {
+                put(laid, home, &no_wait).expect("it finds its own file");
+                assert_eq!(read(home).expect("it is whole").as_ref(), Some(record));
+            }
+        }
+        // One is halfway in its file while the other writes from beginning to end.
+        let whole = text(&one);
+        let halfway = lay(home, 1, &whole[..whole.len() / 2]).expect("half of it");
+        write(home, &two).expect("the other writes");
+        assert_eq!(read(home).expect("it is whole"), Some(two));
+        assert!(halfway.is_file(), "the file of the one is left to it");
+
+        // A kill leaves it there, and the removal of the record takes it.
+        fs::write(home.join(FOLDER).join("install.json.new"), "").expect("of an earlier Hive");
+        remove(home).expect("the record goes");
+        assert!(!home.join(FOLDER).exists(), "nothing is left beside it");
+        for (name, is) in [
+            ("install.json.new", true),
+            ("install.json.4711.new", true),
+            ("install.json", false),
+            ("install.json..new", false),
+            ("install.json.mine.new", false),
+            ("install.json.4711", false),
+            ("install.jsonnew", false),
+        ] {
+            assert_eq!(is_beside(name), is, "{name}");
+        }
+    }
+
+    /// A record that another process holds is waited for, and not without end.
+    #[cfg(windows)]
+    #[test]
+    fn a_record_that_is_held_is_written_once_it_is_free() {
+        use std::cell::{Cell, RefCell};
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let home = Home::new("setup-record-held").expect("a folder of the test");
+        let home = home.folder();
+        write(home, &format_1()).expect("the first record");
+        let held = || {
+            let mut options = fs::OpenOptions::new();
+            options.read(true).share_mode(0);
+            options.open(file(home)).expect("the other opens it")
+        };
+        let mut record = format_1();
+        record.made_home = false;
+        let text = serde_json::to_vec(&record).expect("it writes");
+        let laid = lay(home, 1, &text).expect("it is written beside");
+        let other = RefCell::new(Some(held()));
+        let pauses = Cell::new(0);
+        put(&laid, home, &|_| {
+            pauses.set(pauses.get() + 1);
+            if pauses.get() == 3 {
+                other.take();
+            }
+        })
+        .expect("it is moved once the other lets go");
+        assert_eq!(pauses.get(), 3);
+        assert_eq!(read(home).expect("it reads"), Some(record.clone()));
+
+        let laid = lay(home, 1, b"{}").expect("it is written beside");
+        let other = held();
+        pauses.set(0);
+        put(&laid, home, &|_| pauses.set(pauses.get() + 1)).expect_err("it never lets go");
+        assert_eq!(pauses.get(), PUT_TRIES - 1);
+        drop(other);
+        assert_eq!(read(home).expect("it reads"), Some(record));
     }
 
     #[test]

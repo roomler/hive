@@ -377,10 +377,9 @@ static HOME: &[Made] = &[
         record::FOLDER,
         &[
             folder("claude", PROFILES),
-            all_told(
-                |name| within(name, record::FILE, ".new") == Some(""),
-                |_, bytes| told::object(bytes, &["setup", "hive", "program"]),
-            ),
+            all_told(record::is_beside, |_, bytes| {
+                told::object(bytes, &["setup", "hive", "program"])
+            }),
             proof(record::FILE, What::Record),
         ],
     ),

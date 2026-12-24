@@ -16,10 +16,11 @@ use hive::daemon::install::{Entry, Installed as Entered, installed};
 use hive::import::folders as import;
 use hive::setup::alone::{Alone, alone};
 use hive::setup::binary::same_file;
+use hive::setup::harness;
 use hive::setup::layout::Layout;
 use hive::setup::record::{self, LogonDone};
 use hive::setup::serving::{Serving, serving};
-use hive::setup::steps::{Outcome, State};
+use hive::setup::steps::{Doer as _, Outcome, Real, State, Step};
 use hive_claude::adapter::HARNESS;
 use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
 use hive_core::place::System;
@@ -130,6 +131,108 @@ impl Drop for Folders {
         if let Ok(mut child) = child {
             let _ = child.wait();
         }
+    }
+}
+
+/// A killed setup leaves its `hive setup claude` running, which may write the profile after the next
+/// setup has looked at it. The step of that setup is done where the entries are whole, are its own
+/// and have their record. Any others say to run setup again, and nothing of undo. What the step did
+/// not find set up fails with the words of its child.
+#[test]
+fn a_profile_that_was_set_up_while_setup_ran_is_done() {
+    let folders = Folders::new("setup-prefix-meanwhile");
+    let at = |name: &str| folders.test.folder().join(name);
+    let (user, other) = (at("user"), at("other-home"));
+    let default = user.join(".hive");
+    for (home, seed) in [(&folders.home, 3), (&other, 4), (&default, 5)] {
+        fs::create_dir_all(home).expect("a home");
+        ids::kept(home, || {
+            draw(
+                &SimulatedClock::new(Timestamp::MIN),
+                &SeededEntropy::new(seed),
+            )
+            .map_err(std::io::Error::other)
+        })
+        .expect("its ids");
+    }
+    let no_node = at("no-node");
+    fs::create_dir_all(&no_node).expect("a home without its ids");
+    // A profile that an earlier `setup claude` set up for `home`.
+    let set_up = |name: &str, home: &Path| {
+        let profile = at(name);
+        fs::create_dir_all(&profile).expect("a profile");
+        fs::write(profile.join("settings.json"), SETTINGS).expect("the settings");
+        let words = harness::words(&profile, false);
+        let mut child = Command::new(this_build());
+        child
+            .args(&words)
+            .env("HIVE_HOME", home)
+            .env("HOME", &user)
+            .env("USERPROFILE", &user)
+            .stdin(Stdio::null());
+        let starts = starts();
+        let earlier = child.output().expect("it ends");
+        drop(starts);
+        assert!(earlier.status.success(), "{}", said(&earlier));
+        profile
+    };
+    // The step of the setup of `home` over the profile, which its child refuses.
+    let step = |home: &Path, profile: &Path| {
+        let mut real = Real {
+            home: home.to_owned(),
+            user: Some(user.clone()),
+            this: this_build().to_owned(),
+        };
+        let step = Step::Child {
+            program: this_build().to_owned(),
+            words: harness::words(profile, false),
+        };
+        let settings = profile.join("settings.json");
+        let before = fs::read(&settings).expect("the settings");
+        let _starts = starts();
+        let done = real.step(&step, &mut std::io::sink(), &mut |_| Ok(()));
+        assert_eq!(
+            fs::read(&settings).expect("the settings"),
+            before,
+            "the profile stays as it was"
+        );
+        done.map_err(|error| error.to_string())
+    };
+    let own = set_up("own", &folders.home);
+    step(&folders.home, &own).expect("the entries are those that the step makes");
+    step(&default, &set_up("of-the-default", &default)).expect("so are those of the default home");
+
+    let half = set_up("half", &folders.home);
+    let file = half.join("settings.json");
+    let text = fs::read(&file).expect("the settings");
+    let mut settings: serde_json::Value = serde_json::from_slice(&text).expect("JSON");
+    settings["hooks"]
+        .as_object_mut()
+        .expect("the hooks")
+        .remove("SessionStart")
+        .expect("a hook of Hive");
+    fs::write(&file, settings.to_string()).expect("the settings");
+    for (home, profile, why) in [
+        (&other, &own, "the entries are of another home"),
+        (&folders.home, &half, "a hook of Hive is missing"),
+    ] {
+        let says = step(home, profile).expect_err(why);
+        assert!(says.contains("setup run again is safe"), "{why}: {says}");
+        assert!(!says.contains("--undo"), "{why}: {says}");
+    }
+
+    let unread = at("unread");
+    fs::create_dir_all(&unread).expect("a profile");
+    fs::write(unread.join("settings.json"), "{ \"model\": ").expect("half a file");
+    let bare = set_up("bare", &folders.home);
+    fs::remove_dir_all(folders.home.join("setup").join("claude")).expect("the records go");
+    for (home, profile, why) in [
+        (&no_node, &folders.profile, "nothing of Hive is in it"),
+        (&folders.home, &unread, "the settings do not read"),
+        (&folders.home, &bare, "its record is gone"),
+    ] {
+        let says = step(home, profile).expect_err(why);
+        assert!(!says.contains("setup run again is safe"), "{why}: {says}");
     }
 }
 
