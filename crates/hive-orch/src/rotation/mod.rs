@@ -8,6 +8,8 @@
 //!   back to a session that ended, and a rotation by hand.
 //! - [`price`]: the two numbers that Hive shows with each decision, what a resume would cost and
 //!   what the rotation costs.
+//! - [`record`]: the events of a rotation, which leave the run and the agent as they are.
 
 pub mod decide;
 pub mod price;
+pub mod record;
