@@ -37,9 +37,11 @@
 //! A line of a checklist holds its earliest tick of the kind that the line names, or, where it has
 //! none, its earliest tick of another kind, which the record lists as a contradiction
 //! ([`Task::contradictions`]). A tick stands by the id of its line, so it stands whatever changes
-//! move the line. It is no part of the projection whether a tick or a change was allowed: that is
-//! decided before the event is written (`hive_orch::tasks`). For that decision the state of a task
-//! says as well every agent that ever owned it, every line that it ever had with the actor who
+//! move the line. A task that is taken back from `done` begins anew: a tick from before that change
+//! judged the work as it stood then, so the line is open until it is ticked again, and the earlier
+//! tick stays to be read beside the record ([`Kept::earlier`]). It is no part of the projection whether a tick or a change was allowed: that is
+//! decided before the event is written (`hive_orch::tasks`). For that decision a task
+//! is given with every agent that ever owned it, every line that it ever had with the actor who
 //! wrote it, and how often the script of a line failed.
 //!
 //! An event of these kinds that this build cannot read, such as one of a version that a later build
@@ -115,12 +117,26 @@ pub struct TaskState {
     /// task whose fields the record of the core refuses ([`Task::new`]), such as a checklist that
     /// names an item twice: either still counts, and the route of the tasks does not list it.
     pub record: Option<Task>,
+}
+
+/// A task with what a decision about it needs beside its state, read from all its events. It is made
+/// for one task when it is asked for ([`Tasks::kept`]), and a list of tasks makes none of it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Kept {
+    /// The task as it stands.
+    pub state: TaskState,
+    /// The time of its latest event of any kind, a tick and a failure among them. What is written
+    /// at a later time stands after everything that the task has.
+    pub written_at: Timestamp,
     /// Every agent that owned the task at any time, the one of now among them.
     pub owners: BTreeSet<AgentId>,
     /// Every line that its checklist held at any time, those of now among them, each with the actor
     /// who wrote it, or `None` where Hive did. Where two events give one id other words, which no
     /// change that Hive admits does, the one who wrote the later words.
     pub lines: BTreeMap<ChecklistItemId, Option<Actor>>,
+    /// For a task that was taken back from `done`: the lines that were ticked before, each with the
+    /// tick that it had then. None of them counts any more.
+    pub earlier: BTreeMap<ChecklistItemId, Check>,
     /// The lines whose script failed, each with how often it did and its latest failure.
     pub failed: BTreeMap<ChecklistItemId, Failed>,
 }
@@ -193,18 +209,50 @@ impl Facts {
         (self.changes.values().rev()).find_map(|change| change.checklist.as_ref())
     }
 
-    /// The check of a line: its earliest tick of the kind that the line names, or its earliest.
-    fn check(&self, line: &ChecklistItemSpec) -> Option<Check> {
+    /// The latest change that took the task back from `done`, by its time and its id.
+    fn reopened(&self) -> Option<At> {
+        let was_done = std::iter::once(false)
+            .chain((self.changes.values()).map(|change| change.status == TaskStatus::Done));
+        (self.changes.iter().zip(was_done))
+            .filter(|((_, change), was_done)| *was_done && change.status != TaskStatus::Done)
+            .last()
+            .map(|((at, _), _)| *at)
+    }
+
+    /// The time of the latest event of any kind.
+    fn written_at(&self) -> Option<Timestamp> {
+        let last = [
+            self.creations.last_key_value().map(|(at, _)| at.0),
+            self.changes.last_key_value().map(|(at, _)| at.0),
+            self.ticks.last_key_value().map(|(at, _)| at.0),
+            self.failures.last_key_value().map(|(at, _)| at.0),
+        ];
+        last.into_iter().flatten().max()
+    }
+
+    /// The check of a line: its earliest tick of the kind that the line names, or its earliest, of
+    /// those that came after the task was last taken back from `done`.
+    fn check(&self, line: &ChecklistItemSpec, reopened: Option<At>) -> Option<Check> {
         let ticks = || {
-            let ticks = self.ticks.values();
+            let ticks = self.ticks.iter();
             ticks
-                .filter(|(id, _)| *id == line.id)
-                .map(|(_, check)| check)
+                .filter(|(at, (id, _))| *id == line.id && Some(**at) > reopened)
+                .map(|(_, (_, check))| check)
         };
         ticks()
             .find(|check| gives(&line.by, &check.evidence))
             .or_else(|| ticks().next())
             .cloned()
+    }
+
+    /// The tick that each line had when the task was last done, where it was taken back since: the
+    /// latest one that came before.
+    fn earlier(&self, reopened: Option<At>) -> BTreeMap<ChecklistItemId, Check> {
+        let ticks = self.ticks.iter();
+        ticks
+            .take_while(|(at, _)| Some(**at) <= reopened)
+            .map(|(_, tick)| tick.clone())
+            .collect()
     }
 
     /// Every agent that owned the task at any time.
@@ -288,6 +336,7 @@ impl Facts {
         };
         let last = self.last_change().map_or(first, |(at, _)| at.max(first));
         let made = self.made().map(|(_, made)| made);
+        let reopened = self.reopened();
         let run = self.run();
         let (status, owner) = self.standing();
         let harness_id = made.and_then(|made| made.data.harness_id.clone());
@@ -305,7 +354,7 @@ impl Facts {
                 status,
                 checklist: checklist
                     .iter()
-                    .map(|spec| ChecklistItem::new(spec.clone(), self.check(spec)))
+                    .map(|spec| ChecklistItem::new(spec.clone(), self.check(spec, reopened)))
                     .collect(),
                 ticket: made.data.ticket.clone(),
                 harness_id: harness_id.clone(),
@@ -322,9 +371,19 @@ impl Facts {
             created_at: first,
             changed_at: last,
             record,
+        })
+    }
+
+    /// The task as these facts give it with what a decision needs, where they hold an event of it.
+    fn kept(&self, id: TaskId) -> Option<Kept> {
+        let state = self.state(id)?;
+        Some(Kept {
+            written_at: self.written_at().unwrap_or(state.changed_at),
             owners: self.owners(),
             lines: self.lines(),
+            earlier: self.earlier(self.reopened()),
             failed: self.failed(),
+            state,
         })
     }
 }
@@ -415,6 +474,11 @@ impl Tasks {
     pub fn task(&self, id: TaskId) -> Option<TaskState> {
         self.tasks.get(&id).and_then(|facts| facts.state(id))
     }
+
+    /// One task with what a decision about it needs, where the projection holds an event of it.
+    pub fn kept(&self, id: TaskId) -> Option<Kept> {
+        self.tasks.get(&id).and_then(|facts| facts.kept(id))
+    }
 }
 
 /// The counts of some tasks, or `None` where there are none.
@@ -438,7 +502,7 @@ impl Projection for Tasks {
     }
 
     fn version(&self) -> u32 {
-        2
+        3
     }
 
     fn reads(&self) -> Reads {
