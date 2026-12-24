@@ -31,6 +31,7 @@ use hive_registry::problem::printable;
 
 use super::matcher;
 use super::order::Levels;
+use super::stood::Now;
 use crate::contract::{Dial, For, Policy, Request};
 
 /// The most ways that are asked. Files that give a project more are taken as files of which none
@@ -69,6 +70,20 @@ pub enum Why {
     },
     /// The project files disagree about the project, and no way of theirs can be taken.
     Disagree,
+    /// No loaded file gives the project the place that it had ([`super::stood`]), so the pins above it
+    /// would hold no more. The person says that it moved or is gone, or the files say again what they said.
+    Moved {
+        /// The path that the project had.
+        project: ProjectPath,
+        /// Where it stands now.
+        now: Now,
+    },
+}
+
+/// The names of a path, joined.
+fn joined(path: &ProjectPath) -> String {
+    let names: Vec<_> = path.names().iter().map(ToString::to_string).collect();
+    printable(&names.join("/"))
 }
 
 impl fmt::Display for Why {
@@ -83,12 +98,30 @@ impl fmt::Display for Why {
                 printable(file)
             ),
             Self::Undeclared { parent } => {
-                let names: Vec<_> = parent.names().iter().map(ToString::to_string).collect();
-                let parent = printable(&names.join("/"));
-                write!(f, "no project file declares the parent {parent}")
+                write!(f, "no project file declares the parent {}", joined(parent))
             }
             Self::Disagree => {
                 f.write_str("the project files disagree about where the project stands")
+            }
+            Self::Moved { project, now } => {
+                let project = joined(project);
+                match now {
+                    Now::At(path) => write!(
+                        f,
+                        "the project {project} has other projects above it than it had, as {} now",
+                        joined(path)
+                    )?,
+                    Now::Gone => {
+                        write!(f, "no project file declares the project {project} any more")?
+                    }
+                    Now::Open => write!(
+                        f,
+                        "no project file gives the project {project} the place that it had, and the files do not agree on another"
+                    )?,
+                }
+                f.write_str(
+                    ": hive project moves shows it, and the person says there whether it is right",
+                )
             }
         }
     }

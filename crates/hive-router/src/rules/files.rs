@@ -24,6 +24,9 @@
 //! whatever file where none declares the project any more. A session can write such a file, and the
 //! installation's file alone would then place its work, without the pins of the projects above.
 //!
+//! A project that has not the place that it had withholds the policy as well, where the caller kept that
+//! place ([`ways_from`], [`super::stood`]).
+//!
 //! A router file in reach that never loaded withholds the policy too (D14 of B19), and a launch waits for
 //! it ([`super::ways::Why`]): the file of the request's project, of a project above it or of the
 //! installation, which the snapshot holds with its problems alone. A policy made without it, and without
@@ -54,6 +57,8 @@
 //! the home's table writes is in no list: drift is then not judged, and is counted apart, never
 //! as no drift.
 
+use std::collections::BTreeSet;
+
 use hive_core::id::ProjectId;
 use hive_core::placement::DialSetting;
 use hive_core::time::Timestamp;
@@ -67,6 +72,7 @@ use hive_registry::problem::{Problem, Severity};
 use hive_registry::registry::{Origin, Snapshot};
 
 use super::order::{DialDef, Level, Levels, RuleDef};
+use super::stood::{Now, Stood};
 use super::ways::{self, Ways, Why};
 use crate::contract::{PathPattern, Policy, TaskKind, When};
 use crate::shadow::drift::Spellings;
@@ -85,11 +91,36 @@ pub fn levels(snapshot: &Snapshot, project: ProjectId, own: Option<&Origin>) -> 
 /// parent on the one way that there is, and where no way is left. A project that no file declares is
 /// placed by the installation's file and the shipped one alone (D16 of B19), so a home without a router
 /// file is placed by the shipped one.
+///
+/// It knows no place that the project had, so whoever starts work asks [`ways_from`].
 pub fn ways(snapshot: &Snapshot, project: ProjectId, own: Option<&Origin>) -> Ways {
+    ways_from(snapshot, project, own, None)
+}
+
+/// The levels as [`ways`] gives them, of a project that had the place `kept` ([`super::stood`]). A way up
+/// that gives it another place counts for nothing. Where no loaded file gives it that place, a launch
+/// waits, also where no file declares the project any more. A checkout `own` of which no project file
+/// loaded is named first where a file stands there, since the person then mends that file.
+pub fn ways_from(
+    snapshot: &Snapshot,
+    project: ProjectId,
+    own: Option<&Origin>,
+    kept: Option<&Stood>,
+) -> Ways {
     let places = places(snapshot);
     let mut ends = Vec::new();
     for place in places.iter().filter(|one| one.id == project) {
         up(&places, vec![place], &mut ends);
+    }
+    if let Some(kept) = kept {
+        let stands = |way: &Way<'_>| Stood::of(way).is_some_and(|at| at.above == kept.above);
+        if !ends.iter().any(stands) {
+            return Ways {
+                levels: Vec::new(),
+                waits: Some(moved(snapshot, own, kept, &ends)),
+            };
+        }
+        ends.retain(stands);
     }
     if let Some(own) = own
         && (ends.is_empty() || project_of(snapshot, own).is_none())
@@ -130,25 +161,82 @@ pub fn ways(snapshot: &Snapshot, project: ProjectId, own: Option<&Origin>) -> Wa
     Ways { levels, waits }
 }
 
+/// The pins of the router files of a project, each name once and in the order in which they are asked: those
+/// that hold for all work below it, each whole, since a pin that matches less or names no harness any more is
+/// another pin. A file that never loaded gives none.
+pub fn pins(snapshot: &Snapshot, project: ProjectId) -> Vec<Rule> {
+    let places = places(snapshot);
+    let of_it = |origin: &Origin| {
+        (places.iter()).any(|place| place.id == project && place.origins.contains(origin))
+    };
+    let mut names = BTreeSet::new();
+    files_of(&snapshot.all::<RouterKind>(), of_it)
+        .into_iter()
+        .flat_map(|file| &file.rules)
+        .filter(|rule| names.insert(rule.name.clone()) && rule.pin)
+        .cloned()
+        .collect()
+}
+
+/// Why a launch waits for a project of which no file gives the place `kept`, where the files give it `ends`.
+fn moved(snapshot: &Snapshot, own: Option<&Origin>, kept: &Stood, ends: &[Way<'_>]) -> Why {
+    // The file of the own checkout that stands and does not load is the one to mend.
+    let broken = own.filter(|own| {
+        let stands = || FilePath::new(PROJECT_FILE).and_then(|path| snapshot.shown(own, &path));
+        project_of(snapshot, own).is_none() && stands().is_some()
+    });
+    if let Some(own) = broken {
+        return Why::Unknown {
+            file: project_file(own),
+        };
+    }
+    if let [
+        Way {
+            end: End::Undeclared(parent),
+            ..
+        },
+    ] = ends
+    {
+        return Why::Undeclared {
+            parent: parent.clone(),
+        };
+    }
+    let mut stood = ends.iter().map(Stood::of);
+    let now = match stood.next() {
+        None => Now::Gone,
+        Some(Some(first)) if stood.all(|other| other.is_some_and(|at| at.above == first.above)) => {
+            Now::At(first.path)
+        }
+        Some(_) => Now::Open,
+    };
+    Why::Moved {
+        project: kept.path.clone(),
+        now,
+    }
+}
+
+/// The project file of a root, by its path there.
+const PROJECT_FILE: &str = "project.toml";
+
 /// The project file of a checkout, wherever the snapshot has it from and also where none stands there.
 fn project_file(checkout: &Origin) -> String {
     match checkout {
-        Origin::Root(root) => root.folder().join("project.toml").display().to_string(),
-        Origin::Shipped => "project.toml".to_owned(),
+        Origin::Root(root) => root.folder().join(PROJECT_FILE).display().to_string(),
+        Origin::Shipped => PROJECT_FILE.to_owned(),
     }
 }
 
 /// A place that the loaded files give a project, with the folders of the files that do.
-struct Place {
-    id: ProjectId,
-    path: ProjectPath,
+pub(super) struct Place {
+    pub(super) id: ProjectId,
+    pub(super) path: ProjectPath,
     /// Whether the home keeps the project there.
     kept: bool,
     origins: Vec<Origin>,
 }
 
 /// Each place that a loaded project file gives a project, in the order of the snapshot.
-fn places(snapshot: &Snapshot) -> Vec<Place> {
+pub(super) fn places(snapshot: &Snapshot) -> Vec<Place> {
     let mut places: Vec<Place> = Vec::new();
     for file in snapshot.all::<ProjectKind>() {
         let (id, path) = (file.definition.id, &file.definition.path);
@@ -168,13 +256,13 @@ fn places(snapshot: &Snapshot) -> Vec<Place> {
 }
 
 /// A way up from a project: its places, nearest first, and where it ends.
-struct Way<'a> {
-    chain: Vec<&'a Place>,
-    end: End,
+pub(super) struct Way<'a> {
+    pub(super) chain: Vec<&'a Place>,
+    pub(super) end: End,
 }
 
 /// Where a way up ends.
-enum End {
+pub(super) enum End {
     /// At the top.
     Top,
     /// Below this parent, which no file declares.
@@ -186,7 +274,7 @@ enum End {
 
 /// Adds the end of each way that leads on up from the last place of `chain`. It stops past the most ways
 /// that are asked.
-fn up<'a>(places: &'a [Place], chain: Vec<&'a Place>, ends: &mut Vec<Way<'a>>) {
+pub(super) fn up<'a>(places: &'a [Place], chain: Vec<&'a Place>, ends: &mut Vec<Way<'a>>) {
     if ends.len() > ways::MOST {
         return;
     }
