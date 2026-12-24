@@ -367,7 +367,7 @@ B17 = [
 
 B18 = ["ui/src/tabs/graph/**", "ui/tests/graph/**"]
 
-B19 = ["crates/hive-router/src/rules/**", "crates/hive-router/src/shadow/**", "crates/hive-router/src/tiers/**", "crates/hive/src/cli/router/**", "crates/hive-router/tests/pure.rs", "crates/hive-router/tests/page.rs", "crates/hive-router/fixtures/ep-7/**", "crates/hive/tests/router_ep7.rs"]
+B19 = ["crates/hive-router/src/rules/**", "crates/hive-router/src/shadow/**", "crates/hive-router/src/tiers/**", "crates/hive/src/cli/router/**", "crates/hive-router/tests/pure.rs", "crates/hive-router/tests/page.rs", "crates/hive-router/tests/disagree.rs", "crates/hive-router/fixtures/ep-7/**", "crates/hive/tests/router_ep7.rs", "crates/hive/tests/routes_disagree.rs"]
 
 B20 = ["crates/hive-analyse/src/detectors/**", "crates/hive-analyse/src/findings/**", "crates/hive-analyse/src/norms/**", "crates/hive/src/cli/detect/**", "crates/hive-analyse/tests/detect/**", "crates/hive-analyse/fixtures/detect/**", "crates/hive/tests/detect.rs"]
 

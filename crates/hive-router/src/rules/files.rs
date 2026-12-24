@@ -4,7 +4,7 @@
 //! A run keeps the snapshot that it started with, so its policy is made from the files of that
 //! snapshot alone, in the order of [`super::order`]:
 //!
-//! - the request's project and every project above it in the tree of the snapshot, nearest first,
+//! - the request's project and every project above it by the project files, nearest first,
 //!   sealed or not (D2 of B19), one [`Level`] each, and none for a project that no file declares,
 //!   as the one that the home keeps for the work of a folder that no project declares (D16 of
 //!   B19);
@@ -15,13 +15,31 @@
 //! checkout of its workspace, which the daemon names (D15 of B19). For a project above, and
 //! for the request's project where no checkout is named, the files of every checkout make one
 //! level, in the order of the snapshot, so that of two rules of one name, of two defaults and of
-//! two dials of one harness and one tier, the first checkout's stands.
+//! two dials of one harness and one tier, the first checkout's stands. A checkout that is none of the
+//! project, as one whose file a session gave another id, is taken as none named, where another file
+//! declares the project.
+//!
+//! A checkout that leaves the project of its session unknown withholds the policy: one of which no project
+//! file loaded, whether it broke, is gone or cannot be read, and one with whatever file where none declares
+//! the project any more. A session can write such a file, and the installation's file alone would then place
+//! its work, without the pins of the projects above.
 //!
 //! A router file in reach that never loaded withholds the policy (D14 of B19): the file of the
 //! request's project, of a project above it or of the installation, which the snapshot holds with
 //! its problems alone. A policy made without it, and without its pins, would be recorded for good.
 //! A file that loaded once and no longer loads keeps its last definition in the snapshot, and the
 //! policy is made with that.
+//!
+//! **Files that disagree.** The project files that are loaded may disagree about a project
+//! (`hive_registry::kinds::project`, Files that disagree). Then the project has more than one place, or
+//! a place more than one project, and each choice makes a way up of its own ([`ways`]). A way is what the
+//! files would give if those that say so were the only ones: of each project on it the router's files
+//! count that stand beside a project file which gives the project that place. So a file that disagrees
+//! brings its own router file into its own way alone, where it replaces no rule, pin or dial of
+//! another. The home keeps a project or a repository does, never both, so the two are two places also
+//! where their paths are one. A way on which a router file never loaded, or on which a parent is
+//! declared by no file, is left out where another is left. By which way a request is placed is
+//! [`super::ways`]'s: never by one that gives it more than the right one does.
 //!
 //! A rule of a file becomes a rule of the policy whole: its `PathGlob` a `PathPattern` and its
 //! kind a `TaskKind`, which take the same texts as the registry's (the properties of this module
@@ -42,89 +60,159 @@ use hive_registry::file::{FilePath, Root};
 use hive_registry::format::{Format, read};
 use hive_registry::kind::{Kind, Loaded};
 use hive_registry::kinds::prices::{self, PricesFile, PricesKind};
-use hive_registry::kinds::project::{ProjectKind, project_of, tree};
+use hive_registry::kinds::project::{ProjectKind, ProjectPath, project_of};
 use hive_registry::kinds::router::{RouterDefinition, RouterKind, Rule, TierDial};
 use hive_registry::registry::{Origin, Snapshot};
 
 use super::order::{DialDef, Level, Levels, RuleDef};
+use super::ways::{self, Ways};
 use crate::contract::{PathPattern, Policy, TaskKind, When};
 use crate::shadow::drift::Spellings;
 use crate::tiers::{UNPRICED, cost_of};
 
-/// The files that a request of a project is placed by, in a snapshot: `None` where a file
-/// declares the project and the tree of the snapshot does not hold it, and where a router file in
-/// reach never loaded (D14 of B19), so that no decision is made on a part of its files and
-/// recorded for good, and where `own` names a root that is no checkout of the project. A project
-/// that no file declares is placed by the installation's file and the shipped one alone (D16 of
-/// B19), and no root is a checkout of it.
+/// The files that a request of a project is placed by, in a snapshot, where every way up gives the same
+/// ([`ways`]): `None` where there is no policy, and while files disagree and their ways differ. No launch may
+/// ask this, since the two are not the same for one: it asks [`ways`] and [`Ways::of`].
 pub fn levels(snapshot: &Snapshot, project: ProjectId, own: Option<&Origin>) -> Option<Levels> {
-    if own.is_some_and(|own| project_of(snapshot, own) != Some(project)) {
-        return None;
+    ways(snapshot, project, own).agreed()
+}
+
+/// The levels of each way up that the loaded files give a project (the module doc, Files that
+/// disagree). None where they do not disagree about it and there is no policy: where a file declares the
+/// project and none declares its parent, where a router file in reach never loaded (D14 of B19), and
+/// where the checkout `own` leaves the project unknown, so that no decision is made on a part of its files
+/// and recorded for good. A project that no file declares
+/// is placed by the installation's file and the shipped one alone (D16 of B19).
+pub fn ways(snapshot: &Snapshot, project: ProjectId, own: Option<&Origin>) -> Ways {
+    let places = places(snapshot);
+    let mut ends = Vec::new();
+    for place in places.iter().filter(|one| one.id == project) {
+        up(&places, vec![place], &mut ends);
     }
-    let chain = chain_of(snapshot, project)?;
-    // Whether a root, by its project, holds a file of a project of the chain: of the request's
-    // own project, its own checkout alone where it names one.
-    let of = |id: ProjectId, owner: Option<ProjectId>, origin: &Origin| {
-        owner == Some(id) && (id != project || own.is_none_or(|own| origin == own))
+    if own.is_some_and(|own| ends.is_empty() || project_of(snapshot, own).is_none()) {
+        return Ways {
+            levels: Vec::new(),
+            disagree: false,
+        };
+    }
+    if ends.is_empty() {
+        ends.push(End::Top(Vec::new()));
+    }
+    let shared = |own: &Place| (places.iter()).any(|one| one.id != project && one.path == own.path);
+    let disagree = ends.len() > 1
+        || matches!(ends[0], End::Twice)
+        || places.iter().any(|one| one.id == project && shared(one));
+    if ends.len() > ways::MOST {
+        ends.clear();
+    }
+    let mut ways = Vec::new();
+    for end in &ends {
+        if let End::Top(chain) = end
+            && let Some(levels) = levels_of(snapshot, chain, own)
+            && !ways.contains(&levels)
+        {
+            ways.push(levels);
+        }
+    }
+    Ways {
+        levels: ways,
+        disagree,
+    }
+}
+
+/// A place that the loaded files give a project, with the folders of the files that do.
+struct Place {
+    id: ProjectId,
+    path: ProjectPath,
+    /// Whether the home keeps the project there.
+    kept: bool,
+    origins: Vec<Origin>,
+}
+
+/// Each place that a loaded project file gives a project, in the order of the snapshot.
+fn places(snapshot: &Snapshot) -> Vec<Place> {
+    let mut places: Vec<Place> = Vec::new();
+    for file in snapshot.all::<ProjectKind>() {
+        let (id, path) = (file.definition.id, &file.definition.path);
+        let kept = matches!(file.origin, Origin::Root(Root::Kept { .. }));
+        let same = |one: &&mut Place| (one.id, one.kept) == (id, kept) && one.path == *path;
+        match places.iter_mut().find(same) {
+            Some(place) => place.origins.push(file.origin.clone()),
+            None => places.push(Place {
+                id,
+                path: path.clone(),
+                kept,
+                origins: vec![file.origin.clone()],
+            }),
+        }
+    }
+    places
+}
+
+/// Where a way up ends.
+enum End<'a> {
+    /// At the top, past these places, nearest first.
+    Top(Vec<&'a Place>),
+    /// Below a parent that no file declares.
+    Undeclared,
+    /// Below a place of a project that stands on the way already: no files that agree give one project
+    /// two places.
+    Twice,
+}
+
+/// Adds the end of each way that leads on up from the last place of `chain`. It stops past the most ways
+/// that are asked.
+fn up<'a>(places: &'a [Place], chain: Vec<&'a Place>, ends: &mut Vec<End<'a>>) {
+    if ends.len() > ways::MOST {
+        return;
+    }
+    let Some(parent) = chain.last().and_then(|last| last.path.parent()) else {
+        ends.push(End::Top(chain));
+        return;
+    };
+    let mut above = places.iter().filter(|one| one.path == parent).peekable();
+    if above.peek().is_none() {
+        ends.push(End::Undeclared);
+    }
+    for place in above {
+        if chain.iter().any(|one| one.id == place.id) {
+            ends.push(End::Twice);
+        } else {
+            let mut chain = chain.clone();
+            chain.push(place);
+            up(places, chain, ends);
+        }
+    }
+}
+
+/// The levels of one way: of the request's own project the file of the checkout `own` alone, where that
+/// is one of the checkouts of the way. `None` where a router file of the way never loaded.
+fn levels_of(snapshot: &Snapshot, chain: &[&Place], own: Option<&Origin>) -> Option<Levels> {
+    let of = |at: usize, origin: &Origin| {
+        let own = own.filter(|own| at == 0 && chain[at].origins.contains(own));
+        own.map_or_else(|| chain[at].origins.contains(origin), |own| own == origin)
     };
     let home = |origin: &Origin| matches!(origin, Origin::Root(Root::Home(_)));
-    let in_reach = |owner: Option<ProjectId>, origin: &Origin| {
-        home(origin) || chain.iter().any(|id| of(*id, owner, origin))
-    };
+    let in_reach = |origin: &Origin| home(origin) || (0..chain.len()).any(|at| of(at, origin));
     if !every_file_loaded(snapshot, in_reach) {
         return None;
     }
-    let routers: Vec<(Option<ProjectId>, &Loaded<RouterDefinition>)> = snapshot
-        .all::<RouterKind>()
-        .into_iter()
-        .map(|router| (project_of(snapshot, &router.origin), router))
-        .collect();
+    let routers = snapshot.all::<RouterKind>();
     let mut levels = Levels::default();
-    for id in &chain {
-        let files = files_of(&routers, |owner, origin| of(*id, owner, origin));
-        levels.projects.push(level(Some(*id), &files)?);
+    for (at, place) in chain.iter().enumerate() {
+        let files = files_of(&routers, |origin| of(at, origin));
+        levels.projects.push(level(Some(place.id), &files)?);
     }
-    let installation = files_of(&routers, |_, origin| home(origin));
-    levels.installation = level(None, &installation)?;
-    let shipped = files_of(&routers, |_, origin| *origin == Origin::Shipped);
+    levels.installation = level(None, &files_of(&routers, home))?;
+    let shipped = files_of(&routers, |origin| *origin == Origin::Shipped);
     levels.shipped = level(None, &shipped)?;
     Some(levels)
 }
 
-/// The request's project and every project above it in the tree of the snapshot, nearest first:
-/// none where no file declares the project, and `None` where a file declares it and the tree does
-/// not hold it, as where its parent is declared by no file.
-fn chain_of(snapshot: &Snapshot, project: ProjectId) -> Option<Vec<ProjectId>> {
-    let declared = snapshot
-        .all::<ProjectKind>()
-        .iter()
-        .any(|one| one.definition.id == project);
-    if !declared {
-        return Some(Vec::new());
-    }
-    let projects = tree(snapshot).projects;
-    let parent = |id: ProjectId| {
-        projects
-            .iter()
-            .find(|one| one.id == id)
-            .map(|one| one.parent)
-    };
-    parent(project)?;
-    // A parent stands in the tree before its children, so no chain is longer than the tree.
-    Some(
-        core::iter::successors(Some(project), |id| parent(*id).flatten())
-            .take(projects.len())
-            .collect(),
-    )
-}
-
-/// Whether every router file that the snapshot holds of the roots that `wanted` takes, by their
-/// project and their origin, and of the files that Hive ships, loaded, now or once. A file that
-/// never loaded stands in the snapshot with its problems alone, and no definition.
-fn every_file_loaded(
-    snapshot: &Snapshot,
-    wanted: impl Fn(Option<ProjectId>, &Origin) -> bool,
-) -> bool {
+/// Whether every router file that the snapshot holds of the roots that `wanted` takes, and of the
+/// files that Hive ships, loaded, now or once. A file that never loaded stands in the snapshot with its
+/// problems alone, and no definition.
+fn every_file_loaded(snapshot: &Snapshot, wanted: impl Fn(&Origin) -> bool) -> bool {
     let paths = |origin: &Origin| -> Vec<FilePath> {
         match origin {
             Origin::Root(root) => RouterKind
@@ -145,7 +233,7 @@ fn every_file_loaded(
         .roots()
         .iter()
         .map(|root| Origin::Root(root.clone()))
-        .filter(|origin| wanted(project_of(snapshot, origin), origin))
+        .filter(|origin| wanted(origin))
         .chain(core::iter::once(Origin::Shipped))
         .all(|origin| {
             paths(&origin).iter().all(|path| {
@@ -155,22 +243,21 @@ fn every_file_loaded(
         })
 }
 
-/// The router files, each with the project of its root, that `wanted` takes by that project and
-/// that root, in the order of the snapshot.
+/// The router files of the roots that `wanted` takes, in the order of the snapshot.
 fn files_of<'a>(
-    routers: &[(Option<ProjectId>, &'a Loaded<RouterDefinition>)],
-    wanted: impl Fn(Option<ProjectId>, &Origin) -> bool,
+    routers: &[&'a Loaded<RouterDefinition>],
+    wanted: impl Fn(&Origin) -> bool,
 ) -> Vec<&'a RouterDefinition> {
-    routers
-        .iter()
-        .filter(|(project, router)| wanted(*project, &router.origin))
-        .map(|(_, router)| &router.definition)
+    (routers.iter())
+        .filter(|router| wanted(&router.origin))
+        .map(|router| &router.definition)
         .collect()
 }
 
 /// The policy of a request of a project at a time, by [`levels`] and [`Levels::policy`], each dial
 /// costed by the price table of the snapshot at that time, or [`UNPRICED`] where the snapshot has
-/// none.
+/// none. `None` where there is no policy and while files disagree, as [`levels`] says, so no launch may
+/// ask this.
 pub fn policy(
     snapshot: &Snapshot,
     project: ProjectId,
@@ -278,6 +365,7 @@ mod tests {
     use hive_registry::file::Memory;
     use hive_registry::kind::Kinds;
     use hive_registry::kinds::every;
+    use hive_registry::kinds::project::tree;
     use hive_registry::kinds::router::PathGlob;
     use hive_registry::registry::load;
     use hive_registry::value::PlainName;
@@ -464,7 +552,7 @@ mod tests {
             ])
         );
         // The middle project reaches up and not down.
-        let middle = levels_of(&snapshot, id(2));
+        let middle = levels_in(&snapshot, id(2));
         assert_eq!(
             named(&middle),
             expected(&[
@@ -478,7 +566,7 @@ mod tests {
         );
     }
 
-    fn levels_of(snapshot: &Snapshot, project: ProjectId) -> Levels {
+    fn levels_in(snapshot: &Snapshot, project: ProjectId) -> Levels {
         levels(snapshot, project, None).unwrap_or_else(|| panic!("the levels of {project}"))
     }
 
@@ -495,7 +583,7 @@ mod tests {
             .any(|project| project.id == id(2) && project.sealed);
         assert!(sealed, "the middle project is sealed");
         for below in [id(2), id(3)] {
-            let reach = levels_of(&snapshot, below);
+            let reach = levels_in(&snapshot, below);
             assert_eq!(
                 reach.projects.last().map(|level| level.project),
                 Some(Some(id(1)))
@@ -561,7 +649,7 @@ mod tests {
         );
         assert!(
             levels(&snapshot, id(6), Some(&checkout("kept"))).is_none(),
-            "a checkout of another project is not its own"
+            "its own checkout is of another project"
         );
         let at = prices::of(&snapshot)
             .unwrap_or_else(|| panic!("the shipped prices"))
@@ -727,19 +815,24 @@ mod tests {
         let own = levels(&snapshot, id(1), Some(&checkout("two")))
             .unwrap_or_else(|| panic!("the levels"));
         assert_eq!(named(&own), expected(&[("second", Some(id(1)))]));
-        let every_checkout = levels_of(&snapshot, id(1));
+        let every_checkout = levels_in(&snapshot, id(1));
         assert_eq!(
             named(&every_checkout),
             expected(&[("first", Some(id(1))), ("second", Some(id(1)))])
         );
-        // A root that is no checkout of the project, or that the snapshot does not hold.
+        // A checkout of another project counts as none named. One that the snapshot does not hold gives
+        // nothing.
         let other = Files::new()
             .project("one", 1, ("shop", None), false, "")
             .project("two", 2, ("tools", None), false, "");
         let snapshot = other.snapshot();
-        assert!(levels(&snapshot, id(1), Some(&checkout("two"))).is_none());
+        let none = levels(&snapshot, id(1), None);
+        assert!(none.is_some());
+        for folder in ["one", "two"] {
+            let own = checkout(folder);
+            assert_eq!(levels(&snapshot, id(1), Some(&own)), none, "{folder}");
+        }
         assert!(levels(&snapshot, id(1), Some(&checkout("three"))).is_none());
-        assert!(levels(&snapshot, id(1), Some(&checkout("one"))).is_some());
     }
 
     /// Two checkouts of a project above: the files of both count, in the order of the snapshot,
@@ -762,7 +855,7 @@ mod tests {
             .project("c", 2, ("leaf", Some("root")), false, "");
         let snapshot = files.snapshot();
         assert_eq!(snapshot.problems(), &[]);
-        let leaf = levels_of(&snapshot, id(2));
+        let leaf = levels_in(&snapshot, id(2));
         assert_eq!(leaf.projects.len(), 2, "one level for each project");
         let policy = leaf.policy(&|_| 0);
         let routes: Vec<(String, Tier)> = policy
@@ -797,7 +890,7 @@ mod tests {
             .project("c", 2, ("leaf", Some("root")), false, "");
         let snapshot = files.snapshot();
         assert_eq!(snapshot.problems(), &[]);
-        let shared: Vec<(String, Tier)> = levels_of(&snapshot, id(2))
+        let shared: Vec<(String, Tier)> = levels_in(&snapshot, id(2))
             .routes()
             .iter()
             .map(|route| (route.name.to_string(), route.tier))

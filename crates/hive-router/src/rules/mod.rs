@@ -12,6 +12,7 @@
 //!   the pins from the top down, then the other rules from the nearest up, then the dials.
 //! - [`files`]: those files as a snapshot of the registry holds them, and the spellings of the
 //!   models of the price table.
+//! - [`ways`]: which of them place a request while the files of the projects disagree.
 //!
 //! Nothing here reads a clock, a file, the environment or a store, and nothing here holds a hash
 //! map or a floating point number: every input is a value handed in, every list is a `Vec` in the
@@ -26,6 +27,7 @@ pub mod files;
 pub mod matcher;
 pub mod order;
 pub mod reason;
+pub mod ways;
 
 use crate::contract::{Decision, NoPlacement, Policy, Request, Router, State};
 
