@@ -6,6 +6,10 @@
 //! for the same place, day and cap. That is so wherever a higher cap would have let the work through,
 //! and where only a price would and the cap is spent as well. A missing price alone reaches no budget,
 //! so such a refusal names none.
+//!
+//! `budget.refused` names the tier that the rules gave the work. So where nobody knows the tier, as where a
+//! file of the routes does not read, the log says that the budget is reached and no more
+//! ([`ReachedBudget`]).
 
 use hive_core::cost::Money;
 use hive_core::event::EventId;
@@ -39,6 +43,26 @@ pub struct Refusal {
     pub left_out: Vec<core::LeftOut>,
 }
 
+/// A reached budget that refused work of which nobody knows the tier, as the log says it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ReachedBudget {
+    /// The reached budget. An event with the same place, day and cap is the same fact, whatever was spent
+    /// since.
+    pub reached: Reached,
+    /// The run in which that event stands, as [`Refusal::run`].
+    pub run: Option<RunId>,
+}
+
+impl ReachedBudget {
+    /// The budget `bound` that refused the work, which a higher cap would have let through.
+    pub fn of(bound: &Bound, zone: &Zone) -> Self {
+        Self {
+            reached: reached(&bound.standing, zone),
+            run: run_of(&bound.standing),
+        }
+    }
+}
+
 impl Refusal {
     /// The refusal of `work` by a budget, with the accounts that the enforcement left out. It is
     /// for a budget that refuses for good: work that only waits is no refusal.
@@ -55,10 +79,7 @@ impl Refusal {
             // where the money that is known spent the cap, and never by an estimate.
             reached: (bound.cure == Cure::Cap || standing.spent.money >= standing.budget.cap)
                 .then(|| reached(standing, zone)),
-            run: match standing.budget.place {
-                Place::Run(run) => Some(run),
-                Place::Project(_) | Place::Account(_) => None,
-            },
+            run: run_of(standing),
             work,
             tier,
             bound: bound_of(bound, zone),
@@ -155,6 +176,14 @@ fn pin(pin: &Pin) -> BudgetPin {
 fn day(standing: &Standing, zone: &Zone) -> Option<BudgetDay> {
     let (from, until) = zone.span(standing.day?);
     Some(BudgetDay { from, until })
+}
+
+/// The run in which the event of a reached budget stands: none for the budget of a day.
+fn run_of(standing: &Standing) -> Option<RunId> {
+    match standing.budget.place {
+        Place::Run(run) => Some(run),
+        Place::Project(_) | Place::Account(_) => None,
+    }
 }
 
 /// The event of a reached budget.
