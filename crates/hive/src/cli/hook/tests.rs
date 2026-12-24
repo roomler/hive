@@ -2017,28 +2017,45 @@ fn with_no_daemon_a_call_of_a_worker_goes_by_the_level_of_the_router() {
 }
 
 /// So the shim does where a daemon is up and its answer does not come in time or is none, and it adds nothing
-/// to one that comes.
+/// to one that comes. Where the daemon refused the input itself, which it would again, the words say so and do not
+/// ask for the same call.
 #[test]
 fn the_shim_refuses_a_worker_where_the_daemon_gives_no_answer_and_adds_nothing_to_one() {
-    for (status, refuses) in [
-        (None, true),
-        (Some("503 Service Unavailable"), true),
-        (Some("400 Bad Request"), true),
-        (Some("200 OK"), false),
+    const AGAIN: &str = "Make the same call again";
+    let input = Some((INPUT_REFUSED, "Do not make the same call again"));
+    let none = Some((NO_ANSWER, AGAIN));
+    for (status, says) in [
+        (None, none),
+        (Some("503 Service Unavailable"), none),
+        (Some("400 Bad Request"), input),
+        (Some("404 Not Found"), input),
+        (Some("405 Method Not Allowed"), input),
+        (Some("413 Content Too Large"), input),
+        (Some("200 OK"), None),
     ] {
-        let daemon = Daemon::start(status.map(|status| answer(status, "{}")));
-        publish_the_router(daemon.home.folder(), Some(Level::Enforce), false);
-        let mut around = of_the_launch(1, TESTED);
-        if status.is_none() {
-            around.waited = Duration::from_millis(1);
+        for level in [Level::Enforce, Level::Advise] {
+            let what = format!("{status:?}, {level:?}");
+            let daemon = Daemon::start(status.map(|status| answer(status, "{}")));
+            publish_the_router(daemon.home.folder(), Some(level), false);
+            let mut around = of_the_launch(1, TESTED);
+            if status.is_none() {
+                around.wait = Duration::from_millis(1);
+                around.waited = around.wait;
+                around.closed = Duration::from_millis(2);
+            }
+            let (delivered, output) =
+                shim_of(daemon.home.folder(), &call_in("one", "Agent"), &around);
+            assert_eq!(output == b"{}", says.is_none(), "{what}");
+            let Some((why, then)) = says else {
+                continue;
+            };
+            let (is_refused, text) = words(&output).expect("the agent reads words");
+            assert_eq!(is_refused, level == Level::Enforce, "{what}: {text}");
+            assert!(text.contains(why), "{what}: {text}");
+            assert_eq!(text.contains(then), is_refused, "{what}: {text}");
+            assert_eq!(text.contains(AGAIN), is_refused && says == none, "{what}");
+            let is_dropped = matches!(delivered, Delivered::Dropped(Dropped::Refused));
+            assert_eq!(is_dropped, says == input, "{what}: {delivered:?}");
         }
-        let (_, output) = shim_of(daemon.home.folder(), &call_in("one", "Agent"), &around);
-        let said = words(&output);
-        assert_eq!(
-            said.map(|(refused, _)| refused),
-            refuses.then_some(true),
-            "{status:?}"
-        );
-        assert_eq!(output == b"{}", !refuses, "{status:?}");
     }
 }
