@@ -129,6 +129,16 @@ pub enum Warning {
         /// The program that it runs, where that is not the one of the entry that stands.
         other: Option<PathBuf>,
     },
+    /// Windows: the system did not start the daemon by the entry, and the job of the command, in which
+    /// it runs now, lets no process leave it.
+    InJob,
+}
+
+/// A start of the daemon by the entry of its home, which starts it again after a failure.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ByEntry {
+    /// Whether what starts the daemon lives outside the job of the command line.
+    pub broke_away: bool,
 }
 
 /// An entry that stands and that this user may not change or remove: on Windows, a task that a
@@ -309,9 +319,15 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let ran = Command::new(tool)
-        .args(args)
-        .stdin(Stdio::null())
+    let mut command = Command::new(tool);
+    command.args(args).stdin(Stdio::null());
+    // A command that has no console, as one that a program with windows runs, would show one of its tool.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(
+        &mut command,
+        windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
+    );
+    let ran = command
         .output()
         .map_err(|error| io::Error::new(error.kind(), format!("{tool} did not run: {error}")))?;
     if ran.status.success() {
@@ -427,5 +443,59 @@ mod tests {
                 "a home written in other capitals on Windows has the one name"
             );
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tool {
+    use std::os::windows::process::CommandExt as _;
+
+    use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
+
+    use super::*;
+
+    /// The variable by which the test starts itself as a command without a console.
+    const HOST: &str = "HIVE_TEST_NO_CONSOLE";
+
+    /// Runs the test `name` of this module, with what it prints.
+    fn words(name: &str) -> [String; 3] {
+        let name = format!("daemon::install::tool::{name}");
+        [name, "--exact".to_owned(), "--nocapture".to_owned()]
+    }
+
+    /// The tool of the test below: it says whether it has a console, and a window of it.
+    #[test]
+    #[allow(
+        unsafe_code,
+        reason = "the calls of Windows that name the console of a process and its window"
+    )]
+    fn a_tool_says_whether_it_has_a_window() {
+        use windows_sys::Win32::System::Console::{GetConsoleCP, GetConsoleWindow};
+
+        // SAFETY: both calls take nothing.
+        let (page, window) = unsafe { (GetConsoleCP(), GetConsoleWindow()) };
+        println!("console {}, window {}", page != 0, !window.is_null());
+    }
+
+    /// A tool of the system that a command without a console runs, as one that a program with windows
+    /// started, has a console that shows no window.
+    #[test]
+    fn a_tool_of_the_system_shows_no_window() {
+        let this = std::env::current_exe().expect("this test");
+        if std::env::var_os(HOST).is_some() {
+            let tool = this.to_str().expect("a path that is text");
+            let said = system(tool, words("a_tool_says_whether_it_has_a_window"));
+            println!("the tool says: {}", said.expect("it runs"));
+            return;
+        }
+        let host = Command::new(&this)
+            .args(words("a_tool_of_the_system_shows_no_window"))
+            .env(HOST, "1")
+            .creation_flags(DETACHED_PROCESS)
+            .stdin(Stdio::null())
+            .output()
+            .expect("the command without a console runs");
+        let said = String::from_utf8_lossy(&host.stdout).into_owned();
+        assert!(said.contains("console true, window false"), "{host:?}");
     }
 }

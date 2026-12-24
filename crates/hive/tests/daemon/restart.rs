@@ -751,6 +751,321 @@ fn a_new_starter_goes_on_beside_one_that_was_told() {
     assert_eq!(anew.ended(), Some(0), "the stop waited for it");
 }
 
+/// The starter that a start makes itself, where the Task Scheduler starts nothing, is detached, starts
+/// the daemon again after a failure, and ends with a stop.
+#[cfg(windows)]
+#[test]
+fn a_starter_that_is_started_in_the_background_watches_its_daemon() {
+    let home = Started::new("behind");
+    let program = super::commands::hive();
+    let starter = hive::daemon::background::spawn_starter(program, &home.folder);
+    let mut starter = starter.expect("the starter starts");
+    assert!(until(|| serving(&home.folder).is_some()), "a daemon serves");
+    let first = serving(&home.folder).expect("a daemon");
+    assert_ne!(first, starter.process, "the daemon is a process of its own");
+    super::commands::end_process(first);
+    assert!(
+        until(|| serving(&home.folder).is_some_and(|process| process != first)),
+        "another daemon serves"
+    );
+    let stopped = run(&home.folder, &["daemon", "stop"]);
+    assert_eq!(stopped.code(), Some(0), "{stopped:?}");
+    let ended = starter.ended().expect("the system says whether it runs");
+    assert_eq!(ended, Some(Some(0)), "the stop waited for it");
+}
+
+/// The task of a home that the tests of a start run in the place of the Task Scheduler, which they never
+/// ask: a run starts the starter where no instance of it runs, as the real one does, or does what the
+/// test says.
+#[cfg(windows)]
+struct Task {
+    home: PathBuf,
+    runs: u32,
+    instance: Option<Starter>,
+}
+
+#[cfg(windows)]
+impl Task {
+    fn new(home: &Path) -> Self {
+        Self {
+            home: home.to_owned(),
+            runs: 0,
+            instance: None,
+        }
+    }
+
+    /// One run.
+    fn run(&mut self) {
+        self.runs += 1;
+        if self.instance.as_mut().is_none_or(|it| it.ended().is_some()) {
+            self.instance = Some(Starter::new(&self.home));
+        }
+    }
+
+    /// A start of the daemon of the home by an entry of this `way`, with `run` as a run of the task.
+    fn starts(
+        &mut self,
+        way: hive::daemon::install::windows::Way,
+        run: impl Fn(&mut Self) -> std::io::Result<()>,
+    ) -> Option<hive::daemon::install::ByEntry> {
+        let entry = hive::daemon::install::Entry::of(super::commands::hive(), &self.home);
+        let entry = entry.expect("the entry of the home");
+        hive::daemon::install::windows::start_by(&entry, way, &mut || run(self))
+    }
+}
+
+/// Holds that a daemon of the home serves and that a starter watches it.
+#[cfg(windows)]
+fn is_watched(home: &Path, what: &str) -> u32 {
+    assert!(until(|| serving(home).is_some()), "{what}: a daemon serves");
+    let daemon = serving(home).expect("a daemon");
+    assert!(
+        hive::daemon::again::watches(home, daemon),
+        "{what}: a starter waits for the end of the daemon"
+    );
+    daemon
+}
+
+/// Waits without a pause until a starter of the home has made its event.
+#[cfg(windows)]
+fn starter_stands(home: &Path) {
+    for _ in 0..60_000 {
+        if hive::daemon::again::stands(home) {
+            return;
+        }
+        pause(Duration::from_millis(1));
+    }
+    panic!("no starter stands");
+}
+
+/// The times after the start of a starter at which the tests start a daemon beside it: until its daemon
+/// serves, that daemon holds nothing of the home for a part of them.
+#[cfg(windows)]
+const BESIDE: [u64; 7] = [0, 15, 35, 60, 90, 135, 200];
+
+/// A start in the moment in which the starter of the home was only just started, as at the logon, leaves
+/// that starter there: the daemon that serves is watched, whether the home has an entry or not, and the
+/// task is not run.
+#[cfg(windows)]
+#[test]
+fn a_start_beside_a_starter_that_was_only_just_started_keeps_the_watch() {
+    thread::scope(|scope| {
+        scope.spawn(beside_a_starter_without_an_entry);
+        scope.spawn(beside_a_starter_of_the_task);
+    });
+}
+
+#[cfg(windows)]
+fn beside_a_starter_without_an_entry() {
+    for after in BESIDE {
+        let home = Started::new("just");
+        let mut starter = Starter::new(&home.folder);
+        starter_stands(&home.folder);
+        pause(Duration::from_millis(after));
+        let started = run(&home.folder, &["daemon", "start"]);
+        let what = format!("{after} ms, no entry");
+        assert_eq!(started.code(), Some(0), "{what}: {started:?}");
+        assert!(
+            !started.output.contains("nothing starts it again"),
+            "{what}: {started:?}"
+        );
+        let first = is_watched(&home.folder, &what);
+        assert_eq!(starter.ended(), None, "{what}: the starter goes on");
+        if after == 0 {
+            super::commands::end_process(first);
+            assert!(
+                until(|| serving(&home.folder).is_some_and(|process| process != first)),
+                "another daemon serves"
+            );
+        }
+        let stopped = run(&home.folder, &["daemon", "stop"]);
+        assert_eq!(stopped.code(), Some(0), "{what}: {stopped:?}");
+    }
+}
+
+#[cfg(windows)]
+fn beside_a_starter_of_the_task() {
+    use hive::daemon::install::windows::Way;
+
+    for after in BESIDE {
+        let home = Started::new("just-task");
+        let mut task = Task::new(&home.folder);
+        task.run();
+        starter_stands(&home.folder);
+        pause(Duration::from_millis(after));
+        let what = format!("{after} ms, the task");
+        let started = task.starts(Way::Task, |task| {
+            task.run();
+            Ok(())
+        });
+        assert_eq!(started.map(|by| by.broke_away), Some(true), "{what}");
+        is_watched(&home.folder, &what);
+        assert_eq!(task.runs, 1, "{what}: only the first run");
+        let stopped = run(&home.folder, &["daemon", "stop"]);
+        assert_eq!(stopped.code(), Some(0), "{what}: {stopped:?}");
+    }
+}
+
+/// Three starts at once in a home with an entry end with one daemon, which is watched.
+#[cfg(windows)]
+#[test]
+fn starts_at_once_by_the_entry_end_with_a_daemon_that_is_watched() {
+    use hive::daemon::install::windows::{Way, start_by};
+    use std::sync::Mutex;
+
+    for round in 0..4 {
+        let home = Started::new("at-once");
+        let task = Mutex::new(Task::new(&home.folder));
+        let entry = hive::daemon::install::Entry::of(super::commands::hive(), &home.folder);
+        let entry = entry.expect("the entry of the home");
+        thread::scope(|scope| {
+            for start in 0..3 {
+                let (task, entry) = (&task, &entry);
+                scope.spawn(move || {
+                    pause(Duration::from_millis(start * 60));
+                    let started = start_by(entry, Way::Task, &mut || {
+                        task.lock().expect("no run panics").run();
+                        Ok(())
+                    });
+                    assert!(started.is_some(), "the start {start} of the round {round}");
+                });
+            }
+        });
+        is_watched(&home.folder, &format!("the round {round}"));
+        let stopped = run(&home.folder, &["daemon", "stop"]);
+        assert_eq!(stopped.code(), Some(0), "{stopped:?}");
+    }
+}
+
+/// Where the Task Scheduler refuses a run or starts nothing, and where the entry is one of an older Hive,
+/// which starts the daemon itself, the start makes the starter. A home that has neither an entry nor a
+/// starter gets none.
+#[cfg(windows)]
+#[test]
+fn a_start_whose_task_starts_nothing_makes_the_starter_itself() {
+    use hive::daemon::install::windows::Way;
+
+    for (way, refuses, runs) in [
+        (Way::Task, true, 1),
+        (Way::Task, false, 2),
+        (Way::Starter, false, 0),
+    ] {
+        let home = Started::new("falls-back");
+        let mut task = Task::new(&home.folder);
+        let started = task.starts(way, |task| {
+            task.runs += 1;
+            if refuses {
+                return Err(std::io::Error::other("refused"));
+            }
+            Ok(())
+        });
+        let what = format!("{way:?}, refused: {refuses}");
+        assert!(started.is_some(), "{what}");
+        assert_eq!(task.runs, runs, "{what}");
+        let first = is_watched(&home.folder, &what);
+        if way == Way::Starter {
+            super::commands::end_process(first);
+            assert!(
+                until(|| serving(&home.folder).is_some_and(|process| process != first)),
+                "another daemon serves"
+            );
+        }
+        let stopped = run(&home.folder, &["daemon", "stop"]);
+        assert_eq!(stopped.code(), Some(0), "{stopped:?}");
+    }
+    let home = Started::new("no-entry");
+    let none = Task::new(&home.folder).starts(Way::Nothing, |_| panic!("no task is run"));
+    assert_eq!(none, None);
+    assert!(!hive::daemon::again::stands(&home.folder));
+    let started = run(&home.folder, &["daemon", "start"]);
+    assert!(
+        started.code() == Some(0) && started.output.contains("nothing starts it again"),
+        "a daemon that is not watched is said: {started:?}"
+    );
+}
+
+/// A starter of the home that waits between two tries, once its daemon has failed.
+#[cfg(windows)]
+fn waiting_starter(home: &Path) -> Starter {
+    let lock = HomeLock::take(home).expect("the lock of the home");
+    let starter = Starter::new(home);
+    let log = home.join("logs").join("daemon.log");
+    assert!(
+        until(
+            || std::fs::read_to_string(&log).is_ok_and(|log| log.contains("Another is started in"))
+        ),
+        "it tries again after a failure"
+    );
+    drop(lock);
+    starter
+}
+
+/// A starter that waits between two tries ends beside a start, and another one takes its place, whose
+/// daemon comes now: that of the task, or in a home without an entry one that the start makes. The
+/// latter is in the job of the command line where that lets no process leave it, and the start says so.
+#[cfg(windows)]
+#[test]
+fn a_start_puts_another_starter_in_the_place_of_one_that_waits() {
+    use hive::daemon::install::windows::Way;
+
+    let home = Started::new("waits-task");
+    let mut before = waiting_starter(&home.folder);
+    let mut task = Task::new(&home.folder);
+    let started = task.starts(Way::Task, |task| {
+        task.run();
+        Ok(())
+    });
+    assert!(started.is_some() && task.runs > 0, "the task is run");
+    assert_eq!(before.ended(), Some(0), "the one before has ended");
+    is_watched(&home.folder, "the task");
+    let stopped = run(&home.folder, &["daemon", "stop"]);
+    assert_eq!(stopped.code(), Some(0), "{stopped:?}");
+
+    let home = Started::new("waits-job");
+    let mut before = waiting_starter(&home.folder);
+    let started = in_a_job(&home.folder, &["daemon", "start"]);
+    let said = String::from_utf8_lossy(&started.stdout).into_owned();
+    assert!(started.status.success(), "{started:?}");
+    assert!(said.contains("lets no process leave it"), "{said}");
+    assert!(!said.contains("nothing starts it again"), "{said}");
+    assert_eq!(before.ended(), Some(0), "the one before has ended");
+    is_watched(&home.folder, "the job");
+    let stopped = run(&home.folder, &["daemon", "stop"]);
+    assert_eq!(stopped.code(), Some(0), "{stopped:?}");
+}
+
+/// Runs `hive <words>` in `home`, in a job that lets no process leave it.
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "the calls of Windows that make a job and put a process into it"
+)]
+fn in_a_job(home: &Path, words: &[&str]) -> std::process::Output {
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+    use std::process::{Command, Stdio};
+    use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+
+    // SAFETY: both arguments may be null, and the handle, where there is one, is this value's alone.
+    let job = unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        assert!(!job.is_null(), "{}", std::io::Error::last_os_error());
+        OwnedHandle::from_raw_handle(job)
+    };
+    let command = Command::new(super::commands::hive())
+        .args(words)
+        .env(hive::daemon::home::HOME_VAR, home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the command starts");
+    // It starts nothing before it has looked half a second at the starter that waits.
+    // SAFETY: both handles are open.
+    let taken = unsafe { AssignProcessToJobObject(job.as_raw_handle(), command.as_raw_handle()) };
+    assert_ne!(taken, 0, "{}", std::io::Error::last_os_error());
+    command.wait_with_output().expect("the command ends")
+}
+
 /// A starter whose home goes between two tries ends with 1, and neither it nor its last line makes the
 /// home anew. Where its program does not start, it tries again, and where that is gone it ends too.
 #[cfg(windows)]

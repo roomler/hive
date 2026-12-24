@@ -23,10 +23,13 @@
 //!   child is started with a list of the handles that it inherits, which holds the null device
 //!   alone (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`), and is given its home as an argument (`--home`).
 //!
+//! On Windows the starter of a home (`again.rs`) is started in the same way, as `hive daemon --again`.
+//!
 //! The command then waits for `api.json` of the home and for an answer with the proof of its nonce
 //! to `GET /v1/installation`, for as long as the daemon says that it starts (`starting.rs`), and at
 //! most [`super::command::WAIT_MOST`] where it says nothing. A child that ends first ends the wait
-//! with its code and the last lines of the log of the home.
+//! with its code and the last lines of the log of the home, and so does the end of a daemon that the
+//! entry of the home started.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -70,12 +73,20 @@ pub fn program() -> io::Result<PathBuf> {
 /// the daemon.
 pub fn spawn_detached(program: &Path, home: &Path) -> io::Result<Spawned> {
     make_own_folder(home)?;
-    spawned(program, home)
+    spawned(program, home, "--detached")
 }
 
-/// Starts `program` as `hive daemon --detached` in `home`, which is there.
+/// Starts `program` as `hive daemon --again` in `home`, detached in the same way: the starter
+/// (`again.rs`), which starts the daemon of the home, and starts it again after a failure.
 #[cfg(windows)]
-fn spawned(program: &Path, home: &Path) -> io::Result<Spawned> {
+pub fn spawn_starter(program: &Path, home: &Path) -> io::Result<Spawned> {
+    make_own_folder(home)?;
+    spawned(program, home, "--again")
+}
+
+/// Starts `program` as `hive daemon` with `word` in `home`, which is there.
+#[cfg(windows)]
+fn spawned(program: &Path, home: &Path, word: &str) -> io::Result<Spawned> {
     use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
     use windows_sys::Win32::System::Threading::{
         CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
@@ -83,12 +94,12 @@ fn spawned(program: &Path, home: &Path) -> io::Result<Spawned> {
 
     let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
     let (process, watched, broke_away) =
-        match create::detached(program, home, flags | CREATE_BREAKAWAY_FROM_JOB) {
+        match create::detached(program, home, word, flags | CREATE_BREAKAWAY_FROM_JOB) {
             Ok((process, watched)) => (process, watched, true),
             // A job that lets no process break away refuses the start as a whole: the daemon is
             // started in the job, and lives as long as it does.
             Err(error) if error.raw_os_error() == i32::try_from(ERROR_ACCESS_DENIED).ok() => {
-                let (process, watched) = create::detached(program, home, flags)?;
+                let (process, watched) = create::detached(program, home, word, flags)?;
                 (process, watched, false)
             }
             Err(error) => return Err(error),
@@ -217,15 +228,20 @@ mod create {
         }
     }
 
-    /// Starts `program daemon --detached --home <home>` in `home` with `flags`, its standard
+    /// Starts `program daemon <word> --home <home>` in `home` with `flags`, its standard
     /// streams the null device and nothing else of this process inherited. It gives the id of the
     /// process and its handle.
-    pub(super) fn detached(program: &Path, home: &Path, flags: u32) -> io::Result<(u32, Watched)> {
+    pub(super) fn detached(
+        program: &Path,
+        home: &Path,
+        word: &str,
+        flags: u32,
+    ) -> io::Result<(u32, Watched)> {
         let input = null(false)?;
         let output = null(true)?;
         let mut attributes = Attributes::of([input.as_raw_handle(), output.as_raw_handle()])?;
         let line = format!(
-            "{} daemon --detached --home {}",
+            "{} daemon {word} --home {}",
             argument(&program.to_string_lossy()),
             argument(&home.to_string_lossy())
         );
@@ -300,17 +316,17 @@ impl Watched {
     }
 }
 
-/// The command of a daemon of `home` that runs detached: `program daemon --detached --home <home>`,
+/// The command of a daemon of `home` that runs detached: `program daemon <word> --home <home>`,
 /// with no standard stream of its parent, in its home.
 #[cfg(not(windows))]
-fn detached(program: &Path, home: &Path) -> std::process::Command {
+fn detached(program: &Path, home: &Path, word: &str) -> std::process::Command {
     use std::process::Stdio;
 
     let mut command = std::process::Command::new(program);
     command
         .args([
             "daemon".as_ref(),
-            "--detached".as_ref(),
+            word.as_ref(),
             "--home".as_ref(),
             home.as_os_str(),
         ])
@@ -321,16 +337,16 @@ fn detached(program: &Path, home: &Path) -> std::process::Command {
     command
 }
 
-/// Starts `program` as `hive daemon --detached` in `home`, which is there.
+/// Starts `program` as `hive daemon` with `word` in `home`, which is there.
 #[cfg(unix)]
 #[allow(
     unsafe_code,
     reason = "setsid between fork and exec, which the standard library does not give: the one way that a child begins a session of its own"
 )]
-fn spawned(program: &Path, home: &Path) -> io::Result<Spawned> {
+fn spawned(program: &Path, home: &Path, word: &str) -> io::Result<Spawned> {
     use std::os::unix::process::CommandExt as _;
 
-    let mut command = detached(program, home);
+    let mut command = detached(program, home, word);
     // SAFETY: the closure runs in the child between fork and exec, and calls setsid alone, which
     // is safe to call there: it allocates nothing and takes no lock.
     unsafe {
@@ -351,8 +367,8 @@ fn spawned(program: &Path, home: &Path) -> io::Result<Spawned> {
 
 /// A system with neither sessions nor the flags of Windows starts the daemon as a plain child.
 #[cfg(not(any(unix, windows)))]
-fn spawned(program: &Path, home: &Path) -> io::Result<Spawned> {
-    let child = detached(program, home).spawn()?;
+fn spawned(program: &Path, home: &Path, word: &str) -> io::Result<Spawned> {
+    let child = detached(program, home, word).spawn()?;
     Ok(Spawned {
         process: child.id(),
         broke_away: true,
