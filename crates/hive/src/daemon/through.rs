@@ -31,6 +31,15 @@
 //! | | whether the person typed a prompt, which the adapter tells by how its text begins |
 //! | the sessions, each with its folder as the log holds it | the folder that the file system is asked about |
 //!
+//! **The words of a request are searched once.** They are the call as it stands in the input, byte for
+//! byte, as long as the call is, and the search of the input went over them. So the job passes them where
+//! they stand in the input as the adapter read it, and withholds them where they stand only in the one
+//! that came, which was masked in them ([`JobDoor::calls`]). It searches them itself, on the writer, where
+//! a value came into the vault since, where the sanitizer was closed at the reading or is at the job, where
+//! an adapter gives words that do not stand in the input, and where what the adapter read is not the text
+//! that was searched as a whole: a line whose strings were searched to their end each by itself
+//! ([`sanitizer::Input::searched`]), and one of which something was withheld.
+//!
 //! So a run whose folder holds a value is filed under the project that its real folder declares,
 //! while the log holds the folder with the handle in it. What came is kept in memory for each door that
 //! comes after it (`super::placing::came`), since whoever reads the files of a session later knows its place by
@@ -56,14 +65,14 @@ use hive_core::name::RunName;
 use hive_core::place::{Folder, System};
 use hive_rules::contract::Ask;
 use hive_rules::sanitizer::{self, Masked, MaskedEvent, Stay};
-use hive_store::contract::{Appended, Claim, StoreError, Writer};
+use hive_store::contract::{Appended, Claim, Sanitizer, StoreError, Writer};
 use hive_store::ingest::door::{Door, Passed};
 use hive_store::ingest::places::{Disk, Resolution, Resolve};
 use hive_store::projections::tree::places::Place;
 
 use super::diagnostics::Diagnostics;
 use super::placing::came::Came;
-use crate::sanitizer::{HomeSanitizer, Known, Values};
+use crate::sanitizer::{HomeSanitizer, Known, Reading, Searched, Values};
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -77,6 +86,9 @@ pub(crate) struct JobDoor {
     known: OnceLock<Option<Known>>,
     /// What it knows at the first text of the job.
     now: OnceLock<Option<Known>>,
+    /// Whether the input as the adapter reads it was searched to its end as a whole. It is not said of an
+    /// input that this door did not read.
+    whole: bool,
     /// The folders that hold a value, as the log holds each, with the folder as it came.
     folders: BTreeMap<Folder, Folder>,
     /// The file system of the node, which is asked about the folders as they came.
@@ -196,6 +208,8 @@ pub(crate) struct AsMasked {
     pub(crate) text: Arc<[u8]>,
     /// What was withheld, in the words that say why, for the person.
     pub(crate) withheld: Option<Arc<str>>,
+    /// Whether this text is the one that was searched, to its end and as a whole.
+    whole: bool,
 }
 
 /// The most different words that a line about what was withheld holds.
@@ -208,6 +222,7 @@ impl JobDoor {
             sanitizer: sanitizer.cloned(),
             known: OnceLock::new(),
             now: OnceLock::new(),
+            whole: false,
             folders: BTreeMap::new(),
             places: Arc::new(Disk),
             file: None,
@@ -293,6 +308,30 @@ impl JobDoor {
             Masked::Clean => text,
             Masked::Rewritten(masked) => String::from_utf8_lossy(masked.text()).into_owned(),
             Masked::Held(_) => or.to_owned(),
+        }
+    }
+
+    /// What passes the words of the requests of an input, which came as `came` and which the adapter read
+    /// as `read` (the module doc, The words of a request): `sanitizer`, where the reading does not say it.
+    pub(crate) fn calls<'a>(
+        &self,
+        (came, read): (&'a [u8], &'a [u8]),
+        sanitizer: &'a dyn Sanitizer,
+    ) -> Searched<'a> {
+        let reading = self.as_at_the_reading().then_some(Reading {
+            came,
+            read,
+            whole: self.whole,
+        });
+        Searched { reading, sanitizer }
+    }
+
+    /// Whether what is known now is what the input was searched by, with the sanitizer open at both.
+    fn as_at_the_reading(&self) -> bool {
+        let looks = || self.looks();
+        match (self.known.get_or_init(looks), self.now.get_or_init(looks)) {
+            (Some(Known::Now(before)), Some(Known::Now(now))) => Arc::ptr_eq(before, now),
+            _ => false,
         }
     }
 
@@ -451,7 +490,7 @@ fn typed_prompt(event: &Event) -> Option<EventId> {
 
 /// `input` with each of `values` masked ([`JobDoor::input`]), or `None` where none stands in it.
 fn masked(input: &[u8], values: &Values) -> Option<AsMasked> {
-    let mut found = false;
+    let (mut found, mut whole) = (false, true);
     let mut text = Vec::new();
     let (mut count, mut words) = (0_usize, BTreeSet::new());
     let one = is_one_value(input);
@@ -461,6 +500,8 @@ fn masked(input: &[u8], values: &Values) -> Option<AsMasked> {
             continue;
         };
         found = true;
+        // An empty string in the place of words makes another text of it.
+        whole &= masked.searched() && masked.withheld().is_empty();
         text.extend(masked.emptied());
         for withheld in masked.withheld() {
             count += 1;
@@ -480,6 +521,7 @@ fn masked(input: &[u8], values: &Values) -> Option<AsMasked> {
     found.then(|| AsMasked {
         text: text.into(),
         withheld,
+        whole,
     })
 }
 
@@ -587,8 +629,9 @@ pub struct AsRead {
 
 impl AsRead {
     /// Reads `input` for the door of its job, by what the sanitizer knows now.
-    pub(crate) fn of(through: JobDoor, input: &[u8]) -> Self {
+    pub(crate) fn of(mut through: JobDoor, input: &[u8]) -> Self {
         let masked = through.input(input);
+        through.whole = masked.as_ref().is_none_or(|masked| masked.whole);
         Self { through, masked }
     }
 

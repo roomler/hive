@@ -6,10 +6,13 @@ use std::path::Path;
 
 use hive_adapter::{Asked, Seen};
 use hive_core::clock::{SeededEntropy, SimulatedClock};
+use hive_core::event::secret;
 use hive_core::id::{ExternalId, SessionId, WorkspaceId};
 use hive_core::strategy::examples;
 use hive_core::time::Timestamp;
-use hive_store::contract::{MemoryStore, Reader as _, Scope, Store as _, StoreId};
+use hive_store::contract::{
+    Checked, MemoryStore, NoSanitizer, Reader as _, Scope, Store as _, StoreId,
+};
 use serde_json::{Value, json};
 
 use super::*;
@@ -126,6 +129,81 @@ fn a_held_name_of_a_member_costs_no_other_field() {
     let (text, told) = read(&through, &[whole.as_str(), "{}\n"].concat()).expect("it was found");
     assert_eq!(text, "\"\"\n{}\n");
     assert!(told.is_some());
+}
+
+/// The base64 of `bytes`, without padding.
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let digits = |three: &[u8]| {
+        let group = (0..3).fold(0, |group, n| {
+            group << 8 | u32::from(three.get(n).copied().unwrap_or(0))
+        });
+        let digit = move |n: usize| char::from(DIGITS[(group >> (18 - 6 * n)) as usize & 63]);
+        (0..=three.len()).map(digit).collect::<String>()
+    };
+    bytes.chunks(3).map(digits).collect()
+}
+
+/// The words of a call pass by the search of their input as they pass by a search of the words alone,
+/// whatever stands beside them: no way to write the value is found in the words and not in the input, and
+/// what is harmless stays so. An escape, a run of base64 or of digits, and a mark of a shell beside the
+/// words could each make another text of their border.
+#[test]
+fn words_pass_with_their_input_as_they_pass_alone() {
+    let (sanitizer, ..) = guarding();
+    sanitizer.ready();
+    let each = |write: fn(u8) -> String| VALUE.bytes().map(write).collect::<String>();
+    let quoted = |text: &str| serde_json::to_string(text).expect("a string of JSON");
+    let ways = [
+        quoted(VALUE),
+        quoted(&quoted(&quoted(VALUE))),
+        format!("\"{}\"", each(|byte| format!("\\u{byte:04x}"))),
+        quoted(&each(|byte| format!("\\x{byte:02x}"))),
+        quoted(&each(|byte| format!("%{byte:02X}"))),
+        quoted(&each(|byte| format!("%25{byte:02x}"))),
+        quoted(&each(|byte| format!("{byte:02x}"))),
+        quoted(&base64(VALUE.as_bytes())),
+        quoted(&base64(format!("a{VALUE}b").as_bytes())),
+        quoted(&base64(format!("ab{VALUE}").as_bytes())),
+    ];
+    let harmless = [
+        "\"a word\"",
+        "\"\\\\\"",
+        "\"%2\"",
+        "\"'\"",
+        "\"41\"",
+        "7",
+        "null",
+    ];
+    let besides = [
+        "a word", "\\", "\\\\", "\\x", "\\u00", "%", "%2", "'", "'\\'", "'\"'", "QUJD", "41", "\"",
+    ];
+    for (words, holds) in (ways.iter().map(|way| (way.as_str(), true)))
+        .chain(harmless.iter().map(|word| (*word, false)))
+    {
+        for call in [
+            words.to_owned(),
+            format!("{{\"a\":{words}}}"),
+            format!("[{words}]"),
+        ] {
+            let alone = sanitizer.check(secret::Door::Stored {}, call.as_bytes());
+            assert_eq!(alone != Checked::Clean, holds, "{call}");
+            for beside in besides.map(quoted) {
+                for gap in ["", " ", "\n"] {
+                    let input =
+                        format!("{{{beside}:{gap}{call}{gap},\"b\":[{beside},{gap}{beside}]}}");
+                    let door = JobDoor::of(Some(&sanitizer));
+                    let (door, masked) = AsRead::of(door, input.as_bytes()).into_parts();
+                    assert!(door.whole, "{input}");
+                    let read = masked.map_or_else(|| input.as_bytes().into(), |masked| masked.text);
+                    let calls = door.calls((input.as_bytes(), &read), &NoSanitizer);
+                    let with = calls.check(secret::Door::Stored {}, call.as_bytes());
+                    let expected = if holds { Checked::Held } else { Checked::Clean };
+                    assert_eq!(with, expected, "{input}");
+                }
+            }
+        }
+    }
 }
 
 /// How the doors of a test say something, to `person` and in events.
