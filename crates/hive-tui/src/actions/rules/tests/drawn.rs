@@ -195,6 +195,20 @@ fn drawn(bytes: Vec<u8>) -> Value {
     )
 }
 
+/// The `n`th of the answers that the web UI is held to as well.
+pub(super) fn nth(n: u64) -> Value {
+    let mut state = n;
+    let byte = || {
+        // The steps of splitmix64.
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z.to_be_bytes()[0]
+    };
+    drawn(std::iter::repeat_with(byte).take(200).collect())
+}
+
 /// A project and a folder of it, with all that the form says of the folder.
 type Spot = (String, String);
 
