@@ -1502,8 +1502,9 @@ impl Processes for TakenUpAgain {
 /// A session that a harness ran whose process the watch knew goes on in another process, of which no hook says
 /// that it is a harness: one that names no process, or one that `node` runs. Nothing tells that process from the
 /// person's, so its answer and its prompt are refused, at once and after any number of ticks, whether the first
-/// harness reported the end of the session, just went, or still runs. The record of the first one names the
-/// session all the while, as Claude Code leaves it where the process was killed.
+/// harness reported the end of the session, just went, or still runs. So it is where the second harness starts
+/// the session that ended anew, under its old id. The record of the first one names the session all the while,
+/// as Claude Code leaves it where the process was killed.
 #[test]
 fn a_session_taken_up_again_by_a_process_that_no_hook_knows_answers_nothing_as_the_person() {
     use crate::daemon::holder::Whose;
@@ -1530,11 +1531,18 @@ fn a_session_taken_up_again_by_a_process_that_no_hook_knows_answers_nothing_as_t
         );
         assert_eq!(answer.status, 200, "{input}");
     };
-    for ((ended, runs), second) in [(true, false), (false, false), (true, true), (false, true)]
-        .into_iter()
-        .flat_map(|first| [(first, None), (first, Some("42"))])
+    for ((ended, runs, again), second) in [
+        (true, false, "resume"),
+        (false, false, "resume"),
+        (true, true, "resume"),
+        (false, true, "resume"),
+        (true, false, "startup"),
+        (true, true, "startup"),
+    ]
+    .into_iter()
+    .flat_map(|first| [(first, None), (first, Some("42"))])
     {
-        let case = format!("ended: {ended}, the first runs: {runs}, then {second:?}");
+        let case = format!("ended: {ended}, the first runs: {runs}, {again} in {second:?}");
         let (mut hubbed, clock) = hubbed_of(Arc::new(ClaudeCode::observing()), true, None);
         let processes = Arc::new(TakenUpAgain(Harness(AtomicBool::new(false))));
         (hubbed.hub).watch_with(Arc::clone(&processes) as Arc<dyn Processes>);
@@ -1566,7 +1574,7 @@ fn a_session_taken_up_again_by_a_process_that_no_hook_knows_answers_nothing_as_t
             &mut hubbed,
             20,
             "p2",
-            ("SessionStart", &start("resume")),
+            ("SessionStart", &start(again)),
             second,
         );
         let call = r#","tool_name":"Bash","tool_use_id":"toolu_01","tool_input":{}"#;

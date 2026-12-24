@@ -5672,6 +5672,10 @@ fn skip_line(harness: &str, skipped: &Skipped) -> String {
 /// the tree of a session started by hand from the harness's own id of it. Whether a session
 /// started is the tree's to answer, for a session by hand as for any: the log holds its start.
 ///
+/// When a session ended ([`Known::ended_at`]) is the end of it that stands in that tree, from any
+/// source, a presumed loss included, so that an adapter tells a session that starts anew under its
+/// old id from one that goes on.
+///
 /// What stands open in a session ([`Known::standing`]) is what the log holds open as the writer
 /// sees it (`open.rs`), beside the tree: every hook taken before this one, those of its own group
 /// that are not yet committed among them, in the order of their times and not of their arrival. It
@@ -5817,6 +5821,12 @@ impl Known for KnownSessions<'_> {
     /// that are not yet committed among them, so the start of one hook is held at the next.
     fn started(&self, session: SessionId) -> bool {
         self.tree.started(session)
+    }
+
+    /// The end of the session that stands, as the writer sees the log: a resume took back every one
+    /// before it.
+    fn ended_at(&self, session: SessionId) -> Option<Timestamp> {
+        end_of(self.tree, session).map(|end| end.at)
     }
 
     /// The calls and the requests that stand open in the session, as the writer sees the log, as
@@ -7855,6 +7865,48 @@ mod tests {
         let tree = newest_tree(&mut hub, &bearer);
         assert_eq!(tree.run.run.id, run);
         assert_eq!(tree.agents.len(), 2, "the coordinator and its worker");
+    }
+
+    /// The daemon tells an adapter when a session ended from the end that stands: nothing before an end,
+    /// its time after it, and nothing once a harness took the session up again, by a resume or by a start
+    /// anew under its id. It is told of no session that it does not hold.
+    #[test]
+    fn the_end_of_a_session_is_told_until_the_session_goes_on() {
+        use hive_core::clock::Clock as _;
+        use hive_core::id::SessionId;
+
+        let clock = Arc::new(SimulatedClock::new(start()));
+        let (mut hub, bearer) = hub(&clock);
+        post(&mut hub, &bearer, &clock, &[session_start("coordinator")]);
+        let id = ExternalId::from_reported("coordinator").expect("an external id");
+        let (_, _, session) = hub
+            .tree()
+            .session_of(&harness(), &id)
+            .expect("the tree holds the session that the person started");
+        let ended_at = |hub: &Hub<MemoryStore>, session| {
+            let tree = hub.tree();
+            let open = super::Outstanding::default();
+            let known = KnownSessions {
+                tree: &tree,
+                open: &open,
+                at: start(),
+                hiding: None,
+                beside: None,
+            };
+            known.ended_at(session)
+        };
+        assert_eq!(ended_at(&hub, session), None, "it runs");
+        let end = r#"{"hook_event_name":"SessionEnd","session_id":"coordinator","cwd":"/work/shop","reason":"other"}"#;
+        for source in ["startup", "resume"] {
+            let at = clock.now();
+            post(&mut hub, &bearer, &clock, &[end.to_owned()]);
+            assert_eq!(ended_at(&hub, session), Some(at), "before the {source}");
+            let another = SessionId::new(at, [9; 10]);
+            assert_eq!(ended_at(&hub, another), None, "a session of no log");
+            let again = session_start("coordinator").replace("startup", source);
+            post(&mut hub, &bearer, &clock, &[again]);
+            assert_eq!(ended_at(&hub, session), None, "after the {source}");
+        }
     }
 
     /// A session starts once. Claude Code reports the start of a session again when it compacts
