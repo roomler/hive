@@ -23,12 +23,19 @@
 //! name its folder by a link, or by a short name of Windows, where git names the worktree by its path. So
 //! the worktree is looked for by the path that the tree recorded and by each one that a link in it leads
 //! to, also where the folder is gone ([`ways`]). Where none of these leads into the worktree that git
-//! named, as where that link itself is gone, its main checkout is asked at its top. After a restart the
-//! last word of git stands alone.
+//! named, as where that link itself is gone, its main checkout is asked at its top.
+//! What git says is what the log recorded as a session started there. The hub tells it as the log takes the
+//! start ([`Grounds::met`]), before a later session is recorded with another word, and the next reading looks
+//! it up on the disk. After a restart the last word of git stands alone.
 //!
 //! **The projects above the work in its own checkout** hold it as well, so each of them is loaded too, up to
 //! the top of the repository. In a worktree these are the ones at a folder where no main checkout has one, as
 //! those that a branch brings. Where a main checkout has one its file stands, whatever the worktree says there.
+//!
+//! **What may be asked for.** The log names the folder, or says which one a hook named where the name holds a
+//! value of the vault ([`super::came`]), and a session can put a link in its place, so the
+//! daemon reads by the files of [`super::near`]: a path that leads to another machine is not asked for, and
+//! is held by the main checkout, like a folder that is gone.
 //!
 //! **What stays open.** A session that gives a folder below the top of its worktree another name and
 //! another id works in a place that the main checkout does not have, and nothing says which folder it
@@ -42,7 +49,8 @@
 //! above it that the registry holds, as it held it before the folder went, or that stands there still,
 //! within the checkout that the tree recorded. Where there is none, that checkout is named as it was
 //! recorded: it is no root then, and the limits say that nobody knows what its file says. The main checkout
-//! is asked by the recorded place all the same. Paths are compared by one form alone, the one that the
+//! is asked by the recorded place all the same. Where neither of the two stands, nothing says which files hold the
+//! work ([`Stands::is_nowhere`]), which is not the same as a place without any. Paths are compared by one form alone, the one that the
 //! system resolves them to ([`resolved`]), however the person, git or a session spelled them.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,6 +61,8 @@ use hive_core::place::Folder;
 use hive_registry::file::{Files, Root, Standing, repository_of};
 use hive_registry::registry::{Origin, Registry, Snapshot};
 use hive_store::projections::tree::places::Place;
+
+use super::types::Types;
 
 /// The definition files that stand for a piece of work.
 #[derive(Clone, Debug)]
@@ -65,6 +75,28 @@ pub struct Stands {
     /// Where the place is in a worktree, each main checkout of it, spelled as `own` is, at the folder with
     /// a project file that lies nearest to the place.
     pub mains: Vec<Origin>,
+    /// Whether no main checkout has a project file at the folder of `own`. The project that `own` declares
+    /// holds the work then, also where the run is filed under another one.
+    pub alone: bool,
+    /// Whether nothing says which files hold the work: its folder does not stand, no root of the registry holds
+    /// it, and neither its checkout nor a main checkout of it stands.
+    pub is_nowhere: bool,
+}
+
+/// The files that a session is placed by, for the place that it runs in, as the daemon of a home reads
+/// them (`crate::daemon::defined`).
+pub trait Grounds: Send + Sync {
+    /// The definition files that stand for the place ([`stands`]). For no place they are those that were read
+    /// before, and nothing is asked of the disk.
+    fn stands(&self, place: Option<&Place>) -> Stands;
+
+    /// The types of workers that a session there can call, whose configuration folder is `config`
+    /// ([`super::types::of`]).
+    fn types(&self, place: Option<&Place>, config: Option<&Path>) -> Types;
+
+    /// A session started in the place, or moved there, as the log has it now ([`Worktrees::hears`]). The writer
+    /// of the log waits for this, so nothing is asked of the disk.
+    fn met(&self, _place: &Place) {}
 }
 
 /// The home of the registry and the folder of the person, neither of which is a checkout.
@@ -86,29 +118,32 @@ pub fn stands(
     (place, known): (Option<&Place>, &Worktrees),
     added: &mut dyn FnMut(),
 ) -> Stands {
-    let mut add = |checkout: &Path| {
-        let one = Registry::add_repository_shared(registry, checkout, files);
-        if one.new {
-            added();
-        }
-        one.snapshot
-    };
     let current = || {
         let registry = registry.lock();
         let registry = registry.unwrap_or_else(PoisonError::into_inner);
         registry.current()
+    };
+    let mut add = |checkout: &Path| {
+        if root(files, known, &current(), checkout).is_none()
+            && Registry::add_repository_shared(registry, checkout, files).new
+        {
+            added();
+        }
     };
     let Some(place) = place else {
         return Stands {
             snapshot: current(),
             own: None,
             mains: Vec::new(),
+            alone: true,
+            is_nowhere: false,
         };
     };
     let stood = Path::new(place.folder.as_str());
     let folder = folder(files, stood);
     let recorded = place.checkout.as_ref().map(|one| Path::new(one.as_str()));
     let top = recorded.map(|top| resolved(files, top));
+    let mut is_held = folder.is_some();
     let own = match &folder {
         Some(folder) => repository_of(files, folder, not.home, not.person),
         None => {
@@ -121,7 +156,8 @@ pub fn stands(
                 add(standing);
             }
             // The one that stands is a root by now.
-            let held = nearest(files, &current(), &way, top.as_deref());
+            let held = nearest((files, known), &current(), &way, top.as_deref());
+            is_held = held.is_some();
             held.or_else(|| recorded.map(Path::to_owned))
         }
     };
@@ -143,6 +179,10 @@ pub fn stands(
             over.push(one);
         }
     }
+    let is_there = |at: &Path| self::folder(files, at).is_some();
+    let is_nowhere = !is_held
+        && !top.as_deref().is_some_and(is_there)
+        && !over.iter().any(|(main, _)| is_there(main));
     // How each project file of a main checkout lies above the work.
     let mut levels = BTreeSet::new();
     for (main, below) in over {
@@ -155,29 +195,50 @@ pub fn stands(
         let nearest = found.into_iter().next();
         mains.extend(nearest.filter(|nearest| !mains.contains(nearest)));
     }
+    let at = resolved(files, stood);
+    let is_of_main = |one: &Path| (at.strip_prefix(one)).is_ok_and(|level| levels.contains(level));
     if let Some(top) = &top {
-        let at = resolved(files, stood);
-        let below = at.strip_prefix(top);
-        let above = below.map_or_else(|_| Vec::new(), |below| mains_of(files, not, top, below));
-        for one in above {
-            if !(at.strip_prefix(&one)).is_ok_and(|level| levels.contains(level)) {
+        for one in above(files, not, Some(top), &at) {
+            if !is_of_main(&one) {
                 add(&one);
             }
         }
     }
+    let alone = !(own.as_deref()).is_some_and(|own| is_of_main(&resolved(files, own)));
     let snapshot = current();
     let spelled = |checkout: PathBuf| {
-        let checkout = Root::Repository(checkout);
-        let known = (snapshot.roots().iter()).find(|root| root.is(&checkout, files));
-        Origin::Root(known.unwrap_or(&checkout).clone())
+        let held = root(files, known, &snapshot, &checkout);
+        Origin::Root(held.unwrap_or(Root::Repository(checkout)))
     };
     let own = own.map(&spelled);
-    let mains = mains.into_iter().map(spelled).collect();
+    let mains: Vec<Origin> = mains.into_iter().map(spelled).collect();
     Stands {
         snapshot,
         own,
         mains,
+        alone,
+        is_nowhere,
     }
+}
+
+/// The root of `snapshot` that a checkout is, as the registry spells it, or `None` where it is none yet.
+/// `known` says where each of them stands, so that what a call of a worker waits for does not grow with their
+/// number.
+fn root(
+    files: &dyn Files,
+    known: &Worktrees,
+    snapshot: &Snapshot,
+    checkout: &Path,
+) -> Option<Root> {
+    let one = Root::Repository(checkout.to_owned());
+    let roots = snapshot.roots();
+    if roots.contains(&one) {
+        return Some(one);
+    }
+    let at = resolved(files, checkout);
+    let is_one =
+        |root: &&Root| matches!(root, Root::Repository(of) if known.stood(files, of) == at);
+    roots.iter().find(is_one).cloned()
 }
 
 /// A folder by its canonical path, or `None` where it does not stand.
@@ -233,8 +294,10 @@ fn ways(files: &dyn Files, at: &Path) -> Vec<PathBuf> {
 /// A folder by the one form in which paths are compared: its canonical path, or, where it does not stand, the
 /// way to it from the nearest folder above it that does.
 pub(super) fn resolved(files: &dyn Files, at: &Path) -> PathBuf {
-    let first = ways(files, at).into_iter().next();
-    first.unwrap_or_else(|| at.to_owned())
+    folder(files, at).unwrap_or_else(|| {
+        let first = ways(files, at).into_iter().next();
+        first.unwrap_or_else(|| at.to_owned())
+    })
 }
 
 /// How deep a path lies.
@@ -245,7 +308,7 @@ fn depth(path: &Path) -> usize {
 /// The nearest checkout of a snapshot at `at` or above it, and within `top` where that is known, as the
 /// registry spells it.
 fn nearest(
-    files: &dyn Files,
+    (files, known): (&dyn Files, &Worktrees),
     snapshot: &Snapshot,
     at: &Path,
     top: Option<&Path>,
@@ -253,7 +316,7 @@ fn nearest(
     let is_near = |one: &PathBuf| at.starts_with(one) && top.is_none_or(|top| one.starts_with(top));
     let checkouts = snapshot.roots().iter().filter_map(|root| match root {
         Root::Repository(checkout) => {
-            let stands = Some(resolved(files, checkout)).filter(is_near)?;
+            let stands = Some(known.stood(files, checkout)).filter(is_near)?;
             Some((depth(&stands), checkout))
         }
         _ => None,
@@ -282,6 +345,30 @@ fn mains_of(files: &dyn Files, not: Not<'_>, main: &Path, below: &Path) -> Vec<P
     found
 }
 
+/// The folders with a project file at `at` and above it, up to the top `top` of its checkout, the topmost
+/// first. None where the checkout is not known, or `at` does not lie below it.
+pub fn above(files: &dyn Files, not: Not<'_>, top: Option<&Path>, at: &Path) -> Vec<PathBuf> {
+    let Some(top) = top.map(|top| resolved(files, top)) else {
+        return Vec::new();
+    };
+    let below = at.strip_prefix(&top);
+    let mut found = below.map_or_else(|_| Vec::new(), |below| mains_of(files, not, &top, below));
+    found.reverse();
+    found
+}
+
+/// The folders with a project file above `checkout`, a folder with one, up to the top of its repository, the
+/// topmost first. That top is the nearest folder that holds a `.git`, and it is most often the checkout itself,
+/// so that nothing more is looked at.
+pub fn above_a_checkout(files: &dyn Files, not: Not<'_>, checkout: &Path) -> Vec<PathBuf> {
+    let is_top = |one: &&Path| files.standing(&one.join(".git")).is_ok();
+    let top = checkout.ancestors().find(is_top);
+    match top.zip(checkout.parent()) {
+        Some((top, parent)) if parent.starts_with(top) => above(files, not, Some(top), parent),
+        _ => Vec::new(),
+    }
+}
+
 /// How many main checkouts the daemon keeps for one worktree. The ones that it met first stand.
 const MOST_MAINS: usize = 8;
 
@@ -289,11 +376,61 @@ const MOST_MAINS: usize = 8;
 /// repositories that git named for it (the module doc). There is an entry for each worktree that a session
 /// started in, of which the log holds a record as well.
 #[derive(Default, Debug)]
-pub struct Worktrees(Mutex<BTreeMap<PathBuf, Vec<PathBuf>>>);
+pub struct Worktrees {
+    mains: Mutex<BTreeMap<PathBuf, Vec<PathBuf>>>,
+    /// The roots of the registry that are spelled as the system resolves them ([`Worktrees::stood`]).
+    straight: Mutex<BTreeSet<PathBuf>>,
+    /// The places that the daemon heard of since the last reading, by the checkout and the repository that git
+    /// named for each ([`Worktrees::hears`]).
+    heard: Mutex<BTreeMap<(String, String), Place>>,
+}
 
 impl Worktrees {
     fn known(&self) -> MutexGuard<'_, BTreeMap<PathBuf, Vec<PathBuf>>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.mains.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn straight(&self) -> MutexGuard<'_, BTreeSet<PathBuf>> {
+        self.straight.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Where the root `root` of the registry stands, by the form in which paths are compared ([`resolved`]).
+    ///
+    /// The registry has a root for each worktree that a session started in, and the hook of a call waits while
+    /// its files are read. So of a root that is spelled in that form the system is asked once since the daemon
+    /// started. A link that takes its place later changes nothing: the folder of the work is resolved anew at
+    /// each reading, to where that link leads, and no root is there but one that was added since.
+    fn stood(&self, files: &dyn Files, root: &Path) -> PathBuf {
+        if self.straight().contains(root) {
+            return root.to_owned();
+        }
+        // What may not be asked is no absent folder, and says nothing of another reading.
+        let is_said = match files.canonical(root) {
+            Ok(_) => true,
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        };
+        let stands = resolved(files, root);
+        if is_said && stands == root {
+            self.straight().insert(stands.clone());
+        }
+        stands
+    }
+
+    /// Keeps what git said of `place` as a session started there, by the record of the log, until the next reading
+    /// learns it ([`Self::heard`]). A later session there may find another `.git`, and the log then names that one.
+    pub fn hears(&self, place: &Place) {
+        let (Some(checkout), Some(repository)) = (&place.checkout, &place.repository) else {
+            return;
+        };
+        let by_git = (checkout.as_str().to_owned(), repository.as_str().to_owned());
+        let mut heard = self.heard.lock().unwrap_or_else(PoisonError::into_inner);
+        heard.entry(by_git).or_insert_with(|| place.clone());
+    }
+
+    /// The places that were kept since this was asked last, for whoever may ask the disk to learn them.
+    pub fn heard(&self) -> Vec<Place> {
+        let mut heard = self.heard.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *heard).into_values().collect()
     }
 
     /// Learns what git says of a folder that a session works in: its checkout and the `.git` that the
@@ -340,14 +477,15 @@ impl Worktrees {
 #[cfg(test)]
 mod tests {
     use hive_core::id::{NodeId, RANDOM_BYTES};
-    use hive_core::place::Folder;
+    use hive_core::place::{Folder, System, links};
     use hive_core::time::Timestamp;
-    use hive_registry::file::Disk;
+    use hive_registry::file::{Disk, Item, Stamp};
     use hive_registry::kinds;
     use hive_registry::kinds::project::project_of;
-    use hive_store::ingest::places::{self, Resolve};
+    use hive_store::ingest::places::{self, Resolution, Resolve};
     use hive_testkit::runner::home::Home as TestHome;
 
+    use super::super::near::Near;
     use super::*;
 
     /// Where the rules are stated.
@@ -427,6 +565,11 @@ mod tests {
 
         /// What stands for work in `place`, and how many roots the call added.
         fn stands(&self, place: Option<&Place>) -> (Stands, usize) {
+            self.stands_by(&Disk, place)
+        }
+
+        /// The same, by `files`.
+        fn stands_by(&self, files: &dyn Files, place: Option<&Place>) -> (Stands, usize) {
             let home = self.home.folder().join("hive-home");
             let person = std::env::home_dir();
             let not = Not {
@@ -435,7 +578,7 @@ mod tests {
             };
             let mut added = 0;
             let of = (place, &self.known);
-            let stands = stands(&self.registry, &Disk, not, of, &mut || added += 1);
+            let stands = stands(&self.registry, files, not, of, &mut || added += 1);
             (stands, added)
         }
 
@@ -468,6 +611,109 @@ mod tests {
         }
     }
 
+    /// The disk of this node, and how often each path was asked for. A file is asked for as often as it is read.
+    #[derive(Default)]
+    struct Counted(Mutex<BTreeMap<(&'static str, PathBuf), usize>>);
+
+    impl Counted {
+        fn asks(&self, of: &'static str, at: &Path) -> Disk {
+            let mut asked = self.0.lock().expect("the counts of a test");
+            *asked.entry((of, at.to_owned())).or_default() += 1;
+            Disk
+        }
+    }
+
+    impl Files for Counted {
+        fn items(&self, folder: &Path) -> std::io::Result<Vec<Item>> {
+            self.asks("items", folder).items(folder)
+        }
+
+        fn stamp(&self, file: &Path) -> std::io::Result<Option<Stamp>> {
+            Disk.stamp(file)
+        }
+
+        fn read(&self, file: &Path) -> std::io::Result<Vec<u8>> {
+            Disk.read(file)
+        }
+
+        fn canonical(&self, path: &Path) -> std::io::Result<PathBuf> {
+            self.asks("canonical", path).canonical(path)
+        }
+
+        fn entries(&self, folder: &Path) -> std::io::Result<Vec<Item>> {
+            self.asks("entries", folder).entries(folder)
+        }
+
+        fn standing(&self, path: &Path) -> std::io::Result<Standing> {
+            let stands = Disk.standing(path);
+            if !matches!(stands, Ok(Standing::File(_))) {
+                self.asks("standing", path);
+            }
+            stands
+        }
+
+        fn read_here(&self, file: &Path) -> std::io::Result<Vec<u8>> {
+            Disk.read_here(file)
+        }
+    }
+
+    impl Resolve for Counted {
+        fn system(&self) -> System {
+            places::Disk.system()
+        }
+
+        fn resolve(&self, folder: &Folder) -> Resolution {
+            places::Disk.resolve(folder)
+        }
+
+        fn stands(&self, path: &str) -> links::Stands {
+            self.asks("link", Path::new(path));
+            places::Disk.stands(path)
+        }
+    }
+
+    /// The hook of a call waits while its files are read, and each worktree that a session started in is a
+    /// root of the registry: what the disk is asked for grows with neither, and no path is asked for twice.
+    #[test]
+    fn what_a_call_asks_of_the_disk_does_not_grow_with_the_worktrees() {
+        let asked = |trees: u8| {
+            let loaded = Loaded::new("placing-asks");
+            let main = loaded.folder("main");
+            declares(&main, 1);
+            let trees: Vec<_> = (0..trees)
+                .map(|n| loaded.folder(&format!("tree-{n:02}/src")))
+                .collect();
+            for deep in &trees {
+                let tree = deep.parent().expect("the top of the worktree");
+                worktree_of(&main, tree);
+                declares(tree, 1);
+                loaded.stands(Some(&place(deep)));
+            }
+            assert_eq!(loaded.repositories().len(), trees.len() + 1, "{RULES}");
+            let places = [&main, &trees[0], &trees[1]].map(|folder| place(folder));
+            std::fs::remove_dir_all(trees[1].parent().expect("its top")).expect("it goes");
+            // The first reading of a daemon asks once where each root stands.
+            loaded.stands(Some(&places[2]));
+            places.map(|place| {
+                let disk = Counted::default();
+                let home = loaded.home.folder().join("hive-home");
+                let near = Near::new(&disk, &disk, Some(&place), [home.as_path()]);
+                let (stands, added) = loaded.stands_by(&near, Some(&place));
+                assert_eq!((added, stands.own.is_some()), (0, true), "{RULES}");
+                let asked = disk.0.lock().expect("the counts of a test");
+                let twice: Vec<_> = asked.iter().filter(|(_, times)| **times > 1).collect();
+                assert!(twice.is_empty(), "{twice:?}: {RULES}");
+                asked.len()
+            })
+        };
+        let few = asked(3);
+        assert_eq!(
+            asked(12),
+            few,
+            "in the main checkout, in a worktree, and in one that is gone: {RULES}"
+        );
+    }
+
     #[test]
     fn work_in_a_worktree_loads_the_main_checkout_of_its_repository_beside_it() {
         let loaded = Loaded::new("placing-worktree");
@@ -485,6 +731,7 @@ mod tests {
             [canonical(&tree), canonical(&main)],
             "{RULES}"
         );
+        assert!(!stands.alone, "{RULES}");
         let own = own_of(&stands).expect("the worktree is the own checkout");
         assert_eq!(canonical(&own), canonical(&tree), "{RULES}");
         // Asked again, nothing is added, and the answer is the same.
@@ -568,6 +815,7 @@ mod tests {
             assert_eq!(mains(&stands), [canonical(&main.join("shop"))], "{RULES}");
             let own = own_of(&stands).map(|own| canonical(&own));
             assert_eq!(own, with_its_top.then(|| canonical(&tree)), "{RULES}");
+            assert_eq!(stands.alone, !with_its_top, "{RULES}");
             let project = project_of(&stands.snapshot, &stands.mains[0]).expect("its project");
             assert_eq!(project.to_string(), ID.replace('N', "2"), "{RULES}");
         }
@@ -603,6 +851,7 @@ mod tests {
             loaded.sort();
             assert_eq!(loaded, wanted, "gone {is_gone}: {RULES}");
             assert_eq!(mains(&stands), [canonical(&main.join("web"))], "{RULES}");
+            assert!(stands.alone, "gone {is_gone}: {RULES}");
         }
     }
 
@@ -772,9 +1021,27 @@ mod tests {
                 let recorded = place.checkout.as_ref().expect("git names the checkout");
                 let recorded = PathBuf::from(recorded.as_str());
                 assert_eq!((added, own_of(&stands)), (0, Some(recorded)), "{RULES}");
+                assert_eq!(stands.is_nowhere, !has_main, "{RULES}");
                 assert_eq!(loaded.repositories().len(), roots, "{RULES}");
             }
         }
+    }
+
+    /// No checkout here has a project file, which is known as long as one of them stands.
+    #[test]
+    fn a_worktree_that_is_gone_is_nowhere_once_its_main_checkout_is_gone_too() {
+        let loaded = Loaded::new("placing-nowhere");
+        let (main, tree) = (loaded.folder("main"), loaded.folder("tree"));
+        worktree_of(&main, &tree);
+        let place = place(&tree);
+        for (gone, is_nowhere) in [(None, false), (Some(&tree), false), (Some(&main), true)] {
+            if let Some(gone) = gone {
+                std::fs::remove_dir_all(gone).expect("a folder of a test goes");
+            }
+            let (stands, _) = loaded.stands(Some(&place));
+            assert_eq!(stands.is_nowhere, is_nowhere, "{gone:?}: {RULES}");
+        }
+        assert!(!loaded.stands(None).0.is_nowhere, "{RULES}");
     }
 
     /// The person gave the registry a checkout by another spelling than the system does.
@@ -874,6 +1141,115 @@ mod tests {
         std::fs::remove_dir(&shop).expect("the folder goes");
         std::os::unix::fs::symlink(&other, &shop).expect("a link of a test");
         assert_eq!(mains(&loaded.stands(Some(&place)).0), wanted, "{RULES}");
+    }
+
+    /// The file system of this node, where a link to another machine stands in the place of each folder
+    /// `led`. A disk of a test names no other machine.
+    struct LedAway;
+
+    impl Resolve for LedAway {
+        fn system(&self) -> System {
+            places::Disk.system()
+        }
+
+        fn resolve(&self, folder: &Folder) -> Resolution {
+            places::Disk.resolve(folder)
+        }
+
+        fn stands(&self, path: &str) -> links::Stands {
+            let away = if cfg!(windows) {
+                r"\\cedar\work"
+            } else {
+                "/net/cedar/work"
+            };
+            if Path::new(path).ends_with("led") {
+                links::Stands::Link(away.to_owned())
+            } else if path.starts_with("/net") {
+                // A computer of the tests need not have the folder of its network.
+                links::Stands::Folder
+            } else {
+                places::Disk.stands(path)
+            }
+        }
+    }
+
+    /// The files of the disk, none of which may be asked for that lies behind a folder `led`.
+    struct NoneLed;
+
+    impl NoneLed {
+        fn ask(at: &Path) -> Disk {
+            let is_led = at.components().any(|one| one.as_os_str() == "led");
+            assert!(!is_led, "{} is asked for: {RULES}", at.display());
+            Disk
+        }
+    }
+
+    impl Files for NoneLed {
+        fn items(&self, folder: &Path) -> std::io::Result<Vec<Item>> {
+            Self::ask(folder).items(folder)
+        }
+
+        fn stamp(&self, file: &Path) -> std::io::Result<Option<Stamp>> {
+            Self::ask(file).stamp(file)
+        }
+
+        fn read(&self, file: &Path) -> std::io::Result<Vec<u8>> {
+            Self::ask(file).read(file)
+        }
+
+        fn canonical(&self, path: &Path) -> std::io::Result<PathBuf> {
+            Self::ask(path).canonical(path)
+        }
+
+        fn entries(&self, folder: &Path) -> std::io::Result<Vec<Item>> {
+            Self::ask(folder).entries(folder)
+        }
+
+        /// A link is asked for itself.
+        fn standing(&self, path: &Path) -> std::io::Result<Standing> {
+            path.parent().map_or(Disk, Self::ask).standing(path)
+        }
+
+        fn read_here(&self, file: &Path) -> std::io::Result<Vec<u8>> {
+            file.parent().map_or(Disk, Self::ask).read_here(file)
+        }
+    }
+
+    /// A session puts a link to another machine in the place of its worktree. The daemon does not contact
+    /// that one, and the main checkout holds the work as before, also after a restart, when the registry
+    /// holds neither. What types the session can call nobody knows then.
+    #[test]
+    fn a_worktree_that_leads_to_another_machine_is_not_asked_for_and_keeps_its_main_checkout() {
+        let loaded = Loaded::new("placing-led-away");
+        let (main, tree) = (loaded.folder("main"), loaded.folder("led"));
+        worktree_of(&main, &tree);
+        declares(&main, 1);
+        declares(&tree, 1);
+        let deep = tree.join("src");
+        std::fs::create_dir_all(&deep).expect("a folder of a test");
+        let place = place(&deep);
+        let (before, _) = loaded.stands(Some(&place));
+        let near = Near::new(&NoneLed, &LedAway, Some(&place), []);
+
+        let (stands, added) = loaded.stands_by(&near, Some(&place));
+        assert_eq!((added, &stands.own), (0, &before.own), "{RULES}");
+        assert_eq!(mains(&stands), [canonical(&main)], "{RULES}");
+
+        let later = Loaded::new("placing-led-away-later");
+        let (stands, added) = later.stands_by(&near, Some(&place));
+        assert_eq!(mains(&stands), [canonical(&main)], "{RULES}");
+        assert_eq!(added, 1, "the main checkout alone: {RULES}");
+        let recorded = place
+            .checkout
+            .as_ref()
+            .map(|one| PathBuf::from(one.as_str()));
+        assert_eq!(own_of(&stands), recorded, "{RULES}");
+
+        let config = later.folder("config");
+        let types =
+            |files: &dyn Files| super::super::types::of(files, Some(&place), Some(&config), &[]);
+        assert_eq!(types(&Disk).unread(), 0, "{RULES}");
+        assert!(types(&near).unread() > 0, "{RULES}");
     }
 
     /// A session that names its folder by a link takes that folder away, or puts a link in its place.

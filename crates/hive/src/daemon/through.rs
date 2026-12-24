@@ -29,7 +29,9 @@
 //! | the sessions, each with its folder as the log holds it | the folder that the file system is asked about |
 //!
 //! So a run whose folder holds a value is filed under the project that its real folder declares,
-//! while the log holds the folder with the handle in it.
+//! while the log holds the folder with the handle in it. What came is kept in memory for each door that
+//! comes after it (`super::placing::came`), since whoever reads the files of a session later knows its place by
+//! the log ([`JobDoor::stood`]).
 //!
 //! **What was withheld is no identity.** A string that cannot be searched to its end gives way to
 //! words that are alike for each such string, so two folders known by them would be one, and in a log
@@ -48,12 +50,15 @@ use hive_core::event::{Data, Event, EventFields, EventId, Source};
 use hive_core::id::{NodeId, ProjectId, RunId};
 use hive_core::name::RunName;
 use hive_core::place::{Folder, System};
+use hive_rules::contract::Ask;
 use hive_rules::sanitizer::{self, Masked, MaskedEvent, Stay};
 use hive_store::contract::{Appended, Claim, StoreError, Writer};
 use hive_store::ingest::door::{Door, Passed};
 use hive_store::ingest::places::{Disk, Resolution, Resolve};
+use hive_store::projections::tree::places::Place;
 
 use super::diagnostics::Diagnostics;
+use super::placing::came::Came;
 use crate::sanitizer::{HomeSanitizer, Known, Values};
 
 #[cfg(test)]
@@ -82,7 +87,7 @@ pub(crate) struct JobDoor {
 }
 
 /// How a door says what it could not do: to the person in the log of the daemon, and in the log of the
-/// events.
+/// events. With it goes what the doors of all jobs share.
 #[derive(Clone)]
 pub(crate) struct Says {
     person: Diagnostics,
@@ -91,6 +96,8 @@ pub(crate) struct Says {
     entropy: Arc<dyn Entropy>,
     /// The time for which the sanitizer is closed. The doors of all jobs share it.
     unchecked: Arc<Mutex<Unasked>>,
+    /// The folders that hold a value, as they came through the door of any job.
+    came: Arc<Came>,
 }
 
 /// A time in which texts pass that the values of now were not asked for.
@@ -116,7 +123,13 @@ impl Says {
             clock: Arc::clone(clock),
             entropy: Arc::clone(entropy),
             unchecked: Arc::default(),
+            came: Arc::default(),
         }
+    }
+
+    /// The folders that hold a value, as they came.
+    pub(crate) fn came(&self) -> &Arc<Came> {
+        &self.came
     }
 
     /// Looks at what `sanitizer` knows, for a door: says what is new of it, and keeps whether a time in
@@ -255,6 +268,30 @@ impl JobDoor {
             .map_or_else(|| input.to_vec(), |masked| masked.text.to_vec())
     }
 
+    /// `line`, what the daemon says of an input as it came, with each value masked. One that cannot be searched
+    /// to its end gives way to words that say so.
+    pub(crate) fn line(&self, line: String) -> String {
+        self.said_or(line, "hive daemon: a line about a hook is left out, since it was not searched to its end for the values of the vault")
+    }
+
+    /// `words`, what the harness reads of a call, with each value masked as in [`Self::line`], since the router
+    /// names a file by its path and a model as the call gave it.
+    pub(crate) fn words(&self, words: String) -> String {
+        self.said_or(words, "Hive has words about this call that are left out, since they were not searched to their end for the values of the vault. Tell the person.")
+    }
+
+    /// `text` with each value masked, or `or` where it cannot be searched to its end.
+    fn said_or(&self, text: String, or: &str) -> String {
+        let Some(values) = self.of_the_job() else {
+            return text;
+        };
+        match sanitizer::mask(text.as_bytes(), &**values) {
+            Masked::Clean => text,
+            Masked::Rewritten(masked) => String::from_utf8_lossy(masked.text()).into_owned(),
+            Masked::Held(_) => or.to_owned(),
+        }
+    }
+
     /// Gives `observed`, what the adapter read of a masked input, what is read from the input as it
     /// came, of which `came` is what the adapter read.
     ///
@@ -263,8 +300,8 @@ impl JobDoor {
     /// rules are asked about the input as it came all the same. The words of a request then belong to
     /// one that is read from both, and where the two do not match, no request is given any.
     ///
-    /// What is decided is recorded where the log knows the call to be: below an id that was withheld it
-    /// knows nothing, so a call whose worker was withheld is one of its run.
+    /// The ask keeps the session of a call whose worker was withheld, by which a budget holds it. Where it is
+    /// recorded, [`where_logged`] says.
     pub(crate) fn as_it_came(&mut self, observed: &mut Observed, came: Observed) {
         match (observed.ask.as_mut(), came.ask) {
             (Some(ask), Some(real)) => ask.subject = real.subject,
@@ -274,11 +311,6 @@ impl JobDoor {
             }
             (_, None) => {}
         }
-        if let Some(ask) = &mut observed.ask {
-            ask.agent = ask.run.and(ask.agent);
-            ask.session = ask.agent.and(ask.session);
-            ask.turn = ask.session.and(ask.turn);
-        }
         if observed.asked.len() != came.asked.len() {
             observed.asked.clear();
         }
@@ -287,9 +319,71 @@ impl JobDoor {
         }
         for (came, _) in came.seen.into_iter().filter_map(|seen| seen.folder) {
             if let Some(folder) = self.in_the_log(&came) {
+                self.names(&came);
                 self.folders.insert(folder, came);
             }
         }
+    }
+
+    /// Keeps `came`, a folder as it came, for the doors of other jobs, by the `values` that the log holds it
+    /// without.
+    fn keeps(&self, came: &Folder, values: Option<&Arc<Values>>) {
+        if let Some((said, values)) = self.said.as_ref().zip(values) {
+            said.came.keeps(came, &**values);
+        }
+    }
+
+    /// Keeps the folders of `said`, what the disk said of one, as [`Self::keeps`] does.
+    fn keeps_all(&self, said: &Resolution) {
+        let folders = [&said.resolved, &said.checkout, &said.repository];
+        for came in folders.into_iter().flatten() {
+            self.keeps(came, self.of_the_job());
+        }
+    }
+
+    /// Keeps `came`, a folder with a value that the input names, for the doors of other jobs. Where a hook named it,
+    /// the disk may be asked where it leads. One that a file names is asked for beside that file alone.
+    pub(crate) fn names(&self, came: &Folder) {
+        if self.file.is_some() {
+            self.keeps(came, self.of_the_reading());
+        } else if let Some((said, values)) = self.said.as_ref().zip(self.of_the_reading()) {
+            said.came.names(came, &**values);
+        }
+    }
+
+    /// `place`, a place as the log holds it, by its folders as they came, or `None` where nobody knows them.
+    /// `cwd` is the folder that a hook of its session names now, as it came, where there is one. It is asked where no
+    /// hook before told the place, as after a restart, and it tells the place only where the log would hold it, or
+    /// the folder to which it leads, as it holds the place. Once the folder is known the disk says its checkout and
+    /// its repository. It may wait for the store of the system and for the disk, so no lock is held.
+    pub(crate) fn stood(&self, place: &Place, cwd: Option<&Folder>) -> Option<Place> {
+        let nothing = Arc::default();
+        let came = self.said.as_ref().map_or(&nothing, |said| &said.came);
+        came.place(place).or_else(|| {
+            if let Some(sanitizer) = &self.sanitizer {
+                sanitizer.ready();
+            }
+            if let Some(cwd) = cwd {
+                self.keeps(cwd, self.of_the_job());
+            }
+            let folder = came.folder(&place.folder);
+            self.resolve(&folder.or_else(|| self.led_to(&place.folder, cwd))?);
+            came.place(place)
+        })
+    }
+
+    /// The folder that the log holds as `logged`, as the disk spells it, where `cwd` leads to it, or else one that
+    /// a hook named before: by a link, or by a short name of Windows. Each is asked for beside itself, so a link to
+    /// another machine is not followed (`super::placing::near`).
+    fn led_to(&self, logged: &Folder, cwd: Option<&Folder>) -> Option<Folder> {
+        let said = self.said.as_ref()?;
+        // What the disk says could not be kept.
+        self.of_the_job()?;
+        let others = std::iter::from_fn(|| said.came.to_ask());
+        cwd.cloned().into_iter().chain(others).find_map(|named| {
+            self.keeps_all(&self.places.resolve_named(&named, &named));
+            said.came.folder(logged)
+        })
     }
 
     /// The folder as the log holds it, where it holds a value: masked as the string that it is in an
@@ -318,6 +412,14 @@ impl JobDoor {
     pub(crate) fn real<'a>(&'a self, folder: &'a Folder) -> &'a Folder {
         self.folders.get(folder).unwrap_or(folder)
     }
+}
+
+/// `ask` as what is decided of it is recorded, which is where the log knows the call to be. Below an id that was
+/// withheld, or that does not read, it knows nothing, so a call whose worker is not known is one of its run.
+pub(crate) fn where_logged(ask: &mut Ask) {
+    ask.agent = ask.run.and(ask.agent);
+    ask.session = ask.agent.and(ask.session);
+    ask.turn = ask.session.and(ask.turn);
 }
 
 /// `input` with each of `values` masked ([`JobDoor::input`]), or `None` where none stands in it.
@@ -478,10 +580,12 @@ impl Resolve for JobDoor {
 
     fn resolve(&self, folder: &Folder) -> Resolution {
         let folder = self.real(folder);
-        match &self.file {
+        let said = match &self.file {
             Some(file) => self.places.resolve_named(folder, file),
             None => self.places.resolve(folder),
-        }
+        };
+        self.keeps_all(&said);
+        said
     }
 }
 

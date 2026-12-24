@@ -1,0 +1,636 @@
+//! What is read of the disk for the call of a worker, or of a script that starts some, before the hub
+//! takes its hook ([`Reading`]).
+//!
+//! The job of a hook runs on the one thread that writes the log, and the hub answers under one lock. So
+//! neither reads what the files of a place say: the listener does, on a thread that may block, with
+//! nothing held.
+//!
+//! 1. It asks the input for the few members that say whether it is of such a call ([`Call::of`]). Most
+//!    inputs are not, and cost a look at their bytes.
+//! 2. The hub says in which place the session runs, where its list holds the rule of the router and is asked
+//!    about the session: this home launched it, in a version that Hive was tested with.
+//! 3. The files are read ([`Reading::read`]), and the hub takes the hook with what they say ([`Laid`]). After
+//!    them the places of the runs are read that the daemon has not asked yet ([`super::learning`]).
+//!
+//! The job takes what was read for the place that the session runs in ([`Laid::is_of`]), and reads nothing
+//! by itself, whatever was not read: every hook of every session would wait for it. Where the session moved in
+//! the moment between, or the list held no such rule when the hook came, the files are as those that came too
+//! late. A hook of the spool has them read by the drain, before it hands the hook over.
+//!
+//! **A read has an end.** The harness waits for the answer, and the person's other rules stand at the same
+//! call. So the hook waits for the files for half of the time that its answer has ([`Ahead`]). What was not
+//! read by then is late ([`Laid::Late`]): the router is not asked, the other rules answer as ever, and the
+//! call says that nothing held its worker, whose price is held for the next one (`super::desk`). The read
+//! goes on by itself until it ends, and where [`MOST_UNDER_WAY`] do, the next one is late at once.
+//!
+//! **A place that nobody can ask is not a place without files.** The log leaves a value of the vault out of the name
+//! of a folder, so the files are asked for by the folder as it came (`super::came`), which a hook before said or
+//! this one does. Where nobody knows it, where the log holds no folder of the session, and where the folder is gone
+//! with all that could say what held it, the router is not asked either, and the answer says which of these it was
+//! ([`Laid::Unknown`]).
+//!
+//! **The places of the other runs keep no call from its judge.** Where they are not read in that time, or
+//! another reading is at them, the router judges the worker by what is known ([`SoFar`]), and the coordinator
+//! reads that the budgets may lack what was spent there.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use hive_core::id::ExternalId;
+use hive_core::place::Folder;
+use hive_store::projections::tree::places::Place;
+use serde::Deserialize;
+
+use super::files::{Grounds, Stands};
+use super::learning::Learning;
+use super::step::{ASKED, config_of};
+use super::types::Types;
+use super::worker::NoFacts;
+use crate::daemon::sources::Deadline;
+#[cfg(test)]
+use crate::daemon::sources::Hand;
+use crate::daemon::through::JobDoor;
+
+/// The point of a harness at which a tool is about to run.
+const POINT: &str = "PreToolUse";
+
+/// The members of the input of a hook that are read here, and none of the rest built.
+#[derive(Deserialize)]
+struct Input {
+    hook_event_name: Option<String>,
+    tool_name: Option<String>,
+    session_id: Option<String>,
+    transcript_path: Option<String>,
+    cwd: Option<String>,
+}
+
+impl Input {
+    fn config(&self) -> Option<PathBuf> {
+        let transcript = self.transcript_path.as_deref().map(Path::new)?;
+        config_of(transcript).map(Path::to_owned)
+    }
+}
+
+/// The call of a worker, or of a script that starts some, as the input of its hook says it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Call {
+    /// The session, as its harness names it.
+    pub session: ExternalId,
+    /// The configuration folder of the session.
+    pub config: Option<PathBuf>,
+    /// The folder that the session is in, as it came.
+    pub cwd: Option<Folder>,
+}
+
+impl Call {
+    /// The call that an input is of, or `None` where it is of none that may spawn a worker.
+    pub fn of(body: &[u8]) -> Option<Self> {
+        // Each call of a tool comes by here, also one that writes a file of megabytes, so the look has to be
+        // quick: a search of a text is, and one that compares at each byte is not.
+        let text = std::str::from_utf8(body).ok()?;
+        let holds = |word: &str| text.contains(word);
+        if !holds(POINT) || !ASKED.iter().any(|tool| holds(&format!("\"{tool}\""))) {
+            return None;
+        }
+        let input: Input = serde_json::from_str(text).ok()?;
+        let tool = input.tool_name.as_deref()?;
+        if input.hook_event_name.as_deref() != Some(POINT) || !ASKED.contains(&tool) {
+            return None;
+        }
+        Some(Self {
+            session: ExternalId::from_reported(input.session_id.as_deref()?).ok()?,
+            config: input.config(),
+            cwd: (input.cwd.as_deref()).and_then(|cwd| Folder::new(cwd).ok()),
+        })
+    }
+}
+
+/// The most readings that are under way at once. One that hangs, as on a disk that is away, holds a thread
+/// until it ends.
+pub const MOST_UNDER_WAY: usize = 32;
+
+/// A reading that is under way, which counts until it ended.
+struct UnderWay(Arc<AtomicUsize>);
+
+impl UnderWay {
+    fn one_of(count: &Arc<AtomicUsize>) -> (Self, bool) {
+        let before = count.fetch_add(1, Ordering::SeqCst);
+        (Self(Arc::clone(count)), before < MOST_UNDER_WAY)
+    }
+}
+
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// What is to be read for a call.
+pub struct Reading {
+    grounds: Arc<dyn Grounds>,
+    /// What knows the folders as they came.
+    through: JobDoor,
+    learning: Option<Learning>,
+    /// The place as the log holds it.
+    place: Option<Place>,
+    config: Option<PathBuf>,
+    cwd: Option<Folder>,
+    under_way: Option<UnderWay>,
+}
+
+impl Reading {
+    /// For `call` of a session that the log has in `place`, by what `grounds` gives for the folders as `through`
+    /// knows them, after `learning`.
+    pub(crate) fn new(
+        (grounds, through): (Arc<dyn Grounds>, JobDoor),
+        learning: Option<Learning>,
+        place: Option<Place>,
+        call: Call,
+    ) -> Self {
+        Self {
+            grounds,
+            through,
+            learning,
+            place,
+            config: call.config,
+            cwd: call.cwd,
+            under_way: None,
+        }
+    }
+
+    /// The reading as one of those that `count` counts from now until it ended, or `None` where
+    /// [`MOST_UNDER_WAY`] are under way.
+    pub fn counted(self, count: &Arc<AtomicUsize>) -> Option<Self> {
+        let (one, fits) = UnderWay::one_of(count);
+        fits.then_some(Self {
+            under_way: Some(one),
+            ..self
+        })
+    }
+
+    /// Reads the files of the place, and then the places of the runs that nobody asked yet, meanwhile
+    /// `so_far` gives what was read by then.
+    pub fn read(self, so_far: &SoFar) -> Laid {
+        let _under_way = self.under_way;
+        let unknown = |why| Laid::Unknown {
+            place: self.place.clone(),
+            why,
+        };
+        let Some(place) = self.place.as_ref() else {
+            return unknown(NoFacts::NoPlace);
+        };
+        let Some(stood) = self.through.stood(place, self.cwd.as_ref()) else {
+            return unknown(NoFacts::Masked);
+        };
+        let stands = self.grounds.stands(Some(&stood));
+        if stands.is_nowhere {
+            return unknown(NoFacts::Gone);
+        }
+        let others = self
+            .learning
+            .and_then(|learning| learning.but_for(Some(place), &stands));
+        let mut files = Said {
+            stands,
+            types: self.grounds.types(Some(&stood), self.config.as_deref()),
+            all: others.is_none(),
+        };
+        if let Some(others) = others {
+            so_far.keeps(Laid::Read {
+                place: self.place.clone(),
+                files: Box::new(files.clone()),
+            });
+            files.all = others.learns();
+            if files.all {
+                // What stands for the place knows the checkouts of every other one then.
+                files.stands = self.grounds.stands(Some(&stood));
+            }
+        }
+        Laid::Read {
+            place: self.place,
+            files: Box::new(files),
+        }
+    }
+}
+
+/// What a reading that is under way has read, for whoever waits for its end no longer.
+#[derive(Clone, Default)]
+pub struct SoFar(Arc<Mutex<Option<Laid>>>);
+
+impl SoFar {
+    fn keeps(&self, laid: Laid) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(laid);
+    }
+
+    /// What was read by now, and what came too late where that is nothing.
+    pub fn taken(&self) -> Laid {
+        let mut laid = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        laid.take().unwrap_or(Laid::Late)
+    }
+}
+
+/// A reading ahead that the hook of a call waits for.
+pub struct Ahead {
+    /// What is to be read, or `None` where too many readings are under way.
+    pub reading: Option<Reading>,
+    /// How long the hook waits for it.
+    pub within: Duration,
+    /// What ends the wait of a test in the place of the time.
+    #[cfg(test)]
+    pub hand: Option<Hand>,
+}
+
+impl Ahead {
+    /// The end of the wait, from now on.
+    pub fn deadline(&self) -> Deadline {
+        #[cfg(test)]
+        if let Some(hand) = &self.hand {
+            return hand.deadline();
+        }
+        Deadline::after(self.within)
+    }
+}
+
+/// What the files of a place say.
+#[derive(Clone, Debug)]
+pub struct Said {
+    /// The definition files that stand for the place.
+    pub stands: Stands,
+    /// The types of workers that the session can call.
+    pub types: Types,
+    /// Whether the place of each run that may count in a budget was asked by then.
+    pub all: bool,
+}
+
+/// What was read for a call.
+#[derive(Clone, Debug)]
+pub enum Laid {
+    /// The files of this place were read.
+    Read {
+        /// The place.
+        place: Option<Place>,
+        /// What they say.
+        files: Box<Said>,
+    },
+    /// Nobody can say which files hold the work in this place (the module doc).
+    Unknown {
+        /// The place as the log holds it.
+        place: Option<Place>,
+        /// Why not.
+        why: NoFacts,
+    },
+    /// They were not read in time (the module doc).
+    Late,
+}
+
+impl Laid {
+    /// Whether the call of a session in `place` goes by it. What came too late is read by no job.
+    pub fn is_of(&self, place: Option<&Place>) -> bool {
+        match self {
+            Self::Read { place: of, .. } | Self::Unknown { place: of, .. } => of.as_ref() == place,
+            Self::Late => true,
+        }
+    }
+
+    /// What the files say.
+    ///
+    /// # Errors
+    ///
+    /// Why nobody knows it.
+    pub fn files(&self) -> Result<&Said, NoFacts> {
+        match self {
+            Self::Read { files, .. } => Ok(files.as_ref()),
+            Self::Unknown { why, .. } => Err(why.clone()),
+            Self::Late => Err(NoFacts::Late),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hive_core::clock::{Clock, Entropy, SeededEntropy, SimulatedClock};
+    use hive_core::place::links::Stands as At;
+    use hive_core::place::{Spelling, System};
+    use hive_store::ingest::places::{Resolution, Resolve};
+    use serde_json::{Value, json};
+
+    use super::super::world::{self, World};
+    use super::*;
+    use crate::daemon::diagnostics::Diagnostics;
+    use crate::daemon::through::Says;
+    use crate::sanitizer::HomeSanitizer;
+    use crate::sanitizer::tests::{HANDLE, guarding};
+
+    /// Where the rules are stated.
+    const RULES: &str = "the module doc of crates/hive/src/daemon/placing/laid.rs";
+
+    #[test]
+    fn a_reading_past_the_most_that_are_under_way_is_not_begun() {
+        struct Nothing;
+        impl Grounds for Nothing {
+            fn stands(&self, _: Option<&Place>) -> Stands {
+                unreachable!("nothing is read here")
+            }
+            fn types(&self, _: Option<&Place>, _: Option<&Path>) -> Types {
+                unreachable!("nothing is read here")
+            }
+        }
+        let count = Arc::default();
+        let call = Call::of(input("Agent").to_string().as_bytes()).expect("the call of a worker");
+        let one = || {
+            let grounds = (Arc::new(Nothing) as Arc<dyn Grounds>, JobDoor::of(None));
+            Reading::new(grounds, None, None, call.clone()).counted(&count)
+        };
+        let mut under_way: Vec<_> = (0..MOST_UNDER_WAY).map(|_| one()).collect();
+        assert!(under_way.iter().all(Option::is_some), "{RULES}");
+        for _ in 0..2 {
+            assert!(one().is_none(), "{RULES}");
+        }
+        under_way.pop();
+        let next = one();
+        assert!(next.is_some(), "one ended: {RULES}");
+        assert!(one().is_none(), "{RULES}");
+        drop((under_way, next));
+        assert_eq!(count.load(Ordering::SeqCst), 0, "{RULES}");
+    }
+
+    /// The files of a test, which say for which places they were read.
+    struct Told {
+        stands: Stands,
+        places: Mutex<Vec<Place>>,
+    }
+
+    impl Told {
+        fn of(&self, place: Option<&Place>) {
+            self.places
+                .lock()
+                .expect("the places of a test")
+                .extend(place.cloned());
+        }
+    }
+
+    impl Grounds for Told {
+        fn stands(&self, place: Option<&Place>) -> Stands {
+            self.of(place);
+            self.stands.clone()
+        }
+
+        fn types(&self, place: Option<&Place>, _: Option<&Path>) -> Types {
+            self.of(place);
+            Types::default()
+        }
+    }
+
+    /// The log shows the folder of a session without a value of the vault. Its files are read by the folder as a
+    /// hook named it, and where nobody knows that one, or it is gone, nobody can say what holds the work.
+    #[test]
+    fn the_files_of_a_place_are_read_by_its_folder_as_it_came() {
+        let (sanitizer, told, _) = guarding();
+        told.guards(&[(HANDLE, "planted-value-02")]);
+        sanitizer.ready();
+        let world = World::new("laid-came");
+        let at = |value: &str| {
+            let folder = |below: &str| {
+                let text = format!("/srv/{value}/till{below}");
+                let folder = Folder::new(text).expect("a folder");
+                // As the tree has it on this node.
+                let spelled = Spelling::of(System::here(), &folder).folder();
+                spelled.expect("it spells as a folder")
+            };
+            Place {
+                folder: folder("/src"),
+                checkout: Some(folder("")),
+                repository: Some(folder("/.git")),
+                ..world.place()
+            }
+        };
+        let (logged, came) = (at(&format!("[{HANDLE}]")), at("planted-value-02"));
+        let named = Some(came.folder.clone());
+        for (place, cwd, is_nowhere, known) in [
+            (Some(&logged), &named, false, Ok(())),
+            (Some(&logged), &None, false, Err(NoFacts::Masked)),
+            (Some(&logged), &named, true, Err(NoFacts::Gone)),
+            (None, &named, false, Err(NoFacts::NoPlace)),
+        ] {
+            let grounds = Arc::new(Told {
+                stands: Stands {
+                    snapshot: world.registry().current(),
+                    own: None,
+                    mains: Vec::new(),
+                    alone: true,
+                    is_nowhere,
+                },
+                places: Mutex::default(),
+            });
+            let clock: Arc<dyn Clock> = Arc::new(SimulatedClock::new(world::at(0)));
+            let entropy: Arc<dyn Entropy> = Arc::new(SeededEntropy::new(1));
+            let says = Says::new(&Diagnostics::new().0, logged.node, &clock, &entropy);
+            let through = JobDoor::of(Some(&sanitizer)).saying(&says);
+            let call = Call {
+                cwd: cwd.clone(),
+                ..Call::of(input("Agent").to_string().as_bytes()).expect("the call of a worker")
+            };
+            let of = (Arc::clone(&grounds) as Arc<dyn Grounds>, through);
+            let laid = Reading::new(of, None, place.cloned(), call).read(&SoFar::default());
+            assert_eq!(laid.files().map(|_| ()), known, "{RULES}");
+            assert!(laid.is_of(place), "{known:?}: {RULES}");
+            let asked = grounds.places.lock().expect("the places of a test").clone();
+            let count = match known {
+                Ok(()) => 2,
+                Err(NoFacts::Gone) => 1,
+                Err(_) => 0,
+            };
+            assert_eq!(asked, vec![came.clone(); count], "{known:?}: {RULES}");
+        }
+    }
+
+    /// A node on which these folders are links, with what it was asked to resolve.
+    #[derive(Default)]
+    struct Linked(Mutex<Vec<String>>);
+
+    /// Its links, each with where it leads: to a folder that holds a value, to one above such a folder, and to
+    /// another machine.
+    const LINKS: [(&str, &str); 3] = if cfg!(windows) {
+        [
+            (r"C:\ln", r"C:\srv\planted-value-02\till"),
+            (r"C:\up", r"C:\srv"),
+            (r"C:\away", r"\\cedar\work\planted-value-02\till"),
+        ]
+    } else {
+        [
+            ("/ln", "/srv/planted-value-02/till"),
+            ("/up", "/srv"),
+            ("/away", "/net/cedar/planted-value-02/till"),
+        ]
+    };
+
+    impl Resolve for Linked {
+        fn system(&self) -> System {
+            if cfg!(windows) {
+                System::Windows
+            } else {
+                System::Linux
+            }
+        }
+
+        fn resolve(&self, folder: &Folder) -> Resolution {
+            let is_near = !folder.as_str().contains("cedar");
+            assert!(is_near, "another machine is asked: {RULES}");
+            let mut asked = self.0.lock().expect("what the node was asked");
+            asked.push(folder.as_str().to_owned());
+            Resolution {
+                resolved: Some(folder.clone()),
+                ..Resolution::default()
+            }
+        }
+
+        fn stands(&self, path: &str) -> At {
+            let link = LINKS.iter().find(|(at, _)| *at == path);
+            link.map_or(At::Folder, |(_, to)| At::Link((*to).to_owned()))
+        }
+    }
+
+    /// `text` as the tree has it on this node.
+    fn spelled(text: String) -> Folder {
+        let folder = Folder::new(text).expect("a folder");
+        let spelled = Spelling::of(System::here(), &folder).folder();
+        spelled.expect("it spells as a folder")
+    }
+
+    /// The door of a new job of the daemon of `says`, on the node `places`.
+    fn door_of(sanitizer: &HomeSanitizer, says: &Says, places: &Arc<Linked>) -> JobDoor {
+        let places: Arc<dyn Resolve> = Arc::clone(places) as _;
+        JobDoor::of(Some(sanitizer)).saying(says).resolving(&places)
+    }
+
+    /// A session may be in its folder by a link whose text holds no value. The log has the folder to which it leads,
+    /// so that is learnt as well, but not where it is on another machine.
+    #[test]
+    fn a_folder_that_a_link_leads_to_is_known_as_it_came() {
+        let (sanitizer, told, _) = guarding();
+        told.guards(&[(HANDLE, "planted-value-02")]);
+        sanitizer.ready();
+        let world = World::new("laid-linked");
+        for ((link, to), is_known) in [(LINKS[0], true), (LINKS[2], false)] {
+            let at = |value: &str| {
+                let to = to.replace("planted-value-02", value);
+                Place {
+                    folder: spelled(format!("{to}/src")),
+                    checkout: Some(spelled(to.clone())),
+                    repository: Some(spelled(format!("{to}/.git"))),
+                    ..world.place()
+                }
+            };
+            let cwd = spelled(format!("{link}/src"));
+            let logged = at(&format!("[{HANDLE}]"));
+            let clock: Arc<dyn Clock> = Arc::new(SimulatedClock::new(world::at(0)));
+            let entropy: Arc<dyn Entropy> = Arc::new(SeededEntropy::new(1));
+            let says = Says::new(&Diagnostics::new().0, logged.node, &clock, &entropy);
+            let door = door_of(&sanitizer, &says, &Arc::default());
+            let stood = door.stood(&logged, Some(&cwd));
+            let known = is_known.then(|| at("planted-value-02"));
+            assert_eq!(stood, known, "{cwd:?}: {RULES}");
+        }
+    }
+
+    /// The hook of another session tells where a folder is as well, by a link above it. The disk is asked once in the
+    /// life of the daemon for each folder that hooks named, also for one that tells nothing, so one on a share that is
+    /// away holds one reading alone. One that a file names is not asked for by itself.
+    #[test]
+    fn the_folders_that_other_hooks_named_are_asked_for_once_where_they_lead() {
+        let (sanitizer, told, _) = guarding();
+        told.guards(&[(HANDLE, "planted-value-02")]);
+        sanitizer.ready();
+        let world = World::new("laid-others");
+        let (_, srv) = LINKS[1];
+        let place = |value: &str| Place {
+            folder: spelled(format!("{srv}/{value}/till")),
+            checkout: None,
+            repository: None,
+            ..world.place()
+        };
+        let logged = place(&format!("[{HANDLE}]"));
+        let clock: Arc<dyn Clock> = Arc::new(SimulatedClock::new(world::at(0)));
+        let entropy: Arc<dyn Entropy> = Arc::new(SeededEntropy::new(1));
+        let says = Says::new(&Diagnostics::new().0, logged.node, &clock, &entropy);
+        let node = Arc::new(Linked::default());
+        let door = || door_of(&sanitizer, &says, &node);
+        let asked = || node.0.lock().expect("what the node was asked").len();
+        let named = |link: usize| spelled(format!("{}/planted-value-02/other", LINKS[link].0));
+
+        door()
+            .beside(Some(spelled(srv.to_owned())))
+            .names(&named(1));
+        assert_eq!(door().stood(&logged, None), None, "of a file: {RULES}");
+        assert_eq!(asked(), 0, "of a file: {RULES}");
+
+        door().names(&named(0));
+        for _ in 0..3 {
+            assert_eq!(door().stood(&logged, None), None, "it leads away: {RULES}");
+            assert_eq!(asked(), 1, "{RULES}");
+            door().names(&named(0));
+        }
+        door().names(&named(1));
+        let stood = door().stood(&logged, None);
+        assert_eq!(stood, Some(place("planted-value-02")), "{RULES}");
+        let count = asked();
+        assert_eq!(door().stood(&logged, None), stood, "{RULES}");
+        assert_eq!(asked(), count, "it is known: {RULES}");
+    }
+
+    /// The input of a call of the tool `tool`.
+    fn input(tool: &str) -> Value {
+        json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "s1",
+            "transcript_path": "/home/ada/.claude/projects/-work-shop/s1.jsonl",
+            "tool_name": tool,
+            "tool_input": { "prompt": "read it" },
+            "cwd": "/work/shop",
+        })
+    }
+
+    #[test]
+    fn the_input_of_a_call_of_a_worker_is_told_from_every_other() {
+        let of = |input: &Value| Call::of(input.to_string().as_bytes());
+        for tool in ["Agent", "Task", "Workflow"] {
+            let call = of(&input(tool)).unwrap_or_else(|| panic!("{tool}: {RULES}"));
+            assert_eq!(call.session.as_str(), "s1", "{tool}: {RULES}");
+            let cwd = call.cwd.expect("the input names the folder");
+            assert_eq!(cwd.as_str(), "/work/shop", "{tool}: {RULES}");
+            let config = call.config.expect("the transcript names the folder");
+            assert!(config.ends_with(".claude"), "{tool}: {RULES}");
+        }
+        let changed = |member: &str, value: Value| {
+            let mut input = input("Agent");
+            input[member] = value;
+            input
+        };
+        let mut others = vec![
+            changed("hook_event_name", json!("PostToolUse")),
+            // The words stand in what the session wrote, and name no tool there.
+            changed("tool_name", json!("Bash")),
+            changed("session_id", Value::Null),
+            // The result of a call that asked about the point before one.
+            changed("hook_event_name", json!("PostToolUse")),
+        ];
+        others[1]["tool_input"] = json!({ "command": "Agent", "description": "PreToolUse" });
+        others[3]["tool_input"] = json!({ "prompt": "say what \"PreToolUse\" is" });
+        for other in others {
+            assert_eq!(of(&other), None, "{other}: {RULES}");
+        }
+        assert_eq!(Call::of(b"\"PreToolUse\" \"Agent\""), None, "{RULES}");
+    }
+
+    #[test]
+    fn an_input_without_a_transcript_of_the_usual_form_names_no_folder() {
+        for path in [Value::Null, json!("s1.jsonl"), json!("/tmp/other/s1.jsonl")] {
+            let mut input = input("Agent");
+            input["transcript_path"] = path.clone();
+            let body = input.to_string();
+            let call = Call::of(body.as_bytes()).expect("it is a call all the same");
+            assert_eq!(call.config, None, "{path}: {RULES}");
+        }
+    }
+}

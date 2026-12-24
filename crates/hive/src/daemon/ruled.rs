@@ -51,6 +51,24 @@
 //! no more time than at any other point, since the writer stands still while the list is asked, and
 //! every hook behind it waits. A rule that needs longer is not reached, and the point is refused.
 //!
+//! # A call that starts workers
+//!
+//! Before one the shim of a launch waits longer as well, and both lines follow it.
+//! The files by which the router judges the worker are read in that time, before the hub takes the hook and
+//! with nothing held (`placing/laid.rs`). They get half of what is left ([`Due::reads_within`]), so that the
+//! rules after them have the other half.
+//!
+//! On a busy machine the thread of the rules may not run for longer than an ask has, and a worker that starts
+//! with no budget asked may spend for hours. So where the list asks the router of such a call and gives no
+//! answer in time, the list is asked again ([`AskedBefore`]). The job of the hook writes nothing then, holds nothing,
+//! and is over. Whoever waits for its answer hands the hook in again after a pause, in which the writer has the
+//! hooks of others, and as often as the time of the hook allows ([`Due::asks_again`]). Each ask is one like any
+//! other, with the same bound, and it takes what is known and held by then.
+//!
+//! What the last ask leaves without an answer goes on. It counts as below, and the answer to the harness says that
+//! nothing holds the worker (`placing/step.rs`). So it does where no time was left to ask at all, up to the end of
+//! the shim's wait: such a call gets no `503`, which would say nothing.
+//!
 //! Of an ask that no rule answered the log says nothing where what passed went on, but where it is
 //! an end that is let go (below). So the hub counts
 //! every such ask by the day, those after which it went on and those after which it was refused each
@@ -140,13 +158,15 @@ pub struct Since {
 
 /// How long the shim of a hook of `harness` waits for the daemon where the hook asks the rules at
 /// `point` (`cli/hook`): a second at the end of a turn or of a session, for which Claude Code waits
-/// in any case, and milliseconds at every other point. Where a rule closes the point
-/// ([`closes`]) it waits [`CLOSED_WAIT`] at the least.
-pub fn shim_waits(harness: &str, point: Point, is_closed: bool) -> Duration {
+/// in any case, as long before a call that starts workers where `of_workers` says that it is one, and
+/// milliseconds at every other point. The hook of a launch alone waits so at such a call, and no other hook
+/// asks the rules. Where a rule closes the point ([`closes`]) it waits [`CLOSED_WAIT`] at the least.
+pub fn shim_waits(harness: &str, (point, of_workers): (Point, bool), is_closed: bool) -> Duration {
     let wait = match point {
         Point::AgentSaysDone | Point::SessionAboutToClose if harness == HARNESS => {
             WAITED_ANSWER_WAIT
         }
+        Point::ToolAboutToRun if harness == HARNESS && of_workers => WAITED_ANSWER_WAIT,
         _ => ANSWER_WAIT,
     };
     if is_closed {
@@ -170,6 +190,21 @@ pub fn closed_by(asker: &Asker, point: Point, can: Can) -> Option<RuleName> {
     closed.filter(|_| can.and(point.most()).refuse).cloned()
 }
 
+/// How often the list was asked of one call that starts workers, and gave no answer (the module doc).
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct AskedBefore(u32);
+
+impl AskedBefore {
+    /// One more.
+    #[must_use]
+    pub fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
+/// The pause before the list is asked again for the first time. Each further one is twice as long.
+const AGAIN_AFTER: Duration = Duration::from_millis(20);
+
 /// When the answer of the rules to one ask is due (the module doc, The time of an answer).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Due {
@@ -179,11 +214,16 @@ pub struct Due {
 
 impl Due {
     /// When the answer at `point`, which a rule closes where `is_closed`, to a hook of `harness` is
-    /// due whose request came at `since`.
-    pub fn of(since: Since, harness: &str, point: Point, is_closed: bool) -> Self {
+    /// due whose request came at `since`, before a call that starts workers where `of_workers`.
+    pub fn of(
+        since: Since,
+        harness: &str,
+        (point, of_workers): (Point, bool),
+        is_closed: bool,
+    ) -> Self {
         Self {
             since,
-            shim: shim_waits(harness, point, is_closed),
+            shim: shim_waits(harness, (point, of_workers), is_closed),
         }
     }
 
@@ -215,6 +255,20 @@ impl Due {
     /// most. The writer stands still meanwhile, so no point gets more, however long its shim waits.
     pub fn asks_within(&self, now: Timestamp, most: Duration) -> Duration {
         self.left(now).min(most)
+    }
+
+    /// How long at `now` the files are read for that the router judges a worker by: for half of what is
+    /// left, so that a disk that hangs takes the answer of no other rule away.
+    pub fn reads_within(&self, now: Timestamp) -> Duration {
+        self.left(now) / 2
+    }
+
+    /// The pause after which the list is asked again that gave no answer at `now`, as it gave none at `asks`
+    /// asks before: half of what is left at the most, and `None` where that is too short for a pause.
+    pub fn asks_again(&self, now: Timestamp, asks: AskedBefore) -> Option<Duration> {
+        let half = self.left(now) / 2;
+        let times = 1_u32.checked_shl(asks.0).unwrap_or(u32::MAX);
+        (half >= AGAIN_AFTER).then(|| AGAIN_AFTER.saturating_mul(times).min(half))
     }
 
     /// Whether at `now` too little is left for the commit and the way back, so that no rule is
@@ -747,13 +801,13 @@ mod tests {
             for harness in [HARNESS, "another"] {
                 let wait = shim.wait_for(harness, input.as_bytes(), &clock);
                 assert_eq!(
-                    shim_waits(harness, point, false),
+                    shim_waits(harness, (point, false), false),
                     wait,
                     "{harness} at {}",
                     named.name()
                 );
                 assert_eq!(
-                    shim_waits(harness, point, true),
+                    shim_waits(harness, (point, false), true),
                     wait.max(CLOSED_WAIT),
                     "{harness} at {}, closed",
                     named.name()
@@ -761,6 +815,20 @@ mod tests {
             }
         }
         assert!(asked > 2, "points that ask: {asked}");
+        // The hook of a launch waits longer before a call that starts workers, and before no other call.
+        let launch = crate::cli::hook::Around {
+            made: None,
+            stated: HarnessVersion::from_reported("2.1.0").ok(),
+            ..shim.clone()
+        };
+        for (tool, of_workers) in [("Agent", true), ("Workflow", true), ("Bash", false)] {
+            let input = format!(r#"{{"hook_event_name":"PreToolUse","tool_name":"{tool}"}}"#);
+            for harness in [HARNESS, "another"] {
+                let wait = launch.wait_for(harness, input.as_bytes(), &clock);
+                let of = (Point::ToolAboutToRun, of_workers);
+                assert_eq!(shim_waits(harness, of, false), wait, "{harness}: {tool}");
+            }
+        }
     }
 
     #[test]
@@ -769,9 +837,10 @@ mod tests {
             at: at(0),
             most: ms(10),
         };
-        let call = Due::of(since, HARNESS, Point::ToolAboutToRun, false);
-        let closed = Due::of(since, HARNESS, Point::ToolAboutToRun, true);
-        let end = Due::of(since, HARNESS, Point::AgentSaysDone, false);
+        let call = Due::of(since, HARNESS, (Point::ToolAboutToRun, false), false);
+        let closed = Due::of(since, HARNESS, (Point::ToolAboutToRun, false), true);
+        let workers = Due::of(since, HARNESS, (Point::ToolAboutToRun, true), false);
+        let end = Due::of(since, HARNESS, (Point::AgentSaysDone, false), false);
         for (due, now, left, late, over) in [
             (call, -5, 10, false, false),
             (call, 0, 10, false, false),
@@ -786,6 +855,8 @@ mod tests {
             (closed, 166, 0, false, false),
             (closed, 167, 0, true, false),
             (closed, 250, 0, true, true),
+            (workers, 30, 636, false, false),
+            (workers, 667, 0, true, false),
             (end, 30, 636, false, false),
             (end, 667, 0, true, false),
             (end, 1_000, 0, true, true),
@@ -795,6 +866,38 @@ mod tests {
             assert_eq!(due.is_late(now), late, "{due:?} at {now:?}");
             assert_eq!(due.is_over(now), over, "{due:?} at {now:?}");
         }
+        // The files are read for half of what is left, and the rules have the rest.
+        assert_eq!(workers.reads_within(at(30)).as_millis(), 318);
+        assert_eq!(workers.reads_within(at(667)), Duration::ZERO);
+        assert_eq!(call.reads_within(at(4)), ms(3));
+    }
+
+    /// The list is asked again as long as the time of the hook has room for a pause, which grows, and each time
+    /// some of the time is left after it.
+    #[test]
+    fn the_list_is_asked_again_after_pauses_that_leave_time_for_the_last_ask() {
+        let since = Since {
+            at: at(0),
+            most: ms(10),
+        };
+        let workers = Due::of(since, HARNESS, (Point::ToolAboutToRun, true), false);
+        let (mut now, mut before, mut pauses) = (0, AskedBefore::default(), Vec::new());
+        while let Some(pause) = workers.asks_again(at(now), before) {
+            pauses.push(pause.as_millis());
+            now += i64::try_from(pause.as_millis()).expect("a pause");
+            before = before.next();
+        }
+        assert_eq!(pauses, [20, 40, 80, 160, 183, 91, 46, 23]);
+        assert_eq!(workers.left(at(now)).as_millis(), 23, "for the last ask");
+        for before in [
+            AskedBefore(31),
+            AskedBefore(u32::MAX),
+            AskedBefore(u32::MAX).next(),
+        ] {
+            let pause = workers.asks_again(at(0), before);
+            assert_eq!(pause, Some(workers.left(at(0)) / 2), "{before:?}");
+        }
+        assert_eq!(workers.asks_again(at(640), AskedBefore::default()), None);
     }
 
     /// The list is waited for the bound of an ask at every point, however long its shim waits, and
@@ -805,14 +908,21 @@ mod tests {
             at: at(0),
             most: ms(20),
         };
-        let (call, end) = (Point::ToolAboutToRun, Point::AgentSaysDone);
+        let (call, end) = (
+            (Point::ToolAboutToRun, false),
+            (Point::AgentSaysDone, false),
+        );
+        let workers = (Point::ToolAboutToRun, true);
         let line = CLOSED_WAIT - CLOSED_WAIT / 3;
+        let of_workers = WAITED_ANSWER_WAIT - WAITED_ANSWER_WAIT / 3;
         for (point, is_closed, now, within) in [
             (call, false, 0, ms(10)),
             (call, false, 15, ms(5)),
             (call, true, 0, ms(10)),
             (call, true, 100, ms(10)),
             (call, true, 160, line - ms(160)),
+            (workers, false, 0, ms(10)),
+            (workers, false, 660, of_workers - ms(660)),
             (end, false, 0, ms(10)),
             (end, true, 0, ms(10)),
         ] {

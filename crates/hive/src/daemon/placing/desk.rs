@@ -43,20 +43,38 @@
 //! goes by the clock of the daemon, and never by the time that a hook names: an old one would let every hold
 //! go, or be weighed by none.
 //!
+//! **Where the list gives no answer in time** and is asked again, nothing became of the call yet: the desk
+//! drops what was laid ([`Desk::leaves`]), and the job of the next ask lays the facts of then.
+//!
+//! **Where the daemon has no facts of a spawn** nobody can say what holds it. The desk is told why
+//! ([`Desk::knows_nothing`]). At `enforce` the rule refuses the call then, with words that ask for it again
+//! ([`stopped`]): a budget that nobody could ask stops. The hook of the first try is in the log by the next one,
+//! and files that were slow are read by then. At `advise` the worker starts as its call asks for it, and the rule
+//! says with the call that nothing holds it ([`unheld`]), for the person. So it is where the files of its place were
+//! not read in time, but its facts are laid as well, by the files that were read before: the router decides
+//! nothing by them, and a worker that starts holds its price.
+//!
+//! **The level** of the router is that of the rule in the list. The list does not say it, and a call to which
+//! nothing answered asked no rule. So the job has the rule say it before it asks the list
+//! ([`Desk::level_of`]).
+//!
 //! **What a job writes may be rolled back**, and its hook then comes again. So each step gives what
-//! takes it back ([`Back`]), which the job keeps until its batch is written ([`Desk::take_back`]). What an
+//! takes it back ([`Back`]), which the job keeps until its batch is written ([`Desk::take_back`]). The jobs of
+//! one group are taken back in the order in which they ran, so a call may go before what became of it. What an
 //! ask let go of by its time, by the end of its session or for want of room stays away: the first two would
 //! go again with the next ask, and the oldest call of a full desk has shadow mode as above.
 //!
 //! **What the desk keeps is in memory.** After a restart no worker waits and nothing is held: a worker
 //! that was called before has no decision here, and shadow mode decides it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use hive_core::event::placement::Decided;
+use hive_core::event::placement::{Decided, Level};
 use hive_core::id::{AgentId, ExternalId, SessionId};
+use hive_core::placement::DialSetting;
 use hive_core::time::Timestamp;
+use hive_rules::contract::{Ask, Rule, StartsOn};
 
 use super::spent::Holds;
 use super::worker::Facts;
@@ -81,8 +99,14 @@ struct State {
     holds: Holds,
     /// The ask that is open.
     open: Option<Open>,
+    /// The spawn of an ask that is open and of which the daemon has no facts, and why it has none.
+    unknown: Option<(Spawn, String)>,
+    /// The session and the time of the spawn of which the rule said its level last, with that level.
+    level: Option<(SessionId, Timestamp, Level)>,
     /// How many calls came that the harness did not name.
     unnamed: u64,
+    /// The calls that were taken back while what became of them, in a later job of the same group, was not.
+    undone: BTreeSet<(SessionId, ExternalId)>,
 }
 
 impl State {
@@ -100,6 +124,13 @@ impl State {
         let called = self.waiting.remove(&(session, call.clone()))?;
         self.holds.given_back(session, call);
         Some(Back::Ended(session, call.clone(), called))
+    }
+
+    /// What became of a call is taken back: it waits again, unless the call itself was taken back before.
+    fn waits_again(&mut self, call: (SessionId, ExternalId), called: Called) {
+        if !self.undone.remove(&call) {
+            self.waiting.insert(call, called);
+        }
     }
 
     /// The calls that wait of which `of` says so.
@@ -141,7 +172,7 @@ struct Open {
 }
 
 /// What became of the call that spawns a worker, by the answer of the whole list.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Went {
     /// It goes on, or waits for the person's yes: a worker may start by it.
     On,
@@ -150,6 +181,30 @@ pub enum Went {
     /// The list did not answer in time, so the call goes on as it was, whatever the router would have
     /// answered.
     Unanswered,
+    /// The list did not answer in time, and a rule of it that refuses then refused the call.
+    Closed,
+}
+
+/// What the coordinator reads of a worker that nothing holds, or of the workers of a script where `script` says
+/// so, and `why`.
+pub fn unheld(script: bool, why: &str) -> String {
+    if script {
+        format!(
+            "Hive's router was not asked about the workers of this script, and no budget and no other limit holds them: {why}. They start as the script asks for them. Tell the person."
+        )
+    } else {
+        format!(
+            "Hive's router was not asked about this worker, and no budget and no other limit holds it: {why}. It starts as its call asks for it. Tell the person."
+        )
+    }
+}
+
+/// What the coordinator reads of a call that starts workers and that is refused at `enforce`, since nobody could
+/// ask what holds them, and `why`.
+pub fn stopped(why: &str) -> String {
+    format!(
+        "Hive could not ask which budgets and limits hold this work: {why}. So it refused the call, and nothing was started. Make the same call again in some seconds. If it is refused like this again and again, tell the person."
+    )
 }
 
 /// What ended.
@@ -209,11 +264,54 @@ impl Desk {
         });
     }
 
+    /// Says of the spawn of an ask that the router is not asked of it, and why (the module doc).
+    pub fn knows_nothing(&self, spawn: Spawn, why: &str) {
+        self.state().unknown = Some((spawn, why.to_owned()));
+    }
+
+    /// The level at which `rule`, the one of the router in the list in force, asks this desk about `ask`, or
+    /// `None` where `ask` is of no call that starts workers. The rule names it with each spawn, and asks here
+    /// about none that it judges.
+    pub fn level_of(&self, rule: &dyn Rule, ask: &Ask) -> Option<Level> {
+        rule.starts_on(ask)?;
+        let (session, at, level) = self.state().level?;
+        (ask.session == Some(session) && ask.at == at).then_some(level)
+    }
+
+    /// The list is asked again of the spawn that is laid: nothing became of it yet (the module doc).
+    pub fn leaves(&self) {
+        let mut state = self.state();
+        (state.open, state.unknown) = (None, None);
+    }
+
+    /// Of the open ask: the model of the tier that the call was given and the model by whose price that
+    /// one was weighed, where it has none of its own, and how many definitions of types do not read.
+    pub fn weighed(&self) -> (Option<(DialSetting, DialSetting)>, usize) {
+        let state = self.state();
+        let Some(Open {
+            facts, answered, ..
+        }) = &state.open
+        else {
+            return (None, 0);
+        };
+        let given = match answered.as_ref().map(|(_, outcome)| outcome) {
+            Some(Outcome {
+                becomes: Becomes::Dial { .. } | Becomes::Defined,
+                record: Some(Record::Decided(decided)),
+                ..
+            }) => Some(&decided.placement.model),
+            _ => None,
+        };
+        let by = given.and_then(|model| Some((model.clone(), facts.price_by(model)?)));
+        (by, facts.unread_types())
+    }
+
     /// Closes the open ask with what became of the call. It gives what the router answered, or `None`
     /// where the rule did not ask, nothing became of the spawn or the answer came too late, and what takes
     /// the step back.
     pub fn close(&self, went: Went) -> (Option<Outcome>, Option<Back>) {
         let mut state = self.state();
+        state.unknown = None;
         let Some(open) = state.open.take() else {
             return (None, None);
         };
@@ -226,10 +324,10 @@ impl Desk {
         } = open;
         let outcome = (open.answered)
             .map(|(_, outcome)| outcome)
-            .filter(|_| went != Went::Unanswered);
+            .filter(|_| !matches!(went, Went::Unanswered | Went::Closed));
         let session = spawn.session;
         // The rule of the router refused it, whatever the list says.
-        let is_refused = went == Went::Refused
+        let is_refused = matches!(went, Went::Refused | Went::Closed)
             || matches!(&outcome, Some(outcome) if matches!(outcome.becomes, Becomes::Refused(_)));
         if is_refused {
             let back = call.and_then(|call| state.ends(session, &call));
@@ -265,6 +363,7 @@ impl Desk {
                 state.waiting.remove(&oldest);
             }
         }
+        state.undone.remove(&(session, call.clone()));
         state.waiting.insert((session, call.clone()), called);
         (outcome, Some(Back::Called(session, call)))
     }
@@ -314,14 +413,17 @@ impl Desk {
             match step {
                 Back::Called(session, call) => {
                     state.holds.given_back(session, &call);
-                    state.waiting.remove(&(session, call));
+                    let call = (session, call);
+                    if state.waiting.remove(&call).is_none() {
+                        state.undone.insert(call);
+                    }
                 }
                 Back::Ran(session, call, called) => {
                     state.holds.ran(session, &call, None);
-                    state.waiting.insert((session, call), called);
+                    state.waits_again((session, call), called);
                 }
                 Back::Ended(session, call, called) => {
-                    state.waiting.insert((session, call), called);
+                    state.waits_again((session, call), called);
                 }
             }
         }
@@ -341,8 +443,16 @@ impl Spawns for Desk {
             holds,
             open,
             waiting,
+            unknown,
             ..
         } = &mut *state;
+        let is_of = |of: &Spawn| (of.session, of.at) == (spawn.session, spawn.at);
+        if let Some((_, why)) = unknown.as_ref().filter(|(of, _)| is_of(of)) {
+            return Some(match spawn.level {
+                Level::Enforce => Becomes::Refused(stopped(why)),
+                _ => Becomes::Advised(unheld(spawn.script, why)),
+            });
+        }
         let open = open
             .as_mut()
             .filter(|open| open.facts.are_of(spawn) && open.spawn.at == spawn.at)?;
@@ -390,6 +500,11 @@ impl Spawns for Desk {
         };
         outcome.unasked.clone().filter(|_| placed == *spawn)
     }
+
+    fn starts_on(&self, spawn: &Spawn) -> StartsOn {
+        self.state().level = Some((spawn.session, spawn.at, spawn.level));
+        StartsOn::NotKnown
+    }
 }
 
 #[cfg(test)]
@@ -409,6 +524,53 @@ mod tests {
 
     /// Where the rules are stated.
     const RULES: &str = "the module doc of crates/hive/src/daemon/placing/desk.rs";
+
+    /// Nobody can say what holds such a worker. So its call is refused at enforce, and at advise the person learns
+    /// of it, by the call that it is of and by no other.
+    #[test]
+    fn a_worker_of_which_the_daemon_knows_nothing_starts_at_advise_alone_and_its_call_says_so() {
+        let desk = Desk::default();
+        let says = |spawn: &Spawn| match (spawn.level, desk.becomes(spawn)) {
+            (Level::Enforce, Some(Becomes::Refused(text))) if text.contains("call again") => text,
+            (Level::Advise, Some(Becomes::Advised(text))) if text.contains("Tell the") => text,
+            (_, other) => panic!("{spawn:?}: {other:?}: {RULES}"),
+        };
+        for level in [Level::Advise, Level::Enforce] {
+            let asked = Spawn {
+                level,
+                ..spawn(at(0), None, None)
+            };
+            desk.knows_nothing(asked.clone(), "its log is gone");
+            let text = says(&asked);
+            assert!(text.contains("its log is gone"), "{text}");
+            let others = [
+                Spawn {
+                    session: session_id(9),
+                    ..asked.clone()
+                },
+                Spawn {
+                    at: at(1_000),
+                    ..asked.clone()
+                },
+            ];
+            for other in others {
+                assert_eq!(desk.becomes(&other), None, "{other:?}: {RULES}");
+            }
+            assert_eq!(desk.close(Went::On), (None, None), "{RULES}");
+            assert_eq!(desk.becomes(&asked), None, "its ask is closed: {RULES}");
+            let script = Spawn {
+                script: true,
+                ..asked
+            };
+            desk.knows_nothing(script.clone(), "its log is gone");
+            let text = says(&script);
+            let of_script = text.contains("the workers of this script");
+            assert_eq!(of_script, level == Level::Advise, "{text}");
+            desk.leaves();
+            assert_eq!(desk.becomes(&script), None, "it is asked again: {RULES}");
+            assert_eq!(desk.stands(), (0, 0), "{RULES}");
+        }
+    }
 
     /// A world where a budget of the run leaves the price of a deep worker and of a standard one.
     fn world(name: &str) -> World {
@@ -540,6 +702,11 @@ mod tests {
         opened(&desk, &world, 10, Some("a"));
         let refused = asks(&desk, 10, Went::Refused);
         assert_eq!(refused, (Some(Tier::Deep), Vec::new()), "{RULES}");
+        assert_eq!(desk.stands(), (0, 0), "{RULES}");
+        // So does one that a rule refused since the list answered too late, and nothing is said of it.
+        opened(&desk, &world, 11, Some("b"));
+        let closed = asks(&desk, 11, Went::Closed);
+        assert_eq!(closed, (None, Vec::new()), "{RULES}");
         assert_eq!(desk.stands(), (0, 0), "{RULES}");
     }
 
@@ -1010,6 +1177,24 @@ mod tests {
         back.extend(of_one.refused(session, &call("c")));
         of_one.take_back(back);
         assert_eq!(of_one.stands(), (0, 0), "the last is taken first: {RULES}");
+
+        // The same where two jobs of one group brought them, of which the first is taken back first. The call
+        // comes again after that, and holds its price again.
+        let of_two = Desk::default();
+        for ran in [true, false] {
+            let (_, of_call) = called(&of_two, &world, 10, "d");
+            let later = if ran {
+                let ran = of_two.ran(session, &call("d"), agent_id(43));
+                ran.map(|(_, back)| back)
+            } else {
+                of_two.refused(session, &call("d"))
+            };
+            of_two.take_back(of_call);
+            of_two.take_back(later.into_iter().collect());
+            assert_eq!(of_two.stands(), (0, 0), "{ran}: {RULES}");
+        }
+        assert_eq!(called(&of_two, &world, 10, "d").0, Some(Tier::Deep));
+        assert_eq!(of_two.stands(), (1, 1), "it comes again: {RULES}");
 
         // An end holds nothing again, since the hook that ended the call comes again.
         called(&desk, &world, 11, "b");
