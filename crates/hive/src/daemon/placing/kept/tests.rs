@@ -95,7 +95,7 @@ enum Next {
     /// What ended a day ago folds.
     Folds,
     /// What ended a day ago folds once the projections took the next batch, before the keeper is brought up
-    /// to it.
+    /// to it. No draw gives it, since the hub lets no fold come there.
     FoldsBetween,
     /// A start of a run comes that is so many hours older than now, under another run or under none.
     Under(u8, Option<u8>, i64),
@@ -130,7 +130,6 @@ fn next() -> impl Strategy<Value = Next> {
         3 => prop::sample::select(vec![1, 9, 26, 50]).prop_map(Next::Waits),
         1 => prop::sample::select(vec![1, 26, 50]).prop_map(Next::SetsBack),
         3 => Just(Next::Folds),
-        2 => Just(Next::FoldsBetween),
         1 => (0_u8..3, prop::option::of(0_u8..3), prop::sample::select(vec![0, 30, 200]))
             .prop_map(|(run, over, hours)| Next::Under(run, over.filter(|over| *over != run), hours)),
         1 => Just(Next::Prices),
@@ -803,6 +802,32 @@ impl Played {
         brought
     }
 
+    /// The lines of cost as the views give them, with the rows that stand now.
+    fn lines(&self) -> OfViews {
+        let mark = self.mark();
+        let named = Named::seed(&self.folds, &mark).expect("the names of the rows");
+        let (none, reader) = (Unfollowed::default(), self.store.reader());
+        let rows = Rows {
+            folds: &self.folds,
+            mark,
+            log: &reader,
+            named: &named,
+        };
+        let now = self.clock.now();
+        let state = projected(&self.followers, &none, &self.seen, now, Some(rows));
+        let mut all = state.cost_lines(None, None).expect("the lines read");
+        all.sort_by_key(|line| line.session);
+        let sessions = [0, 6].map(session_of).into_iter();
+        let of_folded = sessions.map(|session| {
+            let lines = rows::cost_lines_of_session(&state, session);
+            lines.expect("the rows read").len()
+        });
+        OfViews {
+            all,
+            of_folded: of_folded.sum(),
+        }
+    }
+
     /// Both sums of each place that a spawn in each run would ask for.
     fn checks(&mut self, case: &str) -> Result<(), TestCaseError> {
         let mark = self.mark();
@@ -897,6 +922,14 @@ impl Played {
         }
         Ok(())
     }
+}
+
+/// What the views say of cost ([`Played::lines`]).
+#[derive(Debug, PartialEq)]
+struct OfViews {
+    all: Vec<CostLine>,
+    /// How many lines the rows of the sessions 0 and 6 give, each asked for alone.
+    of_folded: usize,
 }
 
 /// The rows of what folded, with a count of how often those of every session are read.
@@ -1052,44 +1085,64 @@ fn a_fold_between_the_log_and_the_keeper_loses_nothing() {
     assert!(played.answered >= 14, "{RULES}");
 }
 
-/// The start of an agent comes so late that its session ended a day before, and so does the start of a run.
-/// What the session spent counts from then on, and both fold before the keeper is brought up to that start:
-/// nothing speaks of the session.
+/// The start of a run comes a day late, with its end and that of its session. What the session spent counts
+/// from then on, and all of it folds before the keeper is brought up to that start.
 #[test]
-fn a_start_that_comes_with_the_fold_of_what_it_makes_count_loses_nothing() {
-    use Next::{Ends, FoldsBetween, Meets, Rests, Starts, Works};
-    let of_an_agent = played(&[
-        (Meets(2), 0),
-        (Meets(0), 0),
-        (Works(5, None, false, 1), 0),
-        (Starts(5), 3),
-        (Rests(2, false), 0),
-        (FoldsBetween, 0),
-        (Works(0, None, false, 0), 0),
-    ]);
-    // The start of the run comes with the end of its session and its own.
-    let mut of_a_run = played(&[
+fn a_run_whose_start_comes_with_its_fold_loses_nothing() {
+    use Next::{Ends, Starts, Works};
+    let mut played = played(&[
         (Starts(0), 0),
         (Works(2, None, false, 1), 0),
         (Starts(2), 1),
     ]);
-    let mut events = of_a_run.plays(&Ends(2));
+    let mut events = played.plays(&Ends(2));
     let outcome = RunOutcome::Closed;
-    let mut closed = of_a_run.event(2, 1, run::Ended { outcome }.into());
+    let mut closed = played.event(2, 1, run::Ended { outcome }.into());
     let at = closed.at.unix_millis() + i64::try_from(CLOSE_AFTER_MS).expect("an hour");
     closed.at = Timestamp::from_unix_millis(at).expect("a time of a test");
     events.push(closed);
-    let events = of_a_run.with_ids(events).into_iter();
-    of_a_run.waits.extend(events.map(|event| (0, event)));
-    of_a_run.clock.advance(millis(26 * 3_600_000));
-    of_a_run.folds_between = true;
-    of_a_run.batch();
-    let checked = of_a_run.checks("a start of a run");
+    let events = played.with_ids(events).into_iter();
+    played.waits.extend(events.map(|event| (0, event)));
+    played.clock.advance(millis(26 * 3_600_000));
+    played.folds_between = true;
+    played.batch();
+    let checked = played.checks("a start of a run");
     checked.unwrap_or_else(|error| panic!("{error}"));
-    for played in [of_an_agent, of_a_run] {
-        assert_eq!((played.folded, played.waits.len()), (1, 0), "{RULES}");
-        assert!(played.answered > 0, "{RULES}");
-    }
+    assert_eq!((played.folded, played.waits.len()), (1, 0), "{RULES}");
+    assert!(played.answered > 0, "{RULES}");
+}
+
+/// A run that folded goes on, and stands in memory again while its rows are still there, as until the daemon
+/// wrote that they go. What it spent counts once: a row counts nothing while memory holds its session.
+#[test]
+fn a_run_that_comes_back_while_its_rows_stay_counts_once() {
+    use Next::{Rests, Starts, Waits, Works};
+    let steps = [
+        Starts(0),
+        Works(0, None, true, 900),
+        Waits(1),
+        Starts(6),
+        Works(6, None, false, 700),
+        Rests(0, true),
+    ];
+    let mut played = played(&none_late(&steps));
+    assert_eq!(played.folded, 1, "{RULES}");
+    let of_rows = played.lines();
+    assert_eq!((of_rows.all.len(), of_rows.of_folded), (2, 2), "{RULES}");
+    let rows = played.folds.clone();
+    let goes_on = played.plays(&Works(0, None, true, 6)).into_iter();
+    played.waits.extend(goes_on.map(|event| (0, event)));
+    played.batch();
+    let whole = played.lines();
+    assert_ne!(played.folds, rows, "the rows went: {RULES}");
+    let counts = "the two lines of before and one of today";
+    assert_eq!(
+        (whole.all.len(), whole.of_folded),
+        (3, 0),
+        "{counts}: {RULES}"
+    );
+    played.folds = rows;
+    assert_eq!(played.lines(), whole, "{RULES}");
 }
 
 /// The clock was set back past the first day that the keeper holds: it answers for the days of then.
