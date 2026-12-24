@@ -15,11 +15,13 @@
 //! daemon makes at its first start; `hive setup claude` for each profile; the record.
 //!
 //! A setup that stopped a daemon that ran, and whose later step fails before the daemon runs
-//! again, starts one again through the program that is in place then ([`Step::StartAgain`]): the
-//! new one where it was placed, and else the one before, or this program where none was installed.
-//! Where that does not come up and the daemon
-//! was one of another program, that program starts it. Where no daemon runs after all of it, the
-//! command ends with how to start one ([`start_by_hand`]). Undo stops the daemon because it is asked to, and starts none.
+//! again, starts one again ([`Step::StartAgain`]) through the program that is in place then: the new
+//! one where it was placed, and else the one before, or this program where none was installed. Where
+//! the daemon was one of another program, that program is asked too: first where no step had tried to
+//! start the new daemon, so that a setup which failed early leaves the home as it was, also the schema
+//! of its database, and else where the new one does not come up. Where no daemon runs after all of
+//! it, the command ends with how to start one ([`start_by_hand`]). Undo stops the daemon because it is
+//! asked to, and starts none.
 //!
 //! An entry of the start at logon that this user may not change stops neither setup nor undo: `hive
 //! daemon install` and `uninstall` do the rest, and say so in the last line of their errors
@@ -480,8 +482,9 @@ fn words(words: &[&str]) -> Vec<OsString> {
 
 /// The folders of the binary and of the home in `layout`, and the folder `logon` of the entry of
 /// the start at logon where setup installs one (`super::session::logon_folder`), that are not
-/// there, with those above them that are not there either, the outermost first.
-pub fn missing(layout: &Layout, logon: Option<&Path>) -> Vec<PathBuf> {
+/// there, with those above them that are not there either, the outermost first. `made` are those that
+/// the lock of this run made (`super::alone`), which were not there before it.
+pub fn missing(layout: &Layout, logon: Option<&Path>, made: &[PathBuf]) -> Vec<PathBuf> {
     let mut missing: Vec<PathBuf> = [
         Some(layout.bin.as_path()),
         Some(layout.home.as_path()),
@@ -496,6 +499,7 @@ pub fn missing(layout: &Layout, logon: Option<&Path>) -> Vec<PathBuf> {
             .map(Path::to_path_buf)
             .collect::<Vec<_>>()
     })
+    .chain(made.iter().cloned())
     .collect();
     missing.sort_by(|one, other| {
         (one.components().count(), one).cmp(&(other.components().count(), other))
@@ -1619,14 +1623,17 @@ fn note_looked(
 /// Runs the steps of a plan in order with a doer (the module doc), saying each on `output` as it
 /// ends. Stops at the first step that fails, which it does not say there: the outcome holds why,
 /// and the command says it once, with what to run next. Where a daemon that ran was stopped and
-/// does not run again by then, [`Step::StartAgain`] follows the step that failed, and once more through
-/// the other program that the daemon ran, where the first does not start it.
+/// does not run again by then, [`Step::StartAgain`] follows the step that failed. Where that daemon ran
+/// another program there are two to ask, and the second is asked where the first does not start one:
+/// the other program comes first where no step had tried to start the new daemon.
 pub fn run(plan: &Plan, layout: &Layout, doer: &mut dyn Doer, output: &mut dyn Write) -> Outcome {
     let home = &layout.home;
     let mut record = plan.record.clone();
     let mut ran = Vec::new();
     // The program that stopped the daemon and the other one that it ran, until a daemon runs again.
     let mut stopped = None;
+    // Whether a step tried to start the new daemon.
+    let mut tried = false;
     let had = was_a_home(plan, layout);
     // The program, where it is kept for another home.
     let mut shared = None;
@@ -1693,6 +1700,7 @@ pub fn run(plan: &Plan, layout: &Layout, doer: &mut dyn Doer, output: &mut dyn W
         {
             stopped = Some((program, other.as_ref()));
         }
+        tried |= matches!(step, Step::Child { words, .. } if starts(words));
         let before = if plan.undo || matches!(step, Step::Guard) {
             Ok(())
         } else {
@@ -1771,9 +1779,16 @@ pub fn run(plan: &Plan, layout: &Layout, doer: &mut dyn Doer, output: &mut dyn W
         }
     }
     let failed = ran.last().is_some_and(|ran| ran.state == State::Failed);
+    let placed = Some(layout.program()).filter(|program| program.is_file());
     let again = stopped.filter(|_| failed || waits).map(|(program, other)| {
+        // From setup's own place, once it stands there: a download may go.
+        let program = placed.as_ref().unwrap_or(program);
         let other = other.filter(|other| !binary::same_file(other, program));
-        std::iter::once(program).chain(other)
+        let (first, second) = match other {
+            Some(other) if !tried => (other, Some(program)),
+            other => (program, other),
+        };
+        std::iter::once(first).chain(second)
     });
     for program in again.into_iter().flatten() {
         let step = Step::StartAgain {
@@ -3134,17 +3149,19 @@ mod tests {
             assert_eq!(command, start);
             assert_eq!(says.lines().count(), 1, "{says}");
         }
-        // Where the first start brings it up, the other program is not asked.
-        let mut doer = seen(&found, Some("place_binary"));
-        let outcome = carry_out(&Options::default(), &found, &mut doer, &mut io::sink())
-            .expect("a process that is not elevated runs");
-        assert_eq!(states(&outcome).last(), Some(&("start_again", State::Done)));
-        assert_eq!(
-            doer.steps.last(),
-            Some(&Step::StartAgain {
-                program: found.this.clone()
-            })
-        );
+        // Where no step had tried to start the new daemon, the one of before comes first, so that
+        // nothing of the home changed. The second is asked only where the first starts none.
+        for (fail, first) in [("place_binary", &other), ("logon", &found.this)] {
+            let mut doer = seen(&found, Some(fail));
+            let outcome = carry_out(&Options::default(), &found, &mut doer, &mut io::sink())
+                .expect("a process that is not elevated runs");
+            assert_eq!(states(&outcome).last(), Some(&("start_again", State::Done)));
+            let asked = doer.steps.iter().filter_map(|step| match step {
+                Step::StartAgain { program } => Some(program),
+                _ => None,
+            });
+            assert_eq!(asked.collect::<Vec<_>>(), [first], "{fail}");
+        }
         // A daemon that the person stopped is named too, and one that never was is not.
         found.serving = not.clone();
         for (fail, now, told) in [
@@ -3791,11 +3808,17 @@ mod tests {
         let prefix = home.folder().join("prefix");
         let layout = Layout::under(System::Linux, &prefix, None).expect("a full path");
         assert_eq!(
-            missing(&layout, None),
+            missing(&layout, None, &[]),
             [prefix.clone(), prefix.join("bin"), prefix.join("home")]
         );
         fs::create_dir_all(prefix.join("home")).expect("the home is made");
-        assert_eq!(missing(&layout, None), [prefix.join("bin")]);
+        assert_eq!(missing(&layout, None, &[]), [prefix.join("bin")]);
+        // The lock of setup made the home and the prefix above it.
+        let made = [prefix.clone(), layout.home.clone()];
+        assert_eq!(
+            missing(&layout, None, &made),
+            [prefix.clone(), prefix.join("bin"), layout.home.clone()]
+        );
         let mut found = found(&home);
         found.layout = layout;
         found.missing = vec![prefix.clone(), prefix.join("bin")];
@@ -4193,7 +4216,7 @@ mod tests {
             home_exists: false,
             database: false,
             unproven: Unproven::default(),
-            missing: missing(&layout, Some(&folder)),
+            missing: missing(&layout, Some(&folder), &[]),
             record: None,
             profiles: Vec::new(),
             recorded: Vec::new(),

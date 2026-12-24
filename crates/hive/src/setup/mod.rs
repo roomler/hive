@@ -74,6 +74,7 @@
 pub mod claude;
 pub mod toolbelt;
 
+pub mod alone;
 pub mod binary;
 pub mod command;
 pub mod guard;
