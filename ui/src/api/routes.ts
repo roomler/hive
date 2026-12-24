@@ -3,7 +3,7 @@
 // until a tab of the page asks it. `agents.uses`, `events.list` and `findings.list` stand here for the
 // graph of B18 before it asks them, and `sessions.get`, `inbox.get` and the four commands for the actions
 // of the Cockpit, B38, before it sends them, as do the two of `inbox.rules`. The two of `transcripts`
-// are for the view of a conversation.
+// are for the view of a conversation, and `titles.list` is for its head.
 
 import type { Accepted, Operations } from "./generated.ts";
 
@@ -36,6 +36,7 @@ export const ROUTES = {
   "events.live": { method: "GET", path: "/v1/events/live" },
   "transcripts.get": { method: "GET", path: "/v1/transcripts/{session}" },
   "transcripts.live": { method: "GET", path: "/v1/transcripts/{session}/live" },
+  "titles.list": { method: "GET", path: "/v1/titles" },
   "open.redeem": { method: "POST", path: "/v1/open" },
   "sessions.stop": { method: "POST", path: "/v1/sessions/{session}/stop" },
   "sessions.interrupt": { method: "POST", path: "/v1/sessions/{session}/interrupt" },
