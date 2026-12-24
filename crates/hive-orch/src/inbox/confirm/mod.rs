@@ -33,7 +33,8 @@
 //! A rule is known again by its file and its name, and a project by its id, its path, which ends with
 //! its name, and the project under which it stands. The rules and the projects together are the
 //! [`list`] that a person confirms. [`place`] says whether a rule answers where a session asks, and
-//! [`in_force`] asks it before any rule answers.
+//! [`in_force`] asks it before any rule answers. [`falls`] names the folders that the next confirmation takes
+//! from a project.
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,6 +48,7 @@ use self::list::List;
 use self::place::{Given, Stop};
 use super::rules::{ProjectAt, Reach, Scope, Spelled, StandingRule};
 
+pub mod falls;
 pub mod given;
 pub mod in_force;
 pub mod list;

@@ -335,7 +335,7 @@ fn hides(confirmed: &List, git: &Git, folder: &Path, declares: &Path) -> bool {
 
 /// Every folder of the list on this node, with its project, also one that did not stand at the
 /// confirmation.
-fn folders(confirmed: &List) -> impl Iterator<Item = (&Project, &ListedFolder)> {
+pub(super) fn folders(confirmed: &List) -> impl Iterator<Item = (&Project, &ListedFolder)> {
     (confirmed.projects.iter())
         .flat_map(|one| one.folders.iter().map(move |folder| (one, folder)))
         .filter(|(_, folder)| folder.node.is_none())

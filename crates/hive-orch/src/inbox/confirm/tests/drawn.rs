@@ -13,6 +13,7 @@ use proptest::strategy::ValueTree as _;
 use proptest::test_runner::TestRunner;
 
 use super::super::place;
+use super::falls::fallen;
 use super::world::{Answers, Daemon, DotGit, Files, World, answers, says};
 use super::*;
 use crate::inbox::rules::decide;
@@ -269,6 +270,57 @@ fn within_what_was(now: &Answers, before: &Answers) -> bool {
     pairs.all(|(now, before)| now.is_none_or(|now| before.is_some_and(|before| before <= now)))
 }
 
+/// What falls with the next confirmation is what the rules answer after it: each folder of `confirmed` in
+/// which another project answers then than the one that was confirmed for it, with that one, and no
+/// folder that this one still gives. It gives how many fall to a project, and to none.
+fn falls_as_it_is_answered(confirmed: &List, files: &Files, world: &Drawn) -> (usize, usize) {
+    let falls = fallen(confirmed, files);
+    let rules = Daemon::confirmed(files).look(files);
+    let mut to_none = 0;
+    for project in &confirmed.projects {
+        for folder in &project.folders {
+            let path = Path::new(&folder.folder);
+            let run = files.run(path);
+            let answers = |run: ProjectId| {
+                let said = files.answers(&rules, path, run);
+                said.iter().any(Option::is_some)
+            };
+            let next = run.filter(|run| answers(*run));
+            let falls = (falls.iter())
+                .find(|one| one.folder == folder.folder && one.from == project.at)
+                .map(|one| one.to.as_ref().map(|to| to.project));
+            let gives = files.list.project(project.at.project).is_some_and(|one| {
+                let mut folders = one.folders.iter();
+                folders.any(|one| one.folder == folder.folder)
+            });
+            // One that asks may stand before each rule that answers there, so that the few asks get none.
+            let holds = match (falls, next) {
+                (None, None) => true,
+                (None, Some(next)) => next == project.at.project,
+                (Some(to), Some(next)) => to == Some(next) && next != project.at.project,
+                (Some(to), None) => to.is_none_or(|to| Some(to) == run),
+            };
+            assert!(
+                holds && !(gives && falls.is_some()),
+                "{:?} of {:?} falls to {falls:?}, and {next:?} answers there\n{world:#?}",
+                folder.folder,
+                project.at
+            );
+            assert!(
+                gives
+                    || falls.is_some()
+                    || next == Some(project.at.project)
+                    || run == Some(project.at.project),
+                "{:?} of {:?} is told",
+                folder.folder,
+                project.at
+            );
+            to_none += usize::from(falls == Some(None));
+        }
+    }
+    (falls.len() - to_none, to_none)
+}
+
 /// The folders of the sessions, one in each folder of a world, with its place in the checkout.
 fn sessions() -> impl Iterator<Item = (usize, PathBuf, PathBuf)> {
     FOLDERS.iter().enumerate().map(|(n, (folder, checkout))| {
@@ -306,6 +358,15 @@ fn no_edit_of_a_file_makes_a_rule_answer_where_it_did_not_or_sooner() {
     // The lists made where the files of two projects give one folder, and where the tree leaves a
     // project out.
     let (mut shared, mut left_out) = (0, 0);
+    // The folders that fall to another project, and to none.
+    let (mut falls, mut to_none) = (0, 0);
+    let mut tell = |confirmed: &List, files: &Files, world: &Drawn| {
+        if files.unread().is_empty() {
+            let (to_one, none) = falls_as_it_is_answered(confirmed, files, world);
+            falls += to_one;
+            to_none += none;
+        }
+    };
     let mut look = |world: &Drawn| {
         let files = Files::of(world.on_disk());
         assert!(
@@ -376,11 +437,20 @@ fn no_edit_of_a_file_makes_a_rule_answer_where_it_did_not_or_sooner() {
             });
             before.push(said.unwrap_or_else(|| vec![None; 4]));
         }
+        // The file of a folder inside another project goes, first in the checkout and then in its worktree as
+        // well, so that the project around it may take the folder.
+        let mut without = world.clone();
+        for inside in ["w/a/in", "w/t/in"] {
+            let n = FOLDERS.iter().position(|(folder, _)| *folder == inside);
+            without = without.after(&Edit::Folder(n.expect("the folder"), Stands::Bare));
+            tell(&daemon.confirmed, &look(&without), &without);
+        }
         let mut now = world.clone();
         for edit in &edits {
             now = now.after(edit);
             let files = look(&now);
             let rules = daemon.look(&files);
+            tell(&daemon.confirmed, &files, &now);
             for (n, folder, _) in sessions() {
                 runs[n].extend(files.run(&folder));
                 let mut any = false;
@@ -410,11 +480,11 @@ fn no_edit_of_a_file_makes_a_rule_answer_where_it_did_not_or_sooner() {
         }
     }
     println!(
-        "DRAWN {worlds} worlds, {own} own, {beside} beside, {lost} lost, {shared} shared, {left_out} left out"
+        "DRAWN {worlds} worlds, {own} own, {beside} beside, {lost} lost, {shared} shared, {left_out} left out, {falls} fall, {to_none} to none"
     );
-    let met = [worlds, own, beside, lost, shared, left_out];
+    let met = [worlds, own, beside, lost, shared, left_out, to_none];
     assert!(
-        met.iter().all(|many| *many >= WORLDS / 10),
-        "the worlds are too poor to show anything: {met:?}"
+        met.iter().all(|many| *many >= WORLDS / 10) && falls >= WORLDS / 50,
+        "the worlds are too poor to show anything: {met:?}, {falls}"
     );
 }
