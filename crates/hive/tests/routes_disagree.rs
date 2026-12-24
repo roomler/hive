@@ -1,0 +1,221 @@
+//! The daemon decides no session of a project whose files disagree and whose ways differ
+//! (`hive_router::rules::files`, Files that disagree): as the files stand on the disk, after a scan
+//! that finds them changed, and after a restart, by the registry that the daemon keeps
+//! (`hive::daemon::defined`) and the policies by which its writer of shadow mode decides a session.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use hive::daemon::defined::Watching;
+use hive::daemon::hub::Checkouts;
+use hive_core::clock::{Clock, SimulatedClock};
+use hive_core::id::{
+    AgentId, NodeId, PersonId, ProjectId, RANDOM_BYTES, RunId, SessionId, WorkspaceId,
+};
+use hive_core::place::Folder;
+use hive_core::placement::{Placement, PlacementFields, Tier};
+use hive_core::time::{Duration, Timestamp};
+use hive_registry::file::Disk as FilesOnDisk;
+use hive_registry::version::SCAN_EVERY_MS;
+use hive_router::shadow::decide::Facts;
+use hive_store::ingest::Home;
+use hive_store::ingest::places::Disk;
+use hive_testkit::runner::home::Home as TestHome;
+
+/// Where the rule is stated.
+const RULE: &str = "Files that disagree, in crates/hive-router/src/rules/files.rs";
+
+/// The projects of the test: the home keeps the first two, and the third lies in a repository.
+const CLIENTS: &str = "019af463-8f9b-7001-8203-040506070809";
+const PLAY: &str = "019af463-8f9b-7002-8203-040506070809";
+const SHOP: &str = "019af463-8f9b-7003-8203-040506070809";
+
+fn start() -> Timestamp {
+    Timestamp::from_unix_millis(1_893_456_000_000).expect("a time")
+}
+
+fn ids() -> Home {
+    Home {
+        node: NodeId::new(start(), [0x11; RANDOM_BYTES]),
+        person: PersonId::new(start(), [0x12; RANDOM_BYTES]),
+        unfiled: ProjectId::new(start(), [0x13; RANDOM_BYTES]),
+    }
+}
+
+/// Writes a file, its folders made.
+fn write(file: &Path, text: &str) {
+    std::fs::create_dir_all(file.parent().expect("a folder")).expect("the folders of a file");
+    std::fs::write(file, text).expect("a file of the test");
+}
+
+/// A router file with a pin, a rule and a default tier.
+fn router(name: &str, default: &str) -> String {
+    format!(
+        "[[rule]]\nname = \"{name}-pin\"\npin = true\nmatch = {{ kind = \"review\" }}\ntier = \"deep\"\n\n\
+         [[rule]]\nname = \"{name}-rule\"\ntier = \"fast\"\n\n[default]\ntier = \"{default}\"\n"
+    )
+}
+
+/// The file of a checkout of the shop, below a parent.
+fn declare(checkout: &Path, parent: &str) {
+    let text = format!("id = \"{SHOP}\"\nname = \"shop\"\nparent = \"{parent}\"\n");
+    write(&checkout.join(".hive").join("project.toml"), &text);
+}
+
+/// The daemon's registry over a home, as a start of the daemon loads it.
+fn started(home: &Path, clock: &Arc<SimulatedClock>) -> (Watching, Arc<dyn Checkouts>) {
+    let clock = Arc::clone(clock) as Arc<dyn Clock>;
+    let (files, places) = (Arc::new(FilesOnDisk), Arc::new(Disk));
+    let watching = Watching::load(home, ids(), clock, files, places, None);
+    let checkouts = watching.checkouts(None);
+    (watching, checkouts)
+}
+
+/// A session starts in a folder, so its checkout is loaded.
+fn starts(checkouts: &dyn Checkouts, folder: &Path) {
+    let folder = Folder::new(folder.display().to_string()).expect("a folder");
+    assert!(checkouts.below(&folder).is_some(), "a checkout");
+}
+
+/// The routes by which the writer decides a session of the shop now, and its default tier, or `None`
+/// where the session waits.
+fn routes(checkouts: &dyn Checkouts) -> Option<(Vec<String>, Tier)> {
+    let facts = Facts {
+        session: SessionId::new(start(), [0x21; RANDOM_BYTES]),
+        agent: AgentId::new(start(), [0x22; RANDOM_BYTES]),
+        run: RunId::new(start(), [0x23; RANDOM_BYTES]),
+        project: SHOP.parse().expect("an id"),
+        started_at: start(),
+        role: None,
+        found: Placement::new(PlacementFields::Observed {
+            harness: "claude-code".parse().expect("a harness"),
+            node: ids().node,
+            workspace: WorkspaceId::new(start(), [0x24; RANDOM_BYTES]),
+            model: None,
+            effort: None,
+            account: None,
+        })
+        .expect("an observed placement"),
+    };
+    let policy = checkouts.policies().policy(&facts, None)?;
+    let names = policy.routes.iter().map(|route| route.name.to_string());
+    Some((names.collect(), policy.default))
+}
+
+#[test]
+fn the_daemon_decides_no_session_while_the_files_of_its_project_disagree() {
+    let home = TestHome::new("routes-disagree").expect("a home of the test");
+    let work = home.folder().join("work");
+    let (shop, tree) = (work.join("shop"), work.join("shop-tree"));
+    for (name, id) in [("clients", CLIENTS), ("play", PLAY)] {
+        let folder = home.folder().join("projects").join(name);
+        write(&folder.join("project.toml"), &format!("id = \"{id}\"\n"));
+        write(&folder.join("router.toml"), &router(name, "bulk"));
+    }
+    declare(&shop, "clients");
+    write(
+        &shop.join(".hive").join("router.toml"),
+        &router("shop", "max"),
+    );
+    write(&shop.join(".git").join("HEAD"), "ref: refs/heads/main\n");
+    declare(&tree, "clients");
+    let main = shop.display().to_string().replace('\\', "/");
+    write(
+        &tree.join(".git"),
+        &format!("gitdir: {main}/.git/worktrees/shop-tree\n"),
+    );
+
+    let names = ["clients-pin", "shop-pin", "shop-rule", "clients-rule"];
+    let names = names.iter().map(|one| (*one).to_owned()).collect();
+    let agreed = Some((names, Tier::Max));
+
+    let clock = Arc::new(SimulatedClock::new(start()));
+    let every = Duration::from_millis(SCAN_EVERY_MS).expect("a duration");
+    let (mut watching, checkouts) = started(home.folder(), &clock);
+    starts(checkouts.as_ref(), &shop);
+    starts(checkouts.as_ref(), &tree);
+    clock.advance(every);
+    watching.scan();
+    assert_eq!(routes(checkouts.as_ref()), agreed, "the files agree");
+
+    // The file of the worktree says another parent.
+    declare(&tree, "play");
+    clock.advance(every);
+    assert!(watching.scan().is_some(), "the scan sees the change");
+    assert_eq!(routes(checkouts.as_ref()), None, "{RULE}");
+
+    // After a restart the daemon knows a checkout once a session starts there.
+    let (mut watching, checkouts) = started(home.folder(), &clock);
+    starts(checkouts.as_ref(), &shop);
+    assert_eq!(
+        routes(checkouts.as_ref()),
+        agreed,
+        "the main checkout alone"
+    );
+    starts(checkouts.as_ref(), &tree);
+    assert_eq!(routes(checkouts.as_ref()), None, "{RULE}");
+
+    // The files agree again.
+    declare(&tree, "clients");
+    clock.advance(every);
+    assert!(watching.scan().is_some(), "the scan sees the change");
+    assert_eq!(routes(checkouts.as_ref()), agreed, "the files agree again");
+}
+
+/// On the disk of a system with links: the project file of the checkout is a link out of it, a link to
+/// itself, or in a folder that nobody may list. The session gets no policy, also beside another checkout
+/// that declares the project.
+#[cfg(unix)]
+#[test]
+fn a_checkout_whose_project_file_cannot_be_read_gives_no_policy() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    use hive_registry::file::Root;
+    use hive_registry::kinds::every;
+    use hive_registry::registry::{Origin, load};
+    use hive_router::rules::files::levels;
+
+    let home = TestHome::new("routes-unread").expect("a home of the test");
+    let (own, other) = (home.folder().join("own"), home.folder().join("other"));
+    let folder = own.join(".hive");
+    let file = folder.join("project.toml");
+    declare(&other, "clients");
+    let clients = home.folder().join("projects").join("clients");
+    write(
+        &clients.join("project.toml"),
+        &format!("id = \"{CLIENTS}\"\n"),
+    );
+    std::fs::create_dir_all(&folder).expect("the folder of the checkout");
+    let shop = SHOP.parse().expect("an id");
+    let root = |checkout: &Path| Root::Repository(checkout.to_owned());
+    let given = |with_other: bool| {
+        let mut roots = vec![Root::Home(home.folder().to_owned()), root(&own)];
+        roots.extend(with_other.then(|| root(&other)));
+        let snapshot = load(&every(), &roots, &FilesOnDisk);
+        levels(&snapshot, shop, Some(&Origin::Root(root(&own))))
+    };
+    let states: [(&str, &dyn Fn()); 2] = [
+        ("a link out of the checkout", &|| {
+            symlink(other.join(".hive").join("project.toml"), &file).expect("a link");
+        }),
+        ("a link to itself", &|| {
+            symlink(&file, &file).expect("a link")
+        }),
+    ];
+    for (what, make) in states {
+        make();
+        assert_eq!(given(false), None, "{what}: {RULE}");
+        assert_eq!(given(true), None, "{what}: {RULE}");
+        std::fs::remove_file(&file).expect("the link goes");
+    }
+
+    declare(&own, "clients");
+    assert!(given(false).is_some(), "a file that loads");
+    let mode = |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode));
+    mode(0o000).expect("a folder that nobody may list");
+    // The administrator lists it all the same.
+    let refused = std::fs::read_dir(&folder).is_err();
+    let got = (given(false).is_none(), given(true).is_none());
+    mode(0o700).expect("the folder of the checkout");
+    assert_eq!(got, (refused, refused), "{RULE}");
+}
