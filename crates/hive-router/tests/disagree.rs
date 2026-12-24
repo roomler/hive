@@ -11,11 +11,12 @@ use hive_core::id::{NodeId, ProjectId, WorkspaceId};
 use hive_core::placement::{Placement, PlacementFields, Tier};
 use hive_registry::file::{Memory, Root};
 use hive_registry::kinds::every;
-use hive_registry::kinds::project::declarations;
+use hive_registry::kinds::project::{ProjectPath, declarations};
 use hive_registry::registry::{Origin, Snapshot, load};
 use hive_router::contract::{For, Request, Retry, TaskKind};
-use hive_router::rules::files::{levels, ways};
+use hive_router::rules::files::{levels, pins, ways, ways_from};
 use hive_router::rules::matcher;
+use hive_router::rules::stood::{Now, Standing, Stood, standings};
 use hive_router::rules::ways::{Answer, MOST, Why};
 
 /// Where the rule is stated.
@@ -762,4 +763,255 @@ fn another_name_below_the_same_parent_changes_no_route() {
     assert!(before.is_some());
     files.worktree(CLAIMS, OF_SHOP, SHOP, "clients/renamed");
     assert_eq!(of(&files), before, "{RULE}");
+}
+
+/// Where a project stood is stated here.
+const STOOD: &str = "the module doc of crates/hive-router/src/rules/stood.rs";
+
+/// The place that a project has while the files agree.
+fn stood(files: &Files, number: u8) -> Stood {
+    let standings = standings(&files.snapshot());
+    let agreed = standings.get(&id(number)).and_then(Standing::agreed);
+    agreed
+        .unwrap_or_else(|| panic!("{number}: {STOOD}"))
+        .clone()
+}
+
+/// What a launch gets of a project that had the place `kept`: its rule and tier, or why it waits.
+fn from(files: &Files, number: u8, own: Option<&str>, kept: &Stood) -> Result<(String, Tier), Why> {
+    let (snapshot, request) = (files.snapshot(), launch(number));
+    let own = own.map(origin);
+    match ways_from(&snapshot, id(number), own.as_ref(), Some(kept)).of(&request, &|_| 0) {
+        Answer::By { policy, .. } => {
+            let tiered = matcher::matched(&policy, &request);
+            let name = tiered.route.map(|route| route.name.to_string());
+            Ok((name.unwrap_or_else(|| "default".to_owned()), tiered.tier))
+        }
+        Answer::Waits(why) => Err(why),
+    }
+}
+
+fn path(text: &str) -> ProjectPath {
+    ProjectPath::new(text).unwrap_or_else(|| panic!("{text} is a path"))
+}
+
+fn moved(project: &str, now: Now) -> Result<(String, Tier), Why> {
+    Err(Why::Moved {
+        project: path(project),
+        now,
+    })
+}
+
+/// The files say of each project which stand above it, nearest first, and say whether they agree.
+#[test]
+fn a_place_is_the_projects_above_and_the_files_agree_on_one() {
+    let mut files = Files::new(true);
+    let place = |at: &str, above: &[u8]| Stood {
+        path: path(at),
+        above: above.iter().map(|number| id(*number)).collect(),
+    };
+    assert_eq!(stood(&files, CLIENTS), place("clients", &[]));
+    assert_eq!(stood(&files, SHOP), place("clients/shop", &[CLIENTS]));
+    let lab = place("clients/shop/lab", &[SHOP, CLIENTS]);
+    assert_eq!(stood(&files, LAB), lab);
+    let said = standings(&files.snapshot());
+    assert_eq!(said.keys().len(), 4);
+    assert!(!said.contains_key(&id(NEW)), "no file declares it: {STOOD}");
+
+    // Another name is the same place, and what the project is called does not make the files disagree.
+    files.worktree(CLAIMS, OF_SHOP, SHOP, "clients/renamed");
+    assert_eq!(stood(&files, SHOP).above, [id(CLIENTS)]);
+    // A second place, and a parent that nobody declares.
+    for (at, places) in [("play/shop", 2), ("nowhere/shop", 1)] {
+        files.declare(CLAIMS, SHOP, at);
+        let said = standings(&files.snapshot());
+        let shop = &said[&id(SHOP)];
+        assert_eq!(shop.places.len(), places, "{at}: {STOOD}");
+        assert_eq!(shop.agreed(), None, "{at}: {STOOD}");
+        assert!(shop.gives(&place("clients/shop", &[CLIENTS])), "{at}");
+        assert_eq!(shop.now(), Now::Open, "{at}");
+    }
+}
+
+/// The only file of a project gives it another place, or none: the launch waits, and the reason says which.
+#[test]
+fn a_launch_waits_where_no_file_gives_the_project_the_place_that_it_had() {
+    let kept = stood(&Files::new(true), SHOP);
+    let own = Some(OF_SHOP);
+    assert_eq!(
+        from(&Files::new(true), SHOP, own, &kept).ok(),
+        by("clients", Tier::Fast)
+    );
+    for (number, at, now) in [
+        (SHOP, "shop", Now::At(path("shop"))),
+        (SHOP, "play/shop", Now::At(path("play/shop"))),
+        (NEW, "clients/shop", Now::Gone),
+        (NEW, "new", Now::Gone),
+    ] {
+        let mut files = Files::new(true);
+        files.declare(OF_SHOP, number, at);
+        for own in [own, None] {
+            let got = from(&files, SHOP, own, &kept);
+            assert_eq!(got, moved("clients/shop", now.clone()), "{at}: {STOOD}");
+        }
+        // A project below it has other projects above it as well.
+        let lab = stood(&Files::new(true), LAB);
+        assert!(from(&files, LAB, Some(OF_LAB), &lab).is_err(), "{at}");
+    }
+
+    // The file is gone, and it does not load: then it is the one to mend.
+    let file = format!("{OF_SHOP}/.hive/project.toml");
+    let files = Files::new(true);
+    files.memory.remove(Path::new(&file));
+    assert_eq!(
+        from(&files, SHOP, own, &kept),
+        moved("clients/shop", Now::Gone)
+    );
+    assert_eq!(
+        from(&files, SHOP, None, &kept),
+        moved("clients/shop", Now::Gone)
+    );
+    files.write(&file, "id = \n");
+    let mend = Path::new(OF_SHOP).join(".hive").join("project.toml");
+    let file = mend.display().to_string();
+    assert_eq!(from(&files, SHOP, own, &kept), Err(Why::Unknown { file }));
+
+    // A parent that no file declares is named, as for any project.
+    let mut files = Files::new(true);
+    files.declare(OF_SHOP, SHOP, "nowhere/shop");
+    let parent = path("nowhere");
+    assert_eq!(
+        from(&files, SHOP, own, &kept),
+        Err(Why::Undeclared { parent })
+    );
+    // A second worktree at the top does not place it.
+    files.worktree(CLAIMS, OF_SHOP, SHOP, "shop");
+    assert_eq!(
+        from(&files, SHOP, own, &kept),
+        moved("clients/shop", Now::Open)
+    );
+}
+
+/// While the files disagree the kept place alone gives a way: a second file with a wrong parent, or with a
+/// router file that does not load beside it, changes nothing.
+#[test]
+fn a_file_that_gives_another_place_than_the_kept_one_changes_nothing() {
+    let kept = stood(&Files::new(true), SHOP);
+    for at in ["shop", "play/shop", "nowhere/shop"] {
+        for router in ["", "[[rule]\n", &pin("planted", "bulk")] {
+            let mut files = Files::new(true);
+            files.worktree(CLAIMS, OF_SHOP, SHOP, at);
+            files.route(CLAIMS, router);
+            for own in [Some(OF_SHOP), Some(CLAIMS), None] {
+                let got = from(&files, SHOP, own, &kept);
+                assert_eq!(
+                    got.ok(),
+                    by("clients", Tier::Fast),
+                    "{at} {router}: {STOOD}"
+                );
+            }
+        }
+    }
+}
+
+/// Whatever a session writes into the only project file of its project, or into that of a second worktree
+/// besides, the pin above the project holds or the launch waits.
+#[test]
+fn no_project_file_takes_a_kept_place_from_a_project() {
+    let paths = [
+        "clients",
+        "clients/shop",
+        "play/shop",
+        "shop",
+        "clients/shop/lab",
+        "nowhere/shop",
+    ];
+    let numbers = [SHOP, LAB, NEW, PLAY, CLIENTS];
+    let whole = Files::new(true);
+    let kept =
+        [(SHOP, OF_SHOP), (LAB, OF_LAB)].map(|(asked, own)| (asked, own, stood(&whole, asked)));
+    let (mut held, mut waited) = (0, 0);
+    for (number, at) in numbers.iter().flat_map(|one| paths.map(|at| (*one, at))) {
+        for second in core::iter::once(None).chain(paths.map(Some)) {
+            let mut files = Files::new(true);
+            files.declare(OF_SHOP, number, at);
+            if let Some(second) = second {
+                files.worktree(CLAIMS, OF_SHOP, SHOP, second);
+            }
+            for (asked, own, kept) in &kept {
+                for own in [Some(*own), None] {
+                    match from(&files, *asked, own, kept) {
+                        Ok(got) => {
+                            assert_eq!(
+                                Some(got),
+                                by("clients", Tier::Fast),
+                                "{asked} {number} {at} {second:?}: {STOOD}"
+                            );
+                            held += 1;
+                        }
+                        Err(_) => waited += 1,
+                    }
+                }
+            }
+        }
+    }
+    assert!(held > 50 && waited > 200, "{held} held, {waited} waited");
+}
+
+/// The words name the project, where it stands now and the command by which the person says that it is right.
+#[test]
+fn the_reason_of_a_moved_project_names_the_command() {
+    let project = path("clients/shop");
+    for (now, says) in [
+        (
+            Now::At(path("shop")),
+            "has other projects above it than it had, as shop now",
+        ),
+        (
+            Now::Gone,
+            "no project file declares the project clients/shop any more",
+        ),
+        (Now::Open, "do not agree on another"),
+    ] {
+        let said = Why::Moved {
+            project: project.clone(),
+            now,
+        }
+        .to_string();
+        assert!(
+            said.contains(says) && said.contains("clients/shop"),
+            "{said}"
+        );
+        assert!(said.contains("hive project moves"), "{said}");
+    }
+}
+
+/// The pins of a project are those of all of its files, a name once, and no rule that is no pin.
+#[test]
+fn the_pins_of_a_project_are_those_of_its_files() {
+    let mut files = Files::new(true);
+    // A rule that an earlier one covers does not load, so each is of a kind of its own.
+    let of = |kind: &str, rule: String| rule.replace("review", kind);
+    let docs = of("docs", rule("docs", false, "max"));
+    files.route(OF_SHOP, &(pin("shop", "standard") + &docs));
+    files.worktree(CLAIMS, OF_SHOP, SHOP, "clients/shop");
+    let docs = of("docs", pin("docs", "deep"));
+    files.route(CLAIMS, &(docs + &pin("claims", "deep")));
+    let of = |number| -> Vec<(String, Tier)> {
+        let pins = pins(&files.snapshot(), id(number)).into_iter();
+        pins.map(|pin| (pin.name.as_str().to_owned(), pin.tier))
+            .collect()
+    };
+    assert_eq!(of(CLIENTS), [("clients".to_owned(), Tier::Fast)]);
+    let both = [
+        ("shop".to_owned(), Tier::Standard),
+        ("claims".to_owned(), Tier::Deep),
+    ];
+    let mut shop = of(SHOP);
+    shop.sort_by_key(|(name, _)| name != "shop");
+    // Of two files that give a name another rule, the first in the order of the snapshot counts.
+    shop.retain(|(name, _)| name != "docs");
+    assert_eq!(shop, both);
+    assert_eq!(of(LAB), []);
+    assert_eq!(of(NEW), []);
 }
