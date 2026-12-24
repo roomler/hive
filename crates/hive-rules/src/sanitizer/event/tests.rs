@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use super::super::mask::{Masked, Place, WORK, WORK_LEAST, mask};
 use super::super::tests::{Planted, handle};
 use super::layout::ORDERED;
-use super::{EventText, MaskedEvent, Stay, WORD, by_fields, event};
+use super::{EventText, MaskedEvent, Stay, WORD, by_fields, event, stays};
 
 const HANDLE: &str = "vault:acme/reports-db";
 
@@ -809,6 +809,31 @@ fn what_stays_is_told_whatever_it_stands_in() {
     assert_eq!(says, ["/data/to, which could not be searched to its end"]);
     let came = drawn("secret.removed", &json!({}));
     let marks = "\":{\"";
+    assert!(came.contains(marks), "{came}");
+    let (now, stays) = given(&came, &Planted::one(marks));
+    assert_eq!(now.text, came);
+    let says: Vec<&str> = stays.iter().map(|stay| stay.says.as_str()).collect();
+    assert_eq!(says, [format!("more than one field, of {HANDLE}")]);
+}
+
+/// The texts of two strings that each have few layers, and together too many: an event that holds both is
+/// read string by string.
+fn few_and_few() -> [String; 2] {
+    [
+        format!("\\{}", "x5c".repeat(12)),
+        format!("%{}", "25".repeat(12)),
+    ]
+}
+
+/// Where the strings of an event have too many layers together, a value that stands across two of them as
+/// it is is told all the same. Where each was read to its end and nothing is left, nothing is told.
+#[test]
+fn what_stays_across_two_strings_is_told_also_where_the_event_has_too_many_layers() {
+    let came = with_tools(&few_and_few().each_ref().map(String::as_str));
+    let finder = Planted::one(PLANTED);
+    assert!(matches!(mask(came.as_bytes(), &finder), Masked::Held(_)));
+    assert_eq!(stays(came.as_bytes(), &finder), []);
+    let marks = "\"on\":{\"";
     assert!(came.contains(marks), "{came}");
     let (now, stays) = given(&came, &Planted::one(marks));
     assert_eq!(now.text, came);
