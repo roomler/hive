@@ -13,6 +13,7 @@
 //! <folder>/journal.jsonl    one line for each call that reached the harness, in order
 //! <folder>/running/<id>     one file for each process that runs, removed as the process ends
 //! <folder>/scripts/<id>.json  the script of each session that the harness can play
+//! <folder>/scripts/any.json   the script of each session that has none of its own, where a test wrote one
 //! <folder>/said/<id>        the count at which a session that is taken up again goes on
 //! <folder>/stream/<id>      what the processes of a session wrote on their standard output
 //! ```
@@ -168,6 +169,9 @@ fn session_of(dialect: &dyn Dialect, flags: &[String]) -> io::Result<(String, bo
     Ok((session, started.goes_on()))
 }
 
+/// The file of the script of each session that has none of its own.
+const ANY: &str = "any.json";
+
 /// The folder of an installed fake harness as its program finds it, by `HIVE_FAKE_HOME`: what a
 /// process of the program reads and writes there.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -203,17 +207,47 @@ impl Installed {
         }
     }
 
-    /// The script of a session, or why there is none for it.
+    /// The script of a session, or why there is none for it. One that has none of its own plays the script of
+    /// any session ([`Installed::put_for_any`]) under its own id.
     pub fn script(&self, session: &str) -> Result<Script, String> {
         if !file_name(session) {
             return Err(format!(
                 "`{session}` names no file of an installed harness, so no script"
             ));
         }
-        let path = self.folder.join("scripts").join(format!("{session}.json"));
-        let text =
-            fs::read(&path).map_err(|error| format!("no script at {}: {error}", path.display()))?;
-        Script::read(&text).map_err(|why| format!("{}: {why}", path.display()))
+        let scripts = self.folder.join("scripts");
+        let path = scripts.join(format!("{session}.json"));
+        let any = scripts.join(ANY);
+        let none = |own: io::Error| format!("no script at {}: {own}", path.display());
+        let (path, text) = match fs::read(&path) {
+            Ok(text) => (path, text),
+            // One of its own that does not read is no reason to play another.
+            Err(own) if own.kind() != io::ErrorKind::NotFound => return Err(none(own)),
+            Err(own) => match fs::read(&any) {
+                Ok(text) => (any, text),
+                Err(_) => return Err(none(own)),
+            },
+        };
+        let script = Script::read(&text).map_err(|why| format!("{}: {why}", path.display()))?;
+        Ok(if path.ends_with(ANY) {
+            Script {
+                session: session.to_owned(),
+                ..script
+            }
+        } else {
+            script
+        })
+    }
+
+    /// Writes the script that each session plays that has none of its own, whatever id the script names: for a
+    /// session whose id the test does not know before it starts. It takes the place of the one before by a
+    /// rename, so that a session that starts meanwhile reads one of the two whole.
+    pub fn put_for_any(&self, script: &Script) -> io::Result<()> {
+        let scripts = self.folder.join("scripts");
+        fs::create_dir_all(&scripts)?;
+        let part = scripts.join("any.part");
+        fs::write(&part, script.text())?;
+        fs::rename(part, scripts.join(ANY))
     }
 
     /// Writes the script of a session.

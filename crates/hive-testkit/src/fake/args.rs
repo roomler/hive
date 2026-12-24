@@ -31,6 +31,13 @@
 //! | `HIVE_FAKE_CASE` | a case of Claude Code that the session plays in the place of a script, by its name (`claude/case.rs`) |
 //! | `HIVE_FAKE_ORDER` | the order in which the points of a case that the harness fires side by side arrive: `harness`, where it is not set, or `reversed` |
 //!
+//! **A program that something else starts by itself**, as a daemon that finds it on its path, gets the
+//! variables that this one gives, and Hive gives a session that it launches none of its own. So a test puts
+//! the program into a folder of its own under the name of the harness, and beside it the file
+//! `<the name of the program>.vars.json`, an object of variables of the table above and their texts
+//! ([`put_beside`]). The program reads there each variable that its environment does not have
+//! ([`Vars`]). Which script it plays is a file as well (`install.rs`, `scripts/any.json`).
+//!
 //! A session has each surface whose variable is set, and the stream on its standard output
 //! always. It shows the line that its status-line command printed on its standard error, as
 //! `status-line: <line>`.
@@ -62,6 +69,7 @@
 //! A session that plays a case ends with the codes of `claude/play.rs`, and with 2 where its
 //! environment or its settings file does not read.
 
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Write as _};
@@ -123,6 +131,70 @@ pub const VARIABLES: &[&str] = &[
     CASE,
     ORDER,
 ];
+
+/// What follows the name of the program in the name of the file of its variables.
+const BESIDE: &str = ".vars.json";
+
+/// The file of the variables beside `program`.
+fn beside(program: &Path) -> PathBuf {
+    let mut name = program.file_name().unwrap_or_default().to_owned();
+    name.push(BESIDE);
+    program.with_file_name(name)
+}
+
+/// Gives `program`, which stands in a folder of its own, variables that it reads where its environment has
+/// none of the name: each is one of [`VARIABLES`], with its text.
+pub fn put_beside(program: &Path, vars: &[(&str, &str)]) -> io::Result<()> {
+    let vars: BTreeMap<&str, &str> = vars.iter().copied().collect();
+    fs::write(beside(program), serde_json::to_vec(&vars)?)
+}
+
+/// The variables of a session: each as the environment of the process has it, and one that it does not have
+/// as the file beside the program says (the module words).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Vars(BTreeMap<String, String>);
+
+impl Vars {
+    /// The variables of the process that runs this.
+    pub fn of_this_program() -> Result<Self, String> {
+        match std::env::current_exe() {
+            Ok(program) => Self::of(&program),
+            Err(error) => Err(format!("the program does not find itself: {error}")),
+        }
+    }
+
+    /// The variables of `program`. Without a file beside it they are those of the environment.
+    fn of(program: &Path) -> Result<Self, String> {
+        let file = beside(program);
+        let text = match fs::read(&file) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(format!("{} does not read: {error}", file.display())),
+        };
+        let vars: BTreeMap<String, String> = serde_json::from_slice(&text)
+            .map_err(|error| format!("{} holds no variables: {error}", file.display()))?;
+        match vars.keys().find(|name| !VARIABLES.contains(&name.as_str())) {
+            Some(name) => Err(format!(
+                "{} names `{name}`, which is no variable of the fake harness",
+                file.display()
+            )),
+            None => Ok(Self(vars)),
+        }
+    }
+
+    /// The text of the variable `name`.
+    pub fn get(&self, name: &str) -> Option<String> {
+        match std::env::var_os(name) {
+            Some(value) => value.into_string().ok(),
+            None => self.0.get(name).cloned(),
+        }
+    }
+
+    /// The value of the variable `name`, which may be a path.
+    pub fn os(&self, name: &str) -> Option<OsString> {
+        std::env::var_os(name).or_else(|| self.0.get(name).map(OsString::from))
+    }
+}
 
 /// The wait for a hook where its variable is not set, in milliseconds.
 pub const HOOK_WAIT_DEFAULT_MS: u64 = 60_000;
