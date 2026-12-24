@@ -3510,8 +3510,8 @@ fn let_go((release, filled): (mpsc::Sender<()>, mpsc::Receiver<()>)) {
 }
 
 thread_local! {
-    /// Whether the rows of a test fail each removal ([`Rows`]), on the thread of the test.
-    static UNFOLDS_NOT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    /// How many of the next removals the rows of a test fail ([`Rows`]), on the thread of the test.
+    static UNFOLDS_NOT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     /// Whether the rows of a test refuse each write of a group ([`Rows`]), on the thread of the
     /// test.
     static FOLDS_NOT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
@@ -3545,7 +3545,7 @@ impl Pace {
     }
 }
 
-/// The rows of the store of a test: they fail each removal while [`UNFOLDS_NOT`] holds on the
+/// The rows of the store of a test: they fail as many removals as [`UNFOLDS_NOT`] says on the
 /// thread of the test, as a store that cannot remove them fails, refuse each write of a group while
 /// [`FOLDS_NOT`] holds, and the write of the group of [`REFUSED`], and move the clock of [`PACE`]
 /// on by its cost for each group that they write, where a test sets it; where `older` holds they
@@ -3556,9 +3556,15 @@ struct Rows<'s> {
     older: bool,
 }
 
-/// That the store of a test removes no rows.
-fn removes_no_rows() -> StoreError {
-    StoreError::new("the store of the test removes no rows")
+/// That the store of a test removes no rows, where [`UNFOLDS_NOT`] says so.
+fn removes_rows() -> Result<(), StoreError> {
+    match UNFOLDS_NOT.get() {
+        0 => Ok(()),
+        left => {
+            UNFOLDS_NOT.set(left - 1);
+            Err(StoreError::new("the store of the test removes no rows"))
+        }
+    }
 }
 
 impl FoldedRead for Rows<'_> {
@@ -3634,16 +3640,12 @@ impl FoldedWrite for Rows<'_> {
     }
 
     fn unfold(&mut self, groups: &[RunId]) -> Result<(), StoreError> {
-        if UNFOLDS_NOT.get() {
-            return Err(removes_no_rows());
-        }
+        removes_rows()?;
         FoldedWrite::unfold(self.store, groups)
     }
 
     fn unfold_under(&mut self, mark: &Mark, groups: &[RunId]) -> Result<(), StoreError> {
-        if UNFOLDS_NOT.get() {
-            return Err(removes_no_rows());
-        }
+        removes_rows()?;
         FoldedWrite::unfold_under(self.store, mark, groups)
     }
 
@@ -3652,7 +3654,7 @@ impl FoldedWrite for Rows<'_> {
     }
 }
 
-/// The rows of the writer of a test that fail each removal while [`UNFOLDS_NOT`] holds, refuse
+/// The rows of the writer of a test that fail the removals of [`UNFOLDS_NOT`], refuse
 /// each write while [`FOLDS_NOT`] holds, and take the pace of [`PACE`] ([`Rows`]): each call
 /// leaks the little that it borrows, as a test makes few.
 fn unfolds_not(store: &mut SqliteStore) -> &mut dyn FoldedWrite {
@@ -3715,12 +3717,12 @@ fn a_late_hook_after_an_unfold_that_did_not_happen_writes_no_second_start(unfold
             Some(running)
         }
         Unfold::Failed => {
-            UNFOLDS_NOT.set(true);
+            UNFOLDS_NOT.set(usize::MAX);
             let waiting = hub
                 .write(appends(text))
                 .expect("the job of the part is taken");
             let written = hub.written(waiting.kept_now());
-            UNFOLDS_NOT.set(false);
+            UNFOLDS_NOT.set(0);
             written.expect("the part's write is kept");
             None
         }
@@ -3773,6 +3775,47 @@ fn a_late_hook_after_a_refused_unfold_writes_no_second_start() {
 #[test]
 fn a_late_hook_after_a_failed_unfold_writes_no_second_start() {
     a_late_hook_after_an_unfold_that_did_not_happen_writes_no_second_start(Unfold::Failed);
+}
+
+/// More groups come back than one job removes ([`UNFOLD`]). The first job, which takes the writer's
+/// tree again as well, fails, and the second removes the rows of its group, so neither the rows nor
+/// that tree know the group. A late hook of its session writes no second start all the same.
+#[test]
+fn a_late_hook_after_the_first_of_two_unfolds_failed_writes_no_second_start() {
+    let hooks = session_of_the_week();
+    let (first, _) = hooks[0];
+    let mut bench = Bench::new("fold-unfold-first", first.at);
+    let read = bench.store_reader();
+    let mut hub = bench.hub_by(unfolds_not, read);
+    for (stamp, input) in &hooks {
+        post(&bench, &mut hub, stamp, input);
+    }
+    let keys: Vec<Key> = (sessions_of(tree_of(&hub.projections())).into_iter())
+        .map(Key::Session)
+        .collect();
+    bench.clock.set(after(bench.clock.now(), 2 * DAY_MS));
+    tick(&mut hub);
+    assert!(folded(&hub) > 0, "the session folded");
+    let joined = Arc::clone(&hub.fold.as_ref().expect("the hub folds").joined);
+    let brought = (hub.projections())
+        .back(&hub.reader, joined.as_ref(), &keys)
+        .expect("the group comes back");
+    assert!(!brought.is_empty(), "the group stands again");
+    let others = (0..super::UNFOLD).map(|n| {
+        let run = format!("01b9f000-0000-7000-8000-{n:012}");
+        serde_json::from_value(run.into()).expect("the id of a run")
+    });
+    let back: Vec<RunId> = others.chain(brought).collect();
+    UNFOLDS_NOT.set(1);
+    hub.unfold_back(&back);
+    assert_eq!(UNFOLDS_NOT.get(), 0, "the first job failed");
+    assert!(
+        (keys.iter()).all(|key| joined.found(key).expect("the rows read").is_empty()),
+        "the second job removed the rows"
+    );
+    let starts = starts_of(&texts(&hub));
+    late_hook(&bench, &mut hub, &hooks, 5);
+    assert_eq!(starts_of(&texts(&hub)), starts, "no second start");
 }
 
 /// The job of a step writes no rows of a group that the catch up
@@ -4720,6 +4763,67 @@ fn the_start_reads_the_keys_in_one_pass() {
         hidden.is_empty(),
         "keys of folded groups screened out: {hidden:?}"
     );
+}
+
+/// A hook that names one folded group, whose rows cannot be removed, is refused, and leaves the
+/// word of another that came back while the writer's tree did not hold it.
+#[test]
+fn a_bring_that_fails_leaves_the_word_of_a_group_that_came_back() {
+    let [first, other] = [before::of_the_step(0), before::of_the_step(6)];
+    let mut bench = Bench::new("fold-bring-fails", first[0].0.at);
+    let read = bench.store_reader();
+    let mut hub = bench.hub_by(unfolds_not, read);
+    for (stamp, input) in &first {
+        post(&bench, &mut hub, stamp, input);
+    }
+    let keys: Vec<Key> = (sessions_of(tree_of(&hub.projections())).into_iter())
+        .map(Key::Session)
+        .collect();
+    for (stamp, input) in &other {
+        post(&bench, &mut hub, stamp, input);
+    }
+    bench.clock.set(after(bench.clock.now(), 2 * DAY_MS));
+    tick(&mut hub);
+    assert!(
+        sessions_of(tree_of(&hub.projections())).is_empty(),
+        "both sessions folded"
+    );
+    let joined = Arc::clone(&hub.fold.as_ref().expect("the hub folds").joined);
+    let brought = (hub.projections())
+        .back(&hub.reader, joined.as_ref(), &keys)
+        .expect("the group comes back");
+    let others = (0..super::UNFOLD).map(|n| {
+        let run = format!("01b9f000-0000-7000-8000-{n:012}");
+        serde_json::from_value(run.into()).expect("the id of a run")
+    });
+    let back: Vec<RunId> = others.chain(brought).collect();
+    UNFOLDS_NOT.set(1);
+    hub.unfold_back(&back);
+    assert!(
+        joined.is_gone(),
+        "the group came back, and the tree was not taken again"
+    );
+    let starts = starts_of(&texts(&hub));
+
+    UNFOLDS_NOT.set(1);
+    let (_, input) = (other.iter())
+        .find(|(_, input)| input.contains("UserPromptSubmit"))
+        .expect("the other session has a prompt");
+    let stamp = Stamp {
+        at: bench.clock.now(),
+        seed: [6; 16],
+    };
+    let text = stamp.text();
+    let (status, _) = asked(
+        &mut hub,
+        "POST",
+        "/hooks/claude-code",
+        &[(STAMP, text.as_str())],
+        input.as_bytes(),
+    );
+    assert_eq!((status, UNFOLDS_NOT.get()), (500, 0), "the removal failed");
+    late_hook(&bench, &mut hub, &first, 5);
+    assert_eq!(starts_of(&texts(&hub)), starts, "no second start");
 }
 
 mod ahead;

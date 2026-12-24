@@ -2,23 +2,28 @@
 //! the step makes the rows of its groups and lets the groups go, what a step holds the hub for does
 //! not grow with a session, and what comes while a step works changes no answer.
 
+use core::num::NonZeroU64;
 use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::thread;
 
 use hive_api::contract::door::Token;
 use hive_core::clock::Clock as _;
 use hive_core::id::{RunId, SessionId};
-use hive_store::log::fold::{FoldedRead as _, Key, Parted as _};
+use hive_store::contract::position::{Position, StoreId};
+use hive_store::log::fold::{
+    Folded, FoldedRead as _, FoldedWrite as _, Group, Key, Mark, MemoryFolds, Parted as _,
+};
 use hive_store::log::writer::{Log, Running};
 use hive_store::sqlite::SqliteStore;
 use serde_json::Value;
+use uuid::Uuid;
 
 use super::super::super::turn::{with_the_turn, with_the_turn_kept};
-use super::super::super::{Hub, Request, Served, lock, tree_of};
-use super::super::{Place, Stepping, step_apart};
+use super::super::super::{Hub, Request, Served, Waiting, lock, tree_of};
+use super::super::{Joined, Place, Stepping, step_apart};
 use super::before::{first_of, of_the_step};
 use super::{
-    Bench, DAY_MS, PORT, Replays, Stamp, after, answered, asked, folded, post, same,
+    Bench, DAY_MS, PORT, Replays, Stamp, after, answered, appends, asked, folded, post, same,
     session_of_the_week, sessions_of, starts_of, targets, texts, tick,
 };
 use crate::daemon::bytes::moved_by;
@@ -285,14 +290,9 @@ fn drawn(n: usize) -> (Vec<(Place, Comes)>, Option<Place>) {
     (comes, stops)
 }
 
-/// The hook `input` with the stamp `stamp`, handed to the writer of `hub` as the socket hands it, with
-/// no projections, and its answer taken on a thread of its own once the job is kept: the thread, and
-/// the channel that says that the job is kept.
-fn handed(
-    hub: &Arc<Mutex<Hub<SqliteStore>>>,
-    stamp: &Stamp,
-    input: &str,
-) -> (thread::JoinHandle<()>, mpsc::Receiver<()>) {
+/// The wait for the job of the hook `input` with the stamp `stamp`, handed to the writer of `hub` as the
+/// socket hands it, with no projections.
+fn waits_for(hub: &Mutex<Hub<SqliteStore>>, stamp: &Stamp, input: &str) -> Waiting {
     let host = format!("127.0.0.1:{PORT}");
     let bearer = format!("Bearer {}", Token::from_bytes([7; 32]).as_str());
     let text = stamp.text();
@@ -316,6 +316,17 @@ fn handed(
     let Served::Waits(waiting) = served else {
         panic!("the hook waits for its job");
     };
+    waiting
+}
+
+/// The hook `input` with the stamp `stamp`, handed as [`waits_for`] hands it, and its answer taken on a
+/// thread of its own once the job is kept: the thread, and the channel that says that the job is kept.
+fn handed(
+    hub: &Arc<Mutex<Hub<SqliteStore>>>,
+    stamp: &Stamp,
+    input: &str,
+) -> (thread::JoinHandle<()>, mpsc::Receiver<()>) {
+    let waiting = waits_for(hub, stamp, input);
     let (told, keeps) = mpsc::channel();
     let hub = Arc::clone(hub);
     let answers = thread::spawn(move || {
@@ -341,8 +352,8 @@ fn runs_of(hub: &mut Hub<SqliteStore>) -> Vec<RunId> {
     runs
 }
 
-/// The late hook of the session of `hooks`, a prompt, with its stamp `n` milliseconds after the time
-/// of the clock.
+/// The late hook of the session of `hooks`, a prompt with an id of its own, as a prompt that came
+/// before writes no event, with its stamp `n` milliseconds after the time of the clock.
 fn late(bench: &Bench, hooks: &[(Stamp, String)], n: usize) -> (Stamp, String) {
     let (_, input) = (hooks.iter())
         .find(|(_, input)| input.contains("UserPromptSubmit"))
@@ -351,7 +362,9 @@ fn late(bench: &Bench, hooks: &[(Stamp, String)], n: usize) -> (Stamp, String) {
     seed[0] = u8::try_from(n).expect("a few hooks");
     let millis = i64::try_from(n).expect("a few hooks");
     let at = after(bench.clock.now(), millis);
-    (Stamp { at, seed }, input.clone())
+    let mut input: Value = serde_json::from_str(input).expect("the input of a hook");
+    input["prompt_id"] = format!("01b9f000-0000-4000-8000-{n:012}").into();
+    (Stamp { at, seed }, input.to_string())
 }
 
 /// Holds the writer of `hub` with a job: the channel that lets it go on, and the one that says that the
@@ -366,6 +379,226 @@ fn stands(hub: &Mutex<Hub<SqliteStore>>) -> (mpsc::Sender<()>, mpsc::Receiver<()
     let taken = lock(hub).write(Box::new(holds));
     assert!(taken.is_ok(), "the writer takes the job that waits");
     (go, runs)
+}
+
+/// A session that folded comes back by an event of before the fold, as one that the importer of its
+/// transcript wrote, right after the writer wrote its rows and before it committed them. The rows that
+/// waited go, and those of the store are not there yet. A hook of the session whose job comes
+/// `behind` that of the rows then is filed under the run that stands, and starts neither a run nor an
+/// agent, as one that comes later does. Where it `resumes` the session, the log says that too.
+#[test]
+fn a_session_that_came_back_before_its_rows_are_committed_is_not_started_again() {
+    for (behind, resumes) in [(true, false), (false, false), (true, true)] {
+        let (log, runs, _) = goes_on(false, behind, resumes);
+        let (of_a_fold, its_runs, stands) = goes_on(true, behind, resumes);
+        assert_eq!(its_runs, runs, "behind {behind}: the hook starts no run");
+        assert_eq!(of_a_fold, log, "behind {behind}: the log");
+        assert!(
+            !stands,
+            "behind {behind}: the writer's tree was taken again"
+        );
+    }
+}
+
+/// The word that a group came back stands from the first group on, whether its rows waited or stood in
+/// the store, and over every call after it, until the writer's tree is taken again.
+#[test]
+fn the_word_of_a_group_that_came_back_stands_until_the_tree_is_taken_again() {
+    let joined = Joined {
+        store: Box::new(MemoryFolds::default()),
+        held: Mutex::default(),
+        known: Mutex::default(),
+        read: Arc::default(),
+    };
+    let [one, two] = [1, 2].map(|n| {
+        let run = format!("01b9f000-0000-7000-8000-{n:012}");
+        serde_json::from_value::<RunId>(run.into()).expect("the id of a run")
+    });
+    let folded = Folded {
+        group: Group::of(one),
+        mark: Mark::of("a build", "", "UTC", &[], &[0; 32]),
+        at: Position::new(StoreId::from_uuid(Uuid::from_u128(7)), NonZeroU64::MIN, 0),
+        rows: Vec::new(),
+    };
+    (joined.held().rows.fold(&[folded])).expect("the rows wait");
+    for back in [one, two] {
+        joined.let_go(&[]);
+        assert!(!joined.is_gone(), "no group came back");
+        joined.let_go(&[back]);
+        assert!(joined.is_gone(), "the group {back} came back");
+        joined.let_go(&[]);
+        assert!(joined.is_gone(), "the tree was not taken since");
+        joined.taken_again();
+    }
+    assert!(!joined.is_gone(), "the tree is taken again");
+}
+
+/// The hook of a new worker waits for the writer while a step folds its session with another one, which an
+/// event of before the fold brings back, so its rows go. The writer's tree still holds the session of the
+/// hook, and the projections do not. The job of the hook takes the tree again from them, for the sake of
+/// the other session, and has its own brought back with it: it starts the worker in the run that stands,
+/// and no second run.
+#[test]
+fn a_hook_that_waits_while_its_session_folds_finds_it_in_the_tree_that_its_job_takes_again() {
+    assert_eq!(starts_a_worker(true), starts_a_worker(false), "the log");
+}
+
+/// The log of a hub, one that `folds` or one that does not, once a hook started a worker of its second
+/// session (the test above).
+fn starts_a_worker(folds: bool) -> Vec<String> {
+    let (other, own) = (of_the_step(PROMPTED[0]), of_the_step(PROMPTED[1]));
+    let mut bench = Bench::new("fold-behind-the-hook", other[0].0.at);
+    let mut hub = bench.hub(folds);
+    let running = (hub.hand_over(|store| Log::start(store, QUEUE_OF_JOBS)))
+        .expect("the writer of the store starts");
+    for (stamp, input) in other.iter().chain(&own) {
+        post(&bench, &mut hub, stamp, input);
+    }
+    let event = request_of(&first_of(&hub, "turn.started"));
+    bench.clock.set(after(bench.clock.now(), 2 * DAY_MS));
+    if folds {
+        searched(&mut hub);
+    } else if let Some(waiting) = hub.close_runs() {
+        let kept = waiting.kept_now();
+        hub.closed(kept);
+    }
+    let hub = Mutex::new(hub);
+    let imported = lock(&hub).write(appends(event));
+    let imported = (imported.expect("the writer takes the event")).kept_now();
+
+    let (go, ran) = stands(&hub);
+    ran.recv().expect("the writer stands");
+    let (stamp, prompt) = late(&bench, &own, 1);
+    let mut input: Value = serde_json::from_str(&prompt).expect("the input of a hook");
+    input["hook_event_name"] = "SubagentStart".into();
+    input["agent_id"] = "a-late".into();
+    input["agent_type"] = "Explore".into();
+    let hook = waits_for(&hub, &stamp, &input.to_string());
+    let rows = step_apart(&hub);
+    assert_eq!(rows.is_some(), folds, "the step folds the sessions");
+    let taken = with_the_turn(&hub, |_| true, |hub| hub.written(imported));
+    assert!(taken.is_ok(), "the event of the importer is kept");
+    if folds {
+        let hub = lock(&hub);
+        let stand = sessions_of(tree_of(&hub.projections())).len();
+        assert_eq!(
+            stand, 1,
+            "the other session came back, and that of the hook did not"
+        );
+        let fold = hub.fold.as_ref().expect("the hub folds");
+        assert!(fold.joined.is_gone(), "the word of it stands");
+    }
+    go.send(()).expect("the writer waits");
+    let kept = hook.kept_now();
+    let answer = with_the_turn(&hub, |_| true, |hub| hub.answer_kept(kept));
+    assert_eq!(answer.status, 200, "the hook is taken");
+    if let Some(rows) = rows {
+        assert!(rows.kept_now().0.is_ok(), "the job of the rows ends");
+    }
+
+    let hub = hub.into_inner().unwrap_or_else(PoisonError::into_inner);
+    let log = texts(&hub);
+    assert!(
+        log.iter().any(|text| text.contains("a-late")),
+        "the hook starts its worker"
+    );
+    drop(hub);
+    bench.store = Some(running.stop().expect("the writer stops"));
+    log
+}
+
+/// A request of a model in the turn that `started` starts, at its time, as the importer of the transcript
+/// writes it: an event of before the fold.
+fn request_of(started: &str) -> String {
+    let mut event: Value = serde_json::from_str(started).expect("an event");
+    event["id"] = "01b90000-0000-7000-8ffb-000000000001".into();
+    event["kind"] = "model_request.completed".into();
+    event["version"] = 1.into();
+    event["data"] = serde_json::json!({
+        "harness_id": "r1",
+        "model": "fake-model",
+        "tokens": { "input": 2000, "output": 800, "cache_read": 0, "cache_write": [] },
+        "billing": { "conditions": [], "uses": [] },
+    });
+    event.to_string()
+}
+
+/// The log and the runs of a hub, one that `folds` or one that does not, once its session came back
+/// and went on with a hook (the test above), which is a start of the session where it `resumes`, and
+/// whether the word that rows went stands after the job that takes the writer's tree again.
+fn goes_on(folds: bool, behind: bool, resumes: bool) -> (Vec<String>, Vec<RunId>, bool) {
+    let hooks = of_the_step(0);
+    let mut bench = Bench::new("fold-before-the-commit", hooks[0].0.at);
+    let mut hub = bench.hub(folds);
+    let running = (hub.hand_over(|store| Log::start(store, QUEUE_OF_JOBS)))
+        .expect("the writer of the store starts");
+    for (stamp, input) in &hooks {
+        post(&bench, &mut hub, stamp, input);
+    }
+    let event = request_of(&first_of(&hub, "turn.started"));
+    bench.clock.set(after(bench.clock.now(), 2 * DAY_MS));
+    if folds {
+        searched(&mut hub);
+    } else if let Some(waiting) = hub.close_runs() {
+        let kept = waiting.kept_now();
+        hub.closed(kept);
+    }
+    let hub = Mutex::new(hub);
+    let imported = lock(&hub).write(appends(event));
+    let imported = (imported.expect("the writer takes the event")).kept_now();
+
+    // The writer has the jobs from here on in one commit.
+    let (go, _) = stands(&hub);
+    let rows = step_apart(&hub);
+    assert_eq!(rows.is_some(), folds, "the step folds the session");
+    let (goes, ran) = stands(&hub);
+    let (stamp, mut input) = late(&bench, &hooks, 1);
+    if resumes {
+        let (_, start) = (hooks.iter())
+            .find(|(_, input)| input.contains("SessionStart"))
+            .expect("the session has a start");
+        let mut start: Value = serde_json::from_str(start).expect("the input of a hook");
+        start["source"] = "startup".into();
+        input = start.to_string();
+    }
+    let first = behind.then(|| (waits_for(&hub, &stamp, &input), stands(&hub)));
+    go.send(()).expect("the writer waits");
+    ran.recv().expect("the job of the rows ran");
+    let taken = with_the_turn(&hub, |_| true, |hub| hub.written(imported));
+    assert!(taken.is_ok(), "the event of the importer is kept");
+    let is_gone = || {
+        lock(&hub)
+            .fold
+            .as_ref()
+            .is_some_and(|fold| fold.joined.is_gone())
+    };
+    assert_eq!(is_gone(), folds, "the rows that waited went");
+    goes.send(()).expect("the writer waits");
+    let (hook, stands) = if let Some((hook, (on, ran))) = first {
+        ran.recv().expect("the job of the hook ran");
+        let stands = is_gone();
+        on.send(()).expect("the writer waits");
+        (hook, stands)
+    } else {
+        // Behind the job that removes the rows of the session that came back.
+        let last = lock(&hub).write(Box::new(|_: &mut dyn Writing| Ok(())));
+        let last = last.expect("the writer takes a job").kept_now();
+        assert!(last.0.is_ok(), "the jobs before it are kept");
+        let stands = is_gone();
+        (waits_for(&hub, &stamp, &input), stands)
+    };
+    let kept = hook.kept_now();
+    let answer = with_the_turn(&hub, |_| true, |hub| hub.answer_kept(kept));
+    assert_eq!(answer.status, 200, "the hook is taken");
+    if let Some(rows) = rows {
+        assert!(rows.kept_now().0.is_ok(), "the rows are kept");
+    }
+
+    let mut hub = hub.into_inner().unwrap_or_else(PoisonError::into_inner);
+    let (log, runs) = (texts(&hub), runs_of(&mut hub));
+    drop(hub);
+    bench.store = Some(running.stop().expect("the writer stops"));
+    (log, runs, stands)
 }
 
 /// A body of telemetry names two sessions, of which one folded long ago. While it waits for the writer,
