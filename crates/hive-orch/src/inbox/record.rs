@@ -304,7 +304,7 @@ impl Inbox {
     pub const NAME: &'static str = "inbox";
 
     /// The version of what it computes.
-    pub const VERSION: u32 = 5;
+    pub const VERSION: u32 = 6;
 
     /// An empty inbox.
     pub fn new() -> Self {
@@ -453,10 +453,13 @@ impl Inbox {
     }
 
     /// The end of a session for what was raised at it at `raised`: its earliest end that the session did
-    /// not go on after until then.
+    /// not go on after until then. It went on where it was resumed or started a turn: a harness may report
+    /// no resume of a session that it goes on in, as after an end that another harness of it reported.
     pub fn session_ended(&self, session: SessionId, raised: Timestamp) -> Option<Key> {
-        let resumed = self.sessions_resumed.get(&session);
-        let last = resumed.and_then(|all| all.iter().rfind(|(at, _)| *at <= raised));
+        let went_on = [&self.sessions_resumed, &self.turns_started];
+        let last = (went_on.iter())
+            .filter_map(|of| of.get(&session)?.iter().rfind(|(at, _)| *at <= raised))
+            .max();
         let mut ends = self.sessions_ended.get(&session)?.iter();
         ends.find(|end| last.is_none_or(|last| *end > last))
             .copied()
