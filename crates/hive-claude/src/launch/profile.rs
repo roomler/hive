@@ -104,7 +104,8 @@ impl fmt::Display for Where {
     }
 }
 
-/// The settings files of a launch, each as its bytes, or `None` where the file is not there.
+/// The settings files of a launch, each as its bytes, or `None` where the file is not there, and
+/// whether they are those of the default profile.
 #[derive(Clone, Debug, Default)]
 pub struct Settings {
     /// The profile's user settings.
@@ -118,6 +119,9 @@ pub struct Settings {
     pub root_local: Option<Vec<u8>>,
     /// The files of managed settings that are there.
     pub managed: Vec<Vec<u8>>,
+    /// Whether the profile is the default one of the user, which the harness takes where no variable
+    /// names another ([`super::env::is_default`]).
+    pub default: bool,
 }
 
 /// Reads one file's bytes as a JSON object, passing over a byte order mark. Text that is not JSON,

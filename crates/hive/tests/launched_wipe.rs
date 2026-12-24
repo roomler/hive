@@ -244,7 +244,7 @@ fn no_block_of_the_daemon_is_given_back_with_a_key() {
             let plan = Plan {
                 program: program.clone(),
                 args: args.clone(),
-                env: env_plan(&profile, &home.folder().join("anthropic"), &login),
+                env: env_plan(Some(&profile), &home.folder().join("anthropic"), &login),
                 dir: home.folder().to_owned(),
                 folder: folder.clone(),
                 session: ExternalId::from_reported("orchard-1").expect("an id"),

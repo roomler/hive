@@ -47,7 +47,7 @@ use hive_core::clock::{SeededEntropy, SimulatedClock};
 use hive_core::cost::{MAX_EXACT, Money};
 use hive_core::event::permission::PermissionVerdict;
 use hive_core::event::session::CarryHow;
-use hive_core::event::{Data, EventId, EventKey, KindName, Source, permission};
+use hive_core::event::{Data, Event, EventId, EventKey, KindName, Source, permission};
 use hive_core::id::{
     AccountId, AgentId, ExternalId, NodeId, RANDOM_BYTES, RunId, SessionId, TurnId, WorkspaceId,
 };
@@ -374,6 +374,32 @@ fn a_cap_is_given_to_the_harness_at_each_start_and_a_cap_of_nothing_starts_nothi
             "{start:?}"
         );
     }
+}
+
+/// The harness looks for the login of a profile that a variable names in another place than for that
+/// of the default one, so a launch on the default profile names none.
+#[test]
+fn a_launch_on_the_default_profile_names_it_by_no_variable() {
+    let settings = Settings {
+        default: true,
+        ..profile(set_up(&json!({})))
+    };
+    let plan = plan(
+        &launch(Some("high")),
+        &Start::New(id(NEW)),
+        &Definition::default(),
+        &Login::Profile,
+        &settings,
+        &program(),
+        &sessions(),
+    )
+    .unwrap();
+    let set: Vec<&str> = plan.env.set.iter().map(|(name, _)| *name).collect();
+    assert_eq!(set, [ANTHROPIC_CONFIG]);
+    assert!(
+        plan.env.remove.contains(&CONFIG_DIR),
+        "one of the daemon's own goes along"
+    );
 }
 
 #[test]
@@ -1090,6 +1116,7 @@ fn a_launch_is_refused_for_the_first_check_that_fails_in_their_order() {
             local: None,
             root_local: None,
             managed: Vec::new(),
+            default: false,
         },
     };
     let mut seen = Vec::new();
@@ -1356,6 +1383,11 @@ struct Recorder {
     attach_fails: Mutex<Option<std::io::ErrorKind>>,
     /// The texts that the environment of the latest process that it started states.
     stated: Mutex<Vec<(String, String)>>,
+    /// The variables that each process it was asked for is not given, since each may hold a secret.
+    left_out: Mutex<Vec<Vec<String>>>,
+    /// Of each process that it was asked for, whether the variable of the profile is removed and whether it is
+    /// set.
+    profile: Mutex<Vec<(bool, bool)>>,
     /// How many bytes of whole lines it says that a process has written.
     written: AtomicU64,
     /// The lines of a process that ended, which the next attach gives.
@@ -1373,6 +1405,8 @@ impl Recorder {
             lines: Mutex::default(),
             attach_fails: Mutex::default(),
             stated: Mutex::default(),
+            left_out: Mutex::default(),
+            profile: Mutex::default(),
             written: AtomicU64::new(0),
             left: Mutex::default(),
         })
@@ -1389,9 +1423,18 @@ impl Recorder {
             lines: Mutex::default(),
             attach_fails: Mutex::default(),
             stated: Mutex::default(),
+            left_out: Mutex::default(),
+            profile: Mutex::default(),
             written: AtomicU64::new(0),
             left: Mutex::default(),
         })
+    }
+
+    /// Notes what the plan makes of the variable of the profile.
+    fn names_the_profile(&self, env: &EnvPlan) {
+        let removes = env.remove.contains(&CONFIG_DIR);
+        let sets = env.set.iter().any(|(name, _)| *name == CONFIG_DIR);
+        self.profile.lock().unwrap().push((removes, sets));
     }
 
     fn seen(&self) -> Vec<String> {
@@ -1442,6 +1485,8 @@ impl Spawn for Recorder {
                 && fs::read_dir(&folder).is_ok_and(|mut read| read.next().is_none())
         });
         self.see(format!("version, folder made: {made}"));
+        self.left_out.lock().unwrap().push(env.left_out.clone());
+        self.names_the_profile(env);
         Ok(self.version.clone())
     }
 
@@ -1456,6 +1501,11 @@ impl Spawn for Recorder {
             })
             .collect();
         self.see(format!("start {}", plan.args.join(" ")));
+        self.left_out
+            .lock()
+            .unwrap()
+            .push(plan.env.left_out.clone());
+        self.names_the_profile(&plan.env);
         *self.lines.lock().unwrap() = Some(lines);
         Ok("process-1".into())
     }
@@ -3854,9 +3904,10 @@ fn a_request_that_closes_while_it_is_looked_at_is_not_told() {
     }
 }
 
-/// A daemon whose log holds the handle `1` in place of the secret `planted`.
+/// A daemon whose log holds the handle `1` in place of the secrets `planted` and `hidden`, and nothing of a
+/// line where it withholds every line.
 #[derive(Default)]
-struct Masks(HeldLater);
+struct Masks(HeldLater, AtomicBool);
 
 impl Observing for Masks {
     fn with(&self, observe: &mut dyn FnMut(&Cx<'_>)) {
@@ -3868,14 +3919,18 @@ impl Observing for Masks {
         line: &[u8],
         observe: &mut dyn FnMut(&Cx<'_>, &[u8]) -> Observed,
     ) -> Option<Observed> {
-        let masked = self.masked(std::str::from_utf8(line).unwrap());
+        let masked = if self.1.load(Ordering::SeqCst) {
+            "\"\"".to_owned()
+        } else {
+            self.masked(std::str::from_utf8(line).unwrap())
+        };
         let mut observed = None;
         self.with(&mut |cx| observed = Some(observe(cx, masked.as_bytes())));
         observed
     }
 
     fn masked(&self, text: &str) -> String {
-        text.replace("planted", "1")
+        text.replace("planted", "1").replace("hidden", "1")
     }
 
     fn unheard(&self) -> bool {
@@ -3933,6 +3988,73 @@ fn a_request_is_told_as_the_context_reads_its_line_and_answered_as_the_session_a
         let again = control.steer(&reach, yes("toolu_1"), &token(VERSION));
         assert!(matches!(again, Err(ControlError::Gone)), "{held}");
     }
+}
+
+/// The reach of the session that [`read_in`] launches.
+fn reach_of_the_session() -> Reach {
+    let reach = json!({ "session": NEW, "version": VERSION, "process": "process-1" });
+    Reach::new(reach.to_string())
+}
+
+/// A request that is told by a later look is told as the context reads its line then. An answer that did not
+/// reach the session leaves it waiting under the name of the log.
+#[test]
+fn a_later_look_and_a_second_answer_go_by_the_name_of_the_log() {
+    let scratch = Scratch::new("control-masks-later");
+    let daemon = Arc::new(Masks::default());
+    let given = Arc::clone(&daemon) as Arc<dyn Observing>;
+    let (control, spawn, sink) = read_in(&scratch, given);
+    spawn.write(&can_use("req-1", "Bash", "toolu_planted", &json!({})));
+    assert_eq!(told_of(&sink).0, 0, "its call is not held yet");
+    daemon.0.holds.store(true, Ordering::SeqCst);
+    assert_eq!(control.look_again(&|_| true), []);
+    assert_eq!(told_of(&sink).0, 1);
+    let events: Vec<Event> = (sink.kept.lock().unwrap().iter())
+        .flat_map(|said| said.events.clone())
+        .collect();
+    assert!(!format!("{events:?}").contains("planted"), "{events:?}");
+    let reach = reach_of_the_session();
+    spawn.fail_next(std::io::ErrorKind::BrokenPipe, None);
+    let first = control.steer(&reach, yes("toolu_1"), &token(VERSION));
+    first.expect_err("the answer reaches the session");
+    let second = control.steer(&reach, yes("toolu_1"), &token(VERSION));
+    second.expect("the request still waits");
+}
+
+/// Of two calls that the log names alike neither is answered: which of them the person was shown is not known.
+#[test]
+fn an_answer_to_a_name_of_two_calls_reaches_neither() {
+    let scratch = Scratch::new("control-masks-alike");
+    let daemon = Arc::new(Masks::default());
+    daemon.0.holds.store(true, Ordering::SeqCst);
+    let (control, spawn, _sink) = read_in(&scratch, daemon);
+    for (request, call) in [("req-1", "toolu_planted"), ("req-2", "toolu_hidden")] {
+        spawn.write(&can_use(request, "Bash", call, &json!({})));
+    }
+    let answer = control.steer(&reach_of_the_session(), yes("toolu_1"), &token(VERSION));
+    assert!(matches!(answer, Err(ControlError::Gone)));
+}
+
+/// A request of which the context leaves nothing is raised without the name of its call and says so: the
+/// person learns that the session waits, and the log holds nothing of the line.
+#[test]
+fn a_request_that_the_context_withholds_is_raised_without_its_name() {
+    let scratch = Scratch::new("control-masks-nothing");
+    let daemon = Arc::new(Masks::default());
+    daemon.1.store(true, Ordering::SeqCst);
+    let (control, spawn, sink) = read_in(&scratch, daemon);
+    spawn.write(&can_use(
+        "req-1",
+        "mcp__planted__read",
+        "toolu_planted",
+        &json!({}),
+    ));
+    let unheard = control.look_again(&|_| true);
+    assert_eq!(control.raise(&unheard[0], last()), Some(Raised::Unread));
+    let kept = sink.kept.lock().unwrap();
+    let events: Vec<&Event> = kept.iter().flat_map(|said| &said.events).collect();
+    assert_eq!(events.len(), 1);
+    assert!(!format!("{events:?}").contains("planted"), "{events:?}");
 }
 
 /// Every line of the stream is read as the context gives it, and so is the version that the `init` states
@@ -4730,4 +4852,111 @@ fn a_resume_and_a_fork_over_the_fake_harness_run_the_sessions_their_ids_name() {
         control.stop(&reach, &tested).unwrap();
     }
     assert_eq!(*spawn.ended.lock().unwrap(), [Some(0), Some(0)]);
+}
+
+/// The variable that makes a test that starts itself again the daemon.
+const DAEMON: &str = "HIVE_TEST_DAEMON";
+
+/// Whether this process is the daemon of the test `name`. Where it is not, the test starts itself again as the
+/// daemon, whose environment is `vars` beside what a program needs to run, and that one has to pass.
+fn is_the_daemon(name: &str, vars: &[(&str, &std::ffi::OsStr)]) -> bool {
+    if std::env::var_os(DAEMON).is_some() {
+        return true;
+    }
+    let daemon = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env_clear()
+        .envs(
+            ["PATH", "SystemRoot", "TEMP", "TMP", "TMPDIR"]
+                .iter()
+                .filter_map(|name| std::env::var_os(name).map(|value| (*name, value))),
+        )
+        .env(DAEMON, "1")
+        .envs(vars.iter().copied())
+        .output()
+        .unwrap();
+    assert!(daemon.status.success(), "{daemon:?}");
+    let said = String::from_utf8_lossy(&daemon.stdout);
+    assert!(said.contains("1 passed"), "{said}");
+    false
+}
+
+/// A launch on the default profile of the user names it by no variable, and one on any other names its folder:
+/// the harness looks for the login of the default profile elsewhere as soon as the variable is there. The
+/// program that is asked for its version is started in the same way. The test starts itself again with a
+/// home folder of its own.
+#[test]
+fn a_launch_names_the_default_profile_by_no_variable_and_another_by_its_folder() {
+    let own = Scratch::new("control-default-user");
+    if !is_the_daemon(
+        "a_launch_names_the_default_profile_by_no_variable_and_another_by_its_folder",
+        &[
+            ("HOME", own.0.as_os_str()),
+            ("USERPROFILE", own.0.as_os_str()),
+            (CONFIG_DIR, "a-profile-of-the-daemon".as_ref()),
+        ],
+    ) {
+        return;
+    }
+    let user = std::env::home_dir().unwrap();
+    let default = user.join(".claude");
+    fs::create_dir_all(&default).unwrap();
+    fs::write(default.join("settings.json"), set_up(&json!({}))).unwrap();
+    for (what, profile, removes, sets) in [
+        ("control-default", Some(default), true, false),
+        ("control-other", None, false, true),
+    ] {
+        let scratch = Scratch::new(what);
+        let spawn = Recorder::reporting(Some(VERSION));
+        let control = control(&scratch, Arc::clone(&spawn));
+        let mut launch = launch_in(&scratch);
+        launch.profile = profile.unwrap_or(launch.profile);
+        let sink = Arc::new(AnswersAtOnce::default());
+        control.launch(launch, &token(VERSION), sink).unwrap();
+        assert_eq!(
+            *spawn.profile.lock().unwrap(),
+            [(removes, sets); 2],
+            "{what}"
+        );
+    }
+    fs::remove_dir_all(&user).unwrap();
+}
+
+/// A daemon that was started in a shell with secrets of the person hands none of them to a session, whether
+/// the name of the variable says so or the daemon knows the value. The program that is asked for its version
+/// gets none either. The test starts itself again with such an environment.
+#[test]
+fn a_secret_of_the_daemons_environment_reaches_no_session() {
+    let vars = [
+        ("ORCHARD_TOKEN", "apple"),
+        ("ORCHARD_NOTE", "it is planted here"),
+        ("ORCHARD_COLOUR", "red"),
+    ]
+    .map(|(name, value)| (name, std::ffi::OsStr::new(value)));
+    if !is_the_daemon(
+        "a_secret_of_the_daemons_environment_reaches_no_session",
+        &vars,
+    ) {
+        return;
+    }
+    let scratch = Scratch::new("control-secrets");
+    let spawn = Recorder::reporting(Some(VERSION));
+    let control = control_seeing(
+        &scratch,
+        Arc::clone(&spawn) as Arc<dyn Spawn>,
+        program(),
+        &[],
+        Arc::new(Masks::default()),
+    );
+    let sink = Arc::new(AnswersAtOnce::default());
+    control
+        .launch(launch_in(&scratch), &token(VERSION), sink)
+        .unwrap();
+    let left_out = [DAEMON, "ORCHARD_NOTE", "ORCHARD_TOKEN"]
+        .map(str::to_owned)
+        .to_vec();
+    assert_eq!(
+        *spawn.left_out.lock().unwrap(),
+        [left_out.clone(), left_out]
+    );
 }
