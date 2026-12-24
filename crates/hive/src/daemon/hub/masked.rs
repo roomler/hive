@@ -48,7 +48,13 @@ fn guard() -> HomeSanitizer {
 
 /// A hub of Claude Code over a store that holds `texts`, with the sanitizer `guard`.
 fn hubbed(texts: Vec<String>, guard: Option<HomeSanitizer>) -> Hubbed {
+    hubbed_with(texts, guard, false)
+}
+
+/// The same with the setting `steer`, which has the inbox raise its items.
+fn hubbed_with(texts: Vec<String>, guard: Option<HomeSanitizer>, steer: bool) -> Hubbed {
     hub_with(7, move |mut parts, token| {
+        parts.door.steer = steer;
         parts.adapters = vec![Arc::new(ClaudeCode::observing())];
         parts.store.append(texts).expect("the store takes the log");
         let token = Some(token);
@@ -312,6 +318,29 @@ fn what_a_transcript_a_status_line_and_telemetry_bring_is_masked() {
             assert_eq!(held, (!guarded, guarded), "{way}: {texts:?}");
         }
     }
+}
+
+/// A standing rule answers in the folder in which its item was asked, and the disk is asked about that one. So the
+/// daemon keeps with the item the folder as it came, while the log holds it masked.
+#[test]
+fn an_item_is_kept_with_the_folder_as_it_came() {
+    let mut hubbed = hubbed_with(Vec::new(), Some(guard()), true);
+    post(&mut hubbed, 0, "SessionStart", json!({"source": "startup"}));
+    let request = json!({"tool_name": "Bash", "tool_input": {}});
+    post(&mut hubbed, 1, "PermissionRequest", request);
+    let events = hubbed.events();
+    let raised = events.iter().find_map(|event| match &event.data {
+        Data::NeedsYouRaised(raised) => Some(raised.id),
+        _ => None,
+    });
+    let folder = (hubbed.hub.standing).saw_asked_in(raised.expect("an item is raised"));
+    assert_eq!(folder, Some(format!("/srv/{VALUE}/shop").into()));
+    let texts = hubbed.texts();
+    assert!(
+        texts.iter().all(|text| !text.contains("planted")),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|text| text.contains(HANDLE)), "{texts:?}");
 }
 
 /// The words of a request for a permission go into the store of the bodies through the sanitizer of the
