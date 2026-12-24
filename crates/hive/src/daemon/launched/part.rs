@@ -1209,6 +1209,10 @@ impl Known for Answered<'_> {
         self.known.started(session)
     }
 
+    fn ended_at(&self, session: SessionId) -> Option<Timestamp> {
+        self.known.ended_at(session)
+    }
+
     fn standing(&self, session: SessionId) -> Standing {
         self.known.standing(session)
     }
@@ -3283,6 +3287,72 @@ mod tests {
         fn take(&self, _: SessionId, _: Observed) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    /// The daemon, which holds one session: it ended at the time.
+    struct Over(SessionId, Timestamp);
+
+    impl Known for Over {
+        fn session(&self, _: &ExternalId) -> Option<Tree> {
+            None
+        }
+
+        fn ended(&self, session: SessionId) -> Option<EndCause> {
+            (session == self.0).then_some(EndCause::Closed {})
+        }
+
+        fn started(&self, session: SessionId) -> bool {
+            session == self.0
+        }
+
+        fn ended_at(&self, session: SessionId) -> Option<Timestamp> {
+            (session == self.0).then_some(self.1)
+        }
+    }
+
+    impl Observing for Over {
+        fn with(&self, observe: &mut dyn FnMut(&Cx<'_>)) {
+            let node = NodeId::new(self.1, [5; hive_core::id::RANDOM_BYTES]);
+            let entropy = hive_core::clock::SeededEntropy::new(1);
+            observe(&Cx::new(node, &Hurries(0.into()), &entropy, self));
+        }
+    }
+
+    /// An adapter that reads the stream of a launched session is told of the start of a session and of its
+    /// end what the daemon holds, of that session and of no other. The trait answers that no session ended
+    /// where an implementor says nothing, so a question that the part does not pass on would be silent.
+    #[test]
+    fn the_end_of_a_session_reaches_an_adapter_through_the_part() {
+        let at = Timestamp::from_unix_millis(1_790_000_000_000).expect("a time");
+        let [session, other] = [1, 2].map(|n| SessionId::new(at, [n; hive_core::id::RANDOM_BYTES]));
+        let launched = Launched::new(Given {
+            keeper: Keeper::this_program().expect("the program of the test"),
+            declaration: hive_claude::adapter::declaration(),
+            observing: Arc::new(Over(session, at)),
+            intake: Arc::new(Nothing),
+            entropy: Arc::new(hive_core::clock::SeededEntropy::new(1)),
+            seams: LaunchSeams::default(),
+        });
+        let answering = Answering {
+            shared: Arc::clone(&launched.shared),
+            clock: Arc::new(Hurries(0.into())),
+        };
+        let mut told = Vec::new();
+        answering.with(&mut |cx| {
+            for of in [session, other] {
+                told.push((
+                    cx.known.started(of),
+                    cx.known.ended(of),
+                    cx.known.ended_at(of),
+                ));
+            }
+        });
+        let holds = (true, Some(EndCause::Closed {}), Some(at));
+        assert_eq!(
+            told,
+            [holds, (false, None, None)],
+            "impl Known for Answered"
+        );
     }
 
     /// A clock that moves on by a second at each look, so that no pause by it is long.
