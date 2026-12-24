@@ -255,6 +255,9 @@ fn lines(declared: &DeclaredRules) -> Vec<Line> {
         rules,
         gone_projects,
         gone,
+        // `falls`, which revision 26 of the API adds beside the confirmed form, is not shown here yet. This line goes
+        // with the change that shows it, so that no member is forgotten.
+        ..
     } = declared;
     let now: Paths = (projects.iter())
         .map(|one| (one.says.project, one.says.path.clone()))
