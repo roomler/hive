@@ -18,8 +18,11 @@
 //! shapes and counts, never what a line holds, and a shape in the form that a canary parses: each
 //! part of it 1 to 64 characters of `[A-Za-z0-9_.:-]` ([`shape_text`]).
 //!
+//! `hive import archive <kind> <dir>` shows what the import of an archive of a tool that Hive replaces
+//! would take, and writes nothing ([`super::archive::preview`]).
+//!
 //! `hive import` is a group of the table of the commands ([`COMMAND`]): the command line runs
-//! `transcripts` and `check` through it, and each reads its own words here ([`run`]).
+//! `transcripts`, `check` and `archive` through it, and each reads its own words here ([`run`]).
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -31,11 +34,10 @@ use super::follow::{BOUNDS, Bounds, Files};
 use crate::cli::words::{Command, Kind, Run, Streams, Value, Word};
 
 /// What the command line prints where it does not know the words after `import`.
-pub const USAGE: &str =
-    "usage: hive import transcripts <dir> [--no-wait] | hive import check <dir>\n";
+pub const USAGE: &str = "usage: hive import transcripts <dir> [--no-wait] | hive import check <dir> | hive import archive <kind> <dir>\n";
 
-/// `hive import` in the table of the commands (`crate::cli::COMMANDS`): a group of `transcripts`
-/// and `check`, each of which reads its own words in [`run`].
+/// `hive import` in the table of the commands (`crate::cli::COMMANDS`): a group of `transcripts`,
+/// `check` and `archive`, each of which reads its own words in [`run`].
 pub const COMMAND: Command = Command {
     name: "import",
     phase: 1,
@@ -44,7 +46,7 @@ pub const COMMAND: Command = Command {
     about: "Reads the transcripts of past sessions into the log.",
     words: &[],
     clashes: &[],
-    subcommands: &[TRANSCRIPTS, CHECK],
+    subcommands: &[TRANSCRIPTS, CHECK, ARCHIVE],
     run: Run::Group,
 };
 
@@ -95,6 +97,34 @@ const CHECK: Command = Command {
     run: Run::Passed(check_passed),
 };
 
+/// `hive import archive`, which reads its words in [`run`]: its line passes them on.
+const ARCHIVE: Command = Command {
+    name: "archive",
+    phase: 2,
+    block: "B39",
+    kind: Kind::Local,
+    about: "Shows what an old tool's archive holds, and imports nothing.",
+    words: &[
+        Word {
+            name: "<kind>",
+            value: Value::OneOf(&super::archive::preview::KINDS),
+            many: false,
+            required: true,
+            about: "What the folder is the archive of.",
+        },
+        Word {
+            name: "<dir>",
+            value: Value::Path,
+            many: false,
+            required: true,
+            about: "The folder of the archive.",
+        },
+    ],
+    clashes: &[],
+    subcommands: &[],
+    run: Run::Passed(archive_passed),
+};
+
 /// `hive import transcripts` with the words after `transcripts`.
 fn transcripts_passed(home: &Path, words: &[&str], streams: &mut Streams<'_>) -> ExitCode {
     passed("transcripts", home, words, streams)
@@ -103,6 +133,11 @@ fn transcripts_passed(home: &Path, words: &[&str], streams: &mut Streams<'_>) ->
 /// `hive import check` with the words after `check`.
 fn check_passed(home: &Path, words: &[&str], streams: &mut Streams<'_>) -> ExitCode {
     passed("check", home, words, streams)
+}
+
+/// `hive import archive` with the words after `archive`.
+fn archive_passed(home: &Path, words: &[&str], streams: &mut Streams<'_>) -> ExitCode {
+    passed("archive", home, words, streams)
 }
 
 /// [`run`] with `name`, the command under `import`, before the words after it.
@@ -139,6 +174,10 @@ pub fn run(
             errors,
         ),
         ["check", folder] => check(Path::new(folder), output, errors),
+        ["archive", kind, folder] => {
+            let homes = super::archive::homes(home);
+            super::archive::preview::run(home, &homes, kind, Path::new(folder), output, errors)
+        }
         _ => {
             let _ = errors.write_all(USAGE.as_bytes());
             ExitCode::from(2)

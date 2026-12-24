@@ -213,7 +213,10 @@ impl Handle {
             ));
         }
         #[cfg(test)]
-        open::one_more()?;
+        {
+            open::asked_for(name);
+            open::one_more()?;
+        }
         system::open(&self.file, name)
     }
 
@@ -234,7 +237,10 @@ impl Handle {
             ));
         }
         #[cfg(test)]
-        open::one_more()?;
+        {
+            open::asked_for(name);
+            open::one_more()?;
+        }
         system::glimpse(&self.file, name, path)
     }
 
@@ -530,7 +536,8 @@ pub(super) fn deny_listing(folder: &Path, deny: bool) {
 /// thread, which is the one of the test and of the importer that it ticks.
 #[cfg(test)]
 pub(super) mod open {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::ffi::{OsStr, OsString};
     use std::io;
 
     /// The error of the system where the process may open no further file.
@@ -550,6 +557,8 @@ pub(super) mod open {
         static LEFT: Cell<u64> = const { Cell::new(u64::MAX) };
         /// The opens that it gives after that one, before it refuses the next.
         static THEN: Cell<u64> = const { Cell::new(0) };
+        /// The names of the entries that were opened or looked at since the last [`asked`] began.
+        static ASKED: RefCell<Vec<OsString>> = const { RefCell::new(Vec::new()) };
     }
 
     /// One open handle, counted for as long as it lives.
@@ -587,6 +596,19 @@ pub(super) mod open {
         }
         LEFT.set(LEFT.get() - 1);
         Ok(())
+    }
+
+    /// Notes that the entry `name` of a folder is opened or looked at.
+    pub(super) fn asked_for(name: &OsStr) {
+        ASKED.with_borrow_mut(|asked| asked.push(name.to_owned()));
+    }
+
+    /// Runs `run`: what it gave, and the name of each entry that it opened or looked at, whether it
+    /// opened or not.
+    pub(in crate::import) fn asked<T>(run: impl FnOnce() -> T) -> (T, Vec<OsString>) {
+        ASKED.take();
+        let ran = run();
+        (ran, ASKED.take())
     }
 
     /// The handles that are open now.
