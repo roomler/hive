@@ -24,6 +24,8 @@ const MADE: &[&str] = &[
     "checkouts.json",
     "checkouts.json.new",
     "checkouts.json.broken",
+    "commands.jsonl",
+    "commands.jsonl.new",
     "daemon.lock",
     "hive-daemon-0badcafe.task.xml",
     "logs/daemon.log",
