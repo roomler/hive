@@ -170,13 +170,14 @@ fn ruled(home: &Home, definitions: Definitions) -> Arc<Rules> {
 
 /// A home that launched one session of Claude Code: its id, and the version of its harness.
 pub(crate) struct Launched {
-    session: &'static str,
+    session: String,
     version: &'static str,
 }
 
 impl Launched {
     /// The launches of a home that launched `session` with `version`, and nothing else.
-    pub(crate) fn with(session: &'static str, version: &'static str) -> Arc<dyn Launches> {
+    pub(crate) fn with(session: &str, version: &'static str) -> Arc<dyn Launches> {
+        let session = session.to_owned();
         Arc::new(Self { session, version })
     }
 }
@@ -298,6 +299,7 @@ impl Hubbed {
                 body,
             },
             note,
+            None,
         );
         let Served::Waits(waiting) = served else {
             panic!("a hook of the spool is a job of the hub");
@@ -309,7 +311,7 @@ impl Hubbed {
     }
 
     /// The events of the log, in its order.
-    fn events(&self) -> Vec<Event> {
+    pub(crate) fn events(&self) -> Vec<Event> {
         self.texts()
             .iter()
             .map(|text| {
@@ -682,6 +684,7 @@ impl Hubbed {
                 body,
             },
             since,
+            None,
         );
         let Served::Waits(waiting) = served else {
             panic!("a hook is a job of the hub");

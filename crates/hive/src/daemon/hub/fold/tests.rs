@@ -3171,16 +3171,16 @@ fn a_late_event_writes_no_second_start(late: Late) {
                 let named = hook["session_id"]
                     .as_str()
                     .expect("the harness id of the session");
-                let (waiting, _) = hub
-                    .hand(Handing {
-                        harness: "claude-code".to_owned(),
-                        source: Source::TranscriptImport,
-                        bytes: transcript_of(named),
-                        file: None,
-                        resume: None,
-                        adding: Box::new(|_| Ok(Vec::new())),
-                    })
-                    .expect("the import is taken");
+                let handing = Handing {
+                    harness: "claude-code".to_owned(),
+                    source: Source::TranscriptImport,
+                    bytes: transcript_of(named),
+                    file: None,
+                    resume: None,
+                    adding: Box::new(|_| Ok(Vec::new())),
+                };
+                let reading = hub.doors().read(&handing.bytes);
+                let (waiting, _) = hub.hand(handing, reading).expect("the import is taken");
                 hub.written(waiting.kept_now()).expect("the import is kept");
             }
         }
