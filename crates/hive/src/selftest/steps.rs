@@ -815,34 +815,52 @@ fn asked<T: DeserializeOwned>(
 }
 
 /// Reads the tree of the newest run, which holds `session` where it is named, until it holds what
-/// `enough` asks, [`FOLD_PAUSE`] apart, while the check has time left. Gives the last tree read,
-/// and why it is not enough where it is not.
+/// `enough` asks, [`FOLD_PAUSE`] apart, while the check has time left. Gives the last tree that
+/// read, and why it is not enough where it is not ([`last_tree`]).
 fn tree_until(
     context: &Context<'_>,
     session: Option<&str>,
     enough: impl Fn(&Tree) -> bool,
 ) -> (Option<Tree>, Option<String>) {
+    last_tree(
+        &mut || tree(context, session),
+        enough,
+        &mut || context.left(),
+        &mut || process::pause(FOLD_PAUSE),
+    )
+}
+
+/// The reads of [`tree_until`]: `read` until a tree holds what `enough` asks, with `pause` between
+/// two reads, while `left` says that more than [`FOLD_PAUSE`] is left. The last tree that read is
+/// kept across a later read that gave none: the last read has next to no time for its answer, so
+/// its failure says nothing of the calls that the tree before it held.
+fn last_tree(
+    read: &mut dyn FnMut() -> io::Result<Option<Tree>>,
+    enough: impl Fn(&Tree) -> bool,
+    left: &mut dyn FnMut() -> Duration,
+    pause: &mut dyn FnMut(),
+) -> (Option<Tree>, Option<String>) {
+    const SHORT: &str = "the tree did not come to hold what the check made";
+    let mut last: Option<Tree> = None;
     loop {
-        let read = tree(context, session);
-        if let Ok(Some(tree)) = &read
-            && enough(tree)
-        {
-            return (Some(tree.clone()), None);
-        }
-        if context.left() <= FOLD_PAUSE {
-            return match read {
-                Ok(Some(tree)) => (
-                    Some(tree),
-                    Some("the tree did not come to hold what the check made".to_owned()),
-                ),
-                Ok(None) => (
-                    None,
-                    Some("the daemon holds no run of the session".to_owned()),
-                ),
-                Err(error) => (None, Some(format!("the tree did not read: {error}"))),
+        let none = match read() {
+            Ok(Some(tree)) if enough(&tree) => return (Some(tree), None),
+            Ok(Some(tree)) => {
+                last = Some(tree);
+                None
+            }
+            Ok(None) => Some("the daemon holds no run of the session".to_owned()),
+            Err(error) => Some(format!("the tree did not read: {error}")),
+        };
+        if left() <= FOLD_PAUSE {
+            let why = match (&last, none) {
+                (_, None) => SHORT.to_owned(),
+                (Some(_), Some(none)) => format!("{SHORT}, and at the last read {none}"),
+                (None, Some(none)) => none,
             };
+            return (last, Some(why));
         }
-        process::pause(FOLD_PAUSE);
+        pause();
     }
 }
 
@@ -882,10 +900,8 @@ pub fn hooks(context: &Context<'_>) -> (CheckReport, Option<Hooks>) {
         Ok(timed) => timed,
         Err(failure) => return (failure, None),
     };
-    let (tree, why) = tree_until(context, Some(&playing.played.session), |tree| {
-        tree.calls >= HOOK_CALLS
-    });
-    let in_tree = tree.map_or(0, |tree| tree.calls);
+    let (in_tree, why) =
+        timed.in_tree(|enough| tree_until(context, Some(&playing.played.session), enough));
     let hooks = timed.judged(session::TIMED_POINT, in_tree);
     (hooks_held(&hooks, timed.first, why), Some(hooks))
 }
@@ -949,6 +965,18 @@ struct Timed {
 }
 
 impl Timed {
+    /// How many calls the tree holds that `until` read, which reads until the tree holds the calls
+    /// that were made, and why it does not hold them where it does not. The calls made are fewer
+    /// than [`HOOK_CALLS`] where the time of the check cut them, and a tree of those never comes to
+    /// hold [`HOOK_CALLS`].
+    fn in_tree(
+        &self,
+        until: impl FnOnce(&dyn Fn(&Tree) -> bool) -> (Option<Tree>, Option<String>),
+    ) -> (u32, Option<String>) {
+        let (tree, why) = until(&|tree| tree.calls >= self.calls);
+        (tree.map_or(0, |tree| tree.calls), why)
+    }
+
     /// The report of the calls of `point`, `in_tree` of which the tree holds.
     fn judged(&self, point: &str, in_tree: u32) -> Hooks {
         let trips = Percentiles::of(&self.trips);
@@ -2320,6 +2348,100 @@ mod tests {
         assert_eq!(
             (failing.calls, failing.ended, failing.first.as_deref()),
             (HOOK_CALLS, HOOK_CALLS - 1, Some("call 3 broke"))
+        );
+    }
+
+    /// A tree of one run with `calls` calls.
+    fn tree_with(calls: u32) -> Tree {
+        Tree {
+            runs: 1,
+            agents: 1,
+            sessions: 1,
+            calls,
+        }
+    }
+
+    /// Runs [`last_tree`] over `reads`, the last of which has no time left after it, and gives with
+    /// its answer how many of them it made.
+    fn last_of(
+        reads: Vec<io::Result<Option<Tree>>>,
+        enough: &dyn Fn(&Tree) -> bool,
+    ) -> ((Option<Tree>, Option<String>), usize) {
+        let all = reads.len();
+        let made = std::cell::Cell::new(0);
+        let mut reads = reads.into_iter();
+        let given = last_tree(
+            &mut || {
+                made.set(made.get() + 1);
+                reads.next().expect("no read once the time is gone")
+            },
+            enough,
+            &mut || {
+                if made.get() < all {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::ZERO
+                }
+            },
+            &mut || {},
+        );
+        (given, made.get())
+    }
+
+    /// Where the time of the check cut the calls, `hooks` waits for the calls that were made, and
+    /// not for the hundred that it would have made, which its tree can never come to hold.
+    #[test]
+    fn the_tree_is_read_until_it_holds_the_calls_that_were_made() {
+        let cut = Timed {
+            calls: 94,
+            ended: 94,
+            ..Timed::default()
+        };
+        let mut made = 0;
+        let given = cut.in_tree(|enough| {
+            let reads = [90, 94, 94].map(|calls| Ok(Some(tree_with(calls))));
+            let (given, reads) = last_of(reads.into(), enough);
+            made = reads;
+            given
+        });
+        assert_eq!(given, (94, None), "the tree holds every call made");
+        assert_eq!(made, 2, "no read follows the one that held them");
+        let report = hooks_held(&cut.judged(session::TIMED_POINT, given.0), None, given.1);
+        assert_eq!(
+            said(&report),
+            "94 of 100 calls were made within the time of the check",
+            "the check fails by its time, and says no call lost"
+        );
+    }
+
+    /// The last tree that read stands where a later read failed or found no run, with why it is
+    /// not enough and what the last read gave; where none ever read, the last read alone is said.
+    #[test]
+    fn the_last_tree_that_read_is_kept_over_a_later_read_that_fails() {
+        let late = || Err(io::Error::other("no answer within 0 s"));
+        let enough = |tree: &Tree| tree.calls >= 100;
+        let ((tree, why), _) = last_of(vec![Ok(Some(tree_with(97))), late()], &enough);
+        assert_eq!(tree, Some(tree_with(97)), "the tree before it is kept");
+        assert_eq!(
+            why.as_deref(),
+            Some(
+                "the tree did not come to hold what the check made, and at the last read the tree did not read: no answer within 0 s"
+            )
+        );
+        let ((tree, why), _) = last_of(vec![Ok(Some(tree_with(97))), Ok(None)], &enough);
+        assert_eq!(tree, Some(tree_with(97)));
+        assert!(why.is_some_and(|why| why.ends_with("the daemon holds no run of the session")));
+        let ((tree, why), _) = last_of(vec![late(), Ok(Some(tree_with(98)))], &enough);
+        assert_eq!(tree, Some(tree_with(98)), "the newest tree counts");
+        assert_eq!(
+            why.as_deref(),
+            Some("the tree did not come to hold what the check made")
+        );
+        let ((tree, why), _) = last_of(vec![Ok(None), late()], &enough);
+        assert_eq!(tree, None);
+        assert_eq!(
+            why.as_deref(),
+            Some("the tree did not read: no answer within 0 s")
         );
     }
 

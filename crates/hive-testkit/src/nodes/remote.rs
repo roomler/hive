@@ -9,7 +9,7 @@
 //! | sum | prints `sha256=<sum>` of the archive: `Get-FileHash -Algorithm SHA256` on Windows, or `certutil -hashfile <file> SHA256` where the language mode is not full or the cmdlet is not there, `shasum -a 256` on macOS, `sha256sum` on Linux and WSL | 60 s |
 //! | unpack | unpacks the archive into the stage: on Windows with `$env:SystemRoot\System32\tar.exe` by its full path, which reads the zip of Windows where another `tar` comes first on the path of programs, and with `tar -xzf` elsewhere | 60 s |
 //! | selftest | `<stage>/hive selftest --json --within <s> --checks <c>`, where `<s>` is the limit less 20 s, and on Windows its code after it, or 127 where it did not start, as `sh` gives, with the code of an earlier program, such as one of a profile, cleared before it, so that the code of the step is the selftest's and never 0 where it did not run; a list of no checks, or with an empty name, is refused for every shell | the carrier's own less [`super::carrier::MARGIN`] |
-//! | clean | removes the stage of this run | 60 s |
+//! | clean | removes the stage of this run, and the root of the selftest where nothing else is in it: the fetch made that root before the selftest ran, so the selftest leaves it | 60 s |
 //!
 //! The runner holds the printed sum against the release's own, which the home read over its own
 //! path ([`super::release::Release::hold`]): an archive that something on the node's path rewrote
@@ -123,7 +123,7 @@ pub enum Step {
         /// Its `--within`.
         within: Duration,
     },
-    /// The stage of this run.
+    /// The stage of this run, and the root of the selftest where it is empty then.
     CleanAfter,
 }
 
@@ -334,12 +334,12 @@ pub fn line(
         },
         Step::CleanAfter => match shell {
             Shell::PowerShell => format!(
-                "{root}; $s = Join-Path $r {stage}; if (Test-Path -LiteralPath $s) {{ Remove-Item -LiteralPath $s -Recurse -Force }}",
+                "{root}; $s = Join-Path $r {stage}; if (Test-Path -LiteralPath $s) {{ Remove-Item -LiteralPath $s -Recurse -Force }}; if ((Test-Path -LiteralPath $r) -and -not (Get-ChildItem -LiteralPath $r -Force | Select-Object -First 1)) {{ Remove-Item -LiteralPath $r -Force }}",
                 root = root(system),
                 stage = quote(shell, &stage)?,
             ),
             Shell::Sh => format!(
-                "{root}; rm -rf -- $r/{stage}",
+                "{root}; rm -rf -- $r/{stage} && {{ rmdir -- $r 2>/dev/null || :; }}",
                 root = root(system),
                 stage = quote(shell, &stage)?,
             ),

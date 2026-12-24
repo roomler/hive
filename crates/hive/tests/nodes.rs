@@ -253,7 +253,7 @@ fn a_rewritten_archive_fails_the_sum_by_name() {
 
 /// A server of the release that is down fails the fetch with a code that says that the node did not
 /// reach it, a server that lacks the archive with another, and the clean after it removes the stage
-/// that the fetch made.
+/// that the fetch made, and the root with it.
 #[test]
 fn a_server_that_is_down_fails_the_fetch_and_the_stage_is_cleaned() {
     let home = Home::new("nodes-down").expect("a home");
@@ -300,7 +300,10 @@ fn a_server_that_is_down_fails_the_fetch_and_the_stage_is_cleaned() {
     let cleaned = node.run(&Step::CleanAfter, SHORT_LIMIT);
     assert_eq!(cleaned.code, 0, "the clean: {cleaned:?}");
     assert!(!node.stage().exists(), "the clean removed the stage");
-    assert!(node.root.is_dir(), "the clean left the root");
+    assert!(
+        !node.root.exists(),
+        "the clean removed the root, which the fetch made and nothing else is in"
+    );
 }
 
 /// A node whose only way out is a proxy fetches through the one that the landscape names for it: the
