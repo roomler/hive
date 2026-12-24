@@ -236,11 +236,18 @@ fn reads<'a>(masks: &'a Masks, bounds: &'a Bounds) -> Reads<'a> {
 
 /// The matcher that knows `value` as the value of `vault:client/reports-db`.
 fn guarding(value: &str) -> Masks {
+    guarding_each(&[("vault:client/reports-db", value)])
+}
+
+/// The matcher that knows each value by its handle.
+fn guarding_each(values: &[(&str, &str)]) -> Masks {
     let key = MatchKey::from_bytes([7; 32]);
-    let handle = Handle::try_from("vault:client/reports-db".to_owned()).expect("a handle");
     let mut known = Known::under(key.id());
-    let prints = Known::prints_of(&key, &handle, value.as_bytes()).expect("a value of 12 bytes");
-    known.put(&handle, prints);
+    for (handle, value) in values {
+        let handle = Handle::try_from((*handle).to_owned()).expect("a handle");
+        let prints = Known::prints_of(&key, &handle, value.as_bytes());
+        known.put(&handle, prints.expect("a value of 12 bytes"));
+    }
     Masks::of(Matcher::of(key, known))
 }
 
@@ -658,12 +665,44 @@ fn a_value_is_replaced_by_its_handle_in_each_text_and_each_form() {
             format!("\u{e9}{handle}\u{e9}"),
             1,
         ),
-        (format!("0x{hex}"), format!("0x{handle}"), 1),
+        (format!("0x{hex}"), format!("0x[{handle}]"), 1),
         ("no value".to_owned(), "no value".to_owned(), 0),
     ] {
         let given = masks.shown(&text);
         assert_eq!((given.text, given.masked), (shown, count));
     }
+}
+
+#[test]
+fn a_handle_stands_in_brackets_where_it_would_read_as_another_one() {
+    let other = "lantern-5555-harbour";
+    let (one, two) = ("vault:client/reports-db", "vault:client/mail");
+    let masks = guarding_each(&[(one, VALUE), (two, other)]);
+    for (text, shown) in [
+        (format!("{VALUE}-old"), format!("[{one}]-old")),
+        (
+            format!("vault:acme/x{VALUE}"),
+            format!("vault:acme/x[{one}]"),
+        ),
+        (format!("({VALUE}, {other})"), format!("({one}, {two})")),
+        // Right beside each other, and with a part that both hold.
+        (format!("{VALUE}{other}"), format!("[{one}][{two}]")),
+        (format!("{VALUE}-5555-harbour."), format!("[{one}][{two}].")),
+    ] {
+        assert_eq!(masks.shown(&text).text, shown, "{text}");
+    }
+    // The next value begins with no sign of a handle, and its own handle with one.
+    let signed = "(lantern-5555-harbour)";
+    let both = guarding_each(&[(one, VALUE), (two, signed)]);
+    assert_eq!(
+        both.shown(&format!("{VALUE}{signed}")).text,
+        format!("[{one}][{two}]")
+    );
+    let input = json!({ "file": format!("{VALUE}-old"), "both": [format!("{VALUE} {other}")] });
+    assert_eq!(
+        masks.input(&input.to_string()).text,
+        json!({ "file": format!("[{one}]-old"), "both": [format!("{one} {two}")] }).to_string()
+    );
 }
 
 #[test]
@@ -696,7 +735,7 @@ fn a_value_in_the_input_of_a_call_is_found_as_the_tool_reads_it() {
     let number = guarding("420000000042");
     assert_eq!(
         number.input(r#"{"pin":420000000042}"#).text,
-        r#"{"pin":vault:client/reports-db}"#
+        r#"{"pin":[vault:client/reports-db]}"#
     );
     assert_eq!(
         masks.input(r#"["\ud800 a","b"]"#).text,

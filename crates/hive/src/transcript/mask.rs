@@ -6,6 +6,9 @@
 //! string and each name is searched as the tool reads it, and then the whole input once more as the
 //! text that is given, which finds a value that stands there as a number.
 //!
+//! A handle that would read as another one with what stands right beside it stands in square brackets,
+//! by the rule of the sanitizer ([`handle_between()`]).
+//!
 //! What finds the values is the matcher of the vault (`hive_vault::matcher`), which knows each in
 //! 13 forms and holds none. The masks fail closed: where the vault guards values and gives no
 //! matcher, there are no masks and no text is given ([`UnreadWhy::Unmasked`]). A home with no vault,
@@ -22,6 +25,7 @@ use std::sync::Arc;
 
 use hive_api::contract::transcripts::Shown;
 use hive_core::id::ExternalId;
+use hive_rules::sanitizer::handle_between;
 use hive_vault::matcher::Matcher;
 use serde_json::Value;
 
@@ -46,7 +50,7 @@ impl Masks {
     }
 
     /// `text` with the handle in the place of each value, and how many it replaced. Two values that
-    /// overlap are replaced together by both handles.
+    /// overlap are replaced together by both handles, one after the other.
     fn put<'t>(&self, text: &'t str) -> (Cow<'t, str>, u32) {
         let spans = match &self.0 {
             Some(matcher) => matcher.find(text.as_bytes()),
@@ -57,15 +61,22 @@ impl Masks {
         }
         let mut masked = String::with_capacity(text.len());
         let mut done = 0;
-        for span in &spans {
+        for (at, span) in spans.iter().enumerate() {
             // A span in base64 is widened by bytes and may begin or end within a character.
             let start = text.floor_char_boundary(span.start);
             let end = text.ceil_char_boundary(span.end);
             if start > done {
                 masked.push_str(&text[done..start]);
             }
-            masked.push_str(span.handle.as_str());
             done = done.max(end);
+            // What comes behind the handle: the one of a value that begins before this one is over, or
+            // right after it, and else the text.
+            let next =
+                (spans.get(at + 1)).filter(|next| text.floor_char_boundary(next.start) <= done);
+            let behind = next.map_or(&text[done..], |next| next.handle.as_str());
+            let handle = span.handle.as_str();
+            let handle = handle_between(masked.as_bytes(), handle, behind.as_bytes());
+            masked.push_str(&handle);
         }
         masked.push_str(&text[done..]);
         (
