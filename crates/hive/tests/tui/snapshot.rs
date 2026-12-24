@@ -283,10 +283,8 @@ fn a_run_that_started_before_the_day_of_the_zone_and_ended_in_it_is_shown() {
     let loaded = load::load(&mut api, &ProjectSet::default(), &Stale::all(), None)
         .unwrap_or_else(|why| panic!("the seed answers: {why:?}"));
     assert!(
-        api.asked
-            .iter()
-            .any(|target| target
-                == "/v1/runs?ended=true&ended_since=2026-12-06T09:30:00.000Z&limit=50"),
+        api.asked.iter().any(|target| target
+            == "/v1/runs?ended=true&ended_since=2026-12-06T09:30:00.000Z&limit=50&empty=false"),
         "the runs that ended since the start of the day in the zone: {:?}",
         api.asked
     );

@@ -819,14 +819,19 @@ fn left_out(count: usize, room: usize) -> (usize, usize) {
     }
 }
 
-/// The title of RUNS: how many runs are active, and how many are quiet where any is.
+/// The title of RUNS: how many runs are active, how many are quiet where any is, and how many
+/// empty runs were left out where any was.
 fn runs_title(page: &Page) -> String {
     let more = if page.more.live { "+" } else { "" };
-    if page.quiet == 0 {
+    let mut title = if page.quiet == 0 {
         format!("RUNS ({}{more} active)", page.live)
     } else {
         format!("RUNS ({}{more} active, {} quiet)", page.live, page.quiet)
+    };
+    if page.more.empty > 0 {
+        title.push_str(&format!(", {} {}", page.more.empty, words::EMPTY_LEFT_OUT));
     }
+    title
 }
 
 /// RUNS: each run and its open subtrees, scrolled so that the selected row stands on the screen.
@@ -856,7 +861,11 @@ fn runs_panel(pen: &mut Pen<'_>, area: Area, page: &Page, view: &View) {
     if lines.is_empty() {
         // Where the page of the runs that ended today was cut, runs that ended today stand behind
         // it, which an API that keeps its contract never answers with no run on the page.
-        let none = if page.more.ended {
+        // Where empty runs were left out, one of them may live or have ended today, and the title
+        // counts them.
+        let none = if page.more.empty > 0 {
+            words::NO_RUN_SHOWN
+        } else if page.more.ended {
             words::NO_RUN_LIVE
         } else {
             words::NO_RUN
@@ -2660,30 +2669,91 @@ mod tests {
 
     /// The cases of the kind `runs` of the table of the words of the web shell (B17's
     /// `ui/tests/shell/words.cases.json`): how many runs the panel shows, whether the page of the
-    /// runs that ended was cut, and what the panel says beside its rows.
-    const RUNS_WORDS: [(usize, bool, &[&str]); 4] = [
-        (0, false, &["No run is live, and none ended today."]),
+    /// runs that ended was cut, how many empty runs were left out, and what the panel says beside
+    /// its rows.
+    const RUNS_WORDS: [(usize, bool, u64, &[&str]); 7] = [
+        (0, false, 0, &["No run is live, and none ended today."]),
         (
             0,
             true,
+            0,
             &[
                 "No run is live.",
                 "More runs ended today than are shown here.",
             ],
         ),
-        (2, false, &[]),
-        (2, true, &["More runs ended today than are shown here."]),
+        (2, false, 0, &[]),
+        (2, true, 0, &["More runs ended today than are shown here."]),
+        (0, false, 3, &["No run to show."]),
+        (
+            0,
+            true,
+            3,
+            &[
+                "No run to show.",
+                "More runs ended today than are shown here.",
+            ],
+        ),
+        (2, false, 3, &[]),
     ];
+
+    /// The title of RUNS says how many empty runs were left out and how they are seen, on the
+    /// narrowest screen too, and nothing where none was.
+    #[test]
+    fn the_title_of_runs_says_how_many_empty_runs_were_left_out() {
+        for (left_out, want) in [(0, false), (281, true)] {
+            let page = page_with(|table| {
+                let live = table
+                    .answers
+                    .get_mut("/v1/runs?ended=false")
+                    .expect("the live runs");
+                live["left_out"] = serde_json::json!(left_out);
+            });
+            let screen = drawn(&page, None, 80, 24);
+            let said = format!("{left_out} {}", words::EMPTY_LEFT_OUT);
+            assert_eq!(screen.contains(&said), want, "{screen}");
+        }
+        // Beside a quiet run the title counts both.
+        let page = page_with(|table| {
+            let live = table
+                .answers
+                .get_mut("/v1/runs?ended=false")
+                .expect("the live runs");
+            live["left_out"] = serde_json::json!(281);
+            live["items"][0]["needs_you"] = serde_json::json!(0);
+            live["items"][0]["quiet_since"] = serde_json::json!("2030-01-04T13:30:00.000Z");
+            live["items"][0]["closes_at"] = serde_json::json!("2030-01-04T14:30:00.000Z");
+        });
+        let screen = drawn(&page, None, 80, 24);
+        let title = format!("RUNS (1 active, 1 quiet), 281 {}", words::EMPTY_LEFT_OUT);
+        assert!(screen.contains(&title), "{screen}");
+        // With nothing but empty runs, the panel says neither that none is live nor that none ended.
+        let page = page_with(|table| {
+            for (list, left_out) in [("/v1/runs?ended=false", 1), ("/v1/runs?ended=true", 2)] {
+                let list = table.answers.get_mut(list).expect("a list of the runs");
+                list["items"] = serde_json::json!([]);
+                list["left_out"] = serde_json::json!(left_out);
+            }
+        });
+        let screen = drawn(&page, None, 80, 24);
+        assert!(screen.contains(words::NO_RUN_SHOWN), "{screen}");
+        assert!(!screen.contains(words::NO_RUN_LIVE), "{screen}");
+        assert!(
+            screen.contains(&format!("3 {}", words::EMPTY_LEFT_OUT)),
+            "{screen}"
+        );
+    }
 
     #[test]
     fn the_words_of_the_panel_of_runs_are_those_of_the_web_shell() {
-        for (shown, cut, want) in RUNS_WORDS {
+        for (shown, cut, left_out, want) in RUNS_WORDS {
             let page = page_with(|table| {
                 let ended = table
                     .answers
                     .get_mut("/v1/runs?ended=true")
                     .expect("the runs that ended");
                 ended["items"] = serde_json::json!([]);
+                ended["left_out"] = serde_json::json!(left_out);
                 if cut {
                     ended["next"] = serde_json::json!("p2");
                 }
@@ -2696,6 +2766,7 @@ mod tests {
             });
             assert_eq!(page.runs.len(), shown);
             assert_eq!(page.more.ended, cut);
+            assert_eq!(page.more.empty, left_out);
             for width in [80u16, 120, 200] {
                 let screen = drawn(&page, None, width, 40);
                 let said: Vec<&str> = panel(&screen, "+- RUNS")
@@ -2706,7 +2777,7 @@ mod tests {
                     .collect();
                 assert_eq!(
                     said, want,
-                    "{width} columns, {shown} runs shown, the list of ended runs cut: {cut}:\n{screen}"
+                    "{width} columns, {shown} runs shown, the list of ended runs cut: {cut}, {left_out} left out:\n{screen}"
                 );
             }
         }

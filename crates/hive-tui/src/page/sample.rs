@@ -441,7 +441,7 @@ pub fn answers() -> BTreeMap<String, Value> {
     put(
         "/v1/installation".to_owned(),
         json!({
-            "api": {"major": 1, "revision": 0}, "build": "0.0.0", "node": id(901),
+            "api": {"major": 1, "revision": hive_api::contract::REVISION}, "build": "0.0.0", "node": id(901),
             "person": id(900), "zone": "UTC", "serves": [], "reserved": [],
         }),
     );

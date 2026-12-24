@@ -67,6 +67,13 @@ pub const NO_RUN_LIVE: &str = "No run is live.";
 /// than it holds, older by their trigger than every run on it.
 pub const MORE_ENDED: &str = "More runs ended today than are shown here.";
 
+/// What RUNS says in the place of its rows where it shows no run and empty ones were left out.
+pub const NO_RUN_SHOWN: &str = "No run to show.";
+
+/// What the title of RUNS says after how many empty runs were left out, in which nothing was asked:
+/// the command that lists them.
+pub const EMPTY_LEFT_OUT: &str = "empty left out: hive runs --empty";
+
 /// What a panel says where a list of the API has more than the page that was read.
 pub const MORE_NOT_READ: &str = "more not read";
 
