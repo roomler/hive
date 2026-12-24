@@ -44,7 +44,9 @@
 //! - the file of that checkout does not read;
 //! - no file that reads declares the project, and some project file does not read, which may be its;
 //! - the tree does not hold the project, since a project above it is declared by no file that
-//!   reads, or since the files disagree about one of them.
+//!   reads, or since the files disagree about one of them;
+//! - the tree holds it by the file that goes before the others, and one of these disagrees with it or
+//!   with a project above it.
 //!
 //! A project that the person keeps in the home is known by its folder alone, and the folders are
 //! found by a walk. So a folder at or below `projects` of the home that could not be listed, or that
@@ -234,12 +236,13 @@ impl Projects<'_> {
         }
         let line = self.above(project);
         let tree = tree(self.snapshot);
-        if tree.projects.iter().any(|one| one.id == project) {
+        if tree.agreed().any(|one| one.id == project) {
             return Ok(line);
         }
-        // The files that may leave the project out of the tree are those of the projects of the line,
-        // and each other one at a path of theirs. The files that never read are told as well, one of
-        // which may be the parent that no file declares.
+        // The files that may leave the project out of the tree, or disagree with it, are those of the
+        // projects of the line, and those of each other project of which one stands at a path of theirs:
+        // where two files of that one disagree, the problem may be at the one that stands elsewhere. The
+        // files that never read are told as well, one of which may be the parent that no file declares.
         let paths: Vec<&ProjectPath> = line
             .iter()
             .flat_map(|of| self.of(of.project))
@@ -248,7 +251,10 @@ impl Projects<'_> {
         let of_line: Vec<&str> = self
             .loaded
             .iter()
-            .filter(|one| paths.contains(&&one.definition.path))
+            .filter(|one| {
+                let mut of = self.of(one.definition.id);
+                of.any(|file| paths.contains(&&file.definition.path))
+            })
             .filter_map(|one| self.snapshot.shown(&one.origin, &one.path))
             .collect();
         let of_tree = tree.problems.into_iter();
@@ -1199,6 +1205,47 @@ mod tests {
         let lost = "name = \"lost\"\nparent = \"nobody\"\n";
         let two = snapshot(&[("below", 2, BELOW), ("lost", 4, lost)]);
         assert_eq!(unknown(&two, 2, None), ["below"]);
+    }
+
+    /// The tree holds each of these projects, by the file that goes before the one that disagrees.
+    #[test]
+    fn a_project_of_the_tree_with_which_a_file_disagrees_is_told_with_that_file() {
+        let memory = Memory::new();
+        for (folder, digit, name) in [("top", 1, "top"), ("top/one", 2, "one")] {
+            let path = Path::new("home/projects").join(folder).join("project.toml");
+            let text = format!(
+                "id = \"{}\"\n[limits]\naccounts = [\"tag:{name}\"]\n",
+                id(digit)
+            );
+            memory.write(&path, text.as_bytes());
+        }
+        let clone = format!("id = \"{}\"\nname = \"one\"\n", id(2));
+        memory.write(Path::new("work/clone/.hive/project.toml"), clone.as_bytes());
+        let roots = [Root::Home(PathBuf::from("home")), repository("clone")];
+        for (roots, is_known) in [(&roots[..1], true), (&roots, false)] {
+            let snapshot = load(&every(), roots, &memory);
+            let projects = tree(&snapshot).projects;
+            assert!(projects.iter().any(|one| one.id == id(2)), "{projects:?}");
+            assert_eq!(limited(&snapshot, id(2), None).is_ok(), is_known);
+            assert!(limited(&snapshot, id(1), None).is_ok());
+            if !is_known {
+                assert_eq!(known(&snapshot, 2, None), ["2 one", "1 top"]);
+                assert_eq!(unknown(&snapshot, 2, None), ["clone"]);
+            }
+        }
+        // Two clones of another project disagree about its name, and one of them takes the name of the
+        // project above the work. The problem is at the other one, which gives no path of the line.
+        let taken = snapshot(&[
+            ("a", 5, "name = \"top\"\n"),
+            ("b", 5, "name = \"other\"\n"),
+            ("below", 2, BELOW),
+            ("top", 1, TOP),
+        ]);
+        let projects = tree(&taken).projects;
+        assert!(projects.iter().any(|one| one.id == id(2)), "{projects:?}");
+        for project in [1, 2] {
+            assert_eq!(unknown(&taken, project, None), ["b"], "{project}");
+        }
     }
 
     #[test]
