@@ -19,12 +19,18 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use hive_adapter::{
+    Adapter, Control, Cx, Declaration, Input as Said, ObserveError, Observed, Tested,
+};
 use hive_api::contract::door::Token;
 use hive_api::contract::live::{ALIVE_AFTER_MS, EventItem, EventPage};
 use hive_core::clock::SimulatedClock;
+use hive_core::event::permission::Requested;
 use hive_core::event::session::Launched;
-use hive_core::event::{Data, Event, EventFields, EventId, Source};
+use hive_core::event::{Data, Event, EventFields, EventId, EventKey, KindName, Source};
+use hive_core::id::ExternalId;
 use hive_core::time::{self, Timestamp};
+use hive_rules::contract::{Answer, Point};
 use hive_testkit::runner::home::Home;
 use hive_tui::cockpit::inputs::{self, Inputs, Post};
 use hive_tui::cockpit::{Cockpit, Effect, Input, SETTLE_MS};
@@ -66,6 +72,51 @@ trait Keeps: OwnReader<Reader: Send + Sync> + Send + 'static {}
 
 impl<K: OwnReader<Reader: Send + Sync> + Send + 'static> Keeps for K {}
 
+/// The call that the session of the tests asks the person for.
+const CALL: &str = "toolu_01";
+
+/// The adapter of the tests of the daemon, for a session that Hive launched. Such a session asks for a
+/// permission on its stream, by the id of the call, and the answer goes back there. So the request that
+/// a hook gives here is written as one of the stream.
+struct OnItsStream(Closer);
+
+impl Adapter for OnItsStream {
+    fn declaration(&self) -> &Declaration {
+        self.0.declaration()
+    }
+
+    fn observe(&self, input: Said<'_>, cx: &Cx<'_>) -> Result<Observed, ObserveError> {
+        let mut observed = self.0.observe(input, cx)?;
+        for event in &mut observed.events {
+            let mut fields = event.clone().into_fields();
+            let Data::PermissionRequested(requested) = &mut fields.data else {
+                continue;
+            };
+            let call = ExternalId::from_reported(CALL).expect("an id");
+            requested.harness_id = Some(call.clone());
+            fields.id = EventId::derived(&EventKey {
+                session: fields.session.expect("a request has a session"),
+                kind: KindName::of::<Requested>(),
+                harness_id: call,
+            });
+            fields.source = Source::LaunchStream;
+            for asked in &mut observed.asked {
+                asked.request = fields.id;
+            }
+            *event = Event::new(fields).expect("an event");
+        }
+        Ok(observed)
+    }
+
+    fn reply(&self, point: Point, answer: &Answer, tested: Option<&Tested>) -> Vec<u8> {
+        self.0.reply(point, answer, tested)
+    }
+
+    fn control(&self) -> Option<&dyn Control> {
+        self.0.control()
+    }
+}
+
 /// The hub of the daemon, with the setting steer on, and the bearers of a client.
 struct Daemon<K: Keeps> {
     hub: Arc<Mutex<Hub<K>>>,
@@ -82,7 +133,7 @@ fn daemon(home: &Path) -> Daemon<impl Keeps> {
     let sanitizer = HomeSanitizer::of(home, Arc::new(SimulatedClock::new(at(0))));
     sanitizer.ready();
     let hubbed = hub_with(7, |mut parts, token: Token| {
-        parts.adapters = vec![Arc::new(Closer::new())];
+        parts.adapters = vec![Arc::new(OnItsStream(Closer::new()))];
         parts.door.steer = true;
         Hub::with(
             parts,
@@ -147,13 +198,13 @@ impl<K: Keeps> Daemon<K> {
         )
     }
 
-    /// The hooks of a session that Hive launched, which asks the person for the permission of a call. An
-    /// answer reaches such a session, so every surface offers one.
+    /// The hooks of a session that Hive launched, which asks the person for the permission of a call on
+    /// its stream ([`OnItsStream`]). An answer reaches such a session, so every surface offers one.
     fn asks(&self) {
         self.hook(1, "s1", "SessionStart", r#","source":"startup""#);
         self.launched();
-        let call = r#","tool_name":"Bash","tool_use_id":"toolu_01","tool_input":{}"#;
-        self.hook(2, "s1", "PreToolUse", call);
+        let call = format!(r#","tool_name":"Bash","tool_use_id":"{CALL}","tool_input":{{}}"#);
+        self.hook(2, "s1", "PreToolUse", &call);
         let request = r#","tool_name":"Bash","tool_input":{}"#;
         self.hook(3, "s1", "PermissionRequest", request);
     }
