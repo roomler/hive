@@ -144,6 +144,9 @@ pub trait Projects {
 /// - Its deadline is at or before the time of the take: it expires at its deadline.
 /// - The project of its run is not known ([`Projects::of`]).
 ///
+/// It is asked of rules that hold wherever their files say. Those that the person confirmed answer in
+/// the places that they confirmed alone, which [`super::confirm::in_force::InForce::take_of`] asks.
+///
 /// A permission is never taken here, as `decide` answers none whose call it is not given: a rule's
 /// yes answers it when it is raised, from the words of its call, which the inbox does not hold.
 pub fn take_of(
@@ -153,19 +156,30 @@ pub fn take_of(
     projects: &dyn Projects,
     now: Timestamp,
 ) -> Option<(Timestamp, Take)> {
-    if entry.state() != State::Open || falls(inbox, entry, now).is_some() {
-        return None;
-    }
     let of = match entry.run {
         Some(run) => projects.of(run)?,
         None => Vec::new(),
     };
+    take_by(inbox, entry, &of, rules, now)
+}
+
+/// The same in the projects `projects` of the run of the item, nearest first.
+pub(super) fn take_by(
+    inbox: &Inbox,
+    entry: &Entry,
+    projects: &[ProjectId],
+    rules: &[StandingRule],
+    now: Timestamp,
+) -> Option<(Timestamp, Take)> {
+    if entry.state() != State::Open || falls(inbox, entry, now).is_some() {
+        return None;
+    }
     let case = Case {
         kind: &entry.raised.kind,
         raised_at: entry.raised_at,
         recommended: entry.raised.recommended,
         call: None,
-        projects: &of,
+        projects,
         reached: way(inbox, entry).reaches(),
         // The end of a deferral moves the take below, so the timer is set while it stands aside.
         aside: false,

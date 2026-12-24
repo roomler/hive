@@ -24,6 +24,7 @@ toml.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+hive-api = { path = "../hive-api" }
 hive-core = { path = "../hive-core", features = ["testing"] }
 hive-store = { path = "../hive-store", features = ["suite"] }
 hive-testkit = { path = "../hive-testkit" }

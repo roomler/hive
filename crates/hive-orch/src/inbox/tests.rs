@@ -19,7 +19,9 @@ use super::source::{Id, Idle, Question, Waits, done, permissions};
 
 mod again;
 mod answer;
+mod confirmed;
 mod fold;
+mod in_force;
 mod rank;
 mod takes;
 mod waiting;

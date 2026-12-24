@@ -1630,6 +1630,40 @@ fn an_item_put_aside_is_not_taken_and_one_no_way_reaches_is_the_persons() {
     );
 }
 
+/// A person confirms a rule for the projects that they see, and a project that is put under one of
+/// them later is none of these.
+#[test]
+fn a_rule_for_projects_alone_holds_in_none_that_stands_under_them() {
+    let project = |last: char| -> ProjectId {
+        let id = format!("0193a5b2-7c00-7abc-8def-0123456789a{last}");
+        id.parse().unwrap_or_else(|_| panic!("an id"))
+    };
+    let (clients, below, beside) = (project('1'), project('2'), project('3'));
+    let rules = [StandingRule {
+        scope: Scope::Only(vec![beside, clients]),
+        ..rule("tests", recommended(&["question"], 0))
+    }];
+    let kind = question();
+    let answered = |projects: &[ProjectId]| {
+        let case = Case {
+            kind: &kind,
+            raised_at: at(0),
+            recommended: Some(1),
+            call: None,
+            projects,
+            reached: true,
+            aside: false,
+        };
+        decide(&case, &rules, at(0)) != Decision::Person(Guard::NoRule)
+    };
+    assert!(answered(&[clients]) && answered(&[beside, below]));
+    assert!(
+        !answered(&[below, clients]),
+        "a rule that was confirmed for a project answers in one under it, which the person did not see. Hold `Scope::Only` against the project of the run alone"
+    );
+    assert!(!answered(&[]), "an item of no project is in none of them");
+}
+
 #[test]
 fn an_answer_by_a_rule_records_the_rule_and_its_project() {
     let shop: ProjectId = "0193a5b2-7c00-7abc-8def-0123456789ab"

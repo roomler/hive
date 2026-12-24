@@ -103,7 +103,9 @@
 //! the programs, so a session that copies a shell under another name, or writes a script and runs
 //! it, runs what it likes under `*`.
 
-pub use hive_registry::kinds::inbox::{Consequence, Form, Pattern, Scope, StandingRule};
+pub use hive_registry::kinds::inbox::{
+    Consequence, Form, Pattern, ProjectAt, Reach, Scope, Spelled, SpelledAt, StandingRule,
+};
 
 use hive_core::event::tool::ToolClass;
 use hive_core::id::ProjectId;
@@ -170,6 +172,9 @@ pub enum Guard {
     Aside,
     /// It has no recommendation to take.
     NoRecommendation,
+    /// A rule would answer it, and the session asks in another place than the person confirmed
+    /// ([`super::confirm::place`]).
+    Place,
 }
 
 /// What the rules say of one item.
@@ -228,10 +233,11 @@ pub fn decide(case: &Case<'_>, rules: &[StandingRule], now: Timestamp) -> Decisi
 }
 
 /// Whether a rule holds for an item of these projects.
-fn holds(rule: &StandingRule, projects: &[ProjectId]) -> bool {
+pub(super) fn holds(rule: &StandingRule, projects: &[ProjectId]) -> bool {
     match &rule.scope {
         Scope::Everywhere => true,
         Scope::Projects(named) => named.iter().any(|project| projects.contains(project)),
+        Scope::Only(named) => projects.first().is_some_and(|own| named.contains(own)),
     }
 }
 

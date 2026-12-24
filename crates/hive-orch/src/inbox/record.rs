@@ -16,6 +16,9 @@
 //! call never answers it: not the `allow` that an adapter writes for a call that ran without
 //! asking, and not the decision of a call made beside it. A doubt leaves the person asked.
 //!
+//! The confirmations of the standing rules sit at the installation and in no group, so the fold leaves
+//! them ([`Confirmations`]).
+//!
 //! What waits is indexed, so that the hook pairs a request and the tick looks for what falls due
 //! over what stands, never over every item ever raised: the items that wait, by their numbers, and
 //! the requests that no item is about and whose turn and session have not ended. Each index is a
@@ -44,9 +47,11 @@
 //! An event that comes again with another text, as the call of a tool that a hook and then the
 //! stream of a launch give, takes the place of the earlier one, which the inbox finds by its id
 //! where it kept it: the calls of a turn, the decisions of a session, the reports on its requests,
-//! its turns and its ends. What waits is read from those as before. An event of an item, which Hive
-//! writes, a report that turns from a request to a decision or back, and one that this build no
-//! longer reads, have the group of the event taken from the log again
+//! its turns and its ends. What waits is read from those as before. So does a confirmation of the standing
+//! rules or a lapse, by its id alone where all its texts are of one kind, since each leans on no other event
+//! ([`Confirmations::take_again`]). An event of an item, which Hive writes, a report that turns from a
+//! request to a decision or back, and any other one that this build no longer reads, have the group of the
+//! event taken from the log again
 //! ([`Parted::step_back`]): the inbox forgets every event of the group, those of items that wait
 //! too, and keeps what the events of other groups say of the same items, and what it keeps apart of
 //! a session that folded from the group as a part, whose events do not come again. Three cases are
@@ -62,13 +67,14 @@ use hive_core::body::BodyRef;
 use hive_core::event::permission::{PermissionVerdict, ReportOn};
 use hive_core::event::tool::ToolClass;
 use hive_core::event::{Data, Event, EventId, ReadEvent};
-use hive_core::id::{AgentId, ExternalId, RunId, SessionId, TurnId};
+use hive_core::id::{AgentId, ExternalId, NodeId, RunId, SessionId, TurnId};
 use hive_core::needs::{Answer, NeedsYouId, NeedsYouKind, RaisedItem};
 use hive_core::time::Timestamp;
 use hive_store::contract::{Projection, Reads, Stored};
 use hive_store::log::fold::{Before, Group, Key as GroupKey, Parted};
 use uuid::Uuid;
 
+use super::confirm::given::{Confirmation, Confirmations, Counts};
 use super::item::{Deferral, Entry, Given, Number, Outcome};
 
 /// The kinds the inbox reads.
@@ -78,6 +84,8 @@ pub const READS: &[&str] = &[
     "needs_you.expired",
     "needs_you.withdrawn",
     "needs_you.deferred",
+    "needs_you.rules_confirmed",
+    "needs_you.rules_lapsed",
     "permission.requested",
     "permission.reported",
     "permission.decided",
@@ -269,6 +277,7 @@ pub struct Inbox {
     turns_ended: BTreeMap<TurnId, BTreeSet<Key>>,
     sessions_ended: BTreeMap<SessionId, BTreeSet<Key>>,
     launched: BTreeSet<SessionId>,
+    confirmations: Confirmations,
     /// Whether a raise may have come again that it does not hold, until the rebuild that follows.
     unplaced: bool,
 }
@@ -278,7 +287,7 @@ impl Inbox {
     pub const NAME: &'static str = "inbox";
 
     /// The version of what it computes.
-    pub const VERSION: u32 = 2;
+    pub const VERSION: u32 = 4;
 
     /// An empty inbox.
     pub fn new() -> Self {
@@ -288,6 +297,17 @@ impl Inbox {
     /// The item of an id, once an event raised it.
     pub fn entry(&self, item: NeedsYouId) -> Option<Entry> {
         self.items.get(&item)?.entry()
+    }
+
+    /// The last confirmation of the standing rules of `node` by the person, with what lapsed from
+    /// it.
+    pub fn confirmed(&self, node: NodeId) -> Option<Confirmation> {
+        self.confirmations.last(node)
+    }
+
+    /// From when on a new confirmation of the standing rules of `node` is the last one and counts.
+    pub fn confirmation_counts(&self, node: NodeId) -> Counts {
+        self.confirmations.counts(node)
     }
 
     /// The number of an item.
@@ -475,6 +495,9 @@ impl Inbox {
                 let parts = self.parts(deferred.item);
                 parts.deferrals.insert(key, deferred.until);
                 parts.closed_at.insert(key, (event.run, event.session));
+            }
+            Data::NeedsYouRulesConfirmed(_) | Data::NeedsYouRulesLapsed(_) => {
+                self.confirmations.take(event);
             }
             Data::PermissionRequested(requested) => {
                 if let (Some(session), Some(turn)) = (event.session, event.turn) {
@@ -889,6 +912,7 @@ impl Inbox {
             of_run: _,
             kept_runs: _,
             // Of no group.
+            confirmations: _,
             unplaced: _,
         } = self;
         for request in &of_requests {
@@ -989,13 +1013,18 @@ impl Parted for Inbox {
     }
 
     /// In place, an event of a call, a request, a decision, a turn or the life of a session, of one
-    /// kind, one session and one turn in every text of its id, where this build reads the new one.
+    /// kind, one session and one turn in every text of its id, where this build reads the new one, and
+    /// a confirmation of the standing rules or a lapse, of one kind in every text.
     fn takes_again(&mut self, event: &Stored, before: &Before) -> bool {
         let id = event.event.id();
         let may_be_raise = !before.same_kind()
             || (event.stated.kind.as_ref()).is_some_and(|kind| kind.as_str() == RAISED);
         if may_be_raise && !self.holds_raise(id) {
             self.unplaced = true;
+        }
+        if before.same_kind() && (event.stated.kind.as_ref()).is_some_and(Confirmations::are_of) {
+            self.confirmations.take_again(&event.event);
+            return true;
         }
         let ReadEvent::Read(event) = &event.event else {
             return false;
@@ -1074,6 +1103,8 @@ impl Parted for Inbox {
             turns_ended: _,
             sessions_ended: _,
             launched: _,
+            // Of no group: each that comes again is taken in place.
+            confirmations: _,
             // Asked above: a rebuild clears it.
             unplaced: _,
         } = self;
@@ -1125,8 +1156,9 @@ impl Projection for Inbox {
     }
 
     fn apply(&mut self, event: &Stored) {
-        if let ReadEvent::Read(event) = &event.event {
-            self.take(event);
+        match &event.event {
+            ReadEvent::Read(event) => self.take(event),
+            ReadEvent::Unread(unread) => self.confirmations.take_unread(unread),
         }
     }
 

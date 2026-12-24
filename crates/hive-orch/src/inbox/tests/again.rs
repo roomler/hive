@@ -21,9 +21,14 @@ use hive_store::projections::tree::Tree;
 use proptest::prelude::*;
 use uuid::Uuid;
 
+use super::confirmed::{confirmed, elsewhere, lapsed, own, taken_out};
 use super::fold::{answered_at, ended, started};
 use super::*;
+use crate::inbox::confirm::given;
 use crate::inbox::record::READS;
+
+/// The kinds of a confirmation of the standing rules and of a lapse, which stand at the installation.
+const OF_RULES: [&str; 2] = ["needs_you.rules_confirmed", "needs_you.rules_lapsed"];
 
 /// Where an event that comes again is taken.
 const AGAIN: &str = "takes_again and step_back in crates/hive-orch/src/inbox/record.rs";
@@ -202,7 +207,8 @@ fn followers(named: bool) -> Followers {
 
 /// The log of the tests: the life of two runs, with the log of the order of arrival over their
 /// sessions, an item that both sessions raise, answered in one of them, in the other and at the
-/// installation, and an item of the installation about a request of the first session.
+/// installation, and an item of the installation about a request of the first session. At the end the person
+/// confirms the standing rules twice on this node, with a lapse from the first time, and once on another one.
 fn events() -> Vec<Value> {
     let mut texts = started(0, 1);
     texts.extend(started(0, 2));
@@ -217,6 +223,12 @@ fn events() -> Vec<Value> {
     let about = json!({"kind": "permission", "request": request});
     texts.push(raised(10, 8, At::Installation, about, None));
     texts.extend(ended(11, 2));
+    texts.extend([
+        confirmed(12, 60),
+        lapsed(13, 61, event_id(12, 60), &["tests"], taken_out()),
+        confirmed(14, 62),
+        elsewhere(&confirmed(15, 63)),
+    ]);
     texts
         .iter()
         .map(|text| serde_json::from_str(text).expect("JSON"))
@@ -338,7 +350,8 @@ fn what_closed_an_item_at_a_run_alone_is_taken_back_with_the_run() {
 
 /// Each event of the log comes again earlier, from another source, with the data of another event
 /// of its kind, at the place of another event and at each run alone, one after the other, and leaves
-/// what a rebuild gives each time. What a session does many times a day is taken in place.
+/// what a rebuild gives each time. What a session does many times a day is taken in place, and so are the
+/// confirmations of the rules and their lapses.
 #[test]
 fn each_event_that_comes_again_leaves_what_a_rebuild_gives() {
     for named in [true, false] {
@@ -364,6 +377,8 @@ fn each_event_comes_again(named: bool) {
         "permission.reported",
         "session.ended",
         "session.launched",
+        OF_RULES[0],
+        OF_RULES[1],
     ];
     let [first, second] = runs(&events);
     let mut taken = BTreeSet::new();
@@ -754,6 +769,8 @@ fn the_reads_of_an_event_that_comes_again_do_not_grow_with_the_log() {
         answered_at(2, 1, At::Session(1)),
         decided(2, 1, (1, 1), Some("call-1"), "allow"),
         turn_ended(4, (1, 1)),
+        confirmed(5, 60),
+        lapsed(6, 61, event_id(5, 60), &["tests"], taken_out()),
     ]);
     log.extend(ended(8, 1));
     let events: Vec<Value> = (log.iter())
@@ -787,14 +804,155 @@ fn the_reads_of_an_event_that_comes_again_do_not_grow_with_the_log() {
             let (short, long) = (gave(text, 0), gave(text, 500));
             assert_eq!((short, long.passes), (long, 0), "{text}: look at {AGAIN}");
             let kind = event["kind"].as_str().expect("a kind");
-            if form == 0 && !by_the_group.contains(&kind) {
+            if OF_RULES.contains(&kind) || form == 0 && !by_the_group.contains(&kind) {
                 assert_eq!((long.pages, long.events), (1, 1), "{text}: look at {AGAIN}");
             }
         }
     }
 }
 
+/// A confirmation of the standing rules that comes again counts as its last text says it: at another time, on
+/// another node, or not at all where this build does not read it, as one of a later version or one at a run,
+/// which then holds back every confirmation before it. So does a lapse. What the person confirmed after it
+/// stands as before.
+#[test]
+fn a_confirmation_that_comes_again_counts_as_its_last_text_says() {
+    let (first, second) = (event_id(12, 60), event_id(14, 62));
+    let log = [
+        confirmed(12, 60),
+        lapsed(13, 61, first, &["tests"], taken_out()),
+        confirmed(14, 62),
+        lapsed(15, 63, second, &["later"], taken_out()),
+    ];
+    let with = |of: usize, minute: i64, part: &str, value: Value| {
+        let mut text: Value = serde_json::from_str(&log[of]).expect("JSON");
+        text["at"] = json!(at(minute));
+        text[part] = value;
+        text
+    };
+    let moved = |minute: i64| with(2, minute, "at", json!(at(minute)));
+    let other = NodeId::new(at(0), random(1, 2));
+    let another = json!({"confirmation": second, "project": null, "rules": ["tests"],
+        "because": taken_out()});
+    // Each with the confirmation that then stands on this node, the rule that lapsed from it, and the time
+    // after which a new one counts there.
+    let (of_first, of_second) = (Some((first, "tests")), Some((second, "later")));
+    let cases = [
+        ("before the first", moved(11), of_first, 12),
+        ("earlier, and still the last", moved(13), of_second, 13),
+        (
+            "on another node",
+            with(2, 13, "node", json!(other)),
+            of_first,
+            12,
+        ),
+        (
+            "in a later version",
+            with(2, 13, "version", json!(2)),
+            None,
+            13,
+        ),
+        (
+            "the first one in a later version",
+            with(0, 11, "version", json!(2)),
+            of_second,
+            14,
+        ),
+        ("at a run", with(2, 13, "run", json!(run(1))), None, 13),
+        (
+            "a lapse of another rule",
+            with(3, 14, "data", another),
+            Some((second, "tests")),
+            14,
+        ),
+    ];
+    for (what, text, stands, counts) in cases {
+        let mut store = store();
+        store.append(log.to_vec()).expect("the log is appended");
+        let mut kept = followers(true);
+        kept.catch_up(&store.reader())
+            .expect("the store in memory reads");
+        store
+            .append(vec![text.to_string()])
+            .expect("the text is appended");
+        let reader = store.reader();
+        let counted = Counted {
+            reader: &reader,
+            gave: Cell::default(),
+        };
+        kept.catch_up(&counted).expect("the store in memory reads");
+        assert_eq!(counted.gave.get().events, 1, "{what}: look at {AGAIN}");
+        as_rebuilt(&kept, &[], &store, what);
+        let inbox = kept.get::<Inbox>().expect("the inbox is followed");
+        let last = inbox.confirmed(own()).map(|last| {
+            let lapsed: Vec<String> = (last.lapsed.keys()).map(ToString::to_string).collect();
+            (last.event, lapsed.join(" "))
+        });
+        let stands = stands.map(|(event, rule)| (event, rule.to_owned()));
+        assert_eq!(last, stands, "{what}");
+        let after = given::Counts::After(at(counts));
+        assert_eq!(inbox.confirmation_counts(own()), after, "{what}");
+    }
+}
+
 proptest! {
+    /// Drawn texts of a few confirmations and lapses, over two nodes and beside a session whose events come
+    /// again as well: each with what another one of them says, at another time, on another node, in a later
+    /// version, from another source, at a run or of another kind. After each batch what is kept up is what a
+    /// rebuild gives.
+    #[test]
+    fn drawn_texts_of_the_confirmations_leave_what_a_rebuild_gives(
+        drawn in proptest::collection::vec(
+            (0..7_usize, 0..7_usize, 0..90_i64, any::<bool>(), 0..12_u8),
+            1..60,
+        ),
+        size in 1..5_usize,
+        named in any::<bool>(),
+    ) {
+        let texts = [
+            confirmed(12, 60),
+            confirmed(12, 62),
+            confirmed(12, 64),
+            lapsed(13, 61, event_id(12, 60), &["tests"], taken_out()),
+            lapsed(13, 63, event_id(12, 62), &["tests", "later"], taken_out()),
+            raised(7, 7, At::Session(1), json!({"kind": "done"}), None),
+            called(3, 9, (1, 1), Some("call-9"), "Bash"),
+        ];
+        let of = |at: usize| serde_json::from_str::<Value>(&texts[at]).expect("JSON");
+        let mut store = store();
+        let mut kept = followers(named);
+        store.append(started(0, 1)).expect("the log is appended");
+        let texts: Vec<String> = (drawn.iter().enumerate())
+            .map(|(step, (id, says, second, there, form))| {
+                let mut text = of(*id);
+                let other = of(*says);
+                let of_rules = |text: &Value| OF_RULES.contains(&text["kind"].as_str().expect("a kind"));
+                if other["kind"] == text["kind"] || *form == 0 {
+                    let parts = ["kind", "data", "actor", "run", "agent", "session", "turn"];
+                    for part in parts {
+                        text[part] = other[part].clone();
+                    }
+                }
+                if *there && of_rules(&text) {
+                    text["node"] = json!(NodeId::new(at(0), random(1, 2)));
+                }
+                match form {
+                    1 => text["version"] = json!(2),
+                    2 => text = alone(&text, &json!(run(1))),
+                    _ => {}
+                }
+                let step = i64::try_from(step).expect("few texts");
+                let source = if *form == 3 { "hook" } else { "hive" };
+                at_time(&text, (second - 3 * step) * 1_000, source).to_string()
+            })
+            .collect();
+        for (batch, texts) in texts.chunks(size).enumerate() {
+            store.append(texts.to_vec()).expect("the texts are appended");
+            kept.catch_up(&store.reader()).expect("the store in memory reads");
+            as_rebuilt(&kept, &[], &store, &format!("after the batch {batch}"));
+        }
+    }
+
     /// Drawn texts of the events of the log, most of them of a few ids, come in drawn batches, and
     /// after each batch what is kept up is what a rebuild gives.
     #[test]
