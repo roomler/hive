@@ -163,8 +163,8 @@ use hive_adapter::{
     Launch, Observed, Reach, Sink, Standing, Steer, Tested, Tree,
 };
 use hive_claude::launch::control::{
-    AsksAQuestion, Came, ClaudeControl, Definitions, Judged, Logins, Observing, Seams, Unheard,
-    account, id_of,
+    AsksAQuestion, Came, ClaudeControl, Definitions, Judged, Logins, Observing, Seams,
+    ShownAnother, Unheard, account, id_of,
 };
 use hive_claude::launch::rules::Hook;
 use hive_claude::launch::spawn::{Held, Spawn, Untold, WrittenBefore};
@@ -595,8 +595,11 @@ pub enum Outcome {
     Gone,
     /// The call asks the person a question, and a yes gives it no answer. It waits on.
     AsksAQuestion,
+    /// The call that waits has another input than the person was shown, and a yes lets no other call
+    /// run than the one that was shown. The session was given nothing and the call waits on. The same
+    /// yes handed again is refused again: the person refuses the call, or answers in the session.
+    ShownAnother,
     /// The session was not given it, and the call may wait still: the log does not hold its event,
-    /// the call that waits has another input than the person was shown,
     /// the session was stopped first, its keeper took no ask, or the part stopped.
     NotReached,
     /// The session may have it and may not: it went out to the keeper, and nothing told what came of
@@ -643,10 +646,15 @@ impl Answer {
     }
 
     /// Tells what became of the answer, where nothing was told of it yet, and whether it was told
-    /// now. One that may have reached the session is never told as gone or as not reached.
+    /// now. One that may have reached the session is never told as gone, as refused for what was shown or
+    /// as not reached.
     fn tell(&self, answered: Outcome) -> bool {
         let answered = match answered {
-            Outcome::Gone | Outcome::NotReached if self.may_have_reached() => Outcome::Unknown,
+            Outcome::Gone | Outcome::ShownAnother | Outcome::NotReached
+                if self.may_have_reached() =>
+            {
+                Outcome::Unknown
+            }
             answered => answered,
         };
         let told = self
@@ -693,7 +701,7 @@ impl Answers {
     /// call `call`, the harness's id that `permission.requested` names. `record` is the event that
     /// records the answer. A yes names the input that the person was shown, and is given only where
     /// the call that waits has that input, byte for byte: where it has another, the session is given
-    /// nothing, the call waits on, and the answer is told as [`Outcome::NotReached`].
+    /// nothing, the call waits on, and the answer is told as [`Outcome::ShownAnother`].
     ///
     /// The job of the store's writer that writes that event may call this once it wrote it, before
     /// its commit, as the commands of the part do: the part waits for the writer to pass the job,
@@ -2281,6 +2289,16 @@ impl<'a> Counted<'a> {
     }
 }
 
+/// What the part steers a session with. An answer to a permission is none of it, so that no yes goes out
+/// but by [`Worker::answer`], which sends it to the call that the person was shown and to no other:
+/// [`Control::steer`] would give it to any call that waits under the id.
+enum Steered {
+    /// A prompt, under the id that Hive gave it.
+    Prompt { text: String, prompt: ExternalId },
+    /// An interrupt.
+    Interrupt,
+}
+
 /// What a try of an act came to.
 enum Tried {
     /// It is done.
@@ -2434,7 +2452,7 @@ impl Worker {
                     )),
                     Ok(true) => self.steer(
                         session,
-                        Steer::Prompt {
+                        Steered::Prompt {
                             text: text.clone(),
                             prompt: prompt.clone(),
                         },
@@ -2819,7 +2837,11 @@ impl Worker {
 
     /// Steers the session `session`. A keeper that is there and did not answer is asked again. The
     /// keeper that says that it wrote the id of the prompt before got it at an earlier try.
-    fn steer(&self, session: SessionId, steer: Steer, what: &str) -> Tried {
+    fn steer(&self, session: SessionId, steer: Steered, what: &str) -> Tried {
+        let steer = match steer {
+            Steered::Prompt { text, prompt } => Steer::Prompt { text, prompt },
+            Steered::Interrupt => Steer::Interrupt,
+        };
         let not_sent = |why: &str| {
             Tried::GivenUp(format!(
                 "launched: the {what} of the session {session} is not sent: {why}"
@@ -2958,6 +2980,9 @@ impl Worker {
             ControlError::Harness(why) if why.is::<AsksAQuestion>() => {
                 return ended(Outcome::AsksAQuestion, &why.to_string());
             }
+            ControlError::Harness(why) if why.is::<ShownAnother>() => {
+                return ended(Outcome::ShownAnother, &why.to_string());
+            }
             error => error,
         };
         let Some(met) = met_by(&error) else {
@@ -3011,7 +3036,7 @@ impl Worker {
 
     /// Interrupts the session `session`, which is asked once.
     fn interrupt(&self, session: SessionId) -> Tried {
-        match self.steer(session, Steer::Interrupt, "interrupt") {
+        match self.steer(session, Steered::Interrupt, "interrupt") {
             Tried::Unanswered(words) => Tried::GivenUp(format!(
                 "{words}; it is not tried again, since a late one would cut a later turn"
             )),
@@ -3515,6 +3540,31 @@ mod tests {
         idle(&mut threads, session, 2);
         assert!(threads.is_empty());
         assert!(ended.load(Ordering::SeqCst), "its end is waited for");
+    }
+
+    /// An answer of which nothing says whether an earlier try reached the session is told as not known,
+    /// whatever refuses a later try. One that surely did not is told as what refused it.
+    #[test]
+    fn an_answer_that_may_have_reached_the_session_is_told_as_not_known() {
+        let at = Timestamp::from_unix_millis(1_790_000_000_000).expect("a time");
+        for refused in [Outcome::Gone, Outcome::ShownAnother, Outcome::NotReached] {
+            for (out, expected) in [(false, refused), (true, Outcome::Unknown)] {
+                let (told, became) = mpsc::channel();
+                let answer = Answer {
+                    session: SessionId::new(at, [1; hive_core::id::RANDOM_BYTES]),
+                    call: ExternalId::from_reported("call-1").expect("an id"),
+                    judged: Judged::No,
+                    told: Mutex::new(Some(Box::new(move |outcome| {
+                        let _ = told.send(outcome);
+                    }))),
+                    out: AtomicBool::new(out),
+                    diagnostics: Diagnostics::new().0,
+                };
+                assert!(answer.tell(refused));
+                drop(answer);
+                assert_eq!(became.iter().collect::<Vec<_>>(), [expected]);
+            }
+        }
     }
 
     /// A part that is given nothing.

@@ -5253,8 +5253,8 @@ fn the_persons_answers_reach_the_launched_session_that_asked_and_no_other() {
             "call-1",
             another
         )),
-        Outcome::NotReached,
-        "a yes to another call than the one that was shown is not told as not reached"
+        Outcome::ShownAnother,
+        "a yes to another call than the one that was shown is not told as that: look at answer in crates/hive/src/daemon/launched/part.rs"
     );
     daemon.within("the daemon's log says why", || {
         daemon
