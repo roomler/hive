@@ -25,6 +25,8 @@
 //! - `router.sessions` by `project` and `run`, as `sessions.list`.
 //!
 //! It holds none for these, and a server that drops one of them on a page asked with `next` passes:
+//! `runs.list`, `agents.list` and `sessions.list` by `empty`, since the seed holds no run that Hive
+//! opened around a session started by hand, so that `true` leaves none and `false` leaves all;
 //! `runs.list` by `name`, since no two runs of the seed share a name; `agents.list` by `project`,
 //! since `media` holds every agent and the agents of `clips` are the last of the list;
 //! `placements.list` by every parameter, since its two placements share the project `media` alone,
@@ -49,7 +51,7 @@ use hive_api::contract::cost::{self, CostBy};
 use hive_api::contract::live::Frame;
 use hive_api::contract::query::{CostQuery, ProjectSet};
 use hive_api::contract::routes::ROUTES;
-use hive_core::id::ProjectId;
+use hive_core::id::{ProjectId, RunId};
 use hive_core::placement::PlacementFields;
 use hive_core::spine::Project;
 use hive_core::time::{Duration, Timestamp};
@@ -131,11 +133,13 @@ pub(super) const NARROWS: &[(&str, &str, Rule)] = &[
     ("runs.list", "ended", Rule::Is),
     ("runs.list", "ended_since", Rule::Since),
     ("runs.list", "name", Rule::Is),
+    ("runs.list", "empty", Rule::Is),
     ("runs.list", "limit", Rule::Walked),
     ("runs.list", "next", Rule::Walked),
     ("agents.list", "project", Rule::Projects),
     ("agents.list", "run", Rule::Is),
     ("agents.list", "name", Rule::Is),
+    ("agents.list", "empty", Rule::Is),
     ("agents.list", "limit", Rule::Walked),
     ("agents.list", "next", Rule::Walked),
     ("sessions.list", "project", Rule::Projects),
@@ -144,6 +148,7 @@ pub(super) const NARROWS: &[(&str, &str, Rule)] = &[
     ("sessions.list", "node", Rule::Is),
     ("sessions.list", "state", Rule::OneOf),
     ("sessions.list", "needs_you", Rule::Is),
+    ("sessions.list", "empty", Rule::Is),
     ("sessions.list", "limit", Rule::Walked),
     ("sessions.list", "next", Rule::Walked),
     ("placements.list", "project", Rule::Projects),
@@ -387,7 +392,7 @@ pub(super) fn cases(whole: &Whole) -> Result<Vec<Case>, &'static str> {
     let values = |route: &str, name: &str| -> Vec<String> {
         match name {
             "project" => projects.to_vec(),
-            "installation" | "ended" | "needs_you" => flags(),
+            "installation" | "ended" | "needs_you" | "empty" => flags(),
             "run" => views
                 .runs
                 .iter()
@@ -918,6 +923,14 @@ fn rows<'a>(
         tree,
         fields,
     };
+    let last = whole.seed.views.checkpoints.last();
+    let empty = super::super::serve::empty::empty_runs(
+        &whole.seed.texts,
+        &super::super::golden::taken(&whole.seed.texts),
+        last.map_or(0, |last| last.after),
+        views,
+    );
+    let empty = |run: &RunId| ("empty", empty.contains(run).to_string());
     match route {
         "projects.list" => views
             .projects
@@ -934,6 +947,7 @@ fn rows<'a>(
                 let mut fields = vec![
                     ("ended", view.run.end.is_some().to_string()),
                     ("name", text(&view.run.name)),
+                    empty(&view.run.id),
                 ];
                 if let Some(end) = &view.run.end {
                     fields.push(("ended_since", text(&end.at)));
@@ -948,6 +962,7 @@ fn rows<'a>(
                 let fields = vec![
                     ("run", view.agent.run.to_string()),
                     ("name", text(&view.agent.name)),
+                    empty(&view.agent.run),
                 ];
                 (view.agent.id.to_string(), row(Some(view.project), fields))
             })
@@ -962,6 +977,7 @@ fn rows<'a>(
                     ("node", node_of(view)),
                     ("state", text(&view.state)),
                     ("needs_you", view.needs_you().to_string()),
+                    empty(&view.run),
                 ];
                 (view.session.id.to_string(), row(Some(view.project), fields))
             })

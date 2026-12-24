@@ -282,8 +282,8 @@ use hive_api::contract::secrets::{SecretOne, SecretPage};
 use hive_api::contract::tasks::{TaskPage, TaskView};
 use hive_api::contract::transcripts::{TitlePage, TranscriptFrame, TranscriptPage};
 use hive_api::contract::views::{
-    AccountPage, ActorView, AgentPage, AgentView, Installation, NodePage, One, PlacementPage,
-    ProjectPage, RunPage, RunTree, RunView, SessionPage, SessionView, Uses,
+    AccountPage, ActorView, AgentView, Installation, NodePage, One, PlacementPage, ProjectPage,
+    RunTree, RunView, SessionView, SiftedAgents, SiftedRuns, SiftedSessions, Uses,
 };
 use hive_core::event::Stated;
 
@@ -2920,13 +2920,13 @@ pub fn held_to_route(example: &Example) -> Result<(), String> {
         "installation.get" => through::<Installation>(&body),
         "actor.get" => through::<ActorView>(&body),
         "projects.list" => through::<ProjectPage>(&body),
-        "runs.list" => through::<RunPage>(&body),
+        "runs.list" => through::<SiftedRuns>(&body),
         "runs.get" => through::<One<RunView>>(&body),
         "runs.tree" => through::<One<RunTree>>(&body),
-        "agents.list" => through::<AgentPage>(&body),
+        "agents.list" => through::<SiftedAgents>(&body),
         "agents.get" => through::<One<AgentView>>(&body),
         "agents.uses" => through::<One<Uses>>(&body),
-        "sessions.list" => through::<SessionPage>(&body),
+        "sessions.list" => through::<SiftedSessions>(&body),
         "sessions.get" => through::<One<SessionView>>(&body),
         "events.list" => through::<EventPage>(&body),
         "events.get" => through::<One<EventItem>>(&body),

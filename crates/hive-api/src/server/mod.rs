@@ -48,20 +48,21 @@ use hive_store::contract::{Reader, StoreId};
 use serde::Serialize;
 
 use crate::contract::cost::{self, CostBy, CostKey, CostTable};
-use crate::contract::cursor::{AnyUuid, Cursor};
+use crate::contract::cursor::{AnyUuid, Cursor, PageToken};
 use crate::contract::door::{Door, Passed, Reached, headers, no_body, refusal, refused};
 use crate::contract::error::{ErrorCode, Problem};
 use crate::contract::query::{
     self, AgentsQuery, CostQuery, FindingsQuery, FromPairs, LiveQuery, MarkedQuery, NoQuery,
-    PlacementsQuery, ProjectsQuery, RouterSessionsQuery, RunsQuery, SessionsQuery, TasksQuery,
+    Paging, PlacementsQuery, ProjectsQuery, RouterSessionsQuery, RunsQuery, SessionsQuery,
+    TasksQuery,
 };
 use crate::contract::resource::Resource;
 use crate::contract::routes::{Method, Route, path_value};
-use crate::contract::views::{ActorView, ApiVersion, Installation, One, Page, Uses};
+use crate::contract::views::{ActorView, ApiVersion, Installation, One, Page, SiftedPage, Uses};
 use crate::contract::{MAJOR, REVISION};
 
 use lists::{Order, Place, within};
-use read::Keep;
+use read::{Keep, Sifted, Views};
 
 /// The resources that this build serves, which are every resource of phase 1.
 pub const SERVES: &[Resource] = &[
@@ -300,6 +301,7 @@ fn served(
                 ended: query.ended,
                 ended_since: query.ended_since,
                 name: query.name.as_ref().map(|name| name.as_str().to_owned()),
+                empty: query.empty,
                 ..Keep::default()
             };
             let (items, next) = lists::paged(
@@ -307,10 +309,17 @@ fn served(
                 |after, most| views.runs(&keep, after, most),
                 lists::run_place,
             )?;
-            Ok(ok(&Page {
+            let page = Page {
                 next,
                 ..whole(state, set, items)
-            }))
+            };
+            Ok(ok(&sifted(
+                views,
+                Sifted::Runs,
+                &keep,
+                &query.paging,
+                page,
+            )?))
         }
         "runs.get" => {
             let run: RunId = path_value(params, "run").map_err(|why| why.problem())?;
@@ -334,6 +343,7 @@ fn served(
                 projects: set.clone(),
                 run: query.run,
                 name: query.name.as_ref().map(|name| name.as_str().to_owned()),
+                empty: query.empty,
                 ..Keep::default()
             };
             let (items, next) = lists::paged(
@@ -341,10 +351,17 @@ fn served(
                 |after, most| views.agents(&keep, after, most),
                 lists::agent_place,
             )?;
-            Ok(ok(&Page {
+            let page = Page {
                 next,
                 ..whole(state, set, items)
-            }))
+            };
+            Ok(ok(&sifted(
+                views,
+                Sifted::Agents,
+                &keep,
+                &query.paging,
+                page,
+            )?))
         }
         "agents.get" | "agents.uses" => {
             let agent: AgentId = path_value(params, "agent").map_err(|why| why.problem())?;
@@ -368,6 +385,7 @@ fn served(
                 node: query.node,
                 states: query.state.clone(),
                 needs_you: query.needs_you,
+                empty: query.empty,
                 ..Keep::default()
             };
             let (items, next) = lists::paged(
@@ -375,10 +393,17 @@ fn served(
                 |after, most| views.sessions(&keep, after, most),
                 lists::session_place,
             )?;
-            Ok(ok(&Page {
+            let page = Page {
                 next,
                 ..whole(state, set, items)
-            }))
+            };
+            Ok(ok(&sifted(
+                views,
+                Sifted::Sessions,
+                &keep,
+                &query.paging,
+                page,
+            )?))
         }
         "sessions.get" => {
             let session: SessionId = path_value(params, "session").map_err(|why| why.problem())?;
@@ -603,6 +628,24 @@ fn whole<T>(state: &State<'_>, set: Option<BTreeSet<ProjectId>>, items: Vec<T>) 
         items,
         next: None,
     }
+}
+
+/// A page of `list`, with how many items it passed over because they belong to an empty run, where
+/// `keep` leaves them out: those between the place where the page starts and the one where the next
+/// page does.
+fn sifted<T>(
+    views: &dyn Views,
+    list: Sifted,
+    keep: &Keep,
+    paging: &Paging,
+    page: Page<T>,
+) -> Result<SiftedPage<T>, Problem> {
+    let place = |token: &Option<PageToken>| token.as_ref().and_then(lists::named_place);
+    let left_out = (keep.empty == Some(false))
+        .then(|| views.left_out(list, keep, place(&paging.next), place(&page.next)))
+        .transpose()?
+        .map(views::count);
+    Ok(SiftedPage::of(page, left_out))
 }
 
 fn one<T>(state: &State<'_>, item: T) -> One<T> {

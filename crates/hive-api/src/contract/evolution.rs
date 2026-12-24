@@ -508,6 +508,22 @@ fn installation_holds_no_closed_record_or_list_at_any_depth() {
     }
 }
 
+/// A page of an older daemon says nothing of what it left out and reads as before, and a page that
+/// left nothing out by request is written as an older client knows it.
+#[test]
+fn a_page_says_how_many_it_left_out_only_where_it_was_asked_to() {
+    let old = r#"{"cursor":"c.test.1","at":"2026-12-06T09:00:00.000Z","narrowed":null,"items":[],"next":null}"#;
+    let page: super::views::SiftedRuns =
+        serde_json::from_str(old).expect("a page of an older daemon");
+    assert_eq!(page.left_out, None);
+    assert_eq!(serde_json::to_string(&page).expect("a page"), old);
+    let new = old.replace("}", r#","left_out":281}"#);
+    let page: super::views::SiftedRuns =
+        serde_json::from_str(&new).expect("a page that left some out");
+    assert_eq!(page.left_out.map(|count| count.get()), Some(281));
+    assert_eq!(serde_json::to_string(&page).expect("a page"), new);
+}
+
 /// An open sanitizer is left out, a closed one says since when and why, and a state of a later revision
 /// reads as one of which this client can say nothing.
 #[test]

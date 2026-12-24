@@ -115,6 +115,16 @@ pub trait Views {
     /// One session of the list of the sessions, or `None` where the list holds none of this id.
     fn session(&self, session: SessionId) -> Result<Option<SessionView>, Problem>;
 
+    /// How many items of `list` belong to an empty run and pass every other filter of `keep`, after
+    /// the place `after` and not after `until`, each where one is given.
+    fn left_out(
+        &self,
+        list: Sifted,
+        keep: &Keep,
+        after: Option<Place>,
+        until: Option<Place>,
+    ) -> Result<u64, Problem>;
+
     /// The placements that `keep` keeps, newest first, after the place `after`, at most `most`,
     /// and whether more follow.
     fn placements(
@@ -188,6 +198,11 @@ pub trait Whole {
     /// The tree of one run, or `None` where the log holds no start of it.
     fn run_tree(&self, run: RunId) -> Option<RunTree>;
 
+    /// Whether a run is empty (`RunsQuery::empty`). Views that do not say it hold none.
+    fn empty(&self, _run: RunId) -> bool {
+        false
+    }
+
     /// The agents, by their starts.
     fn agents(&self) -> Vec<AgentView>;
 
@@ -246,12 +261,41 @@ pub struct Keep {
     pub states: Option<BTreeSet<SessionState>>,
     /// A session that needs the person (`true`) or not (`false`).
     pub needs_you: Option<bool>,
+    /// What belongs to an empty run (`true`) or to every other run (`false`).
+    pub empty: Option<bool>,
+}
+
+/// A list that can leave out what belongs to an empty run ([`Views::left_out`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sifted {
+    /// The runs.
+    Runs,
+    /// The agents.
+    Agents,
+    /// The sessions.
+    Sessions,
+}
+
+impl Sifted {
+    /// The order of the list.
+    pub fn order(self) -> Order {
+        match self {
+            Self::Runs | Self::Sessions => Order::NewestFirst,
+            Self::Agents => Order::OldestFirst,
+        }
+    }
 }
 
 impl Keep {
     /// Whether the set of projects, where one is chosen, holds a project.
     pub fn projects_hold(&self, project: ProjectId) -> bool {
         within(self.projects.as_ref(), project)
+    }
+
+    /// Whether it keeps what belongs to a run, with `empty` whether the run is empty, which it
+    /// asks only where the filter is set.
+    pub fn sifted(&self, empty: impl FnOnce() -> bool) -> bool {
+        self.empty.is_none_or(|wanted| wanted == empty())
     }
 
     /// Whether it keeps a run.
@@ -402,7 +446,7 @@ impl<W: Whole> Views for W {
             most,
             Order::NewestFirst,
             lists::run_place,
-            |view| keep.run(view),
+            |view| keep.run(view) && keep.sifted(|| self.empty(view.run.id)),
         ))
     }
 
@@ -429,7 +473,7 @@ impl<W: Whole> Views for W {
             most,
             Order::OldestFirst,
             lists::agent_place,
-            |view| keep.agent(view),
+            |view| keep.agent(view) && keep.sifted(|| self.empty(view.agent.run)),
         ))
     }
 
@@ -456,7 +500,7 @@ impl<W: Whole> Views for W {
             most,
             Order::NewestFirst,
             lists::session_place,
-            |view| keep.session(view),
+            |view| keep.session(view) && keep.sifted(|| self.empty(view.run)),
         ))
     }
 
@@ -464,6 +508,31 @@ impl<W: Whole> Views for W {
         Ok(Whole::sessions(self)
             .into_iter()
             .find(|view| view.session.id == session))
+    }
+
+    fn left_out(
+        &self,
+        list: Sifted,
+        keep: &Keep,
+        after: Option<Place>,
+        until: Option<Place>,
+    ) -> Result<u64, Problem> {
+        let keep = Keep {
+            empty: Some(true),
+            ..keep.clone()
+        };
+        let places: Vec<Place> = match list {
+            Sifted::Runs => (Views::runs(self, &keep, after, usize::MAX)?.0.iter())
+                .map(lists::run_place)
+                .collect(),
+            Sifted::Agents => (Views::agents(self, &keep, after, usize::MAX)?.0.iter())
+                .map(lists::agent_place)
+                .collect(),
+            Sifted::Sessions => (Views::sessions(self, &keep, after, usize::MAX)?.0.iter())
+                .map(lists::session_place)
+                .collect(),
+        };
+        Ok(lists::up_to(places, list.order(), until))
     }
 
     fn placements(
@@ -779,6 +848,16 @@ impl Views for Projected<'_> {
         rows::session(self, session)
     }
 
+    fn left_out(
+        &self,
+        list: Sifted,
+        keep: &Keep,
+        after: Option<Place>,
+        until: Option<Place>,
+    ) -> Result<u64, Problem> {
+        rows::left_out(self, list, keep, after, until)
+    }
+
     fn placements(
         &self,
         keep: &Keep,
@@ -868,6 +947,10 @@ impl Whole for Every<'_> {
 
     fn run_tree(&self, run: RunId) -> Option<RunTree> {
         views::run_tree(&self.0, run)
+    }
+
+    fn empty(&self, run: RunId) -> bool {
+        (self.0.tree.run(run)).is_some_and(|run| views::empty_run(&self.0, run))
     }
 
     fn agents(&self) -> Vec<AgentView> {

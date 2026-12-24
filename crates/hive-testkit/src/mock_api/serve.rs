@@ -130,6 +130,7 @@ use hive_core::task::{ChecklistItem, ChecklistItemSpec, Task, TaskFields, TaskId
 use super::golden::{Checkpoint, GoldenLog, LogError};
 
 mod budgets;
+pub(crate) mod empty;
 pub mod inbox;
 mod ticks;
 mod transcripts;
@@ -1193,9 +1194,15 @@ impl Shared {
                     })
                     .cloned()
                     .collect();
-                let page = self.page(checkpoint, set, items, &query.paging, |view| {
-                    Place::newest_first(view.run.started_at, view.run.id)
-                })?;
+                let page = self.sifted(
+                    checkpoint,
+                    set,
+                    items,
+                    query.empty,
+                    &query.paging,
+                    |view| view.run.id,
+                    |view| Place::newest_first(view.run.started_at, view.run.id),
+                )?;
                 json(200, &page)
             }
             "runs.get" => {
@@ -1233,9 +1240,15 @@ impl Shared {
                     })
                     .cloned()
                     .collect();
-                let page = self.page(checkpoint, set, items, &query.paging, |view| {
-                    Place::oldest_first(view.started_at, view.agent.id)
-                })?;
+                let page = self.sifted(
+                    checkpoint,
+                    set,
+                    items,
+                    query.empty,
+                    &query.paging,
+                    |view| view.agent.run,
+                    |view| Place::oldest_first(view.started_at, view.agent.id),
+                )?;
                 json(200, &page)
             }
             "agents.get" | "agents.uses" => {
@@ -1278,9 +1291,15 @@ impl Shared {
                     })
                     .cloned()
                     .collect();
-                let page = self.page(checkpoint, set, items, &query.paging, |view| {
-                    Place::newest_first(view.session.started_at, view.session.id)
-                })?;
+                let page = self.sifted(
+                    checkpoint,
+                    set,
+                    items,
+                    query.empty,
+                    &query.paging,
+                    |view| view.run,
+                    |view| Place::newest_first(view.session.started_at, view.session.id),
+                )?;
                 json(200, &page)
             }
             "sessions.get" => {

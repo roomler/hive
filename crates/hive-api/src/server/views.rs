@@ -148,7 +148,11 @@ pub(crate) fn run_records<'t>(
         .tree
         .runs()
         .into_iter()
-        .filter(|run| keep.run_record(run) && is_after(after, Order::NewestFirst, run_place(run)))
+        .filter(|run| {
+            keep.run_record(run)
+                && is_after(after, Order::NewestFirst, run_place(run))
+                && keep.sifted(|| empty_run(state, run))
+        })
         .take(most)
         .collect()
 }
@@ -224,7 +228,7 @@ pub(crate) fn agent_records<'t>(
     let mut agents: Vec<(Place, &Run, &AgentNode)> = tree
         .runs()
         .into_iter()
-        .filter(|run| keep.projects_hold(run.project))
+        .filter(|run| keep.projects_hold(run.project) && keep.sifted(|| empty_run(state, run)))
         .flat_map(|run| {
             tree.agents(run.id).into_iter().filter_map(move |node| {
                 let place = Place::of(tree.started_at(node.agent.id), node.agent.id.as_bytes());
@@ -331,7 +335,11 @@ pub(crate) fn session_records<'t>(
     let mut sessions: Vec<(&Run, &Session)> = tree
         .runs()
         .into_iter()
-        .filter(|run| keep.projects_hold(run.project) && keep.run.is_none_or(|id| id == run.id))
+        .filter(|run| {
+            keep.projects_hold(run.project)
+                && keep.run.is_none_or(|id| id == run.id)
+                && keep.sifted(|| empty_run(state, run))
+        })
         .flat_map(|run| {
             tree.agents(run.id)
                 .into_iter()
@@ -788,6 +796,45 @@ fn records<'t>(state: &Projected<'t>) -> Vec<(&'t Run, &'t Session)> {
         .collect()
 }
 
+/// Whether nothing was asked in a run, as `RunsQuery::empty` says: Hive opened it around a session
+/// started by hand, it holds one agent, and every session of it ended ([`Tree::quiet`]) without a
+/// turn, a question, a request, a compaction or a tool call, and it has no task. A program that
+/// starts a harness only to read something from it leaves such a run each time.
+///
+/// A session that went on after an end is not empty either, since somebody came back to it. What is
+/// not known is not empty: an agent of which a session folded apart from it, and a run of which
+/// nothing says that Hive opened it.
+///
+/// [`Tree::quiet`]: hive_store::projections::tree::Tree::quiet
+pub(crate) fn empty_run(state: &Projected<'_>, run: &Run) -> bool {
+    if state.tree.quiet(run.id).is_none() || state.tasks.progress(run.id).is_some() {
+        return false;
+    }
+    let nodes = state.tree.agents(run.id);
+    let [node] = nodes.as_slice() else {
+        return false;
+    };
+    let sessions = state.tree.sessions(node.agent.id);
+    let last = sessions.last().map(|session| session.generation.get());
+    let whole = last.is_some_and(|last| usize::try_from(last).is_ok_and(|n| n == sessions.len()));
+    whole && sessions.iter().all(|session| nothing_asked(state, session))
+}
+
+/// Whether nothing that was kept of a session says that something was asked in it.
+fn nothing_asked(state: &Projected<'_>, session: &Session) -> bool {
+    let id = session.id;
+    let amounts = state.cost.session_amounts(id);
+    // A session with no request in the log may still state what it cost, in a reading of its status.
+    amounts.requests == 0
+        && amounts.money == 0
+        && state.cost.compactions(id) == 0
+        && (state.time.track(id)).is_none_or(|track| {
+            track.requests.is_empty() && track.calls.is_empty() && track.ends.is_empty()
+        })
+        && (state.tree.states(id, state.activity).iter())
+            .all(|step| matches!(step.state, State::Starting | State::Ended))
+}
+
 fn between(from: Timestamp, to: Timestamp) -> Duration {
     to.since(from).unwrap_or(Duration::ZERO)
 }
@@ -1006,7 +1053,7 @@ fn exact(sum: u128) -> u64 {
 }
 
 /// A count as the API writes it.
-fn count(number: u64) -> Count {
+pub(crate) fn count(number: u64) -> Count {
     Count::new(number.min(MAX_EXACT)).unwrap_or(Count::ZERO)
 }
 

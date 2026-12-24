@@ -132,6 +132,52 @@ pub struct Page<T> {
     pub next: Option<PageToken>,
 }
 
+/// A page of a list that can leave out what belongs to an empty run, which the lists of the runs,
+/// the agents and the sessions are. It says how many it left out.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "{T}Page")]
+pub struct SiftedPage<T> {
+    /// The cursor of the last event that the page reflects.
+    pub cursor: Cursor,
+    /// When the server made the page. A duration of something that is still open is as of then.
+    pub at: Timestamp,
+    /// The projects that the page covers, every subtree expanded, or `null` where the request named
+    /// none and the page covers them all.
+    pub narrowed: Option<Vec<ProjectId>>,
+    /// The items, in the order of the list.
+    pub items: Vec<T>,
+    /// Where the next page starts, or `null` on the last page.
+    pub next: Option<PageToken>,
+    /// How many items the page passed over because they belong to an empty run, where the request
+    /// said `empty=false`: those that the rest of the request keeps, from the place where the page
+    /// starts to the place where the next one does, or to the end of the list on the last page. So
+    /// the pages of a walk add up to all that the list leaves out. Without `empty=false` it is
+    /// `null`, and an answer leaves it out then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_out: Option<Count>,
+}
+
+impl<T> SiftedPage<T> {
+    /// A page with how many items it left out.
+    pub fn of(page: Page<T>, left_out: Option<Count>) -> Self {
+        let Page {
+            cursor,
+            at,
+            narrowed,
+            items,
+            next,
+        } = page;
+        Self {
+            cursor,
+            at,
+            narrowed,
+            items,
+            next,
+            left_out,
+        }
+    }
+}
+
 /// One thing. Serialised as `{"cursor":"...","at":"...","item":{...}}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "{T}One")]
@@ -632,6 +678,13 @@ pub type RunPage = Page<RunView>;
 pub type AgentPage = Page<AgentView>;
 /// A page of sessions.
 pub type SessionPage = Page<SessionView>;
+/// The answer of the list of the runs: a [`RunPage`] that says how many it left out, which a client
+/// reads that asks it with `empty=false`.
+pub type SiftedRuns = SiftedPage<RunView>;
+/// The answer of the list of the agents, as [`SiftedRuns`].
+pub type SiftedAgents = SiftedPage<AgentView>;
+/// The answer of the list of the sessions, as [`SiftedRuns`].
+pub type SiftedSessions = SiftedPage<SessionView>;
 /// A page of placements.
 pub type PlacementPage = Page<PlacementView>;
 /// The accounts, on one page.
