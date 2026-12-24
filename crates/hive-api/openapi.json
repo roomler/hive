@@ -1916,6 +1916,17 @@
         "additionalProperties": false,
         "description": "The body of `POST /v1/inbox/rules/confirm`.",
         "properties": {
+          "falls": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BodyRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The folders that fall with this confirmation, as the person was shown them: `sha256:` and the hash of\n[`DeclaredRules::falls`], or left out where none falls, so that a server of an earlier revision takes the\ncommand.\n\nWhat is hashed is the list as one line of JSON, written as the canonical form of the rules is: each entry\nwith `folder`, `from` and `to`, in this order, and each project with `project` and then `path`. A\nclient makes it of what it showed. The hash of this list is\n`sha256:508383c6e7033ddfc4a221868d4df6628fb652586157dc522e67c6983ef629e4`:\n\n`[{\"folder\":\"/srv/work/the \\\"old\\\" café\",\"from\":{\"project\":\"019af463-8f9b-7002-8203-040506070809\",\"path\":\"clients/acme/café\"},\"to\":{\"project\":\"019af463-8f9b-7001-8203-040506070809\",\"path\":\"clients/acme\"}},{\"folder\":\"C:\\\\work\\\\till\",\"from\":{\"project\":\"019af463-8f9b-7004-8203-040506070809\",\"path\":\"clients/acme/till\"},\"to\":null}]`\n\nThe disk says to which project a folder falls, and the hash of the rules does not hold it. So the server\nasks the disk again as it confirms. Where other folders fall by then, or one of them to another project,\nit is `409 command_conflict`. So it is where a folder falls and none is named here, as by a client that\ndoes not know this member and showed none."
+          },
           "rules": {
             "$ref": "#/components/schemas/BodyRef",
             "description": "The hash of what the person was shown, [`DeclaredRules::declared`]. Where the files declare\nsomething else by now it is `409 command_conflict`."
@@ -2725,6 +2736,14 @@
               }
             ],
             "description": "What `inbox.rules.confirm` takes: `sha256:` and the hash of the canonical form of the rules.\n`null` where `refused` says why nobody can confirm them.\n\nThe form is one line of JSON in UTF-8 with no whitespace outside its texts, in which only a\nquotation mark, a backslash and the control characters below U+0020 are escaped, as\n`JSON.stringify` of ECMAScript writes them. It holds `form`, `version`, `projects` and `rules`, in\nthis order: the mark `hive.standing_rules`, the version of the form, and the member `says` of each\nentry of `projects` and of `rules` of this answer, in its order. No member is left out, and one\nthat is `null` is written so. Their order is:\n\n- a project: `project`, `path`, `parent`, `folders`, `others`; a folder: `node`, `folder`,\n  `stands`, `repository`; one of `others`: `folder`, `repository`, `project`, `path`; in\n  `repository` `common` and then `checkout`;\n- a rule: `rule`, `file`, `project`, `names`, `holds_in`, `does`; in `holds_in` `kind` and then\n  `projects`; in `does` `kind` and then `classes`, `patterns`, `also` of `yes`, `kinds`, `after` of\n  `recommended`, and `classes`, `patterns`, `consequences` of `ask`.\n\nThe hash of this form, with one rule of each kind, is\n`sha256:d3160fc952a30f9639dc0fc3cb2f2bd8b0b4f1da40a8026922399ed71c870bbc`:\n\n`{\"form\":\"hive.standing_rules\",\"version\":2,\"projects\":[{\"project\":\"019af463-8f9b-7003-8203-040506070809\",\"path\":\"clients\",\"parent\":null,\"folders\":[],\"others\":[]},{\"project\":\"019af463-8f9b-7001-8203-040506070809\",\"path\":\"clients/acme\",\"parent\":\"019af463-8f9b-7003-8203-040506070809\",\"folders\":[{\"node\":null,\"folder\":\"/srv/work/acme\",\"stands\":true,\"repository\":null},{\"node\":\"laptop\",\"folder\":\"C:\\\\work\\\\acme\",\"stands\":false,\"repository\":null}],\"others\":[]},{\"project\":\"019af463-8f9b-7002-8203-040506070809\",\"path\":\"clients/acme/shop\",\"parent\":\"019af463-8f9b-7001-8203-040506070809\",\"folders\":[{\"node\":null,\"folder\":\"/srv/work/shop\",\"stands\":true,\"repository\":{\"common\":\"/srv/work/shop.git\",\"checkout\":\"/srv/work/shop\"}}],\"others\":[{\"folder\":\"/srv/work/till\",\"repository\":{\"common\":\"/srv/work/shop.git\",\"checkout\":\"/srv/work/till\"},\"project\":\"019af463-8f9b-7004-8203-040506070809\",\"path\":\"clients/acme/till\"}]}],\"rules\":[{\"rule\":\"tests\",\"file\":\"/srv/hive/inbox.toml\",\"project\":null,\"names\":[\"clients/acme\",\"clients/new\"],\"holds_in\":{\"kind\":\"projects\",\"projects\":[\"019af463-8f9b-7001-8203-040506070809\",\"019af463-8f9b-7002-8203-040506070809\"]},\"does\":{\"kind\":\"yes\",\"classes\":[\"execute\"],\"patterns\":[\"cargo test*\"],\"also\":[\"publishes\"]}},{\"rule\":\"after-half-an-hour\",\"file\":\"/srv/hive/inbox.toml\",\"project\":null,\"names\":[],\"holds_in\":{\"kind\":\"everywhere\"},\"does\":{\"kind\":\"recommended\",\"kinds\":[\"question\",\"limit\"],\"after\":1800000}},{\"rule\":\"never-quietly\",\"file\":\"/srv/work/shop/.hive/inbox.toml\",\"project\":\"019af463-8f9b-7002-8203-040506070809\",\"names\":[],\"holds_in\":{\"kind\":\"projects\",\"projects\":[\"019af463-8f9b-7002-8203-040506070809\"]},\"does\":{\"kind\":\"ask\",\"classes\":[\"connector:tracker\"],\"patterns\":[\"*--force*\"],\"consequences\":[\"merges\",\"deletes\"]}}]}`"
+          },
+          "falls": {
+            "default": [],
+            "description": "Each folder of the node of the server that the confirmation in force gives a project and that the\ndeclared rules no longer give it, in the order of the form of that confirmation: the next one takes\nthe folder from the project, and the rules of another one may answer there from then on. An agent can\ndelete a project file, so a client shows each before it asks the person.\n\nNone where no folder falls, where nobody confirmed any rules, and where `refused` says that the\nserver does not give the rules. It is no part of the canonical form, so the confirmation names it by\na hash of its own ([`ConfirmRulesRequest::falls`]). A server of an earlier revision leaves the member\nout, so a client that finds such a folder by `was` and by `gone_projects`, and not here, says that it\ndoes not know to whom the folder falls.",
+            "items": {
+              "$ref": "#/components/schemas/FallingFolder"
+            },
+            "type": "array"
           },
           "gone": {
             "description": "Each rule that the confirmation in force holds and that stands among the rules no more, in\nthe order in which it was confirmed. One that answered is out of force already, and one that\nasks stays in force until the next confirmation.",
@@ -3713,6 +3732,35 @@
             "type": "object"
           }
         ]
+      },
+      "FallingFolder": {
+        "description": "A folder that the next confirmation of the standing rules takes from the project for which it was\nconfirmed: each entry of [`DeclaredRules::falls`]. Its texts may hold signs that a screen does not show,\nas [`DeclaredRule::hidden_signs`] says of a rule, and a client looks through them itself.",
+        "properties": {
+          "folder": {
+            "description": "Its path, as the confirmation in force names it.",
+            "type": "string"
+          },
+          "from": {
+            "$ref": "#/components/schemas/PlacedProject",
+            "description": "The project for which it was confirmed, as the confirmation in force holds it."
+          },
+          "to": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PlacedProject"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The project whose rules answer in the folder once the declared rules are confirmed: the one around\nit, or the one at its place in another checkout of its repository. It may be the project of `from`\nitself: the declared rules name the folder no more, and those of that project answer there by the folder of\nit around this one, or by another checkout. `null` where no rule answers there then. For a folder that is\ngone it is the one whose rules would answer if somebody made it again, since an agent can do so after the\nperson confirmed."
+          }
+        },
+        "required": [
+          "folder",
+          "from"
+        ],
+        "type": "object"
       },
       "FindingView": {
         "description": "A finding of a detector about a run, as a reader is shown it. The list holds every such finding\nthat the server knows, one item each, newest first: by `at`, then by the id of the event, both\ndescending, as `placements.list` orders its items.",
@@ -6112,6 +6160,24 @@
           "tier",
           "matches",
           "ladder"
+        ],
+        "type": "object"
+      },
+      "PlacedProject": {
+        "description": "A project with its place among the others.",
+        "properties": {
+          "path": {
+            "description": "Its names from the root down, joined by `/`. The last is its own.",
+            "type": "string"
+          },
+          "project": {
+            "$ref": "#/components/schemas/ProjectId",
+            "description": "The project."
+          }
+        },
+        "required": [
+          "project",
+          "path"
         ],
         "type": "object"
       },
@@ -10924,7 +10990,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.31.0"
+    "version": "1.32.0"
   },
   "openapi": "3.1.1",
   "paths": {
@@ -15049,7 +15115,7 @@
                 }
               }
             },
-            "description": "Confirms the declared standing rules as a whole, by the hash that the person was shown, so that those that answer come into force. Where the files declare something else by now, or the person confirmed since, it is 409 command_conflict. It is the person's alone, as an answer is.",
+            "description": "Confirms the declared standing rules as a whole, by the hash that the person was shown, so that those that answer come into force. Where the files declare something else by now, where the person confirmed since, or where other folders fall to another project than the person was shown, it is 409 command_conflict. It is the person's alone, as an answer is.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
@@ -15317,7 +15383,7 @@
             "token": []
           }
         ],
-        "summary": "Confirms the declared standing rules as a whole, by the hash that the person was shown, so that those that answer come into force. Where the files declare something else by now, or the person confirmed since, it is 409 command_conflict. It is the person's alone, as an answer is.",
+        "summary": "Confirms the declared standing rules as a whole, by the hash that the person was shown, so that those that answer come into force. Where the files declare something else by now, where the person confirmed since, or where other folders fall to another project than the person was shown, it is 409 command_conflict. It is the person's alone, as an answer is.",
         "tags": [
           "inbox"
         ],

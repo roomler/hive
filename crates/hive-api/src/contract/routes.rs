@@ -786,7 +786,7 @@ pub const ROUTES: &[Route] = &[
         request: Some(schema::<ConfirmRulesRequest>),
         answer: Answer::Accepted,
         errors: COMMAND,
-        summary: "Confirms the declared standing rules as a whole, by the hash that the person was shown, so that those that answer come into force. Where the files declare something else by now, or the person confirmed since, it is 409 command_conflict. It is the person's alone, as an answer is.",
+        summary: "Confirms the declared standing rules as a whole, by the hash that the person was shown, so that those that answer come into force. Where the files declare something else by now, where the person confirmed since, or where other folders fall to another project than the person was shown, it is 409 command_conflict. It is the person's alone, as an answer is.",
     },
     Route {
         id: "inbox.get",
