@@ -30,6 +30,8 @@ use crate::page::{Held, Page};
 use crate::view::Selected;
 use crate::view::keys::{Binding, Key};
 
+pub mod rules;
+
 /// The steering of the cockpit, which `crate::EXTENSIONS` names.
 pub struct Steer;
 
