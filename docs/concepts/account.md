@@ -134,6 +134,7 @@ The default is `ask` because the vendors' terms do not say plainly whether one s
 ## What Hive does not do
 
 - It does not copy, pool, proxy or broker subscription logins. A profile is signed in by the person, on that node, with the vendor's own login flow. Hive only picks which existing profile a new session starts under.
+- It does not open a login. No code names the credential file, the keychain entry or the token file of a harness but to refuse it, and a check of the build, `tools/lint/no-credential-reads`, fails where code does.
 - It does not change the login under a running session.
 - It does not move work from one subscription account to another of the same provider by itself, unless the person set `between_subscriptions = "auto"`.
 - It does not hide which account did what. Every session's account is on record once a source has reported it.
