@@ -5,7 +5,7 @@
     "method": "POST",
     "target": "/v1/inbox/rules/confirm",
     "body": {
-      "rules": "sha256:5a4893e3cd03fd1002f36747bd4578dd19b4057ce1df51d86cc138197dfa663d",
+      "rules": "sha256:9c2e65ef79cb86cb63ec4983cd088a91c6a072d8b5f8ab8b32b3612aa9b20812",
       "seen": null
     }
   },

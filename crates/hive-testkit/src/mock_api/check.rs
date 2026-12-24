@@ -3952,7 +3952,7 @@ mod tests {
         // A server that makes the form in a version that this build does not know says nothing of what
         // it declares to a client of this one.
         let mut later = example.clone();
-        later["item"]["version"] = serde_json::json!(2);
+        later["item"]["version"] = serde_json::json!(SpelledRules::VERSION + 1);
         assert_ne!(
             hashed(example, &later),
             later,
@@ -3994,6 +3994,12 @@ mod tests {
                     "stands": true,
                     "repository": { "common": format!("/srv/sh{sign}op.git"), "checkout": "/srv/shop" },
                 }]),
+                "others" => serde_json::json!([{
+                    "folder": "/srv/shop-next",
+                    "repository": null,
+                    "project": "019af463-8f9b-7fff-8203-040506070809",
+                    "path": format!("sh{sign}op"),
+                }]),
                 _ => serde_json::json!(format!("/srv/sh{sign}op")),
             };
             one["hidden_signs"] = serde_json::json!(said);
@@ -4006,6 +4012,7 @@ mod tests {
             ("rules", "file"),
             ("rules", "names"),
             ("projects", "folders"),
+            ("projects", "others"),
         ] {
             for sign in ["\u{202e}", "\u{200b}", "\u{1b}", "\u{feff}", "\u{2067}"] {
                 assert!(hidden(list, member, sign, true), "{member} {sign:?}, said");
