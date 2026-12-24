@@ -13,6 +13,12 @@
 //! by the key of `moved`. The check of a change comes by the key of `changes`, in a subquery, so
 //! that the events stay the outer loop of every plan.
 //!
+//! A read of one kind ([`page_of_kind`]) has no index of its own. It goes through the rows by their
+//! changes and judges each by the column `kind`, which stands before the text of the row, so it
+//! reads and decodes no text of another kind. The append wrote the column from the text. A row
+//! without a kind is read by its text, since a later build may read a kind there that the build
+//! which wrote the row did not, and the text decides for every row that is given.
+//!
 //! # The checks that a read gives
 //!
 //! A roll-up removes events from the span that runs from the least first change of their ids to
@@ -39,7 +45,7 @@
 
 use core::num::{NonZeroU64, NonZeroUsize};
 
-use hive_core::event::ReadEvent;
+use hive_core::event::{KindName, ReadEvent};
 use hive_core::id::{ProjectId, RunId, SessionId};
 use hive_core::name::RunName;
 use rusqlite::{Connection, OptionalExtension as _, Params, Row, Statement, params};
@@ -82,6 +88,9 @@ pub const EVENTS_RUN: &str = r#"SELECT e.change, e.first, e.text, (SELECT c."che
 
 /// The events of a session after a change.
 pub const EVENTS_SESSION: &str = r#"SELECT e.change, e.first, e.text, (SELECT c."check" FROM changes c WHERE c.change = e.change) FROM events e WHERE e.session = ?2 AND e.change > ?1 ORDER BY e.change LIMIT ?3"#;
+
+/// The events of a kind after a change, and those whose row holds no kind.
+pub const EVENTS_KIND: &str = r#"SELECT e.change, e.first, e.text, (SELECT c."check" FROM changes c WHERE c.change = e.change) FROM events e WHERE e.change > ?1 AND (e.kind = ?2 OR e.kind IS NULL) ORDER BY e.change LIMIT ?3"#;
 
 /// The ids that left a run: an id whose last change comes after the position and states another
 /// run, and which held an event of the run at a change at or before the position. The term
@@ -163,24 +172,17 @@ pub fn page(
     after: Option<&Position>,
     limit: NonZeroUsize,
 ) -> Result<Result<Page, Stale>, StoreError> {
-    let (last, check) = last(connection)?;
-    let mut given = Given::new(connection)?;
-    let start = match after {
-        None => 0,
-        Some(after) => match judge(connection, &mut given, store, last, after)? {
-            Some(stale) => return Ok(Err(stale)),
-            None => after.change().get(),
-        },
+    let mut begun = match Begun::after(connection, store, after)? {
+        Ok(begun) => begun,
+        Err(stale) => return Ok(Err(stale)),
     };
-    let from = signed(start)?;
-    let take = i64::try_from(limit.get())
-        .unwrap_or(i64::MAX)
-        .saturating_add(1);
+    let (start, given) = (begun.start, &mut begun.given);
+    let (from, take) = (signed(start)?, taken(limit));
     let (events, notices) = match scope {
         Scope::All => (
             events(
                 connection,
-                &mut given,
+                given,
                 EVENTS_ALL,
                 params![from, take],
                 store,
@@ -191,31 +193,115 @@ pub fn page(
         Scope::Run(run) => {
             let scope = params![from, run.as_bytes(), take];
             (
-                events(connection, &mut given, EVENTS_RUN, scope, store, start)?,
-                notices(connection, &mut given, LEFT_RUN, scope, store)?,
+                events(connection, given, EVENTS_RUN, scope, store, start)?,
+                notices(connection, given, LEFT_RUN, scope, store)?,
             )
         }
         Scope::Session(session) => {
             let scope = params![from, session.as_bytes(), take];
             (
-                events(connection, &mut given, EVENTS_SESSION, scope, store, start)?,
-                notices(connection, &mut given, LEFT_SESSION, scope, store)?,
+                events(connection, given, EVENTS_SESSION, scope, store, start)?,
+                notices(connection, given, LEFT_SESSION, scope, store)?,
             )
         }
     };
-    let (entries, more) = merge(events, notices, limit.get());
-    let until = match (more, entries.last()) {
-        (true, Some(entry)) => Some(entry.position()),
-        _ => {
-            let check = check.map(|check| given.check(last, check)).transpose()?;
-            position(store, last, check)
-        }
+    begun.page(events, notices, limit).map(Ok)
+}
+
+/// One page of the events of a kind after a position (`Reader::of_kind`), or why the position is
+/// stale. It looks at `limit` rows that hold the kind or none, and gives those whose text states it.
+pub fn page_of_kind(
+    connection: &Connection,
+    store: StoreId,
+    kind: &KindName,
+    after: Option<&Position>,
+    limit: NonZeroUsize,
+) -> Result<Result<Page, Stale>, StoreError> {
+    let mut begun = match Begun::after(connection, store, after)? {
+        Ok(begun) => begun,
+        Err(stale) => return Ok(Err(stale)),
     };
-    Ok(Ok(Page {
-        entries,
-        until,
-        more,
-    }))
+    let start = begun.start;
+    let scope = params![signed(start)?, kind.as_str(), taken(limit)];
+    let events = events(
+        connection,
+        &mut begun.given,
+        EVENTS_KIND,
+        scope,
+        store,
+        start,
+    )?;
+    let mut page = begun.page(events, Vec::new(), limit)?;
+    page.entries.retain(|entry| {
+        let stated = entry.event().and_then(|event| event.stated.kind.as_ref());
+        stated == Some(kind)
+    });
+    Ok(Ok(page))
+}
+
+/// The rows that a page of at most `limit` entries reads: one more, which says that more follow.
+fn taken(limit: NonZeroUsize) -> i64 {
+    i64::try_from(limit.get())
+        .unwrap_or(i64::MAX)
+        .saturating_add(1)
+}
+
+/// A read that took its state of the store and judged its position.
+struct Begun<'c> {
+    store: StoreId,
+    /// The last change of the store, and its own check.
+    last: (u64, Option<u32>),
+    given: Given<'c>,
+    /// The change of the position, or 0 at the beginning.
+    start: u64,
+}
+
+impl<'c> Begun<'c> {
+    /// A read after a position, or why the position is stale.
+    fn after(
+        connection: &'c Connection,
+        store: StoreId,
+        after: Option<&Position>,
+    ) -> Result<Result<Self, Stale>, StoreError> {
+        let last = last(connection)?;
+        let mut given = Given::new(connection)?;
+        let start = match after {
+            None => 0,
+            Some(after) => match judge(connection, &mut given, store, last.0, after)? {
+                Some(stale) => return Ok(Err(stale)),
+                None => after.change().get(),
+            },
+        };
+        Ok(Ok(Self {
+            store,
+            last,
+            given,
+            start,
+        }))
+    }
+
+    /// The page of the first `limit` of what was read, and where it ends.
+    fn page(
+        mut self,
+        events: Vec<(u64, Entry)>,
+        notices: Vec<(u64, Entry)>,
+        limit: NonZeroUsize,
+    ) -> Result<Page, StoreError> {
+        let (entries, more) = merge(events, notices, limit.get());
+        let until = match (more, entries.last()) {
+            (true, Some(entry)) => Some(entry.position()),
+            _ => {
+                let (last, own) = self.last;
+                let check = own.map(|own| self.given.check(last, own)).transpose()?;
+                position(self.store, last, check)
+            }
+        };
+        Ok(Page {
+            entries,
+            until,
+            more,
+        })
+    }
 }
 
 /// Why a position is stale for a read of this store, in the order of the contract: another
@@ -685,6 +771,7 @@ mod tests {
             EVENTS_ALL,
             EVENTS_RUN,
             EVENTS_SESSION,
+            EVENTS_KIND,
             IDS_ALL,
             IDS_RUN,
             IDS_SESSION,
@@ -707,7 +794,7 @@ mod tests {
         }
         // The reads of a run or a session take their indexes, and the notices take the partial
         // index of the events whose id held an earlier change, once `first < change` is written
-        // out. The latest roll-up over a change is found by the key of `latest`, and the roll-ups
+        // out. A read of a kind goes on from the change that it was given. The latest roll-up over a change is found by the key of `latest`, and the roll-ups
         // whose spans hold a change by the key of `pruned`, from the change on.
         for (sql, index) in [
             (EVENTS_RUN, "events_of_run"),
@@ -716,6 +803,7 @@ mod tests {
             (IDS_SESSION, "events_of_session"),
             (LEFT_RUN, "events_again"),
             (LEFT_SESSION, "events_again"),
+            (EVENTS_KIND, "INTEGER PRIMARY KEY (rowid>?)"),
             (REREAD, "INTEGER PRIMARY KEY (rowid>?)"),
             (OVER, "INTEGER PRIMARY KEY (rowid<?)"),
             (HOLDING, "INTEGER PRIMARY KEY (rowid>?)"),

@@ -113,7 +113,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use hive_core::body::BodyRef;
 use hive_core::clock::Draw;
-use hive_core::event::ReadEvent;
+use hive_core::event::{KindName, ReadEvent};
 use hive_core::id::{ProjectId, RunId, SessionId};
 use hive_core::name::RunName;
 use rusqlite::{Connection, ErrorCode, OpenFlags, params};
@@ -1670,6 +1670,22 @@ macro_rules! reader {
             ) -> Result<Page, ReadError> {
                 let store = Reads::id(self);
                 match self.reading(|connection| read::page(connection, store, scope, after, limit))
+                {
+                    Ok(Ok(page)) => Ok(page),
+                    Ok(Err(stale)) => Err(ReadError::Stale(stale)),
+                    Err(error) => Err(ReadError::Store(error)),
+                }
+            }
+
+            fn of_kind(
+                &self,
+                kind: &KindName,
+                after: Option<&Position>,
+                limit: NonZeroUsize,
+            ) -> Result<Page, ReadError> {
+                let store = Reads::id(self);
+                match self
+                    .reading(|connection| read::page_of_kind(connection, store, kind, after, limit))
                 {
                     Ok(Ok(page)) => Ok(page),
                     Ok(Err(stale)) => Err(ReadError::Stale(stale)),
