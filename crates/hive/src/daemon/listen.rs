@@ -3606,6 +3606,23 @@ where
     answer
 }
 
+/// Where `owned`, which the door let in, asks for a page of the costs, reads the rows of that page
+/// before its call takes the hub (`Hub::costs_apart`), so that the call does not wait for the disk
+/// with every hook behind it.
+async fn costs_read_before<S>(hub: &Arc<Mutex<Hub<S>>>, owned: &Arc<Owned>)
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync,
+{
+    if owned.method != "GET" || owned.path != "/v1/cost" {
+        return;
+    }
+    if let Some(Some(costs)) = on_the_hub_alone(hub, |hub| hub.costs_apart()).await {
+        let owned = Arc::clone(owned);
+        let _ = tokio::task::spawn_blocking(move || costs.read(&owned.query)).await;
+    }
+}
+
 /// Serves the request `owned` with its body `body` on the hub: what the hub served, or the task
 /// that waits for its job and answers it, spawned as the job is handed over. Where the request is
 /// a hook that ends a turn or a session, `ending` hands the hooks of the spool of its session from
@@ -3644,6 +3661,7 @@ where
     // request and not the task, so the views catch up and the live streams wake after every kept
     // job (the module doc).
     let body = Arc::new(body);
+    costs_read_before(&hub, &owned).await;
     loop {
         let (owned, body, spawning, after) = (
             Arc::clone(&owned),
@@ -6021,6 +6039,117 @@ mod tests {
             );
             stop_serving(stop, &served);
         }
+    }
+
+    /// The rows of the folded groups on a disk that is busy: each read waits until the test lets it go.
+    struct BusyRows {
+        rows: Arc<dyn hive_store::log::fold::FoldedRead + Send + Sync>,
+        began: Mutex<mpsc::Sender<()>>,
+        go: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl BusyRows {
+        /// The rows, once the test let this read go.
+        fn read(&self) -> &dyn hive_store::log::fold::FoldedRead {
+            let _ = (self.began.lock().unwrap_or_else(PoisonError::into_inner)).send(());
+            let _ = (self.go.lock().unwrap_or_else(PoisonError::into_inner)).recv_timeout(WAIT);
+            self.rows.as_ref()
+        }
+    }
+
+    impl hive_store::log::fold::FoldedRead for BusyRows {
+        fn page(
+            &self,
+            mark: &hive_store::log::fold::Mark,
+            family: &str,
+            order: hive_store::log::fold::Order,
+            after: Option<hive_store::log::fold::Place>,
+            narrow: &hive_store::log::fold::Narrow,
+            limit: std::num::NonZeroUsize,
+        ) -> Result<Vec<hive_store::log::fold::Row>, StoreError> {
+            (self.read()).page(mark, family, order, after, narrow, limit)
+        }
+
+        fn row(
+            &self,
+            mark: &hive_store::log::fold::Mark,
+            family: &str,
+            key: &str,
+        ) -> Result<Option<hive_store::log::fold::Row>, StoreError> {
+            self.read().row(mark, family, key)
+        }
+
+        fn found(
+            &self,
+            key: &hive_store::log::fold::Key,
+        ) -> Result<Vec<hive_store::log::fold::FoldedAt>, StoreError> {
+            self.read().found(key)
+        }
+
+        fn group(&self, run: RunId) -> Result<Option<hive_store::log::fold::Group>, StoreError> {
+            self.read().group(run)
+        }
+
+        fn group_under(
+            &self,
+            mark: &hive_store::log::fold::Mark,
+            run: RunId,
+        ) -> Result<Option<hive_store::log::fold::Group>, StoreError> {
+            self.read().group_under(mark, run)
+        }
+
+        fn folded(&self) -> Result<Vec<hive_store::log::fold::FoldedAt>, StoreError> {
+            self.read().folded()
+        }
+    }
+
+    /// While the lines of the costs wait for the disk, the daemon answers another request, and the
+    /// page of the costs is answered once they were read: the socket reads them with no lock of the
+    /// hub held, before the call (`Hub::costs_apart`). For a request that the door refuses it reads
+    /// none.
+    #[test]
+    fn costs_that_wait_for_the_disk_hold_no_other_request() {
+        let on = OverHttp::started("costs-wait");
+        let (began, beginning) = mpsc::channel();
+        let (go, going) = mpsc::channel();
+        {
+            let mut hub = on.hub.lock().unwrap_or_else(PoisonError::into_inner);
+            hub.grow(texts_of_cache())
+                .unwrap_or_else(|_| panic!("the store of the hub takes the log"));
+            let rows = hub.costs_rows().expect("the daemon reads the costs apart");
+            hub.read_rows_apart_on(Arc::new(BusyRows {
+                rows,
+                began: Mutex::new(began),
+                go: Mutex::new(going),
+            }));
+        }
+        let costs = ("GET", "/v1/cost", "");
+        let page = asking_with(on.port, &on.token, costs, "");
+        (beginning.recv_timeout(WAIT)).expect("the rows are read before the call");
+        assert!(
+            on.hub.try_lock().is_ok(),
+            "the hub is free while the rows are read"
+        );
+        let other = asking_with(on.port, &on.token, ("GET", "/v1/actor", ""), "");
+        let rest = rest_of(&other);
+        assert!(
+            matches!(&rest, Ok(rest) if rest.starts_with(b"HTTP/1.1 200")),
+            "another request is answered while the page of the costs waits: {rest:?}"
+        );
+        go.send(()).expect("the rows wait");
+        let rest = rest_of(&page);
+        assert!(
+            matches!(&rest, Ok(rest) if rest.starts_with(b"HTTP/1.1 200")),
+            "the page of the costs is answered: {rest:?}"
+        );
+        let stranger = Token::from_bytes([9; 32]);
+        let refused = rest_of(&asking_with(on.port, &stranger, costs, ""));
+        assert!(
+            matches!(&refused, Ok(rest) if rest.starts_with(b"HTTP/1.1 401")),
+            "a wrong token is refused: {refused:?}"
+        );
+        assert!(beginning.try_recv().is_err(), "nothing is read for it");
+        stop_serving(on.stop, &on.served);
     }
 
     /// No job of a daemon has the hub read the log under its lock: neither a hook, which the token or
