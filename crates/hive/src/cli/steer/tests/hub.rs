@@ -8,7 +8,7 @@
 //! command as the part's commands do, and acts on nothing.
 
 use std::io::{Read as _, Write as _};
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -113,84 +113,134 @@ fn hubbed(steer: bool) -> Hubbed {
     hubbed
 }
 
+/// The proof key of the daemon of a test.
+fn proof() -> ProofKey {
+    ProofKey::from_bytes([8; 32])
+}
+
+/// What `api.json` says of a daemon of a test at `port`, with the token of the hub of a test
+/// (`hub_with`).
+pub(super) fn api_file(port: u16) -> ApiFile {
+    ApiFile {
+        api: MAJOR,
+        port,
+        token: Token::from_bytes([7; 32]),
+        proof: proof(),
+    }
+}
+
+/// A request that a client sent on a connection.
+pub(super) struct Taken {
+    pub(super) method: String,
+    /// The path with its query.
+    pub(super) target: String,
+    pub(super) headers: Vec<(String, String)>,
+    pub(super) body: Vec<u8>,
+    /// The proof of its nonce.
+    pub(super) proven: String,
+}
+
+impl Taken {
+    /// The value of the header `name`.
+    fn field(&self, name: &str) -> Option<&str> {
+        field(&self.headers, name)
+    }
+}
+
+fn field<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(field, _)| field.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+/// The request that comes on `stream`, or `None` where the client only looked whether something
+/// listens, and left.
+pub(super) fn take(stream: &mut TcpStream) -> Option<Taken> {
+    stream.set_read_timeout(Some(WAIT)).expect("a timeout");
+    let mut head = Vec::new();
+    let mut byte = [0; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if stream.read(&mut byte).expect("a head whole") == 0 {
+            assert!(head.is_empty(), "a head whole");
+            return None;
+        }
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8(head).expect("a head in ASCII");
+    let mut lines = head.split("\r\n");
+    let mut first = lines.next().unwrap_or_default().split(' ');
+    let (method, target) = (
+        first.next().expect("a method").to_owned(),
+        first.next().expect("a target").to_owned(),
+    );
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|line| line.split_once(": "))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+    let length = field(&headers, "Content-Length").map_or(0, |n| n.parse().expect("a length"));
+    let mut body = vec![0; length];
+    stream.read_exact(&mut body).expect("a body whole");
+    let proven = field(&headers, NONCE)
+        .and_then(Nonce::read)
+        .map(|nonce| proof().prove(&nonce))
+        .expect("the client sends a nonce");
+    Some(Taken {
+        method,
+        target,
+        headers,
+        body,
+        proven,
+    })
+}
+
+/// Writes `answer` to `stream` with the proof `proven`, and ends the connection.
+pub(super) fn write(stream: &mut TcpStream, answer: Answer, proven: &str) {
+    let Answer {
+        status,
+        headers,
+        body,
+    } = answer;
+    let mut head = format!(
+        "HTTP/1.1 {status} X\r\n{PROOF}: {proven}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).expect("the head goes");
+    stream.write_all(&body).expect("the body goes");
+}
+
 /// Serves `requests` requests of the client of `home` from the hub `hubbed`, one connection each,
 /// and gives the hub back with what it was handed.
 fn serve(home: &Home, mut hubbed: Hubbed, requests: usize) -> JoinHandle<(Hubbed, Vec<Heard>)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port of the loopback");
-    let proof = || ProofKey::from_bytes([8; 32]);
-    write_api_file(
-        home.folder(),
-        &ApiFile {
-            api: MAJOR,
-            port: listener.local_addr().expect("an address").port(),
-            // The token of the hub of a test (`hub_with`).
-            token: Token::from_bytes([7; 32]),
-            proof: proof(),
-        },
-    )
-    .expect("api.json is written");
+    let port = listener.local_addr().expect("an address").port();
+    write_api_file(home.folder(), &api_file(port)).expect("api.json is written");
     thread::spawn(move || {
         let mut heard = Vec::new();
         for _ in 0..requests {
             let (mut stream, _) = listener.accept().expect("the client connects");
-            stream.set_read_timeout(Some(WAIT)).expect("a timeout");
-            let mut head = Vec::new();
-            let mut byte = [0; 1];
-            while !head.ends_with(b"\r\n\r\n") {
-                stream.read_exact(&mut byte).expect("a head whole");
-                head.push(byte[0]);
-            }
-            let head = String::from_utf8(head).expect("a head in ASCII");
-            let mut lines = head.split("\r\n");
-            let mut first = lines.next().unwrap_or_default().split(' ');
-            let (method, target) = (
-                first.next().expect("a method").to_owned(),
-                first.next().expect("a target").to_owned(),
-            );
-            let headers: Vec<(&str, &str)> =
-                lines.filter_map(|line| line.split_once(": ")).collect();
-            let field = |name: &str| {
-                headers
-                    .iter()
-                    .find(|(field, _)| field.eq_ignore_ascii_case(name))
-                    .map(|(_, value)| (*value).to_owned())
-            };
-            let length = field("Content-Length").map_or(0, |n| n.parse().expect("a length"));
-            let mut body = vec![0; length];
-            stream.read_exact(&mut body).expect("a body whole");
-            let bearer = field("Authorization").unwrap_or_default();
+            let taken = take(&mut stream).expect("the client asks");
             // `ask` names the host of the hub of a test and the bearer: the rest goes as it came.
-            let more: Vec<(&str, &str)> = headers
+            let more: Vec<(&str, &str)> = taken
+                .headers
                 .iter()
-                .copied()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
                 .filter(|(name, _)| {
                     !name.eq_ignore_ascii_case("Host")
                         && !name.eq_ignore_ascii_case("Authorization")
                 })
                 .collect();
-            let Answer {
-                status,
-                headers: given,
-                body,
-            } = hubbed.ask(&method, &target, &bearer, &more, &body);
-            let proven = field(NONCE)
-                .and_then(|nonce| Nonce::read(&nonce))
-                .map(|nonce| proof().prove(&nonce))
-                .expect("the client sends a nonce");
-            let mut answer = format!(
-                "HTTP/1.1 {status} X\r\n{PROOF}: {proven}\r\nContent-Length: {}\r\nConnection: close\r\n",
-                body.len()
-            );
-            for (name, value) in given {
-                answer.push_str(&format!("{name}: {value}\r\n"));
-            }
-            answer.push_str("\r\n");
-            stream.write_all(answer.as_bytes()).expect("the head goes");
-            stream.write_all(&body).expect("the body goes");
+            let bearer = taken.field("Authorization").unwrap_or_default();
+            let answer = hubbed.ask(&taken.method, &taken.target, bearer, &more, &taken.body);
+            write(&mut stream, answer, &taken.proven);
             heard.push(Heard {
-                method,
-                path: target,
-                command: field(COMMAND),
+                command: taken.field(COMMAND).map(str::to_owned),
+                method: taken.method,
+                path: taken.target,
             });
         }
         (hubbed, heard)

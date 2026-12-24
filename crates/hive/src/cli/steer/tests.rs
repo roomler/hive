@@ -1,9 +1,13 @@
 //! `hive steer stop` and `hive steer pause` against a daemon of a unit test: what each prints in
 //! every state of the answer, what it asks of the daemon, and the question that a stop asks once
 //! more. And both through the client of the command line, over a socket, against the hub of the
-//! daemon with the setting steer on, which takes them ([`hub`]).
+//! daemon with the setting steer on, which takes them ([`hub`]). An answer to an item of the inbox
+//! shows on every surface within a second ([`second`]), and the panel of the terminal UI and `hive answer`
+//! take the same options of a permission ([`alike`]).
 
+mod alike;
 mod hub;
+mod second;
 
 use std::cell::RefCell;
 use std::io;
