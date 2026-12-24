@@ -201,6 +201,8 @@ static HOME: &[Made] = &[
     }),
     // One that named none, set aside before the next is written.
     file("checkouts.json.broken"),
+    // The commands of the sessions that Hive launched, as the daemon keeps them over a restart.
+    written("commands.jsonl"),
     files(counts),
     // `<name of the task>.<part>.xml`, for as long as Windows registers the start at logon.
     files(|name| name.starts_with(install::NAME) && name.ends_with(".xml")),
