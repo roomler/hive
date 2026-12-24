@@ -172,6 +172,8 @@ struct Played {
     said: crate::daemon::diagnostics::Queue,
     /// What was read of the disk for the hooks that come, where the test read it.
     laid: Option<Arc<Laid>>,
+    /// Whether nothing is read for the hooks that come, as where the list held no router then.
+    unread: bool,
     /// How many milliseconds ago the request of a hook came, as the job takes it.
     behind: i64,
     /// What the frame of the next hook says, where it comes from the spool.
@@ -284,6 +286,7 @@ fn played_over(
         version,
         said,
         laid: None,
+        unread: false,
         behind: 0,
         note: None,
         session: "s1",
@@ -386,6 +389,7 @@ impl Played {
                     .read(&SoFar::default()),
             ))
         };
+        let reads = || (!self.unread).then(reads).flatten();
         let laid = self.laid.clone().or_else(reads);
         self.laid = None;
         let hub = &mut self.hubbed.hub;
@@ -964,6 +968,132 @@ fn a_value_in_what_is_decided_of_a_worker_stands_in_no_event_and_changes_no_answ
     assert!(is_masked, "{RULES}: {decided}");
 }
 
+/// Nobody can say whether a value stands in the words about a call while the vault cannot be asked. So the harness
+/// reads that they are left out, and what is decided stays. The words of a call that nobody could judge are the same
+/// for each call, so they go out as they are, and so does every word in a home without a vault.
+#[test]
+fn the_words_about_a_call_name_nothing_of_it_while_the_vault_cannot_be_asked() {
+    use crate::sanitizer::tests::{HANDLE, guarding};
+    // Whether the vault is open, each time that it is asked. It is asked anew where its values changed.
+    let ran = |level: Level, opens: &[bool]| {
+        let home = for_one("hub-closed");
+        home.defines("reviewer", "model: opus\n");
+        let mut played = played(home, Some(level));
+        if !opens.is_empty() {
+            let (sanitizer, told, _) = guarding();
+            for is_open in opens {
+                told.closes((!is_open).then_some("locked"));
+                told.guards(&[(HANDLE, "planted-value-03")]);
+                sanitizer.ready();
+            }
+            played.hubbed.hub.guard = Some(sanitizer);
+        }
+        // What this one holds leaves too little for the next. A budget that is reached refuses at advise as well.
+        played.spawns("toolu_1");
+        let home = json!(played.home.home.folder()).to_string();
+        let home = home.trim_matches('"').to_owned();
+        let of_budget = played.spawns("toolu_2").to_string();
+        let of_budget = serde_json::from_str::<Value>(&of_budget.replace(&home, "home"));
+        // The log does not hold this session.
+        played.hubbed.hub.launched_by(Launched::with("s2", VERSION));
+        played.session = "s2";
+        let of_nobody = played.spawns("toolu_3");
+        (of_budget.expect("an answer"), of_nobody, played.enforced())
+    };
+    for (level, key, left_out, unknown) in [
+        (
+            Level::Enforce,
+            "permissionDecisionReason",
+            "The reason is left out",
+            "So it refused the call, and nothing was started",
+        ),
+        (
+            Level::Advise,
+            "additionalContext",
+            "Hive has words about this call that are left out",
+            "It starts as its call asks for it",
+        ),
+    ] {
+        let says = |told: &Value| told[key].as_str().unwrap_or_default().to_owned();
+        let (plain, of_nobody, events) = ran(level, &[]);
+        let words = says(&plain);
+        assert!(words.contains("shop"), "it names the project: {plain}");
+        assert_eq!(
+            ran(level, &[true]),
+            (plain.clone(), of_nobody.clone(), events.clone())
+        );
+        // It is closed from the first on, or its values were known before.
+        for opens in [&[false][..], &[true, false]] {
+            let (closed, of_nobody_closed, events_closed) = ran(level, opens);
+            let words = says(&closed);
+            assert!(words.contains(left_out), "{RULES}: {words}");
+            let names = ["shop", "reviewer", "opus", "sonnet", "tier"];
+            assert!(
+                !names.iter().any(|name| words.contains(name)),
+                "{RULES}: {words}"
+            );
+            assert_eq!(
+                closed["permissionDecision"], plain["permissionDecision"],
+                "{RULES}"
+            );
+            assert_eq!(events_closed, events, "{RULES}");
+            assert!(says(&of_nobody).contains(unknown), "{RULES}: {of_nobody}");
+            assert_eq!(of_nobody_closed, of_nobody, "{RULES}");
+        }
+    }
+}
+
+/// What a rule of the person says of a call of a worker goes out while the vault is closed, as it does at every other
+/// tool. What the router says beside it is left out all the same.
+#[test]
+fn the_words_of_a_rule_of_the_person_go_out_while_the_vault_cannot_be_asked() {
+    let words = "ask the person for a review";
+    let left_out = "that are left out";
+    let acts = [
+        (
+            Act::Deny {
+                reason: words.to_owned(),
+            },
+            "permissionDecisionReason",
+            false,
+        ),
+        (
+            Act::AddContext {
+                text: words.to_owned(),
+            },
+            "additionalContext",
+            true,
+        ),
+    ];
+    for (act, key, has_more) in acts {
+        let says = Definition {
+            name: "of-the-person".parse().expect("a name"),
+            at: vec![Point::ToolAboutToRun],
+            when: When {
+                input: vec!["reviewer".to_owned()],
+                ..When::default()
+            },
+            act,
+            unreachable: Unreachable::Open,
+            reports: false,
+        };
+        let mut played = played_beside(
+            VERSION,
+            Homely::new("hub-of-the-person"),
+            Some(Level::Advise),
+            vec![says],
+        );
+        let (sanitizer, told, _) = crate::sanitizer::tests::guarding();
+        told.closes(Some("locked"));
+        sanitizer.ready();
+        played.hubbed.hub.guard = Some(sanitizer);
+        let told = played.spawns("toolu_1");
+        let read = told[key].as_str().unwrap_or_default();
+        assert!(read.contains(words), "{key}: {told}");
+        assert_eq!(read.contains(left_out), has_more, "{key}: {told}");
+    }
+}
+
 /// Of the two hooks of one firing the first may come before the hub knows of the launch of their session, so it
 /// is asked nothing (`twins.rs`). The second is asked, and what came of the worker is written with it, once.
 /// Where both are asked they get one answer, for one worker.
@@ -1512,6 +1642,30 @@ fn counts_once_a_hook_names_it(by_link: bool) {
     assert_eq!(told["permissionDecision"], "deny", "{RULES}: {told}");
 }
 
+/// The daemon rewrote the call, and its hook program had given up by then and refused it. The rewrite never came to
+/// be, so the log takes it back, though the same rule asked for both.
+#[test]
+fn a_rewrite_of_a_call_that_its_hook_program_refused_is_taken_back() {
+    let mut played = played(for_one("hub-taken-back"), Some(Level::Enforce));
+    let (_, told) = played.posted(9, true, reviewer("toolu_1"));
+    let told = &told["hookSpecificOutput"];
+    assert_eq!(told["updatedInput"]["model"], "opus", "{RULES}: {told}");
+    played.note = Some(Note {
+        stated: Some(VERSION.to_owned()),
+        closed: Some("router".to_owned()),
+        ..Note::default()
+    });
+    played.posted(9, true, reviewer("toolu_1"));
+    let decided = |event: &Event| match &event.data {
+        Data::RuleDecided(decided) => Some(decided.done),
+        _ => None,
+    };
+    let done: Vec<Done> = played.events().iter().filter_map(decided).collect();
+    let taken_back = [Done::Applied, Done::Unable, Done::Unreached];
+    assert_eq!(done, taken_back, "the rewrite, and the refusal: {RULES}");
+    assert_eq!(played.desk.stands(), (0, 0), "{RULES}");
+}
+
 /// A call of a sub-agent whose id was withheld is one of its session, and nobody knows of which agent. Its price is
 /// held where it goes on, and what is decided is recorded where the log knows the call to be, at its run.
 #[test]
@@ -1813,7 +1967,17 @@ fn the_job_of_a_call_takes_what_was_read_for_the_place_of_its_session() {
     let why = told["permissionDecisionReason"]
         .as_str()
         .unwrap_or_default();
-    assert!(why.contains("were not read in time"), "{RULES}: {told}");
+    let is_said = why.contains("came to its folder a moment ago") && why.contains("call again");
+    assert!(is_said, "{RULES}: {told}");
+    assert_eq!(count(&played), 1, "the job read nothing: {RULES}");
+
+    // Nothing was read at all, as where the list held no router when the hook came: nobody says that it moved.
+    played.unread = true;
+    let told = played.spawns("toolu_4");
+    played.unread = false;
+    let why = told["permissionDecisionReason"].as_str();
+    let is_late = why.is_some_and(|why| why.contains("were not read in time"));
+    assert!(is_late, "{RULES}: {told}");
     assert_eq!(count(&played), 1, "the job read nothing: {RULES}");
 
     // The call of a script that starts workers is asked about as well, so its job reads nothing either.
@@ -2033,7 +2197,7 @@ fn a_call_that_no_rule_answered_in_the_end_is_refused_at_enforce_and_says_so_at_
                 call["tool_name"] = json!(tool);
                 played.behind = behind;
                 let kept = played.handed((n, AskedBefore::default()), true, call);
-                assert_eq!(kept.again(), None, "{case}");
+                assert!(kept.again().is_none(), "{case}");
                 let answer = played.hubbed.hub.answer_kept(kept);
                 assert_eq!(answer.status, status, "{case}");
                 let told: Value = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
@@ -2086,7 +2250,7 @@ fn a_call_that_no_rule_answered_in_the_end_is_refused_at_enforce_and_says_so_at_
         let stop =
             json!({ "hook_event_name": "Stop", "prompt_id": "p1", "stop_hook_active": false });
         let kept = played.handed((40, AskedBefore::default()), true, stop);
-        assert_eq!(kept.again(), None, "{level:?}: {RULES}");
+        assert!(kept.again().is_none(), "{level:?}: {RULES}");
         drop(go);
         played.waits(WITHIN);
         let told = played.answered((41, AskedBefore::default()), reviewer("toolu_41"));
@@ -2476,6 +2640,103 @@ fn files_are_read_ahead_for_a_hook_of_the_spool_of_a_session_that_ended() {
             assert_eq!(reads, expected, "ended: {has_ended}, {:?}", played.note);
         }
     }
+}
+
+/// The hook that a shim leaves in the spool of a call that went on may come after the result of that call,
+/// whether the daemon took the call before or not. A worker in the background has its result as it starts, so
+/// its price is held until it ends: a second worker does not go past the budget meanwhile. A call that failed
+/// started none, and holds nothing.
+#[test]
+fn a_call_of_the_spool_that_comes_after_its_result_holds_for_the_worker_that_runs() {
+    for (was_taken, outcome, holds) in [
+        (false, "PostToolUse", 1),
+        (true, "PostToolUse", 1),
+        (false, "PostToolUseFailure", 0),
+        (true, "PostToolUseFailure", 0),
+    ] {
+        let case = format!("taken before: {was_taken}, {outcome}: {RULES}");
+        let mut played = played(for_one("hub-after-result"), Some(Level::Enforce));
+        // The hooks were fired just now, so a hold may still stand for them.
+        played.stamped = played.hubbed.hub.clock.now().unix_millis() - 60_000;
+        played.next += 1;
+        let of_the_call = played.next;
+        if was_taken {
+            let (status, _) = played.posted(of_the_call, true, reviewer("toolu_1"));
+            assert_eq!((status, played.desk.stands()), (200, (1, 1)), "{case}");
+        }
+        let mut result = result("toolu_1", "a1", model("opus").as_str());
+        result["tool_response"]["status"] = json!("async_launched");
+        if outcome == "PostToolUseFailure" {
+            result = reviewer("toolu_1");
+            result["hook_event_name"] = json!(outcome);
+            result["error"] = json!("no");
+        }
+        played.posts(result);
+        played.note = Some(Note {
+            stated: Some(VERSION.to_owned()),
+            ..Note::default()
+        });
+        let (status, _) = played.posted(of_the_call, true, reviewer("toolu_1"));
+        assert_eq!((status, played.desk.stands()), (200, (0, holds)), "{case}");
+        let told = played.spawns("toolu_2");
+        let is_refused = told["permissionDecision"] == "deny";
+        assert_eq!(is_refused, holds == 1, "{case}: {told}");
+        if is_refused {
+            for event in ["SubagentStart", "SubagentStop"] {
+                played.posts(json!({
+                    "hook_event_name": event,
+                    "agent_id": "a1",
+                    "agent_type": "reviewer",
+                }));
+            }
+            let told = played.spawns("toolu_3");
+            assert_ne!(told["permissionDecision"], "deny", "{case}: {told}");
+        }
+    }
+}
+
+/// The rule says its level of the call of another session as well, as where it answers that one too late. A call
+/// at enforce that nobody could judge is refused all the same, whichever of the two is said last.
+#[test]
+fn a_call_that_nobody_could_judge_goes_by_its_own_level_and_not_by_that_of_another() {
+    struct Between(Arc<Desk>);
+    impl Spawns for Between {
+        fn becomes(&self, spawn: &Spawn) -> Option<Becomes> {
+            self.0.becomes(spawn)
+        }
+
+        fn starts_on(&self, spawn: &Spawn) -> StartsOn {
+            let later = spawn.at.unix_millis() + 1;
+            let of_another_time = Spawn {
+                at: Timestamp::from_unix_millis(later).expect("a time"),
+                level: Level::Advise,
+                ..spawn.clone()
+            };
+            let of_another_session = Spawn {
+                session: crate::daemon::placing::world::session_id(99),
+                level: Level::Advise,
+                ..spawn.clone()
+            };
+            let others = [of_another_time, of_another_session];
+            others.iter().for_each(|other| {
+                self.0.starts_on(other);
+            });
+            let said = self.0.starts_on(spawn);
+            others.iter().for_each(|other| {
+                self.0.starts_on(other);
+            });
+            said
+        }
+    }
+    let asks = |desk: &Arc<Desk>, _: &Arc<SimulatedClock>| {
+        Arc::new(Between(Arc::clone(desk))) as Arc<dyn Spawns>
+    };
+    let home = for_one("hub-between");
+    let mut played = played_asking(VERSION, home, (Some(Level::Enforce), Vec::new()), asks);
+    played.behind = 700;
+    let told = played.spawns("toolu_1");
+    assert_eq!(told["permissionDecision"], "deny", "{RULES}: {told}");
+    assert_eq!(played.desk.stands(), (0, 0), "{RULES}");
 }
 
 /// No hook says that a session is lost. What its workers hold goes all the same, with the next ask of

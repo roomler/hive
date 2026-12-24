@@ -158,6 +158,20 @@ impl Came {
         Some(next)
     }
 
+    /// The folders that hooks named and of which the disk was not asked yet, for one that asks ahead of any call. They
+    /// wait on until the disk answered ([`Self::was_asked`]), so that a call that comes meanwhile asks for itself.
+    pub fn waits(&self) -> Vec<Folder> {
+        self.named().waits.iter().cloned().collect()
+    }
+
+    /// The disk said where `named` leads.
+    pub fn was_asked(&self, named: &Folder) {
+        let mut state = self.named();
+        if state.waits.remove(named) {
+            state.asked.insert(named.clone());
+        }
+    }
+
     /// The folder that the log holds as `logged`, as it came, or `None` where nobody knows it.
     pub fn folder(&self, logged: &Folder) -> Option<Folder> {
         if !is_masked(logged.as_str()) {
@@ -231,6 +245,8 @@ fn stems(came: &Folder, values: &dyn Finder) -> Option<[(String, String); 2]> {
 
 #[cfg(test)]
 mod tests {
+    use std::slice;
+
     use hive_core::clock::{Clock as _, SimulatedClock};
     use hive_core::id::{NodeId, WorkspaceId};
     use hive_core::time::Timestamp;
@@ -277,6 +293,25 @@ mod tests {
 
     fn folder(text: &str) -> Folder {
         Folder::new(text).expect("a folder")
+    }
+
+    /// One that asks ahead of any call takes nothing away from a call that comes meanwhile.
+    #[test]
+    fn a_folder_that_a_hook_named_waits_until_the_disk_was_asked() {
+        let vault = Vault(vec![("vault:acme/till", "planted-value-02")]);
+        let came = Came::default();
+        let named = folder("/work/planted-value-02/shop");
+        came.names(&named, &vault);
+        assert_eq!(came.waits(), slice::from_ref(&named), "{RULES}");
+        assert_eq!(
+            came.waits(),
+            slice::from_ref(&named),
+            "it waits on: {RULES}"
+        );
+        came.was_asked(&named);
+        came.names(&named, &vault);
+        assert_eq!(came.waits(), [], "it is asked for once: {RULES}");
+        assert_eq!(came.to_ask(), None, "{RULES}");
     }
 
     /// The systems by whose rules the tree spells a folder.

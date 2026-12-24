@@ -191,6 +191,8 @@ pub enum NoFacts {
     NoSpend(Problem),
     /// The files of its place were not read in the time that its hook has.
     Late,
+    /// Its session came to its place after the files for its call were read.
+    Moved,
     /// The log does not hold the folder that its session works in.
     NoPlace,
     /// The log holds that folder without a value of the vault, and nobody knows it as it came

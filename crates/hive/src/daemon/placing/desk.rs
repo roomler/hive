@@ -34,6 +34,12 @@
 //! then, at the time of the call. A call that the harness does not name holds as another does. No result
 //! names it, so its hold ends with the agent that called it or by its time.
 //!
+//! **A result may come before its call**, where the hook of the call lay in the spool of its shim. A worker in the
+//! background has its result as it starts, so that says nothing of its end. The desk keeps what a result said of
+//! its call ([`Desk::ran`], [`Desk::failed`]), and a call that comes later holds its price for that worker, until
+//! that one has spent or ended as every other. After one that failed it holds nothing. After a restart nobody
+//! knows what the result said: the call waits then as one whose result is still to come.
+//!
 //! **An end** of an agent, or of a turn of it, ends what its own calls left, and no more ([`Ends`]): a
 //! worker that goes on while the agent that hosts it is done still waits for the results of its calls,
 //! and a call of an agent that nobody knows ends with no other one. Every call of a session ends with
@@ -67,7 +73,7 @@
 //! **What the desk keeps is in memory.** After a restart no worker waits and nothing is held: a worker
 //! that was called before has no decision here, and shadow mode decides it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use hive_core::event::placement::{Decided, Level};
@@ -83,6 +89,9 @@ use crate::enforce::{Becomes, Spawn, Spawns};
 
 /// The most calls that wait at one time.
 pub const MOST_WAITING: usize = 4_096;
+
+/// Of how many calls the desk keeps what their results said, for a call that comes after its result.
+const MOST_RESULTS: usize = 4_096;
 
 /// The most milliseconds for which a call waits for its result: a day.
 const WAITS_FOR: u64 = 86_400_000;
@@ -101,12 +110,15 @@ struct State {
     open: Option<Open>,
     /// The spawn of an ask that is open and of which the daemon has no facts, and why it has none.
     unknown: Option<(Spawn, String)>,
-    /// The session and the time of the spawn of which the rule said its level last, with that level.
-    level: Option<(SessionId, Timestamp, Level)>,
+    /// The spawn whose level a job asks for just now, by its session and its time, with the level once the rule
+    /// said it. The rule says the level of other calls too, as of one that it answers too late.
+    level: Option<((SessionId, Timestamp), Option<Level>)>,
     /// How many calls came that the harness did not name.
     unnamed: u64,
     /// The calls that were taken back while what became of them, in a later job of the same group, was not.
     undone: BTreeSet<(SessionId, ExternalId)>,
+    /// What the last results said of their calls: the worker that runs, or `None` where the call failed.
+    results: VecDeque<((SessionId, ExternalId), Option<AgentId>)>,
 }
 
 impl State {
@@ -116,6 +128,29 @@ impl State {
         let text = format!(" {} {}", at.unix_millis(), self.unnamed);
         ExternalId::from_reported(&text)
             .unwrap_or_else(|error| unreachable!("two numbers are an id: {error:?}"))
+    }
+
+    /// Keeps what a result said of its call. The hook of the call may come later, or come again.
+    fn said(&mut self, call: (SessionId, ExternalId), worker: Option<AgentId>) {
+        self.results.retain(|(of, _)| *of != call);
+        if self.results.len() >= MOST_RESULTS {
+            self.results.pop_front();
+        }
+        self.results.push_back((call, worker));
+    }
+
+    /// What the result of a call said is taken back: its hook comes again.
+    fn forgets(&mut self, session: SessionId, call: &ExternalId) {
+        self.results
+            .retain(|((of, name), _)| *of != session || name != call);
+    }
+
+    /// What the result of a call said that is known already.
+    fn result_of(&self, call: &(SessionId, ExternalId)) -> Option<Option<AgentId>> {
+        let mut results = self.results.iter().rev();
+        results
+            .find(|(of, _)| of == call)
+            .map(|(_, worker)| *worker)
     }
 
     /// The call `call` of `session` starts no worker, or none that is known: it waits no more, and what is
@@ -273,9 +308,11 @@ impl Desk {
     /// `None` where `ask` is of no call that starts workers. The rule names it with each spawn, and asks here
     /// about none that it judges.
     pub fn level_of(&self, rule: &dyn Rule, ask: &Ask) -> Option<Level> {
+        let of = (ask.session?, ask.at);
+        self.state().level = Some((of, None));
         rule.starts_on(ask)?;
-        let (session, at, level) = self.state().level?;
-        (ask.session == Some(session) && ask.at == at).then_some(level)
+        let (_, level) = self.state().level.take()?;
+        level
     }
 
     /// The list is asked again of the spawn that is laid: nothing became of it yet (the module doc).
@@ -338,6 +375,10 @@ impl Desk {
         if state.waiting.contains_key(&(session, call.clone())) || state.holds.has(session, &call) {
             return (outcome, None);
         }
+        let result = state.result_of(&(session, call.clone()));
+        if result == Some(None) {
+            return (outcome, None);
+        }
         let called = Called {
             at: spawn.at,
             since,
@@ -357,13 +398,17 @@ impl Desk {
             let of = (session, &call);
             state.holds.take(of, price, places, since);
         }
+        state.undone.remove(&(session, call.clone()));
+        if let Some(worker) = result {
+            state.holds.ran(session, &call, worker);
+            return (outcome, Some(Back::Called(session, call)));
+        }
         if state.waiting.len() >= MOST_WAITING {
             let oldest = (state.waiting.iter()).min_by_key(|(_, called)| called.since);
             if let Some(oldest) = oldest.map(|(call, _)| call.clone()) {
                 state.waiting.remove(&oldest);
             }
         }
-        state.undone.remove(&(session, call.clone()));
         state.waiting.insert((session, call.clone()), called);
         (outcome, Some(Back::Called(session, call)))
     }
@@ -377,16 +422,25 @@ impl Desk {
         agent: AgentId,
     ) -> Option<(Called, Back)> {
         let mut state = self.state();
+        state.said((session, call.clone()), Some(agent));
         let called = state.waiting.remove(&(session, call.clone()))?;
         state.holds.ran(session, call, Some(agent));
         let back = Back::Ran(session, call.clone(), called.clone());
         Some((called, back))
     }
 
-    /// The call `call` of `session` ended with no worker, since it was refused or failed: what is held
-    /// for it is given back.
+    /// The call `call` of `session` started no worker, as its shim says, which refused it: what is held for it is
+    /// given back. That is no result of the call. Where another hook of it says that it went on, it holds again.
     pub fn refused(&self, session: SessionId, call: &ExternalId) -> Option<Back> {
         self.state().ends(session, call)
+    }
+
+    /// The call `call` of `session` ended with no worker, as its result says, since it was refused or failed: what
+    /// is held for it is given back, and a hook of it that comes later holds nothing.
+    pub fn failed(&self, session: SessionId, call: &ExternalId) -> Option<Back> {
+        let mut state = self.state();
+        state.said((session, call.clone()), None);
+        state.ends(session, call)
     }
 
     /// Something of `session` ended: what its calls left waits no longer. Another agent of the session goes
@@ -419,10 +473,12 @@ impl Desk {
                     }
                 }
                 Back::Ran(session, call, called) => {
+                    state.forgets(session, &call);
                     state.holds.ran(session, &call, None);
                     state.waits_again((session, call), called);
                 }
                 Back::Ended(session, call, called) => {
+                    state.forgets(session, &call);
                     state.waits_again((session, call), called);
                 }
             }
@@ -502,7 +558,11 @@ impl Spawns for Desk {
     }
 
     fn starts_on(&self, spawn: &Spawn) -> StartsOn {
-        self.state().level = Some((spawn.session, spawn.at, spawn.level));
+        if let Some((of, level)) = &mut self.state().level
+            && *of == (spawn.session, spawn.at)
+        {
+            *level = Some(spawn.level);
+        }
         StartsOn::NotKnown
     }
 }
@@ -1054,9 +1114,9 @@ mod tests {
         desk.open(facts, (of, None), |_, _| false, is_over);
         assert_eq!(desk.stands(), (0, 0), "{RULES}");
         // The oldest goes first.
-        called(&desk, &world, 10, "a");
+        called(&desk, &world, 10, "c");
         let (called_first, _) = desk
-            .ran(session_id(31), &call("a"), agent_id(41))
+            .ran(session_id(31), &call("c"), agent_id(41))
             .expect("the call waits");
         {
             let mut state = desk.state();
@@ -1148,6 +1208,59 @@ mod tests {
         assert_eq!(desk.stands(), (0, 1), "its worker is known: {RULES}");
     }
 
+    /// A worker in the background has its result as it starts, so a call that comes after its result may be the one
+    /// of a worker that has spent nothing yet.
+    #[test]
+    fn a_call_that_comes_after_its_result_holds_for_the_worker_that_the_result_named() {
+        let world = world("desk-after-result");
+        let desk = Desk::default();
+        let session = session_id(31);
+        let is_done = |worker: AgentId| {
+            let facts = world.facts(at(10)).expect("the facts of a test");
+            let next = spawn(at(10), Some("reviewer"), None);
+            desk.open(facts, (next, None), |_, agent| agent == worker, |_| false);
+            desk.leaves();
+        };
+        let ran = desk.ran(session, &call("a"), agent_id(41));
+        assert_eq!(ran, None, "no call waits: {RULES}");
+        let (_, back) = called(&desk, &world, 10, "a");
+        assert_eq!(desk.stands(), (0, 1), "its worker is known: {RULES}");
+        desk.take_back(back);
+        assert_eq!(desk.stands(), (0, 0), "{RULES}");
+        called(&desk, &world, 10, "a");
+        assert_eq!(desk.stands(), (0, 1), "the hook comes again: {RULES}");
+        is_done(agent_id(42));
+        assert_eq!(desk.stands(), (0, 1), "another worker is done: {RULES}");
+        is_done(agent_id(41));
+        assert_eq!(desk.stands(), (0, 0), "its own worker is done: {RULES}");
+
+        // One that failed started no worker.
+        assert_eq!(desk.failed(session, &call("b")), None, "{RULES}");
+        let (_, back) = called(&desk, &world, 10, "b");
+        assert_eq!((back, desk.stands()), (Vec::new(), (0, 0)), "{RULES}");
+
+        // What its shim said is no result: the next hook of the call may say that it went on.
+        assert_eq!(desk.refused(session, &call("c")), None, "{RULES}");
+        called(&desk, &world, 10, "c");
+        assert_eq!(desk.stands(), (1, 1), "{RULES}");
+    }
+
+    /// The oldest result goes where there are too many. Its call waits then as one whose result is to come.
+    #[test]
+    fn the_desk_keeps_what_the_last_results_said_and_no_more() {
+        let world = world("desk-most-results");
+        let desk = Desk::default();
+        let session = session_id(31);
+        for n in 0..=MOST_RESULTS {
+            desk.failed(session, &call(&format!("call-{n}")));
+        }
+        assert_eq!(desk.state().results.len(), MOST_RESULTS, "{RULES}");
+        called(&desk, &world, 10, "call-1");
+        assert_eq!(desk.stands(), (0, 0), "its result is kept: {RULES}");
+        called(&desk, &world, 10, "call-0");
+        assert_eq!(desk.stands(), (1, 1), "the oldest is gone: {RULES}");
+    }
+
     #[test]
     fn a_step_whose_batch_was_not_written_is_taken_back() {
         let world = world("desk-taken-back");
@@ -1187,7 +1300,7 @@ mod tests {
                 let ran = of_two.ran(session, &call("d"), agent_id(43));
                 ran.map(|(_, back)| back)
             } else {
-                of_two.refused(session, &call("d"))
+                of_two.failed(session, &call("d"))
             };
             of_two.take_back(of_call);
             of_two.take_back(later.into_iter().collect());

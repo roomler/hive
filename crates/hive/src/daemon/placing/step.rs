@@ -48,7 +48,7 @@ use hive_core::name::RuleName;
 use hive_core::placement::{AccountRef, DialSetting};
 use hive_core::time::Timestamp;
 use hive_router::budget::{Budget, HELD_FOR, Place};
-use hive_rules::contract::{Ask, Go, Subject};
+use hive_rules::contract::{Action, Ask, Go, Matched, Subject, Verdict};
 use hive_rules::list::Ordered;
 use hive_rules::list::asker::{Asked, Unreached};
 use hive_store::projections::cost::Cost;
@@ -61,7 +61,7 @@ use crate::cli::hook::starts_workers;
 use crate::daemon::ruled::{NotReached, SAID_EVERY_MS, late};
 use crate::enforce::record::{ReachedBudget, Refusal};
 use crate::enforce::worker::Record;
-use crate::enforce::{NAME, SCRIPT, SPAWNS};
+use crate::enforce::{NAME, NOTE, SCRIPT, SPAWNS};
 use crate::rules::hook::{Decided as Asking, NotRecorded, decisions};
 
 /// The tools at whose call the router is asked: those that spawn a worker, and the one that runs a script
@@ -131,11 +131,7 @@ pub fn unanswered(decided: &mut Asking, level: Option<Level>) {
     if answer.go != Go::On {
         return;
     }
-    let why = match why {
-        Unreached::TooLong | Unreached::Busy => "the rules gave no answer in time",
-        Unreached::Panicked => "a rule failed",
-        Unreached::Gone => "nothing asks the rules any more",
-    };
+    let why = why_unreached(*why);
     match closed_at(level).filter(|_| can.refuse) {
         Some(by) => {
             let reason = stopped(why);
@@ -417,15 +413,70 @@ impl Untested {
     }
 }
 
+/// Why nobody knows what a budget has spent.
+const NO_SPEND: &str = "what its budgets have spent does not read";
+
+/// Why the rules gave no answer about a call, in words.
+const fn why_unreached(why: Unreached) -> &'static str {
+    match why {
+        Unreached::TooLong | Unreached::Busy => "the rules gave no answer in time",
+        Unreached::Panicked => "a rule failed",
+        Unreached::Gone => "nothing asks the rules any more",
+    }
+}
+
+/// Whether the rule `name` is one of the router, whose words name what the daemon knows of a call.
+pub fn is_of_router(name: &RuleName) -> bool {
+    [NAME, NOTE].contains(&name.as_str())
+}
+
+/// Whether `words`, which stand beside a call, are those of a rule that is none of the router, by what the rules that
+/// `matched` asked for.
+pub fn is_of_another(matched: &[Matched], words: &str) -> bool {
+    matched.iter().any(|one| {
+        let adds =
+            matches!(&one.verdict, Verdict::Act(Action::AddContext { text }) if text == words);
+        adds && !is_of_router(&one.rule)
+    })
+}
+
+/// Whether `words` are those of a call that nobody could judge ([`stopped`], [`unheld`]). They are the same for each
+/// call and name nothing of it, so they need no look for the values of the vault.
+pub fn names_nothing(words: &str) -> bool {
+    use Unreached::{Busy, Gone, Panicked, TooLong};
+    let of_facts = [
+        NoFacts::Unknown,
+        NoFacts::Late,
+        NoFacts::Moved,
+        NoFacts::NoPlace,
+        NoFacts::Masked,
+        NoFacts::NoCaller,
+        NoFacts::Gone,
+    ];
+    let of_rules = [TooLong, Busy, Panicked, Gone].map(why_unreached);
+    let mut whys = (of_facts.iter().map(why_none))
+        .chain(of_rules)
+        .chain([NO_SPEND]);
+    whys.any(|why| {
+        words == stopped(why)
+            || [true, false]
+                .iter()
+                .any(|&script| words == unheld(script, why))
+    })
+}
+
 /// Why the daemon has no facts of a spawn, in the words that the person reads.
 pub fn why_none(why: &NoFacts) -> &'static str {
     match why {
         NoFacts::Unknown => "the log does not hold its session, its run or its placement",
-        NoFacts::NoSpend(_) => "what its budgets have spent does not read",
+        NoFacts::NoSpend(_) => NO_SPEND,
         NoFacts::Late => "the files that say what holds it were not read in time",
+        NoFacts::Moved => {
+            "its session came to its folder a moment ago, whose files were not read by then"
+        }
         NoFacts::NoPlace => "the log does not hold the folder that its session works in",
         NoFacts::Masked => {
-            "the folder that its session works in has a value of the vault in its path, which the log leaves out, and no hook has named that folder since the daemon started"
+            "the folder that its session works in has a value of the vault in its path, which the log leaves out, and nothing says which folder that is: no hook has named it since the daemon started, or the vault does not hold that value any more (a new session in that folder helps, since the log takes its folder anew)"
         }
         NoFacts::NoCaller => {
             "the id of the agent that makes the call cannot be read, so nobody knows which agent of its session it is"
@@ -570,6 +621,7 @@ impl Unplaced {
 mod tests {
     use std::sync::Arc;
 
+    use hive_api::contract::error::{ErrorCode, Problem};
     use hive_core::clock::{Entropy, NoEntropy};
     use hive_core::event::budget::BudgetPlace;
     use hive_core::id::RANDOM_BYTES;
@@ -950,6 +1002,32 @@ mod tests {
         ] {
             assert_eq!(of(path), wanted, "{path}: {RULES}");
         }
+    }
+
+    /// The words of a call that nobody could judge are known as such, and no others are.
+    #[test]
+    fn the_words_of_a_call_that_nobody_could_judge_name_nothing_of_it() {
+        let spend = Problem::new(ErrorCode::Internal, "/srv/shop does not read");
+        for why in [
+            NoFacts::Unknown,
+            NoFacts::NoSpend(spend),
+            NoFacts::Late,
+            NoFacts::Moved,
+            NoFacts::NoPlace,
+            NoFacts::Masked,
+            NoFacts::NoCaller,
+            NoFacts::Gone,
+        ] {
+            let why = why_none(&why);
+            for words in [stopped(why), unheld(true, why), unheld(false, why)] {
+                assert!(names_nothing(&words), "{words}");
+                assert!(
+                    !names_nothing(&format!("{words} See /srv/shop.")),
+                    "{words}"
+                );
+            }
+        }
+        assert!(!names_nothing(&stopped("the file /srv/shop does not read")));
     }
 
     #[test]

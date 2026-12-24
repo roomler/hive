@@ -23,6 +23,9 @@ const HELD: &str = "planted-value-02";
 /// rules are asked of it from the start of each daemon on (`launching.rs`).
 const SESSION: &str = "5b2d7e90-61c4-4f3a-b8e2-0c9a1d4f7e36";
 
+/// The one of a session that is launched after it.
+const ANOTHER: &str = "5b2d7e90-61c4-4f3a-b8e2-0c9a1d4f7e37";
+
 /// What the harness reads of a call that a budget refuses.
 const BY_THE_BUDGET: &str = "leaves too little for it";
 
@@ -32,6 +35,8 @@ struct Till {
     work: TestHome,
     clock: Arc<SimulatedClock>,
     starts: u64,
+    /// The session that Hive launched, whose hooks come.
+    session: &'static str,
 }
 
 impl Till {
@@ -45,6 +50,7 @@ impl Till {
             work: TestHome::new("came-work").expect("a folder of the test"),
             clock: Arc::new(SimulatedClock::new(at)),
             starts: 0,
+            session: SESSION,
         };
         // The first start gives the home its ids, which the vault needs.
         till.serves().ends();
@@ -60,10 +66,16 @@ impl Till {
         let person = vault::open(home, By::Person).expect("the vault of the person opens");
         let added = person.add(add, Secret::new(HELD.as_bytes().to_vec()));
         added.expect("the value is stored");
-        let record = home.join(SESSIONS).join(SESSION);
+        till.launches(SESSION);
+        till
+    }
+
+    /// The home launched the session `id` as well, whose hooks come from now on.
+    fn launches(&mut self, id: &'static str) {
+        let record = self.files.home.folder().join(SESSIONS).join(id);
         fs::create_dir_all(&record).expect("the folder of the session");
         fs::write(record.join(KEPT), "cut").expect("its record");
-        till
+        self.session = id;
     }
 
     /// The daemon of the home, started anew.
@@ -74,14 +86,17 @@ impl Till {
         let started = started_at(&self.files.home, diagnostics, self.starts, clock);
         lock(&started.hub).reads_ahead_until(Hand::default());
         let (port, token) = (started.port, started.token.clone());
+        let hub = Arc::clone(&started.hub);
         let (stop, served) = serving(started);
         Serves {
+            hub,
             port,
             token,
             said,
             stop,
             served,
             calls: self.starts * 1_000,
+            session: self.session,
         }
     }
 
@@ -106,18 +121,20 @@ impl Till {
 
 /// A daemon that serves.
 struct Serves {
+    hub: Arc<Mutex<Hub<SqliteStore>>>,
     port: u16,
     token: Token,
     said: crate::daemon::diagnostics::Queue,
     stop: oneshot::Sender<()>,
     served: mpsc::Receiver<io::Result<()>>,
     calls: u64,
+    session: &'static str,
 }
 
 impl Serves {
     /// What the harness reads of a hook of the session.
     fn hook(&self, mut hook: serde_json::Value) -> String {
-        hook["session_id"] = SESSION.into();
+        hook["session_id"] = self.session.into();
         let (tested, _) = hive_claude::versions::TESTED[0];
         let version = format!("{HARNESS_VERSION}: {tested}\r\n");
         let path = ("POST", "/hooks/claude-code", &*hook.to_string());
@@ -164,6 +181,23 @@ impl Serves {
         stop_serving(self.stop, &self.served);
         self.said.taken()
     }
+}
+
+/// A pass of shadow mode looks for the checkout of a session by the folder as it came. Where a hook named another text
+/// than the log holds, as by a link, the task of the passes asks the disk where it leads. It does so before a pass, with
+/// no lock held, and not in the job of the writer.
+#[test]
+fn the_task_of_shadow_mode_asks_where_a_named_folder_leads() {
+    let mut till = Till::at("shadow");
+    till.declares(HELD, "1.0");
+    let daemon = till.serves();
+    daemon.starts(&till.folder(HELD));
+    let is_asked = comes(|| lock(&daemon.hub).leads_ahead().is_none());
+    assert!(
+        is_asked,
+        "{RULES}: the folder that the hook named still waits"
+    );
+    daemon.ends();
 }
 
 /// The cap of zero stands in the checkout of the session, or in the main checkout of its worktree, whose own file a
@@ -273,6 +307,46 @@ fn a_cap_in_a_folder_that_holds_a_value_holds_when_the_daemon_started_again() {
     }
 }
 
+/// The log has the handle for good, and once the prints of its value left the vault nothing says which text it
+/// stood for. The session is refused then, whatever its hooks name, and reads what helps. That does help. Until
+/// they are gone, which a check of the vault sees to, the value is found and the budget of its folder holds.
+#[test]
+fn a_session_whose_folder_held_a_value_that_left_the_vault_reads_that_a_new_one_helps() {
+    let mut till = Till::at("enforce");
+    till.declares(HELD, "0.0");
+    let at = till.folder(HELD);
+    let named = serde_json::json!({ "cwd": at });
+    let daemon = till.serves();
+    daemon.starts(&at);
+    daemon.ends();
+    let person = vault::open(till.files.home.folder(), By::Person);
+    let person = person.expect("the vault of the person opens");
+    let handle = "vault:acme/till".to_owned().try_into().expect("a handle");
+    let change = person.remove(&handle).expect("the value leaves the vault");
+    let mut daemon = till.serves();
+    let answer = daemon.calls(&named);
+    assert!(answer.contains(BY_THE_BUDGET), "{RULES}: {answer}");
+    daemon.ends();
+    person.done(change).expect("its prints leave as well");
+    drop(person);
+
+    let mut daemon = till.serves();
+    for _ in 0..2 {
+        let answer = daemon.calls(&named);
+        assert!(answer.contains("\"deny\""), "{RULES}: {answer}");
+        let helps =
+            "or the vault does not hold that value any more (a new session in that folder helps";
+        assert!(answer.contains(helps), "{RULES}: {answer}");
+    }
+    daemon.ends();
+    till.launches(ANOTHER);
+    let mut daemon = till.serves();
+    daemon.starts(&at);
+    let answer = daemon.calls(&named);
+    assert!(answer.contains(BY_THE_BUDGET), "{RULES}: {answer}");
+    daemon.ends();
+}
+
 /// Where nobody can say which files hold the work, or whose call it is, no cap is not what the router reads: the
 /// call is refused at enforce and told at advise, with the reason.
 #[test]
@@ -287,7 +361,7 @@ fn a_call_that_nobody_can_place_is_refused_at_enforce_and_told_at_advise() {
                 "",
                 false,
                 nothing(),
-                "has a value of the vault in its path",
+                "no hook has named it since the daemon started, or the vault does not hold that value any more (a new session in that folder helps",
             ),
             (
                 "plain",

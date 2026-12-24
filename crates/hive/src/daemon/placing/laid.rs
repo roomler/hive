@@ -13,9 +13,10 @@
 //!    them the places of the runs are read that the daemon has not asked yet ([`super::learning`]).
 //!
 //! The job takes what was read for the place that the session runs in ([`Laid::is_of`]), and reads nothing
-//! by itself, whatever was not read: every hook of every session would wait for it. Where the session moved in
-//! the moment between, or the list held no such rule when the hook came, the files are as those that came too
-//! late. A hook of the spool has them read by the drain, before it hands the hook over.
+//! by itself, whatever was not read: every hook of every session would wait for it. Where the list held no such rule
+//! when the hook came, the files are as those that came too late. Where the session moved in the moment between, the
+//! router is not asked either, and the call says that its session came to its folder a moment ago. A hook of the spool
+//! has them read by the drain, before it hands the hook over.
 //!
 //! **A read has an end.** The harness waits for the answer, and the person's other rules stand at the same
 //! call. So the hook waits for the files for half of the time that its answer has ([`Ahead`]). What was not

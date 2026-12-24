@@ -1327,6 +1327,28 @@ mod tests {
         assert_eq!(mains(&stands), [canonical(&main)], "{RULES}");
     }
 
+    /// A session can write another `.git` into its checkout before the next one starts there. So each repository
+    /// that git named for a checkout is kept for the next reading, with the place of which it was said first,
+    /// beside which the disk is asked. That reading takes them all.
+    #[test]
+    fn each_word_of_git_on_a_checkout_is_kept_until_the_next_reading() {
+        let folder = |path: &str| Folder::new(path.to_owned()).expect("a folder");
+        let said = |at: &str, repository: &str| Place {
+            folder: folder(at),
+            checkout: Some(folder("/work/tree")),
+            repository: Some(folder(repository)),
+            ..place(Path::new("/work/tree"))
+        };
+        let first = said("/work/tree/till", "/work/one/.git");
+        let other = said("/work/tree", "/work/two/.git");
+        let known = Worktrees::default();
+        for place in [&first, &other, &said("/work/tree", "/work/one/.git")] {
+            known.hears(place);
+        }
+        assert_eq!(known.heard(), [first, other], "{RULES}");
+        assert!(known.heard().is_empty(), "each is learnt once: {RULES}");
+    }
+
     /// Git names a repository of a worktree in a file that a session can write as often as it likes.
     #[test]
     fn a_worktree_keeps_the_main_checkouts_that_it_had_first() {

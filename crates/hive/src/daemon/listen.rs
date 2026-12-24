@@ -347,7 +347,8 @@
 //! The writer of shadow mode runs its passes on a task of its own (`decide_on_notice`, the module
 //! doc of `router.rs`, The writer of shadow mode). The hub wakes it once a job that answers a
 //! request or a batch of the scheduler is kept, and when the policies change
-//! (`Hub::shadow_notice`), and the task hands a pass to the writer where one is asked for, waits
+//! (`Hub::shadow_notice`), and the task hands a pass to the writer where one is asked for, after
+//! the disk was asked where the folders lead that hooks named meanwhile (`Hub::leads_ahead`), waits
 //! for it outside the lock of the hub, and hands what became of it back (`Hub::shadow_decided`).
 //! The wakes that come while it does so make one pass more after it, so at most one pass waits
 //! beside the one that runs, and a hook is answered before the pass that decides what it started.
@@ -530,7 +531,7 @@ use super::placing::desk::Desk;
 use super::placing::laid::{self, Call, Laid, SoFar};
 use super::placing::step::holds_from;
 use super::readings;
-use super::ruled::{AskedBefore, Since, stated_in};
+use super::ruled::{AskedBefore, Pause, Since, stated_in};
 use super::served::{Aside, Beside, Flight, Reading, Through, Write};
 use super::sources::{Deadline, created, pause, proof_bytes, token_bytes};
 use super::spool::{self, Cut, Drained, SPOOL, Spooled, UNREAD};
@@ -2087,7 +2088,9 @@ impl Drain {
         }
         let call = Call::of(body)?;
         let framed = stated_in(&hook.note);
-        let ahead = with_the_turn(&self.hub, Hub::asks_the_router, |hub| {
+        let of = call.clone();
+        let reads = |hub: &Hub<SqliteStore>| hub.reads_for(&hook.harness, &of, Some(&framed));
+        let ahead = with_the_turn(&self.hub, reads, |hub| {
             let since = Since {
                 at: hub.now(),
                 most: Duration::ZERO,
@@ -3016,15 +3019,28 @@ async fn decide_on_notice(hub: Arc<Mutex<Hub<SqliteStore>>>) {
     };
     loop {
         notice.notified().await;
-        let asked = on_the_hub(&hub, |hub| {
+        let decides = |hub: &mut Hub<SqliteStore>| {
             if hub.shadow_due() {
                 hub.decide_shadow()
             } else {
                 None
             }
-        })
-        .await;
-        if let Some(Some(waiting)) = asked {
+        };
+        // Where a folder waits to be asked for, the disk is asked first, with the hub free.
+        let handed = on_the_hub(&hub, move |hub| {
+            let door = hub.leads_ahead();
+            let waiting = if door.is_none() { decides(hub) } else { None };
+            (door, waiting)
+        });
+        let asked = match handed.await {
+            Some((Some(door), _)) => {
+                let _ = tokio::task::spawn_blocking(move || door.leads()).await;
+                on_the_hub(&hub, decides).await.flatten()
+            }
+            Some((None, waiting)) => waiting,
+            None => None,
+        };
+        if let Some(waiting) = asked {
             let kept = waiting.kept().await;
             let _ = on_the_hub(&hub, move |hub| hub.shadow_decided(kept)).await;
         }
@@ -3836,8 +3852,8 @@ impl Posted {
     {
         let mut kept = waiting.kept().await;
         let mut asks = AskedBefore::default();
-        while let Some(pause) = kept.again() {
-            Deadline::after(pause).await;
+        while let Some(end) = kept.again().map(Pause::end) {
+            end.await;
             asks = asks.next();
             let (asking, handed) = (self.clone(), self.clone());
             let needs = move |hub: &Hub<S>| asking.needs_projections(hub);
@@ -3997,8 +4013,10 @@ where
         return None;
     };
     let (call, harness) = (Call::of(body)?, harness.to_owned());
+    let of = (harness.clone(), call.clone());
+    let needs = move |hub: &Hub<S>| hub.reads_for(&of.0, &of.1, None);
     let reads = move |hub: &mut Hub<S>| hub.reads_ahead(&harness, call, since, None);
-    let ahead = on_the_hub_where(hub, Hub::asks_the_router, reads).await??;
+    let ahead = on_the_hub_where(hub, needs, reads).await??;
     let deadline = ahead.deadline();
     let Some(reading) = ahead.reading else {
         return Some(Arc::new(Laid::Late));
@@ -13640,7 +13658,8 @@ mod tests {
 
     /// The rule of the router gives no answer in time to the call of a worker, as where the machine gives its
     /// thread no time. The hook waits for it with the writer free, so that another one is taken meanwhile, and
-    /// its harness reads what the rule says in the end.
+    /// its harness reads what the rule says in the end. Before each further ask there is a pause, each twice as
+    /// long as the one before it, in which the rule is not asked.
     #[test]
     fn a_call_of_a_worker_waits_for_a_late_rule_and_holds_up_no_other_hook() {
         use super::super::hub::asked::{Launched, WITHIN};
@@ -13664,6 +13683,7 @@ mod tests {
 
         let over = OverHttp::started("http-again");
         let ((began, begins), (go, goes)) = (mpsc::channel(), mpsc::channel());
+        let ((paused, pauses), ends) = (mpsc::channel(), super::super::sources::Hand::default());
         let definitions = Definitions {
             settings: Settings {
                 router: Some(Level::Enforce),
@@ -13689,6 +13709,11 @@ mod tests {
             let mut hub = lock(&over.hub);
             hub.ruled_by(Arc::clone(&rules), Duration::from_millis(1));
             hub.launched_by(Launched::with("s", tested));
+            let (paused, ends) = (Mutex::new(paused), ends.clone());
+            hub.pauses_by(Arc::new(move |pause| {
+                let _ = lock(&paused).send(pause);
+                ends.deadline()
+            }));
         }
         let takes = |session: &str| {
             let start = over.hook(&over.token, &session_start(session), "");
@@ -13713,14 +13738,114 @@ mod tests {
         let version = format!("{HARNESS_VERSION}: {tested}\r\n");
         let asked = over.hook(&over.token, &call.to_string(), &version);
         assert_eq!(begins.recv_timeout(WAIT), Ok(()), "the rule is asked");
+        let first = pauses.recv_timeout(WAIT).expect("a pause follows");
         takes("beside");
         assert_eq!(called(), 0, "nothing is written of the call yet");
+        assert!(pauses.try_recv().is_err(), "no ask in the pause");
+        ends.pass();
+        let second = pauses.recv_timeout(WAIT).expect("another pause follows");
+        assert_eq!(second, first * 2, "each is twice as long");
         lock(&over.hub).ruled_by(rules, WITHIN);
         drop(go);
         let answer = rest_of(&asked).expect("the call is answered");
         let answer = String::from_utf8_lossy(&answer).into_owned();
         assert!(answer.contains("the budget is reached"), "{answer}");
         assert_eq!(called(), 1, "it is taken once");
+        stop_serving(over.stop, &over.served);
+    }
+
+    /// The call of a worker in a session that the person started waits for no turn at the projections before
+    /// its job, though the list asks the router: nothing is read for it. So it is for a hook of the spool. In a
+    /// session that Hive launched it takes the turn, since the place of its run stands there.
+    #[test]
+    fn a_call_of_a_worker_in_a_session_of_the_person_waits_for_no_projections() {
+        use super::super::hub::asked::WITHIN;
+        use super::super::hub::has_the_turn;
+        use crate::daemon::ruled::Launches;
+        use crate::rules::making::{Definitions, NoProfiles};
+        use crate::rules::order::Settings;
+        use hive_adapter::HarnessVersion;
+        use hive_core::event::placement::Level;
+
+        /// The launches of a home that launched one session, which say each session that they are asked of.
+        struct Asked(Mutex<mpsc::Sender<String>>);
+        impl Launches for Asked {
+            fn version(&self, _: &str, session: &str) -> Option<HarnessVersion> {
+                let _ = lock(&self.0).send(session.to_owned());
+                let (tested, _) = hive_claude::versions::TESTED[0];
+                (session == "launched")
+                    .then(|| HarnessVersion::from_reported(tested).expect("a version"))
+            }
+        }
+
+        let over = OverHttp::started("http-by-hand");
+        let definitions = Definitions {
+            settings: Settings {
+                router: Some(Level::Enforce),
+                ..Settings::default()
+            },
+            rules: Vec::new(),
+        };
+        let started = Rules::start_with(
+            over.home.folder(),
+            Ok(definitions),
+            Arc::new(NoProfiles),
+            false,
+            Arc::new(Desk::default()),
+        );
+        let (rules, _) = started.expect("the asker of the test starts");
+        for session in ["by-hand", "launched", "by-spool"] {
+            let start = over.hook(&over.token, &session_start(session), "");
+            rest_of(&start).expect("the start of a session is answered");
+        }
+        let (says, asked) = mpsc::channel();
+        {
+            let mut hub = lock(&over.hub);
+            hub.ruled_by(Arc::new(rules), WITHIN);
+            hub.launched_by(Arc::new(Asked(Mutex::new(says))));
+        }
+        let call_of = |session: &str| {
+            let call = serde_json::json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": session,
+                "prompt_id": "p1",
+                "cwd": "/work/shop",
+                "tool_name": "Agent",
+                "tool_use_id": format!("of-{session}"),
+                "tool_input": { "subagent_type": "reviewer", "prompt": "read it" },
+            });
+            call.to_string()
+        };
+        let calls = |session: &str| over.hook(&over.token, &call_of(session), "");
+        let stamp = Stamp {
+            at: lock(&over.hub).now(),
+            seed: [0x57; 16],
+        };
+        let (home, input) = (over.home.folder(), call_of("by-spool"));
+        let note = spool::Note::default();
+        let input = input.as_bytes();
+        spool::keep_noted(home, "claude-code", &stamp, &note, input, &spool::BOUND)
+            .expect("the hook is kept");
+        let drain = drain_over(&over.home, &over.hub, (over.port, &over.token));
+        let asked_of = |session: &str| {
+            while asked.recv_timeout(WAIT).expect("the launches are asked") != session {}
+        };
+        let (by_hand, launched, passed) = has_the_turn(&over.hub, || {
+            let by_hand = calls("by-hand");
+            // Whether files are to be read for it is asked before its job: once whether that needs the turn, and
+            // once as the hub would read ahead. A turn that it waited for would hold up both.
+            asked_of("by-hand");
+            asked_of("by-hand");
+            let launched = calls("launched");
+            asked_of("launched");
+            let passed = thread::spawn(move || drain.pass().is_ok());
+            asked_of("by-spool");
+            (by_hand, launched, passed)
+        });
+        assert!(passed.join().expect("no panic"), "the drain passes");
+        for call in [by_hand, launched] {
+            rest_of(&call).expect("the call is answered once the turn is free");
+        }
         stop_serving(over.stop, &over.served);
     }
 
