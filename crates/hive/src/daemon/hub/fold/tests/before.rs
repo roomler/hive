@@ -269,15 +269,13 @@ fn the_parts_of_a_group_and_the_group_of_a_part_are_read_before_the_lock() {
         let Writes::Own(store) = &mut hub.writes else {
             panic!("the hub writes its store");
         };
-        let brought = back
-            .bring(
-                &mut lock(&viewed),
-                store,
-                read_own,
-                core::slice::from_ref(&key),
-            )
-            .expect("the group comes back");
-        assert!(brought, "{name}: {key:?} brings the group back");
+        back.bring(
+            &mut lock(&viewed),
+            store,
+            read_own,
+            core::slice::from_ref(&key),
+        )
+        .expect("the group comes back");
         let back = sessions_of(tree_of(&hub.projections()));
         assert!(
             sessions.iter().all(|session| back.contains(session)),

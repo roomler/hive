@@ -1887,9 +1887,14 @@ impl<S> Back<S> {
     /// of a hook, of telemetry and of an import of transcripts alike, so that the ingest files a late
     /// event of a folded group as it would have before the fold, and writes no second start of its
     /// run. Where `events` name a run, an agent, a session or a harness id that the writer's tree
-    /// does not hold, it brings back each group that they find folded ([`Back::bring`]), before
-    /// the job takes them: `true` where it did, and the job observes its input again where it
-    /// observes one.
+    /// does not hold and that the rows find folded, it brings back each group that they name
+    /// ([`Back::bring`]), before the job takes them: `true` where it did, and the job observes its
+    /// input again where it observes one. Where the rows find no such key, as for a new session, it
+    /// reads no more and leaves the projections alone.
+    ///
+    /// The keys that the writer's tree holds are among those brought back: a step may have folded
+    /// their group while this job waited, and the job of its rows stands behind this one. The tree
+    /// that this job takes from the projections would then not hold the group.
     pub(super) fn door(
         &self,
         viewed: &mut Viewed,
@@ -1897,11 +1902,16 @@ impl<S> Back<S> {
         view: Viewing<S>,
         events: &[Event],
     ) -> Result<bool, StoreError> {
-        let keys = Self::missed(&viewed.tree, events);
-        if keys.is_empty() {
+        let keys = Self::named(&viewed.tree, events);
+        let mut found = false;
+        for key in keys.iter().filter(|key| !viewed.tree.holds(key)) {
+            found = found || !self.joined.found(key)?.is_empty();
+        }
+        if !found {
             return Ok(false);
         }
-        self.bring(viewed, writer, view, &keys)
+        self.bring(viewed, writer, view, &keys)?;
+        Ok(true)
     }
 
     /// The settle of the job that holds this door, beside the job's own (`then`): where the job is
@@ -1919,24 +1929,23 @@ impl<S> Back<S> {
         }
     }
 
-    /// The runs, agents, sessions and harness ids that `events` name that `tree` does not hold.
-    pub(super) fn missed(tree: &Tree, events: &[Event]) -> Vec<Key> {
+    /// The runs, agents, sessions and harness ids that `events` name, by what `tree` knows of them.
+    fn named(tree: &Tree, events: &[Event]) -> Vec<Key> {
         let mut keys: Vec<Key> = events
             .iter()
             .flat_map(|event| tree.named(event))
-            .filter(|key| !matches!(key, Key::Event(_)) && !tree.holds(key))
+            .filter(|key| !matches!(key, Key::Event(_)))
             .collect();
         keys.sort();
         keys.dedup();
         keys
     }
 
-    /// Brings back into the projections each group that `keys` find folded, removes its rows in
-    /// this job, and takes the writer's tree again from the projections, so that the job observes
-    /// its input again: `true` where it did. Where the rows find no key folded, as for a new
-    /// session, it reads no more and leaves the projections alone. A group that the projections
-    /// brought back themselves is in the writer's tree already, as the job that removed its rows
-    /// took that tree again ([`Hub::unfold_back`]).
+    /// Brings back into the projections each group that `keys` find folded and that they do not hold,
+    /// removes its rows in this job, and takes the writer's tree again from the projections, so that
+    /// the job observes its input again. A group that the projections brought back themselves is in
+    /// the writer's tree already, as the job that removed its rows took that tree again
+    /// ([`Hub::unfold_back`]).
     ///
     /// The events of the groups are read before the lock of the projections, and the projections take
     /// them under it (`fold/before.rs`), so that no request waits for a read as long as a session.
@@ -1946,14 +1955,7 @@ impl<S> Back<S> {
         writer: &mut S,
         view: Viewing<S>,
         keys: &[Key],
-    ) -> Result<bool, StoreError> {
-        let mut found = false;
-        for key in keys {
-            found = found || !self.joined.found(key)?.is_empty();
-        }
-        if !found {
-            return Ok(false);
-        }
+    ) -> Result<(), StoreError> {
         let rows = self.joined.as_ref();
         let mut before = Before::new();
         let mut projections = before.read_for(
@@ -1977,8 +1979,7 @@ impl<S> Back<S> {
         drop(projections);
         // The events that were read go once nothing waits for the projections.
         drop(before);
-        viewed.again(taken, writer, view)?;
-        Ok(true)
+        viewed.again(taken, writer, view)
     }
 }
 
