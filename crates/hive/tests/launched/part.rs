@@ -2310,6 +2310,52 @@ fn joins_through_an_absorbed_run(ended_before: bool) {
     }
 }
 
+/// A launch into a run of which the log holds no start is refused, also where the run around a session that
+/// stands in its tree has one, in the project of the launch: that start is not the start of the named run.
+#[test]
+fn a_launch_into_a_run_without_a_start_is_refused_whatever_runs_stand_around_it() {
+    let home = Home::new("launched-part-no-start").expect("a folder");
+    let daemon = Daemon::new(home.folder());
+    let mut seams = every_seam(home.folder());
+    let parent = AgentId::new(at(), [31; RANDOM_BYTES]);
+    seams.placement = Some(Arc::new(Placements(Some(parent))));
+    let mut launched = part(seams, home.folder(), &Arc::new(Taken::default()));
+    daemon.start(&mut launched);
+    let id = ExternalId::from_reported("by-hand").expect("an id");
+    let session = SessionId::derived(&harness(), None, &id);
+    let into = |run: RunId| {
+        let mut body = launch_body("Pick the pears.");
+        body["run"] = serde_json::json!(run);
+        body["project"] = serde_json::json!(ProjectId::new(at(), [44; RANDOM_BYTES]));
+        recording(&launched, "sessions.launch", None, &body)
+            .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status))
+            .beside([session])
+    };
+    let absent = into(RunId::new(at(), [77; RANDOM_BYTES]));
+    let around = into(RunId::derived(session));
+    let versions = launched.versions();
+    // The part goes first, so that none of the launches begins.
+    drop(launched);
+    hook_after(
+        &daemon,
+        versions,
+        0,
+        &id,
+        "SessionStart",
+        r#","source":"startup""#,
+    );
+    let decided = daemon.memory.run(|writing| absent.record(writing));
+    assert!(
+        matches!(decided, Ok(Decided::Refused(answer)) if answer.status == 422),
+        "the start of a run beside it was taken for that of the run: look at not_joined in crates/hive/src/daemon/launched/commands.rs"
+    );
+    let decided = daemon.memory.run(|writing| around.record(writing));
+    assert!(
+        matches!(decided, Ok(Decided::Recorded { .. })),
+        "the run around the session has a start, and a launch into it is refused"
+    );
+}
+
 /// The text of the report of the importer that the session of `start` resumed the conversation `earlier`.
 fn resumed(start: &Event, earlier: ExternalId) -> String {
     use hive_core::event::ReportKey;
