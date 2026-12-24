@@ -407,12 +407,8 @@ fn no_two_kinds_share_a_pattern() {
     assert_eq!(names.len(), count, "two kinds share a name: {names:?}");
 }
 
-#[test]
-fn the_registry_names_no_crate_of_hive_but_the_core() {
-    // The code layout of docs/architecture.md: the registry is below the router and the
-    // orchestrator. Its manifest names `hive-core` alone among the crates of Hive, and the test kit
-    // as a dev-dependency.
-    let manifest = include_str!("../Cargo.toml");
+/// The crates of Hive that a manifest names, by the table that names them.
+fn crates_of_hive(manifest: &str) -> BTreeMap<&str, Vec<&str>> {
     let mut table = "";
     let mut named: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for line in manifest.lines().map(str::trim) {
@@ -423,9 +419,19 @@ fn the_registry_names_no_crate_of_hive_but_the_core() {
             named.entry(table).or_default().push(name);
         }
     }
-    assert_eq!(
-        named.get("[dependencies]").map(Vec::as_slice),
-        Some(&["hive-core"][..])
+    named
+}
+
+#[test]
+fn the_registry_builds_on_the_core_and_the_rules_alone() {
+    // The code layout of docs/architecture.md: the registry is below the router and the
+    // orchestrator. Its manifest names `hive-core` among the crates of Hive, may name `hive-rules` for
+    // the forms that the sanitizer searches by, and names the test kit as a dev-dependency.
+    let named = crates_of_hive(include_str!("../Cargo.toml"));
+    let builds_on = named.get("[dependencies]").map(Vec::as_slice);
+    assert!(
+        matches!(builds_on, Some(["hive-core"] | ["hive-core", "hive-rules"])),
+        "{builds_on:?}"
     );
     assert_eq!(
         named.get("[dev-dependencies]").map(Vec::as_slice),
@@ -435,6 +441,15 @@ fn the_registry_names_no_crate_of_hive_but_the_core() {
         named.keys().copied().collect::<Vec<_>>(),
         ["[dependencies]", "[dev-dependencies]"],
         "a crate of Hive is named under another table of the manifest"
+    );
+    // The crate of the rules names the core alone, so nothing above the registry comes in with it.
+    let rules = crates_of_hive(include_str!("../../hive-rules/Cargo.toml"));
+    assert_eq!(
+        rules.into_iter().collect::<Vec<_>>(),
+        [
+            ("[dependencies]", vec!["hive-core"]),
+            ("[dev-dependencies]", vec!["hive-core"])
+        ]
     );
 }
 
