@@ -1316,7 +1316,6 @@ mod tests {
     use hive_api::contract::cursor::AnyUuid;
     use hive_api::contract::live::{CaughtUp, EventItem, Frame, Reset, ResetReason};
     use hive_api::contract::query::Day;
-    use hive_api::contract::views::{ApiVersion, Installation};
     use hive_core::clock::SimulatedClock;
     use hive_core::id::{NodeId, PersonId, RunId};
     use hive_core::strategy::examples;
@@ -1350,18 +1349,17 @@ mod tests {
                 cursor: cursor(n),
                 at,
             },
-            installation: Installation {
-                api: ApiVersion {
-                    major: 1,
-                    revision: 0,
-                },
-                build: "0.1.0".to_owned(),
-                node: NodeId::new(start(), [1; 10]),
-                person: PersonId::new(start(), [2; 10]),
-                zone: "UTC".to_owned(),
-                serves: Vec::new(),
-                reserved: Vec::new(),
-            },
+            // Read as an answer is, so a name that the contract gains needs no line here.
+            installation: serde_json::from_value(serde_json::json!({
+                "api": {"major": 1, "revision": 0},
+                "build": "0.1.0",
+                "node": NodeId::new(start(), [1; 10]),
+                "person": PersonId::new(start(), [2; 10]),
+                "zone": "UTC",
+                "serves": [],
+                "reserved": [],
+            }))
+            .expect("an installation"),
             day: Day::try_from("2026-12-06".to_owned()).expect("a day"),
             nodes: Vec::new(),
             projects: Vec::new(),
