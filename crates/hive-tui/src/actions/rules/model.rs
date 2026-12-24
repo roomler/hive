@@ -533,7 +533,7 @@ impl World {
             "projects": projects, "rules": rules, "gone_projects": gone_projects, "gone": gone});
         let read: DeclaredRules = serde_json::from_value(item.clone()).expect("an answer");
         item["declared"] = json!(read.spelled().reference());
-        item
+        super::tests::written(item, &read)
     }
 }
 
