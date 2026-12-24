@@ -709,14 +709,17 @@ fn the_words_of_a_call_go_with_its_request_as_they_stand_on_the_line() {
     );
     let twice = line.replace(r#""input":"#, r#""input":{"command":"pwd"},"input":"#);
     for odd in [&twice, &whole.replace(r#"{"command":"ls"}"#, "null")] {
-        assert_eq!(waits(odd.as_bytes()), None, "{odd}");
+        let Some(Waits::Asked(_, waiting)) = waits(odd.as_bytes()) else {
+            panic!("nobody hears that it waits: {odd}");
+        };
+        assert!(!waiting.whole, "{odd}");
         assert_eq!(observe_call(odd.as_bytes()).asked, [], "{odd}");
     }
 }
 
 /// A `can_use_tool` opens a request under the id of its call, with the id of the request and the
-/// input that an answer names, and one that lacks its id, its tool, its call or its input opens
-/// none.
+/// input that an answer names. One that lacks its id, its tool, its call or its input waits as well, and
+/// is not whole, so that no answer goes to it: it holds what the line says of it.
 #[test]
 fn a_request_waits_under_its_call_with_its_id_and_its_input() {
     assert_eq!(
@@ -728,9 +731,11 @@ fn a_request_waits_under_its_call_with_its_id_and_its_input() {
                 request: "2a7e4c1b-3d9f-4b8a-a6c5-7e1d0f2b9c38".into(),
                 tool: "Bash".into(),
                 input: raw(r#"{"command":"ls"}"#),
+                whole: true,
             }
         ))
     );
+    let mut odd = Vec::new();
     for field in [
         "/request_id",
         "/request/tool_name",
@@ -743,11 +748,28 @@ fn a_request_waits_under_its_call_with_its_id_and_its_input() {
             .and_then(Value::as_object_mut)
             .unwrap()
             .remove(name);
-        assert_eq!(waits(&bytes(&line)), None, "{field}");
+        odd.push((field, line));
     }
-    let mut null = asked("Bash", CALL);
-    null["request"]["input"] = Value::Null;
-    assert_eq!(waits(&bytes(&null)), None, "an input of null is none");
+    for (field, value) in [
+        ("/request/input", Value::Null),
+        ("/request_id", json!(7)),
+        ("/request/tool_name", json!(7)),
+        ("/request/tool_use_id", json!("")),
+        ("/request/agent_id", json!(7)),
+    ] {
+        let mut line = asked("Bash", CALL);
+        let (at, name) = field.rsplit_once('/').unwrap();
+        line.pointer_mut(at).unwrap()[name] = value;
+        odd.push((field, line));
+    }
+    for (field, line) in odd {
+        let Some(Waits::Asked(call, waiting)) = waits(&bytes(&line)) else {
+            panic!("{field}: nobody hears that it waits: {line}");
+        };
+        assert!(!waiting.whole && !waiting.names(&call), "{field}: {line}");
+        let says: Value = serde_json::from_str(waiting.input.get()).unwrap();
+        assert_eq!(says, line["request"], "{field}");
+    }
     let mut other = asked("Bash", CALL);
     other["request"]["subtype"] = json!("interrupt");
     assert_eq!(waits(&bytes(&other)), None);

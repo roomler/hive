@@ -51,14 +51,16 @@ use hive_core::account::Limit;
 use hive_core::actor::Actor;
 use hive_core::body::BodyRef;
 use hive_core::clock::{Clock, SeededEntropy, SimulatedClock};
-use hive_core::event::permission::PermissionVerdict;
-use hive_core::event::{Data, EventId, KindName, Source};
+use hive_core::event::permission::{PermissionVerdict, Requested};
+use hive_core::event::{
+    Data, Event, EventFields, EventId, EventKey, KindName, ReadEvent, Source, turn,
+};
 use hive_core::id::{
     AccountFingerprint, AgentId, ExternalId, NodeId, PersonId, ProjectId, RANDOM_BYTES, RunId,
     SessionId, TurnId, WorkspaceId,
 };
 use hive_core::placement::{AccountRef, Placement, PlacementFields};
-use hive_core::spine::EndCause;
+use hive_core::spine::{EndCause, TurnEndCause};
 use hive_core::time::Timestamp;
 use hive_store::contract::{Entry, MemoryStore, Reader, Scope, Store as _, StoreId, Writer};
 use hive_testkit::fake::claude::HARNESS;
@@ -247,6 +249,20 @@ impl Taken {
             .collect()
     }
 
+    /// The turn of each request of a permission that the intake took of `session`.
+    fn asked_in(&self, session: SessionId) -> Vec<Option<TurnId>> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&session)
+            .into_iter()
+            .flatten()
+            .flat_map(|(_, observed)| observed.events.iter())
+            .filter(|event| matches!(event.data, Data::PermissionRequested(_)))
+            .map(|event| event.turn)
+            .collect()
+    }
+
     /// The account and the time of each limit that the intake took of `session`.
     fn limited(&self, session: SessionId) -> Vec<(AccountRef, Timestamp)> {
         self.0
@@ -349,14 +365,7 @@ impl Observing for Standing {
 /// A daemon that knows nothing of any session but the call `call-1` of `Bash`, which it holds open in
 /// each once it is told so.
 #[derive(Clone, Default)]
-struct HeldLater(Arc<AtomicBool>, Arc<AtomicUsize>);
-
-impl HeldLater {
-    /// How often a line of a stream was read against what the daemon holds.
-    fn looks(&self) -> usize {
-        self.1.load(Ordering::SeqCst)
-    }
-}
+struct HeldLater(Arc<AtomicBool>);
 
 impl KnownSessions for HeldLater {
     fn session(&self, _: &ExternalId) -> Option<Tree> {
@@ -386,7 +395,6 @@ impl KnownSessions for HeldLater {
 
 impl Observing for HeldLater {
     fn with(&self, observe: &mut dyn FnMut(&Cx<'_>)) {
-        self.1.fetch_add(1, Ordering::SeqCst);
         observe(&Cx::new(
             NodeId::new(at(), [7; RANDOM_BYTES]),
             &SimulatedClock::new(at()),
@@ -5115,12 +5123,108 @@ fn asking_of(
     (daemon, launched, session, folder, taken)
 }
 
+/// Writes that the turn `turn` of the own agent of `session` started, or that it ended, into the log of
+/// `daemon` as the hooks tell it.
+fn the_turn(daemon: &Daemon, session: SessionId, turn: TurnId, data: Data) {
+    written(daemon, session, turn, Source::Hook, data);
+}
+
+/// Writes `data`, which `source` told of the turn `turn` of the own agent of `session`, into the log of
+/// `daemon`.
+fn written(daemon: &Daemon, session: SessionId, turn: TurnId, source: Source, data: Data) {
+    let mut stores = daemon
+        .memory
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let texts = events(&stores.written.reader());
+    let of_the_session = texts
+        .iter()
+        .filter_map(|text| text.parse::<ReadEvent>().ok())
+        .find_map(|event| match event {
+            ReadEvent::Read(event) if event.session == Some(session) => Some(event),
+            _ => None,
+        })
+        .expect("an event of the session");
+    let count = u8::try_from(texts.len()).expect("a short log");
+    let event = Event::new(EventFields {
+        id: match &data {
+            Data::PermissionRequested(Requested {
+                harness_id: Some(call),
+                ..
+            }) => EventId::derived(&EventKey {
+                session,
+                kind: KindName::of::<Requested>(),
+                harness_id: call.clone(),
+            }),
+            _ => EventId::new(at(), [count; RANDOM_BYTES]),
+        },
+        at: Timestamp::from_unix_millis(at().unix_millis() + i64::from(count)).expect("a time"),
+        node: of_the_session.node,
+        source,
+        run: of_the_session.run,
+        agent: of_the_session.agent,
+        session: Some(session),
+        turn: Some(turn),
+        actor: None,
+        data,
+    })
+    .expect("an event of a turn");
+    stores
+        .written
+        .append(vec![serde_json::to_string(&event).expect("JSON")])
+        .expect("the event is written");
+    // The log of the part reads what is committed.
+    stores.commit();
+}
+
 /// A launched session asks for the permission of a call before the daemon holds that call, as where the
 /// hook that tells of it still waits in the spool. The part looks at the request again until the
-/// daemon holds the call, and gives it to the intake then, once, though the session writes nothing
-/// more. Of one that waits long the daemon's log says, once, that nobody was asked.
+/// daemon holds the call, and gives it to the intake then, though the session writes nothing more. One
+/// whose call does not come within half a minute reaches the intake without it, in the last turn that the log
+/// names, and the daemon's log says so: a turn goes on after an end where a hook of the person keeps the
+/// agent going, and the hooks of its start or of all of it can be lost. Each reaches the intake once, and
+/// the person's yes reaches the session.
 #[test]
 fn a_request_that_a_session_wrote_before_its_call_is_held_reaches_the_intake_later() {
+    let starts = |prompt| {
+        (
+            prompt,
+            Data::TurnStarted(turn::Started { harness_id: None }),
+        )
+    };
+    let ends = |prompt| {
+        let cause = TurnEndCause::Finished {};
+        (prompt, Data::TurnEnded(turn::Ended { cause }))
+    };
+    let another = Data::PermissionRequested(Requested {
+        harness_id: None,
+        class: None,
+        tool: ExternalId::from_reported("Bash").expect("a word"),
+    });
+    asked_early(None, vec![]);
+    for (expected, told) in [
+        ("prompt-1", vec![starts("prompt-1")]),
+        ("prompt-1", vec![starts("prompt-1"), ends("prompt-1")]),
+        (
+            "prompt-2",
+            vec![starts("prompt-1"), ends("prompt-1"), ("prompt-2", another)],
+        ),
+        (
+            "prompt-2",
+            vec![starts("prompt-1"), starts("prompt-2"), ends("prompt-1")],
+        ),
+        ("hive-untold", vec![]),
+        ("prompt-1", vec![ends("prompt-1")]),
+    ] {
+        asked_early(Some(expected), told);
+    }
+}
+
+/// The request of the test above. Where its call is `lost`, it is raised in the turn of that name, after
+/// the log took `told` of the turns so named, and where it is not, the daemon holds the call later.
+fn asked_early(lost: Option<&str>, told: Vec<(&str, Data)>) {
+    let comes = lost.is_none();
     let home = Home::new("launched-part-early").expect("a folder");
     let _ends = Ends(home.folder().to_owned());
     let kit = installed(home.folder());
@@ -5147,20 +5251,21 @@ fn a_request_that_a_session_wrote_before_its_call_is_held_reaches_the_intake_lat
     let pass = |millis| {
         clock.advance(hive_core::time::Duration::from_millis(millis).expect("a duration"));
     };
-    let says = || daemon.diagnosed().matches("nobody was asked").count();
+    let says = || {
+        daemon
+            .diagnosed()
+            .matches("which the daemon does not hold")
+            .count()
+    };
     assert_eq!((taken.requested(session), says()), (vec![], 0));
-    daemon.within("the daemon's log says that nobody was asked", || {
-        pass(1_000);
-        says() == 1
-    });
-    assert!(daemon.diagnosed().contains("call-1"), "{}", daemon.said());
-    let looked = held.looks();
-    daemon.within("the part looks at the request again and again", || {
-        pass(1_000);
-        held.looks() >= looked + 3
-    });
-    assert_eq!(says(), 1, "it is said once: {}", daemon.diagnosed());
-    held.0.store(true, Ordering::SeqCst);
+    held.0.store(comes, Ordering::SeqCst);
+    let turn = |prompt: &str| {
+        let id = ExternalId::from_reported(prompt).expect("an id of a prompt");
+        TurnId::derived(session, &id)
+    };
+    for (prompt, data) in told {
+        the_turn(&daemon, session, turn(prompt), data);
+    }
     daemon.within(
         "the request reaches the intake: look at Listener in crates/hive/src/daemon/launched/part.rs",
         || {
@@ -5175,7 +5280,133 @@ fn a_request_that_a_session_wrote_before_its_call_is_held_reaches_the_intake_lat
         Outcome::Reached
     );
     assert_eq!(taken.requested(session), ["call-1"], "once");
-    assert_eq!(says(), 1, "{}", daemon.diagnosed());
+    daemon.within("the daemon's log says so", || says() == usize::from(!comes));
+    let said = daemon.diagnosed();
+    assert_eq!(says(), usize::from(!comes), "{said}");
+    if let Some(expected) = lost {
+        assert_eq!(
+            taken.asked_in(session),
+            [Some(turn(expected))],
+            "{expected}: look at last_turn in crates/hive/src/daemon/launched/part.rs"
+        );
+    }
+    assert_eq!(
+        said.contains("the person is asked by what"),
+        !comes,
+        "{said}"
+    );
+}
+
+/// A launched session whose process ends while it waits for a permission of a call that the daemon does
+/// not hold: nobody is asked on its behalf half a minute later, and the daemon's log says so.
+#[test]
+fn a_request_of_a_session_that_ended_is_not_raised() {
+    let home = Home::new("launched-part-over").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let steps = vec![
+        Step::Start { resumed_from: None },
+        Step::Await(Awaited::FollowUp),
+        asks("call-1", "Bash"),
+        Step::End { exit: 1 },
+    ];
+    let mut daemon = Daemon::new(home.folder()).with_kit(&kit, steps);
+    let clock = Arc::new(SimulatedClock::new(at()));
+    daemon.clock = Arc::clone(&clock) as Arc<dyn Clock>;
+    let taken = Arc::new(Taken::default());
+    let launched = part_observing(
+        HeldLater::default(),
+        every_seam(home.folder()),
+        Arc::clone(&taken) as Arc<dyn Intake>,
+        helper(&kit, AGAIN_MOST),
+        &[Capability::AnswerPermission],
+    );
+    let (daemon, _launched, session, folder, taken) = asking_of(&home, daemon, launched, taken);
+    daemon.within("the keeper of the session goes", || {
+        !folder.join(REACH).exists()
+    });
+    let pass = || clock.advance(hive_core::time::Duration::from_millis(100).expect("a duration"));
+    daemon.within(
+        "the daemon's log says that nobody was asked: look at runs in crates/hive/src/daemon/launched/part.rs",
+        || {
+            pass();
+            daemon
+                .diagnosed()
+                .contains("the permission of its call call-1 and waits no longer")
+        },
+    );
+    assert_eq!(taken.requested(session), Vec::<String>::new());
+}
+
+/// A launched session asks for permissions of calls that the daemon does not hold, and its turn ends before
+/// the part looks for them. Nobody is asked any more, and the daemon's log says so of each once. It says
+/// nothing of one that the log of the session holds, as of each that was asked before a restart, after
+/// which the stream is read again: neither of one that names its call nor of one that cannot. An id of
+/// two lines stays in the one line of the log.
+#[test]
+fn a_request_that_closes_before_the_person_is_asked_is_said_in_the_daemons_log() {
+    let home = Home::new("launched-part-unasked").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let steps = vec![
+        Step::Start { resumed_from: None },
+        Step::Await(Awaited::FollowUp),
+        asks("call-1", "Bash"),
+        asks("call-2", &"B".repeat(300)),
+        asks("call-3", "Bash"),
+        // The last that closes, so that the others were looked for once it is said.
+        asks("call-4\nof two lines", "Bash"),
+        Step::Stop,
+        Step::Await(Awaited::FollowUp),
+        Step::End { exit: 0 },
+    ];
+    let mut daemon = Daemon::new(home.folder()).with_kit(&kit, steps);
+    let clock = Arc::new(SimulatedClock::new(at()));
+    daemon.clock = Arc::clone(&clock) as Arc<dyn Clock>;
+    let taken = Arc::new(Taken::default());
+    let launched = part_observing(
+        HeldLater::default(),
+        every_seam(home.folder()),
+        Arc::clone(&taken) as Arc<dyn Intake>,
+        helper(&kit, AGAIN_MOST),
+        &[Capability::AnswerPermission],
+    );
+    let (daemon, _launched, session, folder, taken) = asking_of(&home, daemon, launched, taken);
+    daemon.within("the turn of the session ends", || {
+        std::fs::read_to_string(folder.join(STREAM))
+            .is_ok_and(|stream| stream.contains(r#""type":"result""#))
+    });
+    let word = |word: &str| ExternalId::from_reported(word).expect("a word");
+    let turn = TurnId::derived(session, &word("prompt-1"));
+    for (harness_id, tool) in [(Some(word("call-1")), "Bash"), (None, "unread")] {
+        let requested = Requested {
+            harness_id,
+            class: None,
+            tool: word(tool),
+        };
+        let data = Data::PermissionRequested(requested);
+        written(&daemon, session, turn, Source::LaunchStream, data);
+    }
+    let pass = || clock.advance(hive_core::time::Duration::from_millis(1_000).expect("a duration"));
+    let says = |call: &str| {
+        let line = format!("the permission of its call {call} and waits no longer");
+        daemon.diagnosed().matches(&line).count()
+    };
+    daemon.within(
+        "the daemon's log says that nobody was asked: look at say_unasked in crates/hive/src/daemon/launched/part.rs",
+        || {
+            pass();
+            says(r"call-4\nof two lines") > 0
+        },
+    );
+    pass();
+    assert_eq!(
+        ["call-1", "call-2", "call-3", r"call-4\nof two lines"].map(says),
+        [0, 0, 1, 1],
+        "{}",
+        daemon.diagnosed()
+    );
+    assert_eq!(taken.requested(session), Vec::<String>::new());
 }
 
 /// A launched session asks for two permissions and then a question. The person's yes and no, each
