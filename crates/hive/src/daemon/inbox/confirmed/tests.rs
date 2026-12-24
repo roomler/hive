@@ -503,6 +503,36 @@ fn rules_that_nobody_can_be_shown_whole_have_no_hash_and_say_why() {
     assert_eq!((&shown.declared, shown.rules.len()), (&None, 3));
 }
 
+/// Rules that the answer does not give name no folder that falls, and before the first confirmation none does.
+#[test]
+fn no_folder_falls_where_nobody_confirmed_or_the_rules_are_not_given() {
+    assert!(started(RULES).falling().is_none());
+    let (mut confirming, _) = confirmed();
+    assert!(confirming.falling().is_some());
+    let pattern = "a".repeat(256);
+    let rule = |n| format!("[[rule]]\nname = \"r-{n}\"\nask = {{ patterns = [\"{pattern}\"] }}\n");
+    let long: String = (0..200).map(rule).collect();
+    confirming.declare(declares(&long));
+    let refused = &confirming.shown().refused;
+    assert!(
+        matches!(refused, Some(RulesRefused::TooLong { .. })),
+        "{refused:?}"
+    );
+    assert!(confirming.falling().is_none());
+    confirming.declare(declares(RULES));
+    assert!(confirming.falling().is_some());
+
+    let mut hidden = Confirming::new(declares(RULES), Arc::new(NoSanitizer));
+    let canonical = hidden.canonical.0.clone();
+    hidden.take(Some(given(1, &canonical)));
+    assert!(
+        hidden
+            .confirmed()
+            .is_some_and(|list| !list.rules.is_empty())
+    );
+    assert!(hidden.falling().is_none());
+}
+
 /// A file that a hand saves half lapses nothing, and nothing answers meanwhile.
 #[test]
 fn a_file_that_does_not_read_for_a_moment_lapses_nothing() {

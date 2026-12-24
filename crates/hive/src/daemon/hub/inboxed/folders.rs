@@ -5,14 +5,16 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::slice::from_ref;
 
+use hive_api::contract::inbox::{ConfirmRulesRequest, DeclaredRules};
 use hive_core::id::RANDOM_BYTES;
 use hive_orch::inbox::confirm::list::spelled;
 use hive_registry::file::Root;
 use hive_store::ingest::Seen as SeenSession;
 use hive_store::ingest::places::{Disk, Resolve};
+use serde_json::json;
 
-use super::confirmed::{ASKS, RULES, confirms, declared, in_force, restarted, settles};
-use super::served::get;
+use super::confirmed::{ASKS, CONFIRM, RULES, confirms, declared, in_force, restarted, settles};
+use super::served::{get, send};
 use super::*;
 use crate::daemon::diagnostics::{Diagnostics, Queue};
 use crate::daemon::inbox::confirmed::Declares;
@@ -425,6 +427,134 @@ fn a_run_that_was_filed_under_another_state_of_the_files_asks() {
         !case.answers("shop/part"),
         "it was confirmed as another one"
     );
+}
+
+/// A session deletes the project file of a folder, and the next confirmation gives the folder to the project
+/// around it, so the person is told before.
+#[test]
+fn a_folder_that_the_next_confirmation_takes_from_its_project_is_told_with_where_it_goes() {
+    let mut case = Case::new("folders-fall");
+    for (folder, id, name) in [("shop/part", 1, "part"), ("beside", 2, "beside")] {
+        let name = format!("name = \"{name}\"\n");
+        case.work.project(folder, project(id), &name);
+    }
+    case.looks();
+    let falls = |case: &mut Case| -> Vec<(PathBuf, String, Option<String>)> {
+        let falls = declared(&mut case.hubbed).falls.into_iter();
+        let told = falls.map(|one| {
+            let to = one.to.map(|to| to.path);
+            (PathBuf::from(one.folder), one.from.path, to)
+        });
+        told.collect()
+    };
+    assert_eq!(falls(&mut case), [], "nobody confirmed any rules");
+    confirms(&mut case.hubbed, 1);
+    assert_eq!(falls(&mut case), []);
+
+    for folder in ["shop/part", "beside"] {
+        case.work.remove(&format!("{folder}/.hive"));
+    }
+    case.looks();
+    let path = |case: &Case, folder: &str| spelled(&case.work.path(folder)).expect("a path");
+    let told = |case: &Case, to: Option<&str>| {
+        let to = to.map(str::to_owned);
+        [
+            (path(case, "beside"), "beside".to_owned(), None),
+            (path(case, "shop/part"), "part".to_owned(), to),
+        ]
+    };
+    assert_eq!(falls(&mut case), told(&case, Some("shop")));
+    assert!(
+        !case.answers("shop/part"),
+        "it was confirmed as another one"
+    );
+    // Whoever takes the folder away can make it again after the yes, so it falls there while it is gone too.
+    case.work.remove("shop/part");
+    assert_eq!(falls(&mut case), told(&case, Some("shop")));
+    std::fs::create_dir_all(case.work.path("shop/part")).expect("a folder");
+    assert_eq!(falls(&mut case), told(&case, Some("shop")));
+
+    confirms(&mut case.hubbed, 2);
+    assert_eq!(falls(&mut case), []);
+    assert!(case.answers("shop/part"), "as the person was told");
+    assert!(!case.answers("beside"));
+}
+
+/// The hash of the rules says nothing of the disk. So a confirmation counts only with the folders that fall as
+/// they fall once it is taken, and one of a client that named none does not.
+#[test]
+fn a_confirmation_counts_only_where_the_folders_fall_as_the_person_read() {
+    let mut case = Case::new("folders-fall-read");
+    case.work
+        .project("shop/part", project(1), "name = \"part\"\n");
+    case.looks();
+    confirms(&mut case.hubbed, 1);
+    case.work.remove("shop/part/.hive");
+    case.looks();
+    let to = |read: &DeclaredRules| {
+        let to = read
+            .falls
+            .iter()
+            .map(|one| Some(one.to.as_ref()?.path.clone()));
+        to.collect::<Vec<_>>()
+    };
+    // A file that no scan has read yet stands in the folder as the person looks, and is gone at the yes.
+    case.work
+        .project("shop/part", project(2), "name = \"other\"\n");
+    let read = declared(&mut case.hubbed);
+    assert_eq!(to(&read), [None]);
+    case.work.remove("shop/part/.hive");
+    let now = declared(&mut case.hubbed);
+    assert_eq!(to(&now), [Some("shop".to_owned())]);
+    assert_eq!(
+        read.declared, now.declared,
+        "the hash of the rules does not say it"
+    );
+
+    let as_read = read.confirmation().expect("a confirmation");
+    let none_named = ConfirmRulesRequest {
+        falls: None,
+        ..as_read.clone()
+    };
+    for (n, request) in [(2, &as_read), (3, &none_named)] {
+        let (status, body) = send(&mut case.hubbed, n, CONFIRM, &json!(request));
+        assert_eq!(
+            (status, &body["error"]),
+            (409, &json!("command_conflict")),
+            "{body}"
+        );
+        assert!(!case.answers("shop/part"));
+    }
+    let request = now.confirmation().expect("a confirmation");
+    let (status, body) = send(&mut case.hubbed, 4, CONFIRM, &json!(request));
+    assert_eq!(status, 202, "{body}");
+    settles(&mut case.hubbed);
+    assert!(case.answers("shop/part"));
+
+    // Where none falls, one that names some is refused as well.
+    let seen = declared(&mut case.hubbed)
+        .confirmed
+        .map(|given| given.event);
+    let late = ConfirmRulesRequest { seen, ..request };
+    let (status, body) = send(&mut case.hubbed, 5, CONFIRM, &json!(late));
+    assert_eq!(status, 409, "{body}");
+}
+
+/// The disk may take long, so nobody asks it for these folders under the lock of the hub.
+#[test]
+fn the_folders_that_fall_are_asked_for_beside_the_lock() {
+    let mut case = Case::new("folders-fall-beside");
+    confirms(&mut case.hubbed, 1);
+    let host = format!("127.0.0.1:{PORT}");
+    let token = case.hubbed.token.clone();
+    let served = case.hubbed.hub.serve(&Request {
+        method: "GET",
+        path: "/v1/inbox/rules/declared",
+        query: "",
+        headers: &[("Host", &host), ("Authorization", &token)],
+        body: b"",
+    });
+    assert!(matches!(served, Served::Aside(..)));
 }
 
 #[test]
