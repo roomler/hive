@@ -1978,6 +1978,28 @@ fn a_typed_prompt_names_the_person_where_the_context_knows_them() {
     assert_eq!(kinds(&unknown), ["turn.started"], "no person, no report");
 }
 
+/// Hive hands a session that it launched its prompts and its interrupts, and says in kinds of its own who
+/// asked: a rule or an agent may have. So the hooks of such a session name no person.
+#[test]
+fn a_prompt_and_an_interrupt_of_a_launched_session_name_no_person() {
+    let launched = LaunchedWith(Nothing);
+    let prompted = observed_with_person(&prompt_submit("Find the two places."), &launched);
+    let by_hand = observed_with_person(&prompt_submit("Find the two places."), &Nothing);
+    assert_eq!(
+        kinds(&prompted),
+        ["turn.started"],
+        "look at by_hand in hooks/mod.rs"
+    );
+    assert_eq!(
+        prompted.events[0], by_hand.events[0],
+        "the start stays as it is"
+    );
+    let interrupted = observed_with_person(&interrupt("user"), &launched);
+    let event = one(&interrupted);
+    assert!(matches!(event.data, Data::TurnEnded(_)));
+    assert_eq!(event.actor, None, "look at by_hand in hooks/mod.rs");
+}
+
 /// A prompt that the harness submits as the notice of a task, as of a worker in the background
 /// that finished, starts its turn and names no prompter, which the core reads as the harness.
 #[test]
