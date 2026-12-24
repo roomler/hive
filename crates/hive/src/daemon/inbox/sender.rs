@@ -29,10 +29,11 @@
 //! A request with the credential of a page is the person's, as only the person's browser holds it,
 //! and is not asked of the system.
 //!
-//! So no session may come to such a credential. While steering is on, the same question stands
-//! before both steps of the way to one: the making of a one-time code (`POST /v1/codes`), which the
-//! token of `api.json` is enough for, and its use (`POST /v1/open`), since a session can read the
-//! file that `hive open` wrote for the browser before the browser does. Each is refused,
+//! So no session may come to such a credential. The same question stands before both steps of the
+//! way to one, with the setting steer and without it, since a page reads the conversations then as
+//! well: the making of a one-time code (`POST /v1/codes`), which the token of `api.json` is enough
+//! for, and its use (`POST /v1/open`), since a session can read the file that `hive open` wrote for
+//! the browser before the browser does. Each is refused,
 //! `403 origin_refused`, where it comes from the processes of a session, or may come from those of
 //! one with more rights than the daemon as above, and nowhere else: a browser
 //! on the other side of a network of the node is held by no process that the system names. A code
@@ -54,9 +55,14 @@
 //! it, for a request with the token of `api.json`, and is judged as that of a step on the way to a
 //! page is: the request is refused, `403 origin_refused`, where it comes from the processes of a
 //! session, whichever conversation it asks for, or may come from those of one with more rights than
-//! the daemon, and nowhere else. The door of the socket knows such a route by its `Serve`
-//! (`Hub::is_the_persons`), so no other read is asked about. The person who types the command in the
+//! the daemon, and nowhere else. The person who types the command in the
 //! shell of a session sends it from a process of that session, so the refusal says where to type it.
+//!
+//! # How the socket knows
+//!
+//! The door tells by the route of a request whether it is for what only the person does or reads
+//! (`Hub::for_the_person`), and the socket keeps no list of paths beside it. So a route that the hub
+//! names is asked about over the socket, and no other is.
 //!
 //! # The person is not locked out
 //!
@@ -75,9 +81,8 @@
 //! # What it is
 //!
 //! A credential of a page is as old as the daemon at the most, which holds it in memory, and the
-//! setting steer is the door's from the start of the daemon to its end. So none was given before
-//! the question stood, and a daemon that would turn the setting on while it runs has to drop those
-//! that it gave.
+//! question stands before the way to one from the start of the daemon to its end, whatever the
+//! setting steer says. So none was given before the question stood.
 //!
 //! This is a guard against an agent that answers in an ordinary way, and no wall between the
 //! processes of one user. The page of the design names the ways past it (`docs/concepts/needs-you.md`,
