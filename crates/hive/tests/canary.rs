@@ -259,6 +259,11 @@ const FORMS: &[(&str, Asks)] = &[
         Asks::Left("it starts a session of a harness"),
     ),
     ("steer prompt", Asks::Left("it gives a session a prompt")),
+    (
+        "steer on",
+        Asks::Left("it turns the setting steer, and asks for the person"),
+    ),
+    ("steer off", Asks::Left("it turns the setting steer")),
     ("steer stop", Asks::Left("it stops a session")),
     ("steer pause", Asks::Left("it interrupts a turn")),
     // With `--confirm` it writes, so that is not run.
