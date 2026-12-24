@@ -66,6 +66,56 @@ impl Repo {
             .with("GIT_CONFIG_NOSYSTEM", "1")
     }
 
+    /// Git as Hive runs it, where another program does something at the moment at which the command
+    /// `name` is run for the `nth` time: `does` is a script of a shell, in which `$git` is git and
+    /// `"$@"` are the arguments that it is about to be given.
+    #[cfg(unix)]
+    pub fn as_hive_while(&self, name: &str, nth: usize, does: &str) -> Git {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        let folder = self.beside(&format!("while-{name}-{nth}"));
+        std::fs::create_dir(&folder).expect("a folder");
+        let count = folder.join("count");
+        let path = std::env::var_os("PATH").expect("a path");
+        let mut all = std::env::split_paths(&path).map(|one| one.join("git"));
+        let git = all.find(|git| git.is_file()).expect("git lies in the path");
+        let script = format!(
+            r#"#!/bin/sh
+git='{}'
+for one; do
+    if [ "$one" = {name} ]; then
+        echo x >> '{}'
+        if [ "$(wc -l < '{}')" -eq {nth} ]; then
+            index=$GIT_INDEX_FILE
+            unset GIT_INDEX_FILE
+            {does}
+            [ -z "$index" ] || export GIT_INDEX_FILE="$index"
+        fi
+        break
+    fi
+done
+exec "$git" "$@"
+"#,
+            git.display(),
+            count.display(),
+            count.display()
+        );
+        // A program of its own writes it, so that no other test holds it open where it is run.
+        let mut writes = Command::new("sh")
+            .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"])
+            .arg(folder.join("git"))
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("a shell");
+        let mut stdin = writes.stdin.take().expect("its input");
+        stdin.write_all(script.as_bytes()).expect("it is written");
+        drop(stdin);
+        assert!(writes.wait().expect("it ends").success());
+        let paths = std::iter::once(folder).chain(std::env::split_paths(&path));
+        let paths = std::env::join_paths(paths).expect("a path");
+        self.as_hive().with("PATH", paths)
+    }
+
     /// Runs git as a person does, with every setting of the repository, and gives what it printed.
     pub fn git(&self, args: &[&str]) -> String {
         let mut command = std::process::Command::new("git");
