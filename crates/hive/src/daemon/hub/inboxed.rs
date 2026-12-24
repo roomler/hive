@@ -1489,6 +1489,7 @@ fn a_sender_that_does_not_read_is_refused_while_a_session_with_more_rights_runs(
             (answers.as_str(), 422),
             (prompts.as_str(), 422),
             ("/v1/inbox/rules/confirm", 422),
+            ("/v1/project-moves", 422),
             ("/v1/codes", 403),
             ("/v1/open", 403),
         ] {
@@ -1553,15 +1554,20 @@ fn a_confirmation_is_refused_while_the_process_of_any_live_session_is_not_known(
             ))
         };
         let confirms = "/v1/inbox/rules/confirm";
-        assert_eq!(refused(&hubbed, confirms), None, "the one session is known");
+        let moves = "/v1/project-moves";
+        for path in [confirms, moves] {
+            assert_eq!(refused(&hubbed, path), None, "the one session is known");
+        }
 
         post_of("s2", &mut hubbed, 30, 4, "SessionStart", start, None);
         let started = of_kind(&hubbed, "session.started");
         let second = started[1]["session"].as_str().expect("the second session");
-        let (status, words) = refused(&hubbed, confirms).expect("a refusal");
-        assert_eq!(status, 422, "{words}");
-        let named = format!("does not know which process runs the session {second}");
-        assert!(words.contains(&named), "{words}");
+        for path in [confirms, moves] {
+            let (status, words) = refused(&hubbed, path).expect("a refusal");
+            assert_eq!(status, 422, "{words}");
+            let named = format!("does not know which process runs the session {second}");
+            assert!(words.contains(&named), "{words}");
+        }
         assert_eq!(refused(&hubbed, &answers), None, "an answer to the first");
 
         if ends {
@@ -1711,7 +1717,7 @@ fn a_session_taken_up_again_by_a_process_that_no_hook_knows_answers_nothing_as_t
         for ticks in 0..4 {
             for path in commands
                 .iter()
-                .chain([&"/v1/inbox/rules/confirm".to_owned()])
+                .chain(&["/v1/inbox/rules/confirm", "/v1/project-moves"].map(str::to_owned))
             {
                 let asked = Asked {
                     method: "POST",

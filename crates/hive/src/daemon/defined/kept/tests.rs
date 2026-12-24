@@ -7,6 +7,7 @@ use hive_core::placement::{Placement, PlacementFields, Tier};
 use hive_core::time::Duration as Span;
 use hive_registry::file::{Disk as FilesOnDisk, Item, Stamp};
 use hive_registry::version::SCAN_EVERY_MS;
+use hive_router::rules::stood::Now;
 use hive_router::rules::ways::Why;
 use hive_router::shadow::decide::Facts;
 use hive_router::shadow::writer::OfRoutes;
@@ -22,11 +23,11 @@ use crate::daemon::diagnostics::Queue;
 /// Where the rule is stated.
 const RULE: &str = "the module doc of crates/hive/src/daemon/defined/kept.rs";
 
-fn at(minute: i64) -> Timestamp {
+pub(in crate::daemon::defined) fn at(minute: i64) -> Timestamp {
     Timestamp::from_unix_millis(1_893_456_000_000 + minute * 60_000).expect("a time")
 }
 
-fn ids() -> Home {
+pub(in crate::daemon::defined) fn ids() -> Home {
     Home {
         node: NodeId::new(at(0), [0x11; RANDOM_BYTES]),
         person: PersonId::new(at(0), [0x12; RANDOM_BYTES]),
@@ -34,23 +35,23 @@ fn ids() -> Home {
     }
 }
 
-fn id(number: u8) -> ProjectId {
+pub(in crate::daemon::defined) fn id(number: u8) -> ProjectId {
     let text = format!("019af463-8f9b-700{number}-8203-040506070809");
     text.parse().expect("an id")
 }
 
-const CLIENTS: u8 = 1;
-const SHOP: u8 = 2;
+pub(in crate::daemon::defined) const CLIENTS: u8 = 1;
+pub(in crate::daemon::defined) const SHOP: u8 = 2;
 
 /// The folders of a test: the home of the daemon, and beside it the checkouts, by their canonical paths.
-struct World {
-    home: TestHome,
-    clock: Arc<SimulatedClock>,
+pub(in crate::daemon::defined) struct World {
+    pub(in crate::daemon::defined) home: TestHome,
+    pub(in crate::daemon::defined) clock: Arc<SimulatedClock>,
     store: MemoryStore,
 }
 
 impl World {
-    fn new(name: &str) -> Self {
+    pub(in crate::daemon::defined) fn new(name: &str) -> Self {
         Self {
             home: TestHome::new(name).expect("a home of the test"),
             clock: Arc::new(SimulatedClock::new(at(0))),
@@ -58,15 +59,15 @@ impl World {
         }
     }
 
-    fn hive(&self) -> PathBuf {
+    pub(in crate::daemon::defined) fn hive(&self) -> PathBuf {
         self.home.folder().join("hive-home")
     }
 
-    fn file(&self) -> PathBuf {
+    pub(in crate::daemon::defined) fn file(&self) -> PathBuf {
         self.hive().join(CHECKOUTS_FILE)
     }
 
-    fn write(&self, path: &str, text: &str) -> PathBuf {
+    pub(in crate::daemon::defined) fn write(&self, path: &str, text: &str) -> PathBuf {
         let file = path
             .split('/')
             .fold(self.home.folder().to_owned(), |file, name| file.join(name));
@@ -76,7 +77,12 @@ impl World {
     }
 
     /// Declares a project in the checkout `checkout`, and gives the canonical folder of the checkout.
-    fn declare(&self, checkout: &str, (number, name): (u8, &str), parent: Option<&str>) -> PathBuf {
+    pub(in crate::daemon::defined) fn declare(
+        &self,
+        checkout: &str,
+        (number, name): (u8, &str),
+        parent: Option<&str>,
+    ) -> PathBuf {
         let parent = parent.map_or_else(String::new, |parent| format!("parent = \"{parent}\"\n"));
         let text = format!("id = \"{}\"\nname = \"{name}\"\n{parent}", id(number));
         self.write(&format!("{checkout}/.hive/project.toml"), &text);
@@ -85,7 +91,7 @@ impl World {
     }
 
     /// A start of the daemon over the disk, with what it says.
-    fn start_on_disk(&self) -> (Watching, Queue) {
+    pub(in crate::daemon::defined) fn start_on_disk(&self) -> (Watching, Queue) {
         self.start_on(Arc::new(FilesOnDisk), Arc::new(Disk))
     }
 
@@ -99,7 +105,7 @@ impl World {
     }
 
     /// A start that has nothing to say, and its first scan.
-    fn start(&self) -> Watching {
+    pub(in crate::daemon::defined) fn start(&self) -> Watching {
         let (mut watching, lines) = self.start_on_disk();
         self.scan(&mut watching);
         assert_eq!(lines.taken(), "", "{RULE}");
@@ -107,9 +113,9 @@ impl World {
     }
 
     /// The checkouts that the file names.
-    fn kept(&self) -> Vec<PathBuf> {
+    pub(in crate::daemon::defined) fn kept(&self) -> Vec<PathBuf> {
         match read(&self.hive()) {
-            Found::Kept(kept) => kept.into_keys().collect(),
+            Found::Kept(kept) => kept.checkouts.into_keys().collect(),
             _ => panic!("the file reads: {RULE}"),
         }
     }
@@ -117,10 +123,10 @@ impl World {
     /// Writes a file that names `checkouts`, each one since the first minute.
     fn keep(&self, checkouts: &[&Path]) {
         let checkouts = checkouts.iter().map(|one| ((*one).to_owned(), at(0)));
-        super::write(&self.hive(), &checkouts.collect()).expect("the file is written");
+        super::write(&self.hive(), &of(checkouts.collect())).expect("the file is written");
     }
 
-    fn scan(&self, watching: &mut Watching) -> Option<String> {
+    pub(in crate::daemon::defined) fn scan(&self, watching: &mut Watching) -> Option<String> {
         (self.clock).advance(Span::from_millis(SCAN_EVERY_MS).expect("an interval"));
         watching.scan().map(|(_, said)| said)
     }
@@ -148,12 +154,25 @@ impl World {
     }
 }
 
-fn text(folder: &Path) -> Folder {
+/// Checkouts and nothing else.
+fn of(checkouts: BTreeMap<PathBuf, Timestamp>) -> Contents {
+    Contents::of(checkouts, Arc::default(), VecDeque::new())
+}
+
+/// The project `path` waits, of which no file says anything any more.
+pub(in crate::daemon::defined) fn gone(path: &str) -> OfRoutes {
+    OfRoutes::Waits(Why::Moved {
+        project: ProjectPath::new(path).expect("a path"),
+        now: Now::Gone,
+    })
+}
+
+pub(in crate::daemon::defined) fn text(folder: &Path) -> Folder {
     super::folder(folder).expect("a folder")
 }
 
 /// A session of `project` that started at `started`.
-fn session(project: ProjectId, started: Timestamp) -> Facts {
+pub(in crate::daemon::defined) fn session(project: ProjectId, started: Timestamp) -> Facts {
     Facts {
         session: SessionId::new(started, [0x21; RANDOM_BYTES]),
         agent: AgentId::new(started, [0x22; RANDOM_BYTES]),
@@ -174,20 +193,24 @@ fn session(project: ProjectId, started: Timestamp) -> Facts {
 }
 
 /// What the daemon gives a session in `checkout`, as its writer of shadow mode asks it.
-fn given(watching: &Watching, facts: &Facts, checkout: &Path) -> OfRoutes {
+pub(in crate::daemon::defined) fn given(
+    watching: &Watching,
+    facts: &Facts,
+    checkout: &Path,
+) -> OfRoutes {
     let checkouts = watching.checkouts(None);
     checkouts.below(&text(checkout));
     checkouts.policies().policy(facts, Some(&text(checkout)))
 }
 
-fn unknown(checkout: &Path) -> OfRoutes {
+pub(in crate::daemon::defined) fn unknown(checkout: &Path) -> OfRoutes {
     let file = checkout.join(".hive").join("project.toml");
     OfRoutes::Waits(Why::Unknown {
         file: file.display().to_string(),
     })
 }
 
-fn tier(given: OfRoutes) -> Tier {
+pub(in crate::daemon::defined) fn tier(given: OfRoutes) -> Tier {
     match given {
         OfRoutes::By(policy) => policy.default,
         other => panic!("{other:?} and no policy: {RULE}"),
@@ -211,14 +234,23 @@ fn a_restart_ends_no_wait_for_a_project_file_that_was_lost() {
     world.scan(&mut watching);
     std::fs::remove_file(shop.join(".hive").join("project.toml")).expect("the file goes");
     world.scan(&mut watching);
-    assert_eq!(given(&watching, &of_shop, &shop), unknown(&shop));
+    assert_eq!(given(&watching, &of_shop, &shop), gone("clients/shop"));
     drop(watching);
 
     let watching = world.start();
-    assert_eq!(given(&watching, &of_shop, &shop), unknown(&shop), "{RULE}");
+    assert_eq!(
+        given(&watching, &of_shop, &shop),
+        gone("clients/shop"),
+        "{RULE}"
+    );
     let later = session(ids().unfiled, at(9));
-    assert_eq!(given(&watching, &later, &shop), unknown(&shop), "{RULE}");
-    // The project file of the checkout is named before its router file, which does not load either.
+    assert_eq!(
+        given(&watching, &later, &shop),
+        gone("clients/shop"),
+        "{RULE}"
+    );
+    // A project file of the checkout that does not load is named first, before the place that is lost and before
+    // its router file, which does not load either.
     world.write("shop/.hive/project.toml", "id = \n");
     world.write("shop/.hive/router.toml", "[[rule]\n");
     let watching = world.start();
@@ -338,7 +370,11 @@ fn a_checkout_is_kept_until_its_folder_is_surely_gone() {
     assert_eq!(watching.registry().repositories(), Vec::<PathBuf>::new());
     std::fs::remove_file(far.join(".hive").join("project.toml")).expect("the file goes");
     let of_clients = session(id(CLIENTS), at(1));
-    assert_eq!(given(&watching, &of_clients, &far), unknown(&far), "{RULE}");
+    assert_eq!(
+        given(&watching, &of_clients, &far),
+        gone("clients"),
+        "{RULE}"
+    );
     world.scan(&mut watching);
     assert_eq!(kept(), std::slice::from_ref(&far));
     std::fs::remove_dir_all(&far).expect("the checkout goes");
@@ -448,7 +484,9 @@ fn a_file_that_does_not_read_is_said_and_filled_from_the_log() {
             std::slice::from_ref(&shop),
             "{RULE}"
         );
-        assert!(matches!(read(&world.hive()), Found::Kept(kept) if kept.contains_key(&shop)));
+        assert!(
+            matches!(read(&world.hive()), Found::Kept(kept) if kept.checkouts.contains_key(&shop))
+        );
     };
     // The first start of this build, which has nothing to say.
     filled(&world.start());
@@ -509,7 +547,7 @@ fn a_file_larger_than_a_start_reads_is_not_written() {
     world.keep(&[&one]);
     let name = "x".repeat(200);
     let many = (0..FILE_MOST / 200).map(|number| (one.join(format!("{name}{number}")), at(0)));
-    let refused = super::write(&world.hive(), &many.collect()).expect_err("it is too large");
+    let refused = super::write(&world.hive(), &of(many.collect())).expect_err("it is too large");
     assert!(
         refused.to_string().contains("more than the file takes"),
         "{refused}"
@@ -586,20 +624,17 @@ fn a_file_that_cannot_be_read_for_a_moment_is_not_written_over() {
     for _ in 0..3 {
         world.scan(&mut watching);
     }
-    // Nobody knows whether the file of the checkout is lost, for a session of the project and for one that was
-    // filed as unfiled work. A project that a file declares is placed.
+    // Nobody knows whether the file of the checkout is lost, nor whether a project that a file declares has the
+    // place that it had.
     let nobody_knows = OfRoutes::Waits(Why::Unknown {
         file: world.file().display().to_string(),
     });
-    for project in [id(SHOP), ids().unfiled] {
-        let given = given(&watching, &session(project, at(1)), &shop);
-        assert_eq!(given, nobody_knows, "{RULE}");
-    }
-    let of_other = session(id(CLIENTS), at(1));
     let nowhere = world.home.folder().to_owned();
-    for folder in [&other, &nowhere] {
-        let given = given(&watching, &of_other, folder);
-        assert_eq!(tier(given), Tier::Standard, "{RULE}");
+    for project in [id(SHOP), id(CLIENTS), ids().unfiled] {
+        for folder in [&shop, &other, &nowhere] {
+            let given = given(&watching, &session(project, at(1)), folder);
+            assert_eq!(given, nobody_knows, "{RULE}");
+        }
     }
     let said = lines.taken();
     assert_eq!(said.matches("cannot be read").count(), 1, "{said}");
@@ -613,13 +648,18 @@ fn a_file_that_cannot_be_read_for_a_moment_is_not_written_over() {
     assert!(said.contains("names 2 checkouts"), "{said}");
     let elsewhere = session(ids().unfiled, at(1));
     assert_eq!(tier(given(&watching, &elsewhere, &nowhere)), Tier::Standard);
+    let of_other = session(id(CLIENTS), at(1));
+    assert_eq!(tier(given(&watching, &of_other, &other)), Tier::Standard);
     assert_eq!(given(&watching, &of_shop, &shop), unknown(&shop), "{RULE}");
     world.scan(&mut watching);
     // The other one came with a session while the file did not read, and is a checkout since before.
     let Found::Kept(kept) = read(&world.hive()) else {
         panic!("the file reads: {RULE}");
     };
-    assert_eq!(kept, BTreeMap::from([(other, at(0)), (shop, at(0))]));
+    assert_eq!(
+        kept.checkouts,
+        BTreeMap::from([(other, at(0)), (shop, at(0))])
+    );
 }
 
 /// Work that waited for a file that could not be read is asked for again once it reads, also where it names no

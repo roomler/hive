@@ -136,6 +136,7 @@ use hive_registry::kinds::{self, accounts, prices, project, role, router};
 use hive_registry::registry::{Changed, Origin, Registry, Snapshot};
 use hive_registry::version::SCAN_EVERY_MS;
 use hive_router::rules::files;
+use hive_router::rules::stood;
 use hive_router::rules::ways::{Ways, Why};
 use hive_router::shadow::decide::{Facts, request};
 use hive_router::shadow::writer::OfRoutes;
@@ -152,6 +153,7 @@ use crate::rules::file::{self as rules_file, Unread};
 use crate::rules::making::Definitions as RuleDefinitions;
 
 mod kept;
+pub mod moves;
 
 pub use kept::CHECKOUTS_FILE;
 
@@ -246,8 +248,9 @@ impl Defined {
 /// ([`kept`], Since when), also when its file loads again: it is filed there since the file did not load
 /// at that moment.
 ///
-/// While the file that keeps the checkouts cannot be read, work whose project no file declares waits as well:
-/// that file may name a checkout whose project file is lost.
+/// A project of which no file gives the place that it had waits ([`moves`]), and so does all work in a checkout
+/// that declared it, whatever project its file names now. While the file that keeps the checkouts and those
+/// places cannot be read, all work waits.
 pub struct Policied {
     snapshot: Arc<Snapshot>,
     unfiled: ProjectId,
@@ -257,8 +260,9 @@ pub struct Policied {
     ways: Mutex<BTreeMap<OfProject, Arc<Ways>>>,
     /// Since when each checkout is one ([`kept`]).
     since: kept::Since,
-    /// The projects that a loaded file declares.
-    declared: BTreeSet<ProjectId>,
+    /// Where the projects stood, and those that have not that place now.
+    places: Arc<moves::Places>,
+    waiting: BTreeSet<ProjectId>,
     /// Whether the file that keeps the checkouts cannot be read, and that file.
     unread: (Arc<AtomicBool>, String),
 }
@@ -292,31 +296,45 @@ impl Policied {
             prices: prices::of(snapshot),
             ways: Mutex::new(BTreeMap::new()),
             since: kept::Since::default(),
-            declared: (snapshot.all::<project::ProjectKind>().iter())
-                .map(|file| file.definition.id)
-                .collect(),
+            places: Arc::default(),
+            waiting: BTreeSet::new(),
             unread: (Arc::default(), String::new()),
         }
     }
 
     /// The same policies, by which a session waits that started in a checkout of `since` and was filed as
-    /// unfiled work, and any whose project no file declares while `unread` says that the file of the
-    /// checkouts in `home` cannot be read.
-    fn over_the_kept(mut self, since: &kept::Since, unread: &Arc<AtomicBool>, home: &Path) -> Self {
+    /// unfiled work, and any of a project that has not the place that `moves` kept, and all while the file
+    /// of the checkouts cannot be read.
+    fn over_the_kept(
+        mut self,
+        since: &kept::Since,
+        moves: &moves::Moves,
+        places: Arc<moves::Places>,
+    ) -> Self {
         self.since = Arc::clone(since);
-        let file = home.join(CHECKOUTS_FILE).display().to_string();
-        self.unread = (Arc::clone(unread), file);
+        let file = moves.home.join(CHECKOUTS_FILE).display().to_string();
+        self.unread = (Arc::clone(&moves.unread), file);
+        self.waiting = places.waiting(&stood::standings(&self.snapshot));
+        self.places = places;
         self
     }
 }
 
 impl Policies for Policied {
     fn policy(&self, facts: &Facts, checkout: Option<&Folder>) -> OfRoutes {
+        let (unread, file) = &self.unread;
+        if unread.load(Ordering::SeqCst) {
+            return OfRoutes::Waits(Why::Unknown { file: file.clone() });
+        }
+        let mut project = facts.project;
         let own = checkout.and_then(|folder| {
             let key = Spelling::of(self.system, folder).key().to_owned();
             let origin = self.checkouts.get(&key)?;
             let was_one = match origin {
                 Origin::Root(Root::Repository(checkout)) => {
+                    if self.places.let_go(checkout) {
+                        return None;
+                    }
                     kept::before(&self.since, checkout, facts.started_at)
                 }
                 _ => false,
@@ -324,21 +342,24 @@ impl Policies for Policied {
             let filed_later = facts.project == self.unfiled
                 && !was_one
                 && project::project_of(&self.snapshot, origin).is_some();
+            if !filed_later
+                && let Origin::Root(Root::Repository(checkout)) = origin
+                && let Some(declared) = self.places.declared.get(checkout)
+                && self.waiting.contains(declared)
+            {
+                project = *declared;
+            }
             (!filed_later).then_some(key)
         });
-        let (unread, file) = &self.unread;
-        if own.is_none() && !self.declared.contains(&facts.project) && unread.load(Ordering::SeqCst)
-        {
-            return OfRoutes::Waits(Why::Unknown { file: file.clone() });
-        }
         let ways = self
             .ways
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .entry((facts.project, own.clone()))
+            .entry((project, own.clone()))
             .or_insert_with(|| {
                 let origin = own.as_ref().and_then(|key| self.checkouts.get(key));
-                Arc::new(files::ways(&self.snapshot, facts.project, origin))
+                let kept = self.places.stood.get(&project);
+                Arc::new(files::ways_from(&self.snapshot, project, origin, kept))
             })
             .clone();
         let cost = |model: &DialSetting| {
@@ -665,6 +686,8 @@ pub struct Watching {
     since: kept::Since,
     /// Whether the file that keeps the checkouts cannot be read.
     unread: Arc<AtomicBool>,
+    /// Where the projects stood.
+    moves: moves::Moves,
 }
 
 impl Watching {
@@ -681,8 +704,19 @@ impl Watching {
     ) -> Self {
         let mut registry = Registry::new(kinds::every(), home);
         registry.load(files.as_ref(), clock.now());
+        let registry = Arc::new(Mutex::new(registry));
+        let unread = Arc::new(AtomicBool::new(false));
+        let moves = moves::Moves {
+            registry: Arc::clone(&registry),
+            files: Arc::clone(&files),
+            clock: Arc::clone(&clock),
+            home: home.to_owned(),
+            unfiled: ids.unfiled,
+            unread: Arc::clone(&unread),
+            held: Arc::default(),
+        };
         Self {
-            registry: Arc::new(Mutex::new(registry)),
+            registry,
             ids,
             clock,
             files,
@@ -696,7 +730,8 @@ impl Watching {
             keeping: None,
             remembered: kept::Remembered::default(),
             since: kept::Since::default(),
-            unread: Arc::default(),
+            unread,
+            moves,
         }
     }
 
@@ -786,7 +821,7 @@ impl Watching {
             person,
             remembered: Arc::clone(&self.remembered),
             since: Arc::clone(&self.since),
-            unread: Arc::clone(&self.unread),
+            moves: self.moves.clone(),
             clock: Arc::clone(&self.clock),
             declared: Mutex::new(None),
             policied: Mutex::new(None),
@@ -817,18 +852,22 @@ impl Watching {
     /// answer.
     fn scan_and_ask(&mut self) -> (Option<(Defined, String)>, mpsc::Receiver<()>) {
         let filled = self.fill();
+        // The places of what stands are kept before a file is read again.
+        self.moves.see(&self.current());
         let changed = Registry::scan_shared(&self.registry, self.files.as_ref(), self.clock.now());
+        self.moves.see(&self.current());
         self.keep();
         let looks = self.ask_for_the_kept();
-        (self.changed(changed, filled), looks)
+        let news = filled.into_iter().chain(self.moves.news()).collect();
+        (self.changed(changed, news), looks)
     }
 
-    /// What the hub is given after a scan that found `changed` and filled the registry, which `filled` says,
-    /// or `None` where nothing is new.
+    /// What the hub is given after a scan that found `changed`, with `news` of what came besides, or `None`
+    /// where nothing is new.
     fn changed(
         &mut self,
         changed: Option<Changed>,
-        filled: Option<String>,
+        news: Vec<String>,
     ) -> Option<(Defined, String)> {
         let added = self.added.load(Ordering::SeqCst);
         let checkouts = added.saturating_sub(self.given);
@@ -843,14 +882,14 @@ impl Watching {
             None if checkouts > 0 => format!(
                 "hive daemon: {checkouts} checkouts with definition files came, which the registry reads from now on"
             ),
-            None if filled.is_some() => String::new(),
+            None if !news.is_empty() => String::new(),
             None => return None,
         };
-        if let Some(filled) = filled {
+        for news in news {
             line = if line.is_empty() {
-                filled
+                news
             } else {
-                format!("{line}; {filled}")
+                format!("{line}; {news}")
             };
         }
         let snapshot = self.current();
@@ -879,8 +918,8 @@ struct Below {
     remembered: kept::Remembered,
     /// Since when each checkout is one, by the clock of the daemon.
     since: kept::Since,
-    /// Whether the file that keeps the checkouts cannot be read.
-    unread: Arc<AtomicBool>,
+    /// Where the projects stood.
+    moves: moves::Moves,
     clock: Arc<dyn Clock>,
     /// The declarations of the last snapshot that a question gave, by that snapshot.
     declared: Mutex<Option<Of<dyn Declarations>>>,
@@ -893,15 +932,17 @@ struct Below {
 struct Of<T: ?Sized> {
     snapshot: Arc<Snapshot>,
     round: u64,
+    /// Where the projects stood, for what is made of that as well.
+    stood: Option<Arc<moves::Places>>,
     made: Arc<T>,
 }
 
 impl<T: ?Sized> Of<T> {
-    /// What `kept` holds of `snapshot`, made anew by `makes` where it is of another one, or of another round
-    /// of `once`.
+    /// What `kept` holds of a snapshot, and of where the projects stood where that is given, made anew by
+    /// `makes` where it is of another one, or of another round of `once`.
     fn made(
         kept: &Mutex<Option<Self>>,
-        snapshot: Arc<Snapshot>,
+        (snapshot, stood): (Arc<Snapshot>, Option<Arc<moves::Places>>),
         once: &Once,
         makes: impl FnOnce(&Arc<Snapshot>) -> Arc<T>,
     ) -> Arc<T> {
@@ -911,6 +952,7 @@ impl<T: ?Sized> Of<T> {
         if let Some(of) = kept.as_ref()
             && Arc::ptr_eq(&of.snapshot, &snapshot)
             && of.round == round
+            && of.stood.as_ref().map(Arc::as_ptr) == stood.as_ref().map(Arc::as_ptr)
         {
             return Arc::clone(&of.made);
         }
@@ -918,6 +960,7 @@ impl<T: ?Sized> Of<T> {
         *kept = Some(Self {
             snapshot,
             round,
+            stood,
             made: Arc::clone(&made),
         });
         made
@@ -951,7 +994,7 @@ impl Checkouts for Below {
         let places = self.places.as_ref();
         Some(Of::made(
             &self.declared,
-            add(&checkout),
+            (add(&checkout), None),
             places,
             |snapshot| Arc::new(Declared::of(snapshot, self.node, places)),
         ))
@@ -964,10 +1007,16 @@ impl Checkouts for Below {
             .unwrap_or_else(PoisonError::into_inner)
             .current();
         let places = self.places.as_ref();
-        Of::made(&self.policied, snapshot, places, |snapshot| {
+        let stood = self.moves.see(&snapshot);
+        let of = (snapshot, Some(Arc::clone(&stood)));
+        Of::made(&self.policied, of, places, |snapshot| {
             let policied = Policied::of(snapshot, self.unfiled, places);
-            Arc::new(policied.over_the_kept(&self.since, &self.unread, &self.home))
+            Arc::new(policied.over_the_kept(&self.since, &self.moves, stood))
         })
+    }
+
+    fn moves(&self) -> Option<Arc<moves::Moves>> {
+        Some(Arc::new(self.moves.clone()))
     }
 }
 

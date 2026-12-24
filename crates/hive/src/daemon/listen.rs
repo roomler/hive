@@ -3897,8 +3897,11 @@ const OF_SESSIONS: &str = "/v1/sessions/";
 /// The paths of the two steps on the way to the credential of a page.
 const PAGES: [&str; 2] = ["/v1/codes", "/v1/open"];
 
-/// The refusal of a command of the inbox, of a prompt, or of a step on the way to a page, that does not come from
-/// the person (`inbox/sender.rs`), or `None` for one that does and for any other request, given its
+/// The path of the word that a project moved or is gone.
+const PROJECT_MOVES: &str = "/v1/project-moves";
+
+/// The refusal of a command of the inbox, of a prompt, of the word that a project moved or is gone, or of a step
+/// on the way to a page, that does not come from the person (`inbox/sender.rs`), or `None` for one that does and for any other request, given its
 /// body `body`. A connection whose ends the listener does not know is one that the system does not
 /// tell of, and so is one whose question panicked.
 async fn not_the_persons<S>(
@@ -3913,9 +3916,10 @@ where
 {
     let path = owned.path.as_str();
     let commands = [ITEMS, OF_SESSIONS];
-    if owned.method != "POST"
-        || !(commands.iter().any(|below| path.starts_with(below)) || PAGES.contains(&path))
-    {
+    let asked = commands.iter().any(|below| path.starts_with(below))
+        || PAGES.contains(&path)
+        || path == PROJECT_MOVES;
+    if owned.method != "POST" || !asked {
         return None;
     }
     asked_whose(hub, owned, body, accepted).await
@@ -14030,6 +14034,18 @@ mod tests {
                     assert_eq!(status, 422, "a confirmation, {case}: {words}");
                     let says = says.unwrap_or("The sanitizer does not pass the standing rules");
                     assert!(words.contains(says), "a confirmation, {case}: {words}");
+                }
+                // And so is the word that a project moved or is gone. The hub of the test reads no
+                // project files, so one that is taken for the person's is answered for that.
+                let body = serde_json::json!({ "project": "019af463-8f9b-7002-8203-040506070809", "shown": hash, "said": "gone" });
+                for (bearer, says) in [(&token, says), (&page, None)] {
+                    let body = body.to_string().into_bytes();
+                    let (status, words) =
+                        ask("POST", "/v1/project-moves", bearer, body, known).await;
+                    let refused = if says.is_some() { 422 } else { 500 };
+                    assert_eq!(status, refused, "a move, {case}: {words}");
+                    let says = says.unwrap_or("reads no project files");
+                    assert!(words.contains(says), "a move, {case}: {words}");
                 }
                 // Whose it is comes before what it is about: a session is refused on an item that
                 // no view holds as well.

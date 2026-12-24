@@ -260,6 +260,7 @@ pub use self::fold::{Ready, Wanted, lend};
 pub use self::turn::with_the_turn;
 use self::turn::{Apart, Turn};
 use super::ahead::{Ahead, Pages};
+use super::defined::moves::Moves;
 use super::diagnostics::Diagnostics;
 use super::ends::{Ends, Gone, KeptEnd};
 use super::findings::{Found as Findings, Recorded};
@@ -268,7 +269,7 @@ use super::hook_key::{self, Ask as KeyAsk, Judged, Keys, NotGiven, gone_on};
 use super::inbox::confirmed::{self, Confirming, Declares};
 use super::inbox::held::Holds;
 use super::inbox::refused::{self, Settled};
-use super::inbox::sender::{self, Persons};
+use super::inbox::sender::{self, Confirms, Persons};
 use super::inbox::serve::Shown;
 use super::inbox::{self as items, Unwritten};
 use super::keep::{Busy, Keeper};
@@ -1291,6 +1292,12 @@ pub trait Checkouts: Send + Sync {
     /// The policies of the snapshot of the registry that stands now, with every checkout added so
     /// far, by which the writer of shadow mode decides (`router.rs`, The policy of a session).
     fn policies(&self) -> Arc<dyn Policies>;
+
+    /// Where the projects stood, and what takes the word of the person that one moved or is gone
+    /// (`defined/moves.rs`), where the checkouts are those of a registry.
+    fn moves(&self) -> Option<Arc<Moves>> {
+        None
+    }
 }
 
 /// The folders that declare a project for the job of a hook whose observation starts sessions:
@@ -3179,6 +3186,10 @@ where
                 &Serving {
                     state: &state,
                     actor,
+                    moves: self
+                        .checkouts
+                        .as_ref()
+                        .and_then(|checkouts| checkouts.moves()),
                     inbox: Shown {
                         inbox: one_of(&followers),
                         facts: StoreFacts {
@@ -3585,7 +3596,7 @@ where
     pub fn asks_whose(&self, asked: &Asked<'_>, body: &[u8]) -> Option<Vec<(SessionId, Held)>> {
         let persons = self.persons(asked)?;
         match persons {
-            Persons::Item(_) | Persons::Rules | Persons::Prompt(_) => {
+            Persons::Item(_) | Persons::Confirms(_) | Persons::Prompt(_) => {
                 self.token_of_api_json(asked.headers).ok()?;
             }
             Persons::Code => {}
@@ -3630,8 +3641,8 @@ where
     }
 
     /// The live sessions that `persons` is about: the one that asked the item, where the view holds
-    /// the item and one asked it, the one that a prompt goes to, and every one for a confirmation of
-    /// the standing rules, since any of them may have written the file that declares them.
+    /// the item and one asked it, the one that a prompt goes to, and every one for a
+    /// confirmation, since any of them may have written the files that it is about.
     fn about(&self, persons: Persons) -> Vec<SessionId> {
         let followers = self.projections();
         let session = match persons {
@@ -3640,7 +3651,7 @@ where
                 entry.and_then(|entry| entry.session)
             }
             Persons::Prompt(session) => Some(session),
-            Persons::Rules => {
+            Persons::Confirms(_) => {
                 return one_of::<Unended>(&followers).between(None, NonZeroU64::MAX);
             }
             Persons::Code | Persons::Page | Persons::Conversation => None,
@@ -3664,7 +3675,8 @@ where
                 "inbox.answer" | "inbox.defer" => {
                     path_value(&params, "item").ok().map(Persons::Item)
                 }
-                "inbox.rules.confirm" => Some(Persons::Rules),
+                "inbox.rules.confirm" => Some(Persons::Confirms(Confirms::Rules)),
+                "project-moves.confirm" => Some(Persons::Confirms(Confirms::Moves)),
                 "sessions.prompt" => path_value(&params, "session").ok().map(Persons::Prompt),
                 "codes.make" => Some(Persons::Code),
                 _ => None,
