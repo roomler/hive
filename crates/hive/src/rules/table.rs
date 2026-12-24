@@ -15,6 +15,10 @@
 //!  "closed":{"node":{"tool.before_call":"no-force-push"},"home":{}}}
 //! ```
 //!
+//! The router at the level `enforce` closes no point, since it stands on the one of every tool. It closes the
+//! calls that start workers, and its row says so by `closed` ([`Table::closes_workers`]). At every other level
+//! that row says `open`.
+//!
 //! The version is the SHA-256 of the canonical text of the rules and their tables, the file
 //! without its version, so that two daemons that made the same list write the same version. That
 //! text holds `said`, the SHA-256 of the canonical text of the definitions the list was made
@@ -27,6 +31,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use hive_core::event::placement::Level;
 use hive_core::name::RuleName;
 use hive_rules::contract::{Answered, Point, Runner, Unreachable};
 use hive_rules::list::{Ordered, Origin};
@@ -36,6 +41,7 @@ use serde_json::{Map, Value, json};
 use super::making::Definitions;
 use super::order::Settings;
 use crate::daemon::home::{make_own_folder, write_own};
+use crate::enforce::NAME;
 use hive_rules::contract::Typed;
 use hive_rules::guard::GuardSettings;
 use hive_rules::list::defined::{Act, Definition, When};
@@ -94,6 +100,7 @@ pub struct Table {
 impl Table {
     /// The table of a list, made from `definitions`.
     pub fn of(list: &Ordered, definitions: &Definitions) -> Self {
+        let enforces = definitions.settings.router == Some(Level::Enforce);
         let rules = list
             .rules()
             .map(|(rule, from)| Row {
@@ -102,7 +109,11 @@ impl Table {
                 at: rule.points().to_vec(),
                 runs: rule.runs(),
                 reports: rule.reports_only(),
-                unreachable: rule.unreachable(),
+                unreachable: if is_router(rule.name(), from) && enforces {
+                    Unreachable::Closed
+                } else {
+                    rule.unreachable()
+                },
                 answered: rule.answered(),
             })
             .collect();
@@ -149,6 +160,19 @@ impl Table {
             .iter()
             .find(|(at, _)| *at == point)
             .map(|(_, rule)| rule)
+    }
+
+    /// The rule that refuses a call that starts workers where nobody can be asked about it, if any: the router at
+    /// the level `enforce`.
+    pub fn closes_workers(&self) -> Option<&RuleName> {
+        let mut rules = self.rules.iter();
+        let router = rules.find(|row| is_router(&row.name, &row.from))?;
+        (router.unreachable == Unreachable::Closed).then_some(&router.name)
+    }
+
+    /// Whether the list holds the rule of the router, as it does at the levels advise and enforce.
+    pub fn holds_the_router(&self) -> bool {
+        self.rules.iter().any(|row| is_router(&row.name, &row.from))
     }
 
     /// The text of the file, with a line feed at its end.
@@ -217,6 +241,11 @@ impl Table {
         );
         keys
     }
+}
+
+/// Whether the rule `name` that comes from `from` is the one of the router.
+fn is_router(name: &RuleName, from: &Origin) -> bool {
+    *from == Origin::BuiltIn && name.as_str() == NAME
 }
 
 /// Whether `text` is a SHA-256 as the table writes it: 64 lowercase hexadecimal digits.

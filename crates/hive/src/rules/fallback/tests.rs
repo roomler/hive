@@ -1,6 +1,7 @@
 use std::fs;
 use std::sync::Arc;
 
+use hive_core::event::placement::Level;
 use hive_rules::contract::{Ask, Go, Rule, Runner, SanitizerRules, Unreachable, Verdict};
 use hive_rules::list::defined::Defined;
 use hive_rules::list::{Ordered, unreached_reason};
@@ -194,5 +195,43 @@ fn a_rule_answered_on_the_node_that_fails_closed_closes_its_points_for_the_shim(
             Fallback::Closed(name("on-the-node")),
             "{point:?}"
         );
+    }
+}
+
+/// Where nobody can be asked of a call that starts workers, the router refuses it at enforce, and the rule that
+/// closes the point does so at each level. No other call is closed by the router.
+#[test]
+fn a_call_that_starts_workers_is_closed_by_the_router_where_no_rule_closes_its_point() {
+    let home = Home::new("fallback-workers");
+    let at = Point::ToolAboutToRun;
+    assert_eq!(fallback_of_workers(home.path(), at), Fallback::Open);
+    for level in [None, Some(Level::Advise), Some(Level::Enforce)] {
+        for closes in [false, true] {
+            let mut definitions = closing();
+            definitions.settings.router = level;
+            if !closes {
+                definitions.rules.truncate(1);
+            }
+            let list = make(SanitizerRules::of_this_build(), &definitions, &handles())
+                .unwrap_or_else(|error| panic!("{error}"));
+            table::publish(home.path(), &Table::of(&list, &definitions))
+                .unwrap_or_else(|error| panic!("{error}"));
+            let of_the_point = fallback(home.path(), at);
+            let expected = if closes {
+                Fallback::Closed(name("no-force-push"))
+            } else {
+                Fallback::Open
+            };
+            assert_eq!(of_the_point, expected, "{level:?}, {closes}");
+            let of_workers = match level {
+                Some(Level::Enforce) if !closes => Fallback::Closed(name("router")),
+                _ => expected,
+            };
+            assert_eq!(
+                fallback_of_workers(home.path(), at),
+                of_workers,
+                "{level:?}, {closes}"
+            );
+        }
     }
 }

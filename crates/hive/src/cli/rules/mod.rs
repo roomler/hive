@@ -196,7 +196,7 @@ fn level_of(row: &Row, router: Option<Level>) -> String {
     let level = match level {
         Level::Shadow => "shadow",
         Level::Advise => "advise",
-        Level::Enforce => "enforce",
+        Level::Enforce => "enforce, which closes the calls that start workers and no other",
     };
     format!(
         "  level {level}, for the workers of the sessions that Hive launched: the daemon launches none yet"
