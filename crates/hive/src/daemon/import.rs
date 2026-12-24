@@ -88,7 +88,9 @@
 //!
 //! The daemon stops the importer before the store stops. The stop wakes its thread, and the keeper
 //! refuses each part of lines from then on, so that a tick under way ends at its next part, as it
-//! ends where the store refuses one, and no other tick comes; a keeper that gives way looks again
+//! ends where the store refuses one, and no other tick comes. A part of lines that the writer of the
+//! store holds as the stop comes, or that waits for it, is dropped before its events are appended, and
+//! the next start reads it again; one whose events are being appended is kept. A keeper that gives way looks again
 //! at once, and a read of the log at the start ends at its next page. The importer then writes
 //! every progress that waits, through the writer of the store, which still takes jobs, and its
 //! thread ends. So a start that follows goes on from where the import stood, and reads no line
@@ -258,7 +260,7 @@ impl Part for Import {
                 let _ = running.thread.join();
             } else {
                 running.diagnostics.say(format!(
-                    "hive daemon: the importer of transcripts did not end within the grace of the stop, {} ms, and the stop goes on without it",
+                    "hive daemon: the importer of transcripts did not end within the grace of the stop, {} ms, and the stop goes on without it: the store keeps the part that it is writing before it closes, and the next start reads any other",
                     running.grace.as_millis()
                 ));
             }
@@ -558,15 +560,22 @@ impl Keep for Keeper {
                 return Err(io::Error::other("the daemon stops"));
             }
         }
+        let lines = !part.bytes.is_empty();
+        let stopping = Arc::clone(&self.stopping);
         let handing = Handing {
             harness: part.harness.to_owned(),
             source: Source::TranscriptImport,
             bytes: part.bytes.to_vec(),
             file: Some(self.beside.clone()),
             resume: part.resume.cloned(),
-            adding: Box::new(move |observed| progressed(progress(observed))),
+            adding: Box::new(move |observed| {
+                // The batch is not appended yet: the next start reads the part again.
+                if lines && stopping.load(Ordering::SeqCst) {
+                    return Err(StoreError::new("the daemon stops"));
+                }
+                progressed(progress(observed))
+            }),
         };
-        let lines = !part.bytes.is_empty();
         let observed = self.writer.hand(handing).map_err(|not| {
             self.refused = true;
             io::Error::other(not.to_string())

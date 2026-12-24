@@ -739,6 +739,74 @@ fn a_stopping_keeper_refuses_a_part_of_lines_and_takes_a_progress_alone() {
     assert_eq!(events[0]["kind"], "import.progressed");
 }
 
+/// A writer over which the stop of the daemon comes as a part is on its way to the store.
+struct Stops {
+    /// The writer through the hub.
+    through: Arc<dyn Write>,
+    /// What the stop sets.
+    stopping: Arc<AtomicBool>,
+}
+
+impl Write for Stops {
+    fn write(&self, job: PartJob) -> Result<(), NotWritten> {
+        self.through.write(job)
+    }
+
+    fn hand(&self, handing: Handing) -> Result<Observed, NotWritten> {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.through.hand(handing)
+    }
+
+    fn ask_shadow(&self) {
+        self.through.ask_shadow();
+    }
+
+    fn flight(&self) -> Arc<Flight> {
+        self.through.flight()
+    }
+
+    fn looked(&self, look: Look) {
+        self.through.looked(look);
+    }
+}
+
+/// A part of lines that the writer holds as the stop comes is dropped whole, with its progress, and the
+/// keeper of the next start takes it as if it had never been handed. A progress alone is kept.
+#[test]
+fn a_part_under_way_at_the_stop_is_dropped_and_taken_again() {
+    let recorded = recorded();
+    let session = session_of(&recorded);
+    let body = json!({
+        "harness": "claude-code", "transcript": session, "resume": null,
+        "read": 0, "head": null, "lines": 0, "skipped": 0,
+    });
+    let (hub, writer) = hub();
+    let mut kept = keeper(&hub, &writer);
+    kept.writer = Arc::new(Stops {
+        through: Arc::clone(&writer),
+        stopping: Arc::clone(&kept.stopping),
+    });
+    let part = |bytes| importer::Part {
+        harness: "claude-code",
+        bytes,
+        resume: None,
+    };
+    let progress = body.clone();
+    let taken = kept.take(part(&recorded), Box::new(move |_| Some(progress)));
+    assert!(taken.is_err(), "the daemon stops");
+    assert!(kept.refused, "the look of the tick is not whole");
+    assert!(logged(&hub).is_empty(), "nothing of the part is appended");
+    let progress = body.clone();
+    kept.take(part(&[]), Box::new(move |_| Some(progress)))
+        .expect("a progress alone is taken");
+    assert_eq!(logged(&hub).len(), 1);
+
+    let mut next = keeper(&hub, &writer);
+    next.take(part(&recorded), Box::new(move |_| Some(body)))
+        .expect("the next start takes the part");
+    assert!(logged(&hub).len() > 2, "its events are there");
+}
+
 /// Through the keeper, a part and its progress are one batch: a progress that does not read as one
 /// drops the events of the part with it.
 #[test]

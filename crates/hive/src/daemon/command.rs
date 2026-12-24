@@ -71,7 +71,9 @@
 //!
 //! `stop` asks over the API's own door, with the token of `api.json`, at the daemon's own path
 //! `POST /daemon/stop` (`paths.rs`), so that it works alike on the three systems. A daemon that
-//! does not answer is not killed: the command says so and ends with 1.
+//! does not answer is not killed: the command says so and ends with 1. One that took the stop ends by
+//! itself once what it has under way is kept, which may take longer than the bound for a daemon that
+//! says nothing. So it is waited for up to a minute, and the command says so every ten seconds.
 
 use std::fs;
 use std::io::{self, Write};
@@ -110,6 +112,13 @@ pub const REST_DONE: &str = "all else is done";
 /// home to be free. A daemon that says that it starts (`starting.rs`) is waited for as long as it
 /// says so. A real-time wait of a command line, on `Deadline` of `sources.rs`.
 pub const WAIT_MOST: Duration = Duration::from_secs(15);
+
+/// How long `stop` waits, once the daemon took the stop, for the lock of the home to be free: the
+/// daemon keeps what its store has under way first, as in a home of many events.
+const TOOK_MOST: Duration = Duration::from_secs(60);
+
+/// How often `stop` says meanwhile what it waits for.
+const TOOK_WORD: Duration = Duration::from_secs(10);
 
 /// The pause between two looks of a command at the daemon that it waits for: [`WAIT_MOST`] is a
 /// count of these (`sources::pause`), so no command reads a clock.
@@ -1062,7 +1071,8 @@ fn start_with(
 }
 
 /// `hive daemon stop`: asks the daemon of the home to stop through its own door, and waits within
-/// [`WAIT_MOST`] until the lock of the home is free. Done where no daemon runs. A daemon that says
+/// [`WAIT_MOST`] until the lock of the home is free, and within [`TOOK_MOST`] once the daemon took the
+/// stop, which it says every [`TOOK_WORD`]. Done where no daemon runs. A daemon that says
 /// that it starts takes no stop yet: the command waits for it, and asks it then. A daemon that does
 /// not answer is not killed: the command says so, and ends with 1. `pauses` waits between two looks.
 ///
@@ -1132,7 +1142,9 @@ fn stop_beside(
     // holds the lock all the same, may be in its start or its stop: the wait gives it the time,
     // and a daemon in its start that writes its api.json meanwhile is asked then.
     let mut seen = Watch::default();
-    while seen.waits() {
+    // The looks at a home that is held still by a daemon that took the stop.
+    let mut ending = 0;
+    while seen.waits() || (why.is_none() && ending < looks_within(TOOK_MOST) && !seen.over()) {
         let stands = starting::word(home);
         let said = seen.takes(stands.as_ref(), 1);
         if let Some(word) = &stands {
@@ -1177,6 +1189,19 @@ fn stop_beside(
         if left.is_none() && why.as_ref().is_some_and(|why| why.again || young) {
             why = asked_to_stop(home);
         }
+        if why.is_none() {
+            ending += 1;
+            if ending % looks_within(TOOK_WORD) == 0 && ending < looks_within(TOOK_MOST) {
+                let _ = writeln!(
+                    output,
+                    "hive daemon: the daemon of {}{} took the stop {} s ago, and keeps what it has under way before it ends. This command waits for it",
+                    home.display(),
+                    process_of(home),
+                    TOOK_WORD.as_secs()
+                        * u64::try_from(ending / looks_within(TOOK_WORD)).unwrap_or(0)
+                );
+            }
+        }
         pauses();
     }
     if let Some(Runs { starter, daemon }) = left {
@@ -1197,23 +1222,31 @@ fn stop_beside(
         ""
     };
     let why = why.map(|why| why.text);
-    let process = read_kept(home)
-        .ok()
-        .flatten()
-        .map_or_else(String::new, |kept| {
-            format!(", the process {}", kept.process)
-        });
+    let within = if why.is_none() && !seen.over() {
+        format!("{} s", TOOK_MOST.as_secs())
+    } else {
+        seen.within()
+    };
     let why = why.map_or_else(
         || "it took the stop and still holds the lock of the home".to_owned(),
         |why| format!("{why}, and a process holds the lock of the home"),
     );
     let _ = writeln!(
         errors,
-        "hive daemon stop: the daemon of {}{process} did not stop within {}: {why}. It is not killed{none}",
+        "hive daemon stop: the daemon of {}{} did not stop within {within}: {why}. It is not killed{none}",
         home.display(),
-        seen.within()
+        process_of(home)
     );
     ExitCode::FAILURE
+}
+
+/// The process of the daemon that served in the home last, as a line names it, or nothing where the
+/// home does not say it.
+fn process_of(home: &Path) -> String {
+    let kept = read_kept(home).ok().flatten();
+    kept.map_or_else(String::new, |kept| {
+        format!(", the process {}", kept.process)
+    })
 }
 
 /// Why a stop was not taken: what the command says of it, and whether it asks again, as it does where
@@ -1947,6 +1980,59 @@ mod tests {
             String::from_utf8_lossy(&errors)
         );
         assert!(String::from_utf8_lossy(&output).contains("stopped in"));
+    }
+
+    /// A daemon that took the stop is waited for beyond the bound for one that says nothing, up to a
+    /// minute, and the command says every ten seconds what it waits for. One that did not take it is
+    /// waited for no longer than before, and nothing is said meanwhile.
+    #[test]
+    fn a_stop_that_the_daemon_took_is_waited_for_up_to_a_minute() {
+        let minute = looks_within(TOOK_MOST);
+        let refuses = "500 Internal Server Error";
+        for (status, ends, code, waited, lines) in [
+            ("202 Accepted", Some(2), ExitCode::SUCCESS, 2, 0),
+            (
+                "202 Accepted",
+                Some(2 * looks()),
+                ExitCode::SUCCESS,
+                2 * looks(),
+                3,
+            ),
+            ("202 Accepted", None, ExitCode::FAILURE, minute, 5),
+            (refuses, None, ExitCode::FAILURE, looks(), 0),
+        ] {
+            let home = Home::new("stop-took").expect("a home of the test");
+            let mut lock = Some(HomeLock::take(home.folder()).expect("the lock of the home"));
+            let statuses: &'static [&'static str] = if status == refuses {
+                &["500 Internal Server Error"]
+            } else {
+                &["202 Accepted"]
+            };
+            let _took = answers_stops(home.folder(), statuses);
+            let (ended, pauses, said) = stopped_beside(home.folder(), &mut || None, &mut |pause| {
+                if Some(pause) == ends {
+                    drop(lock.take());
+                }
+            });
+            assert_eq!((ended, pauses), (code, waited), "{status}: {said}");
+            assert_eq!(
+                said.matches("took the stop ").count(),
+                lines + usize::from(status != refuses && ends.is_none()),
+                "{said}"
+            );
+            assert_eq!(said.matches(" s ago, and keeps").count(), lines, "{said}");
+            assert_eq!(said.contains("took the stop 10 s ago"), lines > 0, "{said}");
+            assert_eq!(
+                said.contains("did not stop within 60 s: it took the stop and still"),
+                status != refuses && ends.is_none(),
+                "{said}"
+            );
+            assert_eq!(
+                said.contains("did not stop within 15 s"),
+                status == refuses,
+                "{said}"
+            );
+        }
     }
 
     /// A start goes through the entry of the home first, and starts a daemon of its own only where that
