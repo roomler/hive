@@ -6669,6 +6669,9 @@ mod masked;
 mod timers;
 
 #[cfg(test)]
+mod reads;
+
+#[cfg(test)]
 mod rows;
 
 #[cfg(test)]
