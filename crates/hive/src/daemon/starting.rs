@@ -105,6 +105,11 @@ pub fn runs(word: &Word) -> bool {
     seen(word.process.id) == Seen::Runs(word.process)
 }
 
+/// Whether the process of a word has ended. A question to the system that failed says nothing of it.
+pub fn gone(word: &Word) -> bool {
+    !matches!(seen(word.process.id), Seen::Unanswered) && !runs(word)
+}
+
 /// [`word`], with `seen` as the system's answer on a process.
 fn word_of(home: &Path, seen: impl FnOnce(u32) -> Seen) -> Option<Word> {
     let bytes = read_own(&home.join(STARTING_FILE), STARTING_MOST).ok()?;

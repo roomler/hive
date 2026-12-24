@@ -360,11 +360,42 @@ fn a_daemon_that_was_stopped_stays_away_until_the_next_logon() {
     if !allowed() {
         return;
     }
+    let started = thread::spawn(starts_by_the_entry);
     let cases = [false, true].map(|failed| thread::spawn(move || stays_away(failed)));
-    for case in cases {
+    for case in cases.into_iter().chain([started]) {
         if let Err(why) = case.join() {
             std::panic::resume_unwind(why);
         }
+    }
+}
+
+/// After a stop, `hive daemon start` and `restart` start the daemon by the entry, so one that is killed
+/// after either comes again.
+#[cfg(windows)]
+fn starts_by_the_entry() {
+    let home = Installed::new("by-entry");
+    let done = run(home.folder(), &["daemon", "install"]);
+    assert_eq!(done.code(), Some(0), "{done:?}");
+    let process = || {
+        let kept = read_kept(home.folder()).expect("daemon.json reads");
+        kept.map(|kept| kept.process)
+    };
+    let stopped = run(home.folder(), &["daemon", "stop"]);
+    assert_eq!(stopped.code(), Some(0), "{stopped:?}");
+    for word in ["start", "restart"] {
+        let done = run(home.folder(), &["daemon", word]);
+        assert_eq!(done.code(), Some(0), "{word}: {done:?}");
+        assert!(
+            hive::daemon::again::stands(home.folder()),
+            "{word}: a starter waits for the end of the daemon"
+        );
+        let first = process().expect("a daemon");
+        end_process(first);
+        assert!(
+            until(|| process() != Some(first)
+                && run(home.folder(), &["daemon", "status"]).code() == Some(0)),
+            "{word}: another daemon comes after a kill"
+        );
     }
 }
 

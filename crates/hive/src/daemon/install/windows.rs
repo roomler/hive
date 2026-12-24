@@ -481,24 +481,210 @@ pub fn register(entry: &Entry) -> std::io::Result<(super::Done, Vec<super::Warni
         |file| create(&name, file),
     )?;
     if !crate::daemon::command::answers(&entry.home) {
-        // The Task Scheduler starts no second instance of a task whose starter waits to try again. Where
-        // that one does not end, the command finds no daemon that answers, and says so. Beside a home
-        // that is held, a daemon may only be slow to answer, and keeps its starter.
-        if !crate::daemon::lock::HomeLock::probe(&entry.home).unwrap_or(true) {
-            let _ = crate::daemon::again::Starter::of(&entry.home).and_then(|starter| {
-                starter.ends(&mut || {
-                    crate::daemon::sources::pause(std::time::Duration::from_millis(100));
-                })
-            });
-        }
-        started(
+        let broke_away = started(
             &warnings,
-            || super::system("schtasks", ["/Run", "/TN", &name]).map(drop),
-            || crate::daemon::background::spawn_detached(&entry.program, &entry.home).map(drop),
+            || {
+                if goes_on(entry) {
+                    return Ok(());
+                }
+                ran(entry, &mut || run(entry)).map(drop)
+            },
+            || {
+                crate::daemon::background::spawn_starter(&entry.program, &entry.home)
+                    .map(|starter| starter.broke_away)
+            },
         )?;
+        if !broke_away {
+            warnings.push(super::Warning::InJob);
+        }
     }
     warnings.extend(replaced(entry, &user, task, delete));
     Ok((done, warnings))
+}
+
+#[cfg(windows)]
+/// Starts the daemon of the home so that it is started again after a failure, where the home has an
+/// entry for the program of `entry` or a starter: `None` where it has neither, and where nothing starts.
+pub fn start(entry: &Entry) -> Option<super::ByEntry> {
+    let asked = entry.clone();
+    let way = within(SCHEDULER_MOST, move || way(&asked, &user()?, task));
+    // Of a Task Scheduler that says nothing, no entry is known.
+    start_by(entry, way.unwrap_or(Way::Nothing), &mut || run(entry))
+}
+
+/// What the entry of a home is for a start of its daemon.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Way {
+    /// The task runs the starter of this program in this home, as an install writes it.
+    Task,
+    /// The task runs this program in another way, as that of an older Hive, which runs the daemon
+    /// itself: the starter is started beside it.
+    Starter,
+    /// There is none for this program.
+    Nothing,
+}
+
+/// The way of a start by what `read` finds of the entry for `user`. A person who starts the daemon of
+/// one program gets that one, so the task of another program is no way.
+pub fn way(
+    entry: &Entry,
+    user: &User,
+    read: impl Fn(&str) -> std::io::Result<Found>,
+) -> std::io::Result<Way> {
+    let found = read(&entry.name_by_path())?;
+    let own = own(entry, user, &found).ok().flatten();
+    let older = older(entry, user, &read);
+    let same = |task: &Task| {
+        program_of(&task.xml)
+            .is_some_and(|program| program.eq_ignore_ascii_case(&entry.program.to_string_lossy()))
+    };
+    if older.as_ref().is_some_and(|task| !same(task)) {
+        return Ok(Way::Nothing);
+    }
+    Ok(match own {
+        Some(task) if !same(task) => Way::Nothing,
+        Some(task)
+            if at(&task.xml, &["Actions", "Exec", "Arguments"]) == Some(arguments(entry)) =>
+        {
+            Way::Task
+        }
+        None if older.is_none() => Way::Nothing,
+        _ => Way::Starter,
+    })
+}
+
+#[cfg(windows)]
+/// [`start`] by its `way`, where `run` runs the task. Where that starts nothing, the starter is started
+/// here. So it is in a home whose starter waited between two tries, whatever its entry: that one ends,
+/// and the daemon that this starts is started again after a failure as the one before.
+pub fn start_by(
+    entry: &Entry,
+    way: Way,
+    run: &mut dyn FnMut() -> std::io::Result<()>,
+) -> Option<super::ByEntry> {
+    let by_entry = |broke_away| super::ByEntry { broke_away };
+    if way == Way::Nothing && !crate::daemon::again::stands(&entry.home) {
+        return None;
+    }
+    if goes_on(entry) || way == Way::Task && ran(entry, run).unwrap_or(false) {
+        return Some(by_entry(true));
+    }
+    crate::daemon::background::spawn_starter(&entry.program, &entry.home)
+        .ok()
+        .map(|starter| by_entry(starter.broke_away))
+}
+
+#[cfg(windows)]
+/// The pause between two looks at what a start brings.
+fn pauses() {
+    crate::daemon::sources::pause(std::time::Duration::from_millis(100));
+}
+
+#[cfg(windows)]
+/// Whether a starter of the home brings a daemon, so that the task is not run. One that waits to try
+/// again ends, since the Task Scheduler starts no second instance of its task.
+fn goes_on(entry: &Entry) -> bool {
+    use crate::daemon::lock::HomeLock;
+
+    let held = || HomeLock::probe(&entry.home).unwrap_or(false);
+    // The daemon that holds the home already may be in its stop, and then its starter ends too.
+    let before = held();
+    let mut comes = || crate::daemon::starting::word(&entry.home).is_some() || !before && held();
+    crate::daemon::again::brings(&entry.home, &mut comes, &mut pauses)
+}
+
+#[cfg(windows)]
+/// Runs the task of the entry with `run`, and says whether a starter or a daemon of the home came.
+fn ran(entry: &Entry, run: &mut dyn FnMut() -> std::io::Result<()>) -> std::io::Result<bool> {
+    use crate::daemon::starting::word;
+
+    came(
+        run,
+        &mut || crate::daemon::again::stands(&entry.home) || word(&entry.home).is_some(),
+        &mut || crate::daemon::command::answers(&entry.home),
+        &mut pauses,
+    )
+}
+
+#[cfg(windows)]
+/// Asks the Task Scheduler to run the task of the entry now.
+fn run(entry: &Entry) -> std::io::Result<()> {
+    let name = entry.name_by_path();
+    within(SCHEDULER_MOST, move || {
+        super::system("schtasks", ["/Run", "/TN", &name]).map(drop)
+    })
+}
+
+/// How long a start waits for each answer of the Task Scheduler.
+#[cfg(windows)]
+const SCHEDULER_MOST: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What `asks` gives within `most`. It runs on a thread of its own, which a system that does not answer
+/// keeps until the command ends.
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "the Task Scheduler is asked on Windows alone, and by the tests everywhere"
+    )
+)]
+fn within<T: Send + 'static>(
+    most: std::time::Duration,
+    asks: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    let (says, answer) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("scheduler".to_owned())
+        .spawn(move || says.send(asks()))?;
+    answer.recv_timeout(most).unwrap_or_else(|_| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "the Task Scheduler did not answer within {} s",
+                most.as_secs()
+            ),
+        ))
+    })
+}
+
+/// How often a task is run until something of it is seen, and how many looks each run has: three
+/// seconds.
+const RUNS: u32 = 2;
+
+/// The looks of one run ([`RUNS`]).
+const RUN_LOOKS: u32 = 30;
+
+/// Runs a task with `run` until `seen` finds what it starts, and says whether it did. A run that ends
+/// well may start nothing: the task starts in a session at the desktop alone, and has no second
+/// instance beside one that runs, for which the Task Scheduler may still take one that has only just
+/// ended. `answers` asks the daemon of the home, which may take seconds beside one that is silent, so
+/// it is asked once for each run, after its looks.
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "the tasks of Windows are run on Windows alone, and by the tests everywhere"
+    )
+)]
+fn came(
+    run: &mut dyn FnMut() -> std::io::Result<()>,
+    seen: &mut dyn FnMut() -> bool,
+    answers: &mut dyn FnMut() -> bool,
+    pauses: &mut dyn FnMut(),
+) -> std::io::Result<bool> {
+    for _ in 0..RUNS {
+        run()?;
+        for _ in 0..RUN_LOOKS {
+            if seen() {
+                return Ok(true);
+            }
+            pauses();
+        }
+        if seen() || answers() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Takes away with `delete` the task that an older Hive registered for the entry, once the one of
@@ -551,7 +737,8 @@ fn older(
 
 /// Starts the daemon by its task with `run`. A task that this user may not change may be one that
 /// this user may not start either: where `warnings` say so and the Task Scheduler refuses, the
-/// daemon is started with `spawn`, and runs now all the same.
+/// starter is started with `spawn`, and the daemon runs now all the same. It says whether what it started
+/// lives outside the job of this command.
 #[cfg_attr(
     not(windows),
     allow(
@@ -562,11 +749,11 @@ fn older(
 fn started(
     warnings: &[super::Warning],
     run: impl FnOnce() -> std::io::Result<()>,
-    spawn: impl FnOnce() -> std::io::Result<()>,
-) -> std::io::Result<()> {
+    spawn: impl FnOnce() -> std::io::Result<bool>,
+) -> std::io::Result<bool> {
     match run() {
         Err(_) if !warnings.is_empty() => spawn(),
-        ran => ran,
+        ran => ran.map(|()| true),
     }
 }
 
@@ -1427,15 +1614,137 @@ mod tests {
                 },
                 || {
                     spawned.set(true);
-                    Ok(())
+                    Ok(false)
                 },
             );
+            // What the Task Scheduler starts is in no job of this command.
             assert_eq!(
-                (spawned.get(), ended.is_ok()),
-                (spawns, done),
+                (spawned.get(), ended.ok()),
+                (spawns, done.then_some(!spawns)),
                 "{warnings:?}"
             );
         }
+    }
+
+    /// A run of the task that starts nothing is made once more, and then given up. One that the Task
+    /// Scheduler refuses is an error at once.
+    #[test]
+    fn a_task_whose_run_starts_nothing_is_run_once_more() {
+        use std::cell::Cell;
+
+        for (comes, looks_then, runs_then, says) in [
+            (Some(0), 0, 1, true),
+            (Some(5), 5, 1, true),
+            (Some(RUN_LOOKS + 2), RUN_LOOKS + 2, 2, true),
+            (None, RUNS * RUN_LOOKS, RUNS, false),
+        ] {
+            let (runs, looks, asks) = (Cell::new(0), Cell::new(0), Cell::new(0));
+            let done = came(
+                &mut || {
+                    runs.set(runs.get() + 1);
+                    Ok(())
+                },
+                &mut || comes.is_some_and(|comes| looks.get() >= comes),
+                &mut || {
+                    asks.set(asks.get() + 1);
+                    false
+                },
+                &mut || looks.set(looks.get() + 1),
+            );
+            assert_eq!(done.ok(), Some(says), "{comes:?}");
+            assert_eq!((looks.get(), runs.get()), (looks_then, runs_then));
+            // Beside a home that is held and silent each question takes seconds.
+            assert_eq!(asks.get(), looks_then / RUN_LOOKS, "once for each run");
+        }
+        let refused = came(
+            &mut || Err(std::io::Error::other("refused")),
+            &mut || panic!("nothing is looked for"),
+            &mut || panic!("nobody is asked"),
+            &mut || (),
+        );
+        assert!(refused.is_err());
+        let answered = came(&mut || Ok(()), &mut || false, &mut || true, &mut || ());
+        assert_eq!(answered.ok(), Some(true), "a daemon answers");
+    }
+
+    /// A start runs the task of this program and this home that starts a daemon again after a failure.
+    /// Beside that of an older Hive, or one that names another home, it starts the starter itself. The
+    /// task of another program, which a person who starts this one does not mean, is no way, and
+    /// neither is that of another user.
+    #[test]
+    fn a_start_goes_through_an_entry_of_the_same_program_alone() {
+        use super::super::NAME;
+
+        let (entry, mine) = written();
+        let ways = |entry: &Entry, own: Option<&String>, older: Option<&String>| {
+            let read = |name: &str| {
+                let task = if name == NAME { older } else { own };
+                Ok(task.map_or(Found::No, |xml| Found::Task(right_task(xml))))
+            };
+            way(entry, &dev(), read).expect("it reads")
+        };
+        let upper = with(&mine, r"C:\Hive\hive.exe", r"C:\HIVE\HIVE.EXE");
+        let before = with(&mine, "--again", "--detached");
+        let strange = with(&mine, r"C:\hive home&quot;<", r"C:\other home&quot;<");
+        let program = with(&mine, "hive.exe", "hive.exe.old");
+        let user = with(
+            &mine,
+            USER,
+            "S-1-5-21-1000000001-1000000002-1000000003-1002",
+        );
+        for (task, says) in [
+            (Some(&mine), Way::Task),
+            (Some(&upper), Way::Task),
+            (Some(&before), Way::Starter),
+            (Some(&strange), Way::Starter),
+            (Some(&program), Way::Nothing),
+            (Some(&user), Way::Nothing),
+            (None, Way::Nothing),
+        ] {
+            assert_eq!(ways(&entry, task, None), says, "{task:?}");
+        }
+        let silent = way(&entry, &dev(), |_| Err(std::io::Error::other("x")));
+        assert!(silent.is_err());
+
+        // The task that an older Hive gave the default home, alone and beside the one of the entry.
+        let entry = Entry {
+            default_home: true,
+            ..entry
+        };
+        let mine = task_xml(&entry, USER);
+        let program = with(&mine, "hive.exe", "hive.exe.old");
+        for (own, older, says) in [
+            (None, Some(&mine), Way::Starter),
+            (Some(&mine), Some(&mine), Way::Task),
+            (Some(&mine), Some(&program), Way::Nothing),
+            (None, Some(&program), Way::Nothing),
+        ] {
+            assert_eq!(ways(&entry, own, older), says, "{own:?} {older:?}");
+        }
+    }
+
+    /// A Task Scheduler that does not answer keeps no start waiting.
+    #[test]
+    fn a_task_scheduler_that_says_nothing_is_not_waited_for() {
+        use std::time::Duration;
+
+        let (says, answers) = std::sync::mpsc::channel::<()>();
+        let waited = within(Duration::from_millis(20), move || {
+            let _ = answers.recv();
+            Ok(41)
+        });
+        let kind = waited.map_err(|error| error.kind());
+        assert_eq!(kind, Err(std::io::ErrorKind::TimedOut));
+        drop(says);
+        let answered = within(Duration::from_secs(60), || Ok(41));
+        assert_eq!(answered.ok(), Some(41));
+        let refused = within(Duration::from_secs(60), || {
+            Err::<u32, _>(std::io::Error::other("refused"))
+        });
+        assert_eq!(
+            refused.map_err(|why| why.to_string()),
+            Err("refused".to_owned())
+        );
     }
 
     /// The task of another user under the name of the entry, or one that this user may not read, is

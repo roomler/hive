@@ -39,19 +39,28 @@
 //! ended, and so that of its daemon: one that was only just made, which holds nothing of the home yet,
 //! does not come after it. Windows holds the file of a program until each process that runs it has
 //! ended, and a setup writes that file anew after a stop. `restart` and `uninstall` stop, so they do the
-//! same. An `install` tells the starter where no process holds the home, since the Task Scheduler
-//! starts no second instance of a task whose starter waits. Nothing is written to the home for any of
-//! this.
+//! same. Nothing is written to the home for any of this.
 //!
 //! The name is a global one, since a session of OpenSSH is another session of Windows than the
 //! desktop. An event that this user may not set is that of another user, and none of this home.
 //!
+//! # A start beside a starter
+//!
+//! `hive daemon start`, `restart` and `install` find a starter that waits between two tries, and the
+//! Task Scheduler starts no second instance of its task. So they tell it, and once it has ended a new
+//! one starts the daemon now ([`brings`]). A starter whose daemon runs goes on: a daemon that was only
+//! just made holds nothing of the home yet, and nobody else would start it again after a failure. One
+//! that started its daemon just as it was told is told so no more.
+//!
 //! # What it does not do
 //!
-//! A daemon that `hive daemon start` or `restart` started is no child of a starter, so it is started
-//! again after a failure no sooner than the next logon, as on macOS and Linux. And nothing starts
-//! the starter again: where it is ended as well as its daemon, the next logon starts both.
+//! `hive daemon start` and `restart` start a starter where the entry of the home stands for their
+//! program, or where the home had a starter (`install/windows.rs`). In any other home a daemon that they
+//! started is no child of a starter, and nothing starts it again after a failure, which they say
+//! ([`watches`]). And nothing starts the starter again: where it is ended as well as its daemon, the
+//! next logon starts both.
 
+use std::collections::BTreeSet;
 use std::io::{self, Write as _};
 use std::path::Path;
 use std::sync::Arc;
@@ -78,6 +87,10 @@ const STOOD: Duration = Duration::from_secs(60);
 
 /// How many looks [`Starter::ends`] takes until a starter is gone: ten seconds.
 const GONE_LOOKS: u32 = 100;
+
+/// How many looks [`brings`] gives a starter without a daemon before it takes it for one that waits
+/// between two tries: half a second, in which one that was only just made starts its first.
+const YOUNG_LOOKS: u32 = 5;
 
 /// How a daemon that the starter started ended.
 #[derive(Debug)]
@@ -250,6 +263,105 @@ pub fn stands(home: &Path) -> bool {
             .is_ok_and(|starters| starters.iter().any(|starter| !starter.told()))
 }
 
+/// Whether a starter of the home, which was not told to start none any more, started the process
+/// `daemon`, which runs, and so starts another after a failure of it.
+pub fn watches(home: &Path, daemon: u32) -> bool {
+    home.is_dir()
+        && named(home)
+            .and_then(|name| calls::starters(&name))
+            .is_ok_and(|starters| {
+                starters
+                    .iter()
+                    .any(|starter| !starter.told() && children(starter.id).contains(&daemon))
+            })
+}
+
+/// Says for a start whether a starter of the home, which nobody holds, brings a daemon: one whose daemon
+/// runs, once `comes` sees that daemon. Such a starter is never ended. One that waits between two tries
+/// is told to start none any more, and waited for with `pauses` until it has ended, so that the caller
+/// starts another one, whose daemon comes now.
+///
+/// A starter may start its daemon in the instant before it is told. The next look finds that daemon,
+/// and takes the word back. One that another command told is only waited for.
+pub fn brings(home: &Path, comes: &mut dyn FnMut() -> bool, pauses: &mut dyn FnMut()) -> bool {
+    let Ok(name) = named(home) else {
+        return false;
+    };
+    let mut look = || {
+        let found = calls::starters(&name).unwrap_or_default();
+        let stands = |starter: &calls::Running| Stands {
+            id: starter.id,
+            daemon: child(starter.id).is_some(),
+            told: starter.told(),
+        };
+        found.iter().map(stands).collect()
+    };
+    let mut tells = |id: u32, ends: bool| {
+        if let Some(starter) = calls::Running::of(&name, id) {
+            if ends {
+                starter.tell();
+            } else {
+                starter.takes_back();
+            }
+        }
+    };
+    brings_with(&mut look, &mut tells, comes, pauses)
+}
+
+/// A starter that runs, as a look finds it.
+#[derive(Clone, Copy, Debug)]
+struct Stands {
+    /// The id of its process.
+    id: u32,
+    /// Whether a daemon that it started runs.
+    daemon: bool,
+    /// Whether it was told to start none any more.
+    told: bool,
+}
+
+/// [`brings`], where `look` finds the starters, and `tells` tells one of them to start no daemon any
+/// more, or takes that word back.
+fn brings_with(
+    look: &mut dyn FnMut() -> Vec<Stands>,
+    tells: &mut dyn FnMut(u32, bool),
+    comes: &mut dyn FnMut() -> bool,
+    pauses: &mut dyn FnMut(),
+) -> bool {
+    let mut ours = BTreeSet::new();
+    let mut without = 0;
+    let mut has = false;
+    for _ in 0..GONE_LOOKS {
+        let found = look();
+        if found.is_empty() {
+            return false;
+        }
+        has = false;
+        for starter in found.iter().filter(|starter| starter.daemon) {
+            let own = ours.remove(&starter.id);
+            if own {
+                tells(starter.id, false);
+            }
+            has |= own || !starter.told;
+        }
+        if has {
+            without = 0;
+            if comes() {
+                return true;
+            }
+        } else {
+            without += 1;
+            if without > YOUNG_LOOKS {
+                for starter in found.iter().filter(|starter| !starter.told) {
+                    tells(starter.id, true);
+                    ours.insert(starter.id);
+                }
+            }
+        }
+        pauses();
+    }
+    has
+}
+
 /// The starters of a home for a command that tells them to start no daemon any more: one, or none, and
 /// two for the moment in which the second finds the first.
 pub struct Starter {
@@ -290,16 +402,24 @@ impl Starter {
     }
 }
 
-/// The daemon that the starter of the process `starter` started, while it runs: its one child. A process
-/// that is older than the starter is the child of another one, whose id Windows gave out again.
+/// The daemon that the starter of the process `starter` started, while it runs: its one child.
 fn child(starter: u32) -> Option<u32> {
-    let made = created(starter)?;
+    children(starter).first().copied()
+}
+
+/// The processes that the process `parent` started and that run. One that is older than it is the child
+/// of another one, whose id Windows gave out again.
+fn children(parent: u32) -> Vec<u32> {
+    let Some(made) = created(parent) else {
+        return Vec::new();
+    };
     calls::processes()
-        .ok()?
+        .unwrap_or_default()
         .into_iter()
-        .filter(|(_, parent)| *parent == starter)
+        .filter(|(_, of)| *of == parent)
         .map(|(id, _)| id)
-        .find(|id| created(*id).is_some_and(|of| of >= made))
+        .filter(|id| created(*id).is_some_and(|of| of >= made))
+        .collect()
 }
 
 /// Waits with `pauses` until `there`, which tells a starter to end, finds none, at most
@@ -335,7 +455,7 @@ mod calls {
     };
     use windows_sys::Win32::System::Threading::{
         CreateEventW, EVENT_MODIFY_STATE, GetProcessTimes, INFINITE, OpenEventW, OpenProcess,
-        PROCESS_SYNCHRONIZE, SetEvent, WaitForSingleObject,
+        PROCESS_SYNCHRONIZE, ResetEvent, SetEvent, WaitForSingleObject,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
 
@@ -412,7 +532,7 @@ mod calls {
 
     impl Running {
         /// The starter `name` in the process `id`, where that is one.
-        fn of(name: &str, id: u32) -> Option<Self> {
+        pub(super) fn of(name: &str, id: u32) -> Option<Self> {
             let event = wide(&of_process(name, id));
             // SAFETY: the name is ended by a zero and lives through the call.
             let told = owned(unsafe {
@@ -441,6 +561,12 @@ mod calls {
         pub(super) fn tell(&self) {
             // SAFETY: the handle is open, with the right to set the event.
             unsafe { SetEvent(self.told.as_raw_handle()) };
+        }
+
+        /// Takes the word of [`Running::tell`] back: it starts another daemon after a failure again.
+        pub(super) fn takes_back(&self) {
+            // SAFETY: the handle is open, with the right to set the event, which is that to reset it.
+            unsafe { ResetEvent(self.told.as_raw_handle()) };
         }
     }
 
@@ -627,6 +753,89 @@ mod tests {
         assert!(before, "the older one stays");
         assert_eq!(runs.map(|runs| runs.starter), Some(std::process::id()));
         assert!(!after, "it was told, and still runs");
+    }
+
+    /// What a start beside starters did, which `looks` gives one after the other, the last one for ever:
+    /// whether a daemon comes, the count of its pauses, and what it told, by `true` for the word and by
+    /// `false` where it took that back. The daemon of a starter is seen once `comes` looks passed.
+    fn beside(looks: &[&[Stands]], comes: u32) -> (bool, u32, Vec<(u32, bool)>) {
+        let look = Cell::new(0_u32);
+        let told = RefCell::new(Vec::new());
+        let brought = brings_with(
+            &mut || {
+                let at = usize::try_from(look.get()).expect("a count");
+                looks[at.min(looks.len() - 1)].to_vec()
+            },
+            &mut |id, ends| told.borrow_mut().push((id, ends)),
+            &mut || look.get() >= comes,
+            &mut || look.set(look.get() + 1),
+        );
+        (brought, look.get(), told.into_inner())
+    }
+
+    /// A start leaves a starter that has a daemon, or gets its first within some looks, as it is. One that
+    /// waits between two tries is told, and is told so no more where it started a daemon just then. One
+    /// that another command told is waited for, as long as it hangs on to its daemon.
+    #[test]
+    fn a_start_ends_only_a_starter_that_has_no_daemon() {
+        let stands = |daemon, told| Stands {
+            id: 41,
+            daemon,
+            told,
+        };
+        let (waits, has) = ([stands(false, false)], [stands(true, false)]);
+        let (told, late) = ([stands(false, true)], [stands(true, true)]);
+        assert_eq!(beside(&[&[]], 0), (false, 0, vec![]), "none stands");
+        assert_eq!(beside(&[&has], 0), (true, 0, vec![]));
+        assert_eq!(beside(&[&waits, &waits, &has], 0), (true, 2, vec![]));
+        assert_eq!(
+            beside(&[&has, &has, &[]], 9),
+            (false, 2, vec![]),
+            "its daemon ended in a stop, and it with that"
+        );
+        assert_eq!(beside(&[&has], 1_000), (true, GONE_LOOKS, vec![]), "slow");
+        let waiting: Vec<&[Stands]> = vec![&waits; 6];
+        let then = |more: &[&'static str]| {
+            let mut looks = waiting.clone();
+            looks.extend(more.iter().map(|what| match *what {
+                "told" => &told[..],
+                "late" => &late[..],
+                "has" => &has[..],
+                _ => &[][..],
+            }));
+            looks
+        };
+        assert_eq!(
+            beside(&then(&["told", "gone"]), 0),
+            (false, 7, vec![(41, true)])
+        );
+        assert_eq!(
+            beside(&then(&["told", "late", "has"]), 0),
+            (true, 7, vec![(41, true), (41, false)]),
+            "it started its daemon as it was told"
+        );
+        assert_eq!(
+            beside(&[&late], 0),
+            (false, GONE_LOOKS, vec![]),
+            "a stop told it, and its daemon hangs"
+        );
+        assert_eq!(beside(&[&late, &told, &[]], 0), (false, 2, vec![]));
+        let (one, other) = (stands(true, false), Stands { id: 43, ..waits[0] });
+        assert_eq!(beside(&[&[one, other]], 0), (true, 0, vec![]), "a second");
+    }
+
+    /// The word that a starter starts no daemon any more is taken back.
+    #[test]
+    fn a_word_to_a_starter_is_taken_back() {
+        let home = Home::new("again-back").expect("a home");
+        let name = named(home.folder()).expect("a name");
+        let (told, _) = calls::Told::new(&name).expect("an event");
+        let found = calls::Running::of(&name, std::process::id()).expect("it stands");
+        found.tell();
+        assert!(told.within(Duration::ZERO) && !stands(home.folder()));
+        found.takes_back();
+        assert!(!told.within(Duration::ZERO) && stands(home.folder()));
+        assert!(!watches(home.folder(), 0), "it started no such process");
     }
 
     /// A home or a program that is not there is not waited for, and the end says so.
