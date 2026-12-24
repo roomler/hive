@@ -7757,6 +7757,9 @@ fn a_part_that_starts_again_tells_only_the_requests_that_still_wait() {
         drop(launched);
         if ends {
             drop(Ends(home.folder().to_owned()));
+            // The keeper answers an end a moment before it tells its followers of it. Until it is gone, the next
+            // part takes the session up as one that runs.
+            daemon.within("its keeper goes", || !folder.join(REACH).exists());
         }
         let expected = if ends { 1 } else { expected };
         let past = stream_lines(&folder).len();
