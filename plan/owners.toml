@@ -457,6 +457,7 @@ B30 = [
 
 B31 = [
   "crates/hive-router/src/accounts/**",
+  "crates/hive-router/tests/accounts.rs",
   "crates/hive-registry/src/kinds/accounts/**",
   "tools/lint/no-credential-reads/**",
   "crates/hive-registry/schemas/hive-accounts.schema.json",

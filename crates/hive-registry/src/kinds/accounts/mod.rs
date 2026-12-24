@@ -63,6 +63,10 @@ use crate::place::Places;
 use crate::problem::{Code, Problem};
 use crate::registry::{Origin, Snapshot};
 
+mod using;
+
+pub use using::{BetweenSubscriptions, Strategy, Using, WhenAllUsed};
+
 /// The name of the accounts file in the home.
 pub const ACCOUNTS_FILE: &str = "accounts.toml";
 

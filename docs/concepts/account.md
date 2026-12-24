@@ -83,7 +83,7 @@ flowchart TD
 | an account's weekly window is used up | skips it until that window resets | |
 | the whole order is used up | waits for the earliest reset, or asks | an API account placed last in the order, with a [budget](cost.md), turns waiting into paying |
 
-The gap between the two thresholds is the time short workers have to finish where they are.
+The gap between the two thresholds is the time short workers have to finish where they are. An account takes no new session past either of them, whichever is the lesser.
 
 Where the next account is another subscription account of the same provider, the first and the third row wait for the rule under [Between subscriptions](#between-subscriptions).
 
@@ -104,7 +104,7 @@ Five things bound what the order can do:
 - **A project can narrow the list**, by tag: a client's work on the client's account only. A file in a repository never names a person's accounts. It names a tag. See [Project](project.md).
 - **A model class with a meter of its own** is one more window on the account. Hive has no name of its own for such a window, and keeps it by the name that the harness reports for it.
 
-`most-headroom` ignores the order and picks the emptiest account. It suits someone who wants every window used evenly.
+`most-headroom` ignores the order and picks the emptiest account, by its fullest window. An API account has no window and would always be the emptiest, so it comes after every subscription. A subscription that nobody has read yet counts as having headroom, and here as the emptiest. It suits someone who wants every window used evenly.
 
 The order chooses among profiles the person signed in. It gives Hive nothing more to touch than before.
 
@@ -118,14 +118,14 @@ One step in the order is not taken silently: leaving a subscription account beca
 | `auto` | Hive continues on the next account without asking |
 | `never` | Hive skips the other subscription accounts of that provider. The work waits for the reset, or goes to an API account further down the order |
 
-Until an item is answered, nothing moves. New sessions keep starting on the first account while it has room, and wait when it has none.
+Until an item is answered, nothing moves. New sessions keep starting on the first account while it has room, which is while it is below `rotate_at`. Where it has none, they start on the next subscription that is reached without such a step, or by one that the person agreed to, and with none of those they wait. The answer to wait holds every step away from that account until its reset, for new sessions and agents alike, also to an account of another provider: only an account that comes before that step and still has room takes a new session. The work does not go to an API account in silence either, while the question is open or after the answer to wait. `most-headroom` has no order, so there a start on one subscription passes by every other: once a second one of the provider is used up, new sessions wait for the person, though the first may have room.
 
-The question is asked once per window, and the answer covers every agent that has to move until that window resets. That is why the item names the window and both accounts: the one that is used up, and the one that the work would move to. Asking once for each agent was the alternative. It would let a person keep one long-lived agent where it is, at the price of a question per agent. Once per window was chosen on 2026-12-05.
+The question is asked once per window and next account, and the answer covers every agent that has to move until that window resets. That is why the item names the window and both accounts: the one that is used up, and the one that the work would move to. Asking once for each agent was the alternative. It would let a person keep one long-lived agent where it is, at the price of a question per agent. Once per window was chosen on 2026-12-05. The answer to continue holds for exactly the two accounts that the item named. Where another subscription account comes next, as on a node on which the person has not signed in the named one, that is a question of its own. Where the work passes several used-up accounts of the provider, each of them is asked about before it goes on. Questions about one step come one after the other, and never side by side.
 
 The setting can differ per provider. Two steps are never held by it:
 
 - a move to an API account. That is paying, and the [budget](cost.md) governs it;
-- a return to an earlier account after its window has reset, by new sessions or by an agent that rotates for another cause. No used-up account is being left.
+- a return to an earlier account after its window has reset, by new sessions or by an agent that rotates for another cause. No used-up account is being left. An agent that leaves its own account at `rotate_at` leaves one, so its step is held also where it leads back to an earlier account.
 
 Using different accounts for different projects is not such a step either. A project's tags decide that, and nothing is used up.
 
