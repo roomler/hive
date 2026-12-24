@@ -27,9 +27,13 @@ mod start;
 /// The versions of the tree since a daemon folds by it, each with what changed in the rows that a
 /// fold of an earlier build wrote. Two changes that each raise the version by one write two reasons
 /// here at one place, so that they do not merge into one raise.
-const RAISES: [(u32, &str); 2] = [
+const RAISES: [(u32, &str); 3] = [
     (4, "a part shares no event with the rest of its group"),
     (5, "the rows of a part are kept only with those of its rest"),
+    (
+        6,
+        "a start of the time of the one before it makes its session again",
+    ),
 ];
 
 /// Where the fold of the tree is made.
