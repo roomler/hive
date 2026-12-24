@@ -23,7 +23,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use hive_api::contract::transcripts::Shown;
+use hive_api::contract::transcripts::{Shown, TITLE_MOST};
 use hive_core::id::ExternalId;
 use hive_rules::sanitizer::handle_between;
 use hive_vault::matcher::Matcher;
@@ -89,6 +89,12 @@ impl Masks {
     pub fn shown(&self, text: &str) -> Shown {
         let (text, masked) = self.put(text);
         Shown::of(&text, masked)
+    }
+
+    /// The title `text` of a session, as it is given.
+    pub fn title(&self, text: &str) -> Shown {
+        let (text, masked) = self.put(text);
+        Shown::within(&text, masked, TITLE_MOST)
     }
 
     /// The input `json` of a call, as it is given: the text of its JSON as the harness wrote it, with

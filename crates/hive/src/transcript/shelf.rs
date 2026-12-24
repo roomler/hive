@@ -30,8 +30,8 @@ impl Imported {
 }
 
 impl Imported {
-    /// The place of the transcript of `key`, as the last tick of the importer left it, or why it has
-    /// none. No file is opened for it.
+    /// The place of the transcript of `key`, as the last tick of the importer left it, or before its
+    /// first one as its memory in the home names it, or why it has none.
     fn place(&self, key: &Key) -> Result<Place, UnreadWhy> {
         // The key of a worker is that of its session with its own after a dot, so an id with a dot is
         // no session's: the report of a hook may name any.

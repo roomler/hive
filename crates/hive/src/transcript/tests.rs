@@ -8,8 +8,8 @@ use std::time::{Duration, UNIX_EPOCH};
 use hive_adapter::{By, Line, Raw, RawInput, Said, What};
 use hive_api::contract::cursor::TranscriptCursor;
 use hive_api::contract::transcripts::{
-    ItemContent, LineUnknown, TEXT_MOST, TranscriptFrame, TranscriptItem, TranscriptResetReason,
-    UnreadWhy,
+    ItemContent, LineUnknown, TEXT_MOST, TITLE_MOST, TitledBy, TranscriptFrame, TranscriptItem,
+    TranscriptResetReason, UnreadWhy,
 };
 use hive_core::handle::Handle;
 use hive_core::id::{AgentId, ExternalId, RANDOM_BYTES, SessionId};
@@ -25,6 +25,7 @@ use super::mask::Masks;
 use super::page::{Page, Reads, page};
 use super::show::{Gives, ReadLine, gives, weight};
 use super::tail::{HEAD_LOOKS, LOCKED_LOOKS, Next, Tails, Viewer};
+use super::title::{TAIL, title};
 use super::{BOUNDS, Bounds};
 use crate::import::folders::Looks;
 
@@ -1571,4 +1572,113 @@ fn nothing_that_holds_a_text_prints_it() {
     let page = newest(&file, &Masks::none(), &BOUNDS, 50);
     let printed = format!("{:?}", page.items);
     assert!(!printed.contains("invented"), "{printed}");
+}
+
+/// The title of a line of these tests: `given <name>` or `made <title>`.
+fn titled(line: &[u8]) -> Option<(Raw, TitledBy)> {
+    let line = std::str::from_utf8(line).ok()?;
+    let given = line
+        .strip_prefix("given ")
+        .map(|text| (text, TitledBy::Given));
+    let made = line
+        .strip_prefix("made ")
+        .map(|text| (text, TitledBy::Harness));
+    given.or(made).map(|(text, by)| (Raw::new(text), by))
+}
+
+fn title_of(file: &OneFile, masks: &Masks) -> Option<(String, TitledBy)> {
+    title(&file.look(), titled, masks)
+        .expect("the file reads")
+        .map(|(title, by)| (title.text, by))
+}
+
+#[test]
+fn the_last_name_that_was_given_is_the_title_and_else_the_last_that_was_made() {
+    let none = Masks::none();
+    let of = |text: &str| title_of(&OneFile::of(text), &none);
+    let given = |text: &str| Some((text.to_owned(), TitledBy::Given));
+    let made = |text: &str| Some((text.to_owned(), TitledBy::Harness));
+    assert_eq!(of("made a\nmade b\nwords\n"), made("b"));
+    assert_eq!(of("given a\ngiven b\nmade c\nwords\n"), given("b"));
+    for without in ["", "\n", "words\n", "made a", "words\ngiven a"] {
+        assert_eq!(
+            of(without),
+            None,
+            "{without:?}: a line without an end is none yet"
+        );
+    }
+    let long = "e".repeat(TITLE_MOST + 1);
+    let (title, _) = title(&OneFile::of(format!("made {long}\n")).look(), titled, &none)
+        .expect("the file reads")
+        .expect("a title");
+    assert!(title.cut && title.text.len() == TITLE_MOST);
+    let guarded = OneFile::of("made open it with quince-4417-lantern\n");
+    let (masked, _) = title_of(&guarded, &guarding("quince-4417-lantern")).expect("a title");
+    assert_eq!(masked, "open it with vault:client/reports-db");
+}
+
+#[test]
+fn a_value_across_the_cut_of_a_title_is_found_before_it_is_cut() {
+    for before in [TITLE_MOST - 10, TITLE_MOST - 1, TITLE_MOST] {
+        let long = OneFile::of(format!("made {}{VALUE}\n", " ".repeat(before)));
+        let (title, _) = title(&long.look(), titled, &guarding(VALUE))
+            .expect("the file reads")
+            .expect("a title");
+        assert_eq!((title.masked, title.cut), (1, true), "after {before} bytes");
+        assert!(!title.text.contains("sword"), "after {before} bytes");
+    }
+}
+
+#[test]
+fn a_title_is_looked_for_in_the_end_of_the_file_alone_and_not_before_its_trusted_part() {
+    // A list asks for a hundred titles at once.
+    const { assert!(TAIL <= 256 * 1024) };
+    let none = Masks::none();
+    let tail = usize::try_from(TAIL).expect("a length");
+    let file = |after: usize| OneFile::of(format!("words\nmade a\n{}\n", "e".repeat(after - 1)));
+    // The end that is read begins with the line, or with its second byte.
+    let whole = tail - "made a\n".len();
+    assert_eq!(
+        title_of(&file(whole), &none)
+            .map(|(text, _)| text)
+            .as_deref(),
+        Some("a")
+    );
+    let before = file(whole + 1);
+    assert_eq!(title_of(&before, &none), None);
+    assert!(
+        before.with(|file| file.read) <= tail + 1,
+        "it reads no more than the end"
+    );
+    // Nor does it where the trusted part begins within a line that is longer.
+    let file = OneFile::of(format!("{}\nmade a\n", "e".repeat(4 * tail)));
+    file.with(|file| file.from = 10);
+    assert_eq!(
+        title_of(&file, &none),
+        Some(("a".to_owned(), TitledBy::Harness))
+    );
+    assert!(file.with(|file| file.read) <= tail + 1);
+    // Another account may have written what stands before the trusted part.
+    let before = "words\nmade a\n";
+    let file = OneFile::of(format!("{before}words\n"));
+    file.with(|file| file.from = before.len() as u64);
+    assert_eq!(title_of(&file, &none), None);
+    file.append("made b\n");
+    assert_eq!(
+        title_of(&file, &none).map(|(text, _)| text).as_deref(),
+        Some("b")
+    );
+    // It may begin with the second byte of the file, or lie past the end of one that was cut.
+    for (text, from, title) in [
+        ("made a\n", 1, None),
+        ("\nmade a\n", 1, Some("a")),
+        ("made a\n", 7, None),
+        ("made a\n", 8, None),
+        ("\n", 5, None),
+    ] {
+        let file = OneFile::of(text);
+        file.with(|file| file.from = from);
+        let found = title_of(&file, &none).map(|(text, _)| text);
+        assert_eq!(found.as_deref(), title, "{text:?} from {from}");
+    }
 }
