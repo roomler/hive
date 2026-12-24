@@ -2,7 +2,8 @@
 newest first, the quiet ones after those that run, then those that ended today. A run that ended shows its row, and its tree once the
 person opens it with its button. Where a run stands is said in words, and its style marks it
 beside them. Where the API cut a list of runs, the foot says that there are more live runs, or
-that more runs ended today than are shown, and the count of live runs says `+`. A quiet run, every
+that more runs ended today than are shown, and the count of live runs says `+`. Where empty runs, in
+which nothing was asked, were left out, it says how many, and how they are seen. A quiet run, every
 session of which ended, is counted apart and says when it went quiet, when it closes and the time
 left to its close. Where the list of
 the runs that ended today was cut, a panel with no run says only that none is live. A column at the
@@ -15,7 +16,7 @@ import { computed } from "vue";
 
 import type { CockpitPart } from "../parts.ts";
 import { endedSaid } from "../model/page.ts";
-import { MORE_LIVE, type AgentRow, type More, type RunBlock } from "../model/rows.ts";
+import { MORE_LIVE, emptySaid, type AgentRow, type More, type RunBlock } from "../model/rows.ts";
 
 const props = defineProps<{ runs: RunBlock[]; live: number; quiet: number; more: More; parts: CockpitPart[] }>();
 const emit = defineEmits<{ open: [run: string] }>();
@@ -31,7 +32,9 @@ function besideOf(agent: AgentRow): { session: string; ended?: { ended: string }
 }
 
 /** What the panel says of the runs that ended today beside its rows. */
-const ended = computed(() => endedSaid(props.runs.length, props.more.ended));
+const ended = computed(() => endedSaid(props.runs.length, props.more.ended, props.more.empty));
+/** What it says of the empty runs that were left out. */
+const empty = computed(() => emptySaid(props.more.empty));
 </script>
 
 <template>
@@ -91,6 +94,7 @@ const ended = computed(() => endedSaid(props.runs.length, props.more.ended));
     </article>
     <p v-if="more.live" class="more">{{ MORE_LIVE }}</p>
     <p v-if="ended.foot !== null" class="more">{{ ended.foot }}</p>
+    <p v-if="empty !== null" class="more">{{ empty }}</p>
     <template v-for="part in parts" :key="part.name"><component :is="part.component" :data-part="part.name" v-if="part.place === 'foot'" /></template>
   </section>
 </template>

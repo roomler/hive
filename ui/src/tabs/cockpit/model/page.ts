@@ -26,7 +26,7 @@ import type {
 } from "../../../api/generated.ts";
 import { visible } from "../../../shell/visible.ts";
 import { accountName, agentState, cacheWords, countdown, dayOf, head, money, percent, runState, since, span, timeOfDay } from "../../../shell/words.ts";
-import { endedToday, holdsNothing, type Loaded } from "../load.ts";
+import { emptyOf, endedToday, holdsNothing, type Loaded } from "../load.ts";
 import {
   MISSING,
   PARTIAL,
@@ -44,6 +44,7 @@ import {
   type More,
   MORE_ENDED,
   NO_RUN_LIVE,
+  NO_RUN_SHOWN,
   NO_RUN_TODAY,
   type NeedRow,
   type RunBlock,
@@ -113,6 +114,7 @@ export function moreOf(loaded: Loaded): More {
     needs: loaded.needs.next != null || (loaded.inbox.read === "whole" && loaded.inbox.page.next != null),
     live: loaded.live.next != null,
     ended: loaded.ended.next != null,
+    empty: emptyOf(loaded),
   };
 }
 
@@ -120,10 +122,11 @@ export function moreOf(loaded: Loaded): More {
  * API cut the list of the runs that ended since the start of today or not. The list holds only
  * runs that ended today, so its words are exact (B16's D42): read whole, a panel with no run says
  * that none ended today; cut, the foot says that more ended today than are shown, and a panel with
- * no run says only that none is live. */
-export function endedSaid(shown: number, cut: boolean): EndedSaid {
+ * no run says only that none is live. Where the lists left out `left` empty runs, a panel with no run
+ * says neither, since the foot counts them. */
+export function endedSaid(shown: number, cut: boolean, left = 0): EndedSaid {
   return {
-    empty: shown > 0 ? null : cut ? NO_RUN_LIVE : NO_RUN_TODAY,
+    empty: shown > 0 ? null : left > 0 ? NO_RUN_SHOWN : cut ? NO_RUN_LIVE : NO_RUN_TODAY,
     foot: cut ? MORE_ENDED : null,
   };
 }

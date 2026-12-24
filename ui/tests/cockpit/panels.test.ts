@@ -163,6 +163,32 @@ test("a list that the API cut says so: the count says + and the foot says that t
   t.assert.snapshot(html.split("\n").filter((line) => /<h2|class="more"/.test(line)).join("\n"), asText);
 });
 
+test("Runs says how many empty runs the two lists left out and how they are seen, and nothing where they left out none", async () => {
+  const load = structuredClone(await loaded("export-214", 4332, false));
+  const said = async (live: number, ended: number): Promise<string[]> => {
+    load.live.left_out = live;
+    load.ended.left_out = ended;
+    const html = await draw(pageOf(load, { now: Date.parse(load.at), zone: ZONE, projects: "projects: all" }));
+    return [...html.matchAll(/<p class="more"[^>]*>([^<]*nothing was asked[^<]*)<\/p>/g)].map((found) => found[1]!);
+  };
+  assert.deepEqual(await said(0, 0), []);
+  assert.deepEqual(await said(0, 1), ["1 run in which nothing was asked is left out here: hive runs --empty shows them too."]);
+  assert.deepEqual(await said(12, 269), ["281 runs in which nothing was asked are left out here: hive runs --empty shows them too."]);
+  load.ended.next = "the-next-page";
+  assert.equal((await said(12, 269)).length, 1, "beside a list that the API cut as well");
+});
+
+test("Runs with nothing but empty runs says how many, and neither that none is live nor that none ended", async () => {
+  const load = structuredClone(await loaded("ep-8-plan", 0, false));
+  assert.deepEqual([load.live.items.length, load.ended.items.length], [0, 0], "the log holds no run there");
+  load.live.left_out = 1;
+  load.ended.left_out = 2;
+  const html = await draw(pageOf(load, { now: Date.parse(load.at), zone: ZONE, projects: "projects: all" }));
+  assert.match(html, /No run to show\./);
+  assert.match(html, /3 runs in which nothing was asked are left out here/);
+  assert.doesNotMatch(html, /No run is live/);
+});
+
 test("Runs with no run, where the API cut the list of the runs that ended today, says that none is live and that more ended", async (t) => {
   const load = await loaded("ep-8-plan", 0, true);
   const page = pageOf(load, { now: Date.parse(load.at), zone: ZONE, projects: "projects: media" });

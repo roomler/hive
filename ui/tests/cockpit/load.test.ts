@@ -6,10 +6,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { Api, type Send } from "../../src/api/client.ts";
+import { EMPTY_FROM } from "../../src/api/empty.ts";
 import type { RunTreeOne } from "../../src/api/generated.ts";
 import { all, none } from "../../src/shell/live/marks.ts";
 import { daysBefore, endedOn, endedToday, load, type Loaded } from "../../src/tabs/cockpit/load.ts";
-import { chosen, fixtures, replay } from "../kit/record.ts";
+import { chosen, fixtures, ofRevision, replay } from "../kit/record.ts";
 
 const ZONE = "UTC";
 const credential = { token: () => "a-credential-of-the-test" };
@@ -32,8 +33,8 @@ test("a whole load asks the routes of the terminal cockpit, in its order", async
     "/v1/projects",
     "/v1/sessions?needs_you=true",
     "/v1/inbox",
-    "/v1/runs?ended=false",
-    "/v1/runs?ended=true&ended_since=2030-01-04T00%3A00%3A00.000Z&limit=50",
+    "/v1/runs?ended=false&empty=false",
+    "/v1/runs?ended=true&ended_since=2030-01-04T00%3A00%3A00.000Z&limit=50&empty=false",
     "/v1/runs/01b8ee4e-5040-7ead-a39c-b96328600a86/tree",
     "/v1/accounts",
     "/v1/cost?by=day&from=2029-12-29&to=2030-01-04",
@@ -241,7 +242,7 @@ test("a run that ended between the two lists of one load is a live run of it, wh
   const send: Send = async (target, init) => {
     asked.push(target);
     const answer = (await (await whole(target, init)).json()) as { items: { run: Record<string, unknown> }[] };
-    if (target === "/v1/runs?ended=false") live = answer.items[0] ?? null;
+    if (target === "/v1/runs?ended=false&empty=false") live = answer.items[0] ?? null;
     if (target.startsWith("/v1/runs?ended=true&") && live !== null) {
       answer.items = [{ ...live, run: { ...live.run, end: { at: "2030-01-04T22:13:59.000Z", outcome: "met" } } }, ...answer.items];
     }
@@ -267,7 +268,7 @@ test("today is the day of the first answer in the zone of the installation, the 
   // 22:14 in UTC is 11:14 of the next day at fourteen hours ahead, a day that started at 10:00 UTC.
   const loaded = await load(api(byPath), { chosen: null, zone: "Pacific/Kiritimati", inbox: true, opened: new Set() }, all(), null, counter());
   assert.equal(loaded.today, "2030-01-05");
-  assert.ok(asked.includes("/v1/runs?ended=true&ended_since=2030-01-04T10%3A00%3A00.000Z&limit=50"), asked.join("\n"));
+  assert.ok(asked.includes("/v1/runs?ended=true&ended_since=2030-01-04T10%3A00%3A00.000Z&limit=50&empty=false"), asked.join("\n"));
   assert.ok(asked.includes("/v1/cost?by=day&from=2029-12-30&to=2030-01-05"), asked.join("\n"));
 });
 
@@ -312,6 +313,21 @@ test("a load that holds nothing asks, last, whether any run ever ended, and a lo
   assert.ok(held.accounts.items.length > 0 && held.live.items.length === 0 && held.ended.items.length === 0);
   assert.ok(!targets.includes(ever), targets.join("\n"));
   assert.equal(held.everEnded, null);
+  // An empty run that the list of the live runs left out ran all the same.
+  const left = fixtures("ep-8-plan", 0).map((one) => (!one.narrowed && one.asked.startsWith("/v1/runs?ended=false") ? { ...one, answer: { ...(one.answer as object), left_out: 1 } } : one));
+  const sifted: string[] = [];
+  const only = await load(api(replay(left, false, sifted)), { chosen: null, zone: ZONE, inbox: true, opened: new Set() }, all(), null, counter());
+  assert.ok(!sifted.includes(ever), sifted.join("\n"));
+  assert.equal(only.everEnded, null);
+});
+
+test("a load asks the lists for no empty run by the revision that its own answer of the installation names, and for the whole lists before the parameter", async () => {
+  for (const [revision, sifted] of [[EMPTY_FROM, true], [EMPTY_FROM - 1, false]] as const) {
+    const asked: string[] = [];
+    await load(api(replay(ofRevision(fixtures("export-214", 4332), revision), false, asked)), { chosen: null, zone: ZONE, inbox: true, opened: new Set() }, all(), null, counter());
+    const lists = asked.filter((target) => target.startsWith("/v1/runs?"));
+    assert.deepEqual(lists.map((target) => target.includes("empty=false")), [sifted, sifted], asked.join("\n"));
+  }
 });
 
 test("a day before another is counted by the calendar", () => {

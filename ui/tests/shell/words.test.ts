@@ -52,7 +52,7 @@ interface Cases {
   time: Case<At>[];
   head: Case<At>[];
   agent: Case<{ end: AgentOutcome | null; session: CurrentSession | null; now: string }>[];
-  runs: Case<{ shown: number; ended_cut: boolean }, string[]>[];
+  runs: Case<{ shown: number; ended_cut: boolean; left_out?: number }, string[]>[];
   run: Case<{ end: string | null; needs_you: number; at?: string; quiet_since?: string; closes_at?: string; zone?: string }>[];
   cache: Case<{ warm: boolean; cold_at: string; now: string; before: string }>[];
   account: Case<{ accounts: { reference: AccountRef; name: string | null }[]; reference: AccountRef }>[];
@@ -79,7 +79,7 @@ const WORDS: { [K in keyof Cases]: (input: Cases[K][number]["input"]) => Cases[K
   head: (input) => head(ms(input.at), input.zone),
   agent: (input) => agentState(input.end, input.session, ms(input.now)).words,
   runs: (input) => {
-    const said = endedSaid(input.shown, input.ended_cut);
+    const said = endedSaid(input.shown, input.ended_cut, input.left_out);
     return [said.empty, said.foot].filter((words) => words !== null);
   },
   // The table names what each rule reads of a view of the API, and the test makes the rest of it.

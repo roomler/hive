@@ -5,8 +5,10 @@
 // are the layer of the browser flows (`ends/`).
 
 import { createRunnableDevEnvironment, createServer, isRunnableDevEnvironment, type Plugin } from "vite";
+import * as Vue from "vue";
 import { createRenderer, h, nextTick, shallowReactive, type App, type Component } from "vue";
 
+import type { Shell } from "../../src/shell/context.ts";
 import { UI } from "./render.ts";
 
 /** A node of the tree: an element by its tag, or a text or a comment, whose tag is empty. */
@@ -56,6 +58,20 @@ const unstyled: Plugin = {
   load: (id) => (id === "\0unstyled" ? "" : undefined),
 };
 
+/** Gives a component under a shell the Vue of this process, by its own exports: Vite compiles a copy
+ * for the others, with which a ref that the component makes draws nothing again and what it does once
+ * it is mounted, such as to measure itself, does not run. */
+const shared: Plugin = {
+  name: "hive-shared-vue",
+  enforce: "pre",
+  resolveId: (id) => (id === "vue" ? "\0vue" : undefined),
+  load(id) {
+    if (id !== "\0vue") return undefined;
+    (globalThis as { hiveVue?: typeof Vue }).hiveVue = Vue;
+    return `export const { ${Object.keys(Vue).filter((name) => name !== "default" && name !== "module.exports").join(", ")} } = globalThis.hiveVue;`;
+  },
+};
+
 /** A mounted component. */
 export interface Mounted {
   /** The texts of its buttons, in their order. */
@@ -68,13 +84,13 @@ export interface Mounted {
   close(): Promise<void>;
 }
 
-/** Mounts the component at `path`, from `ui/`, with `props`. */
-export async function mount(path: string, props: Record<string, unknown>): Promise<Mounted> {
+/** Mounts the component at `path`, from `ui/`, with `props`, under `shell` where it takes one. */
+export async function mount(path: string, props: Record<string, unknown>, shell?: Shell): Promise<Mounted> {
   const server = await createServer({
     root: UI,
     configFile: `${UI}/vite.config.ts`,
     logLevel: "error",
-    plugins: [unstyled],
+    plugins: shell === undefined ? [unstyled] : [unstyled, shared],
     appType: "custom",
     server: { middlewareMode: true, hmr: false, ws: false },
     environments: {
@@ -95,6 +111,11 @@ export async function mount(path: string, props: Record<string, unknown>): Promi
     if (!isRunnableDevEnvironment(environment)) throw new Error("the environment of a mounted component runs no module");
     const { default: component } = (await environment.runner.import(path)) as { default: Component };
     app = renderer.createApp({ render: () => h(component, { ...given }) });
+    if (shell !== undefined) {
+      // The key is the symbol of the module that the component imports.
+      const { SHELL } = (await environment.runner.import("/src/shell/context.ts")) as typeof import("../../src/shell/context.ts");
+      app.provide(SHELL, shell);
+    }
     app.mount(root);
   } catch (error) {
     await server.close();

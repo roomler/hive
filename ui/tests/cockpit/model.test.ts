@@ -198,17 +198,17 @@ test("a run that ended between the two lists of one load stands once, as the liv
 
 test("a list that the API cut is said to hold more, the list of the runs that ended today among them", async () => {
   const whole = await loaded("nightly-import", 127);
-  assert.deepEqual(pageOf(whole, at(whole)).more, { needs: false, live: false, ended: false }, "a list read whole says nothing of more");
+  assert.deepEqual(pageOf(whole, at(whole)).more, { needs: false, live: false, ended: false, empty: 0 }, "a list read whole says nothing of more");
   const cut = structuredClone(whole);
   cut.needs.next = "page-2";
   cut.live.next = "page-2";
   cut.ended.next = "page-2";
   // The run of nightly-import ended at 02:04 of the day of the lists, 2030-01-08.
-  assert.deepEqual(pageOf(cut, at(cut)).more, { needs: true, live: true, ended: true });
+  assert.deepEqual(pageOf(cut, at(cut)).more, { needs: true, live: true, ended: true, empty: 0 });
   for (const list of ["needs", "live", "ended"] as const) {
     const one = structuredClone(whole);
     one[list].next = "page-2";
-    assert.deepEqual(pageOf(one, at(one)).more, { needs: list === "needs", live: list === "live", ended: list === "ended" }, list);
+    assert.deepEqual(pageOf(one, at(one)).more, { needs: list === "needs", live: list === "live", ended: list === "ended", empty: 0 }, list);
   }
 });
 
@@ -269,7 +269,7 @@ test("the runs that ended today are asked since the start of the day, so a run t
   });
   const asked: string[] = [];
   const whole = await load(endedOver([nightly, long, ...before], asked), { chosen: null, zone: ZONE, inbox: true, opened: new Set() }, all(), null, () => 0);
-  assert.ok(asked.includes("/v1/runs?ended=true&ended_since=2030-01-08T00%3A00%3A00.000Z&limit=50"), asked.join("\n"));
+  assert.ok(asked.includes("/v1/runs?ended=true&ended_since=2030-01-08T00%3A00%3A00.000Z&limit=50&empty=false"), asked.join("\n"));
   const page = pageOf(whole, at(whole));
   assert.deepEqual(
     page.runs.map((one) => [one.name, one.state]),
@@ -310,7 +310,7 @@ test("that nothing has run rests on whether any run ever ended, and not on the r
   assert.equal(page.head.time, "Wed 9 Jan  09:00");
   // The load asked the runs that ended today, and, holding nothing, whether any run ever ended:
   // a page of one, with no time, last.
-  assert.ok(asked.includes("/v1/runs?ended=true&ended_since=2030-01-09T00%3A00%3A00.000Z&limit=50"), asked.join("\n"));
+  assert.ok(asked.includes("/v1/runs?ended=true&ended_since=2030-01-09T00%3A00%3A00.000Z&limit=50&empty=false"), asked.join("\n"));
   assert.ok(asked.includes("/v1/cost?by=day&from=2030-01-03&to=2030-01-09"), asked.join("\n"));
   assert.equal(asked.at(-1), "/v1/runs?ended=true&limit=1", asked.join("\n"));
   // Where no run ever ended either, that page is empty too, and the page says its one sentence.

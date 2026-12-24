@@ -6,13 +6,13 @@
 //
 // | # | Route | For |
 // |---|---|---|
-// | 1 | `installation.get`, unnarrowed | Needs you: what the sanitizer cannot do now |
+// | 1 | `installation.get`, unnarrowed | Needs you: what the sanitizer cannot do now; Runs: whether the lists take `empty` |
 // | 2 | `nodes.list` | the head: the home node and the nodes online |
 // | 3 | `projects.list`, unnarrowed | the paths of the projects that Spend names |
 // | 4 | `sessions.list?needs_you=true` | Needs you |
 // | 5 | `inbox.list`, where the installation serves the inbox | Needs you |
-// | 6 | `runs.list?ended=false` | Runs: the live ones |
-// | 7 | `runs.list?ended=true&ended_since=<day start>&limit=50` | Runs: those that ended today |
+// | 6 | `runs.list?ended=false&empty=false` | Runs: the live ones |
+// | 7 | `runs.list?ended=true&ended_since=<day start>&limit=50&empty=false` | Runs: those that ended today |
 // | 8 | `runs.tree` of every live run, and of an ended run that the person opened | Runs, Cache, Needs you |
 // | 9 | `accounts.list` | Limits, and the names of the accounts on the cards |
 // | 10 | `cost.get?by=day&from=<6 days back>&to=<today>`, and `by=project,day`, `by=tier,day`, `by=role,day` | Spend, and today's cache |
@@ -26,8 +26,8 @@
 // `accounts.list` is narrowed too: the API leaves the windows of an account whole under a
 // narrowing, and adds what the chosen projects spent on it today (`narrowed_today`), which Limits
 // marks beside the whole. The zone and what the installation serves are the shell's, which asked it
-// when the door opened. A load asks it again for its sanitizer alone, which closes and opens while the
-// tab is shown.
+// when the door opened. A load asks it again for its sanitizer, which closes and opens while the tab is
+// shown, and for the revision of its API, since a daemon of another build may have taken its place.
 //
 // Today is the day of the `at` of the first list in the zone of the installation, so the days of
 // Spend are the server's and never the browser's. The runs that ended today are asked since the
@@ -35,6 +35,9 @@
 // `next` of that page says that more ended today than it holds, whenever they started (B16's D42).
 // A list is read from its first page, which holds a hundred items, as the terminal cockpit reads
 // it, and the list of ended runs from a page of `ENDED_MOST`.
+// Both lists of runs leave out the empty runs, in which nothing was asked, and say how many they
+// left out (`left_out`), which the foot of Runs says. A daemon whose answer to route 1 names a revision
+// before the parameter is asked without it, and gives the whole lists.
 //
 // That nothing has run on the installation rests on whether any run ever ended, and not on the
 // runs of today (D49). So where the load holds no narrowing, no live run, no run that ended since
@@ -51,6 +54,7 @@
 // compares: the answers are ordered by when they came.
 
 import { type Api, Refused, Unreached } from "../../api/client.ts";
+import { sifts } from "../../api/empty.ts";
 import type {
   AccountViewPage,
   CostTable,
@@ -166,12 +170,17 @@ export function endedToday(lists: Pick<Loaded, "live" | "ended" | "today">, zone
   return endedOn(lists.ended, lists.today, zone).filter((view) => !live.has(view.run.id));
 }
 
-/** Whether a load holds nothing: no narrowing, no live run, no run that ended since the start of
- * today, no account, and no item of the inbox, nor a failed read of it, which may hold one. Only
- * then does it ask whether any run ever ended (D49). */
+/** How many empty runs the lists of the live runs and of those that ended today left out. */
+export function emptyOf(lists: Pick<Loaded, "live" | "ended">): number {
+  return (lists.live.left_out ?? 0) + (lists.ended.left_out ?? 0);
+}
+
+/** Whether a load holds nothing: no narrowing, no live run, no empty run that was left out, no run
+ * that ended since the start of today, no account, and no item of the inbox, nor a failed read of
+ * it, which may hold one. Only then does it ask whether any run ever ended (D49). */
 export function holdsNothing(lists: Pick<Loaded, "narrowed" | "live" | "ended" | "accounts" | "inbox">): boolean {
   const waits = lists.inbox.read === "failed" || (lists.inbox.read === "whole" && lists.inbox.page.items.length > 0);
-  return lists.narrowed === null && !waits && lists.live.items.length === 0 && lists.ended.items.length === 0 && lists.accounts.items.length === 0;
+  return lists.narrowed === null && !waits && emptyOf(lists) === 0 && lists.live.items.length === 0 && lists.ended.items.length === 0 && lists.accounts.items.length === 0;
 }
 
 /** The inbox, narrowed as every list is. A refused credential ends the load, as on every route. */
@@ -209,20 +218,21 @@ export async function load(api: Api, asking: Asking, mark: Mark, before: Loaded 
   if (kept !== null && !mark.lists) {
     lists = kept;
   } else {
-    const { sanitizer = null } = await api.get("installation.get");
+    const installation = await api.get("installation.get");
+    const empty = sifts(installation) ? false : undefined;
     const nodes = took(await api.get("nodes.list", { query: { project } }));
     fresh.push({ run: null, cursor: nodes.cursor });
     const projects = took(await api.get("projects.list"));
     const today = dayOf(Date.parse(nodes.at), asking.zone);
     const endedFrom = endedSince(today, asking.zone);
     lists = {
-      sanitizer,
+      sanitizer: installation.sanitizer ?? null,
       nodes,
       projects,
       needs: took(await api.get("sessions.list", { query: { project, needs_you: true } })),
       inbox: await inboxOf(api, asking),
-      live: took(await api.get("runs.list", { query: { project, ended: false } })),
-      ended: took(await api.get("runs.list", { query: { project, ended: true, ended_since: endedFrom, limit: ENDED_MOST } })),
+      live: took(await api.get("runs.list", { query: { project, ended: false, empty } })),
+      ended: took(await api.get("runs.list", { query: { project, ended: true, ended_since: endedFrom, limit: ENDED_MOST, empty } })),
       narrowed: nodes.narrowed ?? null,
       today,
       weekStart: daysBefore(today, WEEK_DAYS - 1),

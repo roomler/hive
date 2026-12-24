@@ -155,7 +155,7 @@ A [seal](project.md#sealed-projects) binds agents. It does not bind the person's
 | Panel | Shows | Acts |
 |---|---|---|
 | **Needs you** | open items by cost of delay, among them a [plan](planner.md) that waits for an answer or an approval | answer, defer, open the session |
-| **Runs** | each run's tree with the card numbers and durations; a run started by hand whose sessions all ended counted apart as quiet, after the runs that run, with when it went quiet, when it closes and the time left to its close | stop, pause, rotate an agent, attach to a session |
+| **Runs** | each run's tree with the card numbers and durations; a run started by hand whose sessions all ended counted apart as quiet, after the runs that run, with when it went quiet, when it closes and the time left to its close; how many [empty runs](run.md#adopted-runs) were left out, and the command that shows them | stop, pause, rotate an agent, attach to a session |
 | **Limits** | each account's windows, burn rate, reset time, and its place in the [order](account.md#the-order) | reorder, or skip an account |
 | **Proposals** | what the [analyser](analyser.md) and the [optimizer](optimizer.md) suggest, by expected saving | accept, edit, reject |
 | **Spend** | today and the week, by project, tier, role | set or change a budget |

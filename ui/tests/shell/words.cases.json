@@ -92,7 +92,10 @@
     { "input": { "shown": 0, "ended_cut": false }, "words": ["No run is live, and none ended today."], "why": "the list of the runs that ended since the start of today was read whole" },
     { "input": { "shown": 0, "ended_cut": true }, "words": ["No run is live.", "More runs ended today than are shown here."], "why": "each run of the list ended today, and the list was cut" },
     { "input": { "shown": 2, "ended_cut": false }, "words": [], "why": "the rows say it all" },
-    { "input": { "shown": 2, "ended_cut": true }, "words": ["More runs ended today than are shown here."] }
+    { "input": { "shown": 2, "ended_cut": true }, "words": ["More runs ended today than are shown here."] },
+    { "input": { "shown": 0, "ended_cut": false, "left_out": 3 }, "words": ["No run to show."], "why": "three empty runs were left out, one of which may live or have ended today" },
+    { "input": { "shown": 0, "ended_cut": true, "left_out": 3 }, "words": ["No run to show.", "More runs ended today than are shown here."] },
+    { "input": { "shown": 2, "ended_cut": false, "left_out": 3 }, "words": [], "why": "each surface counts the runs that it left out in a line of its own" }
   ],
   "run": [
     { "input": { "end": "met", "needs_you": 0 }, "words": "met" },
