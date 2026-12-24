@@ -16,11 +16,17 @@ const NAMED: [u32; 2] = [41, 43];
 enum Act {
     /// The harness takes the session up, in a new process where its last one was killed.
     Starts(u32),
+    /// The harness takes the session up as the daemon does not hear it: its start waits in the spool, which names
+    /// no process, and comes after so many further acts.
+    Waits(u32, usize),
     /// The harness that nobody names takes the session up. Its hook comes after so many further acts.
     Unnamed(usize),
     /// A hook of a harness that took the session up and runs. It comes after so many further acts, as one of
     /// which the call waits.
     Hook(u32, usize),
+    /// A harness that took the session up and runs compacts it. That starts nothing, but where the log holds an
+    /// end of the session: there it counts as a start of that harness (`watch.rs`, A start that names no harness).
+    Compacts(u32),
     /// The process of the harness is killed, and leaves its record.
     Killed(u32),
     /// The harness reports the end of the session in a hook that names its process, and goes with its record. The
@@ -32,8 +38,8 @@ enum Act {
     GoesOn,
     /// The tick of the ends, with the records of both harnesses.
     Tick,
-    /// An hour without a word, in which all that was late comes and many ticks pass, ends the session, and it
-    /// goes on.
+    /// An hour without a word, in which all that was late comes and many ticks pass. It ends the session where no
+    /// harness that names its process runs, and the session goes on.
     Quiet,
     /// The daemon starts again, and the system refuses the file of the home for so many ticks.
     Restart(usize),
@@ -43,9 +49,11 @@ fn act() -> impl Strategy<Value = Act> {
     let named = || prop::sample::select(NAMED.to_vec());
     prop_oneof![
         1 => named().prop_map(Act::Starts),
+        1 => (named(), 0..4_usize).prop_map(|(id, late)| Act::Waits(id, late)),
         2 => (0..4_usize).prop_map(Act::Unnamed),
         3 => (named(), prop_oneof![2 => Just(0), 1 => 1..4_usize])
             .prop_map(|(id, late)| Act::Hook(id, late)),
+        1 => named().prop_map(Act::Compacts),
         1 => named().prop_map(Act::Killed),
         2 => (named(), prop_oneof![2 => Just(0), 1 => 1..3_usize])
             .prop_map(|(id, late)| Act::Ends(id, late)),
@@ -92,11 +100,14 @@ struct Life {
     kept: BTreeSet<(u32, u64)>,
     /// The harness of the last start, while nothing but ticks and late starts came after it.
     alone: Option<u32>,
-    /// Whether the session ended while no harness that names its process ran, and went on since.
+    /// Whether a hook reported the end of the session while no harness that names its process ran, and it went on
+    /// since.
     rested: bool,
     /// The last end that a hook reported, and the last event of the session but that.
     end: Option<i64>,
     went: i64,
+    /// The last end by a silence.
+    lost: Option<i64>,
 }
 
 impl Life {
@@ -119,6 +130,7 @@ impl Life {
             rested: false,
             end: None,
             went: 0,
+            lost: None,
         };
         life.starts(41);
         life.keeps();
@@ -141,7 +153,8 @@ impl Life {
         self.watched.started(&[start], id, minute(fired));
     }
 
-    fn starts(&mut self, id: u32) {
+    /// The harness `id` takes the session up in its process, a new one where its last one is gone.
+    fn runs(&mut self, id: u32) {
         let made = match self.harnesses.get(&id) {
             Some(&(made, _, true)) => made,
             _ => {
@@ -151,11 +164,16 @@ impl Life {
         };
         self.told.runs(id, made);
         self.harnesses.insert(id, (made, self.at, true));
+        self.last = (self.at, Some(id));
+        self.rested = false;
+        self.alone = None;
+    }
+
+    fn starts(&mut self, id: u32) {
+        self.runs(id);
         self.started(Some(id), self.at);
         self.watched.watch(&[self.session], id, minute(self.at));
-        self.last = (self.at, Some(id));
         self.alone = Some(id);
-        self.rested = false;
         self.went = self.at;
     }
 
@@ -252,6 +270,10 @@ impl Life {
         let mut ended = false;
         match act {
             Act::Starts(id) => self.starts(id),
+            Act::Waits(id, late) => {
+                self.runs(id);
+                self.late.push((late, self.at, Late::Start));
+            }
             Act::Unnamed(late) => {
                 self.last = (self.at, None);
                 self.alone = None;
@@ -263,6 +285,18 @@ impl Life {
                     *wrote = self.at;
                     self.alone = self.alone.filter(|alone| *alone == id);
                     self.late.push((late, self.at, Late::Hook(id)));
+                }
+            }
+            Act::Compacts(id) => {
+                let is_over =
+                    self.ended().is_some() || self.lost.is_some_and(|lost| lost > self.went);
+                match self.harnesses.get_mut(&id) {
+                    Some((_, _, true)) if is_over => self.starts(id),
+                    Some((_, wrote, true)) => {
+                        *wrote = self.at;
+                        self.hooks(id, self.at);
+                    }
+                    _ => {}
                 }
             }
             Act::Ends(id, late) => {
@@ -299,12 +333,17 @@ impl Life {
                     for _ in 0..4 {
                         ended |= !self.ticks(None).gone.is_empty();
                     }
-                    let end = SessionEnd {
-                        at: minute(self.at),
-                        cause: EndCause::Lost {},
-                    };
-                    self.ticks(Some(end));
-                    self.rested = self.none_runs();
+                    if self.watched.may_wait(self.session) == self.none_runs() {
+                        return Err("a silence ends a session that a harness runs, or none");
+                    }
+                    if self.none_runs() {
+                        let end = SessionEnd {
+                            at: minute(self.at),
+                            cause: EndCause::Lost {},
+                        };
+                        self.ticks(Some(end));
+                        self.lost = Some(self.at);
+                    }
                 }
             }
             Act::Restart(ticks) => {
@@ -361,8 +400,9 @@ impl Life {
 proptest! {
     /// Once the start came of a harness that nobody named, and until another one takes the session up, the
     /// session is not known and the watch does not end it, whatever the earlier harnesses do and however they end,
-    /// in whatever order the hooks come, over a restart and a file that the system refuses. A harness that names itself is
-    /// known from its start on, until it is killed or another act comes.
+    /// in whatever order the hooks come, over a restart and a file that the system refuses. A silence ends it
+    /// where no harness that names its process runs, and only there. A harness that names itself is known from
+    /// its start on, until it is killed or another act comes.
     #[test]
     fn a_session_is_never_known_by_a_harness_before_the_last(
         acts in prop::collection::vec(act(), 1..17),

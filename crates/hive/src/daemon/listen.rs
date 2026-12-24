@@ -284,9 +284,9 @@
 //! session, after a tick found it gone, to another process that is gone as well, as the late first
 //! hook of another process of the harness that ended too, so that the two ticks after that hook end
 //! it: the third tick that finds it gone, where the hook comes after the first. A session that the
-//! hub does not watch, that Hive did not launch and whose transcripts the importer follows ends
-//! `lost` on the same tick once the looks of the importer read them to their end and their last
-//! event, and the last growth of their transcripts that a look saw, lie an hour or more before the
+//! hub does not watch, in which no harness that was named may still wait (`Watched::may_wait`), that
+//! Hive did not launch and whose transcripts the importer follows ends `lost` on the same tick once
+//! the looks of the importer read them to their end and their last event, and the last growth of their transcripts that a look saw, lie an hour or more before the
 //! clock of the daemon, as many of them at a tick as the budget of time of its job allows
 //! (`Hub::lose_quiet`, `quiet.rs`). Within the same budget, after them, it ends `lost` each session
 //! that nothing sees, that no hook or record holds by a live process, whose transcripts no look

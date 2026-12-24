@@ -3883,6 +3883,9 @@ where
                 // An input that was taken before was told to the watch then, and the spool names no
                 // process of it.
                 if process.is_some() || !again {
+                    if !started.is_empty() {
+                        watch.clock_is_at(hub_clock.now());
+                    }
                     watch.started(&started, process.as_ref().map(|(id, _)| *id), fired);
                 }
                 if let Some((id, sessions)) = process {
@@ -4523,9 +4526,9 @@ where
     /// and its last event and the last growth of its transcripts that a look saw an hour or more
     /// before the clock of the daemon, or its transcripts found quiet by the whole looks of an
     /// hour. The socket asks for it on the tick of the ends (`listen.rs`). It ends one that the
-    /// tree of the projections holds the start of and no end of, that the watch of the harnesses
-    /// does not hold, and that Hive did not launch, as many as the budget of the job lets it
-    /// ([`Spent`]), and the next ticks the rest (`quiet.rs`, The end). After the quiet sessions,
+    /// tree of the projections holds the start of and no end of, in which no harness that the watch
+    /// knows may still wait (`Watched::may_wait`), and that Hive did not launch, as many as the
+    /// budget of the job lets it ([`Spent`]), and the next ticks the rest (`quiet.rs`, The end). After the quiet sessions,
     /// within the same budget, it ends each session that nothing sees once its last event and the
     /// last take of it lie a day before the clock, after the first whole look of each importer that
     /// runs ([`judged`], `unseen.rs`). It forgets each quiet session whose end the tree holds, and
@@ -4570,7 +4573,7 @@ where
                 };
                 if done(tree, session) {
                     ended.push((harness, id));
-                } else if !watch.holds(session) && !tree.launched(session) {
+                } else if !watch.may_wait(session) && !tree.launched(session) {
                     // With the last sign of life that the hub saw, which the job holds it to.
                     if let Some(at) = tree.lost_at(session) {
                         lose.push((session, at));
@@ -4627,8 +4630,9 @@ where
                     // The budget is spent: the next tick ends the rest.
                     break;
                 }
-                // A hook that named its process since the look moved it into the watch.
-                if lock(&watch).holds(session) {
+                // A hook that named its process since the look moved it into the watch, or says that
+                // a harness of it runs.
+                if lock(&watch).may_wait(session) {
                     continue;
                 }
                 // A line that a part wrote since the hub looked: the session went on.
@@ -5440,7 +5444,7 @@ fn settled(followers: &Followers) {
 /// What the tick makes of a session that came due among those that nothing sees (`unseen.rs`):
 /// it lets it go where it ended, where an event of it came after the change up to which the tick
 /// read (`read`), where the tree holds no session of it or an end of it, or where Hive launched it;
-/// it holds it where the watch holds it, where its last event lies within the day before `now`, or
+/// it holds it where a harness may still wait in it by the watch, where its last event lies within the day before `now`, or
 /// where a look of the importer read on in its transcripts within the day; and otherwise it ends
 /// it at its last event.
 fn judged(
@@ -5473,7 +5477,7 @@ fn judged(
             quiet.moved_since(harness.as_str(), id.as_str(), since)
         });
     match last {
-        Some(at) if !watch.holds(session) && held_past(last, now) && !moved => Fate::Ends(at),
+        Some(at) if !watch.may_wait(session) && held_past(last, now) && !moved => Fate::Ends(at),
         _ => Fate::Held,
     }
 }

@@ -71,9 +71,9 @@
 //! # The end
 //!
 //! On the tick of the ends (`listen.rs`) the hub ends `lost` each quiet session that the tree holds
-//! the start of and no end of, that the watch of the harnesses does not hold and that Hive did not
-//! launch ([`Hub::lose_quiet`](super::hub::Hub::lose_quiet)), through `Ingest::lost`, in a job of
-//! the writer that reads the tree and the watch again as they stand then. The hub gives the job,
+//! the start of and no end of, in which no harness that the watch knows may still wait
+//! (`Watched::may_wait`) and that Hive did not launch
+//! ([`Hub::lose_quiet`](super::hub::Hub::lose_quiet)), through `Ingest::lost`, in a job of the writer that reads the tree and the watch again as they stand then. The hub gives the job,
 //! with each session, the last time that it showed life as the projections of the hub hold it, and
 //! the job does not end one whose last sign of life the tree of the writer holds later, as a line
 //! that a part of the importer wrote since the hub looked, whether the session was quiet by its
