@@ -10,7 +10,9 @@
 //!   of a worker hosted in the session. Where it holds none and the writer of shadow mode
 //!   refused the session, because the policy has no dial of the
 //!   tier on the harness of the session, the item says `refused` with `no_dial`, that tier and the
-//!   harness of the session. Every other session reads as `undecided`.
+//!   harness of the session. Where the writer keeps that a launch of the session would wait, since nobody
+//!   knows its routes, the item says `refused` with `waits`, the reason and the file to mend. Every other
+//!   session reads as `undecided`.
 //! - **The measured cost** sums each request at the cost that the projection of cost priced it at,
 //!   with the requests whose cost is unknown counted beside it, as `sessions.list` sums them.
 //! - **The workers** are the decisions of the workers hosted in the session that the ledger holds,
@@ -37,10 +39,29 @@ use hive_core::cost::{CostError, Count, Money, PriceTable};
 use hive_core::id::SessionId;
 use hive_core::placement::{DialSetting, PlacementFields};
 use hive_router::contract::NoPlacement;
+use hive_router::rules::ways::Why;
 use hive_router::shadow::drift::{Drift, Judged, Spellings};
 use hive_router::shadow::ledger::Ledger;
 use hive_router::shadow::predict::{self, RequestFacts};
 use hive_store::projections::cost::Cost;
+
+/// Why the writer of shadow mode took no decision for a session, where it keeps why.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NotDecided<'a> {
+    /// Why it refused the session, where it did.
+    pub refused: Option<&'a NoPlacement>,
+    /// Why a launch of the session would wait, where it would.
+    pub waits: Option<&'a Why>,
+}
+
+impl<'a> From<Option<&'a NoPlacement>> for NotDecided<'a> {
+    fn from(refused: Option<&'a NoPlacement>) -> Self {
+        Self {
+            refused,
+            waits: None,
+        }
+    }
+}
 
 /// One request of a session: its facts, and the model it asked for where that is known
 /// (`Cost::asked` of B10: the fallback's `from`, else the report that stands).
@@ -71,20 +92,20 @@ pub fn requests_of(cost: &Cost, session: SessionId) -> Vec<Asked<'_>> {
 
 /// The item of `router.sessions` of a session whose start the ledger took: `Ok(None)` where the
 /// ledger does not know the session, its agent or its run, and [`CostError::TooLarge`] where a sum
-/// is past what the API holds. `refused` is why the writer of shadow mode refused the session,
-/// where it did. Its requests are those that `cost` keeps, and its prediction is priced with the
+/// is past what the API holds. `not_decided` is why the writer of shadow mode took no decision for the
+/// session, where it keeps why. Its requests are those that `cost` keeps, and its prediction is priced with the
 /// table that `cost` was made with.
-pub fn view_of(
+pub fn view_of<'a>(
     ledger: &Ledger,
     session: SessionId,
-    refused: Option<&NoPlacement>,
+    not_decided: impl Into<NotDecided<'a>>,
     cost: &Cost,
     spellings: &Spellings,
 ) -> Result<Option<RouterSessionView>, CostError> {
     view_with(
         ledger,
         session,
-        refused,
+        not_decided.into(),
         cost.prices(),
         &requests_of(cost, session),
         spellings,
@@ -96,7 +117,7 @@ pub fn view_of(
 fn view_with(
     ledger: &Ledger,
     session: SessionId,
-    refused: Option<&NoPlacement>,
+    not_decided: NotDecided<'_>,
     prices: &PriceTable,
     requests: &[Asked<'_>],
     spellings: &Spellings,
@@ -115,7 +136,7 @@ fn view_with(
         .iter()
         .map(|(agent, _, decided)| (*agent, &decided.placement.model))
         .collect();
-    let decision = match (decided, refused) {
+    let decision = match (decided, not_decided.refused) {
         (Some((event, decided)), _) => RouterDecision::Decided {
             event,
             decided: Box::new(decided.clone()),
@@ -128,7 +149,15 @@ fn view_with(
                 },
             }
         }
-        (None, _) => RouterDecision::Undecided,
+        (None, _) => match not_decided.waits {
+            Some(why) => RouterDecision::Refused {
+                why: RouterRefusal::Waits {
+                    file: why.file().map(str::to_owned),
+                    said: why.to_string(),
+                },
+            },
+            None => RouterDecision::Undecided,
+        },
     };
     let prediction = decided
         .map(|(_, decided)| {
@@ -228,6 +257,7 @@ mod tests {
     use hive_core::id::{AgentId, ExternalId};
     use hive_core::placement::Tier;
     use hive_core::time::Timestamp;
+    use hive_registry::kinds::project::ProjectPath;
     use hive_store::contract::{MemoryStore, Store, StoreId, Writer, rebuild};
     use hive_store::projections::cost::day::Zone;
     use hive_testkit::runner::bench;
@@ -500,7 +530,7 @@ mod tests {
         let view = view_with(
             &ledger(&log(true)),
             session(),
-            None,
+            NotDecided::default(),
             &prices,
             &requests,
             &spellings,
@@ -567,7 +597,7 @@ mod tests {
         let ledger = ledger(&log(false));
         let spellings = Spellings::default();
         let view = |refused: Option<&NoPlacement>| {
-            view_with(&ledger, session(), refused, &prices, &[], &spellings)
+            view_with(&ledger, session(), refused.into(), &prices, &[], &spellings)
                 .expect("the sums fit")
                 .expect("the ledger knows the session")
         };
@@ -611,7 +641,7 @@ mod tests {
             view_with(
                 &ledger,
                 id(31).parse().expect("an id"),
-                None,
+                NotDecided::default(),
                 &prices,
                 &[],
                 &spellings
@@ -619,6 +649,64 @@ mod tests {
             Ok(None),
             "a session that the ledger does not know has no item"
         );
+    }
+
+    /// A session whose launch would wait reads as refused with the words of the reason and the file to mend,
+    /// or none where no single file is at fault. A decision that the log holds stands before it.
+    #[test]
+    fn a_session_whose_launch_would_wait_says_why() {
+        let prices = bench::prices(Timestamp::MIN);
+        let spellings = Spellings::default();
+        let view = |decided: bool, why: &Why| {
+            let waits = NotDecided {
+                refused: None,
+                waits: Some(why),
+            };
+            view_with(
+                &ledger(&log(decided)),
+                session(),
+                waits,
+                &prices,
+                &[],
+                &spellings,
+            )
+            .expect("the sums fit")
+            .expect("the ledger knows the session")
+            .decision
+        };
+        let parent = ProjectPath::new("clients").expect("a path");
+        let gone = Why::Moved {
+            project: parent.clone(),
+            now: hive_router::rules::stood::Now::Gone,
+        };
+        for (why, file) in [
+            (
+                Why::NeverLoaded {
+                    file: "router.toml".to_owned(),
+                },
+                Some("router.toml"),
+            ),
+            (
+                Why::Unknown {
+                    file: "project.toml".to_owned(),
+                },
+                Some("project.toml"),
+            ),
+            (Why::Undeclared { parent }, None),
+            (Why::Disagree, None),
+            (gone, None),
+        ] {
+            assert_eq!(
+                view(false, &why),
+                RouterDecision::Refused {
+                    why: RouterRefusal::Waits {
+                        file: file.map(str::to_owned),
+                        said: why.to_string(),
+                    }
+                }
+            );
+            assert!(matches!(view(true, &why), RouterDecision::Decided { .. }));
+        }
     }
 
     /// The shadow decision of the worker `worker` hosted in the session, to the model `model`,

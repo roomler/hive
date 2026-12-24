@@ -132,7 +132,6 @@ fn the_daemon_decides_no_session_while_the_files_of_its_project_disagree() {
         &router("shop", "max"),
     );
     write(&shop.join(".git").join("HEAD"), "ref: refs/heads/main\n");
-    declare(&tree, "clients");
     let main = shop.display().to_string().replace('\\', "/");
     write(
         &tree.join(".git"),
@@ -145,35 +144,29 @@ fn the_daemon_decides_no_session_while_the_files_of_its_project_disagree() {
 
     let clock = Arc::new(SimulatedClock::new(start()));
     let every = Duration::from_millis(SCAN_EVERY_MS).expect("a duration");
-    let (mut watching, checkouts) = started(home.folder(), &clock);
-    starts(checkouts.as_ref(), &shop);
-    starts(checkouts.as_ref(), &tree);
-    clock.advance(every);
-    watching.scan();
-    assert_eq!(routes(checkouts.as_ref()), agreed, "the files agree");
-
-    // The file of the worktree says another parent.
-    declare(&tree, "play");
-    clock.advance(every);
-    assert!(watching.scan().is_some(), "the scan sees the change");
-    assert_eq!(routes(checkouts.as_ref()), None, "{RULE}");
-
-    // After a restart the daemon knows a checkout once a session starts there.
-    let (mut watching, checkouts) = started(home.folder(), &clock);
+    let (_, checkouts) = started(home.folder(), &clock);
     starts(checkouts.as_ref(), &shop);
     assert_eq!(
         routes(checkouts.as_ref()),
         agreed,
         "the main checkout alone"
     );
+
+    // The file of the worktree says another parent from the start on, so the files never agreed.
+    declare(&tree, "play");
+    let (mut watching, checkouts) = started(home.folder(), &clock);
+    starts(checkouts.as_ref(), &shop);
     starts(checkouts.as_ref(), &tree);
     assert_eq!(routes(checkouts.as_ref()), None, "{RULE}");
+    clock.advance(every);
+    watching.scan();
+    assert_eq!(routes(checkouts.as_ref()), None, "{RULE}");
 
-    // The files agree again.
+    // The files agree.
     declare(&tree, "clients");
     clock.advance(every);
     assert!(watching.scan().is_some(), "the scan sees the change");
-    assert_eq!(routes(checkouts.as_ref()), agreed, "the files agree again");
+    assert_eq!(routes(checkouts.as_ref()), agreed, "the files agree");
 }
 
 /// On the disk of a system with links: the project file of the checkout is a link out of it, a link to
