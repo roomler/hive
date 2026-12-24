@@ -8,23 +8,53 @@
 //! elements of an array, a text in quotes and the body of a here-document are no command, but what
 //! a substitution runs within the last three is one, and so is a body that a shell reads.
 //!
-//! What one text holds within another is read [`NESTED_MOST`] texts deep, so the time is linear in
-//! the size of the text. A command that an alias, a script or an encoding names is not found, nor
-//! one that a program runs which is no shell.
+//! What one text holds within another is read [`NESTED_MOST`] texts deep, each a bounded number of times,
+//! so the time grows with the size of the text, and an input of more than [`READ_MOST`] bytes is not read.
+//! A command that an alias, a script or an encoding names is not found, nor one that a program runs which
+//! is no shell.
 
-use super::names_the_route;
-use super::words::{Input, Variables, answers, assigns, routed, starts};
+use serde_json::Value;
+use serde_json::value::RawValue;
+
+use super::words::{Input, Variables, assigns, judged, starts};
+use crate::guard::halves::made_whole;
+
+/// The most bytes of a call's input, as the harness gives it, that are read: of all its texts together.
+/// Most texts of this size are read in a few milliseconds of the ten that an ask has
+/// ([`ASK_MOST`](crate::list::asker::ASK_MOST)). Lists of PowerShell within lists take longer than those
+/// ten, and then nobody judged the call.
+pub(crate) const READ_MOST: usize = 16 * 1024;
 
 /// How deep a text within a text is read: a substitution, a command given to a shell, the body of
 /// a here-document.
 pub(super) const NESTED_MOST: u8 = 8;
+
+/// What is asked about the commands of a text. One yes ends the reading of it.
+pub(crate) trait Judge {
+    /// Whether `program`, given the words `words`, is what is asked about, where the files `reads` stand
+    /// behind `<` in the command, whatever the number before the sign.
+    ///
+    /// The program is empty where files are read and no program is named: `$(<file)`, which a shell puts
+    /// the text of the file in place of, and a group, `{ cat; } <file`. What reads a file that is given to
+    /// a group, to a shell, to `eval`, to `done` or to `fi` stands within it, and is told on its own without
+    /// the file. A command may be told more than once, and a text that may be a command is told as one.
+    fn command(&self, program: &str, words: &[&str], reads: &[&str]) -> bool;
+
+    /// Whether what is asked about can stand among the words of `program` and in a text that it is
+    /// given, where it runs none of them.
+    fn is_open_to(&self, program: &str) -> bool;
+
+    /// Whether `text`, a word or a text that is given to a program and is no command, is what is asked
+    /// about.
+    fn text(&self, text: &str) -> bool;
+}
 
 /// The shells that take a command with `-c`, as the standard of POSIX says it.
 const POSIX_SHELLS: [&str; 6] = ["sh", "bash", "zsh", "dash", "ksh", "fish"];
 
 /// How a text is read: which signs quote and which one takes the meaning from the next.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Dialect {
+pub(crate) enum Dialect {
     /// A shell of POSIX: `'` and `"` quote, and `\` takes the meaning from the next sign.
     Posix,
     /// PowerShell: `'` and `"` quote, and a grave accent takes the meaning from the next sign.
@@ -35,7 +65,7 @@ pub(super) enum Dialect {
 
 impl Dialect {
     /// How a tool of the class `execute` reads its input, by its name.
-    pub(super) fn of_the_tool(tool: &str) -> Self {
+    pub(crate) fn of_the_tool(tool: &str) -> Self {
         if tool.eq_ignore_ascii_case("powershell") {
             Self::PowerShell
         } else {
@@ -62,15 +92,60 @@ impl Dialect {
     }
 }
 
-/// Whether `text`, read as `dialect` reads it, runs `hive answer` or names the route of an item's
-/// answer in a command.
-pub(super) fn in_text(text: &str, dialect: Dialect) -> bool {
-    Reader::new(text, dialect, 0).commands(false)
+/// The field of a call's input that describes the call to the person and is run by nobody.
+pub(super) const DESCRIPTION: &str = "description";
+
+/// What a look at the input of a call gave.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Looked {
+    /// It holds a command that was asked about.
+    Found,
+    /// It holds none that the reader knows.
+    Nothing,
+    /// It was not read: it has more than [`READ_MOST`] bytes, or is nested deeper than the reader of JSON
+    /// goes, which no input is that a harness gives a tool.
+    NotRead,
 }
 
-/// Whether the command whose words are `words` does.
-pub(super) fn in_words(words: &[&str], dialect: Dialect) -> bool {
-    answers(words, dialect, 0, &Variables::default())
+/// Whether the input of a call that runs what it is given holds a command that `judge` asks about: its
+/// texts are read as `dialect` reads them, and a list of texts is the words of one command.
+///
+/// Each text is read as commands, whatever its field, but for the [`DESCRIPTION`]. [`Looked::Nothing`] says
+/// that the reader found none and not that there is none. It passes over in silence what stands deeper than
+/// [`NESTED_MOST`] texts, and a here-string of PowerShell that is given to a shell, which it takes with its
+/// opening quote.
+pub(crate) fn in_input(input: &RawValue, dialect: Dialect, judge: &dyn Judge) -> Looked {
+    match parsed(input) {
+        None => Looked::NotRead,
+        Some(input) if in_value(&input, dialect, judge) => Looked::Found,
+        Some(_) => Looked::Nothing,
+    }
+}
+
+/// The input of a call as a value, or `None` where it is not read ([`Looked::NotRead`]).
+pub(super) fn parsed(input: &RawValue) -> Option<Value> {
+    let text = input.get();
+    if text.len() > READ_MOST {
+        return None;
+    }
+    serde_json::from_str(&made_whole(text)).ok()
+}
+
+fn in_value(input: &Value, dialect: Dialect, judge: &dyn Judge) -> bool {
+    match input {
+        Value::String(text) => Reader::new(text, dialect, 0, judge).commands(false),
+        Value::Array(values) => {
+            let words: Option<Vec<&str>> = values.iter().map(Value::as_str).collect();
+            match words {
+                Some(words) => judged(&words, &[], dialect, 0, &Variables::default(), judge),
+                None => values.iter().any(|value| in_value(value, dialect, judge)),
+            }
+        }
+        Value::Object(fields) => fields
+            .iter()
+            .any(|(field, value)| field != DESCRIPTION && in_value(value, dialect, judge)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
 }
 
 /// What the next word of a command is.
@@ -79,8 +154,10 @@ enum Next {
     /// A word of the command.
     #[default]
     Word,
-    /// The target of a redirection.
+    /// The target of a redirection that writes.
     Target,
+    /// The file that the command reads as its standard input, `<`.
+    Read,
     /// A text that the command reads from its standard input, `<<<`.
     Given,
     /// The word that ends a here-document, whose lines may begin with tabs where it says so.
@@ -108,13 +185,27 @@ struct Line {
     /// Whether a part of that word was quoted.
     quoted: bool,
     next: Next,
+    /// The files read with `<`.
+    reads: Vec<String>,
     /// The texts given with `<<<`.
     given: Vec<String>,
     /// Its here-documents.
     documents: Vec<Document>,
+    /// Whether its words are known to be those of `Start-Process`, which no word after them changes.
+    starts: bool,
 }
 
 impl Line {
+    /// Whether this is a command of `Start-Process`, whose lists in parentheses are words. The words are
+    /// looked at until one names the program and another stands behind it, so that a command of many lists
+    /// is read once. The name alone settles nothing: with a `=` behind it, `$x/start` is a variable.
+    fn starts(&mut self) -> bool {
+        let now = self.starts || starts(&self.words);
+        let named = |(_, before): (&String, &[String])| starts(before);
+        self.starts = now && (self.starts || self.words.split_last().is_some_and(named));
+        now
+    }
+
     fn push(&mut self, c: char) {
         self.word.get_or_insert_default().push(c);
     }
@@ -138,6 +229,7 @@ impl Line {
         match std::mem::take(&mut self.next) {
             Next::Word => self.words.push(word),
             Next::Target => {}
+            Next::Read => self.reads.push(word),
             Next::Given => self.given.push(word),
             Next::Document { tabs } => self.documents.push(Document {
                 end: word,
@@ -161,10 +253,11 @@ struct Reader<'a> {
     documents: Vec<Document>,
     /// The variables that the text gave the name of Hive's program so far.
     variables: Variables,
+    judge: &'a dyn Judge,
 }
 
 impl<'a> Reader<'a> {
-    fn new(text: &'a str, dialect: Dialect, depth: u8) -> Self {
+    fn new(text: &'a str, dialect: Dialect, depth: u8, judge: &'a dyn Judge) -> Self {
         Self {
             text,
             at: 0,
@@ -172,6 +265,7 @@ impl<'a> Reader<'a> {
             depth,
             documents: Vec::new(),
             variables: Variables::default(),
+            judge,
         }
     }
 
@@ -243,9 +337,7 @@ impl<'a> Reader<'a> {
                 {
                     self.array()
                 }
-                '(' if self.dialect == Dialect::PowerShell && starts(&line.words) => {
-                    self.list(&mut line)
-                }
+                '(' if self.dialect == Dialect::PowerShell && line.starts() => self.list(&mut line),
                 '(' => {
                     open += 1;
                     let first = within && self.at == start + 1;
@@ -336,8 +428,7 @@ impl<'a> Reader<'a> {
             }
         }
         elements.end_word();
-        let words: Vec<&str> = elements.words.iter().map(String::as_str).collect();
-        routed(&words)
+        elements.words.iter().any(|word| self.judge.text(word))
     }
 
     /// Reads a list in parentheses among the words of `Start-Process`, after the first of them, as
@@ -377,7 +468,7 @@ impl<'a> Reader<'a> {
         line.word
             .get_or_insert_default()
             .push_str(&elements.words.join(","));
-        nested(text, self.dialect, self.depth)
+        nested(text, self.dialect, self.depth, self.judge)
     }
 
     /// Ends the command `line` and begins the next, and says whether the one that ended answers an
@@ -386,23 +477,32 @@ impl<'a> Reader<'a> {
         line.end_word();
         let line = std::mem::take(line);
         let words: Vec<&str> = line.words.iter().map(String::as_str).collect();
-        if answers(&words, self.dialect, self.depth, &self.variables) {
+        let reads: Vec<&str> = line.reads.iter().map(String::as_str).collect();
+        let found = judged(
+            &words,
+            &reads,
+            self.dialect,
+            self.depth,
+            &self.variables,
+            self.judge,
+        );
+        if found {
             return true;
         }
         self.variables.take(&words, self.dialect);
         if line.given.is_empty() && line.documents.is_empty() {
             return false;
         }
-        let input = Input::of(&words, self.dialect, &self.variables);
+        let input = Input::of(&words, self.dialect, &self.variables, self.judge);
         self.documents.extend(
             line.documents
                 .into_iter()
                 .map(|document| Document { input, ..document }),
         );
         line.given.iter().any(|text| match input {
-            Input::Run(dialect) => nested(text, dialect, self.depth),
+            Input::Run(dialect) => nested(text, dialect, self.depth, self.judge),
             Input::Text => false,
-            Input::Other => names_the_route(text),
+            Input::Other => self.judge.text(text),
         })
     }
 
@@ -429,10 +529,11 @@ impl<'a> Reader<'a> {
             }
             let body = &self.text[from..to];
             let found = match document.input {
-                Input::Run(dialect) => nested(body, dialect, self.depth),
+                Input::Run(dialect) => nested(body, dialect, self.depth, self.judge),
                 input => {
-                    input == Input::Other && names_the_route(body)
-                        || !document.literal && substituted(body, self.dialect, self.depth)
+                    input == Input::Other && self.judge.text(body)
+                        || !document.literal
+                            && substituted(body, self.dialect, self.depth, self.judge)
                 }
             };
             if found {
@@ -465,6 +566,13 @@ impl<'a> Reader<'a> {
             Next::Document {
                 tabs: self.taken("-"),
             }
+        } else if sign == '<'
+            && self.dialect != Dialect::PowerShell
+            && !matches!(self.peek(), Some('&' | '|'))
+        {
+            // `<>` opens the file for both.
+            let _ = self.taken(">");
+            Next::Read
         } else {
             let _ = self.taken(">") || self.taken("&") || self.taken("|");
             Next::Target
@@ -571,7 +679,7 @@ impl<'a> Reader<'a> {
                 c => text.push(c),
             }
         }
-        nested(&text, self.dialect, self.depth)
+        nested(&text, self.dialect, self.depth, self.judge)
     }
 
     /// Reads a here-string of PowerShell after its `@`, or the `@` alone where none begins.
@@ -592,16 +700,17 @@ impl<'a> Reader<'a> {
         line.quote();
         let text = self.up_to(end);
         line.word.get_or_insert_default().push_str(text);
-        end == "\n\"@" && substituted(&text[1..], self.dialect, self.depth)
+        end == "\n\"@" && substituted(&text[1..], self.dialect, self.depth, self.judge)
     }
 }
 
-/// Whether a text within a text at `depth` answers an item.
-pub(super) fn nested(text: &str, dialect: Dialect, depth: u8) -> bool {
-    depth < NESTED_MOST && Reader::new(text, dialect, depth + 1).commands(false)
+/// Whether a text within a text at `depth` holds a command that `judge` asks about.
+pub(super) fn nested(text: &str, dialect: Dialect, depth: u8, judge: &dyn Judge) -> bool {
+    depth < NESTED_MOST && Reader::new(text, dialect, depth + 1, judge).commands(false)
 }
 
-/// Whether a substitution in a text at `depth` that is no command itself answers an item.
-fn substituted(text: &str, dialect: Dialect, depth: u8) -> bool {
-    depth < NESTED_MOST && Reader::new(text, dialect, depth + 1).quoted(&mut Line::default(), false)
+/// Whether a substitution in a text at `depth` that is no command itself holds one.
+fn substituted(text: &str, dialect: Dialect, depth: u8, judge: &dyn Judge) -> bool {
+    depth < NESTED_MOST
+        && Reader::new(text, dialect, depth + 1, judge).quoted(&mut Line::default(), false)
 }

@@ -23,10 +23,11 @@
 //! It fails open: where the daemon is not reached, nobody is there who would take an answer. It
 //! is on wherever the daemon takes answers, with no line in the installation's file of rules
 //! (`crates/hive/src/rules/order.rs`). It is code whose time is linear in the size of the input,
-//! so it may stand on a point of milliseconds, and an input of more than [`READ_MOST`] bytes is not
-//! read, so that no call holds up the asks of another session.
+//! so it may stand on a point of milliseconds, and an input of more than
+//! [`READ_MOST`](commands::READ_MOST) bytes is not read, so that no call holds up the asks of another
+//! session.
 
-mod commands;
+pub(crate) mod commands;
 mod words;
 
 use hive_core::event::tool::ToolClass;
@@ -34,17 +35,13 @@ use hive_core::name::RuleName;
 use serde_json::Value;
 
 use crate::contract::{Action, Answered, Ask, Point, Rule, Runner, Subject, Unreachable, Verdict};
-use crate::guard::halves::made_whole;
-use commands::Dialect;
+use commands::{Dialect, Judge, Looked};
 
 /// The name of the rule in the list.
 pub const NAME: &str = "answers-are-the-persons";
 
 /// The reason of its refusal, which the agent reads.
 pub const REASON: &str = "Hive takes the answer to an item of the inbox from the person alone, and this call runs `hive answer`, or names the route of an answer in a command other than git, gh, grep, rg, jq, sed and cat. The item waits for the person in the inbox: go on with work that does not need the answer, or end your turn";
-
-/// The field of a call's input that describes the call to the person and is run by nobody.
-const DESCRIPTION: &str = "description";
 
 /// The part of the two routes before the item.
 const BEFORE_THE_ITEM: &str = "/v1/inbox/";
@@ -55,11 +52,6 @@ const AFTER_THE_ITEM: [&str; 2] = ["/answer", "/defer"];
 /// The most bytes of what stands for the item in a route: an id, a number, or how a shell writes
 /// where it takes one from. The bound keeps the search linear.
 const ITEM_MOST: usize = 256;
-
-/// The most bytes of a call's input, as the harness gives it, that the rule reads: of all its texts
-/// together. It lets a longer one pass. The worst text of this size, shells within shells, is read
-/// in a few milliseconds of the ten that an ask has ([`ASK_MOST`](crate::list::asker::ASK_MOST)).
-const READ_MOST: usize = 16 * 1024;
 
 /// The rule.
 pub struct AnswersAreThePersons {
@@ -121,12 +113,12 @@ impl Rule for AnswersAreThePersons {
             ToolClass::Network | ToolClass::Browser | ToolClass::Connector(_) => None,
             ToolClass::Read | ToolClass::Write | ToolClass::Delegate => return None,
         };
-        if input.get().len() > READ_MOST {
-            return None;
-        }
-        // An input nested deeper than the reader of JSON goes is none that a harness gives a tool.
-        let input: Value = serde_json::from_str(&made_whole(input.get())).ok()?;
-        answers(&input, runs).then(|| {
+        // It lets an input pass that is not read.
+        let answers = match runs {
+            Some(dialect) => commands::in_input(input, dialect, &Answers) == Looked::Found,
+            None => commands::parsed(input).is_some_and(|input| names_a_route(&input)),
+        };
+        answers.then(|| {
             Verdict::Act(Action::Deny {
                 reason: REASON.to_owned(),
             })
@@ -134,25 +126,32 @@ impl Rule for AnswersAreThePersons {
     }
 }
 
-/// Whether a value of a call's input answers an item. Where the call runs what it is given, its
-/// texts are read as `runs` reads them, and a list of texts is the words of one command. Else a
-/// text that names one of the two routes does.
-fn answers(value: &Value, runs: Option<Dialect>) -> bool {
+/// What is asked about the commands of a call: whether one answers an item, or names the route of an
+/// answer where that is a request.
+struct Answers;
+
+impl Judge for Answers {
+    fn command(&self, program: &str, words: &[&str], _: &[&str]) -> bool {
+        words::answers(program, words)
+    }
+
+    fn is_open_to(&self, program: &str) -> bool {
+        !words::takes_a_text(program)
+    }
+
+    fn text(&self, text: &str) -> bool {
+        names_the_route(text)
+    }
+}
+
+/// Whether a text in the input of a call that runs nothing names one of the two routes.
+fn names_a_route(value: &Value) -> bool {
     match value {
-        Value::String(text) => match runs {
-            Some(dialect) => commands::in_text(text, dialect),
-            None => names_the_route(text),
-        },
-        Value::Array(values) => {
-            let words: Option<Vec<&str>> = values.iter().map(Value::as_str).collect();
-            match (words, runs) {
-                (Some(words), Some(dialect)) => commands::in_words(&words, dialect),
-                _ => values.iter().any(|value| answers(value, runs)),
-            }
-        }
+        Value::String(text) => names_the_route(text),
+        Value::Array(values) => values.iter().any(names_a_route),
         Value::Object(fields) => fields
             .iter()
-            .any(|(field, value)| field != DESCRIPTION && answers(value, runs)),
+            .any(|(field, value)| field != commands::DESCRIPTION && names_a_route(value)),
         Value::Null | Value::Bool(_) | Value::Number(_) => false,
     }
 }
