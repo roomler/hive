@@ -1112,6 +1112,16 @@ struct Answering {
 }
 
 impl Answering {
+    /// Runs `observe` with the daemon's context `cx`, in which the part answers for its sessions.
+    fn answered<T>(&self, cx: &Cx<'_>, observe: &mut dyn FnMut(&Cx<'_>) -> T) -> T {
+        let known = Answered {
+            shared: &self.shared,
+            node: cx.node,
+            known: cx.known,
+        };
+        observe(&Cx::new(cx.node, cx.clock, cx.entropy, &known).with_person(cx.person))
+    }
+
     /// What `look` says of a line from what is kept of the limits of the session `session`. Where
     /// a file does not read, it looks again after a pause, so that no limit loses its time because of
     /// a moment, and then goes on with what `look` gives beside the error. The follower of a stream
@@ -1201,7 +1211,7 @@ impl Observing for Answering {
         diagnostics.say(format!(
             "launched: the session {} asked for the permission of its call {}, and whether it still waits is not known, since its stream was not read to where it stood",
             holding.kept.session,
-            shown(&request.call)
+            shown(&self.masked(&request.call))
         ));
     }
 
@@ -1216,13 +1226,15 @@ impl Observing for Answering {
             return;
         };
         let session = self.shared.session_of(&request.session, node);
+        // Asked before the lock is taken: the context may wait for what reads the text.
+        let call = self.masked(&request.call);
         self.shared
             .unasked
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .entry(session)
             .or_default()
-            .push((request.call.clone(), names));
+            .push((call, names));
         let running = self
             .shared
             .running
@@ -1257,14 +1269,21 @@ impl Observing for Answering {
     }
 
     fn with(&self, observe: &mut dyn FnMut(&Cx<'_>)) {
-        self.shared.given.observing.with(&mut |cx| {
-            let known = Answered {
-                shared: &self.shared,
-                node: cx.node,
-                known: cx.known,
-            };
-            observe(&Cx::new(cx.node, cx.clock, cx.entropy, &known).with_person(cx.person));
-        });
+        (self.shared.given.observing).with(&mut |cx| self.answered(cx, observe));
+    }
+
+    fn read(
+        &self,
+        line: &[u8],
+        observe: &mut dyn FnMut(&Cx<'_>, &[u8]) -> Observed,
+    ) -> Option<Observed> {
+        self.shared.given.observing.read(line, &mut |cx, line| {
+            self.answered(cx, &mut |cx| observe(cx, line))
+        })
+    }
+
+    fn masked(&self, text: &str) -> String {
+        self.shared.given.observing.masked(text)
     }
 
     fn came(&self, session: &ExternalId, at: u64, now: Timestamp) -> Came {
@@ -3589,7 +3608,7 @@ impl Listener {
     fn say(&self, request: &Unheard, raised: Option<Raised>) {
         if let Some((holding, ..)) = named(&self.shared, &request.session.reported()) {
             let session = holding.kept.session;
-            let call = shown(&request.call);
+            let call = shown(&self.shared.given.observing.masked(&request.call));
             self.diagnostics.say(match raised {
                 Some(Raised::Named) => format!(
                     "launched: the session {session} waits for the permission of its call {call}, which the daemon does not hold; the person is asked by what the stream of the session says"

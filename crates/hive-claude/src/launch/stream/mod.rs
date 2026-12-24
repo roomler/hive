@@ -213,6 +213,16 @@ impl Waiting {
             && ExternalId::from_reported(call).is_ok()
             && ExternalId::from_reported(&self.tool).is_ok()
     }
+
+    /// The request with nothing that names it, or its call.
+    pub fn unnamed(&self) -> Self {
+        Self {
+            request: String::new(),
+            tool: String::new(),
+            whole: false,
+            ..self.clone()
+        }
+    }
 }
 
 impl PartialEq for Waiting {

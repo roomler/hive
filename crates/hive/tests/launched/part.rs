@@ -452,6 +452,36 @@ impl Observing for HeldLater {
     }
 }
 
+/// [`HeldLater`] with a log that names the call `call-1` as `call-of-a-secret`, in the lines that it reads
+/// and in what the log of the daemon says.
+#[derive(Clone, Default)]
+struct Masks {
+    held: HeldLater,
+    read: Arc<AtomicU64>,
+}
+
+impl Observing for Masks {
+    fn with(&self, observe: &mut dyn FnMut(&Cx<'_>)) {
+        self.held.with(observe);
+    }
+
+    fn read(
+        &self,
+        line: &[u8],
+        observe: &mut dyn FnMut(&Cx<'_>, &[u8]) -> Observed,
+    ) -> Option<Observed> {
+        self.read.fetch_add(1, Ordering::SeqCst);
+        let line = self.masked(std::str::from_utf8(line).expect("a line is text"));
+        let mut observed = None;
+        self.with(&mut |cx| observed = Some(observe(cx, line.as_bytes())));
+        observed
+    }
+
+    fn masked(&self, text: &str) -> String {
+        text.replace("call-1", "call-of-a-secret")
+    }
+}
+
 /// The placement of the tests, which says that this agent started that of each launch.
 struct Placements(Option<AgentId>);
 
@@ -6652,7 +6682,8 @@ fn asked_early(lost: Option<&str>, told: Vec<(&str, Data)>) {
 }
 
 /// A launched session whose process ends while it waits for a permission of a call that the daemon does
-/// not hold: nobody is asked on its behalf half a minute later, and the daemon's log says so.
+/// not hold: nobody is asked on its behalf half a minute later, and the daemon's log says so. It names the call
+/// as the daemon's context lets the log name it.
 #[test]
 fn a_request_of_a_session_that_ended_is_not_raised() {
     let home = Home::new("launched-part-over").expect("a folder");
@@ -6668,8 +6699,9 @@ fn a_request_of_a_session_that_ended_is_not_raised() {
     let clock = Arc::new(SimulatedClock::new(at()));
     daemon.clock = Arc::clone(&clock) as Arc<dyn Clock>;
     let taken = Arc::new(Taken::default());
+    let masks = Masks::default();
     let launched = part_observing(
-        HeldLater::default(),
+        masks.clone(),
         every_seam(home.folder()),
         Arc::clone(&taken) as Arc<dyn Intake>,
         helper(&kit, AGAIN_MOST),
@@ -6686,10 +6718,13 @@ fn a_request_of_a_session_that_ended_is_not_raised() {
             pass();
             daemon
                 .diagnosed()
-                .contains("the permission of its call call-1 and waits no longer")
+                .contains("the permission of its call call-of-a-secret and waits no longer")
         },
     );
     assert_eq!(taken.requested(session), Vec::<String>::new());
+    assert!(!daemon.diagnosed().contains("call-1"));
+    let read = masks.read.load(Ordering::SeqCst);
+    assert!(read > 0, "the part has the daemon's context read its lines");
 }
 
 /// A part that starts again and whose keeper gives the stream on no further than to a request says of that one
