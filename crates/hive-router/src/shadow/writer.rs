@@ -11,14 +11,18 @@
 //! no job makes its policy again, and it is asked again only after the files change, when the
 //! daemon calls [`Shadow::forget`] on a new snapshot (D16 of B19). It counts as undecided.
 //!
+//! So is a session whose launch would wait under `enforce`, as where a router file in reach never loaded
+//! ([`crate::rules::ways::Why`]). The writer keeps why ([`Shadow::waiting`]), and records no decision that
+//! `enforce` would not have made.
+//!
 //! A worker that a harness started inside a session is decided as a session is, once, when its
 //! start is taken, and the writer keeps it in memory in the same ways, under its session and its
 //! agent ([`Subject`]).
 //!
 //! **What a decision costs.** Each call asks only the subjects that came to wait since the call
 //! before ([`Ledger::take_fresh`]), and after [`Shadow::forget`] those that it refused or found no
-//! policy for. So a job of the daemon that starts one session asks one, however many sessions the
-//! log holds that wait from before, refused or without a policy, and a refusal of a subject that
+//! policy for, and those whose launch would wait. So a job of the daemon that starts one session asks
+//! one, however many sessions the log holds that wait from before, and a refusal of a subject that
 //! the ledger decided since is forgotten as the ledger gives that decision.
 //!
 //! **A decision that is not written.** No take of the ledger gives a subject twice, so a caller
@@ -33,13 +37,41 @@ use super::decide::{Facts, ShadowEvent, decide};
 use super::ledger::{Ledger, Subject};
 use crate::contract::{NoPlacement, Policy, Router};
 use crate::rules::Rules;
+use crate::rules::ways::{Answer, Why};
 
-/// The writer's memory: the subjects the router refused, and why, and the subjects that have no
-/// policy, each a session or a worker hosted in one, and those to ask again since the writer last
-/// forgot.
+/// What the routes give a subject.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OfRoutes {
+    /// The policy by which it is decided.
+    By(Policy),
+    /// Nobody read any files, as in a daemon without a registry.
+    NoRoutes,
+    /// Its launch would wait.
+    Waits(Why),
+}
+
+impl From<Option<Policy>> for OfRoutes {
+    fn from(policy: Option<Policy>) -> Self {
+        policy.map_or(Self::NoRoutes, Self::By)
+    }
+}
+
+impl From<Answer<'_>> for OfRoutes {
+    fn from(answer: Answer<'_>) -> Self {
+        match answer {
+            Answer::By { policy, .. } => Self::By(policy),
+            Answer::Waits(why) => Self::Waits(why),
+        }
+    }
+}
+
+/// The writer's memory: the subjects the router refused, and why, those whose launch would wait, and
+/// why, and those that have no policy, each a session or a worker hosted in one, and those to ask again
+/// since the writer last forgot.
 #[derive(Clone, Debug, Default)]
 pub struct Shadow {
     refused: BTreeMap<Subject, NoPlacement>,
+    waiting: BTreeMap<Subject, Why>,
     unplaced: BTreeSet<Subject>,
     again: BTreeSet<Subject>,
 }
@@ -54,28 +86,30 @@ impl Shadow {
     /// or that the writer refused or found no policy for before it last forgot, and that the
     /// router does not refuse, sessions and workers hosted in them alike, in the order of their
     /// session ids and then of their agents (the module doc, What a decision costs). `policy_of`
-    /// gives the policy of a session's facts, the one that the registry snapshot of its run gives
-    /// its project from the checkout of its workspace as its own (D15 of B19), or `None` where
-    /// there is none, and then the session waits. A refused session is not asked again, nor a
-    /// session without a policy, and a refusal of a session that the ledger now holds a decision
-    /// of, such as one that another writer wrote, is forgotten, as is that it had no policy. A
-    /// caller that does not write what it gets gives it back to [`Shadow::unwritten`], or no call
+    /// gives what the routes give a session's facts: the policy, the one that the registry snapshot of
+    /// its run gives its project from the checkout of its workspace as its own (D15 of B19), or that
+    /// there is none, or why its launch would wait, and then the session waits. A refused session is
+    /// not asked again, nor a session without a policy or one that waits, and a refusal of a session
+    /// that the ledger now holds a decision of, such as one that another writer wrote, is forgotten,
+    /// as is that it had no policy or waited. A caller that does not write what it gets gives it back to [`Shadow::unwritten`], or no call
     /// asks those subjects again until the ledger is built again (the module doc, A decision that
     /// is not written).
-    pub fn decide(
+    pub fn decide<G: Into<OfRoutes>>(
         &mut self,
         ledger: &mut Ledger,
-        policy_of: &mut dyn FnMut(&Facts) -> Option<Policy>,
+        policy_of: &mut dyn FnMut(&Facts) -> G,
     ) -> Vec<ShadowEvent> {
         let fresh = ledger.take_fresh();
         if fresh.first {
             let waits = |subject: &Subject| ledger.decided(*subject).is_none();
             self.refused.retain(|subject, _| waits(subject));
+            self.waiting.retain(|subject, _| waits(subject));
             self.unplaced.retain(waits);
             self.again.retain(waits);
         }
         for subject in &fresh.decided {
             self.refused.remove(subject);
+            self.waiting.remove(subject);
             self.unplaced.remove(subject);
             self.again.remove(subject);
         }
@@ -93,12 +127,22 @@ impl Shadow {
         }
         let mut decided = Vec::new();
         for (subject, facts) in asked {
-            if self.refused.contains_key(&subject) || self.unplaced.contains(&subject) {
+            if self.refused.contains_key(&subject)
+                || self.waiting.contains_key(&subject)
+                || self.unplaced.contains(&subject)
+            {
                 continue;
             }
-            let Some(policy) = policy_of(&facts) else {
-                self.unplaced.insert(subject);
-                continue;
+            let policy = match policy_of(&facts).into() {
+                OfRoutes::By(policy) => policy,
+                OfRoutes::NoRoutes => {
+                    self.unplaced.insert(subject);
+                    continue;
+                }
+                OfRoutes::Waits(why) => {
+                    self.waiting.insert(subject, why);
+                    continue;
+                }
             };
             match decide(&Rules::new(policy), &facts) {
                 Ok(event) => decided.push(event),
@@ -110,12 +154,14 @@ impl Shadow {
         decided
     }
 
-    /// Forgets every refusal and every session without a policy, as when the files of the
-    /// registry change: a new snapshot may give a session a policy, or a policy that decides it.
+    /// Forgets every refusal, every session that waits and every session without a policy, as when the
+    /// files of the registry change: a new snapshot may give a session a policy, or one that decides it.
     /// The next call asks each of them again.
     pub fn forget(&mut self) {
         self.again
             .extend(core::mem::take(&mut self.refused).into_keys());
+        self.again
+            .extend(core::mem::take(&mut self.waiting).into_keys());
         self.again.append(&mut self.unplaced);
     }
 
@@ -132,6 +178,11 @@ impl Shadow {
     pub fn refused(&self) -> &BTreeMap<Subject, NoPlacement> {
         &self.refused
     }
+
+    /// The subjects whose launch would wait, and why, as [`Self::refused`] gives those refused.
+    pub fn waiting(&self) -> &BTreeMap<Subject, Why> {
+        &self.waiting
+    }
 }
 
 #[cfg(test)]
@@ -141,7 +192,7 @@ mod tests {
 
     use hive_store::contract::{Store as _, Writer as _, catch_up};
 
-    use super::{Ledger, Shadow};
+    use super::{Ledger, OfRoutes, Shadow, Why};
     use crate::contract::{NoPlacement, Policy};
     use crate::shadow::decide::Facts;
     use crate::shadow::world::{
@@ -263,7 +314,7 @@ mod tests {
         let mut asked = 0;
         let mut none = |_: &Facts| {
             asked += 1;
-            None
+            None::<Policy>
         };
         for _ in 0..3 {
             assert_eq!(shadow.decide(&mut ledger, &mut none), []);
@@ -279,6 +330,43 @@ mod tests {
             1,
             "the files changed, and a policy decides it: {WRITER}"
         );
+    }
+
+    /// A session whose launch would wait is recorded so, with why, and is no refusal and no decision. It
+    /// is asked once, and again after the files change. One that the log has since decided is forgotten.
+    #[test]
+    fn a_session_whose_launch_would_wait_is_kept_with_the_reason_until_the_files_change() {
+        let mut log = started();
+        let mut ledger = ledger_of(&log);
+        let mut shadow = Shadow::new();
+        let why = Why::NeverLoaded {
+            file: "/w/shop/.hive/router.toml".to_owned(),
+        };
+        let mut asked = 0;
+        let mut waits = |_: &Facts| {
+            asked += 1;
+            OfRoutes::Waits(why.clone())
+        };
+        for _ in 0..3 {
+            assert_eq!(shadow.decide(&mut ledger, &mut waits), []);
+        }
+        // Nor does a ledger that is built again, which gives every subject anew.
+        assert_eq!(shadow.decide(&mut ledger_of(&log), &mut waits), []);
+        assert_eq!(asked, 1, "it is asked once: {WRITER}");
+        let subject = (session_id(1), agent_id(1));
+        assert_eq!(shadow.waiting().get(&subject), Some(&why), "{WRITER}");
+        assert_eq!(shadow.refused().len(), 0, "{WRITER}");
+
+        let mut other = shadow.clone();
+        shadow.forget();
+        assert_eq!(shadow.waiting().len(), 0, "{WRITER}");
+        let events = shadow.decide(&mut ledger, &mut |_| Some(standing()));
+        assert_eq!(events.len(), 1, "the files changed: {WRITER}");
+
+        log.push(decided(20, 11, (1, 1, 1), Level::Shadow, Tier::Fast));
+        let events = other.decide(&mut ledger_of(&log), &mut |_| Some(standing()));
+        assert_eq!(events, [], "{WRITER}");
+        assert_eq!(other.waiting().len(), 0, "{WRITER}");
     }
 
     /// A worker that a harness starts in the session of another agent, as the native workers of

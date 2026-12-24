@@ -16,7 +16,7 @@ use hive_registry::registry::{Origin, Snapshot, load};
 use hive_router::contract::{For, Request, Retry, TaskKind};
 use hive_router::rules::files::{levels, ways};
 use hive_router::rules::matcher;
-use hive_router::rules::ways::{Answer, MOST};
+use hive_router::rules::ways::{Answer, MOST, Why};
 
 /// Where the rule is stated.
 const RULE: &str = "the module doc of crates/hive-router/src/rules/ways.rs";
@@ -168,8 +168,7 @@ fn found(number: u8) -> Request {
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Got {
     By(String, Tier, Option<String>),
-    NoRoutes,
-    Waits,
+    Waits(Why),
 }
 
 fn got(snapshot: &Snapshot, request: &Request, own: Option<&str>) -> Got {
@@ -188,8 +187,7 @@ fn got(snapshot: &Snapshot, request: &Request, own: Option<&str>) -> Got {
                 dial.map(|dial| dial.model.as_str().to_owned()),
             )
         }
-        Answer::NoRoutes => Got::NoRoutes,
-        Answer::Waits => Got::Waits,
+        Answer::Waits(why) => Got::Waits(why),
     }
 }
 
@@ -197,9 +195,19 @@ fn got(snapshot: &Snapshot, request: &Request, own: Option<&str>) -> Got {
 fn launched(files: &Files, number: u8, own: Option<&str>) -> Option<(String, Tier)> {
     match got(&files.snapshot(), &launch(number), own) {
         Got::By(name, tier, _) => Some((name, tier)),
-        Got::Waits => None,
-        Got::NoRoutes => panic!("no routes for {number}: {RULE}"),
+        Got::Waits(_) => None,
     }
+}
+
+/// The answer where the files disagree and no way can be taken.
+const DISAGREE: Got = Got::Waits(Why::Disagree);
+
+/// The answer where the router file of a checkout never loaded.
+fn never_loaded(folder: &str) -> Got {
+    let file = Path::new(folder).join(".hive").join("router.toml");
+    Got::Waits(Why::NeverLoaded {
+        file: file.display().to_string(),
+    })
 }
 
 fn by(name: &str, tier: Tier) -> Option<(String, Tier)> {
@@ -282,7 +290,7 @@ fn a_router_file_beside_a_planted_project_file_joins_no_other_way() {
         );
         let before = got(&Files::new(true).snapshot(), &found(SHOP), None);
         // The dial of `fast` is another by each way, so nobody can say what `fast` is.
-        assert_eq!(got(&files.snapshot(), &found(SHOP), None), Got::Waits);
+        assert_eq!(got(&files.snapshot(), &found(SHOP), None), DISAGREE);
         files.route(folder, &pin("clients", "max"));
         assert_eq!(
             got(&files.snapshot(), &found(SHOP), None),
@@ -292,44 +300,112 @@ fn a_router_file_beside_a_planted_project_file_joins_no_other_way() {
     }
 }
 
-/// A wrong way whose router file never loaded is passed over. Where no way is left the launch waits, and
-/// that is not the answer of files that agree on a project whose router file never loaded.
+/// A router file that never loaded may hold a pin, so the launch waits and the reason names the file,
+/// whether the files of the projects agree or not. The pins above it are not taken in its place.
 #[test]
-fn a_way_that_did_not_load_is_passed_over_and_none_left_waits() {
+fn a_router_file_in_reach_that_never_loaded_makes_the_launch_wait_and_is_named() {
     let broken = "[[rule]\n";
     let mut files = Files::new(true);
-    files.clone_of("/w/new", NEW, "new");
-    files.route("/w/new", broken);
-    files.worktree(CLAIMS, OF_SHOP, SHOP, "new/shop");
-    assert_eq!(
-        launched(&files, SHOP, Some(OF_SHOP)),
-        by("clients", Tier::Fast),
-        "{RULE}"
-    );
-    // Neither has the way that the right files give.
-    files.keep("clients", CLIENTS, broken);
-    assert_eq!(launched(&files, SHOP, Some(OF_SHOP)), None, "{RULE}");
+    files.worktree(CLAIMS, OF_SHOP, SHOP, "clients/shop");
+    files.route(CLAIMS, broken);
+    let own = |files: &Files, own| got(&files.snapshot(), &launch(SHOP), own);
+    assert_eq!(own(&files, Some(CLAIMS)), never_loaded(CLAIMS), "{RULE}");
+    assert_eq!(own(&files, None), never_loaded(CLAIMS), "{RULE}");
+    // It is out of reach of a session in the main checkout.
+    let fast = by("clients", Tier::Fast);
+    assert_eq!(launched(&files, SHOP, Some(OF_SHOP)), fast);
 
-    let agreed = Files::new(true);
-    agreed.keep("clients", CLIENTS, broken);
-    let snapshot = agreed.snapshot();
-    assert_eq!(got(&snapshot, &launch(SHOP), None), Got::NoRoutes);
-    let mut unknown = Files::new(true);
-    unknown.clone_of(CLAIMS, NEW, "nowhere/new");
-    assert_eq!(
-        got(&unknown.snapshot(), &launch(NEW), None),
-        Got::NoRoutes,
-        "a parent that no file declares"
+    // A second worktree gives the project a place without the pin. That way does not answer for the
+    // one whose file never loaded.
+    files.worktree("/w/other", OF_SHOP, SHOP, "shop");
+    assert_eq!(own(&files, Some(CLAIMS)), never_loaded(CLAIMS), "{RULE}");
+    assert_eq!(launched(&files, SHOP, Some(OF_SHOP)), fast, "{RULE}");
+
+    // Nor does another way where the one of the broken file ends below a parent that no file declares,
+    // or goes round.
+    for path in ["ghost/shop", "clients/shop/lab/shop"] {
+        files.declare(CLAIMS, SHOP, path);
+        let got = own(&files, Some(CLAIMS));
+        assert_eq!(got, never_loaded(CLAIMS), "{path}: {RULE}");
+    }
+
+    let files = Files::new(true);
+    files.write(&format!("{HOME}/router.toml"), broken);
+    let Got::Waits(why) = own(&files, None) else {
+        panic!("the installation's file: {RULE}");
+    };
+    let said = why.to_string();
+    assert!(
+        said.contains("router.toml") && said.contains(HOME),
+        "{said}"
     );
-    // One file more puts it where a parent is.
-    unknown.clone_of("/w/new", NEW, "clients/new");
-    assert_eq!(launched(&unknown, NEW, None), by("clients", Tier::Fast));
+}
+
+/// A session names its folders, and the coordinator and the person read the words.
+#[test]
+fn the_reason_of_a_wait_writes_a_hidden_character_as_its_escape() {
+    let file = "/w/\u{1b}[2K\u{202e}shop".to_owned();
+    for why in [
+        Why::NeverLoaded { file: file.clone() },
+        Why::Unknown { file: file.clone() },
+    ] {
+        let said = why.to_string();
+        assert!(said.contains("/w/\\u{1b}[2K\\u{202e}shop"), "{said}");
+    }
+}
+
+/// A session can write a parent that no file declares as well, so such a project has no routes that
+/// anybody knows, and its launch waits. Where another file puts it below a parent that is declared, that
+/// way answers.
+#[test]
+fn a_parent_that_no_file_declares_makes_the_launch_wait_and_is_named() {
+    let mut files = Files::new(true);
+    files.clone_of(CLAIMS, NEW, "nowhere/new");
+    let Got::Waits(why) = got(&files.snapshot(), &launch(NEW), None) else {
+        panic!("{RULE}");
+    };
+    assert!(matches!(&why, Why::Undeclared { .. }), "{why:?}");
+    assert!(why.to_string().ends_with(" nowhere"), "{why}");
+    files.clone_of("/w/new", NEW, "clients/new");
+    assert_eq!(launched(&files, NEW, None), by("clients", Tier::Fast));
+
+    // Two of them are files that disagree, and so are two projects at one place.
+    let mut shared = Files::new(true);
+    shared.clone_of(CLAIMS, NEW, "nowhere/new");
+    shared.clone_of("/w/new", 6, "nowhere/new");
+    assert_eq!(got(&shared.snapshot(), &launch(NEW), None), DISAGREE);
+    let mut files = Files::new(true);
+    files.clone_of(CLAIMS, NEW, "nowhere/new");
+    files.clone_of("/w/new", NEW, "elsewhere/new");
+    let snapshot = files.snapshot();
+    assert_eq!(got(&snapshot, &launch(NEW), None), DISAGREE, "{RULE}");
+}
+
+/// A home without any router file is placed by the file that Hive ships, and waits for nothing: for a
+/// project of a repository, one that the home keeps, and one that no file declares.
+#[test]
+fn a_home_without_a_router_file_is_placed_by_the_shipped_one() {
+    let mut files = Files {
+        memory: Memory::new(),
+        checkouts: Vec::new(),
+    };
+    let kept = format!("{HOME}/projects/clients/project.toml");
+    files.write(&kept, &format!("id = \"{}\"\n", id(CLIENTS)));
+    files.clone_of(OF_SHOP, SHOP, "clients/shop");
+    for (number, own) in [
+        (SHOP, None),
+        (SHOP, Some(OF_SHOP)),
+        (CLIENTS, None),
+        (NEW, None),
+    ] {
+        assert_eq!(launched(&files, number, own), by("default", Tier::Standard));
+    }
 }
 
 /// Each way in which the checkout of a session leaves its project unknown: the project is then not one that
 /// no file declares, which the installation's file alone would place, since the pins above it are lost.
 #[test]
-fn a_checkout_that_leaves_its_project_unknown_gives_no_routes() {
+fn a_launch_waits_for_a_checkout_that_leaves_its_project_unknown() {
     let file = format!("{OF_SHOP}/.hive/project.toml");
     let whole = format!("id = \"{}\"\nname = \"shop\"\n", id(SHOP));
     // What stands in the place of the file, where something does.
@@ -343,16 +419,21 @@ fn a_checkout_that_leaves_its_project_unknown_gives_no_routes() {
         ),
     ];
     let of = |files: &Files, own| got(&files.snapshot(), &launch(SHOP), Some(own));
+    let unknown = |own: &str| {
+        let file = Path::new(own).join(".hive").join("project.toml");
+        let file = file.display().to_string();
+        Got::Waits(Why::Unknown { file })
+    };
     for (what, state) in states {
         let mut files = Files::new(true);
         files.memory.remove(Path::new(&file));
         if let Some((path, text)) = state {
             files.write(&path, text);
         }
-        assert_eq!(of(&files, OF_SHOP), Got::NoRoutes, "{what}: {RULE}");
+        assert_eq!(of(&files, OF_SHOP), unknown(OF_SHOP), "{what}: {RULE}");
         // A second worktree does not answer for it, and has its own answer.
         files.worktree(CLAIMS, OF_SHOP, SHOP, "shop");
-        assert_eq!(of(&files, OF_SHOP), Got::NoRoutes, "{what}: {RULE}");
+        assert_eq!(of(&files, OF_SHOP), unknown(OF_SHOP), "{what}: {RULE}");
         let own = launched(&files, SHOP, Some(CLAIMS));
         assert_eq!(own, by("default", Tier::Standard), "{what}");
     }
@@ -360,17 +441,18 @@ fn a_checkout_that_leaves_its_project_unknown_gives_no_routes() {
     // The file loads and declares another project, and no other file declares this one.
     let mut files = Files::new(true);
     files.declare(OF_SHOP, NEW, "clients/shop");
-    assert_eq!(of(&files, OF_SHOP), Got::NoRoutes, "{RULE}");
+    assert_eq!(of(&files, OF_SHOP), unknown(OF_SHOP), "{RULE}");
     // The registry does not hold the checkout.
     let files = Files::new(true);
-    assert_eq!(of(&files, "/w/unknown"), Got::NoRoutes, "{RULE}");
+    let elsewhere = "/w/unknown";
+    assert_eq!(of(&files, elsewhere), unknown(elsewhere), "{RULE}");
     // With no checkout named, a project that no file declares is placed by the installation's file.
     assert_eq!(launched(&files, NEW, None), by("default", Tier::Standard));
 }
 
 /// `shop` has an older worktree whose router file never loaded. A session in a worktree beside it writes a
 /// new id into its project file and keeps the place, so its checkout is none of `shop`'s any more and all
-/// of them count, the older one too. One way is left and it did not load, but the files disagree.
+/// of them count, the older one too.
 #[test]
 fn another_project_at_the_place_of_this_one_is_a_disagreement() {
     let mut files = Files::new(true);
@@ -381,8 +463,12 @@ fn another_project_at_the_place_of_this_one_is_a_disagreement() {
     assert_eq!(launched(&files, SHOP, own), by("clients", Tier::Fast));
     files.declare(CLAIMS, NEW, "clients/shop");
     let snapshot = files.snapshot();
-    assert_eq!(got(&snapshot, &launch(SHOP), own), Got::Waits, "{RULE}");
-    // A way that has all its files still answers.
+    assert_eq!(
+        got(&snapshot, &launch(SHOP), own),
+        never_loaded("/w/old"),
+        "{RULE}"
+    );
+    // The older worktree is out of reach of a session in the main checkout.
     assert_eq!(
         launched(&files, SHOP, Some(OF_SHOP)),
         by("clients", Tier::Fast)
@@ -426,13 +512,13 @@ fn the_launch_waits_where_the_ways_differ_in_what_the_tier_is() {
         &(low.clone() + &dial("claude-code", "bulk", "m-dear")),
     );
     let snapshot = files.snapshot();
-    assert_eq!(got(&snapshot, &launch(SHOP), None), Got::Waits, "{RULE}");
-    assert_eq!(got(&snapshot, &found(SHOP), None), Got::Waits, "{RULE}");
+    assert_eq!(got(&snapshot, &launch(SHOP), None), DISAGREE, "{RULE}");
+    assert_eq!(got(&snapshot, &found(SHOP), None), DISAGREE, "{RULE}");
 
     // On a harness that a launch may take and that no other way knows.
     files.route("/w/new", &(low.clone() + &dial("other", "bulk", "m-dear")));
     let snapshot = files.snapshot();
-    assert_eq!(got(&snapshot, &launch(SHOP), None), Got::Waits, "{RULE}");
+    assert_eq!(got(&snapshot, &launch(SHOP), None), DISAGREE, "{RULE}");
     // The session that was found does not run on it.
     assert!(matches!(got(&snapshot, &found(SHOP), None), Got::By(..)));
 
@@ -461,7 +547,7 @@ fn a_launch_waits_where_two_ways_of_the_lowest_tier_name_two_harnesses() {
         files.keep("play", PLAY, &router);
         files.worktree(CLAIMS, OF_SHOP, SHOP, "play/shop");
         let snapshot = files.snapshot();
-        assert_eq!(got(&snapshot, &launch(SHOP), None), Got::Waits, "{RULE}");
+        assert_eq!(got(&snapshot, &launch(SHOP), None), DISAGREE, "{RULE}");
         // Its harness is known already.
         let kept = got(&snapshot, &found(SHOP), None);
         assert!(matches!(kept, Got::By(_, Tier::Fast, _)), "{kept:?}");
@@ -649,8 +735,7 @@ fn no_project_file_gives_a_request_more_than_it_had() {
                                                 );
                                                 placed += 1;
                                             }
-                                            Got::Waits => waited += 1,
-                                            Got::NoRoutes => panic!("no routes, {what}"),
+                                            Got::Waits(_) => waited += 1,
                                         }
                                     }
                                 }
