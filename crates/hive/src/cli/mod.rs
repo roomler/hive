@@ -840,9 +840,7 @@ mod tests {
     #[test]
     fn a_look_at_a_port_where_nothing_listens_ends_with_3() {
         let home = Home::new("cli").expect("a home of the test");
-        let gone = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("the test binds a port");
-        let port = gone.local_addr().expect("a bound port").port();
-        drop(gone);
+        let (_held, port) = client::testing::quiet();
         write_api_file(
             home.folder(),
             &ApiFile {
