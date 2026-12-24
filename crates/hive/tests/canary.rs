@@ -206,6 +206,10 @@ const UNSERVED: &[(&str, &str)] = &[
         "project-moves.list",
         "the daemon of this build keeps no place of a project",
     ),
+    (
+        "kept-tasks.words",
+        "the daemon of this build keeps no task of its own",
+    ),
 ];
 
 /// Why no item of the inbox is searched. Once the daemon raises one for the call of [`ASKS`], it is
