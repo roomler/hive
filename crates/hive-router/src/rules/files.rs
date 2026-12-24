@@ -19,14 +19,15 @@
 //! project, as one whose file a session gave another id, is taken as none named, where another file
 //! declares the project.
 //!
-//! A checkout that leaves the project of its session unknown withholds the policy: one of which no project
-//! file loaded, whether it broke, is gone or cannot be read, and one with whatever file where none declares
-//! the project any more. A session can write such a file, and the installation's file alone would then place
-//! its work, without the pins of the projects above.
+//! A checkout that leaves the project of its session unknown withholds the policy, and a launch waits for
+//! it: one of which no project file loaded, whether it broke, is gone or cannot be read, and one with
+//! whatever file where none declares the project any more. A session can write such a file, and the
+//! installation's file alone would then place its work, without the pins of the projects above.
 //!
-//! A router file in reach that never loaded withholds the policy (D14 of B19): the file of the
-//! request's project, of a project above it or of the installation, which the snapshot holds with
-//! its problems alone. A policy made without it, and without its pins, would be recorded for good.
+//! A router file in reach that never loaded withholds the policy too (D14 of B19), and a launch waits for
+//! it ([`super::ways::Why`]): the file of the request's project, of a project above it or of the
+//! installation, which the snapshot holds with its problems alone. A policy made without it, and without
+//! its pins, would be recorded for good.
 //! A file that loaded once and no longer loads keeps its last definition in the snapshot, and the
 //! policy is made with that.
 //!
@@ -37,8 +38,8 @@
 //! count that stand beside a project file which gives the project that place. So a file that disagrees
 //! brings its own router file into its own way alone, where it replaces no rule, pin or dial of
 //! another. The home keeps a project or a repository does, never both, so the two are two places also
-//! where their paths are one. A way on which a router file never loaded, or on which a parent is
-//! declared by no file, is left out where another is left. By which way a request is placed is
+//! where their paths are one. A way on which a parent is declared by no file is left out where another is
+//! left. By which way a request is placed is
 //! [`super::ways`]'s: never by one that gives it more than the right one does.
 //!
 //! A rule of a file becomes a rule of the policy whole: its `PathGlob` a `PathPattern` and its
@@ -62,10 +63,11 @@ use hive_registry::kind::{Kind, Loaded};
 use hive_registry::kinds::prices::{self, PricesFile, PricesKind};
 use hive_registry::kinds::project::{ProjectKind, ProjectPath, project_of};
 use hive_registry::kinds::router::{RouterDefinition, RouterKind, Rule, TierDial};
+use hive_registry::problem::{Problem, Severity};
 use hive_registry::registry::{Origin, Snapshot};
 
 use super::order::{DialDef, Level, Levels, RuleDef};
-use super::ways::{self, Ways};
+use super::ways::{self, Ways, Why};
 use crate::contract::{PathPattern, Policy, TaskKind, When};
 use crate::shadow::drift::Spellings;
 use crate::tiers::{UNPRICED, cost_of};
@@ -78,45 +80,61 @@ pub fn levels(snapshot: &Snapshot, project: ProjectId, own: Option<&Origin>) -> 
 }
 
 /// The levels of each way up that the loaded files give a project (the module doc, Files that
-/// disagree). None where they do not disagree about it and there is no policy: where a file declares the
-/// project and none declares its parent, where a router file in reach never loaded (D14 of B19), and
-/// where the checkout `own` leaves the project unknown, so that no decision is made on a part of its files
-/// and recorded for good. A project that no file declares
-/// is placed by the installation's file and the shipped one alone (D16 of B19).
+/// disagree), and why a launch waits, where it does whatever they say: where a router file in reach never
+/// loaded (D14 of B19), where the checkout `own` leaves the project unknown, where no file declares the
+/// parent on the one way that there is, and where no way is left. A project that no file declares is
+/// placed by the installation's file and the shipped one alone (D16 of B19), so a home without a router
+/// file is placed by the shipped one.
 pub fn ways(snapshot: &Snapshot, project: ProjectId, own: Option<&Origin>) -> Ways {
     let places = places(snapshot);
     let mut ends = Vec::new();
     for place in places.iter().filter(|one| one.id == project) {
         up(&places, vec![place], &mut ends);
     }
-    if own.is_some_and(|own| ends.is_empty() || project_of(snapshot, own).is_none()) {
+    if let Some(own) = own
+        && (ends.is_empty() || project_of(snapshot, own).is_none())
+    {
         return Ways {
             levels: Vec::new(),
-            disagree: false,
+            waits: Some(Why::Unknown {
+                file: project_file(own),
+            }),
         };
     }
     if ends.is_empty() {
-        ends.push(End::Top(Vec::new()));
+        ends.push(Way {
+            chain: Vec::new(),
+            end: End::Top,
+        });
     }
-    let shared = |own: &Place| (places.iter()).any(|one| one.id != project && one.path == own.path);
-    let disagree = ends.len() > 1
-        || matches!(ends[0], End::Twice)
-        || places.iter().any(|one| one.id == project && shared(one));
     if ends.len() > ways::MOST {
         ends.clear();
     }
-    let mut ways = Vec::new();
-    for end in &ends {
-        if let End::Top(chain) = end
-            && let Some(levels) = levels_of(snapshot, chain, own)
-            && !ways.contains(&levels)
-        {
-            ways.push(levels);
-        }
+    // Asked of each way, also of one that is passed over.
+    let mut chains = ends.iter().map(|way| &way.chain);
+    let never = chains.find_map(|chain| never_loaded(snapshot, chain, own));
+    let mut levels = Vec::new();
+    for way in ends.iter().filter(|way| matches!(way.end, End::Top)) {
+        let of = levels_of(snapshot, &way.chain, own);
+        levels.extend(of.filter(|of| !levels.contains(of)));
     }
-    Ways {
-        levels: ways,
-        disagree,
+    let shared = |own: &Place| (places.iter()).any(|one| one.id != project && one.path == own.path);
+    let shared = (places.iter()).any(|one| one.id == project && shared(one));
+    let waits = match (never, ends.pop().map(|way| way.end)) {
+        (Some(file), _) => Some(Why::NeverLoaded { file }),
+        (None, Some(End::Undeclared(parent))) if ends.is_empty() && !shared => {
+            Some(Why::Undeclared { parent })
+        }
+        (None, _) => levels.is_empty().then_some(Why::Disagree),
+    };
+    Ways { levels, waits }
+}
+
+/// The project file of a checkout, wherever the snapshot has it from and also where none stands there.
+fn project_file(checkout: &Origin) -> String {
+    match checkout {
+        Origin::Root(root) => root.folder().join("project.toml").display().to_string(),
+        Origin::Shipped => "project.toml".to_owned(),
     }
 }
 
@@ -149,12 +167,18 @@ fn places(snapshot: &Snapshot) -> Vec<Place> {
     places
 }
 
+/// A way up from a project: its places, nearest first, and where it ends.
+struct Way<'a> {
+    chain: Vec<&'a Place>,
+    end: End,
+}
+
 /// Where a way up ends.
-enum End<'a> {
-    /// At the top, past these places, nearest first.
-    Top(Vec<&'a Place>),
-    /// Below a parent that no file declares.
-    Undeclared,
+enum End {
+    /// At the top.
+    Top,
+    /// Below this parent, which no file declares.
+    Undeclared(ProjectPath),
     /// Below a place of a project that stands on the way already: no files that agree give one project
     /// two places.
     Twice,
@@ -162,45 +186,57 @@ enum End<'a> {
 
 /// Adds the end of each way that leads on up from the last place of `chain`. It stops past the most ways
 /// that are asked.
-fn up<'a>(places: &'a [Place], chain: Vec<&'a Place>, ends: &mut Vec<End<'a>>) {
+fn up<'a>(places: &'a [Place], chain: Vec<&'a Place>, ends: &mut Vec<Way<'a>>) {
     if ends.len() > ways::MOST {
         return;
     }
     let Some(parent) = chain.last().and_then(|last| last.path.parent()) else {
-        ends.push(End::Top(chain));
+        ends.push(Way {
+            chain,
+            end: End::Top,
+        });
         return;
     };
     let mut above = places.iter().filter(|one| one.path == parent).peekable();
     if above.peek().is_none() {
-        ends.push(End::Undeclared);
+        ends.push(Way {
+            chain,
+            end: End::Undeclared(parent),
+        });
+        return;
     }
     for place in above {
+        let mut chain = chain.clone();
         if chain.iter().any(|one| one.id == place.id) {
-            ends.push(End::Twice);
+            ends.push(Way {
+                chain,
+                end: End::Twice,
+            });
         } else {
-            let mut chain = chain.clone();
             chain.push(place);
             up(places, chain, ends);
         }
     }
 }
 
-/// The levels of one way: of the request's own project the file of the checkout `own` alone, where that
-/// is one of the checkouts of the way. `None` where a router file of the way never loaded.
+/// Whether the router file of a root counts for the project at a step of a way: one beside a project file
+/// that gives the project that place, and of the request's own project the one of the checkout `own`
+/// alone, where that is one of the checkouts of the way.
+fn counts(chain: &[&Place], at: usize, own: Option<&Origin>, origin: &Origin) -> bool {
+    let own = own.filter(|own| at == 0 && chain[at].origins.contains(own));
+    own.map_or_else(|| chain[at].origins.contains(origin), |own| own == origin)
+}
+
+fn home(origin: &Origin) -> bool {
+    matches!(origin, Origin::Root(Root::Home(_)))
+}
+
+/// The levels of one way, by the router files that loaded.
 fn levels_of(snapshot: &Snapshot, chain: &[&Place], own: Option<&Origin>) -> Option<Levels> {
-    let of = |at: usize, origin: &Origin| {
-        let own = own.filter(|own| at == 0 && chain[at].origins.contains(own));
-        own.map_or_else(|| chain[at].origins.contains(origin), |own| own == origin)
-    };
-    let home = |origin: &Origin| matches!(origin, Origin::Root(Root::Home(_)));
-    let in_reach = |origin: &Origin| home(origin) || (0..chain.len()).any(|at| of(at, origin));
-    if !every_file_loaded(snapshot, in_reach) {
-        return None;
-    }
     let routers = snapshot.all::<RouterKind>();
     let mut levels = Levels::default();
     for (at, place) in chain.iter().enumerate() {
-        let files = files_of(&routers, |origin| of(at, origin));
+        let files = files_of(&routers, |origin| counts(chain, at, own, origin));
         levels.projects.push(level(Some(place.id), &files)?);
     }
     levels.installation = level(None, &files_of(&routers, home))?;
@@ -209,10 +245,13 @@ fn levels_of(snapshot: &Snapshot, chain: &[&Place], own: Option<&Origin>) -> Opt
     Some(levels)
 }
 
-/// Whether every router file that the snapshot holds of the roots that `wanted` takes, and of the
-/// files that Hive ships, loaded, now or once. A file that never loaded stands in the snapshot with its
-/// problems alone, and no definition.
-fn every_file_loaded(snapshot: &Snapshot, wanted: impl Fn(&Origin) -> bool) -> bool {
+/// The first router file in reach on a way, of the home or of the files that Hive ships that never
+/// loaded, as a problem names it. Such a file stands in the snapshot with its problems alone, and no
+/// definition. One that nobody read, as a link out of its checkout or round a loop, is known by the error
+/// that the registry says of it alone.
+fn never_loaded(snapshot: &Snapshot, chain: &[&Place], own: Option<&Origin>) -> Option<String> {
+    let in_reach =
+        |origin: &Origin| home(origin) || (0..chain.len()).any(|at| counts(chain, at, own, origin));
     let paths = |origin: &Origin| -> Vec<FilePath> {
         match origin {
             Origin::Root(root) => RouterKind
@@ -233,12 +272,23 @@ fn every_file_loaded(snapshot: &Snapshot, wanted: impl Fn(&Origin) -> bool) -> b
         .roots()
         .iter()
         .map(|root| Origin::Root(root.clone()))
-        .filter(|origin| wanted(origin))
+        .filter(in_reach)
         .chain(core::iter::once(Origin::Shipped))
-        .all(|origin| {
-            paths(&origin).iter().all(|path| {
-                snapshot.shown(&origin, path).is_none()
-                    || snapshot.find::<RouterKind>(&origin, path).is_some()
+        .find_map(|origin| {
+            paths(&origin).iter().find_map(|path| {
+                if snapshot.find::<RouterKind>(&origin, path).is_some() {
+                    return None;
+                }
+                let refused = |root: &Root| {
+                    let file = path.under(&root.folder()).display().to_string();
+                    let of = |one: &Problem| one.severity == Severity::Error && one.file == file;
+                    snapshot.problems().iter().any(of).then_some(file)
+                };
+                let shown = snapshot.shown(&origin, path).map(str::to_owned);
+                shown.or_else(|| match &origin {
+                    Origin::Root(root) => refused(root),
+                    Origin::Shipped => None,
+                })
             })
         })
 }

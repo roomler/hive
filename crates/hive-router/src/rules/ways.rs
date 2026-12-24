@@ -12,14 +12,22 @@
 //!   harnesses, or another way has another dial of that tier, or none, on a harness that the request may
 //!   run on. A dial says which model a tier is, so a file could give the lowest tier the dearest model.
 //! - A dial that the ways do not all give is left out, so that no budget lowers the work to one.
-//! - A way that has no tier or no dial for the request does not answer, and is passed over. Where none
-//!   answers the launch waits, and so does a retry that one of the ways has no further rung for.
+//! - A way that has no tier or no dial for the request does not answer, and is passed over, as is one below
+//!   a parent that no file declares. Where none answers the launch waits, and so does a retry that one of
+//!   the ways has no further rung for.
 //!
-//! To wait is an answer of its own, [`Answer::Waits`], beside that there are no routes
-//! ([`Answer::NoRoutes`]), so that no caller takes the one for the other: work without routes starts as it
-//! was asked for.
+//! **A router file that never loaded** is a stricter matter. It may hold a pin, and a session can write
+//! one into its own checkout. So the launch waits while such a file is in reach on any of the ways: the
+//! pins above it are not taken in its place, and no other way answers for its own.
+//!
+//! To wait is an answer of its own, [`Answer::Waits`], and it says why ([`Why`]), so that no caller takes
+//! it for work without routes, which starts as it was asked for.
+
+use core::fmt;
 
 use hive_core::placement::{DialSetting, Tier};
+use hive_registry::kinds::project::ProjectPath;
+use hive_registry::problem::printable;
 
 use super::matcher;
 use super::order::Levels;
@@ -32,11 +40,58 @@ pub const MOST: usize = 64;
 /// The levels of each way up from a project, those of two ways that say the same once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ways {
-    /// The levels: one where the files agree, and none where no way has all its files.
+    /// The levels: one where the files agree.
     pub levels: Vec<Levels>,
-    /// Whether the files disagree: they give the project more than one way, or another project the place
-    /// of this one.
-    pub disagree: bool,
+    /// Why a launch waits whatever the levels give it, or `None` where they may place it. There are
+    /// levels then.
+    pub waits: Option<Why>,
+}
+
+/// Why a launch waits. Its words write each hidden character of a path as its escape, as a problem does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// A router file in reach never loaded, so nobody knows whether a pin stands in it.
+    NeverLoaded {
+        /// The file, as the problems of the registry name it.
+        file: String,
+    },
+    /// The session's own checkout leaves its project unknown, and so the pins above it
+    /// ([`super::files`]): it has no project file that loaded, or that file declares another project and no
+    /// other file declares this one.
+    Unknown {
+        /// The project file of the checkout, also where none stands there.
+        file: String,
+    },
+    /// No loaded file declares a parent of the project, so nobody knows which pins stand above it.
+    Undeclared {
+        /// The path of that parent.
+        parent: ProjectPath,
+    },
+    /// The project files disagree about the project, and no way of theirs can be taken.
+    Disagree,
+}
+
+impl fmt::Display for Why {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NeverLoaded { file } => {
+                write!(f, "the router file {} never loaded", printable(file))
+            }
+            Self::Unknown { file } => write!(
+                f,
+                "Hive reads no declaration of the project of this work in {}",
+                printable(file)
+            ),
+            Self::Undeclared { parent } => {
+                let names: Vec<_> = parent.names().iter().map(ToString::to_string).collect();
+                let parent = printable(&names.join("/"));
+                write!(f, "no project file declares the parent {parent}")
+            }
+            Self::Disagree => {
+                f.write_str("the project files disagree about where the project stands")
+            }
+        }
+    }
 }
 
 /// What the ways of a project give a request.
@@ -49,32 +104,32 @@ pub enum Answer<'a> {
         /// Its policy.
         policy: Policy,
     },
-    /// The files do not disagree about the project, and there is no policy ([`super::files::ways`]).
-    NoRoutes,
-    /// The files disagree about it, and the launch waits until they agree.
-    Waits,
+    /// The launch waits until the files change.
+    Waits(Why),
 }
 
 impl Ways {
-    /// The levels where every way gives the same, and `None` where there are none or the ways differ.
+    /// The levels where every way gives the same, and `None` where the ways differ or a launch waits.
     pub fn agreed(self) -> Option<Levels> {
         let mut ways = self.levels.into_iter();
-        ways.next().filter(|_| ways.next().is_none())
+        (ways.next()).filter(|_| ways.next().is_none() && self.waits.is_none())
     }
 
     /// The way by which a request is placed (the module doc), each dial costed by `cost`. Where there is
     /// one alone, it holds, whatever the router makes of the request.
     pub fn of(&self, request: &Request, cost: &dyn Fn(&DialSetting) -> u64) -> Answer<'_> {
+        if let Some(why) = &self.waits {
+            return Answer::Waits(why.clone());
+        }
         let mut policies: Vec<Policy> = (self.levels.iter())
             .map(|levels| levels.policy(cost))
             .collect();
         let held = match policies.len() {
-            0 if !self.disagree => return Answer::NoRoutes,
             1 => Some(0),
             _ => lowest(&policies, request),
         };
         let Some(at) = held else {
-            return Answer::Waits;
+            return Answer::Waits(Why::Disagree);
         };
         let known = |dial: &Dial| known(&policies, dial);
         let dials = policies[at].dials.iter().filter(|dial| known(dial));

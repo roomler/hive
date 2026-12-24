@@ -1,6 +1,6 @@
-//! The daemon decides no session of a project whose files disagree and whose ways differ
-//! (`hive_router::rules::files`, Files that disagree): as the files stand on the disk, after a scan
-//! that finds them changed, and after a restart, by the registry that the daemon keeps
+//! The daemon decides no session of a project whose files disagree and whose ways give the tier of the
+//! session two models (`hive_router::rules::files`, Files that disagree): as the files stand on the disk,
+//! after a scan that finds them changed, and after a restart, by the registry that the daemon keeps
 //! (`hive::daemon::defined`) and the policies by which its writer of shadow mode decides a session.
 
 use std::path::Path;
@@ -17,7 +17,9 @@ use hive_core::placement::{Placement, PlacementFields, Tier};
 use hive_core::time::{Duration, Timestamp};
 use hive_registry::file::Disk as FilesOnDisk;
 use hive_registry::version::SCAN_EVERY_MS;
+use hive_router::contract::Policy;
 use hive_router::shadow::decide::Facts;
+use hive_router::shadow::writer::OfRoutes;
 use hive_store::ingest::Home;
 use hive_store::ingest::places::Disk;
 use hive_testkit::runner::home::Home as TestHome;
@@ -77,6 +79,14 @@ fn starts(checkouts: &dyn Checkouts, folder: &Path) {
     assert!(checkouts.below(&folder).is_some(), "a checkout");
 }
 
+/// The policy of what the routes give, or `None` where the session waits.
+fn policy_of(given: impl Into<OfRoutes>) -> Option<Policy> {
+    match given.into() {
+        OfRoutes::By(policy) => Some(policy),
+        _ => None,
+    }
+}
+
 /// The routes by which the writer decides a session of the shop now, and its default tier, or `None`
 /// where the session waits.
 fn routes(checkouts: &dyn Checkouts) -> Option<(Vec<String>, Tier)> {
@@ -97,7 +107,7 @@ fn routes(checkouts: &dyn Checkouts) -> Option<(Vec<String>, Tier)> {
         })
         .expect("an observed placement"),
     };
-    let policy = checkouts.policies().policy(&facts, None)?;
+    let policy = policy_of(checkouts.policies().policy(&facts, None))?;
     let names = policy.routes.iter().map(|route| route.name.to_string());
     Some((names.collect(), policy.default))
 }
@@ -112,6 +122,10 @@ fn the_daemon_decides_no_session_while_the_files_of_its_project_disagree() {
         write(&folder.join("project.toml"), &format!("id = \"{id}\"\n"));
         write(&folder.join("router.toml"), &router(name, "bulk"));
     }
+    // Below `play` the tier of the session is another model.
+    let dial = "\n[tiers.claude-code]\nfast = { model = \"m-play\" }\n";
+    let play = home.folder().join("projects").join("play");
+    write(&play.join("router.toml"), &(router("play", "bulk") + dial));
     declare(&shop, "clients");
     write(
         &shop.join(".hive").join("router.toml"),
@@ -218,4 +232,56 @@ fn a_checkout_whose_project_file_cannot_be_read_gives_no_policy() {
     let got = (given(false).is_none(), given(true).is_none());
     mode(0o700).expect("the folder of the checkout");
     assert_eq!(got, (refused, refused), "{RULE}");
+}
+
+/// A router file in reach that is a link out of its checkout, or a link to itself, is never read: the
+/// launch waits and the reason names it, in the checkout of the session and in one of a project above.
+#[cfg(unix)]
+#[test]
+fn a_router_file_that_is_a_link_out_or_a_loop_makes_the_launch_wait() {
+    use std::os::unix::fs::symlink;
+
+    use hive_registry::file::Root;
+    use hive_registry::kinds::every;
+    use hive_registry::registry::{Origin, load};
+    use hive_router::rules::files::ways;
+    use hive_router::rules::ways::Why;
+
+    let home = TestHome::new("routes-link").expect("a home of the test");
+    let (own, above) = (home.folder().join("own"), home.folder().join("above"));
+    declare(&own, "clients");
+    let clients = format!("id = \"{CLIENTS}\"\nname = \"clients\"\n");
+    write(&above.join(".hive").join("project.toml"), &clients);
+    let outside = home.folder().join("outside.toml");
+    write(&outside, &router("clients", "bulk"));
+    let shop = SHOP.parse().expect("an id");
+    let root = |checkout: &Path| Root::Repository(checkout.to_owned());
+    let waits = || {
+        let roots = [
+            Root::Home(home.folder().to_owned()),
+            root(&own),
+            root(&above),
+        ];
+        let snapshot = load(&every(), &roots, &FilesOnDisk);
+        ways(&snapshot, shop, Some(&Origin::Root(root(&own)))).waits
+    };
+    assert_eq!(waits(), None, "no router file at all");
+    for checkout in [&own, &above] {
+        let file = checkout.join(".hive").join("router.toml");
+        for to in [&outside, &file] {
+            symlink(to, &file).expect("a link");
+            let why = Why::NeverLoaded {
+                file: file.display().to_string(),
+            };
+            assert_eq!(waits(), Some(why), "{} to {}", file.display(), to.display());
+            std::fs::remove_file(&file).expect("the link goes");
+        }
+    }
+    // The person's own file in the home, whose links may lead out.
+    let file = home.folder().join("router.toml");
+    symlink(&file, &file).expect("a link");
+    let why = Why::NeverLoaded {
+        file: file.display().to_string(),
+    };
+    assert_eq!(waits(), Some(why), "the home's file leads to itself");
 }
