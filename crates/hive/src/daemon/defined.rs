@@ -71,6 +71,16 @@
 //! the writer of the store that runs the job of that hook, since the run is filed by what the
 //! checkout declares.
 //!
+//! # Each folder is asked for once
+//!
+//! The declarations and the policies of a snapshot name each folder as the file system spells it. A session
+//! that starts in a new checkout makes a new snapshot, in the job of its hook, and every other hook waits for
+//! that job. On Windows one folder takes about a millisecond, so asking for each of a hundred checkouts again
+//! would hold every session up by a tenth of a second. So the daemon keeps what it was told of each folder
+//! ([`Once`]), and the job asks for the folders of the new checkout alone. The next scan after it asks for all of
+//! them again, on its own thread, as does every scan that finds a change. A folder that was moved, or a link that
+//! leads elsewhere, is known from then on, also where a session starts in a checkout that the daemon knows.
+//!
 //! # A folder that a file names
 //!
 //! A project file names the folders of its workspaces, and the accounts file those of its profiles.
@@ -118,7 +128,7 @@ use hive_core::cost::PriceTable;
 use hive_core::event::run::{self, Definition, DefinitionOrigin};
 use hive_core::id::{NodeId, ProjectId};
 use hive_core::place::Folder;
-use hive_core::place::{Spelling, System};
+use hive_core::place::{Spelling, System, links};
 use hive_core::placement::DialSetting;
 use hive_registry::file::{Files, Root, Standing, repository_of};
 use hive_registry::kinds::{self, accounts, inbox, prices, project, role, router};
@@ -131,7 +141,7 @@ use hive_router::shadow::writer::OfRoutes;
 use hive_router::tiers::{UNPRICED, cost_of};
 use hive_store::ingest::Home;
 use hive_store::ingest::attribute::Declarations;
-use hive_store::ingest::places::Resolve;
+use hive_store::ingest::places::{Resolution, Resolve};
 
 use super::hub::{Checkouts, first_world, unfiled};
 use super::inbox::{InForce, answers};
@@ -508,6 +518,82 @@ impl Definitions {
     }
 }
 
+/// The file system of the node as the declarations and the policies of a snapshot ask it, each folder once,
+/// until all of them are asked for again (the module doc, Each folder is asked for once).
+struct Once {
+    places: Arc<dyn Resolve>,
+    said: Mutex<Said>,
+}
+
+/// What the file system said of the folders that were asked for.
+#[derive(Default)]
+struct Said {
+    /// How often all of them were asked for again.
+    round: u64,
+    folders: BTreeMap<Folder, Resolution>,
+    /// Those that a file names, each with the folder beside which it was asked for.
+    named: BTreeMap<(Folder, Folder), Resolution>,
+}
+
+impl Once {
+    fn new(places: Arc<dyn Resolve>) -> Self {
+        Self {
+            places,
+            said: Mutex::default(),
+        }
+    }
+
+    /// What was said. No lock is held while the file system is asked, which may take long.
+    fn said(&self) -> std::sync::MutexGuard<'_, Said> {
+        self.said.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What `makes` makes with every folder asked for again. Whoever asks meanwhile is told what was said
+    /// before, and from then on what was said now.
+    fn again<T>(&self, makes: impl FnOnce(&dyn Resolve) -> T) -> T {
+        let anew = Self::new(Arc::clone(&self.places));
+        let made = makes(&anew);
+        let now = std::mem::take(&mut *anew.said());
+        let mut said = self.said();
+        let round = said.round + 1;
+        *said = Said { round, ..now };
+        made
+    }
+}
+
+impl Resolve for Once {
+    fn system(&self) -> System {
+        self.places.system()
+    }
+
+    fn resolve(&self, folder: &Folder) -> Resolution {
+        let known = self.said().folders.get(folder).cloned();
+        known.unwrap_or_else(|| {
+            let found = self.places.resolve(folder);
+            self.said().folders.insert(folder.clone(), found.clone());
+            found
+        })
+    }
+
+    fn resolve_where(&self, folder: &Folder, may: &dyn Fn(&Folder) -> bool) -> Resolution {
+        self.places.resolve_where(folder, may)
+    }
+
+    fn stands(&self, path: &str) -> links::Stands {
+        self.places.stands(path)
+    }
+
+    fn resolve_named(&self, folder: &Folder, beside: &Folder) -> Resolution {
+        let by = (folder.clone(), beside.clone());
+        let known = self.said().named.get(&by).cloned();
+        known.unwrap_or_else(|| {
+            let found = self.places.resolve_named(folder, beside);
+            self.said().named.insert(by, found.clone());
+            found
+        })
+    }
+}
+
 /// The registry of the home as the daemon keeps it: loaded at the start, scanned on the clock of
 /// the daemon, and given the checkouts that sessions start in (the module doc).
 pub struct Watching {
@@ -516,6 +602,8 @@ pub struct Watching {
     clock: Arc<dyn Clock>,
     files: Arc<dyn Files>,
     places: Arc<dyn Resolve>,
+    /// The same file system, as the declarations and the policies ask it.
+    once: Arc<Once>,
     home: PathBuf,
     /// The person's folder, below which the accounts file names a folder by `~`.
     person: Option<PathBuf>,
@@ -547,6 +635,7 @@ impl Watching {
             ids,
             clock,
             files,
+            once: Arc::new(Once::new(Arc::clone(&places))),
             places,
             home: home.to_owned(),
             person,
@@ -569,13 +658,14 @@ impl Watching {
 
     /// What the files define now.
     pub fn defined(&self) -> Defined {
-        Defined::of(
-            &self.current(),
-            self.ids,
-            &self.home,
-            self.places.as_ref(),
-            self.person.as_deref(),
-        )
+        self.defined_by(&self.current())
+    }
+
+    /// What `snapshot` defines, with every folder asked for again.
+    fn defined_by(&self, snapshot: &Arc<Snapshot>) -> Defined {
+        let person = self.person.as_deref();
+        self.once
+            .again(|places| Defined::of(snapshot, self.ids, &self.home, places, person))
     }
 
     /// What the daemon says of the files as they stand, at the start: their problems, the profiles
@@ -610,7 +700,7 @@ impl Watching {
             node: self.ids.node,
             unfiled: self.ids.unfiled,
             files: Arc::clone(&self.files),
-            places: Arc::clone(&self.places),
+            places: Arc::clone(&self.once),
             home: self.home.clone(),
             person,
             declared: Mutex::new(None),
@@ -664,16 +754,7 @@ impl Watching {
             }
             self.held = held;
         }
-        Some((
-            Defined::of(
-                &snapshot,
-                self.ids,
-                &self.home,
-                self.places.as_ref(),
-                self.person.as_deref(),
-            ),
-            line,
-        ))
+        Some((self.defined_by(&snapshot), line))
     }
 }
 
@@ -685,21 +766,50 @@ struct Below {
     node: NodeId,
     unfiled: ProjectId,
     files: Arc<dyn Files>,
-    places: Arc<dyn Resolve>,
+    places: Arc<Once>,
     home: PathBuf,
     person: Option<PathBuf>,
     /// The declarations of the last snapshot that a question gave, by that snapshot.
-    declared: Mutex<Option<Of>>,
+    declared: Mutex<Option<Of<dyn Declarations>>>,
     /// The policies of the last snapshot that the writer of shadow mode asked for, by that
     /// snapshot.
-    policied: Mutex<Option<PoliciesOf>>,
+    policied: Mutex<Option<Of<dyn Policies>>>,
 }
 
-/// The declarations of a snapshot, made once for it.
-type Of = (Arc<Snapshot>, Arc<dyn Declarations>);
+/// What was made of a snapshot, once for it and for the round in which its folders were asked for.
+struct Of<T: ?Sized> {
+    snapshot: Arc<Snapshot>,
+    round: u64,
+    made: Arc<T>,
+}
 
-/// The policies of a snapshot, made once for it.
-type PoliciesOf = (Arc<Snapshot>, Arc<dyn Policies>);
+impl<T: ?Sized> Of<T> {
+    /// What `kept` holds of `snapshot`, made anew by `makes` where it is of another one, or of another round
+    /// of `once`.
+    fn made(
+        kept: &Mutex<Option<Self>>,
+        snapshot: Arc<Snapshot>,
+        once: &Once,
+        makes: impl FnOnce(&Arc<Snapshot>) -> Arc<T>,
+    ) -> Arc<T> {
+        // Read first: what is made while a scan asks again is made anew at the next question.
+        let round = once.said().round;
+        let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(of) = kept.as_ref()
+            && Arc::ptr_eq(&of.snapshot, &snapshot)
+            && of.round == round
+        {
+            return Arc::clone(&of.made);
+        }
+        let made = makes(&snapshot);
+        *kept = Some(Self {
+            snapshot,
+            round,
+            made: Arc::clone(&made),
+        });
+        made
+    }
+}
 
 impl Checkouts for Below {
     fn below(&self, folder: &Folder) -> Option<Arc<dyn Declarations>> {
@@ -715,17 +825,13 @@ impl Checkouts for Below {
         if added.new {
             self.added.fetch_add(1, Ordering::SeqCst);
         }
-        let snapshot = added.snapshot;
-        let mut declared = self.declared.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((of, declarations)) = declared.as_ref()
-            && Arc::ptr_eq(of, &snapshot)
-        {
-            return Some(Arc::clone(declarations));
-        }
-        let declarations: Arc<dyn Declarations> =
-            Arc::new(Declared::of(&snapshot, self.node, self.places.as_ref()));
-        *declared = Some((snapshot, Arc::clone(&declarations)));
-        Some(declarations)
+        let places = self.places.as_ref();
+        Some(Of::made(
+            &self.declared,
+            added.snapshot,
+            places,
+            |snapshot| Arc::new(Declared::of(snapshot, self.node, places)),
+        ))
     }
 
     fn policies(&self) -> Arc<dyn Policies> {
@@ -734,16 +840,10 @@ impl Checkouts for Below {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .current();
-        let mut policied = self.policied.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((of, policies)) = policied.as_ref()
-            && Arc::ptr_eq(of, &snapshot)
-        {
-            return Arc::clone(policies);
-        }
-        let policies: Arc<dyn Policies> =
-            Arc::new(Policied::of(&snapshot, self.unfiled, self.places.as_ref()));
-        *policied = Some((snapshot, Arc::clone(&policies)));
-        policies
+        let places = self.places.as_ref();
+        Of::made(&self.policied, snapshot, places, |snapshot| {
+            Arc::new(Policied::of(snapshot, self.unfiled, places))
+        })
     }
 }
 
@@ -1269,6 +1369,166 @@ mod tests {
             watching.scan().is_none(),
             "a checkout is given the hub once"
         );
+    }
+
+    /// A file system on which every folder stands as itself, but for the one that a link leads to another. It keeps
+    /// the folders that it was asked for.
+    #[derive(Default)]
+    struct Leads {
+        link: Mutex<Option<(Folder, Folder)>>,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl Leads {
+        /// The folders that it was asked for since this was called last.
+        fn asked(&self) -> Vec<String> {
+            std::mem::take(&mut *self.asked.lock().expect("no test panicked"))
+        }
+    }
+
+    impl Resolve for Leads {
+        fn system(&self) -> System {
+            System::here()
+        }
+
+        fn resolve(&self, folder: &Folder) -> Resolution {
+            let mut asked = self.asked.lock().expect("no test panicked");
+            asked.push(folder.as_str().to_owned());
+            let link = self.link.lock().expect("no test panicked");
+            let led = link.as_ref().filter(|(from, _)| from == folder);
+            Resolution {
+                resolved: Some(led.map_or(folder, |(_, to)| to).clone()),
+                ..Resolution::default()
+            }
+        }
+
+        fn stands(&self, path: &str) -> links::Stands {
+            let mut asked = self.asked.lock().expect("no test panicked");
+            asked.push(path.to_owned());
+            links::Stands::Folder
+        }
+    }
+
+    /// The folders of a test of many checkouts: that of the home, and those of the checkout `n` and of the
+    /// workspace beside it that its file names.
+    fn of_checkout(n: usize) -> (PathBuf, Folder, Folder) {
+        let root = if cfg!(windows) { r"C:\" } else { "/" };
+        let folder = |name: &str| {
+            let path: PathBuf = [root, "work", &format!("{name}-{n}")].iter().collect();
+            Folder::new(path.display().to_string()).expect("a folder")
+        };
+        let home = [root, "hive"].iter().collect();
+        (home, folder("clone"), folder("beside"))
+    }
+
+    /// The registry of a home without a file, over `count` checkouts in memory, and the project of each.
+    fn over_checkouts(count: usize, places: &Arc<Leads>) -> (Watching, Vec<ProjectId>) {
+        let memory = hive_registry::file::Memory::new();
+        let projects = (0..count).map(|n| {
+            let (_, checkout, beside) = of_checkout(n);
+            let id = format!("019af463-8f9b-7001-8203-{n:012x}");
+            let file: PathBuf = [checkout.as_str(), ".hive", "project.toml"]
+                .iter()
+                .collect();
+            let text = format!(
+                "id = \"{id}\"\nname = \"clone-{n}\"\n\n[[workspace]]\npath = {}\n",
+                toml_text(Path::new(beside.as_str()))
+            );
+            memory.write(&file, text.as_bytes());
+            id.parse().expect("an id")
+        });
+        let projects = projects.collect();
+        let watching = Watching::load(
+            &of_checkout(0).0,
+            ids(),
+            Arc::new(SimulatedClock::new(start())),
+            Arc::new(memory),
+            Arc::clone(places) as Arc<dyn Resolve>,
+            None,
+        );
+        (watching, projects)
+    }
+
+    /// A session that starts in a new checkout holds up every other hook, so it has the daemon ask for the
+    /// folders of that checkout alone, however many it knows. The scan after it asks for each one again.
+    #[test]
+    fn a_start_in_a_new_checkout_asks_for_its_folders_alone_however_many_are_known() {
+        let places = Arc::new(Leads::default());
+        let (mut watching, _) = over_checkouts(301, &places);
+        let checkouts = watching.checkouts(None);
+        let starts = |n: usize| {
+            let below = checkouts.below(&of_checkout(n).1);
+            assert!(below.is_some(), "a checkout holds the folder {n}");
+            checkouts.policies();
+        };
+        let (mut known, mut counts) = (0, Vec::new());
+        for roots in [3, 40, 300] {
+            (known..roots).for_each(&starts);
+            places.asked();
+            assert!(watching.scan().is_some(), "{roots}: checkouts were added");
+            let asked = places.asked();
+            for n in 0..roots {
+                let (_, checkout, beside) = of_checkout(n);
+                for folder in [checkout, beside] {
+                    let times = asked.iter().filter(|one| *one == folder.as_str());
+                    assert!(times.count() >= 1, "{roots}: the scan asks for {n} again");
+                }
+            }
+            starts(roots);
+            let asked = places.asked();
+            for n in 0..roots {
+                let (_, checkout, beside) = of_checkout(n);
+                let is_asked = |of: &Folder| asked.iter().any(|one| one == of.as_str());
+                assert!(!is_asked(&checkout) && !is_asked(&beside), "{roots}: {n}");
+            }
+            let own = of_checkout(roots).1;
+            assert_eq!(
+                asked.iter().filter(|one| *one == own.as_str()).count(),
+                1,
+                "{roots}: {asked:?}"
+            );
+            counts.push(asked.len());
+            starts(roots);
+            assert_eq!(
+                places.asked(),
+                Vec::<String>::new(),
+                "{roots}: all is known"
+            );
+            known = roots + 1;
+        }
+        assert_eq!(
+            counts, [counts[0]; 3],
+            "the asks do not grow with the roots"
+        );
+    }
+
+    /// A link that leads elsewhere is known from the next scan on that gives the hub anything, also for a session
+    /// that starts in a checkout that the daemon knew before.
+    #[test]
+    fn a_folder_that_leads_elsewhere_is_known_from_the_next_scan_on() {
+        let places = Arc::new(Leads::default());
+        let (mut watching, projects) = over_checkouts(2, &places);
+        let checkouts = watching.checkouts(None);
+        let folder = |n: usize| of_checkout(n).1;
+        let moved = of_checkout(7).1;
+        let files = |of: &Folder| {
+            let declared = checkouts.below(&folder(1)).expect("a checkout");
+            declared.declared(ids().node, &Spelling::of(System::here(), of))
+        };
+        checkouts.below(&folder(0));
+        *places.link.lock().expect("no test panicked") = Some((folder(0), moved.clone()));
+        assert_eq!(
+            files(&folder(0)),
+            Some(projects[0]),
+            "as it was said before"
+        );
+        assert_eq!(files(&moved), None);
+        let (defined, _) = watching.scan().expect("checkouts were added");
+        let spelling = Spelling::of(System::here(), &moved);
+        let by_the_scan = defined.declarations.declared(ids().node, &spelling);
+        assert_eq!(by_the_scan, Some(projects[0]));
+        assert_eq!(files(&moved), Some(projects[0]), "no snapshot is new");
+        assert_eq!(files(&folder(0)), None);
     }
 
     #[test]
