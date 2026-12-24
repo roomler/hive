@@ -847,6 +847,11 @@ fn start_from(
                 Arc::new(FilesOnDisk),
                 Arc::new(Disk),
                 std::env::home_dir(),
+            )
+            .keeping(
+                &diagnostics,
+                || Box::new(opened.store.reader()),
+                std::env::home_dir(),
             );
             if let Some(line) = watching.said() {
                 diagnostics.say(line);

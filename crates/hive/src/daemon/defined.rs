@@ -71,6 +71,9 @@
 //! the writer of the store that runs the job of that hook, since the run is filed by what the
 //! checkout declares.
 //!
+//! The home keeps which checkouts are roots, and a start gives them to the registry again, so that a
+//! restart changes nothing of what the files say ([`kept`]).
+//!
 //! # Each folder is asked for once
 //!
 //! The declarations and the policies of a snapshot name each folder as the file system spells it. A session
@@ -117,8 +120,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use hive_api::server::read::World;
 use hive_core::clock::Clock;
@@ -130,10 +133,10 @@ use hive_core::place::{Spelling, System, links};
 use hive_core::placement::DialSetting;
 use hive_registry::file::{Files, Root, Standing, repository_of};
 use hive_registry::kinds::{self, accounts, prices, project, role, router};
-use hive_registry::registry::{Origin, Registry, Snapshot};
+use hive_registry::registry::{Changed, Origin, Registry, Snapshot};
 use hive_registry::version::SCAN_EVERY_MS;
 use hive_router::rules::files;
-use hive_router::rules::ways::Ways;
+use hive_router::rules::ways::{Ways, Why};
 use hive_router::shadow::decide::{Facts, request};
 use hive_router::shadow::writer::OfRoutes;
 use hive_router::tiers::{UNPRICED, cost_of};
@@ -147,6 +150,10 @@ use super::inbox::place;
 use super::router::Policies;
 use crate::rules::file::{self as rules_file, Unread};
 use crate::rules::making::Definitions as RuleDefinitions;
+
+mod kept;
+
+pub use kept::CHECKOUTS_FILE;
 
 /// What the files of the person define for the hub at one time (the module doc).
 #[derive(Clone)]
@@ -234,8 +241,13 @@ impl Defined {
 /// A run stays in the project of its start. So a session that started in a folder without a project file
 /// stays under the home's project for unfiled work, also once the person wrote that file and the folder
 /// is a checkout of another project. That checkout is none of the session's then, and the session is
-/// placed as before. Where its file did not load, the checkout stays the session's own: a session may
-/// have broken it, and then the session waits.
+/// placed as before. Where its file does not load, the checkout stays the session's own: a session may
+/// have broken it, and then the session waits. So does one that started once the folder was a checkout
+/// ([`kept`], Since when), also when its file loads again: it is filed there since the file did not load
+/// at that moment.
+///
+/// While the file that keeps the checkouts cannot be read, work whose project no file declares waits as well:
+/// that file may name a checkout whose project file is lost.
 pub struct Policied {
     snapshot: Arc<Snapshot>,
     unfiled: ProjectId,
@@ -243,6 +255,12 @@ pub struct Policied {
     checkouts: BTreeMap<String, Origin>,
     prices: Option<prices::PriceList>,
     ways: Mutex<BTreeMap<OfProject, Arc<Ways>>>,
+    /// Since when each checkout is one ([`kept`]).
+    since: kept::Since,
+    /// The projects that a loaded file declares.
+    declared: BTreeSet<ProjectId>,
+    /// Whether the file that keeps the checkouts cannot be read, and that file.
+    unread: (Arc<AtomicBool>, String),
 }
 
 /// A project, with the key of the spelling of its own checkout where the session names one.
@@ -273,7 +291,22 @@ impl Policied {
             checkouts,
             prices: prices::of(snapshot),
             ways: Mutex::new(BTreeMap::new()),
+            since: kept::Since::default(),
+            declared: (snapshot.all::<project::ProjectKind>().iter())
+                .map(|file| file.definition.id)
+                .collect(),
+            unread: (Arc::default(), String::new()),
         }
+    }
+
+    /// The same policies, by which a session waits that started in a checkout of `since` and was filed as
+    /// unfiled work, and any whose project no file declares while `unread` says that the file of the
+    /// checkouts in `home` cannot be read.
+    fn over_the_kept(mut self, since: &kept::Since, unread: &Arc<AtomicBool>, home: &Path) -> Self {
+        self.since = Arc::clone(since);
+        let file = home.join(CHECKOUTS_FILE).display().to_string();
+        self.unread = (Arc::clone(unread), file);
+        self
     }
 }
 
@@ -282,10 +315,22 @@ impl Policies for Policied {
         let own = checkout.and_then(|folder| {
             let key = Spelling::of(self.system, folder).key().to_owned();
             let origin = self.checkouts.get(&key)?;
+            let was_one = match origin {
+                Origin::Root(Root::Repository(checkout)) => {
+                    kept::before(&self.since, checkout, facts.started_at)
+                }
+                _ => false,
+            };
             let filed_later = facts.project == self.unfiled
+                && !was_one
                 && project::project_of(&self.snapshot, origin).is_some();
             (!filed_later).then_some(key)
         });
+        let (unread, file) = &self.unread;
+        if own.is_none() && !self.declared.contains(&facts.project) && unread.load(Ordering::SeqCst)
+        {
+            return OfRoutes::Waits(Why::Unknown { file: file.clone() });
+        }
         let ways = self
             .ways
             .lock()
@@ -612,6 +657,14 @@ pub struct Watching {
     given: u64,
     /// What the files declare of the standing rules, as the hub was given it last.
     standing: Mutex<Arc<Declares>>,
+    /// The keeping of the checkouts over a restart ([`kept`]), where the daemon keeps them.
+    keeping: Option<kept::Keeping>,
+    /// The kept checkouts that the registry does not have yet.
+    remembered: kept::Remembered,
+    /// Since when each checkout is one.
+    since: kept::Since,
+    /// Whether the file that keeps the checkouts cannot be read.
+    unread: Arc<AtomicBool>,
 }
 
 impl Watching {
@@ -640,6 +693,10 @@ impl Watching {
             added: Arc::default(),
             given: 0,
             standing: Mutex::default(),
+            keeping: None,
+            remembered: kept::Remembered::default(),
+            since: kept::Since::default(),
+            unread: Arc::default(),
         }
     }
 
@@ -727,6 +784,10 @@ impl Watching {
             places: Arc::clone(&self.once),
             home: self.home.clone(),
             person,
+            remembered: Arc::clone(&self.remembered),
+            since: Arc::clone(&self.since),
+            unread: Arc::clone(&self.unread),
+            clock: Arc::clone(&self.clock),
             declared: Mutex::new(None),
             policied: Mutex::new(None),
         })
@@ -746,9 +807,29 @@ impl Watching {
     /// doc, The scan). What the files define where anything changed, or where a checkout was added
     /// since the scan before, with what the daemon says of it, and `None` where neither came. What
     /// the files define is that of the snapshot that stands once the checkouts are counted, so that
-    /// a checkout added just after the scan is in what the hub takes where it is counted.
+    /// a checkout added just after the scan is in what the hub takes where it is counted. The first
+    /// scan fills the kept checkouts where the home kept none, and each keeps those that stand ([`kept`]).
     pub fn scan(&mut self) -> Option<(Defined, String)> {
+        self.scan_and_ask().0
+    }
+
+    /// The scan, and what closes once each kept checkout that it asks for on threads of their own gave an
+    /// answer.
+    fn scan_and_ask(&mut self) -> (Option<(Defined, String)>, mpsc::Receiver<()>) {
+        let filled = self.fill();
         let changed = Registry::scan_shared(&self.registry, self.files.as_ref(), self.clock.now());
+        self.keep();
+        let looks = self.ask_for_the_kept();
+        (self.changed(changed, filled), looks)
+    }
+
+    /// What the hub is given after a scan that found `changed` and filled the registry, which `filled` says,
+    /// or `None` where nothing is new.
+    fn changed(
+        &mut self,
+        changed: Option<Changed>,
+        filled: Option<String>,
+    ) -> Option<(Defined, String)> {
         let added = self.added.load(Ordering::SeqCst);
         let checkouts = added.saturating_sub(self.given);
         self.given = added;
@@ -760,10 +841,18 @@ impl Watching {
                 )
             }
             None if checkouts > 0 => format!(
-                "hive daemon: sessions started in {checkouts} checkouts with definition files, which the registry reads from now on"
+                "hive daemon: {checkouts} checkouts with definition files came, which the registry reads from now on"
             ),
+            None if filled.is_some() => String::new(),
             None => return None,
         };
+        if let Some(filled) = filled {
+            line = if line.is_empty() {
+                filled
+            } else {
+                format!("{line}; {filled}")
+            };
+        }
         let snapshot = self.current();
         if let Some(problems) = problems_line(&snapshot) {
             line = format!("{line}; {problems}");
@@ -786,6 +875,13 @@ struct Below {
     places: Arc<Once>,
     home: PathBuf,
     person: Option<PathBuf>,
+    /// The kept checkouts that the registry does not have yet ([`kept`]).
+    remembered: kept::Remembered,
+    /// Since when each checkout is one, by the clock of the daemon.
+    since: kept::Since,
+    /// Whether the file that keeps the checkouts cannot be read.
+    unread: Arc<AtomicBool>,
+    clock: Arc<dyn Clock>,
     /// The declarations of the last snapshot that a question gave, by that snapshot.
     declared: Mutex<Option<Of<dyn Declarations>>>,
     /// The policies of the last snapshot that the writer of shadow mode asked for, by that
@@ -835,17 +931,27 @@ impl Checkouts for Below {
             .canonical(Path::new(folder.as_str()))
             .ok()
             .filter(|canonical| matches!(files.standing(canonical), Ok(Standing::Folder)))?;
-        let checkout = repository_of(files, &canonical, &self.home, self.person.as_deref())?;
-        let added = Registry::add_repository_shared(&self.registry, &checkout, files);
-        // The checkout is counted once the snapshot that stands holds it, so a scan that reads the
-        // count and then the snapshot finds it there (`Watching::scan`).
-        if added.new {
-            self.added.fetch_add(1, Ordering::SeqCst);
+        let add = |checkout: &Path| {
+            let added = Registry::add_repository_shared(&self.registry, checkout, files);
+            // The checkout is counted once the snapshot that stands holds it, so a scan that reads the
+            // count and then the snapshot finds it there (`Watching::scan`).
+            if added.new {
+                self.added.fetch_add(1, Ordering::SeqCst);
+            }
+            kept::came(&self.since, checkout, self.clock.now(), &added.snapshot);
+            kept::remembered_no_more(&self.remembered, checkout);
+            added.snapshot
+        };
+        // A kept checkout that lost its project file is a root as it was before the restart, and declares
+        // nothing.
+        if let Some(checkout) = kept::nearest(&self.remembered, &canonical) {
+            add(&checkout);
         }
+        let checkout = repository_of(files, &canonical, &self.home, self.person.as_deref())?;
         let places = self.places.as_ref();
         Some(Of::made(
             &self.declared,
-            added.snapshot,
+            add(&checkout),
             places,
             |snapshot| Arc::new(Declared::of(snapshot, self.node, places)),
         ))
@@ -859,7 +965,8 @@ impl Checkouts for Below {
             .current();
         let places = self.places.as_ref();
         Of::made(&self.policied, snapshot, places, |snapshot| {
-            Arc::new(Policied::of(snapshot, self.unfiled, places))
+            let policied = Policied::of(snapshot, self.unfiled, places);
+            Arc::new(policied.over_the_kept(&self.since, &self.unread, &self.home))
         })
     }
 }
