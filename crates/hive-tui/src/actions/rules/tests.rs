@@ -1293,6 +1293,21 @@ fn ascii(value: &Value) -> String {
     line
 }
 
+/// `item` without its list `falls`, where that is empty. The next revision of the API adds the list, for the
+/// folders that fall to another project with the confirmation. Neither page shows it yet, and both take an answer
+/// without it as they take one with none in it. So the snapshot holds no empty one, and stays what it is with that
+/// revision. The change that shows the list takes this out again.
+fn without_none_that_falls(mut item: Value) -> Value {
+    if item
+        .get("falls")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        item.as_object_mut().expect("an answer").remove("falls");
+    }
+    item
+}
+
 /// What the module says of each answer is what the snapshot holds: the page and the terminal say the
 /// same. `HIVE_SNAPSHOT=write` writes it again.
 #[test]
@@ -1314,7 +1329,7 @@ fn the_lines_are_those_that_the_web_ui_says() {
                 ascii(&json!(name)),
                 ascii(&json!(why)),
                 ascii(&json!(yes)),
-                ascii(&item),
+                ascii(&without_none_that_falls(item)),
                 lines.join(",\n")
             )
         })
