@@ -3391,10 +3391,11 @@ where
 
     /// What is to be read of the disk for `call`, a call of a worker in a session of `harness`, before the
     /// hub takes its hook and with no lock held (`placing/laid.rs`), and how long the hook waits for it, whose
-    /// request came at `since`. `None` where the list in force does not hold the rule of the router, which
-    /// alone asks for it, and for a session about whose calls no list is asked: one that the person started,
-    /// and one in a version that Hive was not tested with. A hook of the spool gives what its frame states of
-    /// that version as `framed`, and a hook that is posted gives `None` ([`ruled::known`]).
+    /// request came at `since`. `None` where the list in force holds neither the rule of the router nor one
+    /// that reads what a worker starts on, which alone ask for it, and for a session about whose calls no
+    /// list is asked: one that the person started, and one in a version that Hive was not tested with. A hook
+    /// of the spool gives what its frame states of that version as `framed`, and a hook that is posted gives
+    /// `None` ([`ruled::known`]).
     pub fn reads_ahead(
         &self,
         harness: &str,
@@ -3408,9 +3409,12 @@ where
         let known = SessionTree::by_hand(&of.harness, of.session_ids, here, &call.session);
         let projections = self.projections();
         let tree = one_of(&projections);
+        // What a worker starts on asks for no project, and so for no other place.
+        let holds = step::holds(&asker.in_force());
+        let learning = holds.then(|| placing.learning(self.through(), tree, here));
         let reading = laid::Reading::new(
             (Arc::clone(&placing.grounds), self.through()),
-            placing.learning(self.through(), tree, here),
+            learning.flatten(),
             spawned::place_of(tree, known.session, here),
             call,
         );
@@ -3436,15 +3440,17 @@ where
         self.asked_about(harness, call, framed).is_some()
     }
 
-    /// What the adapter of `harness` declares, where the list in force asks the router about `call`: Hive
-    /// launched its session, in a version that it was tested with.
+    /// What the adapter of `harness` declares, where files are read ahead for `call`: the list in force holds the
+    /// rule of the router, or one that reads what a worker starts on, and Hive launched the session of the call,
+    /// in a version that it was tested with.
     fn asked_about(
         &self,
         harness: &str,
         call: &laid::Call,
         framed: Option<&Option<HarnessVersion>>,
     ) -> Option<&Declaration> {
-        if !self.asks_the_router() {
+        let list = self.rules.as_ref()?.asker().in_force();
+        if !(step::holds(&list) || step::reads_the_start(&list)) {
             return None;
         }
         let mut adapters = self.adapters.iter().map(|adapter| adapter.declaration());
@@ -4996,7 +5002,7 @@ where
                 spawned.refused_by_its_shim(&events);
             }
             let asks = rules.filter(|_| known.is_none()).zip(due).zip(ask.clone());
-            let mut decided = asks.and_then(|(((rules, _), due), ask)| {
+            let mut decided = asks.and_then(|(((rules, _), due), mut ask)| {
                 let point = ask.point;
                 let now = hub_clock.now();
                 let of_router = step::is_asked(&ask, &rules.asker().in_force());
@@ -5023,7 +5029,7 @@ where
                         let laid = laid.as_deref();
                         let input = (stated.is_some(), tested.as_ref(), laid);
                         let views = (&viewed.tree, &viewed.told);
-                        spawned.open(&ask, &rules, input, &events, views);
+                        ask.starts_on = spawned.open(&ask, &rules, input, &events, views);
                     }
                     let within = due.asks_within(hub_clock.now(), asks_within);
                     let mut decided = rules.decide(ask, cache, within, hub_clock.as_ref());

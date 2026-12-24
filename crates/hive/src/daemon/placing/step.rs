@@ -48,7 +48,7 @@ use hive_core::name::RuleName;
 use hive_core::placement::{AccountRef, DialSetting};
 use hive_core::time::Timestamp;
 use hive_router::budget::{Budget, HELD_FOR, Place};
-use hive_rules::contract::{Action, Ask, Go, Matched, Subject, Verdict};
+use hive_rules::contract::{Action, Ask, Go, Matched, Point, Subject, Verdict};
 use hive_rules::list::Ordered;
 use hive_rules::list::asker::{Asked, Unreached};
 use hive_store::projections::cost::Cost;
@@ -95,6 +95,11 @@ pub fn level_of(ask: &Ask, list: &Ordered, desk: &Desk) -> Option<Level> {
 /// its time ([`HELD_FOR`]), and by then the worker has spent or is over.
 pub fn holds_from(fired: Timestamp, now: Timestamp) -> bool {
     now.unix_millis().abs_diff(fired.unix_millis()) < HELD_FOR
+}
+
+/// Whether a rule of `list` reads what a worker starts on.
+pub fn reads_the_start(list: &Ordered) -> bool {
+    list.read_starts_on(Point::ToolAboutToRun).next().is_some()
 }
 
 /// What became of a call that spawns a worker, by what the whole list said, or `None` where the shim gave
@@ -582,6 +587,20 @@ impl Unplaced {
     pub fn of_unknown_run(&mut self, now: Timestamp) -> Option<String> {
         let line = "hive daemon: the log does not hold the start of a run above a worker, so the worker was not held to a budget that this run may have";
         self.line(line.to_owned(), now)
+    }
+
+    /// The line that says at `now` that nobody knew what a worker starts on, whose call went on, so that
+    /// each of `rules`, which read that, read its call alone. `None` where there is no such rule.
+    pub fn of_no_model(&mut self, rules: &[RuleName], now: Timestamp) -> Option<String> {
+        if rules.is_empty() {
+            return None;
+        }
+        let names: Vec<&str> = rules.iter().map(RuleName::as_str).collect();
+        let line = format!(
+            "hive daemon: nobody knows the model that a worker starts on, so these rules of the file read its call alone: {}",
+            names.join(", "),
+        );
+        self.line(line, now)
     }
 
     /// The line that says at `now` that the sums of what was spent did not come up to the log.

@@ -7,8 +7,9 @@
 //!
 //! 1. It asks the input for the few members that say whether it is of such a call ([`Call::of`]). Most
 //!    inputs are not, and cost a look at their bytes.
-//! 2. The hub says in which place the session runs, where its list holds the rule of the router and is asked
-//!    about the session: this home launched it, in a version that Hive was tested with.
+//! 2. The hub says in which place the session runs, where its list holds the rule of the router or one of
+//!    the file that reads what a worker starts on, and is asked about the session: this home launched it, in
+//!    a version that Hive was tested with.
 //! 3. The files are read ([`Reading::read`]), and the hub takes the hook with what they say ([`Laid`]). After
 //!    them the places of the runs are read that the daemon has not asked yet ([`super::learning`]).
 //!
