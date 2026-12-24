@@ -57,8 +57,7 @@
 //!   `unreachable = "closed"` beside it is `wrong_value`.
 //!
 //! The kind keeps its own copy of the names of the points and of how long each waits, and of the
-//! names of the two rules built into Hive, since the registry does not build on the crate of the
-//! rules. A test of `hive` holds each copy equal to the rules'
+//! names of the two rules built into Hive. A test of `hive` holds each copy equal to the rules'
 //! (`the_registry_knows_the_points_as_the_rules_do`).
 //!
 //! # The schema

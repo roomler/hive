@@ -16,8 +16,7 @@
 
 use std::collections::BTreeSet;
 
-use super::commands::{Dialect, NESTED_MOST, nested};
-use super::names_the_route;
+use super::commands::{Dialect, Judge, NESTED_MOST, nested};
 
 /// The name of the program of Hive.
 const HIVE: &str = "hive";
@@ -265,11 +264,6 @@ pub(super) fn assigns(word: &str) -> bool {
     })
 }
 
-/// Whether one of the words names the route of an item's answer.
-pub(super) fn routed(words: &[&str]) -> bool {
-    words.iter().any(|word| names_the_route(word))
-}
-
 /// The command that a simple command runs in the end.
 struct Command<'w> {
     /// The name of its program.
@@ -288,8 +282,14 @@ impl<'w> Command<'w> {
             let (word, rest) = named(left)?;
             let program = variables.program(word, dialect);
             match RunnerOf::named(&program) {
-                // PowerShell has the word `start` for `Start-Process`.
-                Some(runner) if !starts_a_process(&program, dialect) => left = runner.given(rest),
+                // PowerShell has the word `start` for `Start-Process`. A runner that is given no command
+                // is the program itself, as `env`, which then prints what it would give to one.
+                Some(runner)
+                    if !starts_a_process(&program, dialect)
+                        && named(runner.given(rest)).is_some() =>
+                {
+                    left = runner.given(rest);
+                }
                 _ => {
                     return Some(Self {
                         program,
@@ -322,45 +322,65 @@ fn named<'w>(words: &'w [&'w str]) -> Option<(&'w str, &'w [&'w str])> {
     }
 }
 
-/// Whether the command of these words, in a text at `depth` that is read as `dialect`, runs
-/// `hive answer` or names the route of an item's answer.
-pub(super) fn answers(words: &[&str], dialect: Dialect, depth: u8, variables: &Variables) -> bool {
+/// Whether the words of `program` are a text alone, in which a route is no request.
+pub(super) fn takes_a_text(program: &str) -> bool {
+    TEXT_ALONE.contains(&program)
+}
+
+/// Whether `program`, given these words, answers an item.
+pub(super) fn answers(program: &str, words: &[&str]) -> bool {
+    match program {
+        HIVE => runs_answer(words),
+        "cargo" => cargo_runs_answer(words),
+        _ => false,
+    }
+}
+
+/// Whether the command of these words, behind which the files `reads` stand after `<`, in a text at `depth`
+/// that is read as `dialect`, is one that `judge` asks about, or runs one.
+pub(super) fn judged(
+    words: &[&str],
+    reads: &[&str],
+    dialect: Dialect,
+    depth: u8,
+    variables: &Variables,
+    judge: &dyn Judge,
+) -> bool {
+    let texts = |words: &[&str]| words.iter().any(|word| judge.text(word));
     let Some(Command {
         program,
         before,
         rest,
     }) = Command::of(words, dialect, variables)
     else {
-        return routed(words);
+        return !reads.is_empty() && judge.command("", &[], reads) || texts(words);
     };
     let program = program.as_str();
-    if TEXT_ALONE.contains(&program) {
-        return false;
+    if judge.command(program, rest, reads) {
+        return true;
     }
-    if routed(before) {
+    let open = judge.is_open_to(program);
+    if open && texts(before) {
         return true;
     }
     if READERS.contains(&program) {
-        return nested(&rest.join(" "), dialect, depth);
+        return nested(&rest.join(" "), dialect, depth, judge);
     }
     if starts_a_process(program, dialect) {
         let started = started(rest);
         let started: Vec<&str> = started.iter().map(String::as_str).collect();
-        return routed(rest)
-            || depth < NESTED_MOST && answers(&started, dialect, depth + 1, variables);
+        return open && texts(rest)
+            || depth < NESTED_MOST
+                // PowerShell reads no file with `<`.
+                && judged(&started, &[], dialect, depth + 1, variables, judge);
     }
     if let Some(shell) = Dialect::of_the_shell(program)
         && let Some(given) = Given::to(program, shell, rest)
     {
-        return routed(&rest[..given.from])
-            || routed(&rest[given.to..])
-            || nested(&given.text, shell, depth);
+        return open && (texts(&rest[..given.from]) || texts(&rest[given.to..]))
+            || nested(&given.text, shell, depth, judge);
     }
-    match program {
-        HIVE => runs_answer(rest) || routed(rest),
-        "cargo" => cargo_runs_answer(rest) || routed(rest),
-        _ => routed(rest),
-    }
+    open && texts(rest)
 }
 
 /// What a command does with the text that it reads from its standard input.
@@ -376,16 +396,19 @@ pub(super) enum Input {
 
 impl Input {
     /// What the command of these words does with its standard input.
-    pub(super) fn of(words: &[&str], dialect: Dialect, variables: &Variables) -> Self {
+    pub(super) fn of(
+        words: &[&str],
+        dialect: Dialect,
+        variables: &Variables,
+        judge: &dyn Judge,
+    ) -> Self {
         let Some(command) = Command::of(words, dialect, variables) else {
             return Self::Other;
         };
         let program = command.program.as_str();
-        if TEXT_ALONE.contains(&program) || program == "tee" {
-            return Self::Text;
-        }
         match Dialect::of_the_shell(program) {
             Some(shell) if Given::to(program, shell, command.rest).is_none() => Self::Run(shell),
+            _ if program == "tee" || !judge.is_open_to(program) => Self::Text,
             _ => Self::Other,
         }
     }

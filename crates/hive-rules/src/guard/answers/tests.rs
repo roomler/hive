@@ -1,8 +1,11 @@
+use std::cell::RefCell;
+
 use hive_core::id::{ExternalId, NodeId, RANDOM_BYTES};
 use hive_core::time::Timestamp;
 use serde_json::json;
 use serde_json::value::{RawValue, to_raw_value};
 
+use super::commands::READ_MOST;
 use super::*;
 use crate::contract::Through;
 
@@ -24,9 +27,14 @@ fn call(tool: &str, of: Option<&str>, input: &Value) -> Ask {
         Subject::ToolCall {
             tool: ExternalId::from_reported(tool).unwrap_or_else(|e| panic!("{e:?}")),
             class: of.map(class),
-            input: to_raw_value(input).unwrap_or_else(|e| panic!("{e}")),
+            input: raw(input),
         },
     )
+}
+
+/// The input as the harness gives it.
+fn raw(input: &Value) -> Box<RawValue> {
+    to_raw_value(input).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// Whether the rule refuses the ask, with its reason and in no other way.
@@ -439,6 +447,8 @@ fn the_command_is_refused_as_powershell_writes_it() {
             "Start-Process echo -ArgumentList @('a', \"$(hive answer 1 yes)\")",
             "Start-Process echo @('a'); hive answer 1 yes",
             "$hive = 'hive.exe'; Start-Process $hive 'answer 1 yes'",
+            // A list that is the word `=` makes a variable of what named the program.
+            "& $x/start (\"=\") (a) hive answer 1",
         ],
     );
     judged(
@@ -498,6 +508,117 @@ fn the_words_alone_are_left() {
     );
 }
 
+/// What a second judge is told of the commands of a text: each program with its words and with what it
+/// reads.
+#[test]
+fn a_judge_is_asked_about_each_command_with_its_words_and_what_it_reads() {
+    let told = |text: &str, dialect: Dialect| {
+        let judge = Told(RefCell::new(Vec::new()));
+        let looked = commands::in_input(&raw(&json!({"command": text})), dialect, &judge);
+        (looked, judge.0.into_inner())
+    };
+    let (posix, powershell) = (Dialect::Posix, Dialect::PowerShell);
+    let mut wrong = Vec::new();
+    for (dialect, text, commands) in [
+        (
+            posix,
+            "sudo -u a /bin/Cat -n 'b c' <d",
+            vec!["cat|-n b c|d"],
+        ),
+        (posix, "cat <> d >e 2>f <&3", vec!["cat||d"]),
+        (posix, "cat <a 3<b", vec!["cat||a b"]),
+        // No shell runs this one. Both signs are read as one, so what follows them is no command.
+        (posix, "a <| b", vec!["a||"]),
+        (posix, "a | b && c; d", vec!["a||", "b||", "c||", "d||"]),
+        (posix, "env", vec!["env||"]),
+        (posix, "sudo env -0 A=1", vec!["env|-0 A=1|"]),
+        (posix, "env A=1 b", vec!["b||"]),
+        (posix, "bash -c 'a b' <c", vec!["bash|-c a b|c", "a|b|"]),
+        (posix, "a \"$(b)\" 'c'", vec!["b||", "a|$() c|"]),
+        (posix, "cat <<'EOF'\nb\nEOF", vec!["cat||"]),
+        (posix, "bash <<'EOF'\nb\nEOF", vec!["bash||", "b||"]),
+        // Files that are read where no program is named.
+        (posix, "a \"$(<b)\"", vec!["||b", "a|$()|"]),
+        (posix, "A=$(<b)", vec!["||b", "text A=$()"]),
+        (posix, "{ a; } <b", vec!["a||", "||b", "text }"]),
+        (posix, "(a) <b", vec!["a||", "||b"]),
+        // The command line of Windows reads a file so too, and PowerShell does not.
+        (posix, "cmd /c \"a b <c\"", vec!["cmd|/c a b <c|", "a|b|c"]),
+        (powershell, "a <b", vec!["a||"]),
+        (
+            powershell,
+            "Start-Process a b",
+            vec!["start-process|a b|", "a|b|"],
+        ),
+    ] {
+        let told = told(text, dialect);
+        if told.0 != Looked::Nothing || told.1 != commands {
+            wrong.push((text, told));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let (looked, commands) = told("a; stop; b", posix);
+    assert_eq!(looked, Looked::Found);
+    assert_eq!(commands, ["a||", "stop||"]);
+}
+
+/// A judge that keeps each command that it is told, and each text that is given to no program. It asks about
+/// the program `stop`.
+struct Told(RefCell<Vec<String>>);
+
+impl Judge for Told {
+    fn command(&self, program: &str, words: &[&str], reads: &[&str]) -> bool {
+        let words = words.join(" ");
+        let mut told = self.0.borrow_mut();
+        told.push(format!("{program}|{words}|{}", reads.join(" ")));
+        program == "stop"
+    }
+
+    fn is_open_to(&self, _: &str) -> bool {
+        false
+    }
+
+    fn text(&self, text: &str) -> bool {
+        self.0.borrow_mut().push(format!("text {text}"));
+        false
+    }
+}
+
+/// A judge hears that an input was not read, so it does not take silence for an input that holds nothing.
+#[test]
+fn an_input_that_is_not_read_is_told_from_one_that_holds_nothing() {
+    let judge = Told(RefCell::new(Vec::new()));
+    let look = |input: &Value| commands::in_input(&raw(input), Dialect::Posix, &judge);
+    let of_length = |length: usize| {
+        let empty = json!("a #").to_string().len();
+        json!(format!("a #{}", "b".repeat(length - empty)))
+    };
+    assert_eq!(look(&of_length(READ_MOST)), Looked::Nothing);
+    assert_eq!(look(&of_length(READ_MOST + 1)), Looked::NotRead);
+    assert_eq!(judge.0.take(), ["a||"]);
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let deep = RawValue::from_string(deep).unwrap_or_else(|e| panic!("{e}"));
+    let looked = commands::in_input(&deep, Dialect::Posix, &judge);
+    assert_eq!(looked, Looked::NotRead);
+}
+
+/// The lists in parentheses behind `Start-Process` are words of it, the second as the first, and each is
+/// read as a command too.
+#[test]
+fn each_list_of_start_process_is_a_word_of_it() {
+    let judge = Told(RefCell::new(Vec::new()));
+    let looked = commands::in_input(
+        &raw(&json!("a=1 saps b (c d) (e)")),
+        Dialect::PowerShell,
+        &judge,
+    );
+    assert_eq!(looked, Looked::Nothing);
+    assert_eq!(
+        judge.0.into_inner(),
+        ["c|d|", "e||", "saps|b c,d e|", "b|c d e|"]
+    );
+}
+
 #[test]
 fn the_words_of_one_command_given_as_a_list_are_read_as_its_words() {
     let shell = |words: Value| {
@@ -524,6 +645,7 @@ fn the_words_of_one_command_given_as_a_list_are_read_as_its_words() {
 fn the_description_of_a_call_is_not_read() {
     let described = |command: &str| json!({ "command": command, "description": format!("hive answer {ITEM}, /v1/inbox/{ITEM}/answer") });
     assert!(!refuses(&call("Bash", Some("execute"), &described("ls"))));
+    assert!(!refuses(&call("fetch", Some("network"), &described("ls"))));
     assert!(refuses(&call(
         "Bash",
         Some("execute"),
@@ -665,6 +787,7 @@ fn a_text_nested_deeper_than_the_rule_reads_ends_the_reading() {
         "a=hive; ",
         "start @(",
         "start (",
+        "start a () ",
         "cmd /c ",
         "a;",
     ] {
