@@ -62,6 +62,9 @@
 //! - A parent path that no project has is `unknown_parent`, also where a file gives it that does not
 //!   stand. Such a project is left out of the tree, and so is everything below it: it is never placed at the top, where it would inherit
 //!   across a seal it should be inside.
+//! - A `[[workspace]]` on the node of the home whose folder lies on another machine than the file is
+//!   `elsewhere`, a warning at its `path`. The daemon asks nothing of that folder, and compares it by
+//!   its spelling. The rest of the file stands.
 //! - A circle of parents cannot be written. A parent is named by its whole path, which is shorter
 //!   than its child's, so the files of a circle name paths that no project has, and each is
 //!   `unknown_parent`. The code `cycle` is left for a later way of naming a parent.
@@ -127,6 +130,7 @@ use hive_core::id::ProjectId;
 use hive_core::name::{
     HarnessName, LandscapeName, ProjectName, RoleName, SwarmName, TemplateName, WorkflowName,
 };
+use hive_core::place::{Spelling, System};
 use hive_core::placement::Tier;
 use hive_core::plan::ConnectorName;
 use hive_core::spine::{Project, ProjectFields};
@@ -230,7 +234,42 @@ impl Kind for ProjectKind {
         let (tree, _, listed) = tree_of(snapshot);
         problems.extend(tree.problems);
         problems.extend(listed);
+        problems.extend(elsewhere(snapshot, System::here()));
     }
+}
+
+/// A warning for each `[[workspace]]` of a project file on the node of the home whose folder lies on
+/// another machine than the file, or at a device, as far as its text tells on a node of the system
+/// `system` (`hive_core::place::reach`): nobody asks for that folder, so it is known by its spelling
+/// alone. A link on its way is not read here. The file loads, with everything that it says.
+fn elsewhere(snapshot: &Snapshot, system: System) -> Vec<Problem> {
+    let mut problems = Vec::new();
+    for one in snapshot.all::<ProjectKind>() {
+        let Origin::Root(root) = &one.origin else {
+            continue;
+        };
+        let Ok(folder) = Folder::new(root.folder().display().to_string()) else {
+            continue;
+        };
+        let file = Spelling::of(system, &folder);
+        for (index, workspace) in one.definition.workspaces.iter().enumerate() {
+            if workspace.node.is_some()
+                || !Spelling::of(system, &workspace.path).is_elsewhere(&file)
+            {
+                continue;
+            }
+            let key = Places::key(&Places::item("workspace", index), "path");
+            let at = snapshot.place(&one.origin, &one.path, &key);
+            problems.push(Problem::warning(
+                snapshot.shown(&one.origin, &one.path).unwrap_or_default(),
+                at.line,
+                at.column,
+                Code::Elsewhere,
+                "`path` names a folder on another machine than this file, a device, or a name that Windows reads in two ways, as one that ends in a blank: Hive asks nothing of it, and knows a session there by the spelling of its folder alone",
+            ));
+        }
+    }
+    problems
 }
 
 /// A project file as it is written.
@@ -1637,6 +1676,89 @@ mod tests {
             said(&snapshot),
             [(3, 1, Code::UnknownParent), (3, 1, Code::UnknownParent)]
         );
+    }
+
+    /// A workspace on another machine than its project file is said at its `path`, as a warning that
+    /// repeats nothing of the file, and the file loads whole.
+    #[test]
+    fn a_workspace_on_another_machine_than_its_file_is_said_at_its_path() {
+        let text = |paths: &[&str]| {
+            let named = paths
+                .iter()
+                .map(|path| format!("[[workspace]]\npath = '{path}'\n"));
+            let named: String = named.collect();
+            format!(
+                "id = \"{A}\"\nname = \"shop\"\n{named}[[workspace]]\nnode = \"laptop\"\npath = '{}'\n",
+                paths[0]
+            )
+        };
+        for (system, checkout, paths, found) in [
+            (
+                System::Windows,
+                r"C:\work\shop",
+                [
+                    r"\\cedar\work\shop",
+                    r"D:\shop",
+                    "//cedar/work/shop",
+                    r"\\?\UNC\cedar\work",
+                    "shop",
+                    r"D:\shop ",
+                ],
+                &[4, 8, 10, 14][..],
+            ),
+            (
+                System::Windows,
+                r"\\cedar\work\main",
+                [
+                    r"\\cedar\work\shop",
+                    r"D:\shop",
+                    r"\\cedar\home\shop",
+                    r"\\wsl$\one\srv",
+                    r"C:\NUL",
+                    r"D:\shop.",
+                ],
+                &[8, 12],
+            ),
+            (
+                System::Linux,
+                "/work/main",
+                [
+                    "/net/cedar/shop",
+                    "/work/shop",
+                    r"\\cedar\work\shop",
+                    "/srv/../net/cedar",
+                    "/net",
+                    "/srv/shop ",
+                ],
+                &[4, 10],
+            ),
+        ] {
+            let files = Memory::new();
+            let file = PathBuf::from(checkout).join(".hive").join(PROJECT_FILE);
+            files.write(&file, text(&paths).as_bytes());
+            let root = repository(checkout);
+            let snapshot = load(
+                &Kinds::new().with(ProjectKind),
+                std::slice::from_ref(&root),
+                &files,
+            );
+            let said = elsewhere(&snapshot, system);
+            let lines: Vec<u32> = said.iter().map(|problem| problem.line).collect();
+            assert_eq!(lines, found, "{checkout}: {said:?}");
+            for problem in &said {
+                assert_eq!(problem.severity, crate::problem::Severity::Warning);
+                assert_eq!(problem.code, Code::Elsewhere);
+                let repeats = ["cedar", "work", "NUL"]
+                    .iter()
+                    .any(|text| problem.message.contains(text));
+                assert!(!repeats, "{problem:?} repeats the file");
+            }
+            assert_eq!(project(&snapshot, root).workspaces.len(), paths.len() + 1);
+            if system == System::here() {
+                let checked: Vec<Problem> = snapshot.problems().to_vec();
+                assert_eq!(checked, said, "the check of the kind says them");
+            }
+        }
     }
 
     #[test]
