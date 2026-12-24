@@ -252,6 +252,8 @@ const FORMS: &[(&str, Asks)] = &[
     ),
     ("steer stop", Asks::Left("it stops a session")),
     ("steer pause", Asks::Left("it interrupts a turn")),
+    // With `--confirm` it writes, so that is not run.
+    ("steer rules", Asks::Once(Resource::Inbox, &["steer rules"])),
     ("answer", Asks::Once(Resource::Inbox, &["answer {item}"])),
     (
         "transcript",
