@@ -261,7 +261,8 @@
 //!
 //! On the tick of the ends, a minute ([`CLOSE_EVERY`]) on the timer of the daemon after the tick
 //! before it, or sooner after a tick that folded (below), the hub closes the runs that the ingest
-//! opened whose sessions all ended long enough ago (`Hub::close_runs`). The close is written at the
+//! opened, or that a launch opened by itself, whose sessions all ended long enough ago
+//! (`Hub::close_runs`). The close is written at the
 //! time that its rule names, so the tick bounds only how late it is written. On the same tick the
 //! hub ends `lost` each session whose harness is gone without an end (`Hub::lose_gone`,
 //! `watch.rs`). It watches a session from a hook that names the process of its harness and that the

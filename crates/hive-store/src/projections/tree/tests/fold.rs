@@ -27,12 +27,16 @@ mod start;
 /// The versions of the tree since a daemon folds by it, each with what changed in the rows that a
 /// fold of an earlier build wrote. Two changes that each raise the version by one write two reasons
 /// here at one place, so that they do not merge into one raise.
-const RAISES: [(u32, &str); 3] = [
+const RAISES: [(u32, &str); 4] = [
     (4, "a part shares no event with the rest of its group"),
     (5, "the rows of a part are kept only with those of its rest"),
     (
         6,
         "a start of the time of the one before it makes its session again",
+    ),
+    (
+        7,
+        "a run that a launch opened by itself closes an hour after its last session",
     ),
 ];
 
@@ -1788,6 +1792,39 @@ fn daily(log: &mut Log, day: u8, _: Option<u8>, second: u64) {
     log.session(second + 1, (run, agent), ids.2);
     log.turn(second + 2, ids);
     log.end(second + 3, ids, EndCause::Closed {}, Source::Hook);
+}
+
+/// [`daily`] in a run that a launch opened by itself, whose agent Hive launches again each day to
+/// continue the session of the day before, and which the ingest closes an hour after each of its
+/// sessions.
+fn daily_of_a_launch(log: &mut Log, day: u8, before: Option<u8>, second: u64) {
+    let ids: Ids = (run_id(1), agent_id(1), session_id(100 + day));
+    let place = (ids.0, ids.1);
+    match before {
+        None => {
+            log.run(second, ids.0, "daily");
+            log.agent(second, place, None, "daily", Hosting::OwnSession);
+            log.begins(second, ids);
+        }
+        Some(before) => log.launched(second, ids, session_id(100 + before)),
+    }
+    log.session(second + 1, place, ids.2);
+    log.turn(second + 2, ids);
+    log.end(second + 3, ids, EndCause::Closed {}, Source::Hook);
+    log.run_ended(second + 3 + 3600, ids.0, RunOutcome::Closed);
+}
+
+/// The answers of a run that a launch opened by itself and that is resumed each day equal those of
+/// projections that never fold, at the end of each day, before and after the fold: its close stands
+/// each time an hour after its last session, whichever of its sessions folded.
+#[test]
+fn a_run_of_a_launch_reads_as_one_that_never_folds() {
+    for hub in [true, false] {
+        for gap in [1, 3] {
+            let what = format!("a launch resumed every {gap} days, hub {hub},");
+            days(daily_of_a_launch, gap, hub, &what);
+        }
+    }
 }
 
 /// The agent of [`daily`] as a lead, which starts a worker in a run of its own each day that it

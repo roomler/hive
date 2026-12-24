@@ -208,6 +208,9 @@ impl Tree {
             + sets(&self.own)
             + harness
             + self.opened.len()
+            + sets(&self.begun)
+            + sets(&self.begun_by)
+            + self.planned.len()
             + sets(&self.wants)
             + sets(&self.named_at)
             + self.joins.len()
@@ -1187,6 +1190,9 @@ impl Tree {
             self.session_ends.remove(&(session, sort));
         }
         self.launched.remove(&session);
+        for (run, said) in self.begun_by.remove(&session).into_iter().flatten() {
+            drop_from(&mut self.begun, run, &(said, session));
+        }
         self.reports.remove(&session);
         self.resumed.remove(&session);
         self.went_on.remove(&session);
@@ -1244,6 +1250,7 @@ impl Tree {
     fn forget_run(&mut self, run: RunId) {
         self.runs.remove(&run);
         self.run_ends.remove(&run);
+        self.planned.remove(&run);
         self.named_in.remove(&run);
         for agent in self.ends_in.remove(&run).into_iter().flatten() {
             drop_from(&mut self.ended_in, agent, &run);

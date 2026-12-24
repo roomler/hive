@@ -56,7 +56,7 @@ stateDiagram-v2
 
 "Says it is done" and "is done" are different states. The step between them is a check: tests, a script, a reviewer, or a person at a [gate](workflow.md).
 
-An agent ends `done`, `stopped` or `closed`. It is `closed` where its run was closed with the agent idle: nobody said that it was done, and nothing stopped it. That is the usual end of the agent of a session that a person started by hand.
+An agent ends `done`, `stopped` or `closed`. It is `closed` where its run was closed with the agent idle: nobody said that it was done, and nothing stopped it. That is the usual end of the agent of a session that a person started by hand, and of one that a person launched into no run.
 
 ## Messages
 
