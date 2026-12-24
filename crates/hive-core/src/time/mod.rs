@@ -3,6 +3,11 @@
 //! Nothing here reads a clock. A time comes in as a value from whoever observed it: a harness's
 //! report, a node's clock, or the simulated clock of a test. Order is kept per session, and across
 //! sessions there is only time, because clocks on different nodes differ (`docs/concepts/event.md`).
+//!
+//! Neither value knows a zone. A day of cost and of a budget is a calendar day in the zone of the
+//! installation, and that zone is a name of the zone database that the build carries, and of no
+//! other: neither the environment nor the zone files of a system are read. So a fact counts on the
+//! same day on every node.
 
 use core::fmt;
 use core::str::FromStr;

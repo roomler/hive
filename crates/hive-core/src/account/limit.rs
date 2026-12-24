@@ -1,4 +1,13 @@
 //! Limits: the usage windows of an account, observed as a used share and a reset time.
+//!
+//! A window runs in periods, and a period ends at its reset. The window [`LimitWindow::FiveHour`] is
+//! five hours long and [`LimitWindow::Weekly`] seven days, and a period of either starts at its reset
+//! less that length. Hive knows no length of a [`LimitWindow::Reported`], so its reset says nothing of
+//! the start of its period.
+//!
+//! A source may name another reset time for a window before the earlier one has come. That starts no
+//! period: the period goes on, to the reset that was named last. Only a reading that comes once the
+//! reset in force has come, and that names another, is the first of a new period.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

@@ -17,6 +17,9 @@
 //! status of a failure, the wait before a retry and the cause of a fallback, is each source's
 //! report, `model_request.reported`.
 //!
+//! The `at` of a `model_request.completed` is the end of the request. Its price and its day are read
+//! at that time, also where the request began under an earlier price or on the day before.
+//!
 //! The model asked for has one place that stands: `from` of a `model_request.fell_back` of the
 //! same request where one exists, since every source of a fallback reports it alike, else `asked`
 //! of a report, else it is unknown. A report's `asked` that differs from the fallback's `from` is
