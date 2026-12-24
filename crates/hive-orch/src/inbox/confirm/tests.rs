@@ -692,6 +692,54 @@ fn every_rule_that_answers_lapses_where_an_unconfirmed_one_that_asks_goes() {
     }
 }
 
+/// The person changes a confirmed rule that asks, and what it says now holds at once beside what was
+/// confirmed. Where the rule goes after that, the confirmed form asks on and the changed one does not, so what
+/// that one had taken from the others would be answered again.
+#[test]
+fn every_rule_that_answers_lapses_where_the_changed_form_of_one_that_asks_goes() {
+    let confirmed = three();
+    let whole = list_of(&confirmed);
+    let changed = rule("never", ask("cargo publish*"));
+    let with = |now_says: &[Spelled]| Files {
+        asked: vec![asks_in(&confirmed[2], &[]), asks_in(&changed, &[])],
+        ..now(list_of(&[&confirmed[..2], now_says].concat()))
+    };
+    let stands = held(&whole, &with(std::slice::from_ref(&changed)));
+    assert_eq!(force(&stands), ["tests", "later", "never", "never"]);
+    assert_eq!(lapse(&stands), [], "the premise");
+    let went = LapseCause::AskingRuleWent {
+        rule: changed.name.clone(),
+        project: None,
+    };
+    for now_says in [&[][..], &confirmed[2..]] {
+        let gone = held(&whole, &with(now_says));
+        assert_eq!(
+            lapse(&gone),
+            [("tests", went.clone()), ("later", went.clone())],
+            "a rule that asks took a command from the others since it was changed, that form of it went, and they answer the command again: {now_says:?}"
+        );
+        assert_eq!(answering(&gone), Vec::<&str>::new());
+    }
+}
+
+/// A rule is known again by the project whose file declares it as well. Where another project takes the
+/// folder, its file lies where the first one's lay, and a rule of the same name in it is a new one.
+#[test]
+fn a_rule_in_the_file_of_another_project_is_a_new_one() {
+    let of = |n: u8| of_project(project(n), "never", ask("rm*"));
+    let said = held(
+        &over(&[of(2)], &[at(2, "shop")]),
+        &now(over(&[of(3)], &[at(3, "shop")])),
+    );
+    let was: Vec<Option<usize>> = said.listed.iter().map(|one| one.was).collect();
+    assert_eq!(was, [None], "it is shown as one that the person confirmed");
+    assert_eq!(
+        said.gone,
+        [0],
+        "the person is not told that the confirmed one went"
+    );
+}
+
 /// The person adds a rule that asks in a project, and that project leaves its place before they
 /// confirm. What the rule had taken from the others there would be answered again.
 #[test]

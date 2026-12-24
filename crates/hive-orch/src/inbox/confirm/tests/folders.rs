@@ -320,6 +320,24 @@ fn the_first_of_several_files_that_stop_a_project_is_named() {
             Some(&unread[0].file)
         );
     }
+    // And of two that count for one reason: the home keeps both for its path, both lie in its folder, or each
+    // in a clone that nobody confirmed.
+    let clones = ["/work/a", "/work/b"].map(|folder| declares(&shop, folder));
+    let kept = || LiesIn::Kept("shop".to_owned());
+    let lies_in = |folder: &str| LiesIn::Checkout(folder.into());
+    for (one, two) in [
+        (kept(), kept()),
+        (lies_in("/work/shop"), lies_in("/work/shop")),
+        (lies_in("/work/a"), lies_in("/work/b")),
+        (lies_in("/work/b"), lies_in("/work/a")),
+    ] {
+        let unread = [not_read("one", one), not_read("two", two)];
+        assert_eq!(
+            stop(&clones, &unread).not_loaded.as_deref(),
+            Some("one"),
+            "{unread:?}"
+        );
+    }
 }
 
 /// A project stays where it was confirmed while a file that says so gives its folder, whoever claims it. A file
@@ -368,6 +386,56 @@ fn the_file_in_a_folder_is_its_own_unless_another_one_of_the_project_names_it() 
     // Then the other one claims the folder, and not the project's own file.
     let of_tool = Some("/work/tool/project.toml".to_owned());
     assert_eq!(claimed(&[], &["/work/shop"]), of_tool);
+    // A link to the folder gives the same file once more, and names nothing.
+    let disk = disk.with("/link/shop", "/work/shop", None);
+    let [once, by_the_link] =
+        ["/work/shop", "/link/shop"].map(|at| declares(&self::at(2, "renamed"), at));
+    let files = [once, by_the_link, claim(None, shop.project, "shop", &[])];
+    let said = Said {
+        claims: &files,
+        not_read: &[],
+    };
+    let stops = place::stops(&list, said, &|_| true, &|path| disk.found(path));
+    assert_eq!(stops, BTreeMap::new());
+}
+
+/// The list may hold a worktree alone, where the checkout that holds the repository declared no project. That
+/// checkout is none of the project then, so a file that comes there and says another place claims the project.
+/// It lies at the place of the worktree in the same repository, so the project left its place as well.
+#[test]
+fn the_checkout_behind_a_confirmed_worktree_is_none_of_the_project() {
+    let shop = at(2, "shop");
+    let disk = Disk::default()
+        .in_shop("/work/shop", "/work/shop")
+        .in_shop("/work/wt", "/work/wt");
+    let rule = Spelled {
+        holds_in: within(std::slice::from_ref(&shop)),
+        ..rule("tests", yes("cargo*"))
+    };
+    let own = declares(&shop, "/work/wt");
+    let projects = std::slice::from_ref(&shop);
+    let said = listing(
+        &[from(None, rule)],
+        projects,
+        std::slice::from_ref(&own),
+        &disk,
+    );
+    let list = said.list;
+    let stands_in = Some("/work/wt");
+    assert_eq!(
+        folders(&list, shop.project),
+        [("/work/wt", true, stands_in)]
+    );
+    let files = [own, declares(&at(2, "renamed"), "/work/shop")];
+    let said = Said {
+        claims: &files,
+        not_read: &[],
+    };
+    let mut stops = place::stops(&list, said, &|_| true, &|path| disk.found(path));
+    let claimed = stops.remove(&shop.project).and_then(|stop| stop.claimed_by);
+    assert_eq!(claimed.as_deref(), Some("/work/shop/project.toml"));
+    let moved = place::moved(&list, &files, &|path| disk.found(path));
+    assert_eq!(moved, BTreeSet::from([shop.project]));
 }
 
 /// A folder that the list names beside a project is none of the project. Its file, which then names a folder of
@@ -540,6 +608,36 @@ fn a_project_beside_a_folder_that_is_named_in_the_same_one_is_listed() {
         assert!(!lists("tower", inside), "{inside}");
     }
     assert!(!lists("laptop", "/far/shops") && !lists("laptop", "/far"));
+}
+
+/// The folders of the projects come in the order of the files. What lies in one of them is listed in whatever
+/// order that is, or a rule would hold in a project that the person was not shown.
+#[test]
+fn a_project_in_a_folder_of_another_one_is_listed_whatever_the_order_of_the_files() {
+    let (shop, tool, web) = (at(2, "shop"), at(3, "tool"), at(4, "web"));
+    let rule = Spelled {
+        holds_in: within(&[shop.clone(), web.clone()]),
+        ..rule("tests", yes("cargo*"))
+    };
+    let disk = Disk::of(&["/work/a/c", "/work/b/c"]);
+    let projects = [shop.clone(), tool.clone(), web.clone()];
+    for (of_shop, of_web) in [("/work/a", "/work/b"), ("/work/b", "/work/a")] {
+        for inside in ["/work/a/c", "/work/b/c"] {
+            let mut files = [
+                declares(&shop, of_shop),
+                declares(&tool, inside),
+                declares(&web, of_web),
+            ];
+            for _ in 0..2 {
+                let said = listing(&[from(None, rule.clone())], &projects, &files, &disk);
+                assert!(
+                    said.list.project(tool.project).is_some(),
+                    "{inside} is not listed, where the files came in this order: {files:?}"
+                );
+                files.reverse();
+            }
+        }
+    }
 }
 
 /// The disk is asked for a folder as the system spells it, since the check for another machine reads that
@@ -985,6 +1083,40 @@ fn a_folder_at_the_place_of_a_project_whose_file_says_another_one_is_named_besid
     lone.0.insert("/work/xt".to_owned(), found);
     let said = listing(&named(&both[..1]), &both, &declared, &lone);
     assert_eq!(others(&said.list, shop.project), two);
+}
+
+/// A checkout of another repository may lie in a worktree, at the place of a project of the list. The person is
+/// shown what its file says there, also where the same file lies at a place of that other repository at which no
+/// project of the list stands: what is shown beside no project covers nothing.
+#[test]
+fn a_folder_that_is_shown_beside_no_project_hides_no_other_one() {
+    let (part, till) = (at(3, "part"), at(5, "till"));
+    let of_far = |checkout: &str| git("/far/.git", checkout);
+    let mut disk = Disk::default()
+        .in_shop("/work/shop/part", "/work/shop")
+        .with("/far", "/far", Some(of_far("/far")));
+    let gits = [of_far("/work/wt/part"), of_shop("/work/wt")];
+    let inside = Found {
+        real: "/work/wt/part".to_owned(),
+        gits: gits.iter().map(stands).map(Git::Both).collect(),
+    };
+    disk.0.insert(inside.real.clone(), inside);
+    let rule = Spelled {
+        holds_in: within(std::slice::from_ref(&part)),
+        ..rule("tests", yes("cargo*"))
+    };
+    let files = [
+        declares(&part, "/work/shop/part"),
+        declares(&till, "/far"),
+        declares(&till, "/work/wt/part"),
+    ];
+    let projects = std::slice::from_ref(&part);
+    let said = listing(&[from(None, rule)], projects, &files, &disk);
+    let project = said.list.project(part.project).expect("a project");
+    let beside: Vec<(&str, ProjectId)> = (project.others.iter())
+        .map(|one| (one.folder.folder.as_str(), one.project))
+        .collect();
+    assert_eq!(beside, [("/work/wt/part", till.project)]);
 }
 
 /// The checkout that holds the repository may declare no project, and a bare repository has none.
