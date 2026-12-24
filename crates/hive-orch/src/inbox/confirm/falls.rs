@@ -9,6 +9,10 @@
 //!
 //! It can take the folder away as well and make it again after the yes. So a folder that is gone falls to the
 //! project whose rules would answer if it stood there again, and not to none.
+//!
+//! The rules of the project that it leaves may answer in it after that as well: by the folder of that project
+//! around it, or by another checkout. The person confirmed it as a place of its own, which it is no more, so
+//! they are told of it too.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -28,7 +32,8 @@ pub struct Falls {
     /// The project for which it was confirmed, at its place in the confirmed list.
     pub from: ProjectAt,
     /// The project whose rules answer in the folder once the declared list is confirmed, or would if the
-    /// folder stood there again, at its place in that one. `None` where no rule answers there then.
+    /// folder stood there again, at its place in that one. It may be the one of `from` itself, by
+    /// the folder of that project around it or by another checkout. `None` where no rule answers there then.
     pub to: Option<ProjectAt>,
 }
 
@@ -37,9 +42,6 @@ pub struct Falls {
 /// `declared`, and is asked only where a folder falls. `at` says where a session asks now that works in a
 /// confirmed folder, and for one that is gone where it would if somebody made the folder again, with nothing in
 /// it. `None` is where nobody can tell. `found` says what stands at a folder.
-///
-/// A folder in which the rules of its own project answer after that confirmation as well does not fall, as
-/// one that its file named beside another folder of the project around it.
 pub fn falls(
     confirmed: &List,
     declared: &List,
@@ -58,7 +60,7 @@ pub fn falls(
         return Vec::new();
     }
     let rules = once();
-    let falls = |(from, folder): (&ProjectAt, &str)| {
+    let fallen = |(from, folder): (&ProjectAt, &str)| {
         let to = at(Path::new(folder)).and_then(|at| {
             // A session that starts there is filed to the project to which the files put the folder now.
             let (_, run) = at.declares.clone()?;
@@ -70,11 +72,11 @@ pub fn falls(
             };
             rules.answers_in(&asker)
         });
-        (to != Some(from.project)).then(|| Falls {
+        Falls {
             folder: folder.to_owned(),
             from: from.clone(),
             to: to.and_then(|to| Some(declared.project(to)?.at.clone())),
-        })
+        }
     };
-    lost.filter_map(falls).collect()
+    lost.map(fallen).collect()
 }

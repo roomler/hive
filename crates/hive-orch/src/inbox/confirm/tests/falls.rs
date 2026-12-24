@@ -55,7 +55,7 @@ type Case<'a> = (
 
 #[test]
 fn a_folder_falls_to_the_project_whose_rules_answer_there_after_the_next_confirmation() {
-    let cases: [Case<'_>; 14] = [
+    let cases: [Case<'_>; 15] = [
         ("nothing", &|_| {}, &[]),
         (
             "another rule",
@@ -79,6 +79,12 @@ fn a_folder_falls_to_the_project_whose_rules_answer_there_after_the_next_confirm
             "the file of the worktree goes",
             &|world| world.holds_none("w/shop-next"),
             &[],
+        ),
+        (
+            // The worktree still says the project, and the checkout says the one around it, so none answers there.
+            "the file of the checkout goes",
+            &|world| world.holds_none("w/shop"),
+            &[("w/shop", "shop", None)],
         ),
         (
             "the worktree says the project around it",
@@ -176,9 +182,10 @@ fn a_folder_falls_to_the_project_whose_rules_answer_there_after_the_next_confirm
 }
 
 /// The file of the project around a folder may name that one as well. Once it does not, the folder is one of
-/// the project all the same. A folder of another node is that node's to tell.
+/// the project all the same, and no place of its own any more, so it is told with the project that it leaves.
+/// A folder of another node is that node's to tell.
 #[test]
-fn a_folder_that_stays_one_of_its_project_does_not_fall_nor_does_one_of_another_node() {
+fn a_folder_that_stays_one_of_its_project_is_told_with_it_and_one_of_another_node_is_not() {
     let mut before = World::of(EVERYWHERE);
     before.mkdir("w/shop");
     let named = "[[workspace]]\npath = \"w/shop\"\n";
@@ -188,7 +195,21 @@ fn a_folder_that_stays_one_of_its_project_does_not_fall_nor_does_one_of_another_
     assert_eq!(list.projects[0].folders.len(), 3, "the premise");
     let mut world = before.clone();
     world.holds("w", &says(1, "clients"));
-    assert_eq!(told(&Files::of(world), &before), []);
+    let falls = |folder: &str, from: &str, to: &str| {
+        (folder.to_owned(), from.to_owned(), Some(to.to_owned()))
+    };
+    let stays = falls("w/shop", "clients", "clients");
+    assert_eq!(told(&Files::of(world), &before), [stays]);
+
+    // A worktree that said another project than its checkout was named by itself. Once both say the same it is not.
+    let world = nested(EVERYWHERE);
+    let mut before = world.clone();
+    before.holds("w/shop", &says(1, "clients"));
+    let falls = [
+        falls("w/shop", "clients", "shop"),
+        falls("w/shop-next", "shop", "shop"),
+    ];
+    assert_eq!(told(&Files::of(world), &before), falls);
 }
 
 /// The rules after the next confirmation are made only where a folder falls.
