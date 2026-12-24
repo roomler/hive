@@ -57,7 +57,9 @@ use hive_core::time::Timestamp;
 use hive_registry::kinds::project::project_of;
 use hive_registry::problem;
 use hive_registry::registry::{Origin, Snapshot};
-use hive_router::budget::{Above, Budget, Place, Work, line};
+use hive_router::budget::{Budget, Place, Work, line};
+#[cfg(test)]
+use hive_router::budget::{Spending as _, Spent, Unpriced};
 use hive_router::contract::{For, Request, Router};
 use hive_router::enforce::accounts::Line;
 use hive_router::enforce::files::{Limited, OfFile, Unread, limited, of_days, of_run, steps};
@@ -70,10 +72,12 @@ use hive_store::projections::cost::day::Zone;
 use hive_store::projections::cost::lines::listed;
 use hive_store::projections::tree::Tree;
 
-use super::budgets::{Run, Told};
+use super::budgets::Told;
 use super::files::Stands;
+use super::kept::{Asked, Kept};
 use super::line::Lines;
 use super::prices::Prices;
+use super::runs::Runs;
 use super::spent::{Holds, Spends, Weighed};
 use super::types::Types;
 use crate::enforce::worker::{Known, Outcome, outcome};
@@ -124,7 +128,10 @@ pub struct Around<'a> {
     pub answered: Option<DialSetting>,
     /// The version of the harness of the session, where it is one that Hive was tested with.
     pub tested: Option<&'a Tested>,
-    /// The lines of cost: those whose last request lies on the day of a time or after it, or every one.
+    /// The sums that are kept, where they stand at the position of the projections.
+    pub kept: Option<Kept<'a>>,
+    /// The lines of cost: those whose last request lies on the day of a time or after it, or every one. They
+    /// are summed where the sums that are kept lack a part.
     pub lines: &'a dyn Fn(Option<Timestamp>) -> Result<Vec<CostLine>, Problem>,
     /// The types of workers that the session can call, read when it is called.
     pub types: &'a dyn Fn() -> Types,
@@ -189,20 +196,14 @@ pub enum NoFacts {
 pub fn facts(session: SessionId, at: Timestamp, around: &Around<'_>) -> Result<Facts, NoFacts> {
     let tree = around.tree;
     let (run, own_agent) = tree.run_and_agent(session).ok_or(NoFacts::Unknown)?;
-    let started = |run: RunId| {
-        let of_tree = tree.run(run).map(|run| Run {
-            project: run.project,
-            at: run.started_at,
-            parent: run.parent,
-        });
-        of_tree.or_else(|| around.told.run(run))
+    let known = Runs {
+        tree,
+        told: around.told,
     };
+    let started = |run: RunId| known.started(run);
     let project = started(run).ok_or(NoFacts::Unknown)?.project;
     let (_, placement) = tree.placements(session).pop().ok_or(NoFacts::Unknown)?;
-    let above = |run: RunId| match started(run) {
-        Some(run) => run.parent.map_or(Above::First, Above::Run),
-        None => Above::Unknown,
-    };
+    let above = |run: RunId| known.above(run);
     let (runs, runs_whole) = line(run, &above);
     let snapshot = &around.stands.snapshot;
     let own = around.stands.own.as_ref();
@@ -260,18 +261,35 @@ pub fn facts(session: SessionId, at: Timestamp, around: &Around<'_>) -> Result<F
     } else {
         let of_run = |one: &Budget| matches!(one.place, Place::Run(run) if runs.contains(&run));
         let of_project = |one: &Budget| matches!(one.place, Place::Project(_));
-        let from = (!once.iter().any(of_run)).then_some(at);
-        let lines = (around.lines)(from).map_err(NoFacts::NoSpend)?;
-        if once.iter().any(of_project) {
-            let today = around.zone.day(at);
-            let of_today = |line: &&CostLine| {
-                let cost = &line.amounts.cost;
-                let spent = cost.money != Money::ZERO || cost.unpriced != Count::ZERO;
-                spent && around.zone.day(line.last_at) == today
-            };
-            unplaced.extend(lines.iter().filter(of_today).map(|line| line.project));
-        }
-        let spends = Spends::of(&lines, &above, around.held, around.zone, prices);
+        let is_of_project = once.iter().any(of_project);
+        let asked = Asked {
+            day: around.zone.day(at),
+            runs: &runs,
+            projects: &projects,
+            held: around.held,
+        };
+        let kept = (around.kept).and_then(|kept| Some((kept, kept.spends(asked, known, prices)?)));
+        let spends = if let Some((kept, spends)) = kept {
+            if is_of_project {
+                unplaced.extend(kept.projects_on(asked.day));
+            }
+            spends
+        } else {
+            let from = (!once.iter().any(of_run)).then_some(at);
+            let mut lines = (around.lines)(from).map_err(NoFacts::NoSpend)?;
+            for line in &mut lines {
+                line.run = known.counts_as(line.run);
+            }
+            if is_of_project {
+                let of_today = |line: &&CostLine| {
+                    let cost = &line.amounts.cost;
+                    let spent = cost.money != Money::ZERO || cost.unpriced != Count::ZERO;
+                    spent && around.zone.day(line.last_at) == asked.day
+                };
+                unplaced.extend(lines.iter().filter(of_today).map(|line| line.project));
+            }
+            Spends::of(&lines, &above, around.held, around.zone, prices)
+        };
         (spends, (around.types)())
     };
     let over = runs.iter().skip(1).filter_map(|one| started(*one));
@@ -394,6 +412,37 @@ impl Facts {
     /// The time of the daemon that they are of.
     pub fn at(&self) -> Timestamp {
         self.at
+    }
+
+    /// The projects without a place whose work of the day spent something.
+    #[cfg(test)]
+    pub fn unplaced(&self) -> &BTreeSet<ProjectId> {
+        &self.unplaced
+    }
+
+    /// What each place that holds the work and has a budget has spent.
+    #[cfg(test)]
+    pub fn spent(&self) -> Vec<(Place, Spent, Vec<Unpriced>)> {
+        let holds = Holds::default();
+        let weighed = Weighed {
+            spends: &self.spends,
+            holds: &holds,
+        };
+        let day = self.zone.day(self.at);
+        let runs = self.runs.iter().map(|run| Place::Run(*run));
+        let projects = self.projects.iter().map(|one| Place::Project(*one));
+        let accounts = self.accounts.iter().map(|one| Place::Account(one.id));
+        let of = |place: Place| {
+            let (spent, day) = match place {
+                Place::Run(run) => (weighed.run(run), None),
+                Place::Project(project) => (weighed.project(project, day), Some(day)),
+                Place::Account(account) => (weighed.account(account, day), Some(day)),
+            };
+            (place, spent, weighed.unpriced(place, day))
+        };
+        let has_budget = |place: &Place| self.budgets.iter().any(|one| one.place == *place);
+        let places = runs.chain(projects).chain(accounts).filter(has_budget);
+        places.map(of).collect()
     }
 
     /// The places whose budgets hold the worker: its runs, its projects, and the account of its
@@ -912,6 +961,24 @@ mod tests {
         world.spent.clear();
         let facts = world.facts(at(10)).expect("the facts of a test");
         assert!(facts.unread.is_some(), "{RULES}");
+    }
+
+    /// A branch brings two projects, the one below the other. The main checkout has neither, and the cap of
+    /// the upper one holds the work of the lower.
+    #[test]
+    fn a_project_that_the_worktree_alone_has_holds_the_work_below_it() {
+        let mut world = World::new("placing-of-a-branch");
+        world.in_a_worktree(2, "name = \"web\"\nparent = \"shop\"\n");
+        let site = "name = \"site\"\nparent = \"shop/web\"\n[limits]\nbudget_per_day_usd = 100\n";
+        world.writes("tree/site/.hive/project.toml", &declares(3, site));
+        let app = "name = \"app\"\nparent = \"shop/web/site\"\n";
+        world.writes("tree/site/app/.hive/project.toml", &declares(4, app));
+        world.checkouts = vec!["tree/site/app", "main", "tree/site"];
+        world.project = 4;
+        for (spent, wanted) in [(100_000_000, None), (1_000_000, Some(Tier::Deep))] {
+            world.spent = vec![(12, at(6), spent)];
+            assert_eq!(tier(&of_reviewer(&world)), wanted, "{spent}: {RULES}");
+        }
     }
 
     /// A file of a worktree that disagrees leaves the project out of the tree for each checkout of it, so a

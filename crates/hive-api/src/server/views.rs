@@ -714,6 +714,27 @@ pub(crate) fn cost_lines_within(
         .collect()
 }
 
+/// The lines of cost of the sessions `sessions` alone, as [`cost_lines`] gives them, at the cost of the
+/// runs that these sessions and the agents of their events count in and not of memory: what one that
+/// keeps sums of the lines reads after a batch.
+pub fn cost_lines_of_sessions(
+    state: &Projected<'_>,
+    sessions: &BTreeSet<SessionId>,
+) -> Vec<CostLine> {
+    let mut runs = BTreeSet::new();
+    for session in sessions {
+        let of_requests = (state.cost.chain(*session).into_iter())
+            .flat_map(|chain| chain.parts.keys().filter_map(|(agent, _, _)| *agent));
+        let of_status = state.cost.status_cost(*session);
+        let agents = of_requests.chain(of_status.and_then(|status| status.agent));
+        let of_agents = agents.filter_map(|agent| state.tree.agent(agent));
+        runs.extend(of_agents.map(|node| node.agent.run));
+        runs.extend(state.tree.run_and_agent(*session).map(|(run, _)| run));
+    }
+    let reading = Reading::of_runs(state, &runs, sessions);
+    reading.lines.iter().map(cost_line).collect()
+}
+
 /// The lines of cost of the sessions that `of` takes, as [`cost_lines`] gives them, in its order.
 pub(crate) fn cost_lines_of(
     reading: &Reading<'_>,

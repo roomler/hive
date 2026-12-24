@@ -1175,7 +1175,6 @@ fn folded_lines(
         return Ok(Vec::new());
     };
     let (after, until) = days(from, to);
-    let accounts = &state.world.accounts;
     let mut lines = Vec::new();
     rows.each(
         COSTS,
@@ -1183,19 +1182,75 @@ fn folded_lines(
         after,
         &Narrow::default(),
         SCAN,
-        |row, mut line: CostLine| {
+        |row, line: CostLine| {
             let past = until.is_some_and(|until| row.place.at.is_none_or(|at| at > until));
-            let held = row
-                .session
-                .is_some_and(|session| held(state, &Key::Session(session)));
-            if !past && !held {
-                line.account = line.account.map(|account| listed(accounts, &account));
-                lines.push(line);
+            if !past {
+                lines.extend(folded_line(state, row, line));
             }
             !past
         },
     )?;
     Ok(lines)
+}
+
+/// A line of cost of a row with its account as the accounts of the world list it, or `None` where
+/// memory holds its session.
+fn folded_line(state: &Projected<'_>, row: &Row, mut line: CostLine) -> Option<CostLine> {
+    let is_held = row
+        .session
+        .is_some_and(|session| held(state, &Key::Session(session)));
+    let accounts = &state.world.accounts;
+    line.account = line.account.map(|account| listed(accounts, &account));
+    (!is_held).then_some(line)
+}
+
+/// The lines of cost of the rows that `narrow` takes, of the sessions that memory does not hold.
+fn folded_lines_of(state: &Projected<'_>, narrow: &Narrow) -> Result<Vec<CostLine>, Problem> {
+    let mut lines = Vec::new();
+    if let Some(rows) = state.rows {
+        let order = Order::OldestFirst;
+        rows.each(COSTS, order, None, narrow, SCAN, |row, line: CostLine| {
+            lines.extend(folded_line(state, row, line));
+            true
+        })?;
+    }
+    Ok(lines)
+}
+
+/// The lines of cost of one folded session, or none where memory holds it or no row does, at the cost
+/// of its rows and not of all that folded: what one that keeps sums of the lines reads of a session
+/// that the log speaks of and that memory does not hold.
+///
+/// # Errors
+///
+/// Where a row does not read.
+pub fn cost_lines_of_session(
+    state: &Projected<'_>,
+    session: SessionId,
+) -> Result<Vec<CostLine>, Problem> {
+    let narrow = Narrow {
+        session: Some(session),
+        ..Narrow::default()
+    };
+    folded_lines_of(state, &narrow)
+}
+
+/// The folded sessions with a line of cost in a run, at the cost of the rows of that run: what one
+/// that keeps sums of the lines reads where a run stands again.
+///
+/// # Errors
+///
+/// Where a row does not read.
+pub fn sessions_of_cost_in(
+    state: &Projected<'_>,
+    run: RunId,
+) -> Result<BTreeSet<SessionId>, Problem> {
+    let narrow = Narrow {
+        run: Some(run),
+        ..Narrow::default()
+    };
+    let lines = folded_lines_of(state, &narrow)?.into_iter();
+    Ok(lines.map(|line| line.session).collect())
 }
 
 /// The accounts ([`super::read::Views::accounts`]).

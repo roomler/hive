@@ -1,0 +1,60 @@
+//! The runs as the daemon knows them ([`Runs`]): what stands above one, and as which run one counts.
+//!
+//! The tree knows a run until it folds, a day after its end, and the starts of the log know it after that
+//! ([`Told::run`]). A session that continues another one takes the run that Hive opened around it into the
+//! run of that one, by the joins of the tree. So each run is taken as the one that it counts as, for what
+//! it spent and for what stands above it: a row of cost that was written before the join names the run of
+//! then.
+
+use std::collections::BTreeSet;
+
+use hive_core::id::RunId;
+use hive_router::budget::Above;
+use hive_store::projections::tree::Tree;
+
+use super::budgets::{Run, Told};
+
+/// The runs of the tree and of the log (the module doc).
+#[derive(Clone, Copy, Debug)]
+pub struct Runs<'a> {
+    /// The runs that stand, with their joins.
+    pub tree: &'a Tree,
+    /// The start of each run.
+    pub told: &'a Told,
+}
+
+impl Runs<'_> {
+    /// What the start of a run says, or `None` where the log holds none.
+    pub fn started(&self, run: RunId) -> Option<Run> {
+        let of_tree = self.tree.run(run).map(|run| Run {
+            project: run.project,
+            at: run.started_at,
+            parent: run.parent,
+        });
+        of_tree.or_else(|| self.told.run(run))
+    }
+
+    /// The run that a run counts as.
+    pub fn counts_as(&self, run: RunId) -> RunId {
+        self.tree.run(run).map_or(run, |shown| shown.id)
+    }
+
+    /// The runs that count as a run, without that one.
+    pub fn absorbed(&self, run: RunId) -> BTreeSet<RunId> {
+        self.tree.runs_absorbed_into(run)
+    }
+
+    /// What stands right above a run.
+    pub fn above(&self, run: RunId) -> Above {
+        let Some(run) = self.started(run) else {
+            return Above::Unknown;
+        };
+        let over = run.parent.map(|over| self.counts_as(over));
+        over.map_or(Above::First, Above::Run)
+    }
+
+    /// The run that a run counts as, and each above it, the nearest first.
+    pub fn line(&self, run: RunId) -> Vec<RunId> {
+        hive_router::budget::line(self.counts_as(run), &|run| self.above(run)).0
+    }
+}
