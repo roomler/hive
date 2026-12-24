@@ -29,7 +29,7 @@ const DEFINITION_ENDINGS: [&str; 4] = ["toml", "yaml", "yml", "md"];
 
 /// Loads roots once (the module doc of `crate::registry`).
 pub(super) fn load(kinds: &Kinds, roots: &[Root], files: &dyn Files) -> Snapshot {
-    let (roots, mut said) = roots_of(kinds, roots, &[], files);
+    let (roots, _, mut said) = roots_of(kinds, roots, &[], files);
     let (mut read_files, refused) = shipped(kinds);
     said.extend(refused);
     for root in &roots {
@@ -153,7 +153,8 @@ fn order(origin: &Origin, path: Option<&FilePath>) -> (u8, PathBuf, String) {
 }
 
 /// The roots asked for, each once, with the kept projects of each home, in the order of a
-/// snapshot, and what is said of the folders of the kept projects that the walk left out. A root
+/// snapshot, the canonical path of each root asked for, in the order in which they were given, and
+/// what is said of the folders of the kept projects that the walk left out. A root
 /// is its folder, whatever spelling named it: two roots of one scope whose folders have one
 /// canonical path are one, under the spelling that came first ([`Root::is`]). A kept project of
 /// `before`, the roots of the snapshot before, stays one where the walk may have missed it.
@@ -162,12 +163,16 @@ pub(crate) fn roots_of(
     roots: &[Root],
     before: &[Root],
     files: &dyn Files,
-) -> (Vec<Root>, Vec<Said>) {
+) -> (Vec<Root>, Vec<PathBuf>, Vec<Said>) {
     // Each root is asked for its folder once, and not once for each other root.
+    let places: Vec<PathBuf> = roots.iter().map(|root| root.place(files)).collect();
     let mut known = BTreeSet::new();
-    let is_new =
-        |root: &&Root| known.insert((root.in_repository(), root.scope(), root.place(files)));
-    let once: Vec<&Root> = roots.iter().filter(is_new).collect();
+    let once: Vec<&Root> = roots
+        .iter()
+        .zip(&places)
+        .filter(|(root, place)| known.insert((root.in_repository(), root.scope(), *place)))
+        .map(|(root, _)| root)
+        .collect();
     let mut all: BTreeSet<Root> = once.iter().copied().cloned().collect();
     let mut said = Vec::new();
     for root in once {
@@ -177,14 +182,14 @@ pub(crate) fn roots_of(
             said.extend(stops);
         }
     }
-    (in_order(all), said)
+    (in_order(all), places, said)
 }
 
 /// Roots in the order of a snapshot: the home, then the kept projects and the repositories by
 /// their folder.
 pub(crate) fn in_order(roots: BTreeSet<Root>) -> Vec<Root> {
     let mut all: Vec<Root> = roots.into_iter().collect();
-    all.sort_by_key(|root| rank(&Origin::Root(root.clone())));
+    all.sort_by_cached_key(|root| rank(&Origin::Root(root.clone())));
     all
 }
 
@@ -1306,7 +1311,8 @@ mod tests {
                 ("projects/loose/router.toml", ""),
             ],
         );
-        let (roots, said) = roots_of(&kinds(), &[Root::Home(PathBuf::from("home"))], &[], &memory);
+        let (roots, _, said) =
+            roots_of(&kinds(), &[Root::Home(PathBuf::from("home"))], &[], &memory);
         assert_eq!(
             roots,
             [

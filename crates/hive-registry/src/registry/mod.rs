@@ -105,12 +105,12 @@
 //!
 //! A checkout that a session starts in is added in two phases too
 //! ([`Registry::add_repository_shared`]), and lists no root but its own. Under the lock it takes
-//! the roots. Outside the lock it checks the checkout against them, as a checkout is one root
-//! however it is spelt, and lists and reads the `.hive/` folder of the checkout alone. Under the
-//! lock again it checks the checkout against the roots that were added since, makes it a root, and
-//! swaps in the snapshot that stands with the files of the checkout: the files of the other roots,
-//! and what was said of them, are taken over from that snapshot as they are, and a change of
-//! theirs is the next scan's. So a listing of the home that takes long holds no session that adds
+//! the roots that the checkout may be, as a checkout is one root however it is spelt. Outside the
+//! lock it lists and reads the `.hive/` folder of the checkout alone. Under the lock again it
+//! checks the checkout against the roots that were added since, makes it a root, and swaps in the
+//! snapshot that stands with the files of the checkout: the files of the other roots, and what was
+//! said of them, are taken over from that snapshot as they are, and a change of theirs is the next
+//! scan's. So a listing of the home that takes long holds no session that adds
 //! its checkout, and a listing of the checkout holds no reader of the registry and no scan.
 //!
 //! What a scan or another add put in first stands. A scan that ended between the two phases stands
@@ -118,6 +118,16 @@
 //! added and ends after it is dropped, as above. Where another add made the checkout a root first,
 //! this one adds nothing and gives the snapshot that stands. [`Registry::add_repository`] is the
 //! same two phases, for a caller that owns the registry.
+//!
+//! What it asks of the file system does not grow with the roots. Two spellings name one checkout
+//! where their folders have one canonical path, and the registry keeps the canonical path of each
+//! root beside it, as it was asked last: when the root was added, and at each scan since. So an add
+//! asks for the path of its own checkout, and again for that of a root alone whose kept path is the
+//! same under another spelling, since a link may lead elsewhere by now. A folder that was moved
+//! behind a link, and a link that leads elsewhere, are seen at the next scan, which asks for every
+//! path again and keeps it, also where the scan is dropped for a checkout that was added meanwhile.
+//! A checkout that is added before that scan under the new path of a root is a root beside it until
+//! the scan makes the two one.
 
 mod load;
 mod scan;
@@ -316,18 +326,50 @@ pub struct Added {
     /// Whether this call made the checkout a root: `false` where it was one already, as where
     /// another call made it one first.
     pub new: bool,
+    /// The root that the checkout is: under the spelling that it was first given, by which the snapshot
+    /// names it.
+    pub root: Root,
 }
 
 /// The definitions of a daemon, kept current by scans.
 #[derive(Debug)]
 pub struct Registry {
     kinds: Kinds,
-    roots: Vec<Root>,
+    /// The roots in the order in which they were added, which only grow.
+    roots: Vec<Listed>,
     current: Arc<Snapshot>,
     scans: u64,
     next: Timestamp,
     /// The files that the kinds ship, read once: they change only with the binary.
     shipped: Arc<scan::Shipped>,
+}
+
+/// A root of a registry, with the canonical path of the folder that names it.
+#[derive(Clone, Debug)]
+struct Listed {
+    root: Root,
+    /// The path as it was asked last (the module doc, A checkout added in two phases), or the folder as
+    /// it is spelt where it had none.
+    place: PathBuf,
+}
+
+impl Listed {
+    /// The root, with its path asked for now.
+    fn asked(root: Root, files: &dyn Files) -> Self {
+        let place = root.place(files);
+        Self { root, place }
+    }
+
+    /// Whether the two are repositories whose paths, as they were asked last, are one.
+    fn may_be(&self, other: &Self) -> bool {
+        self.root.in_repository() && other.root.in_repository() && self.place == other.place
+    }
+
+    /// The first of `like` that is this root: by its spelling, or by its path, which is asked for now.
+    fn first_of(&self, like: Vec<Root>, files: &dyn Files) -> Option<Root> {
+        let is_it = |root: &Root| *root == self.root || root.place(files) == self.place;
+        like.into_iter().find(is_it)
+    }
 }
 
 impl Registry {
@@ -336,7 +378,11 @@ impl Registry {
         let shipped = Arc::new(scan::Shipped::of(&kinds));
         Self {
             kinds,
-            roots: vec![Root::Home(home.to_owned())],
+            // The load asks for its path.
+            roots: vec![Listed {
+                root: Root::Home(home.to_owned()),
+                place: home.to_owned(),
+            }],
             current: Arc::new(Snapshot::default()),
             scans: 0,
             next: Timestamp::MIN,
@@ -346,18 +392,31 @@ impl Registry {
 
     /// Loads every root, and sets the first scan [`crate::version::SCAN_EVERY_MS`] after `at`.
     pub fn load(&mut self, files: &dyn Files, at: Timestamp) -> Arc<Snapshot> {
-        let snapshot = scan::refresh(
+        let (snapshot, places) = scan::refresh(
             &self.kinds,
-            &self.roots,
+            &self.asked_for(),
             &self.shipped,
             &Snapshot::default(),
             files,
             true,
         );
         self.current = Arc::new(snapshot);
+        self.keep(places);
         self.scans = 0;
         self.next = after_a_scan(at);
         self.current()
+    }
+
+    /// The roots, in the order in which they were added.
+    fn asked_for(&self) -> Vec<Root> {
+        self.roots.iter().map(|known| known.root.clone()).collect()
+    }
+
+    /// Keeps the canonical paths of the first roots, in their order, as a scan asked for them.
+    fn keep(&mut self, places: Vec<PathBuf>) {
+        for (known, place) in self.roots.iter_mut().zip(places) {
+            known.place = place;
+        }
     }
 
     /// The definitions as they stand: what a run that starts now takes and keeps.
@@ -370,55 +429,63 @@ impl Registry {
     /// `crate::file::repository_of` found, before the run is filed. Only the `.hive/` folder of the
     /// checkout is listed and read: the files of the other roots are taken over from the snapshot
     /// as it stands, and a change of theirs is the next scan's. A checkout is one root however it
-    /// is spelt ([`Root::is`]), and keeps the spelling it was first given. The registry is loaded
-    /// first ([`Registry::load`]): on a registry never loaded, the snapshot holds the checkout alone,
+    /// is spelt (the module doc, A checkout added in two phases), and keeps the spelling it was first
+    /// given. The registry is loaded first ([`Registry::load`]): on a registry never loaded, the snapshot holds the checkout alone,
     /// and neither the home nor the shipped files until the next scan.
     pub fn add_repository(&mut self, checkout: &Path, files: &dyn Files) -> Arc<Snapshot> {
-        let root = Root::Repository(checkout.to_owned());
-        if self.roots.iter().any(|known| known.is(&root, files)) {
+        let new = Listed::asked(Root::Repository(checkout.to_owned()), files);
+        if new.first_of(self.like(0, &new), files).is_some() {
             return self.current();
         }
-        let alone = scan::alone(&self.kinds, &root, files);
-        self.end_add(root, alone).snapshot
+        let alone = scan::alone(&self.kinds, &new.root, files);
+        self.end_add(new, alone).snapshot
+    }
+
+    /// The roots past the first `checked` that have the spelling of the checkout `new`, or had its path when
+    /// they were asked last, in the order of the roots. Nothing here works on the file system.
+    fn like(&self, checked: usize, new: &Listed) -> Vec<Root> {
+        let since = self.roots.get(checked..).unwrap_or_default();
+        (since.iter())
+            .filter(|known| known.root == new.root || known.may_be(new))
+            .map(|known| known.root.clone())
+            .collect()
     }
 
     /// Adds a checkout as [`Registry::add_repository`] does, to the registry behind the lock
     /// `registry`, in two phases (the module doc, A checkout added in two phases): the lock is held
-    /// to take the roots, and to check the roots added since and swap in the snapshot, and for no
-    /// work on the file system.
+    /// to check the roots, and to check the roots added since and swap in the snapshot, and for no
+    /// work on the file system. What it asks of the file system does not grow with the roots.
     pub fn add_repository_shared(
         registry: &Mutex<Self>,
         checkout: &Path,
         files: &dyn Files,
     ) -> Added {
-        let root = Root::Repository(checkout.to_owned());
-        let (kinds, roots) = {
-            let registry = locked(registry);
-            (registry.kinds.clone(), registry.roots.clone())
-        };
-        let one_of = |roots: &[Root]| roots.iter().any(|known| known.is(&root, files));
-        let known = || Added {
-            snapshot: locked(registry).current(),
-            new: false,
-        };
-        if one_of(&roots) {
-            return known();
-        }
-        let alone = scan::alone(&kinds, &root, files);
+        let new = Listed::asked(Root::Repository(checkout.to_owned()), files);
+        let mut read = None;
         // The roots of a registry only grow, so the ones added since are those past the ones that
-        // were checked. They are checked outside the lock, and the lock is taken again.
-        let mut checked = roots.len();
+        // were checked.
+        let mut checked = 0;
         loop {
             let mut held = locked(registry);
-            let since = held.roots.get(checked..).unwrap_or_default().to_vec();
-            if since.is_empty() {
-                return held.end_add(root, alone);
+            let like = held.like(checked, &new);
+            if like.is_empty()
+                && let Some(alone) = read.take()
+            {
+                return held.end_add(new, alone);
             }
+            checked = held.roots.len();
+            let kinds = held.kinds.clone();
             drop(held);
-            if one_of(&since) {
-                return known();
+            if let Some(root) = new.first_of(like, files) {
+                return Added {
+                    snapshot: locked(registry).current(),
+                    new: false,
+                    root,
+                };
             }
-            checked += since.len();
+            if read.is_none() {
+                read = Some(scan::alone(&kinds, &new.root, files));
+            }
         }
     }
 
@@ -426,7 +493,7 @@ impl Registry {
     pub fn repositories(&self) -> Vec<PathBuf> {
         self.roots
             .iter()
-            .filter_map(|root| match root {
+            .filter_map(|known| match &known.root {
                 Root::Repository(checkout) => Some(checkout.clone()),
                 _ => None,
             })
@@ -474,7 +541,7 @@ impl Registry {
         self.next = after_a_scan(at);
         Scan {
             kinds: self.kinds.clone(),
-            roots: self.roots.clone(),
+            roots: self.asked_for(),
             shipped: Arc::clone(&self.shipped),
             before: self.current(),
             counted: self.scans,
@@ -491,9 +558,15 @@ impl Registry {
             before,
             counted,
             after,
+            places,
             found,
         } = scanned;
-        if !Arc::ptr_eq(&before, &self.current) || self.scans != counted {
+        if self.scans != counted {
+            return None;
+        }
+        // A checkout that was added since changes nothing of where the roots before it lie.
+        self.keep(places);
+        if !Arc::ptr_eq(&before, &self.current) {
             return None;
         }
         self.scans = self.scans.saturating_add(1);
@@ -515,13 +588,15 @@ impl Registry {
 
     /// Makes a checkout whose files were read, and which is none of the roots, a root, and swaps
     /// in the snapshot that stands with its files (the module doc, A checkout added in two phases).
-    fn end_add(&mut self, root: Root, alone: scan::Alone) -> Added {
+    fn end_add(&mut self, new: Listed, alone: scan::Alone) -> Added {
+        let root = new.root.clone();
         let snapshot = scan::with_root(&self.kinds, &self.current, root.clone(), alone);
-        self.roots.push(root);
+        self.roots.push(new);
         self.current = Arc::new(snapshot);
         Added {
             snapshot: self.current(),
             new: true,
+            root,
         }
     }
 }
@@ -547,11 +622,13 @@ struct Scan {
 }
 
 /// A scan whose files were read: the snapshot that it read against, the count of scans that it
-/// began at, the snapshot that it made, and what it found between the two snapshots.
+/// began at, the snapshot that it made, the canonical path of each root that it read, in their order,
+/// and what it found between the two snapshots.
 struct Scanned {
     before: Arc<Snapshot>,
     counted: u64,
     after: Snapshot,
+    places: Vec<PathBuf>,
     found: Found,
 }
 
@@ -571,7 +648,7 @@ impl Scan {
     /// The first phase of a scan: every root listed, each file stamped, the files that are due
     /// read, and the snapshot made and compared with the one that it read against.
     fn read(self, files: &dyn Files) -> Scanned {
-        let after = scan::refresh(
+        let (after, places) = scan::refresh(
             &self.kinds,
             &self.roots,
             &self.shipped,
@@ -601,6 +678,7 @@ impl Scan {
             before: self.before,
             counted: self.counted,
             after,
+            places,
             found,
         }
     }

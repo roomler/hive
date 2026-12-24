@@ -42,7 +42,7 @@ impl Shipped {
 /// and does not load, and loaded before, keeps the definition, the version and the places it had,
 /// with the problems of its new text. A file that the listing may have missed, since its folder
 /// could not be listed, is taken over as it was: only a listing that saw the folder says that a file
-/// is gone.
+/// is gone. Beside it stands the canonical path of each of `roots`, in their order.
 pub(super) fn refresh(
     kinds: &Kinds,
     roots: &[Root],
@@ -50,13 +50,13 @@ pub(super) fn refresh(
     before: &Snapshot,
     files: &dyn Files,
     every: bool,
-) -> Snapshot {
+) -> (Snapshot, Vec<PathBuf>) {
     let mut earlier: BTreeMap<&Origin, BTreeMap<&FilePath, &Arc<FileState>>> = BTreeMap::new();
     for file in &before.files {
         let of_root = earlier.entry(&file.origin).or_default();
         of_root.insert(&file.path, file);
     }
-    let (roots, mut said) = load::roots_of(kinds, roots, &before.roots, files);
+    let (roots, places, mut said) = load::roots_of(kinds, roots, &before.roots, files);
     said.extend(shipped.refused.iter().cloned());
     let mut read_files = shipped.files.clone();
     for root in &roots {
@@ -121,7 +121,8 @@ pub(super) fn refresh(
         .iter()
         .filter_map(|root| lies(root, before, files, every))
         .collect();
-    load::assemble(kinds, roots, checkouts, read_files, said)
+    let snapshot = load::assemble(kinds, roots, checkouts, read_files, said);
+    (snapshot, places)
 }
 
 /// Whether a file holds the bytes that it held when it was read last.
