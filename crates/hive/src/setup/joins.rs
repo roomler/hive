@@ -3,9 +3,9 @@
 //!
 //! | Item | Block | Used by | What it is |
 //! |---|---|---|---|
-//! | [`pause`] | B14 | `steps.rs`, `remove.rs` | the one wait of real time outside the runtime, between two tries of a step that the system refused |
+//! | [`pause`] | B14 | `steps.rs`, `remove.rs`, `record.rs` | the one wait of real time outside the runtime, between two tries of a step that the system refused |
 //! | `HomeLock` | B14 | `steps.rs` | the lock of a home, which its daemon holds as long as it runs |
-//! | `make_own_folder`, `write_own`, `read_own` | B14 | `record.rs` | a folder and a file of the home, with the rights of the home, and the reading of a file of the home that refuses a link and a file that is not the user's own |
+//! | `make_own_folder`, `create_own`, `read_own` | B14 | `record.rs` | a folder and a file of the home, with the rights of the home, and the reading of a file of the home that refuses a link and a file that is not the user's own |
 //! | `let_others_write` | B14 | the tests of `record.rs` | a file of the home that others may change, on every system: on Windows through the DACL of the file |
 //! | [`is_hives_own_handler`], [`is_hives_own_status_line`] | B12 | `harness.rs` | whose an entry of a profile of Claude Code is |
 //! | [`names_profile`] | B12 | `harness.rs` | whether a status line that is not as setup wrote it is of a profile all the same |
@@ -15,7 +15,7 @@
 
 #[cfg(test)]
 pub(crate) use crate::daemon::home::testing::let_others_write;
-pub(crate) use crate::daemon::home::{make_own_folder, read_own, write_own};
+pub(crate) use crate::daemon::home::{create_own, make_own_folder, read_own};
 pub(crate) use crate::daemon::lock::HomeLock;
 pub use crate::daemon::sources::pause;
 pub(crate) use crate::setup::claude::files::{Files, OsFiles};

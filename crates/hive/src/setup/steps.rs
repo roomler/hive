@@ -2282,6 +2282,9 @@ impl Doer for Real {
             Step::Child { program, words } if words.iter().any(|word| word == "--undo") => {
                 self.child_or_this(program, words, output)
             }
+            Step::Child { program, words } if harness::set_up_by(words).is_some() => self
+                .child(program, words, output)
+                .or_else(|error| self.set_up_meanwhile(program, words, error)),
             Step::Child {
                 program,
                 words: child,
@@ -2411,6 +2414,36 @@ fn stopped(
 }
 
 impl Real {
+    /// What a `setup claude` that failed with `error` comes to. The plan read the profile before, and
+    /// where a setup was killed, its own `setup claude` may run on and write the entries after that
+    /// look. Entries that are whole, name this program and this home and have their record in it are
+    /// what the step was to make, so it is done. What to do with any others, setup finds when it is run again. That
+    /// is said in the place of the words of the child, which send the person to undo.
+    fn set_up_meanwhile(
+        &self,
+        program: &Path,
+        words: &[OsString],
+        error: io::Error,
+    ) -> io::Result<Done> {
+        let Some(profile) = harness::set_up_by(words) else {
+            return Err(error);
+        };
+        let default = self.user.as_ref().map(|user| user.join(".hive"));
+        let named = (default.as_ref() != Some(&self.home)).then_some(self.home.as_path());
+        let known = harness::Known::of(&self.home, profile, program);
+        match harness::read(profile, program, named, &known) {
+            // Without its record an undo could not give the person's status line back.
+            harness::Profile::Set if harness::keeps(&self.home, profile) => Ok(Done::Nothing),
+            harness::Profile::Other(_) | harness::Profile::Part(_) => {
+                Err(io::Error::other(format!(
+                    "{} came to hold entries of Hive while setup ran, as from an earlier setup that was ended: setup run again is safe, and puts them right or says what comes first",
+                    profile.display()
+                )))
+            }
+            _ => Err(error),
+        }
+    }
+
     /// Runs `program` with `words` that stop the daemon, as [`Real::child_or_this`] does. Windows
     /// holds the binary until the process of the daemon has ended, which follows the stop that the
     /// child waits for, so there it then waits at most `most` for that process too

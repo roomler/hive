@@ -92,6 +92,7 @@ const MADE: &[&str] = &[
     "setup/claude/0123456789abcdef/chained.json",
     "setup/claude/0123456789abcdef/http.json",
     "setup/install.json.new",
+    "setup/install.json.4711.new",
     "setup/install.json",
 ];
 
@@ -195,7 +196,7 @@ fn real(path: &str) -> Option<Vec<u8>> {
         "test".to_owned()
     } else if path == "ids.json.new" {
         r#"{"node":"one","person":"two","unfiled":"three"}"#.to_owned()
-    } else if path == "setup/install.json.new" {
+    } else if path.starts_with("setup/install.json.") {
         let record = record::Record::new(None, "/a sh\u{f6}p/hive".into());
         serde_json::to_string_pretty(&record).expect("a record")
     } else {

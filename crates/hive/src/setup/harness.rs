@@ -1479,6 +1479,18 @@ pub fn words(profile: &Path, undo: bool) -> Vec<OsString> {
     words
 }
 
+/// The profile that the words of a child set up ([`words`] without `undo`).
+pub fn set_up_by(words: &[OsString]) -> Option<&Path> {
+    match words {
+        [setup, claude, flag, profile]
+            if setup == WORDS[0] && claude == WORDS[1] && flag == "--config-dir" =>
+        {
+            Some(Path::new(profile))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// An invented key in the header of a hook of the form http.
