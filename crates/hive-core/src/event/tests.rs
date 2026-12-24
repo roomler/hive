@@ -1231,6 +1231,21 @@ pub(crate) const TABLE: &[Row] = &[
         &[By::Nobody],
     ),
     (
+        "session.handed_off",
+        Depth::Session,
+        Depth::Session,
+        Who::Either,
+        Keying::Unkeyed,
+        &[
+            By::Nobody,
+            By::Person,
+            By::OwnAgent,
+            By::OtherAgent,
+            By::Schedule,
+            By::Rule,
+        ],
+    ),
+    (
         "budget.set",
         Depth::Installation,
         Depth::Run,

@@ -2549,6 +2549,39 @@
     },
     {
       "properties": {
+        "agent": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "data": {
+          "$ref": "#/$defs/session.handed_off"
+        },
+        "kind": {
+          "const": "session.handed_off"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "run",
+        "agent",
+        "session"
+      ]
+    },
+    {
+      "properties": {
         "actor": {
           "$ref": "#/$defs/Actor"
         },
@@ -11575,6 +11608,25 @@
       "required": [
         "about",
         "on"
+      ]
+    },
+    "session.handed_off": {
+      "description": "`session.handed_off`: a session wrote its handoff, and Hive kept the document as a body, a kind\nthat only Hive writes.\n\nHive asks the agent for the handoff in a prompt (`session.prompted`), and writes this kind once\nthe turn that answered has ended and the document is stored, after the sanitizer. A session can\nhand off more than once, and the last one stands. **A handoff is current while no prompt of its\nsession comes after this event**: the session did nothing since, so the document says how it\nstands. The turn that wrote the handoff ended before the event, and does not count against it.\n\nThe event says nothing of a rotation. A session can write a handoff and go on, as one that stood\nidle, or end days later. Where a later generation starts from the document, its\n`session.launched` names the same body in `carry`. A pack has no such event: it is built when it\nis used.\n\nThe actor is none, a person, an agent, a schedule or a rule: who asked for the handoff. The kind\nhas no key and a made id. Serialised as `{\"body\":\"sha256:...\",\"complete\":true}`.",
+      "type": "object",
+      "properties": {
+        "body": {
+          "description": "The handoff, as a body.",
+          "$ref": "#/$defs/BodyRef"
+        },
+        "complete": {
+          "description": "Whether the agent wrote every section of it, and Hive filled none from the transcript.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "body",
+        "complete"
       ]
     },
     "session.interrupted": {

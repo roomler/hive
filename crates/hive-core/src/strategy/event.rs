@@ -123,6 +123,10 @@ fn spine_kinds() -> Vec<Generator> {
             }),
         ),
         kind(
+            (super::body::body_ref(), any::<bool>())
+                .prop_map(|(body, complete)| session::HandedOff { body, complete }),
+        ),
+        kind(
             proptest::option::of(external_id()).prop_map(|harness_id| turn::Started { harness_id }),
         ),
         kind(turn_ended()),
@@ -830,7 +834,7 @@ pub const ALSO_HIVE: [&str; 3] = ["agent.started", "agent.finished", "session.en
 /// record of a workspace, the progress of an import, the events of a timer, the record of the
 /// definitions of a run, the confirmation and the lapse of standing rules, the confirmation of the
 /// templates, and the turn of the setting steer alone hold their source in their own checks.
-pub const ONLY_HIVE: [&str; 53] = [
+pub const ONLY_HIVE: [&str; 54] = [
     "session.launched",
     "placement.decided",
     "schedule.fired",
@@ -873,6 +877,7 @@ pub const ONLY_HIVE: [&str; 53] = [
     "session.interrupted",
     "run.defined",
     "session.met",
+    "session.handed_off",
     "budget.set",
     "budget.reached",
     "budget.refused",

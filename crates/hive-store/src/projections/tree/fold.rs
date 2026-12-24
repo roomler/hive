@@ -1454,6 +1454,7 @@ fn subject(data: &Data) -> Option<Named> {
         | Data::SessionPrompted(_)
         | Data::SessionPromptReached(_)
         | Data::SessionInterrupted(_)
+        | Data::SessionHandedOff(_)
         | Data::TurnStarted(_)
         | Data::TurnEnded(_)
         | Data::ToolCalled(_)

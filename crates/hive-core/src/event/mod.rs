@@ -430,6 +430,8 @@ kinds! {
     RunDefined(run::Defined),
     /// `session.met`
     SessionMet(session::Met),
+    /// `session.handed_off`
+    SessionHandedOff(session::HandedOff),
     /// `budget.set`
     BudgetSet(budget::Set),
     /// `budget.reached`
