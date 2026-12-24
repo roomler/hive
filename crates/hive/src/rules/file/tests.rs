@@ -1,9 +1,12 @@
 use std::path::Path;
 
+use hive_core::event::placement::Level;
 use hive_core::name::TemplateName;
 use hive_core::time::Duration;
 use hive_registry::file::{Files, Memory};
-use hive_registry::kinds::rules::{ANSWERS_NAME, GUARD_NAME, POINTS, Wait as KindWait};
+use hive_registry::kinds::rules::{
+    ANSWERS_NAME, GUARD_NAME, POINTS, ROUTER_NAME, Wait as KindWait,
+};
 use hive_rules::contract::{Point, Runner, Wait};
 use hive_rules::list::Origin;
 use hive_rules::points::NAMES;
@@ -56,6 +59,11 @@ fn the_registry_knows_the_points_as_the_rules_do() {
         hive_rules::guard::answers::NAME,
         "the copy of the name of the rule of the answers"
     );
+    assert_eq!(
+        ROUTER_NAME,
+        crate::enforce::NAME,
+        "the copy of the name of the router's rule"
+    );
     // What a template may run where is the same on both sides.
     for (point, _) in NAMES {
         for (runs, runner) in [
@@ -80,6 +88,9 @@ fn a_file_reads_into_the_definitions_of_the_list() {
     let files = with_file(
         r#"[cache_guard]
 large = 150000
+
+[router]
+level = "enforce"
 
 [[rule]]
 name = "no-force-push"
@@ -131,6 +142,7 @@ limit = "90s"
         Definitions {
             settings: Settings {
                 cache_guard: Some(GuardSettings { large: 150_000 }),
+                router: Some(Level::Enforce),
             },
             rules: vec![
                 Definition {
@@ -218,7 +230,7 @@ limit = "90s"
             ],
         }
     );
-    // The list of the file: the guard, then the rules of the file in their order.
+    // The list of the file: the guard and the router, then the rules of the file in their order.
     let list = make(
         hive_rules::contract::SanitizerRules::of_this_build(),
         &definitions,
@@ -235,6 +247,7 @@ limit = "90s"
         rows,
         [
             ("cache-guard", &Origin::BuiltIn),
+            ("router", &Origin::BuiltIn),
             ("no-force-push", &Origin::File),
             ("review-when-done", &Origin::File),
             ("keep-the-shell", &Origin::File),

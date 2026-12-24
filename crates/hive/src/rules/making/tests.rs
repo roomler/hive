@@ -1,13 +1,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
+use hive_core::event::placement::Level;
 use hive_core::event::tool::ToolClass;
 use hive_core::id::{ExternalId, NodeId, RANDOM_BYTES, SessionId};
 use hive_core::name::{RuleName, TemplateName};
 use hive_core::time::{Duration, Timestamp};
 use hive_rules::contract::{
-    Answered, Ask, Can, ListError, Point, Runner, Subject, Through, Unreachable, Verdict, Wait,
+    Answered, Ask, Can, Go, ListError, Point, RuleList, Runner, Subject, Through, Unreachable,
+    Verdict, Wait,
 };
 use hive_rules::guard::{self, CacheClocks, CacheNow, GuardSettings, answers};
 use hive_rules::list::Origin;
@@ -16,6 +18,7 @@ use hive_rules::list::defined::{Act, Definition, When};
 use serde_json::value::to_raw_value;
 
 use super::*;
+use crate::enforce::{Becomes, NoSpawns, SPAWNS, Spawn, Spawns};
 
 /// A home of its own for a test, new and empty, a folder of its own in the folder of temporary
 /// files, removed whole at its end.
@@ -55,6 +58,7 @@ pub(in crate::rules) fn handles() -> Handles {
         caches: Arc::new(NoCaches),
         profiles: Arc::new(NoProfiles),
         takes_answers: false,
+        spawns: Arc::new(NoSpawns),
     }
 }
 
@@ -166,6 +170,7 @@ fn the_built_in_rules_stand_before_the_rules_of_the_file() {
     let definitions = Definitions {
         settings: Settings {
             cache_guard: Some(GuardSettings { large: 100_000 }),
+            ..Settings::default()
         },
         rules: vec![
             deny(
@@ -228,6 +233,86 @@ fn the_list_names_the_rules_of_the_file_that_read_what_a_worker_starts_on() {
         .unwrap_or_else(|error| panic!("the list is made: {error}"));
     let read = list.read_starts_on(Point::ToolAboutToRun);
     assert_eq!(read.collect::<Vec<_>>(), [&name("first"), &name("second")]);
+}
+
+#[test]
+fn the_rule_of_the_router_stands_after_the_guard_where_its_level_changes_something() {
+    for (router, stands) in [
+        (None, false),
+        (Some(Level::Shadow), false),
+        (Some(Level::Advise), true),
+        (Some(Level::Enforce), true),
+    ] {
+        let definitions = Definitions {
+            settings: Settings {
+                cache_guard: Some(GuardSettings { large: 100_000 }),
+                router,
+            },
+            rules: Vec::new(),
+        };
+        let list = make(SanitizerRules::of_this_build(), &definitions, &handles())
+            .unwrap_or_else(|error| panic!("the list is made: {error}"));
+        let mut wanted = vec![(guard::NAME.to_owned(), Origin::BuiltIn)];
+        if stands {
+            wanted.push((crate::enforce::NAME.to_owned(), Origin::BuiltIn));
+        }
+        assert_eq!(names(&list), wanted, "{router:?}");
+        assert_eq!(
+            list.unreachables()
+                .closed_by(Point::ToolAboutToRun, Answered::Home),
+            None,
+            "a spawn goes on where the daemon does not answer"
+        );
+    }
+}
+
+/// The daemon behind the router's rule, which keeps the level at which each spawn was asked of it.
+#[derive(Default)]
+pub(in crate::rules) struct Levels(Mutex<Vec<Level>>);
+
+impl Levels {
+    /// The levels at which it was asked, in order.
+    pub(in crate::rules) fn asked(&self) -> Vec<Level> {
+        let levels = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        levels.clone()
+    }
+}
+
+impl Spawns for Levels {
+    fn becomes(&self, spawn: &Spawn) -> Option<Becomes> {
+        let mut levels = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        levels.push(spawn.level);
+        None
+    }
+}
+
+/// The call by which a session spawns a worker.
+pub(in crate::rules) fn spawns_a_worker() -> Ask {
+    let mut ask = runs("ls");
+    ask.session = Some(SessionId::new(ask.at, [36; RANDOM_BYTES]));
+    if let Subject::ToolCall { tool, .. } = &mut ask.subject {
+        *tool = ExternalId::from_reported(SPAWNS[0]).unwrap_or_else(|error| panic!("{error:?}"));
+    }
+    ask
+}
+
+/// The rule of the router asks the daemon of the list at the level that the file says.
+#[test]
+fn the_rule_of_the_router_asks_at_the_level_of_the_file() {
+    let levels = Arc::new(Levels::default());
+    let handles = Handles {
+        spawns: Arc::clone(&levels) as Arc<dyn Spawns>,
+        ..handles()
+    };
+    let ask = spawns_a_worker();
+    for level in [Level::Shadow, Level::Advise, Level::Enforce] {
+        let mut definitions = Definitions::default();
+        definitions.settings.router = Some(level);
+        let list = make(SanitizerRules::of_this_build(), &definitions, &handles)
+            .unwrap_or_else(|error| panic!("the list is made: {error}"));
+        assert_eq!(list.answer(&ask).go, Go::On);
+    }
+    assert_eq!(levels.asked(), [Level::Advise, Level::Enforce]);
 }
 
 #[test]

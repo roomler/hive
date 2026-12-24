@@ -107,6 +107,7 @@ pub fn definitions(definition: &RulesDefinition) -> Result<Definitions, Unread> 
             cache_guard: definition
                 .cache_guard
                 .map(|guard| GuardSettings { large: guard.large }),
+            router: definition.router.map(|router| router.level),
         },
         rules,
     })

@@ -90,6 +90,31 @@ No daemon has published a list: where none answers, every point lets everything 
     );
 }
 
+/// The level of the router stands beside its rule, with the word that it does nothing yet, and beside
+/// no other. At shadow there is no such rule.
+#[test]
+fn the_level_of_the_router_is_said_beside_its_rule() {
+    let home = Home::new("router");
+    for (level, said_beside) in [("advise", true), ("enforce", true), ("shadow", false)] {
+        let text = format!("[router]\nlevel = \"{level}\"\n\n{FILE}");
+        let (code, output, errors) = said(&home.0, &with_file(&home.0, &text));
+        assert_eq!((code, errors.as_str()), (Code::Done, ""), "{level}");
+        let ends =
+            format!("  level {level}, with no effect yet: the daemon does not answer this rule");
+        let of: Vec<&str> = output
+            .lines()
+            .filter(|line| line.ends_with(&ends))
+            .collect();
+        assert_eq!(of.len(), usize::from(said_beside), "{output}");
+        assert!(
+            of.iter()
+                .all(|line| line.contains(" router  from built_in")),
+            "{output}"
+        );
+        assert_eq!(output.contains("router"), said_beside, "{output}");
+    }
+}
+
 #[test]
 fn a_file_that_makes_no_list_is_said_with_its_line_the_list_in_force_and_the_code_1() {
     let home = Home::new("refused");
@@ -124,6 +149,7 @@ fn a_file_that_makes_no_list_is_said_with_its_line_the_list_in_force_and_the_cod
             caches: Arc::new(NoCaches),
             profiles: Arc::new(making::NoProfiles),
             takes_answers: false,
+            spawns: Arc::new(NoSpawns),
         },
     )
     .unwrap_or_else(|refused| panic!("{refused}"));
@@ -197,7 +223,7 @@ fn the_points_closed_where_the_node_is_lost_and_where_the_home_is_lost_are_print
         ],
     };
     let mut output = Vec::new();
-    print(&table, &InForce::None, &mut output).unwrap_or_else(|error| panic!("{error}"));
+    print(&table, None, &InForce::None, &mut output).unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(
         String::from_utf8(output).unwrap_or_else(|error| panic!("{error}")),
         "\
@@ -216,7 +242,7 @@ No daemon has published a list: where none answers, every point lets everything 
         ..table
     };
     let mut output = Vec::new();
-    print(&home_only, &InForce::None, &mut output).unwrap_or_else(|error| panic!("{error}"));
+    print(&home_only, None, &InForce::None, &mut output).unwrap_or_else(|error| panic!("{error}"));
     let output = String::from_utf8(output).unwrap_or_else(|error| panic!("{error}"));
     assert!(
         output.contains("Where the node cannot be reached, every point lets everything pass.\nWhere the home cannot be reached, these points refuse:\n"),
@@ -241,6 +267,7 @@ fn the_rule_of_the_answers_is_printed_where_the_daemon_holds_it() {
                 caches: Arc::new(NoCaches),
                 profiles: Arc::new(making::NoProfiles),
                 takes_answers,
+                spawns: Arc::new(NoSpawns),
             },
         )
         .unwrap_or_else(|refused| panic!("{refused}"));
@@ -268,6 +295,7 @@ fn a_rule_of_the_file_with_that_name_does_not_switch_it_on() {
         caches: Arc::new(NoCaches),
         profiles: Arc::new(making::NoProfiles),
         takes_answers: false,
+        spawns: Arc::new(NoSpawns),
     };
     let list = making::make(SanitizerRules::of_this_build(), &definitions, &handles)
         .unwrap_or_else(|refused| panic!("{refused}"));
@@ -300,6 +328,7 @@ fn the_list_that_the_daemon_holds_is_said() {
         caches: Arc::new(NoCaches),
         profiles: Arc::new(making::NoProfiles),
         takes_answers: false,
+        spawns: Arc::new(NoSpawns),
     };
     let list = making::make(SanitizerRules::of_this_build(), &definitions, &handles)
         .unwrap_or_else(|refused| panic!("{refused}"));

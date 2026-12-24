@@ -1,6 +1,7 @@
 use std::fs;
 
 use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
+use hive_core::event::placement::Level;
 use hive_core::id::{NodeId, RANDOM_BYTES};
 use hive_rules::contract::{Can, Go, Point, Runner, Subject, Through, Typed, Unreachable};
 use hive_rules::guard::{self, GuardSettings};
@@ -8,7 +9,7 @@ use hive_rules::list::asker::Asked;
 use hive_rules::list::defined::Act;
 
 use super::*;
-use crate::rules::making::tests::{ANSWERS, Home, deny, name, runs};
+use crate::rules::making::tests::{ANSWERS, Home, Levels, deny, name, runs, spawns_a_worker};
 use crate::rules::making::{Holding, NoProfiles};
 use crate::rules::order::Settings;
 use crate::rules::start::{HELD, HELD_REASON};
@@ -97,6 +98,35 @@ fn a_daemon_with_no_file_of_rules_lets_every_point_go_on_and_publishes_its_table
     for point in Point::ALL.iter().copied() {
         assert_eq!(go_at(&rules, point), Go::On, "at {point:?}");
     }
+}
+
+/// The daemon's own handle is asked of a spawn, at the level of the list in force: that of the start
+/// and that of each later file.
+#[test]
+fn the_handle_that_the_daemon_gives_is_asked_of_a_spawn() {
+    let at = |level| {
+        let mut definitions = Definitions::default();
+        definitions.settings.router = Some(level);
+        definitions
+    };
+    let home = Home::new("daemon-spawns");
+    let levels = Arc::new(Levels::default());
+    let (rules, _) = Rules::start_with(
+        home.path(),
+        Ok(at(Level::Enforce)),
+        Arc::new(NoProfiles),
+        false,
+        Arc::clone(&levels) as Arc<dyn Spawns>,
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    let spawn = || {
+        let asked = rules.asker().ask(spawns_a_worker(), WITHIN);
+        assert!(matches!(asked, Asked::Answered(_)), "{asked:?}");
+    };
+    spawn();
+    assert_eq!(rules.take(Ok(at(Level::Advise))), Vec::<String>::new());
+    spawn();
+    assert_eq!(levels.asked(), [Level::Enforce, Level::Advise]);
 }
 
 /// A daemon that takes the person's answers refuses the call that would give one from its start,
@@ -498,6 +528,7 @@ fn the_cache_guard_reads_the_cache_that_the_job_gives_with_its_ask() {
     let guarded = Definitions {
         settings: Settings {
             cache_guard: Some(GuardSettings { large: 100_000 }),
+            ..Settings::default()
         },
         ..Definitions::default()
     };

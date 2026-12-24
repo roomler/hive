@@ -84,6 +84,9 @@ The rules of an installation stand in one file of its home, `rules.toml`. The li
 [cache_guard]
 large = 150000
 
+[router]
+level = "advise"
+
 [[rule]]
 name = "no-force-push"
 at = ["tool.before_call"]
@@ -101,7 +104,7 @@ runs = "agent"
 limit = "30m"
 ```
 
-`[cache_guard]` switches the cache guard on, with the tokens of context from which a session is large. A rule names its points, what it matches, its action (`allow`, `deny` and `hold` with a reason, `add_context` with a text, or a template), and what it does when it cannot be asked, `open` or `closed`. `hive check` says a problem of the file at its line.
+`[cache_guard]` switches the cache guard on, with the tokens of context from which a session is large. `[router]` says at which of its [three levels](router.md#three-levels-of-control) the router works, `shadow` where the table is left out. The daemon does not answer the router's rule yet, so every spawn still goes on as the coordinator asked, and `hive rules` says so beside the level. One case is apart: where a file with the level `advise` or `enforce` is refused at the start of the daemon, with no list in force before it, every call of a tool is held for the person until the file makes a list. A rule names its points, what it matches, its action (`allow`, `deny` and `hold` with a reason, `add_context` with a text, or a template), and what it does when it cannot be asked, `open` or `closed`. `hive check` says a problem of the file at its line.
 
 A text of `input` is looked for in what the harness wrote. Before a call that spawns a worker it is looked for as well in the name of the model that the worker will start on, where Hive knows it: the call may name none, and the definition of the worker's type then names one, or the worker takes the model of the agent that spawns it. So a rule that denies a model denies that worker too. A rule that allows does not match by that name alone, and where nobody knows the model no rule matches by it.
 

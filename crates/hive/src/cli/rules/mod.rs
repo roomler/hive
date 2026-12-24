@@ -4,7 +4,8 @@
 //! makes it (`crate::rules::file` and `crate::rules::making`), and prints it: one line for each
 //! rule, in order, with where it comes from, its points, what it runs, what it does when it cannot
 //! be asked and where it is answered, and whether it only reports; then each point that fails
-//! closed, with the rule that makes it. It needs no daemon. It then reads the table that the
+//! closed, with the rule that makes it. The line of the router's rule says its level too, and that
+//! the daemon does not answer it yet. The command needs no daemon. It then reads the table that the
 //! daemon published (`crate::rules::table`) and says whether the daemon holds this list, another,
 //! or none.
 //!
@@ -22,6 +23,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
 
+use hive_core::event::placement::Level;
 use hive_core::id::SessionId;
 use hive_core::time::Timestamp;
 use hive_registry::file::{Disk, Files};
@@ -32,6 +34,7 @@ use hive_rules::points;
 
 use super::code::Code;
 use super::words::{Call, Command, Kind, Run};
+use crate::enforce::{self, NoSpawns};
 use crate::rules::order::Handles;
 use crate::rules::table::{self, Row, Table};
 use crate::rules::{file, making};
@@ -90,13 +93,14 @@ pub fn run(home: &Path, files: &dyn Files, output: &mut dyn Write, errors: &mut 
                 caches: Arc::new(NoCaches),
                 profiles: Arc::new(making::HomeProfiles(home.to_owned())),
                 takes_answers: published.as_ref().is_some_and(takes_answers),
+                spawns: Arc::new(NoSpawns),
             };
             making::make(SanitizerRules::of_this_build(), &definitions, &handles)
-                .map(|list| Table::of(&list, &definitions))
+                .map(|list| (Table::of(&list, &definitions), definitions.settings.router))
                 .map_err(|refused| refused.to_string())
         });
-    let table = match made {
-        Ok(table) => table,
+    let (table, router) = match made {
+        Ok(made) => made,
         Err(said) => {
             let _ = writeln!(errors, "hive rules: no list: {said}");
             let _ = match published {
@@ -118,7 +122,7 @@ pub fn run(home: &Path, files: &dyn Files, output: &mut dyn Write, errors: &mut 
         Some(held) => InForce::Other(held.version),
         None => InForce::None,
     };
-    match print(&table, &in_force, output) {
+    match print(&table, router, &in_force, output) {
         Ok(()) => Code::Done,
         Err(_) => Code::Failed,
     }
@@ -133,14 +137,20 @@ fn takes_answers(published: &Table) -> bool {
         .any(|row| row.from == Origin::BuiltIn && row.name.as_str() == answers::NAME)
 }
 
-/// Writes the lines of a list.
-pub fn print(table: &Table, in_force: &InForce, output: &mut dyn Write) -> io::Result<()> {
+/// Writes the lines of a list, whose router works at the level `router` where the file says one.
+pub fn print(
+    table: &Table,
+    router: Option<Level>,
+    in_force: &InForce,
+    output: &mut dyn Write,
+) -> io::Result<()> {
     if table.rules.is_empty() {
         writeln!(output, "No rule: every point lets everything pass.")?;
     } else {
         writeln!(output, "The rules, in the order in which they are asked:")?;
         for (index, row) in table.rules.iter().enumerate() {
-            writeln!(output, "{:>4}. {}", index + 1, line(row))?;
+            let level = level_of(row, router);
+            writeln!(output, "{:>4}. {}{level}", index + 1, line(row))?;
         }
     }
     for (closed, lost) in [(&table.closed_node, "node"), (&table.closed_home, "home")] {
@@ -175,6 +185,21 @@ pub fn print(table: &Table, in_force: &InForce, output: &mut dyn Write) -> io::R
             "No daemon has published a list: where none answers, every point lets everything pass."
         ),
     }
+}
+
+/// What the line of the router's rule says beside the rest: its level, and that the rule has no
+/// effect while the daemon does not answer it. Nothing for every other rule.
+fn level_of(row: &Row, router: Option<Level>) -> String {
+    let level = match router {
+        Some(level) if row.from == Origin::BuiltIn && row.name.as_str() == enforce::NAME => level,
+        _ => return String::new(),
+    };
+    let level = match level {
+        Level::Shadow => "shadow",
+        Level::Advise => "advise",
+        Level::Enforce => "enforce",
+    };
+    format!("  level {level}, with no effect yet: the daemon does not answer this rule")
 }
 
 /// The line of one rule.

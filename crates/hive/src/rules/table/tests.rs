@@ -1,5 +1,6 @@
 use std::fs;
 
+use hive_core::event::placement::Level;
 use hive_rules::contract::{Answered, Point, SanitizerRules, Unreachable};
 use hive_rules::guard::GuardSettings;
 use hive_rules::list::defined::{Act, Definition, When};
@@ -26,6 +27,7 @@ fn three() -> Definitions {
     Definitions {
         settings: Settings {
             cache_guard: Some(GuardSettings { large: 100_000 }),
+            ..Settings::default()
         },
         rules: vec![
             deny(
@@ -50,6 +52,7 @@ fn definitions() -> impl Strategy<Value = Definitions> {
     (any::<bool>(), proptest::collection::vec(rule, 0..8)).prop_map(|(guard, rules)| Definitions {
         settings: Settings {
             cache_guard: guard.then_some(GuardSettings { large: 1_000 }),
+            ..Settings::default()
         },
         rules: rules
             .into_iter()
@@ -174,6 +177,19 @@ fn a_missing_large_foreign_or_broken_file_is_no_table() {
     assert_eq!(read(home.path()), None, "a large file is no table");
 }
 
+/// The text whose digest is said of a file without the table of the router is the one from before
+/// that table, so no list in force changes its version by an update of Hive.
+#[test]
+fn a_file_without_the_table_of_the_router_keeps_its_version() {
+    let mut definitions = Definitions::default();
+    let before = |guard: &str| version_of(&format!(r#"{{"cache_guard":{guard},"rules":[]}}"#));
+    assert_eq!(said(&definitions), before("null"));
+    definitions.settings.cache_guard = Some(GuardSettings { large: 100_000 });
+    assert_eq!(said(&definitions), before(r#"{"large":100000}"#));
+    definitions.settings.router = Some(Level::Shadow);
+    assert_ne!(said(&definitions), before(r#"{"large":100000}"#));
+}
+
 #[test]
 fn two_lists_of_the_same_rules_have_one_version() {
     let one = table_of(&three());
@@ -210,6 +226,15 @@ fn two_lists_of_the_same_rules_have_one_version() {
     );
     let mut colder = three();
     colder.settings.cache_guard = Some(GuardSettings { large: 100_001 });
+    let mut enforced = three();
+    enforced.settings.router = Some(Level::Enforce);
+    let mut advised = three();
+    advised.settings.router = Some(Level::Advise);
+    assert_ne!(
+        table_of(&advised).version,
+        table_of(&enforced).version,
+        "another level of the router is another list"
+    );
     let mut reason = three();
     reason.rules[0].act = Act::Deny {
         reason: "not now".to_owned(),
