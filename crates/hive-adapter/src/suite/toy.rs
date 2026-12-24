@@ -699,16 +699,68 @@ crate::adapter_suite!(make, recording, controls);
 /// The toy's own tests, in a module of their own, so that the tests of the suite that the toy runs
 /// are the tests of its module alone.
 mod tests {
+    use std::sync::Arc;
+
     use hive_core::clock::{SeededEntropy, SimulatedClock};
+    use hive_core::cost::Money;
     use hive_core::event::Data;
-    use hive_core::event::session::Ended;
-    use hive_core::id::{ExternalId, NodeId};
+    use hive_core::event::session::{CarryHow, Ended};
+    use hive_core::id::{ExternalId, NodeId, SessionId};
+    use hive_core::strategy as generate;
     use hive_core::time::Timestamp;
+    use proptest::strategy::{Strategy, ValueTree};
 
     use super::{make, recording};
+    use crate::control::{CarryOver, Control, ControlError, Launch};
     use crate::declare::HarnessVersion;
     use crate::observe::{Adapter, Cx, Input};
-    use crate::suite::{Facts, Take};
+    use crate::suite::{Collected, Facts, StandIn, Take, dialled};
+
+    /// The toy holds a session to no cap, so it refuses a launch and a carry-over that name one, and
+    /// nothing reaches its harness. The same launch without a cap starts.
+    #[test]
+    fn the_toy_starts_no_session_that_has_a_cap() {
+        let toy = make();
+        let version =
+            HarnessVersion::from_reported("1.0").unwrap_or_else(|error| panic!("{error}"));
+        toy.harness.install(Some(version));
+        let tested = toy
+            .control
+            .installed()
+            .unwrap_or_else(|error| panic!("{error}"));
+        let placement = generate::placement()
+            .new_tree(&mut generate::runner_of("a launch with a cap"))
+            .unwrap_or_else(|error| panic!("{error}"))
+            .current();
+        let launch = |cap: Option<Money>| {
+            let mut launch = Launch::new(
+                SessionId::new(Timestamp::MIN, [1; 10]),
+                dialled(&placement, &*toy.harness),
+                "workspace".into(),
+                "profile".into(),
+                "the brief".into(),
+            );
+            launch.cap = cap;
+            launch
+        };
+        let sink = || Arc::new(Collected::default());
+        let before = toy.harness.reached();
+        let cap = Some(Money::from_micros(2_000_000).unwrap_or_else(|error| panic!("{error}")));
+        let launched = toy.control.launch(launch(cap), &tested, sink());
+        assert!(
+            matches!(launched, Err(ControlError::Cannot)),
+            "{launched:?}"
+        );
+        let fresh = CarryOver::Fresh {
+            launch: launch(cap),
+            how: CarryHow::Handoff,
+        };
+        let carried = toy.control.carry(fresh, &tested, sink());
+        assert!(matches!(carried, Err(ControlError::Cannot)), "{carried:?}");
+        assert_eq!(toy.harness.reached(), before, "nothing was started");
+        let launched = toy.control.launch(launch(None), &tested, sink());
+        assert!(launched.is_ok(), "{launched:?}");
+    }
 
     /// The end that the toy's harness says is keyed as the core keys it, through
     /// [`Ended::reported`]: the harness names no prompt in its end, so the end names no id of the

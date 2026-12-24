@@ -4,6 +4,7 @@ use core::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use hive_core::cost::Money;
 use hive_core::event::permission::PermissionVerdict;
 use hive_core::event::session::CarryHow;
 use hive_core::id::{ExternalId, SessionId};
@@ -27,6 +28,9 @@ use super::observe::Observed;
 ///    version is never steered, whoever made the token.
 /// 3. A steer or a carry-over that needs a capability that the declaration does not name
 ///    ([`Steer::needs`], [`CarryOver::needs`]) is refused with [`ControlError::Cannot`].
+/// 4. A launch or a carry-over whose launch names a cap ([`Launch::cap`]) is refused with
+///    [`ControlError::Cannot`] by an adapter whose harness holds a session to none. A session that
+///    a budget holds never starts without its cap.
 ///
 /// A refused call sends nothing. A launch and a carry-over compare the token with the version that
 /// the harness reports as it starts, and where the two differ they refuse with
@@ -129,10 +133,18 @@ pub struct Launch {
     /// the harness takes one. The harness reports the turn that the prompt starts under it, so
     /// that `session.prompted` is joined to that turn by id and not by its place.
     pub prompt: Option<ExternalId>,
+    /// The most that the harness lets the session spend from this start on, its sub-agents with it, where
+    /// a budget holds the session: what the tightest budget has left as it starts. A session that goes on
+    /// from another has what is left then, and not what the first one was given.
+    ///
+    /// The harness counts by its own estimate and stops after the request that reaches the cap, so the
+    /// session may spend a little more. A cap of nothing starts nothing. An adapter whose harness holds a
+    /// session to no cap refuses the launch ([`ControlError::Cannot`]).
+    pub cap: Option<Money>,
 }
 
 impl Launch {
-    /// A launch of a session with no harness id given, no role and no id of its first prompt.
+    /// A launch of a session with no harness id given, no role, no id of its first prompt and no cap.
     pub fn new(
         session: SessionId,
         placement: Placement,
@@ -149,6 +161,7 @@ impl Launch {
             role: None,
             brief,
             prompt: None,
+            cap: None,
         }
     }
 }
@@ -342,7 +355,7 @@ mod tests {
     use super::*;
     use crate::declare::{AdapterLevel, Declaration, HarnessVersion, IdScope};
 
-    /// A launch made by its constructor gives the harness no id of its own and names no role, and
+    /// A launch made by its constructor gives the harness no id of its own and names no role and no cap, and
     /// what was launched keeps the harness's id and the reach as given. A reach is the text the
     /// adapter gave it.
     #[test]
@@ -365,6 +378,7 @@ mod tests {
         assert_eq!(launch.role, None);
         assert_eq!(launch.brief, "the brief");
         assert_eq!(launch.prompt, None);
+        assert_eq!(launch.cap, None);
         let id = ExternalId::from_reported("s-1").unwrap_or_else(|error| panic!("{error:?}"));
         let launched = Launched::new(id.clone(), Reach::new(String::from("pid:7")));
         assert_eq!(launched.harness_id, id);

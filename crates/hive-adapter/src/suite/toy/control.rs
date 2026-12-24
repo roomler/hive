@@ -226,8 +226,12 @@ impl ToyControl {
         }
     }
 
-    /// Refuses a model, an effort or the id of an earlier session that is not in the form of the toy.
+    /// Refuses a model, an effort or the id of an earlier session that is not in the form of the toy, and
+    /// a cap, since the toy holds a session to none.
     fn takes(launch: &Launch, resumed: Option<&ExternalId>) -> Result<(), ControlError> {
+        if launch.cap.is_some() {
+            return Err(ControlError::Cannot);
+        }
         let dials = match &*launch.placement {
             PlacementFields::Chosen { model, effort, .. } => [Some(model), effort.as_ref()],
             PlacementFields::Observed { model, effort, .. } => [model.as_ref(), effort.as_ref()],
