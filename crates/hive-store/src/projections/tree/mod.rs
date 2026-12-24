@@ -45,6 +45,8 @@
 //!   daemon took since. A start in a run that Hive opened and that holds an end, a stop or a
 //!   close that a resume took back, still walks every agent of the run for the end of the run
 //!   (`Tree::live_in` and `Tree::quiet`): there its cost grows with the run.
+//!   A start of a session makes the record of that session too, also where the session stands under
+//!   another agent than its start names and stays there.
 //! - **A report on a session and a decision of its placement** make the record of that session
 //!   alone, at its place among the sessions of its agent: a placement is read by neither the agent
 //!   nor the run.
@@ -1114,9 +1116,6 @@ impl Tree {
         }
         self.session_starts.take(id, said, start);
         self.session_stands(id, before, wanted, dirty);
-        // A session that continues another stands under an agent that its start does not name, and
-        // stands there still where only its folder or its harness is another.
-        dirty.records.insert(id);
         for (workspace, shown) in shown {
             if self.places.place(workspace) != shown {
                 self.touch_place(workspace, dirty);
@@ -1199,6 +1198,10 @@ impl Tree {
             .extend(self.own.get(&agent).into_iter().flatten().map(|(_, s)| *s));
         dirty.firsts.insert(agent);
         dirty.agents.insert(agent);
+        // A session that continues another stands under an agent that its start does not name. Where
+        // a start of the same time took the place of another, it stands there as before, and then
+        // nothing else makes its record again.
+        dirty.records.insert(id);
         dirty.runs.insert(RunId::derived(id));
     }
 
@@ -2649,7 +2652,7 @@ impl Projection for Tree {
     }
 
     fn version(&self) -> u32 {
-        5
+        6
     }
 
     fn reads(&self) -> Reads {
@@ -3446,6 +3449,64 @@ mod tests {
             ],
             "the end of the run of a template stands"
         );
+    }
+
+    /// A session that continues another stands under the agent of that one, also where its start
+    /// takes the place of a meeting, or of another start, of the same time. It shows the folder and
+    /// the harness's id of the start that stands, whichever of the two came last.
+    #[test]
+    fn a_start_of_the_time_of_the_one_before_it_makes_its_session_again() {
+        for met in [true, false] {
+            let mut log = Log::new();
+            let first = log.by_hand(10, "first");
+            let harness = log.harness.clone();
+            // The start that stands: the one of a session that Hive met, or the first of two that
+            // Hive made, of which the lesser id stands.
+            let (second, shown) = if met {
+                let id = ExternalId::from_reported("second").expect("an id");
+                (log.by_hand(30, "second"), (workspace(1), Some(id)))
+            } else {
+                let made = (run_id(2), agent_id(2), session_id(2));
+                log.run(30, made.0, "made");
+                log.agent(30, (made.0, made.1), None, "root", Hosting::OwnSession);
+                let start = session::Started {
+                    harness: harness.clone(),
+                    workspace: workspace(2),
+                    harness_id: None,
+                };
+                let ids = (made.0, Some(made.1), Some(made.2));
+                log.push(30, ids, None, start.into());
+                (made, (workspace(2), None))
+            };
+            let start = log.texts.len() - 1;
+            let resumed = [(DerivedHow::Resumed, "first")];
+            log.report(31, second, Source::Hook, on(None, None, Some(&resumed)));
+            if let Some(harness_id) = shown.1.clone() {
+                let ids = (second.0, Some(second.1), Some(second.2));
+                let data = session::Met {
+                    harness,
+                    harness_id,
+                };
+                log.push(30, ids, None, data.into());
+            } else {
+                log.session(30, (second.0, second.1), second.2);
+            }
+            // It comes last, once the session stands under the agent of the first.
+            let last = log.texts.len() - 1;
+            log.texts.swap(start, last);
+            let (tree, _) = both(&log.texts);
+            let sessions = tree.sessions(first.1);
+            let held = (sessions.iter())
+                .find(|session| session.id == second.2)
+                .map(|session| (session.placement.workspace(), session.harness_id.clone()));
+            assert_eq!(
+                held,
+                Some(shown),
+                "a meeting before it: {met}: Tree::session_stands in \
+                 crates/hive-store/src/projections/tree/mod.rs"
+            );
+            check_order_of_arrival(store, Tree::default, Tree::clone, &log.texts);
+        }
     }
 
     /// The placement observed at the start of a session comes first, with no point. It takes the

@@ -107,6 +107,34 @@ pub(super) fn as_rebuilt(kept: &Followers, reader: &dyn Reader, when: &dyn Fn() 
     );
 }
 
+/// Holds projections equal to those to which the events that stand came the other way round: what
+/// they hold is a function of the set of events, which a rebuild, in the order of the log, does not
+/// show by itself.
+fn as_the_other_way_round(kept: &Followers, reader: &dyn Reader, when: &dyn Fn() -> String) {
+    let mut texts: Vec<String> = (reader.read(&Scope::All, None, NonZeroUsize::MAX))
+        .expect("the store in memory reads")
+        .entries
+        .iter()
+        .filter_map(Entry::event)
+        .map(|event| event.text.get().to_owned())
+        .collect();
+    texts.reverse();
+    let mut store = store();
+    store.append(texts).expect("the store in memory appends");
+    let mut turned = followers(true);
+    turned
+        .rebuild(&store.reader())
+        .expect("the store in memory reads");
+    let differs = kept.differs(&turned);
+    assert!(
+        differs.is_empty(),
+        "{}: what is held hangs on the order in which the events came: look at what a fact makes \
+         again in crates/hive-store/src/projections/tree/mod.rs: {}",
+        when(),
+        Unequal::Projections(differs)
+    );
+}
+
 /// What a session does many times a day, which is taken in place.
 const DAILY: [&str; 5] = [
     "tool.called",
@@ -192,7 +220,8 @@ fn an_event_of_a_golden_log_that_comes_again_leaves_what_a_rebuild_gives() {
 /// The events of a small world: two sessions by hand, the second of which goes on from the first,
 /// with their turns, their ends, their reports and the closes of their runs; a run that Hive made
 /// ([`made`]) whose lead is continued; an item that both sessions raise as a question, answered in
-/// a session, in another and at no run; the records of two workspaces; and two nodes that report.
+/// a session, in another and at no run; the records of two workspaces; two nodes that report; and a
+/// meeting of the second session at the time of its start.
 pub(super) fn world() -> Vec<Value> {
     let mut log = Log::new();
     let first = log.by_hand_in(10, "first", workspace(1));
@@ -232,6 +261,16 @@ pub(super) fn world() -> Vec<Value> {
     log.decided(71, later, chosen, Level::Enforce);
     log.session(72, (run, later.1), later.2);
     log.turn(73, later);
+    let met = session::Met {
+        harness: log.harness.clone(),
+        harness_id: ExternalId::from_reported("second").expect("an id"),
+    };
+    log.push(
+        30,
+        (second.0, Some(second.1), Some(second.2)),
+        None,
+        met.into(),
+    );
     log.texts.iter().map(|text| value(text)).collect()
 }
 
@@ -512,8 +551,9 @@ proptest! {
     /// The world of the tests stands, and then drawn texts of its events come in drawn batches, the
     /// later ones most often at an earlier time, so that they take the place of those before them:
     /// after each batch, what is kept up is what a rebuild gives, however often the text of one
-    /// event was taken back. The whole world comes first in one half of the cases, and in the other
-    /// the events come only as they are drawn.
+    /// event was taken back, and at the end also what the events give the other way round. The whole
+    /// world comes first in one half of the cases, and in the other the events come only as they are
+    /// drawn.
     #[test]
     fn drawn_texts_leave_what_a_rebuild_gives(
         drawn in drawn(),
@@ -560,6 +600,7 @@ proptest! {
             kept.catch_up(&reader).expect("the store in memory reads");
             as_rebuilt(&kept, &reader, &|| format!("the texts up to {from} of {texts:#?}"));
         }
+        as_the_other_way_round(&kept, &reader, &|| format!("the texts {texts:#?}"));
     }
 }
 
