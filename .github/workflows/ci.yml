@@ -18,9 +18,10 @@
 # through the merge queue that macOS has not checked: the queue runs it for every change, and
 # `checks` fails there where a run left it out. A run that has macOS has its jobs there side by
 # side, as on the other systems: the plan and the docs, and where the change is not light the shards
-# of the tests, the examples in the documentation and the web UI. That is five jobs. The plan of the
-# organisation has 50 jobs of macOS at once, and the merge queue tests up to five groups at once,
-# which take 25. In the 76 jobs of macOS of the merge queue and of the pushes from 2026-12-20 to
+# of the tests, the examples in the documentation and the web UI. That is six jobs. The plan of the
+# organisation has 50 jobs of macOS at once, and the merge queue tests up to eight groups at once,
+# which take 48 where all of them start together. A push that has macOS, and any other repository of
+# the organisation, then waits for the first of those jobs to end, which takes minutes. In the 76 jobs of macOS of the merge queue and of the pushes from 2026-12-20 to
 # 2026-12-22, up to eight at once, none waited longer than 5 seconds for its runner. Until then a run
 # had one job there, from the time when those runners came one after the other. It built once for the
 # tests and once more plainly, ran all of it in a row, and took 32 to 52 minutes.
@@ -205,23 +206,20 @@ jobs:
       matrix:
         # The shards of each system. A shard builds and runs the tests of one part of the crates, as
         # tools/ci/crates.mjs divides them, or a slice of that part. The part `hive` has the most to
-        # build and to run, so on Windows, the slowest system, it has two slices.
+        # run, so it has three slices on Windows, the slowest system, and two on macOS, and the part
+        # `others` has two on Windows. A slice builds all of its part, so a slice more is worth its
+        # job where the tests take longer than the build.
         include: >-
           ${{ fromJSON(needs.scope.outputs.macos == 'true'
-          && '[{"system":"linux-x86_64","runner":"ubuntu-24.04","shard":1,"part":"hive","slice":1,"slices":1},{"system":"linux-x86_64","runner":"ubuntu-24.04","shard":2,"part":"others","slice":1,"slices":1},{"system":"linux-aarch64","runner":"ubuntu-24.04-arm","shard":1,"part":"hive","slice":1,"slices":1},{"system":"linux-aarch64","runner":"ubuntu-24.04-arm","shard":2,"part":"others","slice":1,"slices":1},{"system":"windows-x86_64","runner":"windows-2025","shard":1,"part":"hive","slice":1,"slices":2},{"system":"windows-x86_64","runner":"windows-2025","shard":2,"part":"hive","slice":2,"slices":2},{"system":"windows-x86_64","runner":"windows-2025","shard":3,"part":"others","slice":1,"slices":1},{"system":"macos-arm64","runner":"macos-26","shard":1,"part":"hive","slice":1,"slices":1},{"system":"macos-arm64","runner":"macos-26","shard":2,"part":"others","slice":1,"slices":1}]'
-          || '[{"system":"linux-x86_64","runner":"ubuntu-24.04","shard":1,"part":"hive","slice":1,"slices":1},{"system":"linux-x86_64","runner":"ubuntu-24.04","shard":2,"part":"others","slice":1,"slices":1},{"system":"linux-aarch64","runner":"ubuntu-24.04-arm","shard":1,"part":"hive","slice":1,"slices":1},{"system":"linux-aarch64","runner":"ubuntu-24.04-arm","shard":2,"part":"others","slice":1,"slices":1},{"system":"windows-x86_64","runner":"windows-2025","shard":1,"part":"hive","slice":1,"slices":2},{"system":"windows-x86_64","runner":"windows-2025","shard":2,"part":"hive","slice":2,"slices":2},{"system":"windows-x86_64","runner":"windows-2025","shard":3,"part":"others","slice":1,"slices":1}]') }}
+          && '[{"system":"linux-x86_64","runner":"ubuntu-24.04","shard":1,"part":"hive","slice":1,"slices":1},{"system":"linux-x86_64","runner":"ubuntu-24.04","shard":2,"part":"others","slice":1,"slices":1},{"system":"linux-aarch64","runner":"ubuntu-24.04-arm","shard":1,"part":"hive","slice":1,"slices":1},{"system":"linux-aarch64","runner":"ubuntu-24.04-arm","shard":2,"part":"others","slice":1,"slices":1},{"system":"windows-x86_64","runner":"windows-2025","shard":1,"part":"hive","slice":1,"slices":3},{"system":"windows-x86_64","runner":"windows-2025","shard":2,"part":"hive","slice":2,"slices":3},{"system":"windows-x86_64","runner":"windows-2025","shard":3,"part":"hive","slice":3,"slices":3},{"system":"windows-x86_64","runner":"windows-2025","shard":4,"part":"others","slice":1,"slices":2},{"system":"windows-x86_64","runner":"windows-2025","shard":5,"part":"others","slice":2,"slices":2},{"system":"macos-arm64","runner":"macos-26","shard":1,"part":"hive","slice":1,"slices":2},{"system":"macos-arm64","runner":"macos-26","shard":2,"part":"hive","slice":2,"slices":2},{"system":"macos-arm64","runner":"macos-26","shard":3,"part":"others","slice":1,"slices":1}]'
+          || '[{"system":"linux-x86_64","runner":"ubuntu-24.04","shard":1,"part":"hive","slice":1,"slices":1},{"system":"linux-x86_64","runner":"ubuntu-24.04","shard":2,"part":"others","slice":1,"slices":1},{"system":"linux-aarch64","runner":"ubuntu-24.04-arm","shard":1,"part":"hive","slice":1,"slices":1},{"system":"linux-aarch64","runner":"ubuntu-24.04-arm","shard":2,"part":"others","slice":1,"slices":1},{"system":"windows-x86_64","runner":"windows-2025","shard":1,"part":"hive","slice":1,"slices":3},{"system":"windows-x86_64","runner":"windows-2025","shard":2,"part":"hive","slice":2,"slices":3},{"system":"windows-x86_64","runner":"windows-2025","shard":3,"part":"hive","slice":3,"slices":3},{"system":"windows-x86_64","runner":"windows-2025","shard":4,"part":"others","slice":1,"slices":2},{"system":"windows-x86_64","runner":"windows-2025","shard":5,"part":"others","slice":2,"slices":2}]') }}
     runs-on: ${{ matrix.runner }}
     # A shard restores its dependencies from the kept build, builds the crates of the workspace that
-    # its part needs anew, with the tests of the part, and runs its slice of them. The build was most
-    # of a shard while each shard built the tests of every crate: in 26 runs of the merge queue of
-    # 2026-12-22 a shard of Windows then took 21 to 36 minutes, one of macOS 19 to 35 and one of Linux
-    # 12 to 25. The build follows the processor of the runner: on Windows the whole workspace took 14
-    # minutes on one and 23 on another. In the two runs measured with the shards divided by crates, a
-    # shard of Windows took 22 to 27 minutes where on the same tests it had taken 27 to 35, and one of
-    # Linux 6 to 22 where it had taken 12 to 23. macOS runs in the merge queue alone and had no run
-    # when this was written, so its shard may be the longest job. In two tries of 2026-12-15 the build
-    # of macOS took 26 and 22 minutes, so Windows and macOS have 60 minutes, and Linux has 45. Each
-    # limit still stops a run that hangs.
+    # its part needs anew, with the tests of the part, and runs its slice of them. The build follows
+    # the processor of the runner, so the same shard can take half as long again on another one. In 14
+    # runs of the merge queue of 2026-12-24 a shard of Windows took 19 to 37 minutes, one of macOS 14
+    # to 37 and one of Linux 11 to 29, when Windows had three shards and macOS two. Windows and macOS
+    # have 60 minutes, and Linux has 45. Each limit still stops a run that hangs.
     timeout-minutes: ${{ startsWith(matrix.system, 'linux') && 45 || 60 }}
     steps:
       - name: Check out the change
@@ -450,13 +448,13 @@ jobs:
         with:
           pattern: coverage-*
           path: coverage
-      # A report of each shard: two for each system of Linux, three for Windows, and two for macOS
+      # A report of each shard: two for each system of Linux, five for Windows, and three for macOS
       # where the run has it.
       # The merge also holds that each system ran the tests of every crate that the scope chose.
       - name: Merge the reports and hold each measured crate against its floor
         env:
           RUST: ${{ needs.scope.outputs.rust }}
-          PARTS: ${{ needs.scope.outputs.macos == 'true' && 9 || 7 }}
+          PARTS: ${{ needs.scope.outputs.macos == 'true' && 12 || 9 }}
         run: node tools/ci/coverage.mjs merge coverage --expect "$PARTS" --scope "$RUST" --out merged/lcov.info
       - name: Keep the merged report
         if: always()

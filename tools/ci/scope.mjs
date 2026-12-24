@@ -22,7 +22,7 @@
 // would a run on any other event. Where the change cannot be read, all is checked as well.
 //
 // macOS is asked about because its runners are the fewest: the organisation has 50 jobs there at
-// once, and a run has up to five. A pull request is checked without it. The merge queue checks
+// once, and a run has up to six. A pull request is checked without it. The merge queue checks
 // every change on it, so nothing lands through the queue that macOS has not checked.
 //
 // A build is kept for later runs by a run on the main branch alone, so a push to the main branch
@@ -228,7 +228,7 @@ const ALL = { rust: "all", ui: true, deps: true };
 // whole. The jobs that restore one are the shards of the tests and the job of the examples. The
 // workflow holds the same names, and a test holds the two to each other.
 export const CI_WORKFLOW = "ci.yml";
-export const MACOS_BUILDS = ["test (macos-arm64, shard 1)", "test (macos-arm64, shard 2)", "examples (macos-arm64)"];
+export const MACOS_BUILDS = ["test (macos-arm64, shard 1)", "test (macos-arm64, shard 2)", "test (macos-arm64, shard 3)", "examples (macos-arm64)"];
 export const MACOS_UI = "web UI (macos)";
 export const MACOS_PLAN = "plan and docs (macos)";
 export const RESTORED_WHOLE = "The build was restored whole";
