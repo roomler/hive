@@ -50,8 +50,11 @@ The same mechanism serves Hive's own housekeeping. Each of these jobs is a separ
 | coordinator tick | wakes a long-running coordinator at an interval to read its mail and its workers' status |
 | workflow waits | soak periods, "wait for CI", "publish at 18:00" |
 | retention | prunes old transcript copies and compacts old events. See [Storage](storage.md) |
-| analysis | runs the detectors when a run ends, and the optimizer's pass at an interval. See [Analyser](analyser.md) |
+| analysis | runs the detectors when a run ends. See [Analyser](analyser.md) |
+| proposals | runs the optimizer's pass that records proposals, once a week or at the interval that is set. See [Optimizer](optimizer.md) |
 | turns | gives a node's GPU, or anything else only one job may hold, to the next step that waits for it. See [Node and landscape](node-and-landscape.md#across-projects) |
+
+Each job is off until the person switches it on, in `jobs.toml` in the home. `hive jobs` shows what is due and what ran. `hive jobs run <job>` starts a job at once that comes at an interval or at a time of day and is on: the firing stands in the log as any other, and the next one follows it by the interval, or comes at the time of day. Where the job was switched on after the daemon read `jobs.toml`, the daemon reads the file again, and what it says of the other jobs counts from then on too. A job whose work this build does not do yet is not started, and the command says so.
 
 ## Reused, and what Hive adds
 

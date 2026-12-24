@@ -507,3 +507,51 @@ fn a_timer_due_at_the_opening_is_not_late_by_cause_down() {
         })
     );
 }
+
+/// A job that wants its timer now gets one that is due at the look, in place of the one still to come,
+/// and nothing more once that one is due. The next time of the rule follows the firing.
+#[test]
+fn a_job_that_wants_its_timer_now_gets_one_and_not_two() {
+    let now = [(job("limits"), Want::Now(every_five()))];
+    let at_once = |look: i64| Step::Set {
+        job: job("limits"),
+        wish: Wish {
+            place: Place::default(),
+            key: None,
+            due: at(look),
+        },
+    };
+    let mut book = Book::new();
+    assert_eq!(look(&book, &now, at_look(MINUTE, 0)), [at_once(MINUTE)]);
+    set_in(&mut book, 1, "limits", Place::default(), 5 * MINUTE);
+    let replaced = Step::Cancel {
+        timer: timer(1),
+        job: job("limits"),
+        why: CancelWhy::Replaced,
+    };
+    assert_eq!(
+        look(&book, &now, at_look(MINUTE, 0)),
+        [replaced, at_once(MINUTE)]
+    );
+    let steps = look(&book, &now, at_look(5 * MINUTE, 0));
+    assert!(
+        matches!(&steps[..], [Step::Fire(firing)] if firing.timer == timer(1)),
+        "one that is due fires and none is set beside it: {steps:?}"
+    );
+    // One that stands at a place is not the one of the job, due or not.
+    let mut book = Book::new();
+    let place = Place {
+        session: Some(SessionId::new(at(0), [7; RANDOM_BYTES])),
+        ..Place::default()
+    };
+    set_in(&mut book, 1, "limits", place, 0);
+    let unwanted = Step::Cancel {
+        timer: timer(1),
+        job: job("limits"),
+        why: CancelWhy::Unwanted,
+    };
+    assert_eq!(
+        look(&book, &now, at_look(MINUTE, 0)),
+        [unwanted, at_once(MINUTE)]
+    );
+}

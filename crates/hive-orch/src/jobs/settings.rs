@@ -24,6 +24,10 @@
 //! on = false
 //! at = "03:30"
 //! keep_days = 30
+//!
+//! [proposals]
+//! on = true
+//! every = "168h"
 //! ```
 
 use core::fmt;
@@ -58,6 +62,9 @@ pub struct Settings {
     /// The job that runs a pass of the analysis after a run.
     #[serde(default)]
     pub analysis: Switch,
+    /// The job that runs the pass of the optimizer.
+    #[serde(default)]
+    pub proposals: Every,
 }
 
 /// A job that comes again after a length of time.
@@ -165,10 +172,12 @@ impl Settings {
         let settings: Self =
             toml::from_str(text).map_err(|error| Unread::Text(error.message().to_owned()))?;
         settings.zone()?;
-        for length in [&settings.limits.every, &settings.handoff.idle]
-            .into_iter()
-            .flatten()
-        {
+        let lengths = [
+            &settings.limits.every,
+            &settings.handoff.idle,
+            &settings.proposals.every,
+        ];
+        for length in lengths.into_iter().flatten() {
             self::length(length)?;
         }
         if let Some(at) = &settings.retention.at {

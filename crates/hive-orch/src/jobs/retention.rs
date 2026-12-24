@@ -224,6 +224,10 @@ impl Job for Retention {
         Want::Again(When::Daily(self.at.clone()))
     }
 
+    fn by_hand(&self) -> bool {
+        true
+    }
+
     /// Asks the daemon to roll up the turns that are due, idle where none is, and failed where the
     /// rows of the store do not read: the next firing reads them again.
     fn run(&mut self, firing: &Firing, seen: &Followers, now: Timestamp) -> Run {

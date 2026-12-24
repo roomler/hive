@@ -12,14 +12,21 @@
 //! Every job is off until the person switches it on in the settings of the jobs ([`settings`]),
 //! and a job whose seam has not joined answers its firings with nothing done. A job that is off
 //! wants no timer, so each of its live timers is cancelled as `off` at the next look.
+//!
+//! A job that comes at the times of a rule ([`Want::Again`]) can be started by hand as well: it then
+//! wants its timer now ([`Jobs::start`]), and fires as it does at its times. A job that watches runs or
+//! sessions has a timer for each of them and starts by itself alone. No job that is off is started.
 
 pub mod analysis;
 pub mod cache;
 pub mod handoff;
 pub mod keepalive;
 pub mod limits;
+pub mod proposals;
 pub mod retention;
 pub mod settings;
+
+use std::collections::BTreeSet;
 
 use hive_core::time::Timestamp;
 use hive_store::log::fold::Group;
@@ -39,6 +46,12 @@ pub trait Job: Send {
 
     /// What it wants of its timers at a look at `now`.
     fn want(&self, book: &Book, seen: &Followers, now: Timestamp) -> Want;
+
+    /// Whether the person can start it by hand: it wants one timer, at the times of a rule. No by
+    /// default.
+    fn by_hand(&self) -> bool {
+        false
+    }
 
     /// What it does when a timer of it fires, at `now`.
     fn run(&mut self, firing: &Firing, seen: &Followers, now: Timestamp) -> Run;
@@ -74,6 +87,19 @@ pub trait Job: Send {
 pub struct Jobs {
     on: Vec<Box<dyn Job>>,
     off: Vec<JobName>,
+    /// Those that were started by hand and whose timer the book does not show yet.
+    started: BTreeSet<JobName>,
+}
+
+/// Why a job cannot be started by hand.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NotStarted {
+    /// This build has no such job.
+    Unknown,
+    /// It is off, by `jobs.toml` or in this build.
+    Off,
+    /// It watches runs or sessions, and fires for each of them by itself.
+    ByItself,
 }
 
 impl Jobs {
@@ -98,7 +124,39 @@ impl Jobs {
         jobs.add(handoff::NAME, settings.handoff.on, || {
             handoff::Handoff::of(settings)
         });
+        jobs.add(proposals::NAME, settings.proposals.on, || {
+            proposals::Proposals::of(settings)
+        });
         jobs
+    }
+
+    /// The names of all jobs of this build, those that are on first.
+    pub fn all(&self) -> Vec<JobName> {
+        self.names().into_iter().chain(self.off.clone()).collect()
+    }
+
+    /// Whether the person can start a job by hand.
+    pub fn startable(&self, name: &JobName) -> Result<(), NotStarted> {
+        if self.off.contains(name) {
+            return Err(NotStarted::Off);
+        }
+        let mut on = self.on.iter();
+        let job = on.find(|job| &job.name() == name);
+        match job.ok_or(NotStarted::Unknown)?.by_hand() {
+            true => Ok(()),
+            false => Err(NotStarted::ByItself),
+        }
+    }
+
+    /// The jobs that the person started by hand and that have not fired since, in place of those that
+    /// were told before: each wants its timer now. One that cannot be started is left out.
+    pub fn start(&mut self, names: BTreeSet<JobName>) {
+        self.started = names;
+        let kept: Vec<JobName> = (self.started.iter())
+            .filter(|name| self.startable(name).is_ok())
+            .cloned()
+            .collect();
+        self.started = kept.into_iter().collect();
     }
 
     /// Adds a job where it is on and its settings read, and its name to those that are off
@@ -150,7 +208,11 @@ impl Runner for Jobs {
         let on = self
             .on
             .iter()
-            .map(|job| (job.name(), job.want(book, seen, now)));
+            .map(|job| (job.name(), job.want(book, seen, now)))
+            .map(|(name, want)| match want {
+                Want::Again(when) if self.started.contains(&name) => (name, Want::Now(when)),
+                want => (name, want),
+            });
         let off = self.off.iter().map(|name| (name.clone(), Want::Off));
         on.chain(off).collect()
     }

@@ -128,6 +128,10 @@ impl Seams for Seen {
     fn roll_up(&self, turns: &[TurnId]) -> Answer {
         self.note(format!("roll_up {}", turns.len()))
     }
+
+    fn propose(&self) -> Answer {
+        self.note("propose".to_owned())
+    }
 }
 
 #[test]
@@ -140,6 +144,7 @@ fn an_ask_goes_to_its_seam_and_not_joined_answers_not_built() {
         Ask::Handoff(session),
         Ask::Analyse,
         Ask::RollUp(vec![turn, turn]),
+        Ask::Propose,
     ];
     let seams = Seen::default();
     for ask in &asks {
@@ -154,6 +159,7 @@ fn an_ask_goes_to_its_seam_and_not_joined_answers_not_built() {
             format!("handoff {session}"),
             "analyse".to_owned(),
             "roll_up 2".to_owned(),
+            "propose".to_owned(),
         ]
     );
 }
@@ -266,4 +272,320 @@ fn the_runs_analysed_fold_with_their_group_and_the_fold_names_a_run_given_up() {
         quiet.folding(&Group::of(ended), book, &seen),
         Vec::<String>::new()
     );
+}
+
+/// A daemon of a home over a store in memory, whose looks a test makes by hand.
+struct Daemon {
+    home: Home,
+    scheduler: Scheduler,
+    store: MemoryStore,
+    seams: Seen,
+    /// The seed of the ids of the next look, another for each.
+    looks: u64,
+}
+
+impl Daemon {
+    fn new(word: &str, jobs: &str) -> Self {
+        let home = home(word, Some(jobs));
+        let id = StoreId::new(Draw::given(Timestamp::MIN, [5; RANDOM_BYTES]));
+        Self {
+            scheduler: Self::opened(&home),
+            home,
+            store: MemoryStore::new(id),
+            seams: Seen::default(),
+            looks: 0,
+        }
+    }
+
+    fn opened(home: &Home) -> Scheduler {
+        let node = NodeId::new(Timestamp::MIN, [1; RANDOM_BYTES]);
+        Scheduler::with(home.folder(), after(0), node, &["limits", "proposals"])
+    }
+
+    fn followed(&self) -> Followers {
+        let mut seen = Followers::new();
+        follow(&mut seen).expect("the projections of the scheduler");
+        seen.rebuild(&self.store.reader()).expect("it reads");
+        seen
+    }
+
+    fn append(&mut self, pending: Pending) {
+        let appended = self.store.append(pending.batch.texts);
+        self.scheduler.written(appended).expect("a commit");
+    }
+
+    /// One look at the minute, whose asks nobody answers yet.
+    fn asks(&mut self, minute: i64) -> Vec<Outside> {
+        self.looks += 1;
+        let (now, seen) = (after(minute), self.followed());
+        let book = seen.get::<Book>().expect("the book is followed");
+        let (clock, entropy) = (SimulatedClock::new(now), SeededEntropy::new(self.looks));
+        let looked = self.scheduler.look(book, &seen, now, (&clock, &entropy));
+        let looked = looked.expect("the scheduler looks");
+        for pending in looked.batches {
+            self.append(pending);
+        }
+        looked.outside
+    }
+
+    /// One look at the minute, with the answers of the seams, and how often each job asked so far.
+    fn look(&mut self, minute: i64) -> usize {
+        for outside in self.asks(minute) {
+            let (now, seen) = (after(minute), self.followed());
+            let said = answer(&outside.ask, &self.seams);
+            let done = self.scheduler.finish(outside, said, &seen, now);
+            self.append(done.expect("the firing ends"));
+        }
+        self.seams.0.lock().expect("the notes").len()
+    }
+
+    fn mark(&self, name: &str) {
+        started::leave(self.home.folder(), &name.parse().expect("a name")).expect("a mark");
+    }
+
+    fn is_marked(&self) -> bool {
+        self.home.folder().join(started::FOLDER).exists()
+    }
+}
+
+/// The time so many minutes after the opening of a [`Daemon`].
+fn after(minute: i64) -> Timestamp {
+    Timestamp::from_unix_millis(1_765_000_000_000 + minute * 60_000).expect("a time")
+}
+
+#[test]
+fn a_mark_starts_its_job_once_and_the_next_firing_follows_by_the_interval() {
+    let mut daemon = Daemon::new("sched-mark", "[limits]\non = true\nevery = \"60m\"\n");
+    assert_eq!((daemon.look(0), daemon.look(1)), (0, 0), "nothing is due");
+    daemon.mark("limits");
+    daemon.mark("limits");
+    assert_eq!(daemon.look(2), 0, "the timer is set");
+    assert!(
+        daemon.is_marked(),
+        "the mark stands until the book shows it"
+    );
+    assert_eq!(daemon.look(3), 1, "and it fires");
+    assert!(!daemon.is_marked(), "the mark and its folder are gone");
+    assert_eq!((daemon.look(4), daemon.look(62)), (1, 1), "once");
+    assert_eq!(daemon.look(63), 2, "an hour after the start by hand");
+}
+
+#[test]
+fn a_mark_outlives_a_stop_of_the_daemon_and_starts_its_job_once() {
+    let mut daemon = Daemon::new("sched-stop", "[limits]\non = true\nevery = \"60m\"\n");
+    daemon.mark("limits");
+    daemon.scheduler = Daemon::opened(&daemon.home);
+    assert_eq!(daemon.look(1), 0);
+    // It stops after the timer was set and before the mark went.
+    daemon.scheduler = Daemon::opened(&daemon.home);
+    assert_eq!((daemon.look(2), daemon.look(3)), (1, 1));
+    assert!(!daemon.is_marked());
+}
+
+#[test]
+fn a_mark_of_a_job_that_cannot_be_started_goes_and_starts_nothing() {
+    let mut daemon = Daemon::new("sched-off", "[analysis]\non = true\n");
+    daemon.mark("limits");
+    daemon.mark("analysis");
+    assert_eq!((daemon.look(1), daemon.look(2)), (0, 0));
+    assert!(!daemon.is_marked());
+}
+
+/// The person switches a job on and starts it, under a daemon that read the file before.
+#[test]
+fn a_mark_starts_a_job_that_was_switched_on_since_the_file_was_read() {
+    for before in ["", "[limits]\non = yes\n"] {
+        let mut daemon = Daemon::new("sched-since", before);
+        assert_eq!(daemon.look(0), 0);
+        daemon.mark("limits");
+        let write = |daemon: &Daemon, text: &str| {
+            std::fs::write(daemon.home.folder().join(FILE), text).expect("the file");
+        };
+        // While the file does not read, nobody can say, and the mark waits.
+        write(&daemon, "[limits]\non = 3\n");
+        assert_eq!((daemon.look(1), daemon.look(2)), (0, 0));
+        assert!(daemon.is_marked());
+        write(&daemon, "[limits]\non = true\nevery = \"60m\"\n");
+        assert_eq!((daemon.look(3), daemon.look(4)), (0, 1), "{before}");
+        assert!(!daemon.is_marked());
+        assert_eq!(daemon.scheduler.unread(), None);
+        assert_eq!((daemon.look(63), daemon.look(64)), (1, 2), "and by itself");
+    }
+}
+
+/// A person saves the file right after the command, and it is empty or away for a moment. The jobs that
+/// are on keep their timers.
+#[test]
+fn a_file_that_is_empty_or_away_for_a_moment_switches_no_job_off() {
+    let limits = "[limits]\non = true\nevery = \"60m\"\n";
+    for is_away in [false, true] {
+        let mut daemon = Daemon::new("sched-saved", limits);
+        let file = daemon.home.folder().join(FILE);
+        let goes = || {
+            if is_away {
+                std::fs::remove_file(&file).expect("the file goes");
+            } else {
+                std::fs::write(&file, "").expect("the file is emptied");
+            }
+        };
+        assert_eq!(daemon.look(0), 0);
+        daemon.mark("proposals");
+        goes();
+        assert_eq!(daemon.look(1), 0);
+        assert!(daemon.is_marked(), "it waits for one look more");
+        std::fs::write(&file, format!("{limits}[proposals]\non = true\n")).expect("the file");
+        assert_eq!((daemon.look(2), daemon.look(3)), (0, 1), "it starts");
+        assert_eq!(daemon.scheduler.news(), Vec::<String>::new());
+        assert_eq!((daemon.look(59), daemon.look(60)), (1, 2), "as before");
+        // It stays so: the mark goes, the person is told, and what was on stays on.
+        std::fs::write(&file, limits).expect("the file");
+        daemon.scheduler = Daemon::opened(&daemon.home);
+        daemon.mark("proposals");
+        goes();
+        assert_eq!((daemon.look(61), daemon.look(62)), (2, 2));
+        assert!(!daemon.is_marked());
+        let news = daemon.scheduler.news();
+        assert!(
+            matches!(&news[..], [one] if one.contains("proposals was not started")),
+            "{news:?}"
+        );
+        assert_eq!((daemon.look(119), daemon.look(120)), (2, 3), "as before");
+    }
+}
+
+/// The folder cannot be searched at the one look at which the timer fires.
+#[cfg(unix)]
+#[test]
+fn a_mark_that_nobody_can_look_at_while_its_job_begins_starts_it_once() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // The minutes of the looks, and which of these looks finds the folder shut. At the last row the clock
+    // is set back between the look that sets the timer and the one at which it fires.
+    for (minutes, shut) in [
+        ([1, 2, 3, 4, 5], &[1][..]),
+        ([1, 2, 3, 4, 5], &[1, 2]),
+        ([5, 3, 6, 7, 8], &[1, 2]),
+    ] {
+        let mut daemon = Daemon::new("sched-hidden", "[limits]\non = true\nevery = \"60m\"\n");
+        daemon.mark("limits");
+        let folder = daemon.home.folder().join(started::FOLDER);
+        for (at, minute) in minutes.into_iter().enumerate() {
+            if folder.exists() {
+                let mode = if shut.contains(&at) { 0o000 } else { 0o755 };
+                let mode = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(&folder, mode).expect("the rights");
+            }
+            daemon.look(minute);
+        }
+        assert_eq!(daemon.look(9), 1, "{minutes:?} {shut:?}");
+        assert!(!daemon.is_marked(), "{minutes:?} {shut:?}");
+    }
+}
+
+/// A job that runs is not started beside itself, by a second mark or by a clock that is set back.
+#[test]
+fn a_job_that_runs_is_started_once_wherever_the_clock_is_set() {
+    for (name, jobs) in [
+        ("limits", "[limits]\non = true\nevery = \"60m\"\n"),
+        ("proposals", "[proposals]\non = true\n"),
+    ] {
+        let mut daemon = Daemon::new("sched-back", jobs);
+        daemon.mark(name);
+        assert_eq!(daemon.asks(100).len(), 0);
+        assert_eq!(daemon.asks(101).len(), 1, "{name} runs");
+        daemon.mark(name);
+        assert_eq!(daemon.asks(102).len(), 0);
+        assert!(!daemon.is_marked(), "taken while it runs");
+        for minute in [70, 71, 72] {
+            assert_eq!(daemon.asks(minute).len(), 0, "{name} at {minute}");
+        }
+    }
+}
+
+/// A mark that does not go starts its job once for each start of the daemon, and the person is told.
+/// Once it goes, the next one counts.
+#[cfg(unix)]
+#[test]
+fn a_mark_that_does_not_go_is_told_and_starts_its_job_once() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut daemon = Daemon::new("sched-stuck", "[limits]\non = true\nevery = \"60m\"\n");
+    daemon.mark("limits");
+    let folder = daemon.home.folder().join(started::FOLDER);
+    let rights = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&folder, mode).expect("the rights");
+    };
+    rights(0o555);
+    assert_eq!((daemon.look(1), daemon.look(2)), (0, 1));
+    let news = daemon.scheduler.news();
+    assert!(
+        matches!(&news[..], [one] if one.contains("jobs-started/limits")),
+        "{news:?}"
+    );
+    assert_eq!((daemon.look(3), daemon.look(4)), (1, 1));
+    // For one look nobody can say whether it stands.
+    rights(0o000);
+    assert_eq!(daemon.look(5), 1);
+    rights(0o555);
+    assert_eq!((daemon.look(6), daemon.look(7)), (1, 1));
+    assert_eq!(daemon.scheduler.news(), Vec::<String>::new(), "told once");
+    rights(0o755);
+    assert_eq!(daemon.look(8), 1);
+    assert!(!daemon.is_marked());
+    daemon.mark("limits");
+    assert_eq!(
+        (daemon.look(9), daemon.look(10)),
+        (1, 2),
+        "a new one counts"
+    );
+}
+
+/// What a link leads to is not Hive's: it is not read as a mark, made or taken away.
+#[cfg(unix)]
+#[test]
+fn a_link_in_the_place_of_a_mark_or_of_the_folder_is_left_alone() {
+    use std::os::unix::fs::symlink;
+
+    let mut daemon = Daemon::new("sched-links", "[limits]\non = true\nevery = \"60m\"\n");
+    let away = home("sched-away", None);
+    let folder = daemon.home.folder().join(started::FOLDER);
+    let limits = "limits".parse().expect("a name");
+    let theirs = away.folder().join("limits");
+    std::fs::write(&theirs, "of the person").expect("a file");
+    symlink(away.folder(), &folder).expect("a link");
+    assert!(started::leave(daemon.home.folder(), &limits).is_err());
+    assert_eq!((daemon.look(1), daemon.look(2)), (0, 0));
+    assert!(theirs.exists());
+    std::fs::remove_file(&folder).expect("the link goes");
+    std::fs::create_dir(&folder).expect("the folder");
+    let made = away.folder().join("made");
+    symlink(&made, folder.join("limits")).expect("a link");
+    assert!(started::leave(daemon.home.folder(), &limits).is_err());
+    assert!(!made.exists(), "nothing is made behind it");
+    assert_eq!((daemon.look(3), daemon.look(4)), (0, 0));
+}
+
+/// An idle firing would be the first, and the first true pass would come a week later.
+#[test]
+fn the_proposals_are_off_until_their_seam_joins() {
+    let on = home("sched-joined", Some("[proposals]\non = true\n"));
+    let node = NodeId::new(Timestamp::MIN, [1; RANDOM_BYTES]);
+    let scheduler = Scheduler::open(on.folder(), after(0), node);
+    let names = scheduler.jobs().names();
+    let is_on = names.iter().any(|name| name.as_str() == proposals::NAME);
+    assert_eq!(is_on, JOINED.contains(&proposals::NAME));
+}
+
+#[test]
+fn the_proposals_fire_at_once_and_once_for_the_weeks_that_nothing_looked() {
+    let mut daemon = Daemon::new("sched-week", "[proposals]\non = true\n");
+    let week = 7 * 24 * 60;
+    assert_eq!((daemon.look(0), daemon.look(1)), (0, 1), "set, then fired");
+    assert_eq!(daemon.look(week), 1);
+    daemon.scheduler = Daemon::opened(&daemon.home);
+    assert_eq!(daemon.look(3 * week), 2, "one firing for two weeks");
+    assert_eq!(daemon.look(3 * week + 1), 2);
+    let notes = daemon.seams.0.into_inner().expect("the notes");
+    assert_eq!(notes, ["propose", "propose"]);
 }

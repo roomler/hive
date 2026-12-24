@@ -76,6 +76,8 @@ pub enum Ask {
     Analyse,
     /// Roll up these turns.
     RollUp(Vec<TurnId>),
+    /// Run the pass of the optimizer that records proposals.
+    Propose,
 }
 
 /// The answer of the daemon to an ask.
@@ -202,7 +204,19 @@ impl Driver {
             .retain(|timer| book.entry(*timer).is_some() && !book.ended(*timer));
         self.sets
             .retain(|timer, _| book.entry(*timer).is_none() && !book.ended(*timer));
-        let wants = runner.wants(book, seen, now);
+        let mut wants = runner.wants(book, seen, now);
+        for (job, want) in &mut wants {
+            let is_in_flight = |timer: &TimerId| {
+                let entry = book.entry(*timer);
+                entry.is_some_and(|entry| &entry.job == job && plan::is_the_one(entry))
+            };
+            // A job that runs has begun, also where the clock was set back behind its timer since.
+            if let Want::Now(when) = want
+                && self.ends.iter().any(is_in_flight)
+            {
+                *want = Want::Again(when.clone());
+            }
+        }
         let steps = plan::look(
             book,
             &wants,
@@ -373,7 +387,7 @@ fn next(wants: &[(JobName, Want)], job: &JobName, began: Timestamp) -> Option<Ti
         .iter()
         .find(|(name, _)| name == job)
         .and_then(|(_, want)| match want {
-            Want::Again(when) => when.next_after(began),
+            Want::Again(when) | Want::Now(when) => when.next_after(began),
             Want::Off | Want::These(_) => None,
         })
 }
