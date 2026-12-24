@@ -83,9 +83,38 @@ unimplemented = "warn"
 [workspace.lints.cargo]
 unused_workspace_dependencies = "warn"
 
-# How a debug build is made, and with it every test. Level 1 takes a little longer to compile and
+# How a debug build is made, and with it every test. Level 1 takes longer to compile and
 # runs the tests several times faster: most of their time goes into the property tests, which draw
 # and check thousands of events. The checks of a debug build stay on: an overflow and a failed
 # debug assertion still stop a test.
 [profile.dev]
 opt-level = 1
+
+# The crates that a debug build leaves without optimisation. The tests of `hive`, `hive-claude`,
+# `hive-testkit` and `hive-vault`, with their coverage, took 8.4 minutes to build on a hosted runner
+# of Linux with every crate of the workspace at level 1, and 2.2 with every one at level 0. The crates
+# named here are most of that, and all their tests together take about as long either way, since most
+# of the work that a property test repeats is done in the crates below them. Every other crate keeps
+# level 1, as every dependency does: the tests of `hive-claude` read long transcripts, and a test of
+# `hive-orch` plays a year of timers and is to end within a minute. A crate belongs on this list
+# where its build costs more than its tests win.
+[profile.dev.package.hive]
+opt-level = 0
+
+[profile.dev.package.hive-analyse]
+opt-level = 0
+
+[profile.dev.package.hive-api]
+opt-level = 0
+
+[profile.dev.package.hive-registry]
+opt-level = 0
+
+[profile.dev.package.hive-router]
+opt-level = 0
+
+[profile.dev.package.hive-testkit]
+opt-level = 0
+
+[profile.dev.package.hive-tui]
+opt-level = 0
