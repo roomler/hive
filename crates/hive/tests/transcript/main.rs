@@ -15,13 +15,18 @@ use std::fs;
 use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use hive::daemon::home::HOME_VAR;
+use hive::daemon::logs::{LOG_FILE, LOGS};
+use hive::daemon::sources::pause;
 use hive_api::contract::transcripts::{SessionTitle, TitlePage, TitledBy, UnreadWhy, VIEWERS_MOST};
-use serde_json::json;
+use hive_testkit::runner::process::Deadline;
+use serde_json::{Value, json};
 
 use kit::{
-    SESSION, Serving, Transcripts, append, home, line, of_the_worker, starts_the_worker, words,
+    SESSION, Serving, Transcripts, WAIT, append, home, line, of_the_worker, starts_the_worker,
+    words,
 };
 
 /// The first lines of the invented session: a question and its answer.
@@ -329,15 +334,172 @@ fn a_session_whose_transcript_is_gone_says_so() {
     daemon.stop();
 }
 
-/// No text of a conversation is kept: after it was imported, read and followed, no file of the home
-/// of the daemon holds a word of it.
+/// A line of many megabytes in a file on a disk comes to its viewer as one item, with the start of its
+/// text and its true length, and the lines after it come as ever.
+#[test]
+fn a_line_of_many_megabytes_comes_to_its_viewer() {
+    let transcripts = Transcripts::of("large-projects", &began());
+    let home = home("large", &transcripts);
+    let daemon = Serving::start(home.folder(), 17);
+    let session = daemon.session();
+    daemon.read(&session);
+    let (_, mut live) = daemon.live(&format!("/v1/transcripts/{session}/live"), None);
+    live.one("transcript_caught_up");
+    let large = "apple ".repeat(1 << 20);
+    transcripts.append(&line(3, "assistant", &large));
+    let got = live.one("transcript_appended");
+    let text = &got.data["items"][0]["content"]["text"];
+    assert_eq!(text["bytes"].as_u64(), Some(large.len() as u64));
+    assert_eq!(text["cut"], true, "a text of 6 MiB is shown by its start");
+    assert!(
+        text["text"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty() && large.starts_with(text)),
+        "the start of the text is given"
+    );
+    transcripts.append(&line(4, "user", "enough apples"));
+    assert_eq!(live.until("enough apples").0, ["enough apples"]);
+    drop(live);
+    daemon.stop();
+}
+
+/// The folder of the transcript gets another name while somebody views it: the viewer is told that
+/// there is nothing to read for as long as the importer has not found the file, and goes on where
+/// it stood once it has.
+#[test]
+fn a_transcript_under_another_name_is_followed_where_its_viewer_stood() {
+    let transcripts = Transcripts::of("renamed-projects", &began());
+    let home = home("renamed", &transcripts);
+    let daemon = Serving::start(home.folder(), 14);
+    let session = daemon.session();
+    daemon.read(&session);
+    let (_, mut live) = daemon.live(&format!("/v1/transcripts/{session}/live"), None);
+    live.one("transcript_caught_up");
+    let old = transcripts.path();
+    let old = old.parent().expect("the folder of the project");
+    let new = old.with_file_name("p-orchard");
+    // Windows refuses it while the daemon has the file open, which it does for a look alone.
+    daemon.soon("the folder gets its new name", || {
+        fs::rename(old, &new).ok()
+    });
+    let moved = new.join(format!("{SESSION}.jsonl"));
+    append(&moved, &line(3, "user", "under another name"));
+    daemon.soon("the importer finds it", || {
+        let page = daemon.page(&format!("/v1/transcripts/{session}"));
+        (page.items.len() == 3).then_some(())
+    });
+    let mut came = live.next().expect("the stream goes on");
+    while came.event == "transcript_unread" {
+        let why = came.data["why"].as_str().unwrap_or_default();
+        assert!(["gone", "not_looked"].contains(&why), "{came:?}");
+        came = live.next().expect("the stream goes on");
+    }
+    assert_eq!(came.event, "transcript_appended", "{came:?}");
+    assert_eq!(came.data["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        came.data["items"][0]["content"]["text"]["text"],
+        "under another name"
+    );
+    drop(live);
+    daemon.stop();
+}
+
+/// Another program holds the transcript and shares nothing, as Windows lets it: its viewer is told
+/// so after a second, and is given what came once it is let go. The other systems have no such hold.
+#[cfg(windows)]
+#[test]
+fn a_transcript_that_another_program_holds_is_read_on_once_it_is_let_go() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let transcripts = Transcripts::of("held-projects", &began());
+    let home = home("held", &transcripts);
+    let daemon = Serving::start(home.folder(), 15);
+    let session = daemon.session();
+    daemon.read(&session);
+    let (_, mut live) = daemon.live(&format!("/v1/transcripts/{session}/live"), None);
+    live.one("transcript_caught_up");
+    // It does not open so while the daemon has the file open, which it does for a look alone.
+    let mut held = daemon.soon("the other program opens it", || {
+        fs::OpenOptions::new()
+            .append(true)
+            .share_mode(0)
+            .open(transcripts.path())
+            .ok()
+    });
+    held.write_all(line(3, "user", "while it was held").as_bytes())
+        .expect("the line is written");
+    let unread = live.one("transcript_unread");
+    assert_eq!(unread.data["why"], "locked", "{unread:?}");
+    let page = daemon.page(&format!("/v1/transcripts/{session}"));
+    assert_eq!(
+        page.unread.map(|unread| unread.why),
+        Some(UnreadWhy::Locked)
+    );
+    drop(held);
+    assert_eq!(live.until("while it was held").0, ["while it was held"]);
+    drop(live);
+    daemon.stop();
+}
+
+/// A session that only its hooks tell of, and whose transcript lies in a folder that is not on the
+/// list, says so on the page and on the stream, with the command that puts a folder on it. The hook
+/// names the file, and nothing of it is read.
+#[test]
+fn a_session_whose_transcript_lies_in_no_listed_folder_names_the_command() {
+    const OTHER: &str = "9b2f4c6d-1a3e-4b5f-8c7d-0e1f2a3b4c5d";
+    let transcripts = Transcripts::of("listed-projects", &began());
+    let elsewhere = Transcripts::of("unlisted-projects", &began().replace(SESSION, OTHER));
+    let file = elsewhere.path().with_file_name(format!("{OTHER}.jsonl"));
+    fs::rename(elsewhere.path(), &file).expect("the transcript has the name of its session");
+    let home = home("unlisted", &transcripts);
+    let daemon = Serving::start(home.folder(), 16);
+    daemon.read(&daemon.session());
+    let hook = json!({
+        "hook_event_name": "SessionStart",
+        "session_id": OTHER,
+        "transcript_path": file,
+        "cwd": "/work/shop",
+        "source": "startup",
+    });
+    daemon.kept().hook(&hook.to_string());
+    let session = daemon.soon("the session of the hook is listed", || {
+        let (_, page) = daemon.get("/v1/sessions?limit=1000");
+        page["items"].as_array()?.iter().find_map(|item| {
+            (item["session"]["harness_id"] == OTHER)
+                .then(|| item["session"]["id"].as_str().map(str::to_owned))?
+        })
+    });
+    let unread = daemon.soon("the importer looked through its folders", || {
+        let page = daemon.page(&format!("/v1/transcripts/{session}"));
+        assert!(page.items.is_empty(), "nothing of the file is read");
+        page.unread
+            .filter(|unread| unread.why == UnreadWhy::NoneListed)
+    });
+    let command = "hive import transcripts <folder>";
+    assert!(unread.says.contains(command), "{}", unread.says);
+    let (_, mut live) = daemon.live(&format!("/v1/transcripts/{session}/live"), None);
+    let told = live.one("transcript_unread");
+    assert_eq!(told.data["why"], "none_listed", "{told:?}");
+    assert_eq!(told.data["says"], unread.says.as_str());
+    drop(live);
+    daemon.stop();
+}
+
+/// No text of a conversation is kept: after it was imported, read, followed and printed by the
+/// command, no file of the home of the daemon holds a word of it, its log among them. Two lines that
+/// the daemon does not know hold the word too, since the log says of what is not known.
 #[test]
 fn no_file_of_the_home_holds_a_word_of_a_conversation() {
     const MARK: &str = "zymurgy-of-the-orchard";
+    const LAST: &str = "the last line of the test";
     let transcripts = Transcripts::of("kept-projects", &began());
     transcripts.append(&line(3, "user", MARK));
+    let mut unknown: Value =
+        serde_json::from_str(&line(5, "user", MARK)).expect("a line of a test");
+    unknown["type"] = json!("a-new-form");
+    transcripts.append(&format!("{unknown}\n{{\"type\":\"user\",\"{MARK}\n"));
     let home = home("kept", &transcripts);
-    let daemon = Serving::start(home.folder(), 8);
+    let (daemon, log) = Serving::logged(home.folder(), 8);
     let session = daemon.session();
     let page = daemon.read(&session);
     assert!(words(&page.items).contains(&MARK.to_owned()));
@@ -346,7 +508,27 @@ fn no_file_of_the_home_holds_a_word_of_a_conversation() {
     transcripts.append(&line(4, "assistant", MARK));
     live.until(MARK);
     drop(live);
+    let printed = Command::new(env!("CARGO_BIN_EXE_hive"))
+        .args(["transcript", &session])
+        .env(HOME_VAR, home.folder())
+        .stdin(Stdio::null())
+        .output()
+        .expect("the program of the test runs");
+    assert!(
+        String::from_utf8_lossy(&printed.stdout).contains(MARK),
+        "the command prints the conversation: {}",
+        String::from_utf8_lossy(&printed.stderr)
+    );
     daemon.stop();
+    // The log is written in its order, so once it holds this line it holds each before it.
+    log.say(LAST.to_owned());
+    drop(log);
+    let bound = Deadline::after(WAIT);
+    let kept = home.folder().join(LOGS).join(LOG_FILE);
+    while !fs::read_to_string(&kept).is_ok_and(|text| text.contains(LAST)) {
+        assert!(!bound.passed(), "the log is written within {WAIT:?}");
+        pause(Duration::from_millis(20));
+    }
     let mut files = 0;
     each_file(home.folder(), &mut |path| {
         let bytes = fs::read(path).expect("a file of the home reads");
