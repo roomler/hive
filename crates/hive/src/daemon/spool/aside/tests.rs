@@ -23,6 +23,8 @@ use super::{
 use crate::sanitizer::HomeSanitizer;
 use crate::sanitizer::tests::{HANDLE, VALUE, guarding};
 
+mod back;
+
 /// The time of the tests, in milliseconds.
 const NOW: i64 = 1_893_484_800_000;
 

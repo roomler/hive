@@ -63,8 +63,8 @@
 //! however many changes it has taken since. A rewrite that a crash cut leaves its file whole and
 //! the new one beside it, `<name>.new`, which the next start removes.
 //!
-//! Two limits remain, and in both an input of the spool may be taken a second time, as it was
-//! before the record, where the ids that its stamp draws keep most of what it writes. Both are on
+//! Three limits remain, and in each an input of the spool may be taken a second time, as it was
+//! before the record, where the ids that its stamp draws keep most of what it writes. All are on
 //! the safe side of a second take, since the other side loses events.
 //!
 //! - A daemon that ends between the commit of a group and the record of its stamps loses those
@@ -72,6 +72,10 @@
 //! - A commit that failed may be found done all the same once the store is opened again, as the
 //!   writer of the store says (`hive_store::log::writer`). The group let its stamps go, so the
 //!   next take of such an input is a second take.
+//! - A stamp is kept past its day only where the spool holds the file of its hook (below), and what lies
+//!   aside is no file of the spool. So a hook that a daemon took too late for its shim, and that an earlier
+//!   build then set aside for the form of its frame, is taken again where it goes back more than a day later
+//!   (`spool/aside.rs`).
 //!
 //! # How long
 //!

@@ -544,7 +544,7 @@ use super::readings;
 use super::ruled::{AskedBefore, Pause, Since, stated_in};
 use super::served::{Aside, Beside, Flight, Reading, Through, Write};
 use super::sources::{Deadline, created, pause, proof_bytes, token_bytes};
-use super::spool::aside::Asides;
+use super::spool::aside::{Asides, Back};
 use super::spool::{self, Cut, Drained, SPOOL, Spooled, UNREAD};
 use super::stamp::{SEED_BYTES, STAMP, Stamp};
 use super::starting::{self, Starting, Step};
@@ -1929,9 +1929,19 @@ impl Drain {
             ticks,
             &self.stopping.stops,
             &self.missed,
+            || self.put_back(),
             || self.pass(),
             |line| self.diagnostics.say(line),
         );
+    }
+
+    /// Puts back into the spool what an earlier build set aside and this one reads ([`spool::aside::put_back`]).
+    /// Nothing goes back in a home that is not the daemon's any more, as no pass touches it ([`Drain::pass`]).
+    fn put_back(&self) -> io::Result<Back> {
+        if !(self.stands)() {
+            return Ok(Back::default());
+        }
+        spool::aside::put_back(&self.home, &spool::BOUND)
     }
 
     /// Whether the passes of the drain missed the file of `hook` in each of [`MISSES`] passes in a
@@ -2743,17 +2753,25 @@ fn member(body: &[u8], name: &str) -> Option<String> {
 /// said once (the module doc, The start). Hooks that were refused and stay in the spool are said once
 /// for each reason, until a pass leaves none ([`stay_line`]). Every pass, one that a take ended as well, counts in
 /// `misses` the passes in a row that did not read each file that the system did not let them read,
-/// and a file missed in each of [`MISSES`] passes in a row is said once ([`missed`]).
+/// and a file missed in each of [`MISSES`] passes in a row is said once ([`missed`]). Before the first
+/// pass it asks `put_back` to put back what a daemon of an earlier build set aside and this one reads
+/// ([`Drain::put_back`]), and says how many hooks that were. Where some could not go back it asks
+/// again before the next passes, [`MISSES`] times in all.
 fn passes(
     home: &Path,
     ticks: &mpsc::Receiver<()>,
     stopping: &AtomicBool,
     misses: &Mutex<HashMap<PathBuf, u32>>,
+    mut put_back: impl FnMut() -> io::Result<Back>,
     mut pass: impl FnMut() -> Result<Drained, Cut>,
     mut say: impl FnMut(String),
 ) {
     let (mut left, mut stay) = (None, None);
+    let mut backs = Backs(MISSES);
     while !stopping.load(Ordering::SeqCst) {
+        if let Some(line) = backs.ask(home, &mut put_back) {
+            say(line);
+        }
         let drained = pass();
         let line = drained_line(home, drained.as_ref().map_err(|cut| &cut.error));
         let again = drained.is_err() && line == left;
@@ -3313,6 +3331,47 @@ fn stay_line(home: &Path, stay: u64, why: &str) -> String {
         "hive daemon: {stay} hooks and files that do not read stay in the spool {} and are not set aside: {why}",
         home.join(SPOOL).display()
     )
+}
+
+/// How often the passes still ask for the hooks that an earlier build set aside to go back into the spool: until
+/// all of them went, and so once where none lies there.
+struct Backs(u32);
+
+impl Backs {
+    /// Asks `put_back` where that is still to be done, and gives what to say of it: how many hooks went back into
+    /// the spool of `home`, and after the last time how many lie there still, or why nobody could look.
+    fn ask(&mut self, home: &Path, put_back: impl FnOnce() -> io::Result<Back>) -> Option<String> {
+        self.0 = self.0.checked_sub(1)?;
+        let back = put_back();
+        if matches!(back, Ok(Back { left: 0, .. })) {
+            self.0 = 0;
+        }
+        let is_last = self.0 == 0;
+        let whose = "that an earlier build had set aside, since it did not know their form";
+        let mut said = Vec::new();
+        match back {
+            Err(error) if is_last => said.push(format!(
+                "could not look in {UNREAD}/ for hooks {whose}, so the next start does: {error}"
+            )),
+            Err(_) => {}
+            Ok(Back { hooks, left }) => {
+                if hooks > 0 {
+                    said.push(format!("put {hooks} hooks back {whose}"));
+                }
+                if left > 0 && is_last {
+                    said.push(format!(
+                        "left {left} hooks in {UNREAD}/ {whose}: the spool has no room for them or the system does not let them be moved, so the next start asks again"
+                    ));
+                }
+            }
+        }
+        let said = (!said.is_empty()).then(|| said.join(", and "))?;
+        let spool = home.join(SPOOL);
+        Some(format!(
+            "hive daemon: in the spool {}: {said}",
+            spool.display()
+        ))
+    }
 }
 
 /// The line that says what a drain did, `None` where it did nothing.
@@ -9231,6 +9290,7 @@ mod tests {
                     &ticks,
                     &stopping,
                     &Mutex::default(),
+                    || Ok(Back::default()),
                     || {
                         spool::drain(&folder, |_, _| {
                             count += 1;
@@ -11863,6 +11923,7 @@ mod tests {
                     &ticks,
                     &stopping,
                     &Mutex::default(),
+                    || Ok(Back::default()),
                     || {
                         spool::drain(&folder, |_, _| {
                             let _ = taking.send(());
@@ -11912,6 +11973,111 @@ mod tests {
         );
     }
 
+    /// Lays the hook `input` aside in the spool of `home`, in a frame that names no process, as a build does that
+    /// does not know this form.
+    fn set_aside_by_an_earlier_build(home: &TestHome, input: &str) {
+        let harness = home.folder().join(SPOOL).join("claude-code");
+        let unread = harness.join(UNREAD);
+        for folder in [&home.folder().join(SPOOL), &harness, &unread] {
+            crate::daemon::home::make_own_folder(folder).expect("a folder of the spool");
+        }
+        let note = spool::Note {
+            process: Some(spool::Named::None),
+            ..spool::Note::default()
+        };
+        let frame = spool::noted(&stamp_at(1), &note, input.as_bytes()).expect("a frame");
+        let name = format!("{}.{}", stamp_at(1).text(), spool::ENDING);
+        crate::daemon::home::write_own(&unread.join(name), &frame).expect("a frame set aside");
+    }
+
+    /// The drain puts nothing back in a home that is not the daemon's any more: what lies aside there is another
+    /// daemon's.
+    #[test]
+    fn nothing_goes_back_in_a_home_that_is_another() {
+        let home = TestHome::new("put-back-another").expect("a home of the test");
+        let started = started(&home);
+        set_aside_by_an_earlier_build(&home, &session_start("aside"));
+        let mut drain = drain_of(&home, &started);
+        for (stands, hooks) in [(false, 0), (true, 1)] {
+            let of_the_test = Arc::get_mut(&mut drain).expect("the test alone holds it");
+            of_the_test.stands = Arc::new(move || stands);
+            let back = drain.put_back().expect("the folder lists");
+            assert_eq!(back, Back { hooks, left: 0 }, "it stands: {stands}");
+            assert_eq!(
+                u64::try_from(waits_in(&home)),
+                Ok(hooks),
+                "it stands: {stands}"
+            );
+        }
+        drop(drain);
+        closed(started.running).expect("the store of the test closes");
+    }
+
+    /// A daemon that starts takes the hooks that one of an earlier build set aside, since it did not know their
+    /// form, and says how many they were. A start that finds none says nothing.
+    #[test]
+    fn a_start_takes_the_hooks_that_an_earlier_build_set_aside() {
+        let home = TestHome::new("put-back").expect("a home of the test");
+        let input = session_start("aside");
+        set_aside_by_an_earlier_build(&home, &input);
+        for (start, expected) in [(1, vec![input]), (2, Vec::new())] {
+            let (mut taken, mut said) = (Vec::new(), Vec::new());
+            let (_, ticks) = mpsc::channel::<()>();
+            passes(
+                home.folder(),
+                &ticks,
+                &AtomicBool::new(false),
+                &Mutex::default(),
+                || spool::aside::put_back(home.folder(), &spool::BOUND),
+                || {
+                    spool::drain(home.folder(), |_, body| {
+                        taken.push(String::from_utf8_lossy(body).into_owned());
+                        Ok(())
+                    })
+                },
+                |line| said.push(line),
+            );
+            let told = said.iter().any(|line| line.contains("put 1 hooks back"));
+            assert_eq!(told, !expected.is_empty(), "start {start}: {said:?}");
+            assert_eq!(taken, expected, "start {start}");
+        }
+    }
+
+    /// The hooks that could not go back are asked for again before the next passes, a few times, and what is left
+    /// then is said once. Where all went, or none lay there, nobody asks again.
+    #[test]
+    fn hooks_that_cannot_go_back_are_asked_for_again_a_few_times() {
+        let back = |hooks, left| Ok(Back { hooks, left });
+        let refused = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        let last = format!("left 2 hooks in {UNREAD}/");
+        for (answers, said) in [
+            (vec![back(0, 0)], vec![]),
+            (vec![back(2, 0)], vec!["put 2 hooks back"]),
+            (vec![back(1, 1), back(1, 0)], vec!["put 1 hooks back"; 2]),
+            (vec![refused(), back(0, 0)], vec![]),
+            (vec![back(0, 2), back(0, 2), back(0, 2)], vec![&*last]),
+            (
+                vec![refused(), refused(), refused()],
+                vec!["could not look"],
+            ),
+        ] {
+            let (mut backs, mut answers) = (Backs(MISSES), answers.into_iter());
+            let (mut asked, mut lines) = (0, Vec::new());
+            let expected = answers.len();
+            for _ in 0..MISSES + 2 {
+                lines.extend(backs.ask(Path::new("home"), || {
+                    asked += 1;
+                    answers.next().expect("it is asked no more")
+                }));
+            }
+            assert_eq!(asked, expected, "{said:?}");
+            assert_eq!(lines.len(), said.len(), "{lines:?}");
+            for (line, said) in lines.iter().zip(&said) {
+                assert!(line.contains(said), "{line}");
+            }
+        }
+    }
+
     /// A pass that a take ends, as on a keeper that is busy at every pass, counts the files that it
     /// left before its end all the same (the third narrow check of #365, N3): a file ahead of the
     /// busy keeper that the system does not let the passes read is said once after [`MISSES`] such
@@ -11941,6 +12107,7 @@ mod tests {
             &ticks,
             &AtomicBool::new(false),
             &misses,
+            || Ok(Back::default()),
             || {
                 // The read of the first file is refused now, and the keeper is busy for the second.
                 spool::testing::refuse_reads(1, io::ErrorKind::WouldBlock);
@@ -12171,6 +12338,7 @@ mod tests {
             &ticks,
             &AtomicBool::new(false),
             &drain.missed,
+            || Ok(Back::default()),
             || drain.pass(),
             |_| {},
         );
@@ -12189,6 +12357,7 @@ mod tests {
             &ticks,
             &AtomicBool::new(false),
             &drain.missed,
+            || Ok(Back::default()),
             || drain.pass(),
             |_| {},
         );

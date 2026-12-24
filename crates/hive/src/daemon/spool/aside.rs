@@ -32,6 +32,18 @@
 //! now. A build before this one that runs over the home again adds such files, and the next pass
 //! of this one finds them.
 //!
+//! **One kind of file goes back.** An earlier build sets a frame aside whose flags hold a bit that it does
+//! not know (`spool.rs`, The drain). Before its first pass the daemon moves each such frame that it reads
+//! itself back into the spool, where it is a segment of one hook ([`put_back`]): one that an earlier build
+//! set aside as it came, and one that a build which searches set aside under [`MASKED`], where the search
+//! found nothing. In a frame in which it masked a value the check at its end fails, so what was
+//! masked never comes back for what the harness gave, and lies there until it goes. What goes back is a hook
+//! as any other: its text is searched on its way in, and once more where it is refused. As the file is moved and
+//! not copied, no hook is in both places. None goes back behind a link, none for which the spool has no
+//! room, and none that the system does not let the drain move now: the next passes ask again a few times, and
+//! then the next start. A frame may lie there for longer than a week and go back all the same, where no pass
+//! came before that start.
+//!
 //! What went, and what was never kept, is counted for each harness in `<home>/spool/<harness>.count`
 //! ([`Gone`]), beside the line that the drain says of its pass.
 
@@ -44,7 +56,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use hive_core::time::Timestamp;
 
 use super::super::home::{held_by_none, make_own_folder, read_own, write_own};
-use super::{COUNT, Drained, SEGMENT_MOST, SEGMENTS, SPOOL, TORN, UNREAD, listed, plain, unused};
+use super::{
+    Bound, COUNT, Drained, ENDING, FRAME_MOST, SEGMENT_MOST, SEGMENTS, SPOOL, TORN, UNREAD,
+    bytes_of, is_read_since, listed, new_segment, plain, unused,
+};
 
 /// What the name of a file begins with that was searched before it was set aside.
 pub const MASKED: &str = "masked-";
@@ -436,6 +451,65 @@ fn ended(folder: &Path, now: Option<Timestamp>, drained: &mut Drained) -> io::Re
         counted(folder, gone, drained);
     }
     Ok(())
+}
+
+/// What went back from the folders of the unread into the spool ([`put_back`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Back {
+    /// The hooks that went back.
+    pub hooks: u64,
+    /// Those that could not now: the spool has no room for them, or the system did not let them be moved.
+    pub left: u64,
+}
+
+/// Moves back into the spool of `home` each frame that a daemon of an earlier build set aside for a bit of its
+/// flags that it did not know, and that this build reads (the module doc). The files of the harness then hold no
+/// more than `bound`, as after a writer.
+///
+/// # Errors
+///
+/// Why a folder of the spool does not list.
+pub fn put_back(home: &Path, bound: &Bound) -> io::Result<Back> {
+    let mut back = Back::default();
+    let folders = match listed(&home.join(SPOOL)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(back),
+        folders => folders?,
+    };
+    for folder in folders {
+        let folder = folder?;
+        if !folder.file_name().to_str().is_some_and(plain) || !folder.file_type()?.is_dir() {
+            continue;
+        }
+        let folder = folder.path();
+        let _lock = SEGMENTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = bytes_of(&folder)?;
+        for Lies { path, bytes, .. } in lying(&folder)? {
+            let is_a_hook = path.extension().is_some_and(|ending| ending == ENDING);
+            if !is_a_hook || !read_own(&path, FRAME_MOST).is_ok_and(|frame| is_read_since(&frame)) {
+                continue;
+            }
+            let holds = held.saturating_add(bytes);
+            if holds <= bound.bytes && moved_back(&path, &folder).is_ok() {
+                held = holds;
+                back.hooks += 1;
+            } else {
+                back.left += 1;
+            }
+        }
+    }
+    Ok(back)
+}
+
+/// Moves `file`, a whole frame in the folder of the unread of `folder`, to the name of a new segment there. It
+/// fails as [`let_go`] does. The caller holds the lock of [`SEGMENTS`].
+fn moved_back(file: &Path, folder: &Path) -> io::Result<()> {
+    if !is_own(folder) {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    held_by_none(file)?;
+    #[cfg(test)]
+    tests::held(file)?;
+    fs::rename(file, new_segment(folder))
 }
 
 /// Whether what lies there `since` lies there for more than [`KEPT_DAYS`] at `now`. A clock that was
