@@ -5,7 +5,7 @@
  "open": "01b905e6-f680-74a2-880a-f33f8616389b",
  "answers": [
   {
-   "asked": "/v1/runs?ended=false",
+   "asked": "/v1/runs?ended=false&empty=false",
    "answer": {
     "cursor": "m1-6d158c27a3a417fc.503",
     "at": "2030-01-09T10:00:00.000Z",
@@ -43,17 +43,19 @@
       "tasks": null
      }
     ],
-    "next": null
+    "next": null,
+    "left_out": 0
    }
   },
   {
-   "asked": "/v1/runs?ended=true&limit=50",
+   "asked": "/v1/runs?ended=true&limit=50&empty=false",
    "answer": {
     "cursor": "m1-6d158c27a3a417fc.503",
     "at": "2030-01-09T10:00:00.000Z",
     "narrowed": null,
     "items": [],
-    "next": null
+    "next": null,
+    "left_out": 0
    }
   },
   {

@@ -4,6 +4,7 @@
 // answer a load holds as its oldest. The names are invented.
 
 import { Api, type Send } from "../../src/api/client.ts";
+import { EMPTY_FROM } from "../../src/api/empty.ts";
 
 /** What the made answers say. */
 export interface Made {
@@ -13,6 +14,11 @@ export interface Made {
   ended?: string;
   /** The `next` of the list of runs: more runs than it holds. */
   next?: string;
+  /** The `left_out` of the list of runs: how many empty runs it left out. */
+  leftOut?: number;
+  /** The revision of the API that the installation names: that of the parameter `empty` where it names
+   * none. */
+  revision?: number;
   /** The `quiet_since` and the `closes_at` of a run opened around a session started by hand. */
   quiet?: { since: string; closes: string };
   /** The findings about the run, newest first: none where it names none. */
@@ -66,7 +72,8 @@ export function made(made: Made = {}): Answer {
     const path = target.split("?")[0];
     const narrowed = target.includes("project=") ? (made.narrowed ?? null) : null;
     const page = (items: unknown[], next: string | null = null) => ({ at, cursor, items, narrowed, next });
-    if (path === "/v1/runs") return page([RUN_VIEW(made)], made.next ?? null);
+    if (path === "/v1/installation") return { zone: "UTC", api: { major: 1, revision: made.revision ?? EMPTY_FROM } };
+    if (path === "/v1/runs") return { ...page([RUN_VIEW(made)], made.next ?? null), ...(target.includes("empty=false") ? { left_out: made.leftOut ?? 0 } : {}) };
     if (path === "/v1/runs/r1/tree") return { at, cursor, item: { run: RUN_VIEW(made), agents: [AGENT("a1", null), AGENT("a2", "a1")], sessions: [] } };
     if (path === "/v1/nodes" || path === "/v1/accounts" || path === "/v1/events") return page([]);
     if (path === "/v1/findings") return page(made.findings ?? []);

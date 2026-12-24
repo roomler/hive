@@ -22,6 +22,7 @@
 import { type ComputedRef, computed, type Ref, ref, type ShallowRef, shallowRef, watch } from "vue";
 
 import { Refused } from "../../api/client.ts";
+import { sifts } from "../../api/empty.ts";
 import type { AgentId, RunId } from "../../api/generated.ts";
 import type { Shell } from "../../shell/context.ts";
 import { all, join, type Mark } from "../../shell/live/marks.ts";
@@ -48,12 +49,16 @@ export interface Followed {
 /** What the graph follows of the list of runs. */
 export interface FollowedRuns {
   loaded: ShallowRef<RunsLoaded | null>;
+  /** Whether the list that is shown holds the empty runs too, since the person asked for them. */
+  emptyToo: Ref<boolean>;
   problem: Ref<string | null>;
   /** The zone of the installation, in which the times of the runs are said. */
   zone: ComputedRef<string>;
   /** Asks the next page of the ended runs, where the API says that more ended and the list does
    * not ask the most that it gives. */
   more(): void;
+  /** Asks the empty runs too, which the list leaves out until then. */
+  whole(): void;
   stop(): void;
 }
 
@@ -184,31 +189,46 @@ export function follow(shell: Shell, run: RunId, open: AgentId | null, kinds: re
   };
 }
 
-/** Follows the list of runs through the shell: again on a mark of the lists. */
-export function followRuns(shell: Shell): FollowedRuns {
+/** Follows the list of runs through the shell: again on a mark of the lists. `shown` says whether the
+ * person asked for the empty runs before. */
+export function followRuns(shell: Shell, shown = false): FollowedRuns {
   const loaded = shallowRef<RunsLoaded | null>(null);
   /** The pages of ended runs shown. */
   let pages = 1;
+  /** Whether the empty runs are shown too. */
+  let whole = shown;
+  const emptyToo = ref(false);
   let controller = new AbortController();
   const base = following(
     shell,
     (mark) => mark.all || mark.lists,
     async () => {
       controller = new AbortController();
-      const next = await loadRuns(shell.api, shell.chosen.value, pages, controller.signal);
+      const { signal } = controller;
+      const wanted = whole;
+      // The installation is asked by each load, since the shell asks it once, when the door opens, and
+      // a daemon of an earlier build may have taken the place of that one.
+      const sifted = !wanted && sifts(await shell.api.get("installation.get", {}, signal));
+      const next = await loadRuns(shell.api, shell.chosen.value, pages, signal, !sifted);
       if (base.stopped()) return null;
       loaded.value = next;
+      emptyToo.value = wanted;
       return { cursor: next.live.cursor, at: next.live.at };
     },
   );
   base.pacer.want(all());
   return {
     loaded,
+    emptyToo,
     problem: base.problem,
     zone: base.zone,
     more() {
       if (loaded.value?.more !== true) return;
       pages += 1;
+      base.pacer.want(listsMark());
+    },
+    whole() {
+      whole = true;
       base.pacer.want(listsMark());
     },
     stop() {

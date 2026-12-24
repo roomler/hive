@@ -8,6 +8,7 @@ import { test } from "node:test";
 
 import { computed, ref } from "vue";
 
+import { EMPTY_FROM } from "../../src/api/empty.ts";
 import type { Cursor, Installation, ProjectId, ProjectView } from "../../src/api/generated.ts";
 import type { Shell } from "../../src/shell/context.ts";
 import type { Mark } from "../../src/shell/live/marks.ts";
@@ -18,6 +19,7 @@ import { runCardOf } from "../../src/tabs/graph/model/card.ts";
 import { Refused } from "../../src/api/client.ts";
 import type { Problem } from "../../src/api/generated.ts";
 import { HandClock } from "../kit/clock.ts";
+import { mount } from "../kit/mount.ts";
 import { answering, made, type Made } from "./answers.ts";
 
 /** Lets every promise that waits on an answer settle, without waiting for any time. */
@@ -230,7 +232,7 @@ test("the list of runs is asked again on a mark of the lists, and more asks the 
   const runs = followRuns(shell);
   clock.move(0);
   await settle();
-  assert.deepEqual(asked, ["/v1/runs?ended=false", "/v1/runs?ended=true&limit=50"]);
+  assert.deepEqual(asked, ["/v1/installation", "/v1/runs?ended=false&empty=false", "/v1/runs?ended=true&limit=50&empty=false"]);
   asked.length = 0;
   mark(runMark("r2"));
   clock.move(RELOAD_GAP_MS);
@@ -243,7 +245,7 @@ test("the list of runs is asked again on a mark of the lists, and more asks the 
   mark({ all: false, lists: true, runs: new Set() });
   clock.move(RELOAD_GAP_MS);
   await settle();
-  assert.deepEqual(asked, ["/v1/runs?ended=false", "/v1/runs?ended=true&limit=50"]);
+  assert.deepEqual(asked, ["/v1/installation", "/v1/runs?ended=false&empty=false", "/v1/runs?ended=true&limit=50&empty=false"]);
   runs.stop();
 });
 
@@ -256,12 +258,33 @@ test("more ended runs ask the pages shown as one, and a mark asks them all again
   runs.more();
   clock.move(RELOAD_GAP_MS);
   await settle();
-  assert.deepEqual(asked, ["/v1/runs?ended=false", "/v1/runs?ended=true&limit=100"]);
+  assert.deepEqual(asked, ["/v1/installation", "/v1/runs?ended=false&empty=false", "/v1/runs?ended=true&limit=100&empty=false"]);
   asked.length = 0;
   mark({ all: false, lists: true, runs: new Set() });
   clock.move(RELOAD_GAP_MS);
   await settle();
-  assert.deepEqual(asked, ["/v1/runs?ended=false", "/v1/runs?ended=true&limit=100"]);
+  assert.deepEqual(asked, ["/v1/installation", "/v1/runs?ended=false&empty=false", "/v1/runs?ended=true&limit=100&empty=false"]);
+  runs.stop();
+});
+
+test("the empty runs are asked too once the person wants them, and stay on a mark of the lists", async () => {
+  const { shell, clock, asked, mark } = rig();
+  const runs = followRuns(shell);
+  clock.move(0);
+  await settle();
+  asked.length = 0;
+  assert.equal(runs.emptyToo.value, false);
+  runs.whole();
+  assert.equal(runs.emptyToo.value, false, "the list that is shown has none of them yet");
+  clock.move(RELOAD_GAP_MS);
+  await settle();
+  assert.deepEqual(asked, ["/v1/runs?ended=false", "/v1/runs?ended=true&limit=50"]);
+  assert.equal(runs.emptyToo.value, true);
+  asked.length = 0;
+  mark({ all: false, lists: true, runs: new Set() });
+  clock.move(RELOAD_GAP_MS);
+  await settle();
+  assert.deepEqual(asked, ["/v1/runs?ended=false", "/v1/runs?ended=true&limit=50"]);
   runs.stop();
 });
 
@@ -330,4 +353,77 @@ test("the run and the list of runs say their times in the zone of the installati
   assert.equal(followed.zone.value, "UTC", "a zone that the browser does not know is read in UTC, as the Cockpit reads it");
   followed.stop();
   runs.stop();
+});
+
+test("the empty runs that the person asked for stay with more ended runs and with other projects, and a list made anew asks for them", async () => {
+  const { shell, clock, asked } = rig({ next: "t2" });
+  const runs = followRuns(shell);
+  clock.move(0);
+  await settle();
+  runs.whole();
+  clock.move(RELOAD_GAP_MS);
+  await settle();
+  asked.length = 0;
+  runs.more();
+  clock.move(RELOAD_GAP_MS);
+  await settle();
+  assert.deepEqual(asked, ["/v1/runs?ended=false", "/v1/runs?ended=true&limit=100"]);
+  asked.length = 0;
+  shell.chosen.value = ["p1"];
+  await settle();
+  clock.move(RELOAD_GAP_MS);
+  await settle();
+  assert.ok(asked.length > 0 && asked.every((target) => !target.includes("empty=")), asked.join("\n"));
+  runs.stop();
+  asked.length = 0;
+  const anew = followRuns(shell, true);
+  clock.move(0);
+  await settle();
+  assert.ok(asked.length > 0 && asked.every((target) => !target.includes("empty=")), asked.join("\n"));
+  anew.stop();
+});
+
+test("a daemon of an earlier revision that takes the place of the one that the page was opened over is asked for the whole lists", async () => {
+  const options: Made = { revision: EMPTY_FROM };
+  const { shell, clock, asked, mark } = rig(options);
+  const runs = followRuns(shell);
+  clock.move(0);
+  await settle();
+  assert.deepEqual(asked, ["/v1/installation", "/v1/runs?ended=false&empty=false", "/v1/runs?ended=true&limit=50&empty=false"]);
+  asked.length = 0;
+  options.revision = EMPTY_FROM - 1;
+  mark({ all: false, lists: true, runs: new Set() });
+  clock.move(RELOAD_GAP_MS);
+  await settle();
+  assert.deepEqual(asked, ["/v1/installation", "/v1/runs?ended=false", "/v1/runs?ended=true&limit=50"]);
+  assert.equal(runs.emptyToo.value, false, "the person asked for none of them");
+  runs.stop();
+});
+
+test("the button of the list shows the empty runs too, and they are still shown on the way back from a run", async () => {
+  const { shell, clock, asked } = rig({ leftOut: 140 });
+  const within = ref<readonly string[]>([]);
+  shell.within = computed(() => within.value);
+  const mounted = await mount("/src/tabs/graph/Graph.vue", {}, shell);
+  try {
+    clock.move(0);
+    await settle();
+    assert.ok(mounted.buttons().includes("Show them too"), mounted.buttons().join(", "));
+    asked.length = 0;
+    await mounted.click("Show them too");
+    clock.move(RELOAD_GAP_MS);
+    await settle();
+    assert.deepEqual(asked, ["/v1/runs?ended=false", "/v1/runs?ended=true&limit=50"]);
+    assert.ok(!mounted.buttons().includes("Show them too"), "nothing is left out");
+    within.value = ["01b8fbd1-2d00-77cb-84a1-33c2d0f653fc"];
+    await settle();
+    asked.length = 0;
+    within.value = [];
+    await settle();
+    clock.move(RELOAD_GAP_MS);
+    await settle();
+    assert.deepEqual(asked.filter((target) => target.startsWith("/v1/runs?")), ["/v1/runs?ended=false", "/v1/runs?ended=true&limit=50"]);
+  } finally {
+    await mounted.close();
+  }
 });

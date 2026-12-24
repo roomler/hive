@@ -5,7 +5,7 @@ the address and writes it there (`./place.ts`), and finds the cards of other kin
 of their folders (`./kinds.ts`). A run is followed by a component keyed by its id, so a change of
 run stops the following of the run before and starts anew. -->
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref } from "vue";
 
 import { useShell } from "../../shell/context.ts";
 import { type CardKind, collect } from "./kinds.ts";
@@ -17,6 +17,9 @@ const shell = useShell();
 const place = computed(() => placeOf(shell.within.value));
 const modules = import.meta.glob<{ kind: CardKind }>("./cards/*/card.ts", { eager: true });
 const kinds: CardKind[] = collect(modules);
+/** Whether the list shows the empty runs too, as the person asked: kept while the tab is open, also
+ * while a run is drawn in the place of the list. */
+const whole = ref(false);
 
 /** Goes to a run, with no card open. */
 function pick(run: string): void {
@@ -31,6 +34,6 @@ function open(card: string | null): void {
 
 <template>
   <p v-if="place.unknown" class="problem" role="status">The address names no run. Pick one from the list.</p>
-  <Runs v-if="place.run === null" @pick="pick" />
+  <Runs v-if="place.run === null" :whole="whole" @pick="pick" @whole="whole = true" />
   <Run v-else :key="place.run" :run="place.run" :card="place.card" :kinds="kinds" @open="open" />
 </template>
