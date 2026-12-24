@@ -6,9 +6,18 @@
 //! gives each [`Fault`] with the evidence it rests on. It reads no file, no clock and no
 //! environment: the layers come as values ([`Layer::read`]) and the projects as the core holds
 //! them. So the same input gives the same faults in the same order.
+//!
+//! # Whose text it is
+//!
+//! A layer has one [`Owner`]. The person's own layers are read with those of every project, since
+//! every session carries both. What is found between the two is a fault of the person's own layer
+//! alone, so that no list of a project ever shows a line of theirs. Nothing is compared across the
+//! edge of a sealed project but with the person's own layers.
 
 pub mod breaker;
+pub mod owner;
 pub mod pins;
+pub mod repeat;
 pub mod text;
 pub mod unused;
 
@@ -210,6 +219,12 @@ impl Place {
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Evidence {
     /// The line holds a value that may change by itself.
+    /// The same rule stands in another place, which each session that reads this one reads as well.
+    Same {
+        /// That place.
+        other: Place,
+    },
+    /// The line holds a value that changes by itself.
     Varies(breaker::Varying),
     /// It was given to so many sessions, and none used it.
     Unused {
@@ -218,6 +233,15 @@ pub enum Evidence {
         /// The sessions that were given it.
         sessions: u64,
     },
+    /// The same fact is kept by several projects, of which none is above another.
+    Shared {
+        /// The other places that keep it.
+        others: Vec<Place>,
+        /// The project above them all, `None` where there is none.
+        to: Option<ProjectId>,
+    },
+    /// It is a fact about a node, kept by a project.
+    OfNode(NodeId),
 }
 
 /// One fault: what is wrong, whose it is, where it stands and what shows it.
@@ -241,14 +265,48 @@ pub struct Opening<'a> {
     pub layers: &'a [Layer],
     /// The projects.
     pub projects: &'a [Project],
+    /// The names of the nodes that Hive knows.
+    pub nodes: &'a [(NodeId, String)],
     /// What the sessions of each project were given and used.
     pub carried: &'a [Carried],
 }
 
+impl Opening<'_> {
+    /// A project and those above it up to the root, itself first. A parent that is not among the
+    /// projects ends the line, and so does a circle, which no tree of Hive holds.
+    fn line(&self, project: ProjectId) -> Vec<&Project> {
+        let mut line: Vec<&Project> = Vec::new();
+        let mut next = Some(project);
+        while let Some(id) = next {
+            let found = self.projects.iter().find(|one| one.id == id);
+            let Some(found) = found.filter(|one| line.iter().all(|seen| seen.id != one.id)) else {
+                break;
+            };
+            line.push(found);
+            next = found.parent;
+        }
+        line
+    }
+
+    /// The line of a project up to the edge of the seal in which it lies.
+    fn within_seal(&self, project: ProjectId) -> Vec<ProjectId> {
+        let mut within = Vec::new();
+        for above in self.line(project) {
+            within.push(above.id);
+            if above.sealed {
+                break;
+            }
+        }
+        within
+    }
+}
+
 /// Every fault that code finds, in the order of their kinds and then of their places, each once.
 pub fn find(opening: &Opening<'_>) -> Vec<Fault> {
-    let mut faults = breaker::find(opening);
+    let mut faults = repeat::find(opening);
+    faults.extend(breaker::find(opening));
     faults.extend(unused::find(opening));
+    faults.extend(owner::find(opening));
     faults.sort_unstable();
     faults.dedup();
     faults
@@ -257,6 +315,7 @@ pub fn find(opening: &Opening<'_>) -> Vec<Fault> {
 #[cfg(test)]
 pub(crate) mod tests {
     use hive_core::name::RuleName;
+    use hive_core::spine::ProjectFields;
     use hive_store::blobs::clean::{Clean, Says};
     use hive_store::contract::Checked;
 
@@ -266,6 +325,17 @@ pub(crate) mod tests {
     pub fn id<T: std::str::FromStr<Err: std::fmt::Debug>>(n: usize) -> T {
         let text = format!("019af463-8f9b-7001-8203-{n:012x}");
         text.parse().expect("an id")
+    }
+
+    /// A project by its number, below another.
+    pub fn project(n: usize, parent: Option<usize>, sealed: bool) -> Project {
+        let fields = ProjectFields {
+            id: id(n),
+            name: format!("p{n}").parse().expect("a name"),
+            parent: parent.map(id),
+            sealed,
+        };
+        Project::new(fields).expect("a project")
     }
 
     /// An instruction file `AGENTS.md` of an owner.
@@ -328,5 +398,31 @@ pub(crate) mod tests {
         assert_eq!(names.len(), 10);
         assert_eq!(Kind::ALL.iter().filter(|kind| kind.by_code()).count(), 5);
         assert!(Kind::ALL.is_sorted());
+    }
+
+    #[test]
+    fn the_line_of_a_project_ends_at_the_root_and_its_seal_before() {
+        let mut projects = vec![
+            project(1, None, false),
+            project(2, Some(1), true),
+            project(3, Some(2), false),
+            project(4, Some(9), false),
+        ];
+        // A circle, which no tree holds, ends as well.
+        projects.extend([project(5, Some(6), false), project(6, Some(5), false)]);
+        let opening = Opening {
+            projects: &projects,
+            ..Opening::default()
+        };
+        let line = |n| -> Vec<ProjectId> {
+            let line = opening.line(id(n));
+            line.iter().map(|project| project.id).collect()
+        };
+        assert_eq!(line(3), [id(3), id(2), id(1)]);
+        assert_eq!(line(4), [id(4)], "its parent is not known");
+        assert_eq!(line(5), [id(5), id(6)]);
+        assert_eq!(opening.within_seal(id(3)), [id(3), id(2)]);
+        assert_eq!(opening.within_seal(id(2)), [id(2)]);
+        assert_eq!(opening.within_seal(id(1)), [id(1)]);
     }
 }
