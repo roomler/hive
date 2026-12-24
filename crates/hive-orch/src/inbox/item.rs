@@ -92,7 +92,7 @@ pub enum Outcome {
     /// The harness did not decide it, and what waited on it ended ([`super::record`]). Never shown as
     /// allowed.
     Undecided,
-    /// Neither its turn nor its session has ended, and the harness decided nothing yet.
+    /// Nothing that ends it came yet, and the harness decided nothing.
     Pending,
 }
 

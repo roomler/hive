@@ -164,6 +164,47 @@ fn an_end_before_a_request_ends_nothing_of_it() {
     assert_eq!(then(&log, &[]), []);
 }
 
+/// Several ends may come after a request. The first of them, by its time, ended it, and the item names that
+/// one as its cause, of whichever kind it is and in whatever order they came.
+#[test]
+fn the_first_end_after_a_request_is_the_cause() {
+    let asked = requested(2, 1, (1, 1), Some("call-1"), "Bash");
+    let log = [asked, about(2, 1, "call-1")];
+    let (turn, session) = (event_id(4, 241), event_id(3, 221));
+    for (ends, cause) in [
+        (
+            [
+                turn_ended(4, (1, 1)),
+                ended_again(5, (1, 1)),
+                session_ended(6, 1),
+            ],
+            turn,
+        ),
+        (
+            [
+                session_ended(6, 1),
+                ended_again(5, (1, 1)),
+                turn_ended(4, (1, 1)),
+            ],
+            turn,
+        ),
+        (
+            [
+                turn_ended(4, (1, 1)),
+                session_ended(5, 1),
+                session_ended(3, 1),
+            ],
+            session,
+        ),
+    ] {
+        let withdraw = Due::Withdraw {
+            item: item(1),
+            cause,
+        };
+        assert_eq!(then(&log, &ends), [withdraw], "Inbox::ended: {ends:?}");
+    }
+}
+
 #[test]
 fn a_session_that_goes_on_after_its_end_keeps_what_was_raised_since() {
     let done = |minute, n| raised(minute, n, At::Session(1), json!({"kind": "done"}), None);
@@ -185,6 +226,16 @@ fn a_session_that_goes_on_after_its_end_keeps_what_was_raised_since() {
         then(&log, &ended),
         [withdraw(1, 2), withdraw(2, 5), withdraw(3, 5)]
     );
+    // The last time that it went on counts, also where that is the time of the item.
+    let twice = [
+        session_ended(2, 1),
+        resumed(3, 1),
+        session_ended(4, 1),
+        resumed(5, 1),
+        done(6, 1),
+        asks(5, 2),
+    ];
+    assert_eq!(then(&twice, &[]), []);
     // An item that Hive wrote a moment after the end, of a session that did not go on, goes with it.
     let late = [session_ended(2, 1), done(3, 1)];
     assert_eq!(then(&late, &[]), [withdraw(1, 2)]);
