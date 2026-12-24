@@ -300,11 +300,12 @@
 //! that lock as well (`WriteLate`), where any came since the last tick.
 //!
 //! On the same tick, after the ends, the groups that ended past the hold fold out of the
-//! projections into the answer rows of the store a step at a time, each step one hold of the hub of
-//! at most 32 groups or 50 ms of work, whose job of the writer, which writes their rows within a
-//! budget of 20 ms and leaves the rest to the next step, is waited for outside the lock of the
-//! hub before the next step, so that the hooks go between two steps (`Hub::fold_ended`, the module
-//! doc of `hub/fold.rs`). The start makes the hub
+//! projections into the answer rows of the store a step at a time, each step one turn at the
+//! projections of at most 32 groups or 50 ms of work, which holds the hub neither while it makes
+//! the rows of a group nor while it lets the group go (`step_apart`). The job of the writer of a
+//! step, which writes their rows within a budget of 20 ms and leaves the rest to the next step, is
+//! waited for outside the lock of the hub before the next step, so that the answers of the hooks go
+//! between two steps (the module doc of `hub/fold.rs`). The start makes the hub
 //! that folds (`Hub::folding`), whose projections take the log by the rebuild that folds as it goes,
 //! from a reader that reads the log ahead on a thread of its own (`SqliteStore::log_ahead`).
 //! A tick that folded a group comes again `AGAIN_MS`, two seconds, after it ends, and one that
@@ -507,7 +508,7 @@ use super::home::{
 use super::hook_key::{self, Keys};
 use super::hub::{
     DoorOfHooks, Given, HOOK_MOST, Hub, Kept as JobKept, Looking, NotWritten, Parts, Rebuild,
-    Request, Served, StopDoor, Telemetering, Waiting, not_written, with_the_turn,
+    Request, Served, StopDoor, Telemetering, Waiting, not_written, step_apart, with_the_turn,
 };
 use super::ids;
 use super::keep::QUEUE_OF_JOBS;
@@ -2835,11 +2836,12 @@ pub(super) async fn tick_of_the_ends(hub: &Arc<Mutex<Hub<SqliteStore>>>) -> Dura
         let kept = waiting.kept().await;
         let _ = on_the_hub(hub, move |hub| hub.fell_due(kept)).await;
     }
-    // The groups that ended past the hold fold a step at a time, each step one hold of the
-    // hub, and the job of each step's rows is waited for outside the lock of the hub, behind
-    // the jobs of the hooks handed before it, before the next step (`hub/fold.rs`). Whether
-    // another step follows is read once the job is kept, as the job may leave rows to it.
-    while let Some(waiting) = on_the_hub(hub, Hub::fold_ended).await {
+    // The groups that ended past the hold fold a step at a time, each step one turn at the
+    // projections with the hub free while it works, and the job of each step's rows is waited for
+    // outside both, behind the jobs of the hooks handed before it, before the next step
+    // (`hub/fold.rs`). Whether another step follows is read once the job is kept, as the job may
+    // leave rows to it.
+    while let Some(waiting) = a_step_of_the_fold(hub).await {
         if let Some(waiting) = waiting {
             let _ = waiting.kept().await;
         }
@@ -2855,6 +2857,14 @@ pub(super) async fn tick_of_the_ends(hub: &Arc<Mutex<Hub<SqliteStore>>>) -> Dura
     // minute, so that what stands unfolded past the hold is what the hooks ended in a tick and that
     // wait (`hub/fold.rs`, The tick).
     on_the_hub(hub, Hub::ticked).await.unwrap_or(CLOSE_EVERY)
+}
+
+/// A step of the fold ([`step_apart`]) on a thread that may block, or `None` where it panicked.
+async fn a_step_of_the_fold(hub: &Arc<Mutex<Hub<SqliteStore>>>) -> Option<Option<Waiting>> {
+    let hub = Arc::clone(hub);
+    tokio::task::spawn_blocking(move || step_apart(&hub))
+        .await
+        .ok()
 }
 
 /// The write of the count of the asks that no rule answered, on the tick of the ends and off the lock

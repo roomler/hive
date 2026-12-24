@@ -18,7 +18,7 @@ use hive_store::contract::StoreError;
 use hive_testkit::runner::home::Home;
 
 use super::testing::hub_with;
-use super::{Hub, Kept, LEAST_WAIT, NotWritten};
+use super::{Hub, Kept, LEAST_WAIT, NotWritten, lock};
 use crate::scheduler::{self, NotJoined};
 use hive_store::contract::MemoryStore;
 
@@ -118,7 +118,7 @@ fn an_answer_that_is_no_commit_stops_the_scheduler_until_the_next_look_opens_it_
     assert!(
         hub.scheduling
             .as_ref()
-            .is_some_and(|scheduling| scheduling.scheduler.stopped())
+            .is_some_and(|scheduling| lock(&scheduling.scheduler).stopped())
     );
     // A stopped scheduler waits a whole round before it looks again, so that a store that keeps
     // refusing is not asked again on every turn.
@@ -197,11 +197,8 @@ fn a_scheduler_opened_again_reads_jobs_toml_again_and_says_where_it_does_not_rea
         "{said}"
     );
     assert!(
-        hub.scheduling.as_ref().is_some_and(|scheduling| scheduling
-            .scheduler
-            .jobs()
-            .names()
-            .is_empty())
+        (hub.scheduling.as_ref())
+            .is_some_and(|scheduling| lock(&scheduling.scheduler).jobs().names().is_empty())
     );
 }
 
@@ -222,7 +219,7 @@ fn a_scheduler_stopped_over_a_due_timer_waits_a_whole_round() {
     assert!(
         hub.scheduling
             .as_ref()
-            .is_some_and(|scheduling| scheduling.scheduler.stopped())
+            .is_some_and(|scheduling| lock(&scheduling.scheduler).stopped())
     );
     assert_eq!(hub.schedule_wait(), LOOK_EVERY);
 }

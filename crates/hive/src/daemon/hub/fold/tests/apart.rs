@@ -1,0 +1,549 @@
+//! A step of the fold in its parts (`fold.rs`, What a step holds the hub for): the hub is free while
+//! the step makes the rows of its groups and lets the groups go, what a step holds the hub for does
+//! not grow with a session, and what comes while a step works changes no answer.
+
+use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::thread;
+
+use hive_api::contract::door::Token;
+use hive_core::clock::Clock as _;
+use hive_core::id::{RunId, SessionId};
+use hive_store::log::fold::{FoldedRead as _, Key, Parted as _};
+use hive_store::log::writer::{Log, Running};
+use hive_store::sqlite::SqliteStore;
+use serde_json::Value;
+
+use super::super::super::turn::{with_the_turn, with_the_turn_kept};
+use super::super::super::{Hub, Request, Served, lock, tree_of};
+use super::super::{Place, Stepping, step_apart};
+use super::before::{first_of, of_the_step};
+use super::{
+    Bench, DAY_MS, PORT, Stamp, after, answered, asked, folded, post, same, session_of_the_week,
+    sessions_of, targets, texts, tick,
+};
+use crate::daemon::bytes::moved_by;
+use crate::daemon::keep::QUEUE_OF_JOBS;
+use crate::daemon::listen::tick_of_the_ends;
+use crate::daemon::stamp::STAMP;
+
+/// The steps of the week whose one session has a prompt and an end: the cases `prompt`, `logout` and
+/// `web-search`.
+const PROMPTED: [u32; 3] = [0, 6, 24];
+
+/// `count` events of the session and the turn of `text`, the start of a turn, at its time and with
+/// ids of their own: requests of a model, calls of a tool and their ends in turn, each of which the
+/// projections keep for as long as the session stands. None is later than the end of the session,
+/// which it would take back.
+fn busy(text: &str, count: usize) -> Vec<String> {
+    let mut event: Value = serde_json::from_str(text).expect("an event");
+    (0..count)
+        .map(|n| {
+            let (kind, data) = match n % 3 {
+                0 => (
+                    "model_request.completed",
+                    serde_json::json!({
+                        "harness_id": format!("request-{n}"),
+                        "model": "fake-model",
+                        "tokens": { "input": 10, "output": 5, "cache_read": 0, "cache_write": [] },
+                        "billing": { "conditions": [], "uses": [] },
+                    }),
+                ),
+                1 => (
+                    "tool.called",
+                    serde_json::json!({ "harness_id": format!("call-{n}"), "tool": "Bash", "class": null }),
+                ),
+                _ => (
+                    "tool.finished",
+                    serde_json::json!({ "harness_id": format!("call-{}", n - 1), "tool": "Bash", "outcome": "ok" }),
+                ),
+            };
+            event["id"] = Value::String(format!("01b90000-0000-7000-8ffe-{n:012}"));
+            event["kind"] = Value::String(kind.to_owned());
+            event["version"] = Value::from(1);
+            event["data"] = data;
+            event.to_string()
+        })
+        .collect()
+}
+
+/// Closes the runs of `hub` that are due, and has its writer search the groups that ended past the
+/// hold, so that the next step of the fold takes them.
+fn searched(hub: &mut Hub<SqliteStore>) {
+    if let Some(waiting) = hub.close_runs() {
+        let kept = waiting.kept_now();
+        hub.closed(kept);
+    }
+    let search = hub.find_ended().expect("no round stands");
+    assert!(search.kept_now().0.is_ok(), "the search ends");
+}
+
+/// The first and the last part of a step hold the hub, and what they take of the heap and give back
+/// to it is as much for a session ten times as long. The part between, which makes the rows of the
+/// session and lets it go, grows with it, and holds no lock of the hub: a session of 80,256 events
+/// held the hub for 0.3 s.
+#[test]
+fn what_a_step_holds_the_hub_for_does_not_grow_with_the_session() {
+    let hooks = session_of_the_week();
+    let mut moved = Vec::new();
+    for count in [300, 3_000] {
+        let mut bench = Bench::new("fold-apart", hooks[0].0.at);
+        let mut hub = bench.hub(true);
+        let running = (hub.hand_over(|store| Log::start(store, QUEUE_OF_JOBS)))
+            .expect("the writer of the store starts");
+        for (stamp, input) in &hooks {
+            post(&bench, &mut hub, stamp, input);
+        }
+        let turn = first_of(&hub, "turn.started");
+        hub.grow(busy(&turn, count))
+            .expect("the log takes more events of the session");
+        bench.clock.set(after(bench.clock.now(), 2 * DAY_MS));
+        searched(&mut hub);
+        let hub = Mutex::new(hub);
+        let (mut held, mut apart, mut last) = (0, 0, 0);
+        let waiting = with_the_turn_kept(
+            &hub,
+            |hub| {
+                let (begun, bytes) = moved_by(|| hub.begin_step());
+                held = bytes;
+                begun
+            },
+            |step: Stepping| {
+                let (stepped, bytes) = moved_by(|| step.run());
+                apart = bytes;
+                stepped
+            },
+            |hub, stepped| {
+                let (waiting, bytes) = moved_by(|| hub.end_step(stepped));
+                last = bytes;
+                waiting
+            },
+        );
+        let waiting = waiting.expect("the step hands the rows of the session");
+        assert!(waiting.kept_now().0.is_ok(), "the rows are kept");
+        let hub = hub.into_inner().expect("the hub");
+        assert_eq!(folded(&hub), 1, "the session folded");
+        moved.push((held + last, apart));
+        drop(hub);
+        bench.store = Some(running.stop().expect("the writer stops"));
+    }
+    let (short, long) = (moved[0], moved[1]);
+    println!(
+        "the bytes that a step moves under the hub and off it, at 300 events and at 3,000: {moved:?}"
+    );
+    // A count of the row of the session may have a digit more.
+    assert!(
+        long.0 <= short.0 + 256,
+        "what the step does under the hub grows with the session, which every call on the hub waits for: {moved:?} bytes (under the hub, off it), Hub::begin_step and Hub::end_step in crates/hive/src/daemon/hub/fold.rs"
+    );
+    assert!(
+        long.1 > 4 * short.1,
+        "the bytes count the work on the session: {moved:?}"
+    );
+}
+
+/// The tick of the daemon leaves the hub free while a step makes the rows of its groups and lets the
+/// groups go, and keeps the projections from every job of the writer until the step ends.
+#[test]
+fn the_hub_is_free_while_the_tick_folds_a_group() {
+    let hooks = session_of_the_week();
+    let mut bench = Bench::new("fold-tick-apart", hooks[0].0.at);
+    let mut hub = bench.hub(true);
+    let running = (hub.hand_over(|store| Log::start(store, QUEUE_OF_JOBS)))
+        .expect("the writer of the store starts");
+    for (stamp, input) in &hooks {
+        post(&bench, &mut hub, stamp, input);
+    }
+    bench.clock.set(after(bench.clock.now(), 2 * DAY_MS));
+    let hub = Arc::new(Mutex::new(hub));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    comes(&hub, {
+        let (hub, seen) = (Arc::downgrade(&hub), Arc::clone(&seen));
+        move |place| {
+            let hub = hub.upgrade().expect("the hub stands");
+            let free = hub.try_lock().ok();
+            let taken = (free.as_ref()).map(|hub| hub.projections_apart().try_lock().is_none());
+            lock(&seen).push((place, taken));
+        }
+    });
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime of the test");
+    let _ = runtime.block_on(tick_of_the_ends(&hub));
+    drop(runtime);
+    assert_eq!(
+        *lock(&seen),
+        [Place::Begun, Place::Made, Place::Gone].map(|place| (place, Some(true))),
+        "the hub is free at each place of the one step, None where it is held, and the projections are the step's: tick_of_the_ends in crates/hive/src/daemon/listen.rs"
+    );
+    let hub = (Arc::into_inner(hub)
+        .expect("the test holds the hub alone")
+        .into_inner())
+    .expect("the hub");
+    assert_eq!(folded(&hub), 1, "the session folded");
+    drop(hub);
+    bench.store = Some(running.stop().expect("the writer stops"));
+}
+
+/// Where the writer runs on a thread of its own, the answer of a hook that comes an hour of the clock
+/// or more after the last fold, as the first after a sleep of the machine, folds nothing under the
+/// lock of the hub: the tick does, with the hub free.
+#[test]
+fn the_answer_of_a_hook_folds_nothing_where_the_writer_runs_apart() {
+    let (hooks, others) = (of_the_step(PROMPTED[0]), of_the_step(PROMPTED[1]));
+    let mut bench = Bench::new("fold-not-in-a-hook", hooks[0].0.at);
+    let mut hub = bench.hub(true);
+    let running = (hub.hand_over(|store| Log::start(store, QUEUE_OF_JOBS)))
+        .expect("the writer of the store starts");
+    for (stamp, input) in &hooks {
+        post(&bench, &mut hub, stamp, input);
+    }
+    bench.clock.set(after(bench.clock.now(), 2 * 3_600_000));
+    tick(&mut hub);
+    for (stamp, input) in &others {
+        let later = Stamp {
+            at: after(stamp.at, 2 * DAY_MS),
+            ..*stamp
+        };
+        post(&bench, &mut hub, &later, input);
+    }
+    assert!(
+        others.len() > 2,
+        "a hook hands a search, and a later one would fold"
+    );
+    assert_eq!(
+        folded(&hub),
+        0,
+        "the answers of the hooks fold no group under the hub: Hub::catch_up_through in crates/hive/src/daemon/hub.rs"
+    );
+    tick(&mut hub);
+    assert_eq!(folded(&hub), 1, "the tick folds the group that ended");
+    drop(hub);
+    bench.store = Some(running.stop().expect("the writer stops"));
+}
+
+/// Has the steps of the fold of `hub` do `between` at each place between their holds of the hub.
+fn comes(hub: &Arc<Mutex<Hub<SqliteStore>>>, between: impl Fn(Place) + Send + Sync + 'static) {
+    let mut hub = lock(hub);
+    let fold = hub.fold.as_mut().expect("the hub folds");
+    fold.between = Some(Arc::new(between));
+}
+
+/// What comes while a step of the fold works.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Comes {
+    /// A late hook of the session that the step folds.
+    OfTheGroup,
+    /// A hook of a session that stands.
+    OfAnother,
+    /// A late hook of a session that folded before, whose job brings its group back.
+    OfAFolded,
+    /// A read of the list of the runs.
+    ARead,
+}
+
+/// The kinds of what comes, in the order in which [`drawn`] gives each a turn.
+const COMES: [Comes; 4] = [
+    Comes::OfTheGroup,
+    Comes::OfAnother,
+    Comes::OfAFolded,
+    Comes::ARead,
+];
+
+/// The places of a step, in their order.
+const PLACES: [Place; 3] = [Place::Begun, Place::Made, Place::Gone];
+
+/// What comes at each place of the step of the order `n`, and the place at which the daemon stops,
+/// where it does, after which nothing comes. Each kind comes at each place within twelve orders, and
+/// what comes beside it is drawn.
+fn drawn(n: usize) -> (Vec<(Place, Comes)>, Option<Place>) {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(n as u64 + 1);
+    let mut draw = |most: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state % most as u64).expect("a small number")
+    };
+    let sure = (PLACES[n % 3], COMES[n / 3 % 4]);
+    let mut comes = Vec::new();
+    for place in PLACES {
+        for _ in 0..draw(3) {
+            comes.push((place, COMES[draw(COMES.len())]));
+        }
+        if place == sure.0 {
+            comes.insert(comes.len() - draw(comes.len() + 1), sure);
+        }
+    }
+    comes.sort_by_key(|(place, _)| PLACES.iter().position(|one| one == place));
+    // Every third order ends with a stop, at the place of what is sure to come or later.
+    let stops = (n % 3 == 2 || n % 5 == 4).then(|| PLACES[n % 3..][draw(3 - n % 3)]);
+    if let Some(stops) = stops {
+        let last = PLACES.iter().position(|one| *one == stops);
+        comes.retain(|(place, _)| PLACES.iter().position(|one| one == place) <= last);
+    }
+    (comes, stops)
+}
+
+/// The hook `input` with the stamp `stamp`, handed to the writer of `hub` as the socket hands it, with
+/// no projections, and its answer taken on a thread of its own once the job is kept: the thread, and
+/// the channel that says that the job is kept.
+fn handed(
+    hub: &Arc<Mutex<Hub<SqliteStore>>>,
+    stamp: &Stamp,
+    input: &str,
+) -> (thread::JoinHandle<()>, mpsc::Receiver<()>) {
+    let host = format!("127.0.0.1:{PORT}");
+    let bearer = format!("Bearer {}", Token::from_bytes([7; 32]).as_str());
+    let text = stamp.text();
+    let served = with_the_turn(
+        hub,
+        |_| false,
+        |hub| {
+            hub.serve(&Request {
+                method: "POST",
+                path: "/hooks/claude-code",
+                query: "",
+                headers: &[
+                    ("Host", host.as_str()),
+                    ("Authorization", bearer.as_str()),
+                    (STAMP, text.as_str()),
+                ],
+                body: input.as_bytes(),
+            })
+        },
+    );
+    let Served::Waits(waiting) = served else {
+        panic!("the hook waits for its job");
+    };
+    let (told, keeps) = mpsc::channel();
+    let hub = Arc::clone(hub);
+    let answers = thread::spawn(move || {
+        let kept = waiting.kept_now();
+        let _ = told.send(());
+        let answer = with_the_turn(&hub, |_| true, |hub| hub.answer_kept(kept));
+        assert_eq!(answer.status, 200, "the hook is taken");
+    });
+    (answers, keeps)
+}
+
+/// The runs that the list of the runs gives, in the order of their ids.
+fn runs_of(hub: &mut Hub<SqliteStore>) -> Vec<RunId> {
+    let (status, page) = asked(hub, "GET", "/v1/runs?limit=1000", &[], b"");
+    assert_eq!(status, 200, "{page}");
+    let mut runs: Vec<RunId> = (page["items"]
+        .as_array()
+        .expect("the items of a page")
+        .iter())
+    .map(|item| serde_json::from_value(item["run"]["id"].clone()).expect("the id of a run"))
+    .collect();
+    runs.sort();
+    runs
+}
+
+/// The late hook of the session of `hooks`, a prompt, with its stamp `n` milliseconds after the time
+/// of the clock.
+fn late(bench: &Bench, hooks: &[(Stamp, String)], n: usize) -> (Stamp, String) {
+    let (_, input) = (hooks.iter())
+        .find(|(_, input)| input.contains("UserPromptSubmit"))
+        .expect("the session has a prompt");
+    let mut seed = [5; 16];
+    seed[0] = u8::try_from(n).expect("a few hooks");
+    let millis = i64::try_from(n).expect("a few hooks");
+    let at = after(bench.clock.now(), millis);
+    (Stamp { at, seed }, input.clone())
+}
+
+/// What a step of the fold is played beside: the hub, its writer until the stop, and the threads that
+/// wait for the turn at its projections.
+struct Beside {
+    hub: Weak<Mutex<Hub<SqliteStore>>>,
+    running: Mutex<Option<Running>>,
+    waits: Mutex<Vec<thread::JoinHandle<()>>>,
+    /// The writer, where it stopped, on the thread that waits for its last job.
+    stopped: Mutex<Option<thread::JoinHandle<SqliteStore>>>,
+}
+
+/// Whatever comes while a step of the fold works, in whatever order and at whichever place of the
+/// step, and wherever a stop of the daemon cuts it, after which another starts over its store: the
+/// log takes what a hub that never folded takes of the same hooks, every answer is the same, a read
+/// that came meanwhile gives each run once, and no group stands both in memory and in the rows.
+#[test]
+fn what_comes_while_a_step_works_changes_no_answer() {
+    for n in 0..24 {
+        let (comes, stops) = drawn(n);
+        let what = format!("order {n}: {comes:?}, a stop at {stops:?}");
+        let sessions = PROMPTED.map(of_the_step);
+        let first = sessions[0][0].0.at;
+        let hours = |hours: i64| after(first, hours * 3_600_000);
+        let (mut logs, mut answers, mut asks) = (Vec::new(), Vec::new(), Vec::new());
+        for folds in [false, true] {
+            let mut bench = Bench::new("fold-beside", first);
+            let mut hub = bench.hub(folds);
+            let running = (hub.hand_over(|store| Log::start(store, QUEUE_OF_JOBS)))
+                .expect("the writer of the store starts");
+            let mut held: Vec<Vec<SessionId>> = Vec::new();
+            for (day, hooks) in sessions.iter().enumerate() {
+                for (stamp, input) in hooks {
+                    let shift = i64::try_from(day).expect("three sessions") * 12 * 3_600_000;
+                    let later = Stamp {
+                        at: after(stamp.at, shift),
+                        ..*stamp
+                    };
+                    post(&bench, &mut hub, &later, input);
+                }
+                let all = sessions_of(tree_of(&hub.projections()));
+                let before = held.concat();
+                held.push(
+                    all.into_iter()
+                        .filter(|one| !before.contains(one))
+                        .collect(),
+                );
+                bench.clock.set(hours(
+                    12 * (i64::try_from(day).expect("three sessions") + 1) - 1,
+                ));
+                tick(&mut hub);
+            }
+            // The first session is folded, the second is past the hold, and the third stands.
+            let runs = runs_of(&mut hub);
+            bench.clock.set(hours(35));
+            tick(&mut hub);
+            bench.clock.set(hours(40));
+            let hooks: Vec<(Comes, Stamp, String)> = (comes.iter().enumerate())
+                .filter_map(|(n, (_, comes))| {
+                    let of = match comes {
+                        Comes::OfTheGroup => &sessions[1],
+                        Comes::OfAnother => &sessions[2],
+                        Comes::OfAFolded => &sessions[0],
+                        Comes::ARead => return None,
+                    };
+                    let (stamp, input) = late(&bench, of, n);
+                    Some((*comes, stamp, input))
+                })
+                .collect();
+            let (mut hub, running) = if folds {
+                assert_eq!(folded(&hub), 1, "{what}: the first session folded");
+                searched(&mut hub);
+                let hub = Arc::new(Mutex::new(hub));
+                let beside = Arc::new(Beside {
+                    hub: Arc::downgrade(&hub),
+                    running: Mutex::new(Some(running)),
+                    waits: Mutex::default(),
+                    stopped: Mutex::default(),
+                });
+                self::comes(&hub, {
+                    let (beside, comes, runs) = (Arc::clone(&beside), comes.clone(), runs.clone());
+                    let hooks = Mutex::new((hooks.into_iter(), false));
+                    move |place| play(&beside, (&comes, stops), &hooks, &runs, place)
+                });
+                if let Some(waiting) = step_apart(&hub) {
+                    let kept = waiting.kept_now().0.is_ok();
+                    assert!(kept || stops.is_some(), "{what}: the rows are kept");
+                }
+                for waits in core::mem::take(&mut *lock(&beside.waits)) {
+                    waits.join().expect("what waited for the step ends");
+                }
+                let store = (lock(&beside.stopped).take())
+                    .map(|stopped| stopped.join().expect("the writer stops"));
+                let running = lock(&beside.running).take();
+                lock(&hub).fold.as_mut().expect("the hub folds").between = None;
+                let hub = (Arc::into_inner(hub)
+                    .expect("the test holds the hub alone")
+                    .into_inner())
+                .expect("the hub");
+                match store {
+                    None => (hub, running),
+                    Some(store) => {
+                        drop(hub);
+                        bench.store = Some(store);
+                        let mut hub = bench.hub(true);
+                        let running = (hub.hand_over(|store| Log::start(store, QUEUE_OF_JOBS)))
+                            .expect("the writer of the store starts again");
+                        (hub, Some(running))
+                    }
+                }
+            } else {
+                if let Some(waiting) = hub.close_runs() {
+                    let kept = waiting.kept_now();
+                    hub.closed(kept);
+                }
+                let hub = Arc::new(Mutex::new(hub));
+                for (_, stamp, input) in &hooks {
+                    (handed(&hub, stamp, input).0.join()).expect("the hook is answered");
+                }
+                let hub = (Arc::into_inner(hub)
+                    .expect("the test holds the hub alone")
+                    .into_inner())
+                .expect("the hub");
+                (hub, Some(running))
+            };
+            // The jobs that remove the rows of a group that came back stand before this one.
+            tick(&mut hub);
+            assert_eq!(runs_of(&mut hub), runs, "{what}: each run once");
+            if folds {
+                let fold = hub.fold.as_ref().expect("the hub folds");
+                let followers = hub.projections();
+                for sessions in &held {
+                    let key = Key::Session(sessions[0]);
+                    let rows = fold.joined.found(&key).expect("the rows read").len();
+                    let stands = usize::from(tree_of(&followers).holds(&key));
+                    assert_eq!(
+                        rows + stands,
+                        1,
+                        "{what}: a group stands once, {rows} in the rows"
+                    );
+                }
+            }
+            if asks.is_empty() {
+                asks = targets(&mut hub);
+            }
+            answers.push(answered(&mut hub, &asks));
+            logs.push(texts(&hub));
+            drop(hub);
+            bench.store = running.map(|running| running.stop().expect("the writer stops"));
+        }
+        assert_eq!(logs[0], logs[1], "{what}: the log");
+        same(&answers[1], &answers[0], &format!("{what}: every answer"));
+    }
+}
+
+/// The hooks that are still to come, in their order, and whether one of a folded session came.
+type Hooks = (std::vec::IntoIter<(Comes, Stamp, String)>, bool);
+
+/// Plays what comes at `place` of a step: hands each hook to the writer and waits for its job where
+/// no job before it waits for the step, asks for each read on a thread of its own, and stops the
+/// writer where the daemon stops there.
+fn play(
+    beside: &Arc<Beside>,
+    (comes, stops): (&[(Place, Comes)], Option<Place>),
+    hooks: &Mutex<Hooks>,
+    runs: &[RunId],
+    place: Place,
+) {
+    let hub = beside.hub.upgrade().expect("the hub stands");
+    let mut hooks = lock(hooks);
+    for (_, comes) in comes.iter().filter(|(at, _)| *at == place) {
+        if *comes == Comes::ARead {
+            let (hub, runs) = (Arc::clone(&hub), runs.to_vec());
+            lock(&beside.waits).push(thread::spawn(move || {
+                let read = with_the_turn(&hub, |_| true, runs_of);
+                assert_eq!(read, runs, "a read beside a step gives each run once");
+            }));
+            continue;
+        }
+        let (_, stamp, input) = hooks.0.next().expect("a hook for each that comes");
+        let (answers, keeps) = handed(&hub, &stamp, &input);
+        // The job of a hook of a folded session waits for the projections, and so for the step.
+        hooks.1 |= *comes == Comes::OfAFolded;
+        if !hooks.1 {
+            keeps.recv().expect("the job is kept beside the step");
+        }
+        lock(&beside.waits).push(answers);
+    }
+    if stops == Some(place)
+        && let Some(running) = lock(&beside.running).take()
+    {
+        *lock(&beside.stopped) = Some(thread::spawn(move || {
+            running.stop().expect("the writer stops")
+        }));
+    }
+}

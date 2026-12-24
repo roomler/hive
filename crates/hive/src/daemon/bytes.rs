@@ -77,15 +77,40 @@ unsafe impl GlobalAlloc for Counted {
 #[global_allocator]
 static COUNTED: Counted = Counted;
 
-/// The bytes that a copy of `value` takes on the heap.
-pub(crate) fn of_copy<T: Clone>(value: &T) -> usize {
+/// What `call` gives, with the bytes that this thread took of the heap in it and those that it gave
+/// back.
+fn counted<T>(call: impl FnOnce() -> T) -> (T, usize, usize) {
     TAKEN.with(|taken| taken.set(0));
     GIVEN.with(|given| given.set(0));
     COUNTING.with(|counting| counting.set(true));
-    let copy = value.clone();
+    let gave = call();
     COUNTING.with(|counting| counting.set(false));
+    (gave, TAKEN.with(Cell::get), GIVEN.with(Cell::get))
+}
+
+/// The bytes that a copy of `value` takes on the heap.
+pub(crate) fn of_copy<T: Clone>(value: &T) -> usize {
+    let (copy, taken, given) = counted(|| value.clone());
     drop(copy);
-    TAKEN.with(Cell::get).saturating_sub(GIVEN.with(Cell::get))
+    taken.saturating_sub(given)
+}
+
+/// What `call` gives, with the bytes that this thread took of the heap in it and gave back to it,
+/// added: a measure of the work of the call on what the heap holds that no load of the machine
+/// changes.
+pub(crate) fn moved_by<T>(call: impl FnOnce() -> T) -> (T, usize) {
+    let (gave, taken, given) = counted(call);
+    (gave, taken.saturating_add(given))
+}
+
+#[test]
+fn the_bytes_that_a_call_moves_are_those_that_it_takes_and_gives_back() {
+    let old: Vec<u64> = vec![0; 8];
+    let (new, moved) = moved_by(move || {
+        drop(old);
+        vec![0_u64; 4]
+    });
+    assert_eq!(moved, (8 + new.len()) * size_of::<u64>());
 }
 
 #[test]

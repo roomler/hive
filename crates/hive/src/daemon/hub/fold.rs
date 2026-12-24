@@ -5,20 +5,43 @@
 //! - **The start** takes the log through `Followers::rebuild_folded` while the hub still writes its
 //!   store itself, so that the start holds what stood at each point of the log and never every
 //!   group, and keeps the rows of its mark that still hold.
-//! - **The fold** runs on the tick of the ends, and after a kept job once the clock of the hub
-//!   moved an hour since the last fold ([`Folding::due`]), a step at a time. A round of
-//!   steps starts with the search for the groups that ended, once, by a job of the writer over its
-//!   own tree and off the lock of the hub ([`Hub::find_ended`]). Each step is one hold of the hub
-//!   (`Followers::fold_given`) that takes whole rests with the parts of their group from the front
-//!   of the search, reads again from each group alone whether it still ended (`Tree::ended_of`),
-//!   and folds them until [`STEP`] groups or [`STEP_MS`] of work, their rows made from one
-//!   reading of memory for the step ([`Making`]), which the uses of each agent read too. That
-//!   reading takes the runs and the sessions of the step's groups alone, so that a step costs
-//!   what its groups hold and not what memory holds: read over the whole of memory it was some 95
-//!   percent of a step at the soak's scale, and a step past [`STEP_MS`] folded one group.
-//!   The tick waits for the job of a step outside the lock of the hub before it
-//!   takes the next, so that the hooks go between two steps. It asks the jobs of
-//!   the scheduler what they say of each group before the group leaves the projections
+//! - **The fold** runs on the tick of the ends, and where the hub writes its store itself after a
+//!   kept job once its clock moved an hour since the last fold ([`Folding::due`]), a step at a
+//!   time. A round of steps starts with the search for the groups that ended, once, by a job of the
+//!   writer over its own tree and off the lock of the hub ([`Hub::find_ended`]). Each step has the
+//!   turn at the projections once (`Followers::fold_given`). It takes whole rests with the parts of
+//!   their group from the front of the search, reads again from each group alone whether it still
+//!   ended (`Tree::ended_of`), and folds them until [`STEP`] groups or [`STEP_MS`] of work, their
+//!   rows made from one reading of memory for the step ([`Making`]), which the uses of each agent
+//!   read too. That reading takes the runs and the sessions of the step's groups alone, so that a
+//!   step costs what its groups hold and not what memory holds: read over the whole of memory it was
+//!   some 95 percent of a step at the soak's scale, and a step past [`STEP_MS`] folded one group.
+//! - **What a step holds the hub for** ([`step_apart`]). The budget of a step is asked between two
+//!   groups, and the work on one group grows with its longest session: its rows read each of its
+//!   events, and the projections free each. So a step holds the hub to take what it reads of it
+//!   ([`Stepping`]) and to hand the rows to the writer ([`Hub::end_step`]), neither of which grows
+//!   with a session, and makes the rows and lets the group go in between with the hub free and the
+//!   turn at the projections in its hand (`turn.rs`). What holds between the parts:
+//!   - No call that needs the projections and no job of the writer that brings a group back comes
+//!     between: each waits for the turn, and finds the group whole in memory before the step or
+//!     whole in the rows that wait after it. So a read never sees half a group, and no rebuild
+//!     changes the table or the mark under a step.
+//!   - A hook that is handed to the writer meanwhile, of the group itself or of another, is as
+//!     though it came before the step: its job stands before that of the rows in the queue. The
+//!     projections take what it wrote after the step, whose net then brings the group back, and
+//!     the rows of a group brought back are not written ([`Joined::waits`]).
+//!     This bring-back holds the hub: the answer of a hook of the group that was handed while the
+//!     step worked, or right before it, catches the projections up under the lock and reads the
+//!     events of the whole group there, for 2.0 to 4.1 s at 40,009 events on Linux under load. A
+//!     hook that comes after the step brings the group back in its own job, with the hub free.
+//!   - A stop of the daemon that comes between loses nothing: the rows are a projection of the log.
+//!     The writer that ended refuses them, and the next start folds the groups again.
+//!
+//!   A read of the API and the answer of a hook wait for the turn as long as the step has it, as
+//!   they do beside a bring-back.
+//! - **The job of a step.** The tick waits for the job of a step outside the lock of the hub before
+//!   it takes the next, so that the answers of the hooks go between two steps. A step asks the jobs
+//!   of the scheduler what they say of each group before the group leaves the projections
 //!   (`Scheduler::folding`), and says each line once, once its group folded. The hub hands the rows
 //!   of a step to the writer of the store as one job, so that the rows have one writer. The job
 //!   asks only that its rows be written, as the job of a hook does, and no sync of the journal: the
@@ -94,6 +117,7 @@
 
 use core::cmp::Ordering;
 use core::num::NonZeroUsize;
+use core::ops::ControlFlow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -111,19 +135,20 @@ use hive_store::log::fold::{
     EVERY_MS, Folded, FoldedAt, FoldedRead, FoldedWrite, Folding, Group, Key, Mark, MemoryFolds,
     Narrow, Order, Parted as _, Row,
 };
-use hive_store::log::follow::Followers;
+use hive_store::log::follow::{Folds, Followers};
 use hive_store::projections::cost::Cost;
 use hive_store::projections::tree::Tree;
 use hive_store::sqlite::SqliteStore;
 use sha2::{Digest as _, Sha256};
 
 use self::before::Before;
-use super::turn::Apart;
+use super::turn::{Apart, with_the_turn_kept};
 use super::{Beside, Given, Hub, Parts, Seed, Took, Viewed, Viewing, Waiting, lock, projected};
 use crate::daemon::listen::CLOSE_EVERY;
 use crate::daemon::quiet::Spent;
 use crate::daemon::router::Routing;
 use crate::daemon::taken::HOLD_MS;
+use crate::scheduler::Scheduler;
 
 mod before;
 
@@ -132,8 +157,8 @@ mod before;
 pub(super) const UNFOLD: usize = 256;
 
 /// The most groups that one step of the fold folds, a rest taken whole with the parts of its group:
-/// a fold is a step at a time, each one hold of the hub, and the hooks go between
-/// two steps ([`Hub::fold_ended`]).
+/// a fold is a step at a time, each one turn at the projections, and the answers of the hooks go
+/// between two steps ([`Hub::fold_ended`]).
 pub(super) const STEP: usize = 32;
 
 /// The most work of one step of the fold, in milliseconds on the clock of the hub: a step takes no
@@ -212,6 +237,25 @@ pub(super) struct Fold<S> {
     log: Arc<dyn Reader + Send + Sync>,
     /// Where the tick of the ends stands.
     pub(super) ticks: Ticks,
+    /// What a test does at each place of a step at which something may come ([`Between`]).
+    #[cfg(test)]
+    pub(super) between: Option<Between>,
+}
+
+/// What a test does at the places of a step of the fold off the lock of the hub ([`Place`]).
+#[cfg(test)]
+pub(super) type Between = Arc<dyn Fn(Place) + Send + Sync>;
+
+/// A place of a step of the fold between its two holds of the hub ([`Stepping::run`]).
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Place {
+    /// The hub is free, and the step has not taken the projections.
+    Begun,
+    /// The rows of the groups are made, and the projections still hold them.
+    Made,
+    /// The groups left the projections, and the writer has no job of their rows.
+    Gone,
 }
 
 /// Where the search of a round of steps of the fold stands: the groups that
@@ -261,6 +305,8 @@ impl<S> Fold<S> {
             seed,
             log,
             ticks: Ticks::default(),
+            #[cfg(test)]
+            between: None,
         }
     }
 }
@@ -1066,6 +1112,142 @@ impl Step {
     }
 }
 
+/// What a step of the fold reads of the hub and of its round, taken under the lock of the hub
+/// ([`Hub::begin_step`]), so that the step works with the hub free ([`Stepping::run`]). It holds as
+/// long as the step has the turn at the projections, without which nothing of it changes
+/// (`turn.rs`).
+struct Stepping {
+    projections: Arc<Mutex<Followers>>,
+    joined: Arc<Joined>,
+    mark: Mark,
+    /// The hold and the time of the last fold, which the step moves and [`Hub::end_step`] gives back:
+    /// a step that panics leaves the fold due.
+    folding: Folding,
+    /// The groups whose rows failed in a step of the round.
+    failed: BTreeSet<RunId>,
+    /// The search of the round, whose front the step takes.
+    found: VecDeque<RunId>,
+    log: Arc<dyn Reader + Send + Sync>,
+    clock: Arc<dyn Clock>,
+    /// When the step began, on `clock`.
+    started: Timestamp,
+    projects: Vec<Project>,
+    world: Arc<World>,
+    here: NodeId,
+    routing: Arc<Routing>,
+    scheduler: Option<Arc<Mutex<Scheduler>>>,
+    /// What a test does at each [`Place`].
+    #[cfg(test)]
+    between: Option<Between>,
+}
+
+/// What a step of the fold did off the lock of the hub ([`Stepping::run`]), for its last part
+/// ([`Hub::end_step`]).
+struct Stepped {
+    folding: Folding,
+    /// What the step left of the search.
+    found: VecDeque<RunId>,
+    /// The groups whose rows the step made, or failed to make.
+    tried: BTreeSet<RunId>,
+    folds: Result<Folds, StoreError>,
+    /// The groups folded, with their rows, in their order.
+    folded: Vec<Folded>,
+    /// The unit of each group of the step ([`Step::unit_of`]).
+    unit_of: BTreeMap<RunId, usize>,
+    /// What the jobs of the scheduler say of each group.
+    lines: Vec<(RunId, Vec<String>)>,
+}
+
+impl Stepping {
+    /// The part of a step that grows with its groups ([`Hub::fold_ended`]): makes their rows, keeps
+    /// them among the rows that wait for the writer, and has the projections forget the groups,
+    /// under the lock of the projections. What it read of memory and what the projections let go
+    /// is freed here as well.
+    fn run(self) -> Stepped {
+        let Self {
+            mut folding,
+            mut found,
+            ..
+        } = self;
+        let mut handed = Handed {
+            joined: &self.joined,
+            folded: Vec::new(),
+        };
+        let clock = self.clock.as_ref();
+        let world = (
+            self.projects.as_slice(),
+            self.world.as_ref(),
+            self.here,
+            self.started,
+        );
+        let mut lines: Vec<(RunId, Vec<String>)> = Vec::new();
+        #[cfg(test)]
+        let comes = |place| {
+            if let Some(between) = &self.between {
+                between(place);
+            }
+        };
+        #[cfg(test)]
+        comes(Place::Begun);
+        let mut followers = lock(&self.projections);
+        let before = folding.before(clock);
+        let mut step = Step::of(
+            &followers,
+            (&mut found, before, &self.failed),
+            world,
+            (clock, self.started),
+            &self.routing,
+        );
+        #[cfg(test)]
+        comes(Place::Made);
+        for run in step.left.iter().rev() {
+            found.push_front(*run);
+        }
+        let tried: BTreeSet<RunId> = step.made.keys().copied().collect();
+        let groups = core::mem::take(&mut step.groups);
+        let folds = followers.fold_given(
+            clock,
+            &mut folding,
+            (&self.mark, self.log.as_ref()),
+            &mut handed,
+            groups,
+            |followers, group| {
+                let rows = step
+                    .made
+                    .remove(&group.run)
+                    .unwrap_or_else(|| Err(StoreError::new("the group folds in a later step")))?;
+                if let (Some(scheduler), Some(book)) = (&self.scheduler, followers.get::<Book>()) {
+                    lines.push((group.run, lock(scheduler).folding(group, book, followers)));
+                }
+                Ok(rows)
+            },
+        );
+        drop(followers);
+        #[cfg(test)]
+        comes(Place::Gone);
+        Stepped {
+            folding,
+            found,
+            tried,
+            folds,
+            folded: handed.folded,
+            unit_of: step.unit_of,
+            lines,
+        }
+    }
+}
+
+/// Takes a step of the fold of `hub` ([`Hub::fold_ended`]) as the tick of the daemon does, with the
+/// lock of the hub held for its first and its last part alone, and the turn at the projections for
+/// all of it (the module doc, What a step holds the hub for).
+pub fn step_apart<S>(hub: &Mutex<Hub<S>>) -> Option<Waiting>
+where
+    S: Store + 'static,
+    S::Reader: Reader + Send + Sync,
+{
+    with_the_turn_kept(hub, Hub::begin_step, Stepping::run, Hub::end_step)
+}
+
 /// The rows of a group as the fold writes them, from the projections that hold it, in the world
 /// of the hub at `at`, with the item of the list of the router of each of its sessions as the
 /// daemon makes it beside the projections (`routing`).
@@ -1141,24 +1323,40 @@ where
     /// last job left units of rows ([`WRITE_MS`]), it hands them alone, with the writes to hand
     /// again, and no group leaves memory, so that the rows that wait for the writer stay about
     /// those of a step however slow the writer is.
+    ///
+    /// This call has all of it under the lock of the hub, as where the hub writes its store itself.
+    /// The tick of the daemon takes the step in its parts ([`step_apart`]).
     pub fn fold_ended(&mut self) -> Option<Waiting> {
-        let joined = Arc::clone(&self.fold.as_ref()?.joined);
+        match self.begin_step() {
+            ControlFlow::Break(waiting) => waiting,
+            ControlFlow::Continue(step) => {
+                let stepped = step.run();
+                self.end_step(stepped)
+            }
+        }
+    }
+
+    /// The first part of a step ([`Hub::fold_ended`]), under the lock of the hub: what the step reads
+    /// of the hub, where the search of the round found groups, or what the step gives where it ends
+    /// here, as one that hands the rows that wait, starts a round or finds none.
+    fn begin_step(&mut self) -> ControlFlow<Option<Waiting>, Stepping> {
+        let Some(fold) = &self.fold else {
+            return ControlFlow::Break(None);
+        };
+        let (joined, search) = (Arc::clone(&fold.joined), Arc::clone(&fold.search));
         if joined.leaves() {
             let mut units: Vec<(Unit, bool)> = (joined.left().into_iter())
                 .map(|unit| (unit, true))
                 .collect();
             units.extend(joined.again().into_iter().map(|unit| (unit, false)));
-            return self.write_rows(units);
+            return ControlFlow::Break(self.write_rows(units));
         }
-        let search = Arc::clone(&self.fold.as_ref()?.search);
         let idle = matches!(*lock(&search), Search::Idle);
         if idle && let Some(waiting) = self.find_ended() {
             // Where the hub writes its store itself, the search is made already.
             let asked = matches!(*lock(&search), Search::Asked);
             if asked {
-                let fold = self.fold.as_mut()?;
-                fold.more = true;
-                return Some(waiting);
+                return ControlFlow::Break(self.goes_on(Some(waiting)));
             }
         }
         // Read under one hold of the lock, which the job of the search takes to keep what it found.
@@ -1172,13 +1370,11 @@ where
                 }
                 Search::Idle => {
                     drop(state);
-                    let fold = self.fold.as_mut()?;
-                    fold.more = false;
-                    return None;
+                    return ControlFlow::Break(self.goes_on(None));
                 }
             }
         };
-        let Some(mut found) = taken else {
+        let Some(found) = taken else {
             // The search of the round is with the writer still, handed by a step whose wait was
             // let go, as the catch up lets it go: a job that does nothing, behind the search in
             // the queue of the writer, is the wait for it. A writer that refuses it leaves the
@@ -1189,63 +1385,61 @@ where
                 hive_store::sqlite::Durability::Written,
             ))
             .ok();
-            let fold = self.fold.as_mut()?;
+            return ControlFlow::Break(self.goes_on(waiting));
+        };
+        let Some(fold) = &self.fold else {
+            return ControlFlow::Break(None);
+        };
+        ControlFlow::Continue(Stepping {
+            projections: Arc::clone(&self.followers),
+            joined,
+            mark: fold.mark,
+            folding: fold.folding.clone(),
+            failed: fold.failed.clone(),
+            found,
+            log: Arc::clone(&fold.log),
+            started: self.clock.now(),
+            clock: Arc::clone(&self.clock),
+            projects: self.projects.clone(),
+            world: Arc::clone(&self.world),
+            here: self.installation.node,
+            routing: Arc::clone(&self.routing),
+            scheduler: (self.scheduling.as_ref()).map(|on| Arc::clone(&on.scheduler)),
+            #[cfg(test)]
+            between: fold.between.clone(),
+        })
+    }
+
+    /// Keeps whether a step that ends as it begins leaves groups to the next one, as it does where
+    /// it gives a wait, `waiting`, and gives the wait.
+    fn goes_on(&mut self, waiting: Option<Waiting>) -> Option<Waiting> {
+        if let Some(fold) = &mut self.fold {
             fold.more = waiting.is_some();
-            return waiting;
-        };
-        let fold = self.fold.as_mut()?;
-        let mark = fold.mark;
-        let mut handed = Handed {
-            joined: &joined,
-            folded: Vec::new(),
-        };
-        let clock = Arc::clone(&self.clock);
-        let started = clock.now();
-        let world = (
-            self.projects.as_slice(),
-            &self.world,
-            self.installation.node,
-            started,
-        );
-        let scheduler = self.scheduling.as_ref().map(|on| &on.scheduler);
-        let mut lines: Vec<(RunId, Vec<String>)> = Vec::new();
-        let mut followers = lock(&self.followers);
-        let before = fold.folding.before(clock.as_ref());
-        let mut step = Step::of(
-            &followers,
-            (&mut found, before, &fold.failed),
-            world,
-            (clock.as_ref(), started),
-            &self.routing,
-        );
-        for run in step.left.iter().rev() {
-            found.push_front(*run);
         }
-        let tried: BTreeSet<RunId> = step.made.keys().copied().collect();
-        let groups = core::mem::take(&mut step.groups);
-        let folds = followers.fold_given(
-            clock.as_ref(),
-            &mut fold.folding,
-            (&mark, &self.reader),
-            &mut handed,
-            groups,
-            |followers, group| {
-                let rows = step
-                    .made
-                    .remove(&group.run)
-                    .unwrap_or_else(|| Err(StoreError::new("the group folds in a later step")))?;
-                if let (Some(scheduler), Some(book)) = (scheduler, followers.get::<Book>()) {
-                    lines.push((group.run, scheduler.folding(group, book, followers)));
-                }
-                Ok(rows)
-            },
-        );
-        drop(followers);
+        waiting
+    }
+
+    /// The last part of a step ([`Hub::fold_ended`]), under the lock of the hub: keeps what became
+    /// of the round, says what is to be said of the groups, adds what they name of the world, and
+    /// hands their rows to the writer.
+    fn end_step(&mut self, stepped: Stepped) -> Option<Waiting> {
+        let Stepped {
+            folding,
+            found,
+            tried,
+            folds,
+            folded: handed,
+            unit_of,
+            lines,
+        } = stepped;
+        let fold = self.fold.as_mut()?;
+        let (joined, search) = (Arc::clone(&fold.joined), Arc::clone(&fold.search));
+        fold.folding = folding;
         let folds = folds.unwrap_or_else(|error| {
             self.diagnostics.say(format!(
                 "hive daemon: a fold of the groups that ended failed, and the next fold tries again: {error}"
             ));
-            hive_store::log::follow::Folds::default()
+            Folds::default()
         });
         fold.ticks.folded = fold.ticks.folded.saturating_add(folds.folded.len());
         for (run, error) in folds.failed.iter().filter(|(run, _)| tried.contains(run)) {
@@ -1271,7 +1465,7 @@ where
             }
         }
         if let Some(rows) = &mut self.rows {
-            let named = (handed.folded.iter()).try_for_each(|folded| rows.named.add(&folded.rows));
+            let named = (handed.iter()).try_for_each(|folded| rows.named.add(&folded.rows));
             if let Err(error) = named {
                 self.diagnostics.say(format!(
                     "hive daemon: what a folded group names of the world could not be read, and the lists of the accounts and of the nodes may miss it until the next start: {error}"
@@ -1284,8 +1478,8 @@ where
             .map(|unit| (unit, false))
             .collect();
         let mut current = None;
-        for folded in handed.folded {
-            let unit = step.unit_of.get(&folded.group.run).copied();
+        for folded in handed {
+            let unit = unit_of.get(&folded.group.run).copied();
             match units.last_mut() {
                 Some((last, _)) if unit.is_some() && unit == current => last.push(folded),
                 _ => units.push((vec![folded], true)),

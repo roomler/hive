@@ -253,6 +253,7 @@ use hive_store::sqlite::Durability;
 use hive_store::sqlite::SqliteReader;
 use tokio::sync::{Notify, oneshot};
 
+pub use self::fold::step_apart;
 use self::fold::{Fold, RowsOf};
 pub use self::turn::with_the_turn;
 use self::turn::{Apart, Turn};
@@ -399,7 +400,7 @@ pub struct Hub<S: Store> {
     /// The credential that the paths of the daemon's own take.
     own: OwnPaths,
     /// What the files of the person say.
-    world: World,
+    world: Arc<World>,
     /// The folders that declare a project, as the snapshot of the registry that stands says them
     /// (`defined.rs`): each job of the ingest takes those that stand when it is handed off.
     declarations: Arc<dyn Declarations>,
@@ -414,7 +415,7 @@ pub struct Hub<S: Store> {
     /// Views that stand in for the projections.
     stand_in: Option<Arc<dyn Views + Send + Sync>>,
     /// What the list of the router reads beside the projections (`router.rs`).
-    routing: Routing,
+    routing: Arc<Routing>,
     /// The home whose ratings of the detectors the list of the findings reads at each answer
     /// (`findings.rs`), or `None` to read none.
     home: Option<PathBuf>,
@@ -510,7 +511,9 @@ pub struct Hub<S: Store> {
 /// The scheduler of the hub, with what it was opened with, so that the hub opens it again after
 /// it stopped (the module doc, The scheduler).
 struct Scheduling {
-    scheduler: Scheduler,
+    /// The scheduler, which only who has the turn at the projections takes: a call on the hub, and a
+    /// step of the fold off the lock of the hub (`fold.rs`).
+    scheduler: Arc<Mutex<Scheduler>>,
     /// The home, whose `jobs.toml` switches the jobs on.
     home: PathBuf,
     /// When the daemon opened, before which a timer that came due fired late by cause `down`.
@@ -1600,7 +1603,7 @@ where
         parts::Known {
             zone: hub.installation.zone.clone(),
             prices: hub.priced.clone(),
-            world: hub.world.clone(),
+            world: World::clone(&hub.world),
         }
     }
 }
@@ -1800,7 +1803,7 @@ where
             said_of_telemetry: BTreeSet::new(),
             said_once: BTreeSet::new(),
             own,
-            world,
+            world: Arc::new(world),
             declarations: given
                 .declarations
                 .unwrap_or_else(|| Arc::new(NoDeclarations)),
@@ -1808,7 +1811,9 @@ where
             resolve: Arc::new(Disk),
             dev: given.dev,
             stand_in: given.stand_in,
-            routing: Routing::new(given.policies.unwrap_or_else(|| Arc::new(NoPolicies))),
+            routing: Arc::new(Routing::new(
+                given.policies.unwrap_or_else(|| Arc::new(NoPolicies)),
+            )),
             home: given.home,
             receivers: parts::receivers(),
             assets: ui::ASSETS,
@@ -2353,7 +2358,7 @@ where
     pub fn defined(&mut self, world: World, prices: Option<PriceTable>) -> Option<Rebuild> {
         self.catch_up_under_the_lock();
         let world = self.with_history(world);
-        self.world = homed(world, self.installation.node);
+        self.world = Arc::new(homed(world, self.installation.node));
         let prices = prices.unwrap_or_else(no_prices);
         self.priced = prices.clone();
         let same = self
@@ -4677,7 +4682,7 @@ where
             self.diagnostics.say(format!("hive daemon: {unread}"));
         }
         self.scheduling = Some(Scheduling {
-            scheduler,
+            scheduler: Arc::new(Mutex::new(scheduler)),
             home: home.to_path_buf(),
             opened,
             seams,
@@ -4691,15 +4696,13 @@ where
         let Some(scheduling) = &self.scheduling else {
             return LOOK_EVERY;
         };
-        if scheduling.scheduler.stopped() {
+        let followers = self.projections();
+        let scheduler = lock(&scheduling.scheduler);
+        if scheduler.stopped() {
             return LOOK_EVERY;
         }
-        let followers = self.projections();
         followers.get::<Book>().map_or(LOOK_EVERY, |book| {
-            scheduling
-                .scheduler
-                .wait(book, self.clock.now())
-                .max(LEAST_WAIT)
+            scheduler.wait(book, self.clock.now()).max(LEAST_WAIT)
         })
     }
 
@@ -4722,7 +4725,8 @@ where
             outside: Vec::new(),
             seams: Arc::clone(&scheduling.seams),
         };
-        if scheduling.scheduler.stopped() {
+        let stopped = lock(&scheduling.scheduler).stopped();
+        if stopped {
             self.catch_up_under_the_lock();
         }
         if self.unfolded.is_some() {
@@ -4732,20 +4736,21 @@ where
         let now = self.clock.now();
         self.has_the_turn();
         let looked = {
-            let Some(scheduling) = self.scheduling.as_mut() else {
+            let Some(scheduling) = &self.scheduling else {
                 return looking;
             };
-            if scheduling.scheduler.stopped() {
-                scheduling.scheduler = Scheduler::open(&scheduling.home, scheduling.opened, node);
-                if let Some(unread) = scheduling.scheduler.unread() {
+            let followers = lock(&self.followers);
+            let mut scheduler = lock(&scheduling.scheduler);
+            if scheduler.stopped() {
+                *scheduler = Scheduler::open(&scheduling.home, scheduling.opened, node);
+                if let Some(unread) = scheduler.unread() {
                     self.diagnostics.say(format!("hive daemon: {unread}"));
                 }
             }
-            let followers = lock(&self.followers);
             let Some(book) = followers.get::<Book>() else {
                 return looking;
             };
-            scheduling.scheduler.look(
+            scheduler.look(
                 book,
                 &followers,
                 now,
@@ -4770,11 +4775,9 @@ where
     pub fn fired_outside(&mut self, outside: Outside, answer: JobAnswer) -> Option<Waiting> {
         let now = self.clock.now();
         let finished = {
-            let scheduling = self.scheduling.as_mut()?;
+            let scheduling = self.scheduling.as_ref()?;
             let followers = lock(&self.followers);
-            scheduling
-                .scheduler
-                .finish(outside, answer, &followers, now)
+            lock(&scheduling.scheduler).finish(outside, answer, &followers, now)
         };
         match finished {
             Ok(pending) => self.hand_timers(pending),
@@ -4800,10 +4803,11 @@ where
         if answer.is_ok() {
             self.want_shadow();
         }
-        let Some(scheduling) = self.scheduling.as_mut() else {
+        let Some(scheduling) = &self.scheduling else {
             return;
         };
-        if let Err(stopped) = scheduling.scheduler.written(answer) {
+        let written = lock(&scheduling.scheduler).written(answer);
+        if let Err(stopped) = written {
             self.say_stopped(&stopped);
         }
     }
@@ -5081,7 +5085,8 @@ where
     /// Where the hub folds (`fold.rs`), the projections take the log by the rebuild that folds as
     /// it goes where they hold no position and the hub writes its store itself, as at the start,
     /// and otherwise through the net of the fold, whose groups brought back leave the rows; and
-    /// where the clock of the hub moved an hour since the last fold, the groups that ended fold.
+    /// where the hub writes its store itself and its clock moved an hour since the last fold, the
+    /// groups that ended fold.
     ///
     /// Its reads of the store run under the lock of the hub, so it is for the start and for what no
     /// job stands behind: what a scan of the definitions changed, a rebuild and a scheduler that
@@ -5120,7 +5125,7 @@ where
                 (Some(fold), Writes::Own(store)) if followers.at().is_none() => {
                     let world = (
                         self.projects.as_slice(),
-                        &self.world,
+                        self.world.as_ref(),
                         self.installation.node,
                         self.clock.now(),
                     );
@@ -5187,10 +5192,10 @@ where
             self.unseen.took(self.clock.now(), reached.change());
             self.growth.grew(reached);
         }
-        if self
-            .fold
-            .as_ref()
-            .is_some_and(|fold| fold.folding.due(self.clock.as_ref()))
+        // Where the writer runs apart, the tick of the ends folds within a minute, with the hub free
+        // while a step works (`fold.rs`), and no hook's answer folds a group under the hub.
+        if !self.turn.has_jobs_apart()
+            && (self.fold.as_ref()).is_some_and(|fold| fold.folding.due(self.clock.as_ref()))
         {
             self.fold_ended();
         }
