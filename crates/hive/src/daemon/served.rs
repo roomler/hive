@@ -150,7 +150,7 @@ use hive_store::ingest::door::Open;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 
-use super::hub::{Hub, NotWritten, with_the_turn};
+use super::hub::{Hub, NotWritten, with_the_log_followed, with_the_turn};
 use super::inbox::serve::Shown;
 use super::live::OwnReader;
 use super::parts::Serve;
@@ -837,8 +837,7 @@ where
 {
     fn write(&self, job: PartJob) -> Result<(), NotWritten> {
         let waiting = with_the_turn(&self.0, |_| false, |hub| hub.write(job))?;
-        let kept = waiting.kept_now();
-        with_the_turn(&self.0, |_| true, |hub| hub.written(kept))
+        with_the_log_followed(&self.0, waiting.kept_now(), Hub::written)
     }
 
     fn hand(&self, handing: Handing) -> Result<Observed, NotWritten> {
@@ -846,8 +845,7 @@ where
         let doors = with_the_turn(&self.0, |_| false, |hub| hub.doors());
         let reading = doors.read(&handing.bytes);
         let (waiting, gave) = with_the_turn(&self.0, |_| false, |hub| hub.hand(handing, reading))?;
-        let kept = waiting.kept_now();
-        with_the_turn(&self.0, |_| true, |hub| hub.written(kept))?;
+        with_the_log_followed(&self.0, waiting.kept_now(), Hub::written)?;
         let observed = gave.lock().unwrap_or_else(PoisonError::into_inner).take();
         observed.ok_or(NotWritten::Lost)
     }
@@ -873,8 +871,7 @@ where
         read: Option<LineRead>,
     ) -> Result<(), NotWritten> {
         let waiting = with_the_turn(&self.0, |_| false, |hub| hub.take(harness, observed, read))?;
-        let kept = waiting.kept_now();
-        with_the_turn(&self.0, |_| true, |hub| hub.written(kept))
+        with_the_log_followed(&self.0, waiting.kept_now(), Hub::written)
     }
 
     fn reading(

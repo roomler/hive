@@ -1,34 +1,34 @@
-//! The log read ahead of the lock of the hub.
+//! The log read ahead of the turn at the projections of the hub.
 //!
-//! After each job that the writer of the store kept, the hub brings its projections up to the log
-//! under its one lock (`hub.rs`). A read of the store may wait for the disk: beside a sync of the
-//! database file such a read took 14 s in the soak on Windows, and every request of the daemon
-//! waited with it. So whoever waits for a job reads the log here first ([`Ahead::read`]), with no
-//! lock of the hub held and on a connection of its own, and the hub then takes the pages that were
-//! read ([`Pages`]).
+//! After each job that the writer of the store kept, the projections of the hub take what it wrote,
+//! with the turn at them and the hub free (`hub/follow.rs`). A read of the store may wait for the
+//! disk: beside a sync of the database file such a read took 14 s in the soak on Windows, and every
+//! request that needs the projections waited with it. So whoever waits for a job reads the log here
+//! first ([`Ahead::read`]), with neither the turn nor the hub and on a connection of its own, and the
+//! catch up then takes the pages that were read ([`Pages`]).
 //!
 //! - **One cursor.** The pages follow each other from the position that the projections reached, each
 //!   after the end of the one before, so the hub takes them as it would have read them, an event
 //!   that comes again included. Where the hub stands anywhere else, as after a rebuild or a catch
 //!   up of its own, the pages go, and the hub reads the store itself and says where it stands
 //!   ([`Ahead::stands`]). The projections of a fresh home stand at no position, from which nothing is
-//!   read ahead, so the hub reads the log of its first job under its lock.
+//!   read ahead, so the log of its first job is read with the turn.
 //! - **An event that comes again** has the hub ask the store where its id stood before, to find the
 //!   folded group that held it (`hive_store::log::follow`, the net). What it asks,
 //!   [`Reader::get`] and [`Reader::earlier`], is read with the page of the event and goes with it. A
 //!   projection that cannot take such an event in its place, as the tree, is then built again, and
 //!   every one that is parted by group with it, each by a read of the log from its start. Those
-//!   reads run under the lock of the hub: they are not read ahead.
+//!   reads run with the turn: they are not read ahead.
 //! - **One read for many.** The jobs of a group of the writer are answered together. The first that
 //!   comes reads, and one whose job was kept before a later read began waits for that read and makes
 //!   none of its own.
 //! - **What was read is enough.** A read says the position up to which the store held everything that
 //!   was kept before it, and the hub takes the pages alone where they reach it. Where they do not,
-//!   as after they went, or where the read failed, the hub reads the store under its lock. The
+//!   as after they went, or where the read failed, the catch up reads the store with the turn. The
 //!   first read ahead that fails after one that passed is said, since each catch up waits for the
-//!   disk under the lock again from there on.
+//!   disk with the turn from there on.
 //! - **What memory it takes.** At most [`MOST`] pages of [`PAGE`] events wait. A read past them is left
-//!   to the hub, so what one job of more than 8,192 events wrote is read under the lock of the hub.
+//!   to the catch up, so what one job of more than 8,192 events wrote is read with the turn.
 
 use core::fmt;
 use core::num::NonZeroUsize;

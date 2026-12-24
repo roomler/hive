@@ -9,7 +9,8 @@
 //! The locks are taken in this order, and each may be left out:
 //!
 //! 1. the writer's view, and then the record of the inputs of the ends of turns. A job of the writer
-//!    holds them across its work, and no call on the hub waits for them.
+//!    holds them across its work, and no call on the hub waits for them. Whoever waits for the answer
+//!    of a job holds neither the turn nor the hub: the job may want the turn, and who has that the hub.
 //! 2. the turn at the projections.
 //! 3. the hub.
 //! 4. the projections.
@@ -31,6 +32,8 @@
 //!   session of 80,256 events held the hub for 0.3 s, and every hook with it. Nobody who needs the
 //!   projections comes between the parts, as the turn is not theirs, so what does come, a hook handed
 //!   to the writer among it, is as though it had come before the step.
+//! - **A catch up after a kept job** has three parts as well (`follow.rs`): it may read far more of the
+//!   log than the job wrote, and the hub is free meanwhile.
 //! - **The turn goes in the order in which it was asked for.** Calls that follow one another without
 //!   a pause would otherwise take it again and again before a job that waits for it, and with the job
 //!   waits every hook behind it. Whoever lets it go wakes the next in the line alone: were all
@@ -59,6 +62,10 @@ pub(super) struct Turn {
     /// How many times a thread that waited woke.
     #[cfg(test)]
     woken: core::sync::atomic::AtomicUsize,
+    /// How many kept jobs had the projections catch up under the lock of the hub while the jobs ran
+    /// on a thread of their own, which no caller has once the daemon serves (`follow.rs`).
+    #[cfg(test)]
+    pub(super) under_the_lock: core::sync::atomic::AtomicUsize,
 }
 
 /// Those who have the turn and who wait for it, by the numbers that they drew.
