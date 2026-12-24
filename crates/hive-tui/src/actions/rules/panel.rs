@@ -40,11 +40,11 @@ pub const QUESTION: &str = "Confirm the standing rules as a whole, as you read t
 pub const NOT_YET: &str = "This daemon does not serve the confirmation of the standing rules yet, so no rule answers for you.";
 
 /// What is said where the rules changed under the person.
-pub const CHANGED: &str = "The rules, or what was confirmed, changed since you opened this.";
+pub const CHANGED: &str =
+    "The rules, what was confirmed, or where a folder goes, changed since you opened this.";
 
 /// What is said after a conflict.
-pub const CONFLICT: &str =
-    "Nothing was confirmed: the rules, or what was confirmed, changed since you read them.";
+pub const CONFLICT: &str = "Nothing was confirmed: the rules, what was confirmed, or where a folder goes, changed since you read them.";
 
 /// What is said beside it where the rules that are open are those of now.
 const NOW: &str = "This is how they stand now.";

@@ -65,7 +65,7 @@ pub enum Unsent {
     Refused,
     /// The form is of this version, which this build does not make.
     Version(u32),
-    /// The answer holds something that this build does not know, so it was not shown.
+    /// The answer holds something that this build does not know, or lacks something that it has to show.
     Unknown,
     /// The hash that the daemon gives is not that of what is shown.
     Hash,
@@ -81,7 +81,7 @@ impl Unsent {
                 "These rules are written in version {version} of their form, and this build knows version {}: it is too old for them, so nothing can be confirmed here.",
                 SpelledRules::VERSION
             ),
-            Self::Unknown => "The daemon says something of these rules that this build does not know and cannot show, so nothing can be confirmed here: use the hive of the daemon's version.".into(),
+            Self::Unknown => "The daemon says something of these rules that this build does not know, or leaves out something that this build has to show, so nothing can be confirmed here: use the hive of the daemon's version.".into(),
             Self::Hash => "The hash that the daemon gives is not that of the rules shown here, so nothing can be confirmed here: use the hive of the daemon's version.".into(),
         }
     }
@@ -92,7 +92,7 @@ impl Unsent {
 pub struct Shown {
     /// The lines, in their order: what differs and what a yes does stand last.
     pub lines: Vec<Line>,
-    /// What stands with the question as well: how many folders a yes takes out of what was confirmed. It is
+    /// What stands with the question as well: of how many folders it ends what was confirmed. It is
     /// `None` for none.
     pub falls: Option<String>,
     /// The command that confirms what the lines show, or why there is none.
@@ -123,7 +123,7 @@ pub fn shown(item: &Value) -> Result<Shown, serde_json::Error> {
     };
     Ok(Shown {
         lines: lines(&declared),
-        falls: yes::count_of_falls(Places::of(&declared).falls(&declared).len()),
+        falls: yes::count_of_falls(Places::of(&declared).count_of_falls(&declared)),
         command,
     })
 }
@@ -257,9 +257,8 @@ fn lines(declared: &DeclaredRules) -> Vec<Line> {
         rules,
         gone_projects,
         gone,
-        // `falls`, which revision 26 of the API adds beside the confirmed form, is not shown here yet. This line goes
-        // with the change that shows it, so that no member is forgotten.
-        ..
+        // The last lines say each of them ([`yes`]).
+        falls: _,
     } = declared;
     let now: Paths = (projects.iter())
         .map(|one| (one.says.project, one.says.path.clone()))
@@ -302,8 +301,9 @@ fn lines(declared: &DeclaredRules) -> Vec<Line> {
     if !projects.is_empty() {
         page.gap();
         page.says("THE PROJECTS, in which alone a rule answers");
+        page.says(BELOW);
     }
-    let falls = places.falls(declared);
+    let falls = places.opened_by_falls(declared);
     for project in projects {
         page.gap();
         declared_project(&mut page, project, rules, &then, &places);
@@ -329,7 +329,11 @@ fn lines(declared: &DeclaredRules) -> Vec<Line> {
     page.lines
 }
 
-/// What a project says that was confirmed with one of the folders of [`Places::falls`].
+/// How far a rule answers in a listed folder, which stands before the first project. A project that a folder
+/// holds and that Hive has not read is in no list, so nothing else says that a yes covers it.
+const BELOW: &str = "Where a rule answers in a listed folder, it covers everything below it, but not a folder that is listed with another project. It covers a project down there that Hive has not read yet as well: once the project file there goes, the rule answers in it. Hive reads a project when a session first starts in it.";
+
+/// What a project says that was confirmed with one of the folders of [`Places::opened_by_falls`].
 const FALLS_HERE: &str = "A folder that was confirmed with it, or beside it, stands in the list no more. From a yes on, a rule that answers in the project to which that folder then belongs may answer there too.";
 
 /// The paths and the files that stand in more places than one, of the projects and the rules of which the

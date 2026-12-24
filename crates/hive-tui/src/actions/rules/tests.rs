@@ -67,6 +67,7 @@ pub(super) fn answer() -> Value {
         "confirmed": {"event": EVENT, "at": "2030-01-07T08:00:00.000Z",
             "rules": format!("sha256:{}", "0".repeat(64))},
         "refused": null, "projects": projects, "rules": rules, "gone_projects": [], "gone": [],
+        "falls": [],
     }))
 }
 
@@ -194,6 +195,7 @@ fn nothing_is_confirmed_where_the_answer_holds_what_this_build_does_not_know() {
         item["gone"] = json!([rules()[2]]);
         item["gone_projects"] =
             json!([{"was": projects()[2], "claimed_by": null, "not_loaded": null}]);
+        item["falls"] = json!([falling("/srv/work/old", Some(ACME))]);
     });
     assert!(read(&whole).command.is_ok());
     let mut all = Vec::new();
@@ -218,6 +220,20 @@ fn nothing_is_confirmed_where_the_answer_holds_what_this_build_does_not_know() {
         let mut item = whole.clone();
         *item.pointer_mut(place).expect("a place") = later;
         assert_eq!(read(&hashed(item)).command, Err(Unsent::Unknown), "{place}");
+    }
+}
+
+/// A daemon of a revision before the member `falls` leaves it out. What it does not say the person did not read.
+#[test]
+fn nothing_is_confirmed_where_the_answer_lacks_a_member() {
+    for member in ["falls", "gone", "confirmed", "refused"] {
+        let mut item = answer();
+        item.as_object_mut().expect("an object").remove(member);
+        let command = shown(&item).ok().map(|shown| shown.command);
+        assert!(
+            matches!(command, None | Some(Err(Unsent::Unknown))),
+            "{member}"
+        );
     }
 }
 
@@ -795,6 +811,29 @@ fn a_sign_that_the_daemon_alone_knows_is_in_sight_at_each_place_of_the_path() {
     assert!(text.is_ascii(), "{text}");
 }
 
+/// A project inside a listed folder that Hive has not read is in no list, so the list says that a rule answers
+/// there too: once, before the first project, and before what a yes does.
+#[test]
+fn the_list_of_the_folders_says_that_a_rule_answers_in_all_that_is_below_them() {
+    const BELOW: &str = "\nTHE PROJECTS, in which alone a rule answers\nWhere a rule answers in a listed folder, it covers everything below it, but not a folder that is listed with another project. It covers a project down there that Hive has not read yet as well: once the project file there goes, the rule answers in it. Hive reads a project when a session first starts in it.\n\nProject";
+    let whole = text(&answer());
+    let (before, after) = whole.split_once(BELOW).expect("the sentence");
+    assert!(!before.contains("\nIts folder:\n"), "{whole}");
+    assert!(after.contains("\nIts folder:\n"), "{whole}");
+    assert!(after.contains("\nWHAT A YES DOES\n"), "{whole}");
+    assert!(
+        !after.contains("everything below a listed folder"),
+        "{whole}"
+    );
+    // With no project there is no folder either.
+    let none = text(&with(|item| {
+        for list in ["projects", "rules", "gone", "gone_projects"] {
+            item[list] = json!([]);
+        }
+    }));
+    assert!(!none.contains("a listed folder"), "{none}");
+}
+
 /// A file that does not load may deceive with its name as well.
 #[test]
 fn a_sign_in_the_name_of_a_file_that_does_not_load_is_said() {
@@ -823,6 +862,135 @@ fn confirmed_twice(till: &str) -> Value {
     })
 }
 
+/// An entry of `falls`: `folder` leaves the project `clients/till` for `to`.
+fn falling(folder: &str, to: Option<&str>) -> Value {
+    let to = to.map(|id| json!({"project": id, "path": "clients/acme"}));
+    json!({"folder": folder, "from": {"project": OTHER, "path": "clients/till"}, "to": to})
+}
+
+/// The daemon says to which project a folder falls. Each stands before the question with the project that it leaves
+/// and the one whose rules answer in it then, or with none, and is not said to be of an unknown one as well.
+#[test]
+fn a_folder_that_falls_stands_with_the_project_that_it_leaves_and_the_one_to_which_it_goes() {
+    let till = "/srv/work/acme/till";
+    let goes = "\nIt GIVES these folders to another project, whose rules answer in them from then on, also in one that is gone now once it is made again:\n| /srv/work/acme/till\nThey were confirmed with this project, which they leave:\n| clients/till\nThe rules of this project answer in them from then on:\n| clients/acme\n";
+    let ends = "\nIt takes these folders out of what was confirmed, and as things stand now no rule answers in them after that:\n| /srv/work/acme/till\nThey were confirmed with this project, which they leave:\n| clients/till\n";
+    let said = |falls: Value| {
+        let mut item = confirmed_twice(till);
+        item["falls"] = falls;
+        let shown = read(&item);
+        assert!(shown.command.is_ok(), "{:?}", shown.command);
+        (text(&item), shown.falls)
+    };
+    let one = "By a yes what you confirmed of one folder ends";
+    let (shown, asked) = said(json!([falling(till, Some(ACME))]));
+    let (_, last) = shown.split_once("WHAT A YES DOES").expect("the last lines");
+    assert!(last.contains(goes), "{shown}");
+    assert!(shown.contains(FALLS_HERE), "{shown}");
+    assert!(!shown.contains(yes::FALLS), "{shown}");
+    assert!(asked.expect("a count").starts_with(one));
+
+    // One that was confirmed with two projects is opened where one of its two entries goes to a project.
+    let (shown, asked) = said(json!([falling(till, None), falling(till, Some(ACME))]));
+    assert!(shown.contains(FALLS_HERE), "{shown}");
+    assert!(asked.expect("a count").starts_with(one));
+
+    // One that the list names no more, and in which the rules of its own project answer all the same.
+    let mut stays = falling(till, Some(ACME));
+    stays["to"] = stays["from"].clone();
+    let (shown, _) = said(json!([stays]));
+    let (_, last) = shown.split_once("WHAT A YES DOES").expect("the last lines");
+    assert!(
+        last.contains(&format!(
+            "\n{}\n| {till}\n{}\n| clients/till\n",
+            yes::STAYS,
+            yes::JOINS
+        )),
+        "{shown}"
+    );
+    assert!(
+        !last.contains(yes::GOES) && !last.contains("they are two projects"),
+        "{shown}"
+    );
+
+    // Folders of one pair of projects stand in one block, whatever stands between them.
+    let (shown, asked) = said(json!([
+        falling(till, Some(ACME)),
+        falling("/srv/a", None),
+        falling("/srv/b", Some(ACME)),
+    ]));
+    let (_, last) = shown.split_once("WHAT A YES DOES").expect("the last lines");
+    let both = goes.replace(
+        "| /srv/work/acme/till\n",
+        "| /srv/work/acme/till\n| /srv/b\n",
+    );
+    assert!(last.contains(&both), "{shown}");
+    assert_eq!(last.matches(yes::GOES).count(), 1, "{shown}");
+    assert!(asked.expect("a count").contains("of 3 folders ends"));
+
+    // It stays by the id of the project, also where that has another path by now.
+    let mut renamed = falling(till, Some(OTHER));
+    renamed["to"]["path"] = json!("clients/renamed");
+    let (shown, _) = said(json!([renamed]));
+    let (_, last) = shown.split_once("WHAT A YES DOES").expect("the last lines");
+    let stays = format!(
+        "\n{}\n| {till}\n{}\n| clients/renamed\n",
+        yes::STAYS,
+        yes::JOINS
+    );
+    assert!(
+        last.contains(&stays) && !last.contains(yes::GOES),
+        "{shown}"
+    );
+
+    // No rule answers in it then, so nothing is opened by it. It is said all the same.
+    let (shown, asked) = said(json!([falling(till, None)]));
+    let (_, last) = shown.split_once("WHAT A YES DOES").expect("the last lines");
+    assert!(last.contains(ends), "{shown}");
+    assert!(
+        !shown.contains(FALLS_HERE) && !shown.contains(yes::FALLS),
+        "{shown}"
+    );
+    assert!(!shown.contains(yes::JOINS), "{shown}");
+    assert_eq!(asked, None);
+
+    // One of which the daemon says nothing stands as one of an unknown project, beside one that it names, which
+    // may be a folder that another project of the list has now.
+    let (shown, asked) = said(json!([falling("/srv/work/acme", Some(ACME))]));
+    let (_, last) = shown.split_once("WHAT A YES DOES").expect("the last lines");
+    assert!(
+        last.contains(&goes.replace(till, "/srv/work/acme")),
+        "{shown}"
+    );
+    assert!(
+        last.contains(&format!("{}\n| {till}\n", yes::FALLS)),
+        "{shown}"
+    );
+    assert!(
+        asked
+            .expect("a count")
+            .starts_with("By a yes what you confirmed of 2 folders ends")
+    );
+
+    // Two projects at one path are told apart, and a sign that a screen does not show is said.
+    let mut same = falling("/srv/a\u{202e}b", Some(ACME));
+    same["from"]["path"] = json!("clients/acme");
+    let (shown, _) = said(json!([same]));
+    let (_, last) = shown.split_once("WHAT A YES DOES").expect("the last lines");
+    assert!(
+        last.contains(&format!(
+            "leave the one of the id {OTHER}, and go to the one of the id {ACME}."
+        )),
+        "{shown}"
+    );
+    assert!(
+        last.contains(&format!(
+            "\nIt GIVES these folders to another project, whose rules answer in them from then on, also in one that is gone now once it is made again:\n{SIGNS}\n| /srv/a\\u{{202e}}b\n"
+        )),
+        "{shown}"
+    );
+}
+
 #[test]
 fn a_folder_that_was_confirmed_twice_is_named_once() {
     let till = "/srv/work/acme/till";
@@ -835,7 +1003,10 @@ fn a_folder_that_was_confirmed_twice_is_named_once() {
         .take_while(|line| line.starts_with("| "));
     assert_eq!(named.collect::<Vec<_>>(), [format!("| {till}")], "{shown}");
     let asked = read(&item).falls.expect("a sentence");
-    assert!(asked.starts_with("By a yes one folder is"), "{asked}");
+    assert!(
+        asked.starts_with("By a yes what you confirmed of one folder ends"),
+        "{asked}"
+    );
 }
 
 /// Another branch said another project at the place of one, and its file says the project of its place by now.
@@ -983,7 +1154,7 @@ fn a_folder_that_a_yes_takes_out_of_what_was_confirmed_is_named() {
         assert!(shown.contains(FALLS_HERE), "{shown}");
         let asked = read(&with(change)).falls.expect("a sentence");
         assert!(
-            asked.starts_with("By a yes one folder is taken out of what was confirmed, as you read. So a rule may answer for you there what was kept from it until now."),
+            asked.starts_with("By a yes what you confirmed of one folder ends, as you read. There a rule may then answer for you what was kept from it until now."),
             "{asked}"
         );
         // It goes to none where another project has it now, where it stands on another node, and where no rule
@@ -1016,7 +1187,7 @@ fn a_folder_that_a_yes_takes_out_of_what_was_confirmed_is_named() {
     assert!(!far.contains(yes::FALLS), "{far}");
     let two = yes::count_of_falls(2).expect("a sentence");
     assert!(
-        two.starts_with("By a yes 2 folders are taken out of what was confirmed, as you read."),
+        two.starts_with("By a yes what you confirmed of 2 folders ends, as you read. In at least one of them a rule"),
         "{two}"
     );
 }
@@ -1212,6 +1383,39 @@ fn told() -> Vec<Told> {
             with(|item| item["rules"][0]["says"]["names"] = json!(["clients/new", "clients/acme"])),
         ),
         ("a folder confirmed twice", confirmed_twice("/srv/till")),
+        ("a folder that goes to a project", {
+            let mut item = confirmed_twice("/srv/till");
+            item["falls"] = json!([falling("/srv/till", Some(ACME))]);
+            item
+        }),
+        ("a folder that goes to none", {
+            let mut item = confirmed_twice("/srv/till");
+            item["falls"] = json!([falling("/srv/till", None)]);
+            item
+        }),
+        ("folders of two pairs of projects", {
+            let mut item = confirmed_twice("/srv/till");
+            item["falls"] = json!([
+                falling("/srv/till", Some(ACME)),
+                falling("/srv/a", None),
+                falling("/srv/b", Some(ACME)),
+            ]);
+            item
+        }),
+        ("a folder that stays with its project", {
+            let mut item = confirmed_twice("/srv/till");
+            let mut one = falling("/srv/till", Some(ACME));
+            one["to"] = one["from"].clone();
+            item["falls"] = json!([one]);
+            item
+        }),
+        ("folders that go within one path", {
+            let mut item = confirmed_twice("/srv/till");
+            let mut one = falling("/srv/r\u{f4}le\u{202e}", Some(ACME));
+            one["from"]["path"] = json!("clients/acme");
+            item["falls"] = json!([one, falling("/srv/work/acme", None)]);
+            item
+        }),
         (
             "projects of a rule in another order",
             with(|item| item["rules"][0]["says"]["holds_in"]["projects"] = json!([SHOP, ACME])),
@@ -1293,21 +1497,6 @@ fn ascii(value: &Value) -> String {
     line
 }
 
-/// `item` without its list `falls`, where that is empty. The next revision of the API adds the list, for the
-/// folders that fall to another project with the confirmation. Neither page shows it yet, and both take an answer
-/// without it as they take one with none in it. So the snapshot holds no empty one, and stays what it is with that
-/// revision. The change that shows the list takes this out again.
-fn without_none_that_falls(mut item: Value) -> Value {
-    if item
-        .get("falls")
-        .and_then(Value::as_array)
-        .is_some_and(Vec::is_empty)
-    {
-        item.as_object_mut().expect("an answer").remove("falls");
-    }
-    item
-}
-
 /// What the module says of each answer is what the snapshot holds: the page and the terminal say the
 /// same. `HIVE_SNAPSHOT=write` writes it again.
 #[test]
@@ -1329,7 +1518,7 @@ fn the_lines_are_those_that_the_web_ui_says() {
                 ascii(&json!(name)),
                 ascii(&json!(why)),
                 ascii(&json!(yes)),
-                ascii(&without_none_that_falls(item)),
+                ascii(&item),
                 lines.join(",\n")
             )
         })

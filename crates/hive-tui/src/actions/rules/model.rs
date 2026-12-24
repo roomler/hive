@@ -22,6 +22,14 @@ mod words {
     pub const NOTHING: &str = "It changes nothing";
     /// The start of the line that says that what is asked, or the order, lets a rule answer more.
     pub const FALLS: &str = "These folders were confirmed with a project";
+    /// The starts of the lines over a folder that the server names, in which a rule answers after the yes and in
+    /// which none does, and of those over the project that it leaves and the one to which it goes.
+    pub const GOES: &str = "It GIVES these folders to another project";
+    pub const OUT: &str = "It takes these folders out of what was confirmed";
+    pub const STAYS: &str =
+        "These folders stand in the list no more, and they stay with the project";
+    pub const LEAVES: &str = "They were confirmed with this project";
+    pub const JOINS: &str = "The rules of this project answer in them";
     pub const OPENS: &str = "By that, a rule that answers already may answer for you";
     /// What a line holds under which the projects stand that a rule leaves out.
     pub const LEFT_OUT: &str = "but not in these";
@@ -101,6 +109,9 @@ struct World {
     tree: Tree,
     rules: Vec<Rule>,
     lapsed: BTreeMap<usize, Value>,
+    /// The folders of which the server says to which project they fall: the place of the one that each leaves, and
+    /// of the one whose rules answer in it then.
+    told: BTreeMap<String, (usize, Option<usize>)>,
 }
 
 /// The place and those above it.
@@ -181,6 +192,7 @@ fn draw_world(draw: &mut Draw) -> World {
         tree,
         rules,
         lapsed: BTreeMap::new(),
+        told: BTreeMap::new(),
     };
     for rule in world.rules.clone() {
         if rule.answers() && world.old(rule.name).is_some_and(Rule::answers) && draw.one_in(6) {
@@ -192,6 +204,21 @@ fn draw_world(draw: &mut Draw) -> World {
             ];
             world.lapsed.insert(rule.name, why[draw.below(4)].clone());
         }
+    }
+    // Drawn apart, so that the worlds are those of a server that says nothing of it.
+    let mut apart = Draw(draw.0 ^ 0x1267);
+    let answered: BTreeSet<usize> = (world.rules.iter())
+        .flat_map(|rule| world.after(rule))
+        .collect();
+    let answered: Vec<usize> = answered.into_iter().collect();
+    for (folder, from) in world.left() {
+        let to = match apart.below(4) {
+            0 => continue,
+            1 => None,
+            _ if answered.is_empty() => None,
+            _ => Some(answered[apart.below(answered.len())]),
+        };
+        world.told.insert(folder, (from, to));
     }
     world
 }
@@ -215,6 +242,8 @@ enum Effect {
     /// It is a folder that the confirmation names and the list does not, so a rule of the project to which it then
     /// belongs may answer in it after the yes.
     Falls,
+    /// It is such a folder, and the server says that no rule answers in it after the yes.
+    FallsToNone,
     /// A rule begins to answer in it.
     BeginsToBeAnswered,
     /// It is confirmed anew or as something else, and no rule begins to answer in it.
@@ -388,8 +417,18 @@ impl World {
         for at in self.opens() {
             has(PATHS[at].into(), Effect::Opens);
         }
-        for folder in self.falls() {
+        for folder in self.unsaid() {
             has(folder, Effect::Falls);
+        }
+        for (folder, (_, to)) in &self.told {
+            has(
+                folder.clone(),
+                if to.is_some() {
+                    Effect::Falls
+                } else {
+                    Effect::FallsToNone
+                },
+            );
         }
         for name in self.moved() {
             has(format!("n{name}"), Effect::Order);
@@ -529,8 +568,16 @@ impl World {
         let confirmed = self.then.as_ref().map(|_| {
             json!({"event": EVENT, "at": "2030-01-07T08:00:00.000Z", "rules": format!("sha256:{}", "0".repeat(64))})
         });
+        let placed =
+            |tree: &Tree, at: usize| json!({"project": Self::id_at(tree, at), "path": PATHS[at]});
+        let falls: Vec<Value> = (self.told.iter())
+            .map(|(folder, (from, to))| {
+                json!({"folder": folder, "from": placed(then, *from),
+                "to": to.map(|to| placed(&self.tree, to))})
+            })
+            .collect();
         let mut item = json!({"declared": null, "version": SpelledRules::VERSION, "confirmed": confirmed, "refused": null,
-            "projects": projects, "rules": rules, "gone_projects": gone_projects, "gone": gone});
+            "projects": projects, "rules": rules, "gone_projects": gone_projects, "gone": gone, "falls": falls});
         let read: DeclaredRules = serde_json::from_value(item.clone()).expect("an answer");
         item["declared"] = json!(read.spelled().reference());
         super::tests::written(item, &read)
@@ -623,30 +670,37 @@ impl World {
 }
 
 impl World {
-    /// The folders that a tree names: those of each project, and the one beside it.
-    fn named(tree: &Tree) -> BTreeSet<String> {
-        let mut named = BTreeSet::new();
+    /// The folders that a tree names, each with its place: those of each project, and the one beside it.
+    fn named(tree: &Tree) -> BTreeMap<String, usize> {
+        let mut named = BTreeMap::new();
         for (at, one) in tree.iter().enumerate() {
             let Some(one) = one else { continue };
             let own = Self::folders(one).iter();
-            named.extend(own.map(|folder| format!("/srv/{at}/{folder}")));
-            named.extend(one.beside.then(|| format!("/srv/next/{at}")));
+            named.extend(own.map(|folder| (format!("/srv/{at}/{folder}"), at)));
+            named.extend(one.beside.then(|| (format!("/srv/next/{at}"), at)));
         }
         named
     }
 
-    /// The folders that were confirmed and that the tree of now does not name, where a rule answers after the yes.
-    fn falls(&self) -> BTreeSet<String> {
+    /// The folders that were confirmed and that the tree of now does not name, each with its place then.
+    fn left(&self) -> BTreeMap<String, usize> {
         let Some((then, _)) = &self.then else {
-            return BTreeSet::new();
+            return BTreeMap::new();
         };
+        let now = Self::named(&self.tree);
+        let mut left = Self::named(then);
+        left.retain(|folder, _| !now.contains_key(folder));
+        left
+    }
+
+    /// Those of which the server says nothing, where a rule answers after the yes.
+    fn unsaid(&self) -> BTreeSet<String> {
         if self.rules.iter().all(|rule| self.after(rule).is_empty()) {
             return BTreeSet::new();
         }
-        (Self::named(then)
-            .difference(&Self::named(&self.tree))
-            .cloned())
-        .collect()
+        let left = self.left().into_keys();
+        left.filter(|folder| !self.told.contains_key(folder))
+            .collect()
     }
 }
 
@@ -657,7 +711,7 @@ fn what_a_yes_does_is_what_the_model_says() {
     // The effects that all that a group ever names has in common.
     let mut common: BTreeMap<String, BTreeSet<Effect>> = BTreeMap::new();
     let mut held = 0;
-    let (mut checked, mut partly, mut opened, mut fell) = (0, 0, 0, 0);
+    let (mut checked, mut partly, mut opened, mut fell, mut goes) = (0, 0, 0, 0, 0);
     for _ in 0..40_000 {
         let world = draw_world(&mut draw);
         let item = world.answer();
@@ -722,8 +776,46 @@ fn what_a_yes_does_is_what_the_model_says() {
                 .map(text)
                 .collect()
         };
-        let falls = world.falls();
+        let falls = world.unsaid();
         fell += usize::from(!falls.is_empty());
+        for (folder, (from, to)) in &world.told {
+            goes += usize::from(to.is_some());
+            // The block in which the folder stands, perhaps among others of the same two projects.
+            let at = (section.iter()).position(|line| *line == Line::Words(folder.clone()));
+            let over = at.and_then(|at| {
+                (section[..at].iter()).rposition(|line| matches!(line, Line::Says(_)))
+            });
+            let said = over.map_or(&[][..], |over| &section[over..]);
+            let mut under = (said.iter().skip(1)).skip_while(|line| matches!(line, Line::Words(_)));
+            let mut is = |says: &str, path: usize| {
+                under
+                    .next()
+                    .is_some_and(|line| text(line).starts_with(says))
+                    && under.next() == Some(&Line::Words(PATHS[path].to_owned()))
+            };
+            // One project may have two folders, of which the list names one no more.
+            let stays = to.is_some_and(|to| {
+                let then = &world.then.as_ref().expect("a confirmation").0;
+                World::id_at(then, *from) == World::id_at(&world.tree, to)
+            });
+            let head = if stays {
+                words::STAYS
+            } else if to.is_some() {
+                words::GOES
+            } else {
+                words::OUT
+            };
+            let right = said
+                .first()
+                .is_some_and(|line| text(line).starts_with(head))
+                && (stays || is(words::LEAVES, *from))
+                && to.is_none_or(|to| is(words::JOINS, to));
+            if !right {
+                fails(
+                    "YES does not say which project a folder leaves, and to which it goes".into(),
+                );
+            }
+        }
         if under(words::FALLS) != falls.iter().map(String::as_str).collect() {
             fails("YES does not say which folders it takes out of what was confirmed".into());
         }
@@ -737,7 +829,12 @@ fn what_a_yes_does_is_what_the_model_says() {
         }
         let mut groups = groups(&section, &all);
         // What a rule that holds everywhere leaves out is held below, and a yes does nothing to it.
-        groups.retain(|(lead, _)| !lead.contains(words::LEFT_OUT));
+        // What stands with a folder that falls is held above.
+        groups.retain(|(lead, _)| {
+            !lead.contains(words::LEFT_OUT)
+                && !lead.starts_with(words::LEAVES)
+                && !lead.starts_with(words::JOINS)
+        });
         let named: BTreeSet<&String> = groups.iter().flat_map(|(_, named)| named).collect();
         for (what, effects) in &effects {
             if !named.contains(what) {
@@ -917,7 +1014,7 @@ fn what_a_yes_does_is_what_the_model_says() {
         }
     }
     println!(
-        "MODEL {held} answers were held against it, {checked} rules that begin to answer or answer in more, {partly} times in some folders of a project alone; in {opened} of them a rule may answer more by what is asked no more, and in {fell} a folder is taken out of what was confirmed"
+        "MODEL {held} answers were held against it, {checked} rules that begin to answer or answer in more, {partly} times in some folders of a project alone; in {opened} of them a rule may answer more by what is asked no more, in {fell} a folder is taken out of what was confirmed, and {goes} folders go to a project that the server names"
     );
     for (lead, common) in &common {
         println!("MODEL group {lead:?}: all that it names has {common:?}");
@@ -980,9 +1077,14 @@ pub(super) fn shared() -> Vec<(String, Value, Value)> {
         met.extend(new);
         kinds.insert(kind);
         let of = |effect| effects.values().filter(|all| all.contains(&effect)).count();
+        // All of them are counted where a rule may answer in one.
+        let falls = match of(Effect::Falls) {
+            0 => 0,
+            some => some + of(Effect::FallsToNone),
+        };
         let yes = json!({"begins": of(Effect::BeginsToAnswer), "more": of(Effect::AnswersInMore),
             "asks": of(Effect::EndsToAsk), "order": all.contains(&Effect::Order),
-            "opens": all.contains(&Effect::Opens), "falls": of(Effect::Falls),
+            "opens": all.contains(&Effect::Opens), "falls": falls,
             "changes": changes});
         shared.push((format!("world {n}"), item, yes));
     }

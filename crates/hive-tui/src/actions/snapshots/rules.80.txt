@@ -19,6 +19,6 @@
 | |   It ALSO says yes to a call that publishes.                             | |
 | |   It holds in these projects alone:                                      | |
 | |   | clients/acme                                                         | |
-| |   +89 more                                                               | |
+| |   +94 more                                                               | |
 +-+--------------------------------------------------------------------------+-+
  j k  l h  enter  g G  ctrl+u ctrl+d  i inbox  p  ?  x  q quit  a  d  s  z  r

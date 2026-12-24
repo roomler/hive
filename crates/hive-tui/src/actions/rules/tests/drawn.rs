@@ -189,10 +189,32 @@ fn drawn(bytes: Vec<u8>) -> Value {
         json!({"event": EVENT, "at": "2030-01-07T08:00:00.000Z",
             "rules": format!("sha256:{}", "0".repeat(64))})
     });
-    hashed(
-        json!({"declared": null, "version": SpelledRules::VERSION, "confirmed": confirmed, "refused": null,
-        "projects": projects, "rules": rules, "gone_projects": gone_projects, "gone": gone}),
-    )
+    let mut item = json!({"declared": null, "version": SpelledRules::VERSION, "confirmed": confirmed, "refused": null,
+        "projects": projects, "rules": rules, "gone_projects": gone_projects, "gone": gone, "falls": []});
+    // The daemon says of some folders to which project they fall, also of one that another project has now.
+    let placed = |one: &Value| json!({"project": one["project"], "path": one["path"]});
+    let joins: Vec<Value> = (item["projects"].as_array().expect("projects").iter())
+        .map(|one| placed(&one["says"]))
+        .collect();
+    let model = Model { item: &item };
+    let mut falls = Vec::new();
+    for from in model.confirmed() {
+        let now = (model.now(&from["project"])).map(|now| Model::named(&now["says"]));
+        for folder in Model::named(from) {
+            if now.as_ref().is_some_and(|now| now.contains(&folder)) {
+                continue;
+            }
+            let to = match draws.below(4) {
+                0 => continue,
+                1 => None,
+                _ if joins.is_empty() => None,
+                _ => Some(joins[draws.below(4) % joins.len()].clone()),
+            };
+            falls.push(json!({"folder": folder, "from": placed(from), "to": to}));
+        }
+    }
+    item["falls"] = json!(falls);
+    hashed(item)
 }
 
 /// The `n`th of the answers that the web UI is held to as well.
@@ -384,6 +406,36 @@ impl Model<'_> {
         then.filter(|folder| !now.contains(folder)).collect()
     }
 
+    /// Those of [`Model::falls`] of which the daemon says nothing.
+    fn unsaid(&self) -> BTreeSet<String> {
+        let mut falls = self.falls();
+        for one in self.list("falls") {
+            falls.remove(one["folder"].as_str().expect("a folder"));
+        }
+        falls
+    }
+
+    /// Those of [`Model::falls`] in which a rule may answer after a yes.
+    fn open_falls(&self) -> BTreeSet<String> {
+        let mut falls = self.unsaid();
+        let goes = (self.list("falls").iter()).filter(|one| !one["to"].is_null());
+        let goes = goes.map(|one| one["folder"].as_str().expect("a folder").to_owned());
+        falls.extend(goes.filter(|folder| self.falls().contains(folder)));
+        falls
+    }
+
+    /// How many folders the question counts: each that the confirmation loses, where a rule may answer in one.
+    fn counted(&self) -> usize {
+        let said = self.list("falls").iter();
+        let goes = said.clone().any(|one| !one["to"].is_null());
+        if !goes && self.unsaid().is_empty() {
+            return 0;
+        }
+        let mut all = self.falls();
+        all.extend(said.map(|one| one["folder"].as_str().expect("a folder").to_owned()));
+        all.len()
+    }
+
     /// What differs by a yes.
     fn yes(&self) -> BTreeSet<String> {
         let mut facts = BTreeSet::new();
@@ -467,8 +519,21 @@ impl Model<'_> {
         for one in self.list("gone_projects") {
             facts.insert(format!("leaves {}", place_of(&one["was"]["path"])));
         }
-        let falls = self.falls().into_iter();
+        let falls = self.unsaid().into_iter();
         facts.extend(falls.map(|folder| format!("falls {folder}")));
+        for one in self.list("falls") {
+            if one["from"]["project"] == one["to"]["project"] {
+                facts.insert(format!(
+                    "{} stays with {}",
+                    one["folder"], one["to"]["path"]
+                ));
+                continue;
+            }
+            let ids = (one["from"]["path"] == one["to"]["path"])
+                .then(|| (&one["from"]["project"], &one["to"]["project"]));
+            let (from, to) = (&one["from"]["path"], &one["to"]["path"]);
+            facts.insert(format!("{} leaves {from} for {to} {ids:?}", one["folder"]));
+        }
         facts
     }
 
@@ -586,6 +651,37 @@ fn told(item: &Value, lines: &[Line]) -> BTreeSet<String> {
             }
             "It confirms these projects as they are shown above, in which a rule may answer more by what stands before this:" => {
                 "takes more"
+            }
+            words if words == yes::STAYS => {
+                let to = said.next().expect("the project with which it stays");
+                assert_eq!(to.says, yes::JOINS);
+                facts.extend(
+                    (one.words.iter()).map(|folder| {
+                        format!("{} stays with {}", json!(folder), json!(to.words[0]))
+                    }),
+                );
+                continue;
+            }
+            words if words == yes::GOES || words == yes::ENDS => {
+                let from = said.next().expect("the project that it leaves");
+                assert_eq!(from.says, yes::LEAVES);
+                let to = (words == yes::GOES).then(|| {
+                    let to = said.next().expect("the project to which it goes");
+                    assert_eq!(to.says, yes::JOINS);
+                    to.words[0].clone()
+                });
+                let ids = said.next_if(|one| one.says.starts_with("Both stand at one path"));
+                let ids = ids.map(|one| {
+                    let mut ids = one.says.split("the id ").skip(1);
+                    let mut id = || json!(ids.next().expect("an id")[..36]);
+                    (id(), id())
+                });
+                let (from, to) = (json!(from.words[0]), json!(to));
+                facts.extend(
+                    (one.words.iter())
+                        .map(|folder| format!("{} leaves {from} for {to} {ids:?}", json!(folder))),
+                );
+                continue;
             }
             words if words == yes::FALLS => {
                 facts.extend(one.words.iter().map(|folder| format!("falls {folder}")));
@@ -753,7 +849,9 @@ proptest! {
         prop_assume!(!(item["rules"] == json!([]) && item["gone"] == json!([])));
         let shown = read(&item);
         prop_assert!(shown.command.is_ok());
-        let mut want = Model { item: &item }.yes();
+        let model = Model { item: &item };
+        prop_assert_eq!(&shown.falls, &yes::count_of_falls(model.counted()));
+        let mut want = model.yes();
         if want.is_empty() {
             want.insert("nothing".to_owned());
         }
@@ -775,7 +873,7 @@ proptest! {
                 said_at_the_rule(&model, &lines, n, rule);
             }
         }
-        let falls = model.falls();
+        let falls = model.open_falls();
         for one in model.confirmed() {
             let id = one["project"].as_str().expect("an id");
             let says = |part: &[Line], start: &str| {

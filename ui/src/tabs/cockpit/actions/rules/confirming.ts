@@ -19,8 +19,8 @@ import { AGAIN_MOST_MS, Follow, type Given, inTime } from "../follow.ts";
 import { answered, type Shown, UNSENT } from "./says.ts";
 
 export const NOT_YET = "This daemon does not serve the confirmation of the standing rules yet, so no rule answers for you.";
-export const CHANGED = "The rules, or what was confirmed, changed since you opened this. Read them as they are now.";
-export const MOVED = "Nothing was confirmed: the rules, or what was confirmed, changed since you read them.";
+export const CHANGED = "The rules, what was confirmed, or where a folder goes, changed since you opened this. Read them as they are now.";
+export const MOVED = "Nothing was confirmed: the rules, what was confirmed, or where a folder goes, changed since you read them.";
 export const CONFLICT = `${MOVED} This is how they stand now.`;
 export const TAKEN = "The standing rules are confirmed.";
 const MAY_STAND = "The confirmation may be recorded all the same: the rules say what was confirmed last.";
