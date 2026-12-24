@@ -2960,9 +2960,9 @@ where
 
     /// What is to be read of the disk for `call`, a call of a worker in a session of `harness`, before the
     /// hub takes its hook and with no lock held (`placing/laid.rs`), and how long the hook waits for it, whose
-    /// request came at `since`. `None` where the list in force does not hold the rule of the router, which
-    /// alone asks for it, and for a session about whose calls no list is asked: one that the person started,
-    /// and one in a version that Hive was not tested with.
+    /// request came at `since`. `None` where the list in force holds neither the rule of the router nor one
+    /// that reads what a worker starts on, which alone ask for it, and for a session about whose calls no
+    /// list is asked: one that the person started, and one in a version that Hive was not tested with.
     pub fn reads_ahead(
         &self,
         harness: &str,
@@ -2970,7 +2970,7 @@ where
         since: Since,
     ) -> Option<laid::Ahead> {
         let asker = self.rules.as_ref()?.asker();
-        let placing = self.placing.as_ref().filter(|_| self.asks_the_router())?;
+        let placing = (self.placing.as_ref()).filter(|_| self.reads_for_a_worker())?;
         let mut adapters = self.adapters.iter().map(|adapter| adapter.declaration());
         let of = adapters.find(|of| of.harness.as_str() == harness)?;
         let launches = self.launches.as_ref()?;
@@ -2980,9 +2980,12 @@ where
         let known = SessionTree::by_hand(&of.harness, of.session_ids, here, &call.session);
         let projections = self.projections();
         let tree = one_of(&projections);
+        // What a worker starts on asks for no project, and so for no other place.
+        let holds = step::holds(&asker.in_force());
+        let learning = holds.then(|| placing.learning(tree, here));
         let reading = laid::Reading::new(
             Arc::clone(&placing.grounds),
-            placing.learning(tree, here),
+            learning.flatten(),
             spawned::place_of(tree, known.session, here),
             call.config,
         );
@@ -3018,6 +3021,15 @@ where
     pub fn asks_the_router(&self) -> bool {
         let rules = self.rules.as_ref();
         rules.is_some_and(|rules| step::holds(&rules.asker().in_force()))
+    }
+
+    /// Whether files are read ahead for the call of a worker ([`Hub::reads_ahead`]), which takes the
+    /// projections: the list in force holds the rule of the router, or one that reads what a worker starts on.
+    pub fn reads_for_a_worker(&self) -> bool {
+        self.rules.as_ref().is_some_and(|rules| {
+            let list = rules.asker().in_force();
+            step::holds(&list) || step::reads_the_start(&list)
+        })
     }
 
     /// Whether serving `asked` needs the projections (`turn.rs`): not what a harness posts, a hook, a
@@ -4091,7 +4103,7 @@ where
                 spawned.refused_by_its_shim(&events);
             }
             let asks = rules.filter(|_| known.is_none()).zip(due).zip(ask.clone());
-            let decided = asks.and_then(|(((rules, _), due), ask)| {
+            let decided = asks.and_then(|(((rules, _), due), mut ask)| {
                 let point = ask.point;
                 let now = hub_clock.now();
                 let of_router = step::is_asked(&ask, &rules.asker().in_force());
@@ -4118,7 +4130,7 @@ where
                         let laid = laid.as_deref();
                         let input = (stated.is_some(), tested.as_ref(), laid);
                         let views = (&viewed.tree, &viewed.told);
-                        spawned.open(&ask, &rules, input, &events, views);
+                        ask.starts_on = spawned.open(&ask, &rules, input, &events, views);
                     }
                     let within = due.asks_within(hub_clock.now(), asks_within);
                     let mut decided = rules.decide(ask, cache, within, hub_clock.as_ref());

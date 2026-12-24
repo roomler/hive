@@ -708,35 +708,73 @@ fn what_a_worker_spent_reaches_the_budget_and_ends_its_hold() {
     assert_eq!(told["permissionDecision"], "deny", "{RULES}: {told}");
 }
 
-/// A rule of the person is asked after the router and reads the call as that one left it, so it reads the
-/// model of the tier also where the call named none. A worker that it refuses never starts: nothing is
-/// held for it, and the log holds no decision. With the router off no rule reads the model that the
-/// definition of a type names.
+/// A rule of the person is asked after the router. It reads the model of the tier where the router gave
+/// the call one, and else the one that the worker starts on by its definition, by the id of the model.
+/// A worker that it refuses never starts: nothing is held for it, and the log holds no decision. Where
+/// nobody knows the model the rule reads the call alone, and the daemon says so of a call that goes on.
 #[test]
-fn a_rule_of_the_person_reads_the_model_of_the_tier_and_what_it_refuses_holds_nothing() {
-    for (level, refuses) in [(Some(Level::Enforce), true), (None, false)] {
-        let home = Homely::new(if refuses { "hub-denied" } else { "hub-unread" });
-        home.defines("reviewer", "model: opus\n");
-        let denies = Definition {
-            name: "no-opus".parse().expect("a name"),
-            at: vec![Point::ToolAboutToRun],
-            when: When {
-                input: vec!["opus".to_owned()],
-                ..When::default()
-            },
-            act: Act::Deny {
-                reason: "not on that model".to_owned(),
-            },
-            unreachable: Unreachable::Open,
-            reports: false,
-        };
-        let mut played = played_beside(VERSION, home, level, vec![denies]);
+fn a_rule_of_the_person_reads_the_model_that_the_worker_starts_on_with_the_router_and_without() {
+    let [opus, haiku] = ["opus", "haiku"].map(|family| model(family).as_str().to_owned());
+    let denies = |name: &str, when: When| Definition {
+        name: name.parse().expect("a name"),
+        at: vec![Point::ToolAboutToRun],
+        when,
+        act: Act::Deny {
+            reason: "not on that model".to_owned(),
+        },
+        unreachable: Unreachable::Open,
+        reports: false,
+    };
+    let of_the_model = |denied: &String| When {
+        input: vec![denied.clone()],
+        ..When::default()
+    };
+    let line = "so these rules of the file read its call alone: no-such-model";
+    for (level, definition, denied, refuses, unknown) in [
+        (Some(Level::Enforce), "opus", &opus, true, false),
+        (Some(Level::Enforce), "haiku", &opus, true, false),
+        (Some(Level::Enforce), "haiku", &haiku, false, false),
+        (Some(Level::Advise), "haiku", &haiku, true, false),
+        (Some(Level::Advise), "haiku", &opus, false, false),
+        (None, "opus", &opus, true, false),
+        (None, "haiku", &haiku, true, false),
+        (None, "haiku", &opus, false, false),
+        // A definition whose model does not read: the router gives the call one all the same.
+        (Some(Level::Enforce), "[opus]", &haiku, false, false),
+        (Some(Level::Enforce), "[opus]", &opus, true, false),
+        (Some(Level::Advise), "[opus]", &opus, false, true),
+        (None, "[opus]", &opus, false, true),
+    ] {
+        let case = format!("{level:?}, {definition}, {denied}: {RULES}");
+        let home = Homely::new("hub-denied");
+        home.defines("reviewer", &format!("model: {definition}\n"));
+        let rules = vec![denies("no-such-model", of_the_model(denied))];
+        let mut played = played_beside(VERSION, home, level, rules);
         let told = played.spawns("toolu_1");
-        let denied = told["permissionDecision"] == "deny";
-        assert_eq!(denied, refuses, "{level:?}: {RULES}: {told}");
-        assert_eq!(played.desk.stands(), (0, 0), "{level:?}: {RULES}");
-        assert_eq!(played.enforced(), Vec::<&str>::new(), "{level:?}: {RULES}");
+        assert_eq!(
+            told["permissionDecision"] == "deny",
+            refuses,
+            "{case}: {told}"
+        );
+        if refuses {
+            assert_eq!(played.desk.stands(), (0, 0), "{case}");
+        }
+        assert_eq!(played.enforced(), Vec::<&str>::new(), "{case}");
+        let said = played.said.taken();
+        assert_eq!(said.contains(line), unknown, "{case}: {said}");
     }
+    // Another rule refuses the call, so no worker starts on a model that nobody knows.
+    let home = Homely::new("hub-denied");
+    home.defines("reviewer", "model: [opus]\n");
+    let rules = vec![
+        denies("no-such-model", of_the_model(&opus)),
+        denies("no-worker", When::default()),
+    ];
+    let mut played = played_beside(VERSION, home, None, rules);
+    let told = played.spawns("toolu_1");
+    assert_eq!(told["permissionDecision"], "deny", "{RULES}: {told}");
+    let said = played.said.taken();
+    assert!(!said.contains(line), "{RULES}: {said}");
 }
 
 /// A desk that answers the rule of the router, and after which nobody hears the list: its thread panics, or
@@ -1965,7 +2003,9 @@ fn a_call_whose_files_are_read_too_late_is_answered_by_the_rules_of_the_person()
             next["tool_name"] = json!(input);
             next["tool_input"]["model"] = json!("haiku");
             let told = played.posts(next)["hookSpecificOutput"].take();
-            assert_ne!(told["permissionDecision"], "deny", "{case}: {told}");
+            // At enforce the router gives the worker the model that the rule of the person reads.
+            let is_denied = told["permissionDecision"] == "deny";
+            assert_eq!(is_denied, enforces && input == "Agent", "{case}: {told}");
             assert!(!told.to_string().contains("in time"), "{case}: {told}");
             assert_eq!(played.asked.load(Ordering::SeqCst), 1, "{case}");
         }

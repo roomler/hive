@@ -5,7 +5,10 @@
 //! - **Before the list is asked** the facts are read ([`Spawned::open`]): the tree and the budgets of
 //!   the commands as the writer sees them, and what was spent from the projections of the hub, by
 //!   which every view of cost answers. Where the list in force does not hold the rule of the router
-//!   nothing is read.
+//!   nothing of this is read.
+//! - **What the worker starts on** is looked for where a rule of the file reads it, with the router and
+//!   without it, and stands in the ask that the list is given ([`Ask::starts_on`]). Where nobody knows
+//!   it, such a rule reads the call alone, and the daemon says so of a call that goes on.
 //! - **The files of the place** were read before the hub took the hook (`placing/laid.rs`), and those of
 //!   the place of every run that the daemon had not asked yet (`placing/learning.rs`). The job takes what
 //!   they say, and reads none by itself: it is on the thread that writes the log.
@@ -45,7 +48,8 @@ use hive_claude::versions::worker;
 use hive_core::account::Account;
 use hive_core::event::placement::{Decided as Placed, Level};
 use hive_core::id::{ProjectId, SessionId};
-use hive_rules::contract::Ask;
+use hive_core::name::RuleName;
+use hive_rules::contract::{Ask, StartsOn};
 use hive_store::projections::cost::day::Zone;
 use hive_store::projections::tree::places::Place;
 
@@ -56,7 +60,7 @@ use super::{
     lock, one_of, projected,
 };
 use crate::daemon::placing::budgets::Told;
-use crate::daemon::placing::desk::{Back, Desk, Ends};
+use crate::daemon::placing::desk::{Back, Desk, Ends, Went};
 use crate::daemon::placing::files::Grounds;
 use crate::daemon::placing::kept::{Keeper, Moved};
 use crate::daemon::placing::laid::{Laid, Said};
@@ -65,12 +69,12 @@ use crate::daemon::placing::line::Lines;
 use crate::daemon::placing::runs::Runs;
 use crate::daemon::placing::step::{self, Stood, Unplaced, Untested};
 use crate::daemon::placing::types::Types;
-use crate::daemon::placing::worker::{Around, NoFacts, facts};
+use crate::daemon::placing::worker::{Around, NoFacts, facts, of_agent, starts_on};
 use crate::daemon::ruled::NotReached;
 #[cfg(test)]
 use crate::daemon::sources::Hand;
 use crate::enforce::worker::Record;
-use crate::enforce::{Spawn, spawned};
+use crate::enforce::{Becomes, Spawn, spawned};
 use crate::rules::daemon::Rules;
 use crate::rules::hook::{Decided, NotRecorded};
 
@@ -175,6 +179,8 @@ pub(super) struct Spawned {
     laid: Cell<bool>,
     /// Why the router is not asked of the call, which the daemon says once it knows what became of it.
     nowhere: Cell<Option<&'static str>>,
+    /// The rules of the file that read what the worker starts on, where nobody knew it.
+    unknown: Cell<Vec<RuleName>>,
 }
 
 impl Spawned {
@@ -185,6 +191,7 @@ impl Spawned {
             steps: Arc::default(),
             laid: Cell::new(false),
             nowhere: Cell::new(None),
+            unknown: Cell::default(),
         }
     }
 
@@ -242,7 +249,8 @@ impl Spawned {
     /// Lays the facts on the desk where the list in force asks the router at `ask`, an ask of an input of a
     /// session that Hive launched where `launched` says so, with a version that Hive was tested with where
     /// there is one, for which `laid` was read ahead. `observed` are the events of the input, and `tree` and
-    /// `told` are those that the writer sees.
+    /// `told` are those that the writer sees. It gives what the worker starts on, where a rule of the list
+    /// reads that.
     pub(super) fn open(
         &self,
         ask: &Ask,
@@ -250,14 +258,15 @@ impl Spawned {
         (launched, tested, laid): (bool, Option<&Tested>, Option<&Laid>),
         observed: &[Event],
         (tree, told): (&Tree, &Told),
-    ) {
-        if !step::is_asked(ask, &rules.asker().in_force()) {
-            return;
-        }
+    ) -> Option<StartsOn> {
+        let list = rules.asker().in_force();
         // The level is of no account here: the desk is asked with the one of the rule.
-        let Some(spawn) = spawned(ask, Level::Shadow) else {
-            return;
-        };
+        let spawn = spawned(ask, Level::Shadow)?;
+        let read: Vec<RuleName> = list.read_starts_on(ask.point).cloned().collect();
+        let asked = step::is_asked(ask, &list);
+        if read.is_empty() && !asked {
+            return None;
+        }
         let session = spawn.session;
         let taken = &self.taken;
         // Which day is weighed and which holds count goes by the clock of the daemon, and not by the time that
@@ -266,6 +275,24 @@ impl Spawned {
         let place = place_of(tree, session, taken.here);
         let laid = laid.filter(|laid| laid.is_of(place.as_ref()));
         let laid = laid.and_then(Laid::files);
+        let answered = ask.agent.and_then(|agent| {
+            let followers = taken.followers.lock();
+            step::answered(one_of::<Cost>(&followers), session, agent)
+        });
+        let on = (!read.is_empty()).then(|| {
+            let Some(Said { types, .. }) = laid else {
+                return StartsOn::NotKnown;
+            };
+            let agent = ask.agent;
+            let agent = agent.and_then(|agent| of_agent(tree, session, agent, answered.clone()));
+            starts_on(&spawn, agent.as_ref(), types, tested)
+        });
+        if on == Some(StartsOn::NotKnown) {
+            self.unknown.set(read);
+        }
+        if !asked {
+            return on;
+        }
         // Where they came too late the router is not asked. The worker starts, so it holds its price, by the
         // files as they were read before, for which no disk is asked.
         let is_late = laid.is_none();
@@ -340,9 +367,7 @@ impl Spawned {
             zone: cost.zone(),
             harnesses: &harnesses,
             agent: ask.agent,
-            answered: ask
-                .agent
-                .and_then(|agent| step::answered(cost, session, agent)),
+            answered,
             tested,
             kept: sums.at(followers.at(), one_of(&followers), &taken.world.accounts),
             lines: &lines,
@@ -374,6 +399,7 @@ impl Spawned {
             }
             Err(why) => self.knows_nothing(spawn, &why),
         }
+        on
     }
 
     /// Lays on the desk that the router is not asked of `spawn`, and `why`.
@@ -399,7 +425,8 @@ impl Spawned {
         told: &Told,
         made: (&dyn Clock, &dyn Entropy),
     ) -> Result<Vec<Event>, NotRecorded> {
-        if !self.laid.take() {
+        let (laid, unknown) = (self.laid.take(), self.unknown.take());
+        if !laid && unknown.is_empty() {
             return Ok(Vec::new());
         }
         let desk = &self.placing.desk;
@@ -409,8 +436,15 @@ impl Spawned {
             self.say(lock(&self.placing.unplaced).nowhere(why, went, now));
         }
         let (weighed, unread) = desk.weighed();
-        let (outcome, back) = desk.close(went);
+        let (outcome, back) = if laid { desk.close(went) } else { (None, None) };
         lock(&self.steps).extend(back);
+        // A rule after the one of the router reads the model that the router gave the call.
+        let given = outcome.as_ref().is_some_and(|outcome| {
+            matches!(outcome.becomes, Becomes::Dial { .. } | Becomes::Defined)
+        });
+        if went == Went::On && !given {
+            self.say(lock(&self.placing.unplaced).of_no_model(&unknown, now));
+        }
         let Some(outcome) = outcome else {
             return Ok(Vec::new());
         };

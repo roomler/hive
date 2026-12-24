@@ -34,7 +34,10 @@
 //!   knows the model of a type that has no definition and that the harness does not bring itself, or
 //!   of one that a definition may give which does not read.
 //!
-//! The definitions are read only where a budget holds the work, since nothing else asks for the model.
+//! The definitions are read only where a budget holds the work, or where a rule of the file reads what a
+//! worker starts on, since nothing else asks for the model. For such a rule ([`starts_on`]) a short name
+//! is the model that it gives, and stands as it is written where nobody can say which that is. Of a
+//! script nobody knows it: it starts workers of several models, and its call names none of them.
 //!
 //! The agent is the one that asks, which is the agent of the session or a worker in it. Its model is the
 //! one that answered it last. Before the first answer the agent of the session runs on the one of the
@@ -68,6 +71,7 @@ use hive_router::rules::Rules;
 use hive_router::rules::files::levels;
 use hive_router::shadow::kind;
 use hive_router::tiers::UNPRICED;
+use hive_rules::contract::{SaidBy, StartsOn};
 use hive_store::projections::cost::day::Zone;
 use hive_store::projections::cost::lines::listed;
 use hive_store::projections::tree::Tree;
@@ -218,15 +222,9 @@ pub fn facts(session: SessionId, at: Timestamp, around: &Around<'_>) -> Result<F
         table: around.prices,
         at,
     };
-    let placed = || match &*placement {
-        PlacementFields::Chosen { model, .. } => Some(model.clone()),
-        PlacementFields::Observed { model, .. } => model.clone(),
-    };
-    let model = around.agent.and_then(|agent| {
-        let of_session = tree.joined(agent) == own_agent;
-        let answered = around.answered.clone();
-        answered.or_else(|| of_session.then(placed).flatten())
-    });
+    let model = around
+        .agent
+        .and_then(|agent| of_agent(tree, session, agent, around.answered.clone()));
     let price = |one: &DialSetting| prices.of(one, model.as_ref());
     let rules = levels
         .as_ref()
@@ -408,6 +406,72 @@ fn names(projects: &BTreeSet<ProjectId>) -> String {
         more => format!(" and of {more} more"),
     };
     format!("{of} {}{more}", first.join(", "))
+}
+
+/// The model of `agent`, which asks in `session` and which the model `answered` last, or `None` where
+/// nobody knows it (the module doc).
+pub fn of_agent(
+    tree: &Tree,
+    session: SessionId,
+    agent: AgentId,
+    answered: Option<DialSetting>,
+) -> Option<DialSetting> {
+    answered.or_else(|| {
+        let (_, own) = tree.run_and_agent(session)?;
+        if tree.joined(agent) != own {
+            return None;
+        }
+        let (_, placement) = tree.placements(session).pop()?;
+        match &*placement {
+            PlacementFields::Chosen { model, .. } => Some(model.clone()),
+            PlacementFields::Observed { model, .. } => model.clone(),
+        }
+    })
+}
+
+/// The model that the worker of `spawn` starts on where its call stays as it is, a short name as it is
+/// written, and what says it, or `None` where nobody knows it. `agent` is the model of the agent that
+/// spawns it (the module doc).
+fn asked(
+    spawn: &Spawn,
+    agent: Option<&DialSetting>,
+    types: &Types,
+) -> Option<(DialSetting, SaidBy)> {
+    let of_agent = || Some((agent?.clone(), SaidBy::Agent));
+    if spawn.of.is_fork() {
+        return of_agent();
+    }
+    match spawn.model.as_deref() {
+        Some(INHERIT) => of_agent(),
+        Some(named) => Some((DialSetting::from_reported(named).ok()?, SaidBy::Call)),
+        None => match types.model(named(&spawn.of)?)? {
+            Model::OfTheAgent => of_agent(),
+            Model::Named(model) => Some((model, SaidBy::Definition)),
+            Model::Unclear => None,
+        },
+    }
+}
+
+/// What the worker of `spawn` starts on where its call stays as it is, for the rules that read it.
+/// `agent` is the model of the agent that spawns it, in a session of the version `tested` (the module
+/// doc).
+pub fn starts_on(
+    spawn: &Spawn,
+    agent: Option<&DialSetting>,
+    types: &Types,
+    tested: Option<&Tested>,
+) -> StartsOn {
+    if spawn.script {
+        return StartsOn::NotKnown;
+    }
+    let Some((model, by)) = asked(spawn, agent, types) else {
+        return StartsOn::NotKnown;
+    };
+    let gives = || given(model.as_str(), agent?, tested?);
+    StartsOn::Model {
+        model: gives().unwrap_or(model),
+        by,
+    }
 }
 
 impl Facts {
@@ -632,18 +696,7 @@ impl Facts {
     /// The model that the worker starts on where its call stays as it is, a short name as it is
     /// written, or `None` where nobody knows it (the module doc).
     pub fn asked(&self, spawn: &Spawn) -> Option<DialSetting> {
-        if spawn.of.is_fork() {
-            return self.model.clone();
-        }
-        match spawn.model.as_deref() {
-            Some(INHERIT) => self.model.clone(),
-            Some(named) => DialSetting::from_reported(named).ok(),
-            None => match self.types.model(named(&spawn.of)?)? {
-                Model::OfTheAgent => self.model.clone(),
-                Model::Named(model) => Some(model),
-                Model::Unclear => None,
-            },
-        }
+        asked(spawn, self.model.as_ref(), &self.types).map(|(model, _)| model)
     }
 }
 
@@ -1268,6 +1321,51 @@ mod tests {
             of_reviewer(&world);
             assert_eq!(*world.asked.borrow(), [from], "{name}: {RULES}");
         }
+    }
+
+    /// A rule of the file reads the model by its id, also where a short name was said of it, and what says
+    /// it.
+    #[test]
+    fn a_rule_reads_the_model_that_a_worker_starts_on_by_its_id_and_what_says_it() {
+        let mut world = World::new("placing-starts-on");
+        world.set = vec![held()];
+        world.defines("reviewer", "model: haiku\n");
+        world.defines("tester", "");
+        world.defines("writer", "model: [opus]\n");
+        let facts = world.facts(at(10)).expect("the facts of a test");
+        let on = |spawn: &Spawn, tested: Option<&Tested>| {
+            starts_on(spawn, facts.model.as_ref(), &facts.types, tested)
+        };
+        let tested = facts.tested.as_ref();
+        assert!(tested.is_some(), "the version of the session is tested");
+        let is = |model: DialSetting, by: SaidBy| StartsOn::Model { model, by };
+        for (of, call, wanted) in [
+            ("reviewer", None, is(model("haiku"), SaidBy::Definition)),
+            (
+                "reviewer",
+                Some("sonnet"),
+                is(model("sonnet"), SaidBy::Call),
+            ),
+            (
+                "reviewer",
+                Some("inherit"),
+                is(model("opus"), SaidBy::Agent),
+            ),
+            ("tester", None, is(model("opus"), SaidBy::Agent)),
+            ("fork", Some("haiku"), is(model("opus"), SaidBy::Agent)),
+            ("writer", None, StartsOn::NotKnown),
+            ("other", None, StartsOn::NotKnown),
+        ] {
+            let got = on(&spawn(at(10), Some(of), call), tested);
+            assert_eq!(got, wanted, "{of} {call:?}: {RULES}");
+        }
+        // In a version that nobody tested a short name stands as it is written.
+        let short = DialSetting::from_reported("sonnet").expect("a name of a test");
+        let named = spawn(at(10), Some("reviewer"), Some("sonnet"));
+        assert_eq!(on(&named, None), is(short, SaidBy::Call), "{RULES}");
+        let mut script = spawn(at(10), None, None);
+        script.script = true;
+        assert_eq!(on(&script, tested), StartsOn::NotKnown, "{RULES}");
     }
 
     #[test]

@@ -3804,7 +3804,7 @@ where
     };
     let (call, harness) = (Call::of(body)?, harness.to_owned());
     let reads = move |hub: &mut Hub<S>| hub.reads_ahead(&harness, call, since);
-    let ahead = on_the_hub_where(hub, Hub::asks_the_router, reads).await??;
+    let ahead = on_the_hub_where(hub, Hub::reads_for_a_worker, reads).await??;
     let deadline = ahead.deadline();
     let Some(reading) = ahead.reading else {
         return Some(Arc::new(Laid::Late));
@@ -12844,7 +12844,8 @@ mod tests {
     /// with the token and for one with the key, and a call of another tool reads none. A read that does not
     /// end takes no answer of the person's rules away at advise: the call is answered once the time for the read is
     /// over.
-    /// For a hook of the spool the drain reads them.
+    /// For a hook of the spool the drain reads them. A rule of the person that reads what a worker starts on
+    /// has them read as well.
     #[test]
     fn the_files_of_a_call_of_a_worker_are_read_once_and_hold_up_no_other_hook() {
         use super::super::hub::asked::{Launched, WITHIN};
@@ -12885,19 +12886,20 @@ mod tests {
         };
         let (rules, _) = Rules::start_with(
             over.home.folder(),
-            Ok(definitions),
+            Ok(definitions.clone()),
             Arc::new(NoProfiles),
             false,
             Arc::clone(&desk) as Arc<dyn crate::enforce::Spawns>,
         )
         .expect("the asker of the test starts");
+        let rules = Arc::new(rules);
         let (tested, _) = hive_claude::versions::TESTED[0];
         let (began, begins) = mpsc::channel();
         let (go, goes) = mpsc::channel();
         let passes = Arc::default();
         {
             let mut hub = lock(&over.hub);
-            hub.ruled_by(Arc::new(rules), WITHIN);
+            hub.ruled_by(Arc::clone(&rules), WITHIN);
             hub.launched_by(Launched::with("s", tested));
             let world = World {
                 projects: vec![(None, tree_of_projects())],
@@ -13047,6 +13049,16 @@ mod tests {
         let said = over.said.taken();
         assert!(!said.contains(late), "the job has what was read: {said}");
         assert_eq!(begins.try_iter().count(), 1, "its files are read once");
+        // The rule of the person reads what the worker starts on, so they are read for it alone as well.
+        rules.take(Ok(Definitions {
+            settings: Settings::default(),
+            ..definitions
+        }));
+        assert!(!lock(&over.hub).asks_the_router());
+        let asked = over.hook(&over.token, &call("Agent", "t6"), &version);
+        assert_eq!(begins.recv_timeout(WAIT), Ok(true), "a read begins");
+        rest_of(&asked).expect("the call is answered");
+        go.send(()).expect("the read still waits");
         stop_serving(over.stop, &over.served);
     }
 
