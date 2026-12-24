@@ -1061,13 +1061,7 @@ mod tests {
         std::fs::hard_link(&own, &before)
             .or_else(|_| std::fs::copy(&own, &before).map(|_| ()))
             .expect("this program under another name");
-        let mut child = std::process::Command::new(&before)
-            .args(["daemon::sources::tests::waits", "--exact", "--ignored"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("this program starts");
+        let mut child = child_of(&before, []);
         let process = process(child.id()).expect("the child runs");
         let name = || program(process).expect("the system says its program").name;
         assert_eq!(name(), "claude.exe");
@@ -1111,11 +1105,22 @@ mod tests {
     }
 
     /// The program of this test as a child that waits for the end of its input, with `given` in its
-    /// environment. It has said its first word, so the system has put its program and its
-    /// environment in place: Linux gives an empty one for a moment after the start.
+    /// environment ([`child_of`]).
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     fn child_with(given: impl IntoIterator<Item = (&'static str, String)>) -> std::process::Child {
-        let mut child = std::process::Command::new(std::env::current_exe().expect("this program"))
+        child_of(&std::env::current_exe().expect("this program"), given)
+    }
+
+    /// The program of this test under the name of the file `program`, as [`child_with`] starts it. It
+    /// has said its first word, so the system has put its program and its environment in place: Linux
+    /// gives the name of the thread that started it and an empty environment for a moment after the
+    /// start.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    fn child_of(
+        program: &std::path::Path,
+        given: impl IntoIterator<Item = (&'static str, String)>,
+    ) -> std::process::Child {
+        let mut child = std::process::Command::new(program)
             .args(["daemon::sources::tests::waits", "--exact", "--ignored"])
             .envs(given)
             .stdin(std::process::Stdio::piped())
