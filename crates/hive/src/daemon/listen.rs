@@ -237,9 +237,15 @@
 //! hook that ends a turn (`End::read`), waits for their jobs and for the hooks of the spool that
 //! another hands now, and only then serves the read. That runs as a task of its own, which the
 //! request awaits, as the handing ahead of a hook does. The read waits for the spool within
-//! `READ_BUDGET` at the most: what is not handed or settled by then waits for a pass, and the read
-//! is answered with what was taken. A spool that holds nothing costs a read the listing of its
-//! folders. A page of the web UI, a hook and the other paths of the daemon's own are no such read.
+//! `READ_BUDGET` at the most, one deadline over the handing, the jobs that it handed and the hooks
+//! that another hands. Past it the read is answered with what the hub holds: what was not handed
+//! waits for a pass, and a job that was handed goes on without the read, in a task of its own that
+//! tells the hub of it and settles its file as it ends. Until then the file is in flight, so no
+//! pass and no other read hands the hook again. The jobs had no deadline before: a hook whose job
+//! brings a long folded session back takes some seconds, and a read behind three such sessions
+//! waited for all of them, past the wait of a command for a whole request. A spool that holds
+//! nothing costs a read the listing of its folders. A page of the web UI, a hook and the other
+//! paths of the daemon's own are no such read.
 //!
 //! No read of the whole log holds the lock of the hub but in two cases: the catch up of the
 //! projections after a fold that failed, which the next kept job asks for (the module doc of
@@ -2379,18 +2385,7 @@ impl Settling {
     /// serving). One that stays for a pass, one whose outcome closed without a word, and one whose
     /// outcome did not come within the budget leave the hook to a pass after it.
     async fn others(&mut self, within: Option<Deadline>) -> bool {
-        let waits = std::mem::take(&mut self.waits);
-        let settled = async move {
-            for mut outcome in waits {
-                if !matches!(
-                    outcome.wait_for(Option::is_some).await.as_deref(),
-                    Ok(Some(true))
-                ) {
-                    return false;
-                }
-            }
-            true
-        };
+        let settled = all_settled(std::mem::take(&mut self.waits));
         match within {
             Some(mut within) => tokio::select! {
                 biased;
@@ -2416,6 +2411,20 @@ impl Settling {
         })
         .await;
     }
+}
+
+/// Whether each hook of `waits`, which another hands, is settled, waited for one after the other: at
+/// the first that stays for a pass, or whose outcome closed without a word, it is not.
+async fn all_settled(waits: Vec<Outcome>) -> bool {
+    for mut outcome in waits {
+        if !matches!(
+            outcome.wait_for(Option::is_some).await.as_deref(),
+            Ok(Some(true))
+        ) {
+            return false;
+        }
+    }
+    true
 }
 
 /// What the handler does with a hook that ends a turn or a session, or takes one up again, before
@@ -3457,11 +3466,12 @@ where
 }
 
 /// Hands every hook that the spool holds to the hub ahead of a read of the API through `before`, on
-/// a thread that may block, within [`READ_BUDGET`], and waits for their jobs and for the hooks that
-/// another hands now, so that the views that answer the read hold them (the module doc, The
-/// serving). A handing that ended before the last hook, and a hook that another hands and that is
-/// not settled within the budget, are left to a pass, and the read is answered with what was
-/// taken. The files of the spool are settled after, and the read does not wait for them.
+/// a thread that may block, and waits for their jobs and for the hooks that another hands now, so
+/// that the views that answer the read hold them (the module doc, The serving). All of it has one
+/// deadline, [`READ_BUDGET`] from the start, past which the read is answered with what the hub
+/// holds. What was not handed by then is left to a pass. The jobs handed go on in a task of their
+/// own, which answers each on the hub and settles the files of the spool as they end, and for which
+/// the read does not wait longer.
 async fn read_after<S>(hub: Arc<Mutex<Hub<S>>>, before: HandAhead)
 where
     S: Store + Send + 'static,
@@ -3476,9 +3486,23 @@ where
     else {
         return;
     };
-    let mut settling = ahead.kept(&hub).await;
-    let _ = settling.others(Some(within)).await;
-    tokio::spawn(settling.settled());
+    let (kept, taken) = oneshot::channel();
+    tokio::spawn(async move {
+        let mut settling = ahead.kept(&hub).await;
+        // Nobody takes them once the budget of the read ran out.
+        let _ = kept.send(std::mem::take(&mut settling.waits));
+        settling.settled().await;
+    });
+    let settled = async {
+        if let Ok(waits) = taken.await {
+            all_settled(waits).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = settled => {}
+        () = within => {}
+    }
 }
 
 /// Waits until the store is synced through every job that was answered before this call, or until
@@ -8944,6 +8968,115 @@ mod tests {
             "a read waits up to {READ_BUDGET:?} for the spool, and a command waits {:?} for a whole request",
             crate::cli::client::WAIT
         );
+    }
+
+    /// Reads whose budget ran out while the writer works on a hook handed ahead of them are answered
+    /// with what the hub holds: the one that handed the hooks of three sessions, whose first job
+    /// holds the writer as one that brings a long folded session back does, and one that came
+    /// after it and waits for the hooks that the first handed. The jobs go on without them: the
+    /// hooks stay in flight, so that a pass meanwhile takes none of them, each is kept once, its
+    /// file goes once its job ended, and the next read holds all three. The wait for the jobs that
+    /// a read handed itself had no deadline, and a command whose read met three such sessions gave
+    /// up after 10 s.
+    #[test]
+    fn a_read_past_its_budget_is_answered_while_the_jobs_handed_ahead_of_it_go_on() {
+        let home = TestHome::new("read-past-budget").expect("a home of the test");
+        let (held, release, beginning) =
+            HeldFor::matching(r#""session_id":"long"#, Arc::new(ClaudeCode::observing()));
+        let started = started_reading(&home, Arc::new(held));
+        for n in 1..=3 {
+            spooled_at(&home, &stamp_at(n), &session_start(&format!("long-{n}")));
+        }
+        let drain = drain_of(&home, &started);
+        let budget = Hand::default();
+        let before = before_of(&drain, &budget);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        let read = |before: &Before| {
+            let (answered, answers) = mpsc::channel();
+            let (hub, proof, before) = (
+                Arc::clone(&started.hub),
+                started.proof.clone(),
+                before.clone(),
+            );
+            let request = axum::extract::Request::builder()
+                .method("GET")
+                .uri("/v1/events?limit=1000")
+                .header("Host", format!("127.0.0.1:{}", started.port))
+                .header(
+                    "Authorization",
+                    format!("Bearer {}", started.token.as_str()),
+                )
+                .body(Body::empty())
+                .expect("a request of the test");
+            runtime.spawn(async move {
+                let response =
+                    answer(&hub, &proof, &Stop::default(), &before, ruling(), request).await;
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+                let _ = answered.send((status, body.map(|body| body.to_vec()).unwrap_or_default()));
+            });
+            answers
+        };
+        let first = read(&before);
+        beginning
+            .recv_timeout(WAIT)
+            .expect("the job of the first hook holds the writer");
+        assert!(
+            comes(|| in_flight(&drain) == 3),
+            "the first read hands the three hooks"
+        );
+        let second = read(&before);
+        assert!(
+            first.try_recv().is_err() && second.try_recv().is_err(),
+            "each read waits for the hooks while its budget lasts"
+        );
+        budget.pass();
+        for (which, answers) in [("the first", first), ("the second", second)] {
+            let (status, page) = answers.recv_timeout(WAIT).unwrap_or_else(|why| {
+                panic!("{which} read is not answered past its budget, while a job of a hook ahead of it goes on ({why})")
+            });
+            assert_eq!(status, StatusCode::OK, "{which} read");
+            assert_eq!(
+                of_kind(&page, "session.started").len(),
+                0,
+                "{which} read shows what the hub held"
+            );
+        }
+        assert_eq!(in_flight(&drain), 3, "the hooks handed stay in flight");
+        let meanwhile = drain.pass();
+        assert!(
+            meanwhile
+                .as_ref()
+                .is_ok_and(|passed| passed.taken == 0 && passed.unread == 0),
+            "a pass takes none of the hooks in flight: {meanwhile:?}"
+        );
+        drop(release);
+        assert!(
+            comes(|| in_flight(&drain) == 0
+                && spool::waiting(home.folder()).is_ok_and(|hooks| hooks.is_empty())),
+            "the hooks are settled once their jobs ended, though no read waits for them"
+        );
+        let (status, page) = read(&before_of(&drain, &Hand::default()))
+            .recv_timeout(WAIT)
+            .expect("the next read is answered");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            of_kind(&page, "session.started").len(),
+            3,
+            "each start of a session was taken once"
+        );
+        let after = drain.pass();
+        assert!(
+            after.as_ref().is_ok_and(|passed| passed.taken == 0),
+            "a pass takes none of them again: {after:?}"
+        );
+        let jobs = 1 + beginning.try_iter().count();
+        drop(runtime);
+        closed(started.running).expect("the store of the test closes");
+        assert_eq!(jobs, 3, "each hook is one job");
     }
 
     /// A hook that ends a turn or a session, here a `SessionEnd`, is answered once its own job and
