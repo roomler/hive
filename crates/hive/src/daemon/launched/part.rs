@@ -105,6 +105,13 @@
 //! on across an update, refuses an ask that names a record: no answer reaches such a session, each is
 //! told as not reached, and the person answers in the session itself.
 //!
+//! A session can ask for the permission of a call before the daemon holds that call, as where the hook
+//! that tells of it waits in the spool. The person is told of the request once the daemon holds the
+//! call: a thread of the part looks at each such request again for as long as it waits, after pauses
+//! that grow from `LOOKS_FIRST` to [`AGAIN_FIRST`] by the daemon's clock, and holds back no other
+//! line of any session. Of one that waits longer than `UNHEARD_MOST` the daemon's log says that
+//! nobody was asked, once, and it is looked at on.
+//!
 //! An answer is not kept for the next start of the part, unlike a prompt: who handed it is told
 //! that it was not given, holds its event, and may hand it again.
 //!
@@ -156,8 +163,8 @@ use hive_adapter::{
     Launch, Observed, Reach, Sink, Standing, Steer, Tested, Tree,
 };
 use hive_claude::launch::control::{
-    AsksAQuestion, Came, ClaudeControl, Definitions, Judged, Logins, Observing, Seams, account,
-    id_of,
+    AsksAQuestion, Came, ClaudeControl, Definitions, Judged, Logins, Observing, Seams, Unheard,
+    account, id_of,
 };
 use hive_claude::launch::rules::Hook;
 use hive_claude::launch::spawn::{Held, Spawn, Untold, WrittenBefore};
@@ -285,6 +292,11 @@ const LOOKS_MOST: u32 = 5;
 /// The first pause, in milliseconds by the daemon's clock, between two of these looks. Each pause
 /// after it is twice as long.
 const LOOKS_FIRST: u64 = 50;
+
+/// How long, in milliseconds by the daemon's clock, a request for a permission waits for the daemon to
+/// hold its call before the daemon's log says that nobody was asked: half a minute, in which a start
+/// of the daemon takes what waited in the spool.
+const UNHEARD_MOST: u64 = 30_000;
 
 /// The longest pause, in milliseconds by the daemon's clock, before the part asks again for the end
 /// of the tree of a session whose keeper is gone, where a process of the tree may run that the part
@@ -453,6 +465,8 @@ pub(super) struct Running {
     pub(super) held: BTreeMap<SessionId, Holding>,
     /// Where the commands hand what they ask of a session.
     acts: Sender<Word>,
+    /// Where a stream says that a request waits of which nobody is told ([`Listener`]).
+    unheard: Sender<()>,
     /// Open while the part runs: the intake takes nothing once it is shut.
     open: Arc<AtomicBool>,
     /// The thread that gives the commands to the threads of their sessions, and what is dropped as
@@ -1122,6 +1136,28 @@ impl Answering {
 }
 
 impl Observing for Answering {
+    fn unheard(&self) -> bool {
+        // A thread of the part reads only the stream of a session with no keeper, which nobody can
+        // answer any more.
+        let here = std::thread::current().id();
+        let of_the_part = self
+            .shared
+            .readings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&here);
+        let running = self
+            .shared
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Where no thread hears it the part shuts, and its next start reads the stream again.
+        !of_the_part
+            && running
+                .as_ref()
+                .is_some_and(|running| running.unheard.send(()).is_ok())
+    }
+
     fn with(&self, observe: &mut dyn FnMut(&Cx<'_>)) {
         self.shared.given.observing.with(&mut |cx| {
             let known = Answered {
@@ -1336,6 +1372,14 @@ impl Part for Launched {
             answered: Mutex::default(),
         });
         let (awake, pauses) = mpsc::channel();
+        let (unheard, told) = mpsc::channel();
+        let listener = Listener {
+            shared: Arc::clone(&self.shared),
+            control: Arc::clone(&control),
+            clock: Arc::clone(with.clock),
+            diagnostics: with.diagnostics.clone(),
+            open: Arc::clone(&open),
+        };
         let attacher = Attacher {
             shared: Arc::clone(&self.shared),
             control,
@@ -1343,7 +1387,7 @@ impl Part for Launched {
             diagnostics: with.diagnostics.clone(),
             open: Arc::clone(&open),
         };
-        // The part runs before either thread starts, so that each finds what it holds.
+        // The part runs before any of its threads starts, so that each finds what it holds.
         let mut running = self
             .shared
             .running
@@ -1363,6 +1407,7 @@ impl Part for Launched {
         *running = Some(Running {
             held,
             acts,
+            unheard,
             open: Arc::clone(&open),
             worker: Some((thread, ended)),
             grace: with.grace,
@@ -1371,9 +1416,15 @@ impl Part for Launched {
             launching,
         });
         drop(running);
+        // The listener before the attacher, whose readings of the streams have requests for it.
         if let Err(error) = std::thread::Builder::new()
-            .name("hive-launched-attach".into())
-            .spawn(move || attacher.run(kept, &pauses))
+            .name("hive-launched-unheard".into())
+            .spawn(move || listener.run(&told))
+            .and_then(|_| {
+                std::thread::Builder::new()
+                    .name("hive-launched-attach".into())
+                    .spawn(move || attacher.run(kept, &pauses))
+            })
         {
             self.shut();
             return Err(error);
@@ -3109,6 +3160,65 @@ fn met_by(error: &ControlError) -> Option<&io::Error> {
         return None;
     };
     error.downcast_ref::<io::Error>()
+}
+
+/// The thread of the part that looks again at the requests of which nobody is told, since the daemon
+/// did not hold their calls when their lines were read ([`ClaudeControl::look_again`]).
+struct Listener {
+    shared: Arc<Shared>,
+    control: Arc<ClaudeControl>,
+    clock: Arc<dyn Clock>,
+    diagnostics: Diagnostics,
+    open: Arc<AtomicBool>,
+}
+
+impl Listener {
+    /// Sleeps until `told` says that a request waits, and then looks until none does, until the part
+    /// shuts.
+    fn run(&self, told: &Receiver<()>) {
+        while told.recv().is_ok() {
+            let (_awake, pauses) = mpsc::channel();
+            // How long each request waited, in milliseconds of the pauses.
+            let mut waited: BTreeMap<Unheard, u64> = BTreeMap::new();
+            let mut pause = LOOKS_FIRST;
+            loop {
+                if !paused(&*self.clock, pause, &pauses, &self.open) {
+                    return;
+                }
+                let unheard = self
+                    .control
+                    .look_again(&|session| named(&self.shared, &session.reported()).is_some());
+                let before = std::mem::take(&mut waited);
+                for request in unheard {
+                    let last = before.get(&request).copied().unwrap_or_default();
+                    let now = last.saturating_add(pause);
+                    if last < UNHEARD_MOST && now >= UNHEARD_MOST {
+                        self.say(&request);
+                    }
+                    waited.insert(request, now);
+                }
+                if waited.is_empty() {
+                    break;
+                }
+                // One that is new is looked at soon, whatever the others waited.
+                pause = if told.try_iter().count() > 0 {
+                    LOOKS_FIRST
+                } else {
+                    (pause * 2).min(AGAIN_FIRST)
+                };
+            }
+        }
+    }
+
+    /// Says that nobody was asked for `request`.
+    fn say(&self, request: &Unheard) {
+        if let Some((holding, ..)) = named(&self.shared, &request.session.reported()) {
+            self.diagnostics.say(format!(
+                "launched: the session {} waits for the permission of its call {}, and nobody was asked: the daemon does not hold that call; the request is looked at again until it does",
+                holding.kept.session, request.call
+            ));
+        }
+    }
 }
 
 /// The thread of the part that takes up again the sessions that it kept, at its start.

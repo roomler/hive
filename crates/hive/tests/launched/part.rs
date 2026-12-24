@@ -34,7 +34,8 @@ use hive::daemon::parts::{Known, Log, Part, With};
 use hive::daemon::served::{Decided, Flight, Handing, OverStore, PartJob, Write, Writing};
 use hive::daemon::sources::SystemClock;
 use hive_adapter::{
-    AdapterLevel, Capability, Cx, HarnessVersion, Known as KnownSessions, Launch, Observed, Tree,
+    AdapterLevel, Capability, Cx, HarnessVersion, Known as KnownSessions, Launch, Observed,
+    OpenCall, Standing as Stands, Tree,
 };
 use hive_api::contract::launch::LaunchBody;
 use hive_api::contract::proof::ProofKey;
@@ -54,7 +55,7 @@ use hive_core::event::permission::PermissionVerdict;
 use hive_core::event::{Data, EventId, KindName, Source};
 use hive_core::id::{
     AccountFingerprint, AgentId, ExternalId, NodeId, PersonId, ProjectId, RANDOM_BYTES, RunId,
-    SessionId, WorkspaceId,
+    SessionId, TurnId, WorkspaceId,
 };
 use hive_core::placement::{AccountRef, Placement, PlacementFields};
 use hive_core::spine::EndCause;
@@ -279,6 +280,23 @@ impl Taken {
         readers.into_values().max().unwrap_or_default()
     }
 
+    /// The calls of the requests for a permission that the intake took of `session`.
+    fn requested(&self, session: SessionId) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&session)
+            .into_iter()
+            .flatten()
+            .flat_map(|(_, observed)| observed.events.iter())
+            .filter_map(|event| match &event.data {
+                Data::PermissionRequested(requested) => requested.harness_id.as_ref(),
+                _ => None,
+            })
+            .map(|call| call.reported().into_owned())
+            .collect()
+    }
+
     /// How many observations the intake took of `session`.
     fn count(&self, session: SessionId) -> usize {
         self.0
@@ -324,6 +342,56 @@ impl Observing for Standing {
             &*self.1,
             &entropy,
             &Unknown(self.0.clone()),
+        ));
+    }
+}
+
+/// A daemon that knows nothing of any session but the call `call-1` of `Bash`, which it holds open in
+/// each once it is told so.
+#[derive(Clone, Default)]
+struct HeldLater(Arc<AtomicBool>, Arc<AtomicUsize>);
+
+impl HeldLater {
+    /// How often a line of a stream was read against what the daemon holds.
+    fn looks(&self) -> usize {
+        self.1.load(Ordering::SeqCst)
+    }
+}
+
+impl KnownSessions for HeldLater {
+    fn session(&self, _: &ExternalId) -> Option<Tree> {
+        None
+    }
+
+    fn ended(&self, _: SessionId) -> Option<EndCause> {
+        None
+    }
+
+    fn started(&self, _: SessionId) -> bool {
+        false
+    }
+
+    fn standing(&self, _: SessionId) -> Stands {
+        let id = |text| ExternalId::from_reported(text).expect("an id");
+        let call = OpenCall::new(
+            Some(id("call-1")),
+            id("Bash"),
+            AgentId::new(at(), [1; RANDOM_BYTES]),
+            TurnId::new(at(), [2; RANDOM_BYTES]),
+        );
+        let held = self.0.load(Ordering::SeqCst);
+        Stands::new(held.then_some(call).into_iter().collect(), vec![])
+    }
+}
+
+impl Observing for HeldLater {
+    fn with(&self, observe: &mut dyn FnMut(&Cx<'_>)) {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        observe(&Cx::new(
+            NodeId::new(at(), [7; RANDOM_BYTES]),
+            &SimulatedClock::new(at()),
+            &SeededEntropy::new(SEED.fetch_add(1, Ordering::SeqCst)),
+            self,
         ));
     }
 }
@@ -564,7 +632,7 @@ fn part_knowing(
 
 /// The part of [`part_able`], whose streams are observed in this context.
 fn part_observing(
-    observing: Standing,
+    observing: impl Observing + 'static,
     seams: LaunchSeams,
     intake: Arc<dyn Intake>,
     keeper: Keeper,
@@ -5015,7 +5083,17 @@ fn asking(
     all.extend(steps);
     let daemon = Daemon::new(home.folder()).with_kit(kit, all);
     let taken = Arc::new(Taken::default());
-    let mut launched = part(every_seam(home.folder()), kit, &taken);
+    let launched = part(every_seam(home.folder()), kit, &taken);
+    asking_of(home, daemon, launched, taken)
+}
+
+/// [`asking`], of `launched` in `daemon`, which has the script.
+fn asking_of(
+    home: &Home,
+    daemon: Daemon,
+    mut launched: Launched,
+    taken: Arc<Taken>,
+) -> (Daemon, Launched, SessionId, PathBuf, Arc<Taken>) {
     daemon.start(&mut launched);
     let session = daemon
         .ask(
@@ -5034,6 +5112,69 @@ fn asking(
         asked_for(&taken, session, &folder, "call-1")
     });
     (daemon, launched, session, folder, taken)
+}
+
+/// A launched session asks for the permission of a call before the daemon holds that call, as where the
+/// hook that tells of it still waits in the spool. The part looks at the request again until the
+/// daemon holds the call, and gives it to the intake then, once, though the session writes nothing
+/// more. Of one that waits long the daemon's log says, once, that nobody was asked.
+#[test]
+fn a_request_that_a_session_wrote_before_its_call_is_held_reaches_the_intake_later() {
+    let home = Home::new("launched-part-early").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let steps = vec![
+        Step::Start { resumed_from: None },
+        Step::Await(Awaited::FollowUp),
+        asks("call-1", "Bash"),
+        Step::Await(Awaited::Answer),
+        Step::End { exit: 0 },
+    ];
+    let mut daemon = Daemon::new(home.folder()).with_kit(&kit, steps);
+    let clock = Arc::new(SimulatedClock::new(at()));
+    daemon.clock = Arc::clone(&clock) as Arc<dyn Clock>;
+    let held = HeldLater::default();
+    let taken = Arc::new(Taken::default());
+    let launched = part_observing(
+        held.clone(),
+        every_seam(home.folder()),
+        Arc::clone(&taken) as Arc<dyn Intake>,
+        helper(&kit, AGAIN_MOST),
+        &[Capability::AnswerPermission],
+    );
+    let (daemon, launched, session, _, taken) = asking_of(&home, daemon, launched, taken);
+    let pass = |millis| {
+        clock.advance(hive_core::time::Duration::from_millis(millis).expect("a duration"));
+    };
+    let says = || daemon.diagnosed().matches("nobody was asked").count();
+    assert_eq!((taken.requested(session), says()), (vec![], 0));
+    daemon.within("the daemon's log says that nobody was asked", || {
+        pass(1_000);
+        says() == 1
+    });
+    assert!(daemon.diagnosed().contains("call-1"), "{}", daemon.said());
+    let looked = held.looks();
+    daemon.within("the part looks at the request again and again", || {
+        pass(1_000);
+        held.looks() >= looked + 3
+    });
+    assert_eq!(says(), 1, "it is said once: {}", daemon.diagnosed());
+    held.0.store(true, Ordering::SeqCst);
+    daemon.within(
+        "the request reaches the intake: look at Listener in crates/hive/src/daemon/launched/part.rs",
+        || {
+            pass(1_000);
+            !taken.requested(session).is_empty()
+        },
+    );
+    let yes = PermissionVerdict::Allow;
+    let answers = launched.answers();
+    assert_eq!(
+        became(answer(&daemon, &answers, session, "call-1", yes)),
+        Outcome::Reached
+    );
+    assert_eq!(taken.requested(session), ["call-1"], "once");
+    assert_eq!(says(), 1, "{}", daemon.diagnosed());
 }
 
 /// A launched session asks for two permissions and then a question. The person's yes and no, each
