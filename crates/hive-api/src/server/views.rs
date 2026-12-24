@@ -824,9 +824,9 @@ pub(crate) fn run_view(state: &Projected<'_>, reading: &Reading<'_>, run: &Run) 
             needs(shown, idle_for)
         })
         .count();
-    // A run that Hive opened around a session started by hand says when it went quiet and when it
-    // closes, by the one rule of the tree that the ingest closes it by, which also says which runs
-    // are not quiet, a stopped one among them.
+    // A run that Hive opened around a session started by hand, or that a launch opened by itself,
+    // says when it went quiet and when it closes, by the one rule of the tree that the ingest
+    // closes it by, which also says which runs are not quiet, a stopped one among them.
     let quiet = state.tree.quiet(run.id);
     let until = quiet.map_or_else(
         || run.end.as_ref().map_or(state.at, |end| end.at),

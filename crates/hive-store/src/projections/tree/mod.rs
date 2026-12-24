@@ -39,12 +39,13 @@
 //!   start walks only the agents of its run whose starts stand after it: it takes its address
 //!   from what the run kept, and gives those agents theirs again (the module `numbers`), a run
 //!   that holds no end reads nothing of its agents for its end, and the end of a run that Hive
-//!   made reads no session. So the starts of the workers of one session, which come in the order
-//!   of their times, cost each a time that does not grow with the workers before them, and so do
-//!   the starts that the spool kept while the daemon restarted, which come after the few that the
-//!   daemon took since. A start in a run that Hive opened and that holds an end, a stop or a
-//!   close that a resume took back, still walks every agent of the run for the end of the run
-//!   (`Tree::live_in` and `Tree::quiet`): there its cost grows with the run.
+//!   made reads no session, but for the close of one that a launch opened by itself. So the
+//!   starts of the workers of one session, which come in the order of their times, cost each a
+//!   time that does not grow with the workers before them, and so do the starts that the spool
+//!   kept while the daemon restarted, which come after the few that the daemon took since. A
+//!   start in a run that Hive opened, or that a launch opened by itself, and that holds an end,
+//!   a stop or a close that a resume took back, still walks every agent of the run for the end
+//!   of the run (`Tree::live_in` and `Tree::quiet`): there its cost grows with the run.
 //!   A start of a session makes the record of that session too, also where the session stands under
 //!   another agent than its start names and stays there.
 //! - **A report on a session and a decision of its placement** make the record of that session
@@ -112,7 +113,8 @@
 //!   opened around a session started by hand and no template started its agent. A session of an
 //!   agent that starts after the end of the agent, or of such a run, takes those back as well. So
 //!   an end stands only where nothing of a later time goes on beside it, whatever came first. The
-//!   end of a run that Hive made stands: a session of it that goes on by hand, or a session by hand
+//!   end of a run that Hive made stands, but for the close of one that a launch opened by itself,
+//!   which has a point of its own below: a session of it that goes on by hand, or a session by hand
 //!   that joins one of it through its lineage, runs again under a run that has ended, and its own
 //!   state says so. The tree reads every kind for this, and keeps of the others only the time of
 //!   the last event of each session that went on. The start of a session takes back no end of its
@@ -129,12 +131,19 @@
 //!   brings does whatever its time, the close is taken back with it, and the run closes again
 //!   [`CLOSE_AFTER_MS`] after the next last end that stands. So a run never reads closed while a
 //!   session of it has no end that stands. An end of any other outcome, and a close of a run that
-//!   Hive did not open, stands as the end of a run does above. A run that Hive opened and that
-//!   holds an end that stands of another outcome than the close, such as a stop, is not quiet: no
-//!   close of the hour comes to it, its end is its outcome, and a close of it gives way to that
+//!   the hour does not close, stands as the end of a run does above. A run that Hive opened and
+//!   that holds an end that stands of another outcome than the close, such as a stop, is not quiet:
+//!   no close of the hour comes to it, its end is its outcome, and a close of it gives way to that
 //!   end.
-//! - **The end of the root agent of a run that Hive opened around a session started by hand.** No
-//!   event ends that agent: it ends with its run. While the close of the run stands, the agent
+//! - **The close of a run that a launch opened by itself** is the same close: the run of the one
+//!   agent of a session that a person launched into no run. The tree knows it by its facts: a
+//!   person triggered the run, for one agent, with no parent, step or loop, no event of the plan
+//!   family names it, and the first session that Hive launched in it to continue no other is the
+//!   first of a root agent of it (`Tree::launch_root`). Only its close gives way to a session that
+//!   goes on: its other ends, such as a stop, stand as the end of any run that Hive made does. The
+//!   end of every other run that Hive made is for whoever orchestrates it to say.
+//! - **The end of the root agent of a run that closes so**, of either kind. No event ends that
+//!   agent: it ends with its run. While the close of the run stands, the agent
 //!   ends `closed`, at the last end that stands of its own sessions, joined ones among them, unless
 //!   an end of its own stands. The tree derives that end, so it does not depend on the order of
 //!   arrival, and it is taken back with the close ([`Tree::end`]).
@@ -216,14 +225,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hive_core::event::session::{Derivation, DerivedHow, ReportOn};
 use hive_core::event::{
-    Data, Event, Keying, Kind, ReadEvent, Source, agent, placement, run, session, workspace,
+    Data, Event, Keying, Kind, ReadEvent, Source, agent, placement, plan, run, session, workspace,
 };
 use hive_core::id::{AgentId, ExternalId, RunId, SessionId, WorkspaceId};
 use hive_core::name::{AgentName, HarnessName, RunName};
 use hive_core::placement::{AccountSource, Placement, PlacementFields, Reason};
 use hive_core::spine::{
     Agent, AgentEnd, AgentFields, AgentOutcome, EndCause, Generation, Hosting, Run, RunEnd,
-    RunFields, RunOutcome, Session, SessionEnd, SessionFields,
+    RunFields, RunOutcome, Session, SessionEnd, SessionFields, Shape, Trigger,
 };
 use hive_core::time::{Duration, Timestamp};
 use uuid::Uuid;
@@ -250,16 +259,23 @@ pub const KINDS: &[&str] = &[
     session::Resumed::NAME,
     placement::Decided::NAME,
     workspace::Recorded::NAME,
+    plan::Matched::NAME,
+    hive_core::plan::ProposedPlan::NAME,
+    plan::QuestionAsked::NAME,
+    plan::QuestionAnswered::NAME,
+    plan::Approved::NAME,
+    plan::Rejected::NAME,
 ];
 
 /// How long, in milliseconds, every session of a run that Hive opened around a session started by
-/// hand has been ended before the run closes: one hour after the last of their ends
-/// ([`Tree::to_close`]). A close follows that end by this time and stands only while that end
-/// stands, so the time is part of how the tree reads a close.
+/// hand, or that a launch opened by itself, has been ended before the run closes: one hour after
+/// the last of their ends ([`Tree::to_close`]). A close follows that end by this time and stands
+/// only while that end stands, so the time is part of how the tree reads a close.
 pub const CLOSE_AFTER_MS: u64 = 60 * 60 * 1000;
 
-/// A run that Hive opened around a session started by hand, gone quiet: every session of every
-/// agent of it that no template started has an end that stands ([`Tree::quiet`]).
+/// A run that Hive opened around a session started by hand, or that a launch opened by itself, gone
+/// quiet: every session of every agent of it that no template started has an end that stands
+/// ([`Tree::quiet`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Quiet {
     /// The last of those ends: the outcome of the run, which its duration reads to.
@@ -384,6 +400,13 @@ pub struct Tree {
     /// The session that the id of each run is derived from, for each session whose start the log
     /// holds: the run that the ingest opens around it.
     opened: Map<RunId, SessionId>,
+    /// The sessions that Hive launched in each run to continue no other, in the order in which it
+    /// launched them: the first of them opened the run, where a launch did ([`Tree::launch_root`]).
+    begun: Map<RunId, BTreeSet<(Said, SessionId)>>,
+    /// The launches of each session in `begun`: `begun` read the other way.
+    begun_by: Map<SessionId, BTreeSet<(RunId, Said)>>,
+    /// The runs that have a plan: an event of the plan family names each.
+    planned: Map<RunId, ()>,
     /// The sessions whose lineage names each id of their harness as resumed, before a fork.
     wants: Map<(HarnessName, ExternalId), BTreeSet<SessionId>>,
     /// The sessions whose start that stands or a placement set in them names each workspace, so
@@ -731,16 +754,17 @@ impl Tree {
     }
 
     /// The runs to close at a time, each with the time of its close, in the order of their ids:
-    /// each run that Hive opened around a session started by hand, that holds no standing end, and
-    /// whose close by the ends that stand ([`Tree::quiet`]) is at `at` or before it. The close is
-    /// [`CLOSE_AFTER_MS`] after the last end of the run's sessions: the last end over every session
-    /// of every agent of the run that no template started, joined ones among them, once each of
-    /// them holds one that stands. A close that a session of the run would take back at once,
-    /// since the session went on after the time of the close, is not given: so each close given
-    /// stands once written, and the ingest writes it once.
+    /// each run that Hive opened around a session started by hand, and each that a launch opened by
+    /// itself ([`Tree::launch_root`]), that holds no standing end, and whose close by the ends that
+    /// stand ([`Tree::quiet`]) is at `at` or before it. The close is [`CLOSE_AFTER_MS`] after the
+    /// last end of the run's sessions: the last end over every session of every agent of the run
+    /// that no template started, joined ones among them, once each of them holds one that stands. A
+    /// close that a session of the run would take back at once, since the session went on after the
+    /// time of the close, is not given: so each close given stands once written, and the ingest
+    /// writes it once.
     pub fn to_close(&self, at: Timestamp) -> Vec<(RunId, Timestamp)> {
-        self.opened
-            .keys()
+        let runs: BTreeSet<&RunId> = self.opened.keys().chain(self.begun.keys()).collect();
+        runs.into_iter()
             .filter(|run| {
                 self.shown
                     .get(run)
@@ -755,20 +779,21 @@ impl Tree {
             .collect()
     }
 
-    /// Whether a run that Hive opened around a session started by hand has gone quiet, by the ends
-    /// that stand now: where every session of every agent of the run that no template started,
-    /// joined ones among them, holds an end that stands, the last of those ends and the time
-    /// [`CLOSE_AFTER_MS`] after it, at which the run closes. The run is one whose root agent is the
-    /// agent that the session of the run's id (`RunId::derived`) stands under, where that agent is
-    /// a root of the run and the session is its first. `None` for every other run, a run that Hive
-    /// launched among them, while a session of the run has no end that stands, and while the run
-    /// holds an end that stands of another outcome than the close, such as a stop: no close of the
-    /// hour comes to such a run, and that end is its outcome. Both times hold after the close,
-    /// which is written at `closes_at` ([`Tree::to_close`]); a session that goes on takes back its
-    /// end, and both times with it. This is the one rule of the close: the close that the ingest
-    /// writes and the times that a view shows come from it alike.
+    /// Whether a run that Hive opened around a session started by hand, or that a launch opened by
+    /// itself ([`Tree::launch_root`]), has gone quiet, by the ends that stand now: where every
+    /// session of every agent of the run that no template started, joined ones among them, holds an
+    /// end that stands, the last of those ends and the time [`CLOSE_AFTER_MS`] after it, at which
+    /// the run closes. The run is one whose root agent is the agent that the session of the run's
+    /// id (`RunId::derived`) stands under, or that the first session that Hive launched in it does,
+    /// where that agent is a root of the run and the session is its first. `None` for every other
+    /// run, a run with a plan among them, while a session of the run has no end that stands, and
+    /// while the run holds an end that stands of another outcome than the close, such as a stop: no
+    /// close of the hour comes to such a run, and that end is its outcome. Both times hold after
+    /// the close, which is written at `closes_at` ([`Tree::to_close`]); a session that goes on
+    /// takes back its end, and both times with it. This is the one rule of the close: the close
+    /// that the ingest writes and the times that a view shows come from it alike.
     pub fn quiet(&self, run: RunId) -> Option<Quiet> {
-        self.opened_root(run)?;
+        self.closing_root(run)?;
         if self.ended_otherwise(run) {
             return None;
         }
@@ -921,6 +946,8 @@ impl Tree {
         let (Some(id), Some(started_by)) = (event.run, event.actor.clone()) else {
             return;
         };
+        // The agent that ended with the run, where this start makes the run one that closes no more.
+        dirty.agents.extend(self.closing_root(id));
         let run = Run::new(RunFields {
             id,
             project: data.project,
@@ -1307,8 +1334,29 @@ impl Tree {
         let Some(session) = event.session else {
             return;
         };
+        if let Some(run) = event.run.filter(|_| data.continues.is_none()) {
+            // The agent that ended with the run, where this launch is the first of the run now.
+            dirty.agents.extend(self.closing_root(run));
+            self.begun.entry(run).or_default().insert((said, session));
+            let launches = self.begun_by.entry(session).or_default();
+            launches.insert((run, said));
+            dirty.runs.insert(run);
+        }
         if keep(&mut self.launched, session, said, data.clone()) {
             self.touch(session, dirty);
+        }
+    }
+
+    /// Notes that a run has a plan, as an event of the plan family says that names it. The agent that
+    /// ended with the run is made again: such a run closes no more, and the agent ends with it no more.
+    fn has_plan(&mut self, run: Option<RunId>, dirty: &mut Dirty) {
+        let Some(run) = run else {
+            return;
+        };
+        let root = self.closing_root(run);
+        if self.planned.insert(run, ()).is_none() {
+            dirty.agents.extend(root);
+            dirty.runs.insert(run);
         }
     }
 
@@ -1562,7 +1610,7 @@ impl Tree {
         let Some(end) = &run.end else {
             return false;
         };
-        !self.opened.contains_key(&run.id)
+        !self.taken_back(run.id, end.outcome)
             && self
                 .run_ends
                 .get(&run.id)
@@ -1616,7 +1664,7 @@ impl Tree {
     /// Makes the end of the root agent of a run that Hive opened again, once the run is made: the
     /// agent ends with the close of its run ([`Tree::agent_end`]).
     fn end_root(&mut self, run: RunId) {
-        let Some(root) = self.opened_root(run) else {
+        let Some(root) = self.closing_root(run) else {
             return;
         };
         let end = self.agent_end(root);
@@ -2057,7 +2105,7 @@ impl Tree {
     fn closed_with_run(&self, agent: AgentId) -> Option<AgentEnd> {
         let (_, fields) = self.agent_starts.get(&agent)?;
         let run = self.run_as(fields.run);
-        if self.opened_root(run) != Some(agent) {
+        if self.closing_root(run) != Some(agent) {
             return None;
         }
         let closed = self.run_end(run)?;
@@ -2351,8 +2399,9 @@ impl Tree {
     /// runs absorbed into it that stand. An end of a run that Hive opened around a session started
     /// by hand stands where no session of an agent of the run that no template started went on or
     /// started after it, and an end of a run that Hive made stands whatever goes on after it. A
-    /// close of a run that Hive opened around a session started by hand stands only where it also
-    /// follows the last end of the run's sessions that stands now: at the time of
+    /// close of a run that Hive opened around a session started by hand, or that a launch opened by
+    /// itself, stands only where no such session went on after it ([`Tree::taken_back`]) and it
+    /// also follows the last end of the run's sessions that stands now: at the time of
     /// [`Tree::closes_at`]. So such a close gives way where a later event takes back the end that
     /// it followed, whatever the time of that event, where another end stands in place of that
     /// end, and where an end of another outcome stands, such as a stop ([`Tree::quiet`]).
@@ -2374,9 +2423,10 @@ impl Tree {
     }
 
     /// The ends of a run and of the runs absorbed into it that stand, as [`Tree::run_end`] reads
-    /// them, a close of a run that Hive opened standing only at `closes`. The last sign of life
-    /// of the run ([`Tree::live_in`]) is read where an end of a run that Hive opened asks for it,
-    /// and once: the end of a run that Hive made reads no session.
+    /// them, a close of a run that Hive opened, or that a launch opened by itself, standing only at
+    /// `closes`. The last sign of life of the run ([`Tree::live_in`]) is read where an end of a run
+    /// that Hive opened, or such a close, asks for it, and once: every other end of a run that Hive
+    /// made reads no session.
     fn ends_that_stand(
         &self,
         run: RunId,
@@ -2388,15 +2438,25 @@ impl Tree {
             .filter_map(|named| self.run_ends.get(&named).map(|ends| (named, ends)))
             .flat_map(|(named, ends)| ends.iter().map(move |(said, end)| (named, said, end)))
             .filter(move |(named, (at, _), end)| {
-                let opened = self.opened.contains_key(named);
-                let follows = end.outcome != RunOutcome::Closed || !opened || closes == Some(*at);
+                let taken_back = self.taken_back(*named, end.outcome);
+                let follows =
+                    end.outcome != RunOutcome::Closed || !taken_back || closes == Some(*at);
                 follows
-                    && (!opened
+                    && (!taken_back
                         || live
                             .get_or_init(|| self.live_in(run))
                             .is_none_or(|live| live <= *at))
             })
             .map(|(_, said, end)| (said, end))
+    }
+
+    /// Whether an end of a run is taken back by a session of it that goes on after it: every end of
+    /// a run that Hive opened around a session started by hand, and the close alone of a run that a
+    /// launch opened by itself, whose other ends somebody said of it. A plan that comes to such a run
+    /// later changes nothing of that: a close that was taken back stands no more.
+    fn taken_back(&self, run: RunId, outcome: RunOutcome) -> bool {
+        self.opened.contains_key(&run)
+            || (outcome == RunOutcome::Closed && self.launched_alone(run).is_some())
     }
 
     /// Whether a run holds an end that stands of another outcome than the close, such as a stop.
@@ -2417,14 +2477,53 @@ impl Tree {
     /// the session of the run's id (`RunId::derived`) stands under, where that agent is a root of
     /// the run, absorbed into no other, and the session is its first. `None` for every other run.
     fn opened_root(&self, run: RunId) -> Option<AgentId> {
-        let first = self.opened.get(&run)?;
-        let (_, root) = self.stands.get(first)?;
+        self.root_of(run, *self.opened.get(&run)?)
+    }
+
+    /// The agent that a session stands under, where it is a root of the run that no template
+    /// started, absorbed into no other, and the session is its first.
+    fn root_of(&self, run: RunId, first: SessionId) -> Option<AgentId> {
+        let (_, root) = self.stands.get(&first)?;
         let (_, fields) = self.agent_starts.get(root)?;
         let is_root = !self.absorbed.contains_key(root)
             && fields.parent.is_none()
+            && fields.template.is_none()
             && self.run_as(fields.run) == run;
         let sessions = self.of_agent.get(root)?;
-        (is_root && sessions.first().map(|(_, session)| session) == Some(first)).then_some(*root)
+        (is_root && sessions.first().map(|(_, session)| *session) == Some(first)).then_some(*root)
+    }
+
+    /// The root agent of a run that a launch opened by itself and that has no plan, so that nobody
+    /// says what became of a goal of it ([`Tree::launched_alone`]).
+    fn launch_root(&self, run: RunId) -> Option<AgentId> {
+        self.launched_alone(run)
+            .filter(|_| !self.planned.contains_key(&run))
+    }
+
+    /// The root agent of a run that a person's launch opened for one agent, whether or not the run
+    /// got a plan since: the agent of the first session that Hive launched in the run to continue no
+    /// other, where that agent is a root of the run, absorbed into no other, and the session is its
+    /// first. `None` for every other run: one that Hive opened around a session started by hand, one
+    /// of another shape, and one that a schedule, a loop, a step or another run opened.
+    fn launched_alone(&self, run: RunId) -> Option<AgentId> {
+        let (_, first) = self.begun.get(&run)?.first()?;
+        let (_, start) = self.runs.get(&run)?;
+        let alone = start.trigger == Trigger::Person
+            && start.shape == Some(Shape::OneAgent {})
+            && start.parent.is_none()
+            && start.step.is_none()
+            && start.r#loop.is_none();
+        if !alone || self.opened.contains_key(&run) {
+            return None;
+        }
+        self.root_of(run, *first)
+    }
+
+    /// The root agent of a run that closes an hour after the last end of its sessions
+    /// ([`Tree::quiet`]): one that Hive opened around a session started by hand, or one that a
+    /// launch opened by itself.
+    fn closing_root(&self, run: RunId) -> Option<AgentId> {
+        self.opened_root(run).or_else(|| self.launch_root(run))
     }
 
     /// The last time that a session of an agent of a run, of an agent that no template started,
@@ -2652,7 +2751,7 @@ impl Projection for Tree {
     }
 
     fn version(&self) -> u32 {
-        6
+        7
     }
 
     fn reads(&self) -> Reads {
@@ -2701,6 +2800,12 @@ impl Projection for Tree {
             Data::SessionResumed(data) => self.session_resumed(said, event, data, &mut dirty),
             Data::PlacementDecided(data) => self.placement_decided(said, event, data, &mut dirty),
             Data::WorkspaceRecorded(data) => self.workspace_recorded(said, event, data, &mut dirty),
+            Data::PlanMatched(_)
+            | Data::PlanChecked(_)
+            | Data::PlanQuestionAsked(_)
+            | Data::PlanQuestionAnswered(_)
+            | Data::PlanApproved(_)
+            | Data::PlanRejected(_) => self.has_plan(event.run, &mut dirty),
             _ => {}
         }
         self.settle(dirty);
@@ -2720,7 +2825,7 @@ mod tests {
     use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
     use hive_core::event::placement::{Chosen, Level};
     use hive_core::event::{
-        EventFields, EventId, EventKey, KindName, ReportKey, Source, tool, turn,
+        EventFields, EventId, EventKey, KindName, ReportKey, Source, plan, tool, turn,
     };
     use hive_core::id::{
         AccountId, NodeId, PersonId, ProjectId, RANDOM_BYTES, TurnId, WorkspaceId,
@@ -2728,9 +2833,7 @@ mod tests {
     use hive_core::needs::{NeedsYouId, NeedsYouKind, RaisedItem, RaisedItemFields};
     use hive_core::place::{Folder, System};
     use hive_core::placement::{AccountRef, DialSetting, Tier, TierSource};
-    use hive_core::spine::{
-        AgentOutcome, EndCause, RotationCause, RunOutcome, Shape, Trigger, TurnEndCause,
-    };
+    use hive_core::spine::{AgentOutcome, EndCause, RotationCause, RunOutcome, TurnEndCause};
     use hive_core::time::Duration;
 
     use super::*;
@@ -3139,6 +3242,42 @@ mod tests {
             };
             let tree = (run, Some(agent), Some(session));
             self.push(second, tree, Some(person), data.into());
+        }
+
+        /// What Hive said of a session that it launched, at the person's word, to continue no
+        /// other.
+        fn begins(&mut self, second: u64, (run, agent, session): Ids) {
+            let data = session::Launched {
+                rotation: None,
+                carry: None,
+                continues: None,
+            };
+            let person = Actor::Person {
+                person: self.person,
+            };
+            let tree = (run, Some(agent), Some(session));
+            self.push(second, tree, Some(person), data.into());
+        }
+
+        /// A run that a launch opened by itself, as the daemon writes it: the start of the run, of
+        /// its one agent and the launch, and then the start of the session.
+        fn by_launch(&mut self, second: u64, number: u8) -> Ids {
+            let ids = (run_id(number), agent_id(number), session_id(number));
+            let place = (ids.0, ids.1);
+            self.run(second, ids.0, &format!("launch-{number}"));
+            self.agent(second, place, None, "coordinator", Hosting::OwnSession);
+            self.begins(second, ids);
+            self.session(second, place, ids.2);
+            ids
+        }
+
+        /// The person's word on the plan of a run.
+        fn planned(&mut self, second: u64, run: RunId) {
+            let person = Actor::Person {
+                person: self.person,
+            };
+            let data = plan::Approved { edited: false };
+            self.push(second, (run, None, None), Some(person), data.into());
         }
 
         /// An agent that Hive started for a template, at the root of its run.
@@ -4564,17 +4703,18 @@ mod tests {
             )
         };
         let stop = proptest::option::of(1..8_000_u64);
-        let drawn =
-            (session(), vec(session(), 0..3), stop).prop_flat_map(|(root, workers, stop)| {
+        let drawn = (session(), vec(session(), 0..3), stop, any::<bool>()).prop_flat_map(
+            |(root, workers, stop, launched)| {
                 let mut log = Log::new();
-                let texts = texts_of(&mut log, &root, &workers, stop).len();
+                let texts = texts_of(&mut log, &root, &workers, stop, launched).1.len();
                 let order: Vec<usize> = (0..texts).collect();
                 (
-                    Just((root, workers, stop)),
+                    Just((root, workers, stop, launched)),
                     Just(order).prop_shuffle(),
                     vec(proptest::option::of(0..12_000_u64), texts),
                 )
-            });
+            },
+        );
 
         /// The texts of the log, and the run and the sessions of it.
         fn texts_of(
@@ -4582,8 +4722,13 @@ mod tests {
             root: &Drawn,
             workers: &[Drawn],
             stop: Option<u64>,
-        ) -> Vec<String> {
-            let ids = log.by_hand(0, "drawn");
+            launched: bool,
+        ) -> (RunId, Vec<String>) {
+            let ids = if launched {
+                log.by_launch(0, 9)
+            } else {
+                log.by_hand(0, "drawn")
+            };
             let mut all = vec![(ids, root)];
             for (number, worker) in (1..).zip(workers) {
                 let worker_ids: Ids = (ids.0, agent_id(number), session_id(number));
@@ -4608,18 +4753,13 @@ mod tests {
             if let Some(stop) = stop {
                 log.stopped(stop, ids.0);
             }
-            log.texts.clone()
+            (ids.0, log.texts.clone())
         }
 
         TestRunner::new(hive_core::strategy::config())
-            .run(&drawn, |((root, workers, stop), order, asks)| {
+            .run(&drawn, |((root, workers, stop, launched), order, asks)| {
                 let mut log = Log::new();
-                let texts = texts_of(&mut log, &root, &workers, stop);
-                let run = RunId::derived(SessionId::derived(
-                    &log.harness,
-                    None,
-                    &ExternalId::from_reported("drawn").expect("an id"),
-                ));
+                let (run, texts) = texts_of(&mut log, &root, &workers, stop, launched);
                 let mut follower = Follower::new();
                 for (at, ask) in order.iter().zip(&asks) {
                     follower.take(core::slice::from_ref(&texts[*at]));
@@ -4681,7 +4821,8 @@ mod tests {
     /// A run that Hive opened is quiet from the last end that stands over every session of it,
     /// until a session of it goes on: `since` is that end, and `closes_at` is [`CLOSE_AFTER_MS`]
     /// after it, before the close and after it. A run with a session that has no end is not quiet,
-    /// nor is a run that Hive launched, and the close that `Tree::to_close` gives is at `closes_at`.
+    /// nor is a run in which Hive launched nothing, and the close that `Tree::to_close` gives is at
+    /// `closes_at`.
     #[test]
     fn an_opened_run_is_quiet_from_the_last_end_of_its_sessions() {
         let hour = 3600;
@@ -4723,7 +4864,7 @@ mod tests {
         assert_eq!(
             follower.tree.quiet(launched),
             None,
-            "a run that Hive launched is never quiet: {CLOSES}"
+            "a run that Hive made and in which it launched no session is never quiet: {CLOSES}"
         );
         assert_eq!(
             follower.tree.to_close(time(100_000)),
@@ -4773,6 +4914,302 @@ mod tests {
             follower.tree.to_close(time(100_000)),
             [(quiet.0, time(5100 + hour))]
         );
+    }
+
+    /// A run that a launch opened by itself closes as one that Hive opened around a session started
+    /// by hand: an hour after the last end over every session of it, a worker's among them, with
+    /// its root agent, and a session that goes on takes both back. The order of arrival changes
+    /// none of it.
+    #[test]
+    fn a_run_that_a_launch_opened_closes_an_hour_after_the_last_end_of_its_sessions() {
+        let hour = 3600;
+        let mut log = Log::new();
+        let ids = log.by_launch(0, 1);
+        let worker: Ids = (ids.0, agent_id(2), session_id(2));
+        let place = (worker.0, worker.1);
+        log.agent(1, place, Some(ids.1), "developer", Hosting::OwnSession);
+        log.begins(1, worker);
+        log.session(1, place, worker.2);
+        log.end(100, ids, EndCause::Closed {}, Source::Hook);
+        let mut follower = Follower::new();
+        follower.take(&log.texts);
+        assert_eq!(
+            follower.tree.to_close(time(100_000)),
+            [],
+            "the worker has no end: {CLOSES}"
+        );
+
+        let taken = log.texts.len();
+        log.end(250, worker, EndCause::Closed {}, Source::Hook);
+        follower.take(&log.texts[taken..]);
+        assert_eq!(follower.tree.to_close(time(250 + hour - 1)), []);
+        assert_eq!(
+            follower.tree.to_close(time(100_000)),
+            [(ids.0, time(250 + hour))],
+            "a run that a launch opened closes: Tree::launch_root in {ORDER}"
+        );
+        assert_eq!(
+            follower.tree.end(ids.1),
+            None,
+            "its agent ends with the run and not before it"
+        );
+
+        let taken = log.texts.len();
+        log.run_ended(250 + hour, ids.0, RunOutcome::Closed);
+        follower.take(&log.texts[taken..]);
+        let end_of_run = |tree: &Tree| tree.run(ids.0).and_then(|run| run.end.clone());
+        assert_eq!(
+            end_of_run(&follower.tree),
+            Some(RunEnd {
+                at: time(250 + hour),
+                outcome: RunOutcome::Closed,
+            })
+        );
+        assert_eq!(
+            follower.tree.end(ids.1),
+            Some(AgentEnd {
+                at: time(100),
+                outcome: AgentOutcome::Closed,
+            }),
+            "the root agent ends with the run, at the end of its own session"
+        );
+        assert_eq!(follower.tree.to_close(time(100_000)), [], "it closes once");
+
+        let taken = log.texts.len();
+        log.turn(9000, ids);
+        follower.take(&log.texts[taken..]);
+        assert_eq!(
+            (end_of_run(&follower.tree), follower.tree.end(ids.1)),
+            (None, None),
+            "a session that goes on takes back the close and the end of the agent: Tree::taken_back in {ORDER}"
+        );
+        // The session is presumed lost, the run closes by that, and the import then brings the end.
+        let taken = log.texts.len();
+        log.end(9000, ids, EndCause::Lost {}, Source::Hive);
+        log.run_ended(9000 + hour, ids.0, RunOutcome::Closed);
+        follower.take(&log.texts[taken..]);
+        assert!(end_of_run(&follower.tree).is_some());
+        let taken = log.texts.len();
+        log.end(9100, ids, EndCause::Closed {}, Source::TranscriptImport);
+        follower.take(&log.texts[taken..]);
+        assert_eq!(
+            (
+                end_of_run(&follower.tree),
+                follower.tree.to_close(time(100_000))
+            ),
+            (None, vec![(ids.0, time(9100 + hour))]),
+            "an end that comes late moves the close: {CLOSES}"
+        );
+        log.run_ended(9100 + hour, ids.0, RunOutcome::Closed);
+        check_order_of_arrival(store, Tree::default, Tree::clone, &log.texts);
+    }
+
+    /// A close that a session took back stands no more, also where the run gets a plan after that:
+    /// the run works, and ends with its goal or by a stop.
+    #[test]
+    fn a_plan_brings_back_no_close_that_a_session_took_back() {
+        let mut log = Log::new();
+        let ids = log.by_launch(0, 1);
+        log.end(100, ids, EndCause::Closed {}, Source::Hook);
+        log.run_ended(100 + 3600, ids.0, RunOutcome::Closed);
+        log.turn(9000, ids);
+        log.planned(9100, ids.0);
+        log.turn(9200, ids);
+        let mut follower = Follower::new();
+        for text in &log.texts {
+            follower.take(core::slice::from_ref(text));
+        }
+        let end = follower.tree.run(ids.0).and_then(|run| run.end.clone());
+        assert_eq!(end, None, "Tree::taken_back in {ORDER}");
+        check_order_of_arrival(store, Tree::default, Tree::clone, &log.texts);
+    }
+
+    /// What makes a run one that closes by the hour no more takes the end of its root agent with it,
+    /// whether it comes after the close or before the rest: a plan, an earlier launch in the run,
+    /// and an earlier start of it with another shape.
+    #[test]
+    fn the_root_agent_ends_with_no_run_that_closes_by_the_hour_no_more() {
+        for what in ["a plan", "an earlier launch", "an earlier start"] {
+            let mut log = Log::new();
+            let ids = log.by_launch(1000, 1);
+            log.end(1100, ids, EndCause::Closed {}, Source::Hook);
+            log.run_ended(1100 + 3600, ids.0, RunOutcome::Closed);
+            let held = log.texts.len();
+            match what {
+                "a plan" => log.planned(9000, ids.0),
+                "an earlier launch" => log.begins(500, (ids.0, agent_id(9), session_id(9))),
+                _ => {
+                    let data = run::Started {
+                        project: log.project,
+                        name: "other".parse().expect("a name"),
+                        trigger: Trigger::Person,
+                        parent: None,
+                        step: None,
+                        r#loop: None,
+                        shape: None,
+                        ticket: None,
+                        owner: log.person,
+                    };
+                    let person = Actor::Person { person: log.person };
+                    log.push(500, (ids.0, None, None), Some(person), data.into());
+                }
+            }
+            let (closed, later) = log.texts.split_at(held);
+            let mut after = Follower::new();
+            after.take(closed);
+            assert!(after.tree.end(ids.1).is_some(), "the agent ends: {ORDER}");
+            after.take(later);
+            assert_eq!(after.tree.end(ids.1), None, "after {what}: {ORDER}");
+            let mut ahead = Follower::new();
+            ahead.take(later);
+            ahead.take(closed);
+            assert!(after.tree == ahead.tree, "{what} first or last: {ORDER}");
+        }
+    }
+
+    /// A second launch of a session, which continues no other as the first one did, makes its run
+    /// one that a launch opened by itself, though it changes nothing of the session: the close of
+    /// the run stands by the hour from then on, with the end of the root agent, and one that a
+    /// session took back stands no more.
+    #[test]
+    fn a_second_launch_of_a_session_makes_its_run_and_its_root_agent_again() {
+        for goes_on in [false, true] {
+            let mut log = Log::new();
+            let ids = (run_id(1), agent_id(1), session_id(1));
+            log.run(0, ids.0, "launch-1");
+            log.agent(0, (ids.0, ids.1), None, "coordinator", Hosting::OwnSession);
+            log.launched(0, ids, session_id(9));
+            log.session(0, (ids.0, ids.1), ids.2);
+            log.end(100, ids, EndCause::Closed {}, Source::Hook);
+            log.run_ended(100 + 3600, ids.0, RunOutcome::Closed);
+            if goes_on {
+                log.turn(9000, ids);
+            }
+            let held = log.texts.len();
+            log.begins(9100, ids);
+            let (first, second) = log.texts.split_at(held);
+            let mut after = Follower::new();
+            after.take(first);
+            let ended = |follower: &Follower| {
+                let run = follower.tree.run(ids.0).expect("the run");
+                (run.end.is_some(), follower.tree.end(ids.1).is_some())
+            };
+            assert!(ended(&after).0, "the close of another run stands: {ORDER}");
+            after.take(second);
+            assert_eq!(
+                ended(&after),
+                (!goes_on, !goes_on),
+                "goes on: {goes_on}: Tree::session_launched in {ORDER}"
+            );
+            let mut ahead = Follower::new();
+            ahead.take(second);
+            ahead.take(first);
+            assert!(after.tree == ahead.tree, "goes on: {goes_on}: {ORDER}");
+        }
+    }
+
+    /// The hour closes a run that a launch opened by itself and no other that Hive made: not one
+    /// with a plan, whenever the plan came, one of another shape or trigger, one whose only launch
+    /// continues a session, one whose first launched session is of a worker or of an agent that a
+    /// template started, nor one that holds another end, which stands although a session of it goes
+    /// on.
+    #[test]
+    fn no_other_run_that_hive_made_closes_by_the_hour() {
+        let mut log = Log::new();
+        let alone = log.by_launch(0, 1);
+        let ahead = log.by_launch(0, 2);
+        log.planned(0, ahead.0);
+        let later = log.by_launch(0, 3);
+        let stopped = log.by_launch(0, 4);
+        let started = |shape, trigger, name: &str, log: &Log| run::Started {
+            project: log.project,
+            name: name.parse().expect("a name"),
+            trigger,
+            parent: None,
+            step: None,
+            r#loop: None,
+            shape,
+            ticket: None,
+            owner: log.person,
+        };
+        let person = Actor::Person { person: log.person };
+        let schedule = Actor::Schedule {
+            schedule: "nightly-import".parse().expect("a name of a schedule"),
+            project: None,
+        };
+        for (number, shape, trigger, actor) in [
+            (5, None, Trigger::Person, person),
+            (6, Some(Shape::OneAgent {}), Trigger::Schedule, schedule),
+        ] {
+            let ids: Ids = (run_id(number), agent_id(number), session_id(number));
+            let data = started(shape, trigger, &format!("other-{number}"), &log);
+            log.push(0, (ids.0, None, None), Some(actor), data.into());
+            log.agent(0, (ids.0, ids.1), None, "coordinator", Hosting::OwnSession);
+            log.begins(0, ids);
+            log.session(0, (ids.0, ids.1), ids.2);
+            log.end(100, ids, EndCause::Closed {}, Source::Hook);
+        }
+        // The one launch of this run continues a session, so it opened no run.
+        let ids: Ids = (run_id(10), agent_id(10), session_id(10));
+        log.run(0, ids.0, "carried-on");
+        log.agent(0, (ids.0, ids.1), None, "coordinator", Hosting::OwnSession);
+        log.launched(0, ids, session_id(99));
+        log.session(0, (ids.0, ids.1), ids.2);
+        log.end(100, ids, EndCause::Closed {}, Source::Hook);
+        // The first launch of this run is of an agent that a template started, and an agent that none
+        // started joined later.
+        let ids: Ids = (run_id(11), agent_id(11), session_id(11));
+        let joined: Ids = (ids.0, agent_id(12), session_id(12));
+        log.run(0, ids.0, "of-a-template");
+        log.templated(0, (ids.0, ids.1), "reviewer");
+        log.agent(10, (ids.0, joined.1), None, "helper", Hosting::OwnSession);
+        for (second, ids) in [(0, ids), (10, joined)] {
+            log.begins(second, ids);
+            log.session(second, (ids.0, ids.1), ids.2);
+            log.end(100, ids, EndCause::Closed {}, Source::Hook);
+        }
+        // The root of this run stands in no session that Hive launched, and its worker does.
+        let (run, root, worker) = (run_id(7), agent_id(7), agent_id(8));
+        log.run(0, run, "hosted");
+        log.agent(0, (run, root), None, "coordinator", Hosting::OwnSession);
+        log.agent(0, (run, worker), Some(root), "worker", Hosting::OwnSession);
+        let of_worker: Ids = (run, worker, session_id(8));
+        log.begins(0, of_worker);
+        log.session(0, (run, worker), of_worker.2);
+        log.end(100, of_worker, EndCause::Closed {}, Source::Hook);
+
+        for ids in [alone, ahead, later, stopped] {
+            log.end(100, ids, EndCause::Closed {}, Source::Hook);
+        }
+        log.stopped(200, stopped.0);
+        let mut follower = Follower::new();
+        follower.take(&log.texts);
+        let close = time(100 + 3600);
+        assert_eq!(
+            follower.tree.to_close(time(100_000)),
+            [(alone.0, close), (later.0, close)],
+            "Tree::launch_root in {ORDER}"
+        );
+
+        let taken = log.texts.len();
+        log.planned(300, later.0);
+        log.turn(400, stopped);
+        follower.take(&log.texts[taken..]);
+        assert_eq!(
+            follower.tree.to_close(time(100_000)),
+            [(alone.0, close)],
+            "a run that gets a plan ends with its goal: Tree::has_plan in {ORDER}"
+        );
+        assert_eq!(
+            follower
+                .tree
+                .run(stopped.0)
+                .and_then(|run| run.end.clone())
+                .map(|end| end.outcome),
+            Some(RunOutcome::Stopped),
+            "a stop of a run that Hive made stands whatever goes on: Tree::taken_back in {ORDER}"
+        );
+        check_order_of_arrival(store, Tree::default, Tree::clone, &log.texts);
     }
 
     /// A run that Hive opened and that a person stopped is not quiet while the stop stands: no

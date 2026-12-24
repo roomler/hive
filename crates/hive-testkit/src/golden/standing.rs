@@ -44,7 +44,7 @@
 //! | a failure of a tool | a call that ended `failed` |
 //! | an agent's time | from its start, as the contract counts it: the start of its first session, or for an agent hosted in its parent's session that has no session of its own the time of the first `agent.started` of it in the log; none for an agent of its own session before its first session; to its end, as the contract counts it, or to the time of the answer; waiting is what is left of the total, and none where the parts pass it |
 //! | an agent's end | its last `agent.finished`, or for an agent hosted in its parent's session the end of the session that hosts it where that comes first, as the contract counts it: the parent's session that the agent started in is the last of the parent's sessions to start no later than the first `agent.started` of the agent in the log |
-//! | a quiet run | a run whose id is derived from a session (`RunId::derived`) that is the first session of a root agent of the run, where every session of every agent of the run that no template started has an end, as a session's end above, which a resume takes back: the last of those ends, and the close the hour of the tree after it (`CLOSE_AFTER_MS` of `hive-store`), the one thing that the reading takes from the daemon's code. The duration of such a run reads to that end, whether a close came or not. A run that holds an end that stands of another outcome than the close, such as a stop, is not quiet: that end is its outcome, and its duration reads to it. A resume takes such an end back, as it does the close |
+//! | a quiet run | a run whose id is derived from a session (`RunId::derived`) that is the first session of a root agent of the run, where every session of every agent of the run that no template started has an end, as a session's end above, which a resume takes back: the last of those ends, and the close the hour of the tree after it (`CLOSE_AFTER_MS` of `hive-store`), the one thing that the reading takes from the daemon's code. The duration of such a run reads to that end, whether a close came or not. A run that holds an end that stands of another outcome than the close, such as a stop, is not quiet: that end is its outcome, and its duration reads to it. A resume takes such an end back, as it does the close. Quiet in the same way is a run that a launch opened by itself: one that a person triggered for one agent, with no parent, step or loop, that no event of the plan family names, and where the first session that Hive launched to continue no other is the first session of a root agent of the run that no template started. A resume takes back the close of such a run and no other end of it, and a plan that comes to it takes the close back too |
 //! | tasks | all the tasks but the dropped ones, done of them those whose status is `done`; an agent's are those that it owns |
 //! | a cost line | the requests of one session, one agent, one day, one model and one placement, in the order of their first request: the contract's "for each day, model and tier", with every key that a table groups by a fact of the line. A request's placement is the one that its session ran with when the request was taken, so that a later decision or resume leaves it where it ran; its account, as the accounts list it, is the account that an account's spending today counts it under |
 //! | the uses of an agent | its tools by class, a tool of no known class last, and then by name. An agent that called no tool has no entry |
@@ -77,8 +77,8 @@ use hive_core::needs::{NeedsYouId, NeedsYouKind};
 use hive_core::placement::{AccountRef, DialSetting, Placement, PlacementFields};
 use hive_core::spine::{
     Agent, AgentEnd, AgentFields, AgentOutcome, AgentRole, EndCause, Generation, Hosting, Project,
-    RotationCause, Run, RunEnd, RunFields, RunOutcome, Session, SessionEnd, SessionFields,
-    TurnEndCause, current_session,
+    RotationCause, Run, RunEnd, RunFields, RunOutcome, Session, SessionEnd, SessionFields, Shape,
+    Trigger, TurnEndCause, current_session,
 };
 use hive_core::task::{TaskId, TaskStatus};
 use hive_core::time::{Duration, Timestamp};
@@ -244,6 +244,10 @@ pub struct Standing {
     ids: BTreeSet<EventId>,
     runs: BTreeMap<RunId, RunFields>,
     run_ends: BTreeMap<RunId, RunEnd>,
+    /// The first session that Hive launched in each run to continue no other, by the times of the launches.
+    begun: BTreeMap<RunId, (Timestamp, SessionId)>,
+    /// The runs that an event of the plan family names.
+    planned: BTreeSet<RunId>,
     agents: BTreeMap<AgentId, AgentFields>,
     /// The time of the first `agent.started` of each agent in the log.
     agent_starts: BTreeMap<AgentId, Timestamp>,
@@ -366,6 +370,8 @@ impl Standing {
             ids: BTreeSet::new(),
             runs: BTreeMap::new(),
             run_ends: BTreeMap::new(),
+            begun: BTreeMap::new(),
+            planned: BTreeSet::new(),
             agents: BTreeMap::new(),
             agent_starts: BTreeMap::new(),
             agent_ends: BTreeMap::new(),
@@ -570,6 +576,12 @@ impl Standing {
                 if facts.rotation.is_none() {
                     facts.rotation = data.rotation;
                 }
+                if let (Some(run), None) = (event.run, data.continues) {
+                    let first = self.begun.entry(run).or_insert((at, session));
+                    if at < first.0 {
+                        *first = (at, session);
+                    }
+                }
             }
             Data::SessionReported(data) => {
                 let session = event.session.ok_or_else(|| missing("session"))?;
@@ -627,7 +639,11 @@ impl Standing {
                         .get(&agent)
                         .is_some_and(|fields| fields.template.is_some());
                     if let (Some(run), false) = (event.run, by_template) {
-                        self.run_ends.remove(&run);
+                        let closed = (self.run_ends.get(&run))
+                            .is_some_and(|end| end.outcome == RunOutcome::Closed);
+                        if closed || self.launched_alone(run).is_none() {
+                            self.run_ends.remove(&run);
+                        }
                     }
                 }
             }
@@ -777,9 +793,37 @@ impl Standing {
                     task.owner = data.owner;
                 }
             }
+            Data::PlanMatched(_)
+            | Data::PlanChecked(_)
+            | Data::PlanQuestionAsked(_)
+            | Data::PlanQuestionAnswered(_)
+            | Data::PlanApproved(_)
+            | Data::PlanRejected(_) => {
+                if let Some(run) = event.run {
+                    let closed = (self.run_ends.get(&run))
+                        .is_some_and(|end| end.outcome == RunOutcome::Closed);
+                    if closed && self.launched_alone(run).is_some() {
+                        self.run_ends.remove(&run);
+                    }
+                    self.planned.insert(run);
+                }
+            }
             _ => {}
         }
         Ok(())
+    }
+
+    /// The first session of a run that a person's launch opened for one agent, by the row of a quiet run,
+    /// whether or not the run got a plan. `None` for every other run.
+    fn launched_alone(&self, run: RunId) -> Option<SessionId> {
+        let fields = self.runs.get(&run)?;
+        let (_, session) = *self.begun.get(&run)?;
+        let alone = fields.trigger == Trigger::Person
+            && fields.shape == Some(Shape::OneAgent {})
+            && fields.parent.is_none()
+            && fields.step.is_none()
+            && fields.r#loop.is_none();
+        alone.then_some(session)
     }
 
     /// An answer to a question, or its expiry, lets the session that waits for it go on.
@@ -1414,8 +1458,9 @@ impl<'a> Reading<'a> {
     /// Where a run that Hive opened around a session started by hand has gone quiet, as the
     /// contract counts `RunView::quiet_since`: the last end over the sessions of every agent of the
     /// run that no template started, where each of them has ended. The run is one whose id is
-    /// derived from a session that is the first session of a root agent of the run. `None` for
-    /// every other run, while a session of the run has no end, and while the run holds an end that
+    /// derived from a session that is the first session of a root agent of the run, or one that a
+    /// launch opened by itself, by the first session that Hive launched in it. `None` for every
+    /// other run, while a session of the run has no end, and while the run holds an end that
     /// stands of another outcome than the close, such as a stop: no close of the hour comes to it,
     /// and that end is its outcome. A resume takes such an end back, as it does the close.
     fn quiet_since(&self, run: RunId) -> Option<Timestamp> {
@@ -1425,10 +1470,14 @@ impl<'a> Reading<'a> {
                 .get(&session.agent)
                 .filter(|agent| agent.run == run)
         };
+        let standing = self.standing;
+        let launched = (standing.launched_alone(run)).filter(|_| !standing.planned.contains(&run));
         let opened = self.sessions.values().any(|session| {
-            RunId::derived(session.id) == run
+            let by_hand = RunId::derived(session.id) == run;
+            (by_hand || launched == Some(session.id))
                 && session.generation == Generation::FIRST
-                && agent_of(session).is_some_and(|agent| agent.parent.is_none())
+                && agent_of(session)
+                    .is_some_and(|agent| agent.parent.is_none() && agent.template.is_none())
         });
         let stopped = self
             .standing
@@ -3473,7 +3522,8 @@ mod tests {
     /// A run that Hive opened around a session started by hand is quiet from the last end of its
     /// sessions, an hour before it closes, and its duration reads to that end, before the close
     /// and after it. A resume takes both times back; a stop gives neither and its duration reads to
-    /// the stop, until a resume takes the stop back; and a run that Hive launched is never quiet.
+    /// the stop, until a resume takes the stop back; and a run that Hive made and in which it launched
+    /// nothing is never quiet.
     #[test]
     fn a_run_opened_by_hand_is_quiet_from_the_last_end_of_its_sessions() {
         use hive_core::spine::RunOutcome;
@@ -3624,7 +3674,134 @@ mod tests {
         assert_eq!(
             (view.quiet_since, view.closes_at),
             (None, None),
-            "a run that Hive launched is never quiet"
+            "a run that Hive made and in which it launched nothing is never quiet"
+        );
+    }
+
+    /// A run that a launch opened by itself is quiet from the last end of its session, as one that Hive
+    /// opened around a session started by hand. A resume takes the close back and leaves a stop, and a
+    /// run that has a plan is not quiet.
+    #[test]
+    fn a_run_that_a_launch_opened_by_itself_is_quiet_from_the_last_end_of_its_session() {
+        use hive_core::event::{plan, run};
+
+        let log = seed_log();
+        let world = seed_world();
+        let read = |text: &String| {
+            let raw = RawValue::from_string(text.clone()).expect("a text of the seed log");
+            let Ok(ReadEvent::Read(event)) = ReadEvent::from_text(raw) else {
+                panic!("a text of the seed log reads");
+            };
+            event
+        };
+        let (started, session) = (read(&log.texts[0]), read(&log.texts[2]));
+        let person = started.actor.clone().expect("who started the run");
+        let Data::RunStarted(data) = &started.data else {
+            panic!("the first text of the seed starts a run");
+        };
+        let alone = run::Started {
+            trigger: Trigger::Person,
+            parent: None,
+            step: None,
+            r#loop: None,
+            shape: Some(Shape::OneAgent {}),
+            ..data.clone()
+        };
+        let at = |minutes: i64| {
+            Timestamp::from_unix_millis(session.at.unix_millis() + minutes * 60_000)
+                .expect("a time of the test")
+        };
+        let launched = session::Launched {
+            rotation: None,
+            carry: None,
+            continues: None,
+        };
+        let ended = session::Ended {
+            cause: EndCause::Closed {},
+            harness_id: None,
+        };
+        let resumed = session::Resumed {
+            rotation: None,
+            placement: None,
+        };
+        let end = |outcome| run::Ended { outcome };
+        let by = Some(person);
+        let mut texts = vec![
+            like(&started, started.at, 1, false, by.clone(), alone.clone()),
+            log.texts[1].clone(),
+            like(&session, session.at, 2, false, by.clone(), launched),
+            log.texts[2].clone(),
+            like(&session, at(3), 3, false, None, ended.clone()),
+        ];
+        let view = |texts: &[String]| {
+            let views = standing_of(&world, texts).views(at(300));
+            let mut runs = views.runs.iter();
+            let view = runs.find(|view| Some(view.run.id) == started.run);
+            let view = view.expect("the run of the launch");
+            let outcome = view.run.end.as_ref().map(|end| end.outcome);
+            (view.quiet_since, view.closes_at, outcome)
+        };
+        let hour = 60;
+        assert_eq!(view(&texts), (Some(at(3)), Some(at(3 + hour)), None));
+        let swarm = Shape::Swarm {
+            swarm: "review".parse().expect("a name"),
+        };
+        let nightly = hive_core::actor::Actor::Schedule {
+            schedule: "nightly".parse().expect("a name"),
+            project: Some(data.project),
+        };
+        for (what, shape, trigger, by) in [
+            ("a swarm", swarm, Trigger::Person, by.clone()),
+            (
+                "a schedule",
+                Shape::OneAgent {},
+                Trigger::Schedule,
+                Some(nightly),
+            ),
+        ] {
+            let other = run::Started {
+                shape: Some(shape),
+                trigger,
+                ..alone.clone()
+            };
+            let mut texts = texts.clone();
+            texts[0] = like(&started, started.at, 1, false, by, other);
+            assert_eq!(view(&texts), (None, None, None), "the run of {what}");
+        }
+        let plan = like(
+            &started,
+            at(70),
+            4,
+            false,
+            by.clone(),
+            plan::Approved { edited: false },
+        );
+        let closed = like(&started, at(63), 5, false, None, end(RunOutcome::Closed));
+        let quiet = texts.clone();
+        texts.push(closed);
+        let is_closed = (Some(at(3)), Some(at(3 + hour)), Some(RunOutcome::Closed));
+        assert_eq!(view(&texts), is_closed);
+        texts.push(plan.clone());
+        assert_eq!(view(&texts), (None, None, None), "a plan after the close");
+        texts.pop();
+        texts.push(like(&session, at(80), 6, false, None, resumed.clone()));
+        assert_eq!(view(&texts), (None, None, None), "a resume after the close");
+
+        let mut texts = quiet;
+        texts.push(like(
+            &started,
+            at(10),
+            7,
+            false,
+            by,
+            end(RunOutcome::Stopped),
+        ));
+        texts.push(like(&session, at(80), 8, false, None, resumed));
+        texts.push(like(&session, at(90), 9, false, None, ended));
+        assert_eq!(
+            view(&texts),
+            (None, None, Some(RunOutcome::Stopped)),
+            "a stop stands although the session goes on"
         );
     }
 

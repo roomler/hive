@@ -26,8 +26,9 @@ use crate::contract::{Reader, StoreError};
 use crate::log::follow::{Differs, Unequal};
 
 /// The plays of the fold tests, by name, and three of this test, each beside a play that goes on.
-const PLAYS: [(&str, Play); 17] = [
+const PLAYS: [(&str, Play); 18] = [
     ("daily", daily),
+    ("daily_of_a_launch", daily_of_a_launch),
     ("lead", lead),
     ("chain", chain),
     ("daily_with_a_late_end", daily_with_a_late_end),

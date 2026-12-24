@@ -67,8 +67,9 @@
 //! alone, and writes nothing. The job records the stamp once the ingest took its batch, and the
 //! answer of the writer settles it (`Hub::hand_off_settled`): a group that commits keeps it, and
 //! one that does not, or a job that is undone, lets it go, so the next take of the input takes it
-//! whole. The hub closes a run that the ingest opened once its sessions ended long enough ago, on
-//! the tick of the socket ([`Hub::close_runs`]), and on the same tick ends `lost` each session
+//! whole. The hub closes a run that the ingest opened, or that a launch opened by itself, once its
+//! sessions ended long enough ago, on the tick of the socket ([`Hub::close_runs`]), and on the
+//! same tick ends `lost` each session
 //! whose harness, as the hooks of the session named its process, that tick and the tick before
 //! found gone ([`Hub::lose_gone`], `watch.rs`). The job of a hook watches the process that the
 //! hook names, and the job of the tick ends the session, both on the thread of the keeper in their
@@ -4359,8 +4360,8 @@ where
         answer
     }
 
-    /// Closes each run that the ingest opened whose sessions all ended
-    /// [`CLOSE_AFTER_MS`](hive_store::ingest::CLOSE_AFTER_MS) ago or more, by the clock of the
+    /// Closes each run that the ingest opened, or that a launch opened by itself, whose
+    /// sessions all ended [`CLOSE_AFTER_MS`](hive_store::ingest::CLOSE_AFTER_MS) ago or more, by the clock of the
     /// daemon: B09's close of a run, which the socket calls on its tick (`listen.rs`). The close is
     /// written at the time that its rule names, whenever the tick comes. It is `None` where the
     /// projections hold no run to close, or where the keeper takes no job now, and the next tick
@@ -11108,6 +11109,111 @@ mod tests {
                 "the run closes at the time of the rule, with the outcome closed"
             );
             assert!(hub.close_runs().is_none(), "a run closes once");
+        }
+
+        /// The tick closes a run that a launch opened by itself as it closes one that the ingest
+        /// opened, once and at the time of the rule, and a daemon that starts again over the log
+        /// closes it no second time.
+        #[test]
+        fn the_tick_closes_a_run_that_a_launch_opened_once() {
+            use hive_core::event::{agent, run, session};
+            use hive_core::spine::{EndCause, Hosting, RunOutcome, Shape, Trigger};
+
+            let clock = Arc::new(SimulatedClock::new(start()));
+            let person = PersonId::new(start(), [1; RANDOM_BYTES]);
+            let of = (
+                RunId::new(start(), [2; RANDOM_BYTES]),
+                AgentId::new(start(), [3; RANDOM_BYTES]),
+                SessionId::new(start(), [4; RANDOM_BYTES]),
+            );
+            let mut made = 0_u8;
+            let mut event = |second: u64, agent: bool, session: bool, by: bool, data: Data| {
+                made += 1;
+                let at = start().checked_add(seconds(second)).expect("a time");
+                let event = Event::new(EventFields {
+                    id: EventId::new(at, [made; RANDOM_BYTES]),
+                    at,
+                    node: NodeId::new(start(), [5; RANDOM_BYTES]),
+                    source: Source::Hive,
+                    run: Some(of.0),
+                    agent: agent.then_some(of.1),
+                    session: session.then_some(of.2),
+                    turn: None,
+                    actor: by.then_some(Actor::Person { person }),
+                    data,
+                });
+                let event = event.expect("the event keeps the rules of its kind");
+                serde_json::to_string(&event).expect("an event is written")
+            };
+            let opened = run::Started {
+                project: project_id(0x31),
+                name: "trees".parse().expect("a name"),
+                trigger: Trigger::Person,
+                parent: None,
+                step: None,
+                r#loop: None,
+                shape: Some(Shape::OneAgent {}),
+                ticket: None,
+                owner: person,
+            };
+            let root = agent::Started {
+                parent: None,
+                step: None,
+                template: None,
+                name: "coordinator".parse().expect("a name"),
+                role: None,
+                hosting: Hosting::OwnSession,
+                brief: None,
+                worker: None,
+            };
+            let launched = session::Launched {
+                rotation: None,
+                carry: None,
+                continues: None,
+            };
+            let began = session::Started {
+                harness: "claude-code".parse().expect("a name"),
+                workspace: hive_core::id::WorkspaceId::new(start(), [6; RANDOM_BYTES]),
+                harness_id: None,
+            };
+            let ended = session::Ended {
+                cause: EndCause::Closed {},
+                harness_id: None,
+            };
+            let log = vec![
+                event(0, false, false, true, opened.into()),
+                event(0, true, false, false, root.into()),
+                event(0, true, true, true, launched.into()),
+                event(1, true, true, false, began.into()),
+                event(2, true, true, false, ended.into()),
+            ];
+            let (mut on, _) = hub(&clock);
+            on.grow(log).expect("the log grows");
+            clock.advance(seconds(1));
+            assert!(on.close_runs().is_none(), "the hour is not over");
+            let after = Duration::from_millis(CLOSE_AFTER_MS).expect("a duration");
+            clock.advance(after);
+            clock.advance(seconds(30));
+            let waiting = on.close_runs().expect("the run closes on the first tick");
+            on.closed(waiting.kept_now());
+            let log = texts(&on);
+            let closes: Vec<serde_json::Value> = log
+                .iter()
+                .filter(|text| text.contains("\"kind\":\"run.ended\""))
+                .map(|text| serde_json::from_str(text).expect("the close of the run reads"))
+                .collect();
+            let at = start().checked_add(seconds(2)).expect("a time");
+            let at = at.checked_add(after).expect("a time").to_string();
+            assert_eq!(closes.len(), 1, "{log:#?}");
+            assert_eq!(closes[0]["at"], at.as_str());
+            assert_eq!(closes[0]["data"]["outcome"], "closed");
+            assert!(on.close_runs().is_none(), "a run closes once");
+            let (mut again, _) = hub(&clock);
+            again.grow(log).expect("the log grows");
+            assert!(again.close_runs().is_none(), "nor after a start again");
+            let run = again.tree().run(of.0).cloned();
+            let end = run.and_then(|run| run.end.clone()).map(|end| end.outcome);
+            assert_eq!(end, Some(RunOutcome::Closed));
         }
 
         /// The view of a run that the ingest opened says when the run went quiet and when it

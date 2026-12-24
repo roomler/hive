@@ -299,6 +299,32 @@ fn an_event_that_is_read_when_it_comes_again_leaves_what_a_rebuild_gives() {
     as_rebuilt(&kept, &reader, &|| "a text that is read at last".to_owned());
 }
 
+/// A plan of a run that this build could not read, and that comes again as one that it reads, leaves
+/// no close by the hour to a run that a launch opened by itself, as a rebuild says.
+#[test]
+fn a_plan_that_is_read_when_it_comes_again_leaves_what_a_rebuild_gives() {
+    let mut log = Log::new();
+    let ids = log.by_launch(0, 1);
+    log.end(100, ids, EndCause::Closed {}, Source::Hook);
+    log.run_ended(100 + 3600, ids.0, RunOutcome::Closed);
+    log.planned(200, ids.0);
+    let plan = value(&log.texts.pop().expect("a plan"));
+    let mut unread = plan.clone();
+    unread["data"] = json!({"edited": 5});
+    unread["at"] = moved(&unread["at"], 1);
+    let mut store = store();
+    let reader = store.reader();
+    let mut kept = followers(true);
+    let mut take = |texts: Vec<String>| {
+        (store.append(texts)).expect("the store in memory appends");
+        kept.catch_up(&reader).expect("the store in memory reads");
+    };
+    take(log.texts);
+    take(vec![unread.to_string()]);
+    take(vec![plan.to_string()]);
+    as_rebuilt(&kept, &reader, &|| "a plan that is read at last".to_owned());
+}
+
 /// The raise of a question comes again and names another item: the first one asks nothing any more.
 /// The activity takes it in place, and the tree takes its group again, since the item of the earlier
 /// text is not kept by the event.
