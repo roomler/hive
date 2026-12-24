@@ -531,8 +531,18 @@ fn an_installation_says_what_its_sanitizer_cannot_do() {
     assert_eq!(written, text);
     let closed = state.and_then(|state| state.closed).expect("it is closed");
     assert_eq!(closed.why, "the key is out of reach");
+    let found = r#","sanitizer":{"rotate":{"count":2,"first":[{"handle":"vault:acme/reports-db","event":"019af463-8f9b-7001-8203-040506070809"},{"handle":"vault:acme/warehouse"}]}}"#;
+    let (written, text, state) = with(found);
+    assert_eq!(written, text);
+    let rotate = state.and_then(|state| state.rotate).expect("two to rotate");
+    let events: Vec<bool> = rotate.first.iter().map(|one| one.event.is_some()).collect();
+    assert_eq!((rotate.count, events), (2, vec![true, false]));
+    let both = shut.replace("}}", r#"},"rotate":{"count":0,"first":[]}}"#);
+    let (written, text, _) = with(&both);
+    assert_eq!(written, text);
     let (_, _, later) = with(r#","sanitizer":{"later":{"n":1}}"#);
-    assert_eq!(later.map(|state| state.closed), Some(None));
+    let later = later.map(|state| (state.closed, state.rotate));
+    assert_eq!(later, Some((None, None)));
 }
 
 #[test]

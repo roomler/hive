@@ -101,8 +101,10 @@ use serde::{Deserialize, Serialize};
 use hive_core::account::{Account, Limit, Share};
 use hive_core::actor::Actor;
 use hive_core::cost::{CostError, Count, Money, TokenCounts};
+use hive_core::event::EventId;
 use hive_core::event::placement::Decided;
 use hive_core::event::tool::ToolClass;
+use hive_core::handle::Handle;
 use hive_core::id::{AgentId, ExternalId, NodeId, PersonId, ProjectId, RunId, SessionId};
 use hive_core::name::{HarnessName, LandscapeName};
 use hive_core::placement::{AccountRef, Placement};
@@ -165,22 +167,50 @@ pub struct Installation {
     pub serves: Vec<Resource>,
     /// The resources that are reserved by name.
     pub reserved: Vec<Resource>,
-    /// What the sanitizer cannot do now, and left out while it does all that it is for.
+    /// What a person has to know of the sanitizer now, and left out where that is nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sanitizer: Option<SanitizerState>,
 }
 
-/// What the sanitizer of an installation cannot do now (`docs/concepts/sanitizer.md`, the rules).
+/// What a person has to know now of the sanitizer of an installation (`docs/concepts/sanitizer.md`, the
+/// rules): that it is closed, and which secrets passed while it was.
 ///
 /// Each state is a name of its own, so that a client reads one that a later revision adds as a state
 /// of which it can say nothing, and not as a sanitizer that does all that it is for. Serialised as
-/// `{"closed":{"since":"2026-12-23T17:00:00.000Z","why":"..."}}`.
+/// `{"closed":{"since":"2026-12-23T17:00:00.000Z","why":"..."},"rotate":{"count":1,"first":[...]}}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SanitizerState {
     /// The vault gives no values: no body is stored, and a name in an event is checked against no more
     /// than the values that were known last. It ends by itself once the vault answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed: Option<SanitizerClosed>,
+    /// The secrets whose value the sanitizer found in the log after it had passed, each until it is
+    /// marked as rotated or is removed. Left out where there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotate: Option<SecretsToRotate>,
+}
+
+/// The most secrets that [`SecretsToRotate::first`] names.
+pub const ROTATE_MOST: usize = 50;
+
+/// The secrets that a person has to rotate, since their value stands in the log, which only grows.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SecretsToRotate {
+    /// How many there are in all.
+    pub count: u32,
+    /// The first of them by the name of the handle, 50 at most ([`ROTATE_MOST`]).
+    pub first: Vec<SecretToRotate>,
+}
+
+/// One secret that a person has to rotate: its handle alone, and nothing of its value. Serialised as
+/// `{"handle":"vault:acme/reports-db","event":"<id>"}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SecretToRotate {
+    /// The handle.
+    pub handle: Handle,
+    /// The first event that holds the value, and left out where the log names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<EventId>,
 }
 
 /// Since when the sanitizer is closed, and why.
