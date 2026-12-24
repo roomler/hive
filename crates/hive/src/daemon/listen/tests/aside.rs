@@ -859,6 +859,43 @@ fn a_conversation_is_refused_to_a_session_whatever_the_setting_says() {
     }
 }
 
+/// The requests that the socket asks about are those for what only the person does or reads, told by
+/// their route alone: the way to a page and what a resource names as the person's to read whatever the
+/// setting steer says, and an answer and a prompt where they do something.
+#[test]
+fn the_door_tells_by_the_route_what_only_the_person_does() {
+    let host = format!("127.0.0.1:{PORT}");
+    let always = ["codes.make", "findings.list", "open.redeem"];
+    let steered = ["inbox.answer", "inbox.defer", "sessions.prompt"];
+    for steer in [false, true] {
+        let (hubbed, ..) = of_a_session(steer, 41, Shown::Open);
+        let headers = [("Host", host.as_str()), ("Authorization", &hubbed.token)];
+        // The use of a code carries no credential.
+        let sent = |id: &str| &headers[..if id == "open.redeem" { 1 } else { 2 }];
+        // The tests of the resources that give a conversation hold their routes.
+        let left_out = |id: &str| id.starts_with("transcripts.") || id == "titles.list";
+        let mut asked_about: Vec<_> = (ROUTES.iter())
+            .filter(|route| !left_out(route.id))
+            .filter(|route| {
+                let path = route.example_path();
+                let asked = Asked {
+                    method: route.method.name(),
+                    path: &path,
+                    headers: sent(route.id),
+                };
+                let passed = admit(hubbed.hub.door(), &asked);
+                passed.is_ok_and(|passed| hubbed.hub.for_the_person(&passed.reach()))
+            })
+            .map(|route| route.id)
+            .collect();
+        asked_about.sort_unstable();
+        let steered = steered.iter().filter(|_| steer);
+        let mut held: Vec<_> = always.iter().chain(steered).copied().collect();
+        held.sort_unstable();
+        assert_eq!(asked_about, held, "steer {steer}");
+    }
+}
+
 /// The program of the tests of `holder.rs` that connects to the port `port` of the loopback address,
 /// a child of this process, and holds the connection until it is closed.
 fn child_that_connects(port: u16) -> Child {

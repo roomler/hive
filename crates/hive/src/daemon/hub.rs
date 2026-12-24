@@ -3131,9 +3131,8 @@ where
     }
 
     /// Whether `reached` is a route that no process of a session may read, by the word of the
-    /// `Serve` that answers it (`parts.rs`, `Serve::the_persons`). The socket asks this at the door
-    /// of each request, so that it asks no other read whose it is.
-    pub fn is_the_persons(&self, reached: &Reached<'_>) -> bool {
+    /// `Serve` that answers it (`parts.rs`, `Serve::the_persons`).
+    fn is_the_persons(&self, reached: &Reached<'_>) -> bool {
         matches!(reached, Reached::Credential { .. })
             && self
                 .served_by(reached)
@@ -3490,7 +3489,7 @@ where
     /// that does not wait to be used, which its route refuses. The socket asks the system outside the
     /// lock of the hub, and hands what it said to [`Hub::not_the_persons`].
     pub fn asks_whose(&self, asked: &Asked<'_>, body: &[u8]) -> Option<Vec<(SessionId, Held)>> {
-        let persons = self.persons(asked)?;
+        let persons = self.persons(&admit(&self.door, asked).ok()?.reach())?;
         match persons {
             Persons::Item(_) | Persons::Prompt(_) => self.token_of_api_json(asked.headers).ok()?,
             Persons::Code => {}
@@ -3516,7 +3515,7 @@ where
     /// route then answers. Whose it is comes first, so a session is refused on an item that the view
     /// does not hold as well.
     pub fn not_the_persons(&self, asked: &Asked<'_>, whose: Whose) -> Option<Answer> {
-        let persons = self.persons(asked)?;
+        let persons = self.persons(&admit(&self.door, asked).ok()?.reach())?;
         let about = self.about(persons);
         let (unheld, closed) = {
             let watch = lock(&self.watch);
@@ -3543,22 +3542,31 @@ where
         (!done(tree_of(&followers), session)).then_some(session)
     }
 
-    /// What of that which only the person does a request asks, where the door passes it, or `None`
-    /// for any other request. While the setting steer is off, the reading of a conversation alone.
-    fn persons(&self, asked: &Asked<'_>) -> Option<Persons> {
-        let reached = admit(&self.door, asked).ok()?.reach();
-        if self.is_the_persons(&reached) {
+    /// Whether the socket asks the system whose a request is that the door passed and that reached
+    /// `reached`: it is for what only the person does or reads. The socket asks this at the door of each
+    /// request and keeps no list of its own, so a route that is named in [`Hub::persons`] is asked about,
+    /// and no other.
+    pub fn for_the_person(&self, reached: &Reached<'_>) -> bool {
+        self.persons(reached).is_some()
+    }
+
+    /// What of that which only the person does or reads `reached` is, or `None` for any other route.
+    /// While the setting steer is off, an answer and a prompt do nothing, and nobody is asked about
+    /// them. The way to a page and the reading of a conversation stand without it, and so does the
+    /// question.
+    fn persons(&self, reached: &Reached<'_>) -> Option<Persons> {
+        if self.is_the_persons(reached) {
             return Some(Persons::Conversation);
         }
-        if !self.door.steer {
-            return None;
-        }
+        let steer = self.door.steer;
         match reached {
             Reached::Credential { route, params, .. } => match route.id {
-                "inbox.answer" | "inbox.defer" => {
-                    path_value(&params, "item").ok().map(Persons::Item)
+                "inbox.answer" | "inbox.defer" if steer => {
+                    path_value(params, "item").ok().map(Persons::Item)
                 }
-                "sessions.prompt" => path_value(&params, "session").ok().map(Persons::Prompt),
+                "sessions.prompt" if steer => {
+                    path_value(params, "session").ok().map(Persons::Prompt)
+                }
                 "codes.make" => Some(Persons::Code),
                 _ => None,
             },

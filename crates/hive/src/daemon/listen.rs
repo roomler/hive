@@ -3843,43 +3843,11 @@ fn before_the_lock(doors: &Doors, asking: &Owned, body: &[u8]) -> Option<AsRead>
     None
 }
 
-/// The path below which the commands of the inbox lie.
-const ITEMS: &str = "/v1/inbox/";
-
-/// The path below which the commands of a session lie, a prompt among them.
-const OF_SESSIONS: &str = "/v1/sessions/";
-
-/// The paths of the two steps on the way to the credential of a page.
-const PAGES: [&str; 2] = ["/v1/codes", "/v1/open"];
-
-/// The refusal of a command of the inbox, of a prompt, or of a step on the way to a page, that does not come from
-/// the person (`inbox/sender.rs`), or `None` for one that does and for any other request, given its
-/// body `body`. A connection whose ends the listener does not know is one that the system does not
-/// tell of, and so is one whose question panicked.
+/// The refusal of a request for what only the person does or reads (`Hub::for_the_person`) that does
+/// not come from the person (`inbox/sender.rs`), or `None` for one that does, given its body `body`. A
+/// connection whose ends the listener does not know is one that the system does not tell of, and so is
+/// one whose question panicked.
 async fn not_the_persons<S>(
-    hub: &Arc<Mutex<Hub<S>>>,
-    owned: &Arc<Owned>,
-    body: &[u8],
-    accepted: Option<Accepted>,
-) -> Option<Answer>
-where
-    S: Store + Send + 'static,
-    S::Reader: Reader + Send + Sync,
-{
-    let path = owned.path.as_str();
-    let commands = [ITEMS, OF_SESSIONS];
-    if owned.method != "POST"
-        || !(commands.iter().any(|below| path.starts_with(below)) || PAGES.contains(&path))
-    {
-        return None;
-    }
-    asked_whose(hub, owned, body, accepted).await
-}
-
-/// The refusal of a request for what only the person does or reads that does not come from the
-/// person, as [`not_the_persons`] gives it of a request that it knows by its path, and the door of
-/// one for a conversation, which it knows by its route (`Hub::is_the_persons`).
-async fn asked_whose<S>(
     hub: &Arc<Mutex<Hub<S>>>,
     owned: &Arc<Owned>,
     body: &[u8],
@@ -3994,8 +3962,8 @@ async fn read_body(headers: &HeaderMap, body: Body, most: usize) -> Vec<u8> {
 struct Admitted {
     /// Whether its connection is closed after its answer.
     closes: bool,
-    /// Whether it reads what no process of a session may (`Hub::is_the_persons`).
-    the_persons: bool,
+    /// Whether it is for what only the person does or reads (`Hub::for_the_person`).
+    for_the_person: bool,
 }
 
 /// The answer to one request without its proof, which [`answer`] adds: the refusal of the door, or
@@ -4101,7 +4069,7 @@ where
                 let reached = passed.reach();
                 Ok(Admitted {
                     closes: matches!(reached, Reached::Code { .. }),
-                    the_persons: hub.is_the_persons(&reached),
+                    for_the_person: hub.for_the_person(&reached),
                 })
             }
             Err(ErrorCode::TokenRefused)
@@ -4124,7 +4092,7 @@ where
     };
     let Admitted {
         closes,
-        the_persons,
+        for_the_person,
     } = match admitted {
         Some(Ok(admitted)) => admitted,
         Some(Err(code)) => {
@@ -4150,15 +4118,9 @@ where
             .spawn(read_after(Arc::clone(hub), Arc::clone(before)))
             .await;
     }
-    // An answer to an item of the inbox is the person's, and so is a page, and never that of the
-    // processes of a session, which the system is asked of outside the lock of the hub
-    // (`inbox/sender.rs`). So is a conversation, whose route the door told.
-    let refused = if the_persons {
-        asked_whose(hub, &owned, &body, accepted).await
-    } else {
-        not_the_persons(hub, &owned, &body, accepted).await
-    };
-    if let Some(refused) = refused {
+    // What only the person does or reads is never for the processes of a session, which the system is
+    // asked of outside the lock of the hub (`inbox/sender.rs`). The door told it by the route.
+    if for_the_person && let Some(refused) = not_the_persons(hub, &owned, &body, accepted).await {
         return response(refused, closes);
     }
     // A hook that ends a turn or a session, or takes one up again, comes after the hooks of the
@@ -13783,8 +13745,8 @@ mod tests {
     /// with the credential of a page of the person, and a read, are not asked about. So a session
     /// may not make itself a page either: the making of a one-time code and its use are refused to
     /// its processes and to nobody else, a code whose use was refused still opens the person's page,
-    /// and nothing is asked of a code that does not wait to be used. Nothing of this stands while
-    /// steering is off.
+    /// and nothing is asked of a code that does not wait to be used. The way to a page is held so while
+    /// steering is off too, since a page reads the conversations then as well.
     #[test]
     fn a_command_of_the_inbox_and_a_page_are_refused_to_the_processes_of_a_session() {
         let mine = std::process::id().to_string();
@@ -13976,21 +13938,57 @@ mod tests {
                 let (status, words) = ask("POST", "/v1/open", "", code, known).await;
                 assert_eq!(status, 401, "a used code, {case}: {words}");
             }
-            // While steering is off, nothing is asked of a session.
+            // While steering is off, a session gets no page either: it makes no code, it hands in none
+            // that the person made, and the code still opens the person's page after that.
             let token = off.token.clone();
             let hub = Arc::new(Mutex::new(off.hub));
-            let mut request = axum::http::Request::builder()
-                .method("POST")
-                .uri("/v1/codes")
-                .header("Host", format!("127.0.0.1:{PORT}"))
-                .header("Authorization", token)
-                .body(Body::empty())
-                .expect("a request");
-            let ends = ConnectInfo(taken.pace.clone());
-            request.extensions_mut().insert(ends);
-            let proof = ProofKey::from_bytes([3; 32]);
-            let served = answer(&hub, &proof, &Stop::default(), &None, ruling(), request).await;
-            assert_eq!(served.status().as_u16(), 201, "steering is off");
+            let ask = |path: &str, bearer: &str, body: Vec<u8>, known: bool| {
+                let mut request = axum::http::Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("Host", format!("127.0.0.1:{PORT}"))
+                    .body(Body::from(body))
+                    .expect("a request");
+                if !bearer.is_empty() {
+                    let bearer = bearer.parse().expect("a header");
+                    request.headers_mut().insert("Authorization", bearer);
+                }
+                if known {
+                    let ends = ConnectInfo(taken.pace.clone());
+                    request.extensions_mut().insert(ends);
+                }
+                let hub = Arc::clone(&hub);
+                async move {
+                    let proof = ProofKey::from_bytes([3; 32]);
+                    let served =
+                        answer(&hub, &proof, &Stop::default(), &None, ruling(), request).await;
+                    let status = served.status().as_u16();
+                    let body = axum::body::to_bytes(served.into_body(), usize::MAX)
+                        .await
+                        .expect("the body of the answer");
+                    (status, String::from_utf8_lossy(&body).into_owned())
+                }
+            };
+            let (status, words) = ask("/v1/codes", &token, Vec::new(), true).await;
+            assert_eq!(status, 403, "a code of a session, steering is off: {words}");
+            assert!(words.contains("a process of a session"), "{words}");
+            let (status, words) = ask("/v1/codes", &token, Vec::new(), false).await;
+            assert_eq!(
+                status, 201,
+                "a code of the person, steering is off: {words}"
+            );
+            let made: serde_json::Value = serde_json::from_str(&words).expect("a code");
+            let code = serde_json::json!({ "code": made["code"] }).to_string();
+            let (status, words) = ask("/v1/open", "", code.clone().into_bytes(), true).await;
+            assert_eq!(
+                status, 403,
+                "the code in a session, steering is off: {words}"
+            );
+            let (status, words) = ask("/v1/open", "", code.into_bytes(), false).await;
+            assert_eq!(
+                status, 200,
+                "the page of the person, steering is off: {words}"
+            );
             drop(client);
             drop(taken);
         });
