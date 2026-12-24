@@ -97,6 +97,21 @@
 //! next input gives way, and then to the quiet after it, so a pass for each input would cost a
 //! dense import about one pass and one quiet for each part.
 //!
+//! # A part that controls sessions
+//!
+//! The part that holds the sessions that Hive launched (`launching.rs`) reads their streams through
+//! a control of its own, which observes each line itself, so it hands no input. It asks the daemon
+//! for the context of an observation, over the tree and what stands open as the projections of the
+//! hub hold them ([`Write::observing`]), and hands what the control made of the line
+//! ([`Write::take`]), which the ingest appends as it appends what an adapter gave. The line passes the
+//! sanitizer of the home before the control reads it, as the input of a hook does ([`Write::reading`],
+//! `through.rs`), and the door by which it was read goes with what was made of it. That call returns
+//! once the batch is kept and the projections reflect it, so that the next line is observed over it,
+//! and the keeper of the session is told that a line was taken only once the store holds it. The
+//! part gives the hub the `Serve` that answers the commands of the sessions ([`Write::steered_by`]),
+//! as the server of phase 1 answers the other routes of their resource, and what it knows of its
+//! launches ([`Write::launched_by`]), by which the hub asks the rules for a hook of a session.
+//!
 //! # The pace
 //!
 //! The jobs of the hub come first. The hub counts each of its jobs that the writer of the store
@@ -116,7 +131,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use hive_adapter::{Observed, Resume};
+use hive_adapter::{Cx, Observed, Resume};
 use hive_api::contract::command::KEPT_HOURS;
 use hive_api::contract::cursor::AnyUuid;
 use hive_api::server::{Answer, State};
@@ -124,6 +139,7 @@ use hive_core::actor::Actor;
 use hive_core::body::BodyRef;
 use hive_core::clock::Clock;
 use hive_core::event::{Data, EventId, Source};
+use hive_core::name::HarnessName;
 use hive_core::place::Folder;
 use hive_core::time::Timestamp;
 use hive_orch::inbox::record::Inbox;
@@ -136,9 +152,12 @@ use tokio::sync::watch;
 
 use super::hub::{Hub, NotWritten, with_the_turn};
 use super::inbox::serve::Shown;
+use super::live::OwnReader;
+use super::parts::Serve;
 use super::quiet::Look;
+use super::ruled::Launches;
 use super::sources::Deadline;
-use super::through::{Appends, JobDoor};
+use super::through::{Appends, JobDoor, LineRead};
 
 /// What a served resource is given with a request: the state of the daemon as the server of phase 1
 /// is given it, and the actor of the credential that passed the door, which is `None` for the one
@@ -551,6 +570,73 @@ pub trait Write: Send + Sync {
     /// that takes no job, or a job that panicked.
     fn hand(&self, handing: Handing) -> Result<Observed, NotWritten>;
 
+    /// Takes `observed`, what the control of a part made of one line of a session of `harness`
+    /// (the module doc, A part that controls sessions), and returns once the batch is kept and the
+    /// projections of the hub reflect it. `read` is how [`Write::reading`] read the line; without it the
+    /// events pass the door as those of the hub's own jobs. A writer that serves no hub keeps nothing and
+    /// says so.
+    ///
+    /// # Errors
+    ///
+    /// Why the batch is not kept: the ingest failed, the error of the store, a keeper that takes no
+    /// job, or a job that panicked.
+    fn take(
+        &self,
+        harness: &HarnessName,
+        observed: Observed,
+        read: Option<LineRead>,
+    ) -> Result<(), NotWritten> {
+        let _ = (harness, observed, read);
+        Err(NotWritten::Lost)
+    }
+
+    /// What `observe` says of `line`, a line of a stream of a part, in that context: of the line as the
+    /// sanitizer of the home leaves it (`through.rs`). `None` from a writer that serves no hub.
+    fn reading(
+        &self,
+        line: &[u8],
+        observe: &mut dyn FnMut(&Cx<'_>, &[u8]) -> Observed,
+    ) -> Option<(Observed, LineRead)> {
+        let _ = (line, observe);
+        None
+    }
+
+    /// The text `text` of such a line as the log of the daemon may name it: with no value that the
+    /// sanitizer knows, and empty where it is withheld. A writer that serves no hub gives none of it.
+    fn masked(&self, text: &str) -> String {
+        let _ = text;
+        String::new()
+    }
+
+    /// Runs `observe` once with the context in which the daemon observes now (the module doc, A
+    /// part that controls sessions). It holds the lock of the projections of the hub meanwhile, so
+    /// `observe` calls nothing of the hub. A writer that serves no hub does not run it.
+    fn observing(&self, observe: &mut dyn FnMut(&Cx<'_>)) {
+        let _ = observe;
+    }
+
+    /// Gives the hub what answers the commands of the sessions
+    /// (`hive_api::contract::launch::COMMANDS`). A writer that serves no hub drops it.
+    fn steered_by(&self, commands: Box<dyn Serve>) {
+        let _ = commands;
+    }
+
+    /// Tells the hub what the part knows of the sessions that this home launched (`ruled.rs`), in
+    /// place of what it was told before. A writer that serves no hub drops it.
+    fn launched_by(&self, launches: Arc<dyn Launches>) {
+        let _ = launches;
+    }
+
+    /// A reader of the log of its own, for a part that reads it later than at its start
+    /// ([`parts::Log`](super::parts::Log) is lent for the start alone).
+    ///
+    /// # Errors
+    ///
+    /// Where the store gives none, and of a writer that serves no hub.
+    fn reader(&self) -> std::io::Result<Box<dyn Reader>> {
+        Err(std::io::Error::other("this writer reads no log"))
+    }
+
     /// Asks for a pass of the writer of shadow mode, once after a run of inputs that the part
     /// handed and that were kept (the module doc, A part that hands an input).
     fn ask_shadow(&self);
@@ -746,7 +832,7 @@ pub struct Through<S: Store>(pub Arc<Mutex<Hub<S>>>);
 
 impl<S> Write for Through<S>
 where
-    S: Store + Send,
+    S: OwnReader + Send,
     S::Reader: Send + Sync + 'static,
 {
     fn write(&self, job: PartJob) -> Result<(), NotWritten> {
@@ -778,6 +864,63 @@ where
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .flight()
+    }
+
+    fn take(
+        &self,
+        harness: &HarnessName,
+        observed: Observed,
+        read: Option<LineRead>,
+    ) -> Result<(), NotWritten> {
+        let waiting = with_the_turn(&self.0, |_| false, |hub| hub.take(harness, observed, read))?;
+        let kept = waiting.kept_now();
+        with_the_turn(&self.0, |_| true, |hub| hub.written(kept))
+    }
+
+    fn reading(
+        &self,
+        line: &[u8],
+        observe: &mut dyn FnMut(&Cx<'_>, &[u8]) -> Observed,
+    ) -> Option<(Observed, LineRead)> {
+        // The sanitizer reads the line with no lock held, as it reads the input of a hook.
+        let (doors, now) =
+            with_the_turn(&self.0, |_| false, |hub| (hub.doors(), hub.now_observed()));
+        let mut read = Some(doors.read(line));
+        let mut observed = None;
+        now.with(&mut |cx| {
+            let read = read.take();
+            observed = read.map(|read| read.line(line, &mut |line| observe(cx, line)));
+        });
+        observed
+    }
+
+    fn masked(&self, text: &str) -> String {
+        let doors = with_the_turn(&self.0, |_| false, |hub| hub.doors());
+        let line = serde_json::Value::from(text).to_string();
+        doors.read(line.as_bytes()).text(text)
+    }
+
+    fn observing(&self, observe: &mut dyn FnMut(&Cx<'_>)) {
+        let now = with_the_turn(&self.0, |_| false, |hub| hub.now_observed());
+        now.with(observe);
+    }
+
+    fn steered_by(&self, commands: Box<dyn Serve>) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .steered_by(commands);
+    }
+
+    fn launched_by(&self, launches: Arc<dyn Launches>) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .launched_by(launches);
+    }
+
+    fn reader(&self) -> std::io::Result<Box<dyn Reader>> {
+        super::parts::Log::reader(&*self.0)
     }
 
     fn looked(&self, look: Look) {

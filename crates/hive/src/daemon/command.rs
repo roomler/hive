@@ -21,6 +21,9 @@
 //! - Both end with 1 where an entry stands that this user may not change, once they have said how it
 //!   is taken away and done the rest: the daemon runs, or is stopped. Their last line says so
 //!   ([`REST_DONE`]), by which setup and undo go on.
+//! - `hive daemon keep` is the keeper of one session that Hive launched (`launched/keeper.rs`),
+//!   which the daemon starts detached and which outlives it. It reads what it keeps on its standard
+//!   input, and nobody else runs it, so [`USAGE`] does not name it. It ends as its session did.
 //!
 //! Where the home holds a key of the hooks of the type `http` (`hook_key.rs`), a profile of the
 //! home may send its hooks to the daemon in that form, and each such hook is lost while the daemon
@@ -89,6 +92,8 @@ use super::background::{Spawned, program, spawn_detached};
 use super::hook_key;
 use super::install::{self, ByEntry, Done, Entry, Installed, Locked, Warning};
 use super::kept::read_kept;
+use super::launched::keeper::{self, HELLO_WAIT};
+use super::launched::part::KEEP;
 use super::listen::{self, Config, HomeHeld};
 use super::lock::HomeLock;
 use super::logs::{LOG_FILE, LOGS};
@@ -169,6 +174,8 @@ pub enum Command {
     Install,
     /// Undo `install`.
     Uninstall,
+    /// Keep one launched session, as the daemon asks on the standard input.
+    Keep,
 }
 
 /// How the daemon serves in the foreground.
@@ -200,6 +207,7 @@ impl Command {
             ["--again", "--home", home] if !home.is_empty() => {
                 Some(Self::Again(Some(PathBuf::from(*home))))
             }
+            [KEEP] => Some(Self::Keep),
             flags => Self::run_of(flags).map(Self::Run),
         }
     }
@@ -301,6 +309,13 @@ pub fn run(
             errors,
         ),
         Command::Uninstall => uninstalled(home, &mut install::uninstall, output, errors),
+        Command::Keep => match keeper::standard_input() {
+            Ok(input) => {
+                let clock = Arc::new(SystemClock);
+                keeper::run(input, clock, keeper::bounds(), HELLO_WAIT)
+            }
+            Err(_) => ExitCode::FAILURE,
+        },
     }
 }
 
@@ -2487,6 +2502,14 @@ mod tests {
         );
     }
 
+    /// The keeper of a session is a word of its own, which the usage does not name: the daemon
+    /// alone runs it.
+    #[test]
+    fn the_word_keep_names_the_keeper_of_a_session_and_stands_in_no_usage() {
+        assert_eq!(Command::parse(&["keep"]), Some(Command::Keep));
+        assert!(!USAGE.contains(KEEP));
+    }
+
     #[test]
     fn a_flag_given_twice_and_an_unknown_word_name_no_command() {
         assert_eq!(Command::parse(&["--detached", "--detached"]), None);
@@ -2502,5 +2525,6 @@ mod tests {
         assert_eq!(Command::parse(&["--again", "--detached"]), None);
         assert_eq!(Command::parse(&["begin"]), None);
         assert_eq!(Command::parse(&["start", "now"]), None);
+        assert_eq!(Command::parse(&["keep", "now"]), None);
     }
 }

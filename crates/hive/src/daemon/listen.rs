@@ -518,6 +518,7 @@ use super::hub::{
 use super::ids;
 use super::keep::QUEUE_OF_JOBS;
 use super::kept::{self, KEPT_FILE, Kept, Took, read_kept, write_kept};
+use super::launching::OfThisHome;
 use super::live::{self, Feeding, Live, OwnReader, Ran};
 use super::lock::{HomeLock, NotTaken};
 use super::logs::{Rotating, Rotation, Stamped, says};
@@ -528,7 +529,7 @@ use super::placing::desk::Desk;
 use super::placing::laid::{self, Call, Laid, SoFar};
 use super::placing::step::holds_from;
 use super::readings;
-use super::ruled::{AskedBefore, Since};
+use super::ruled::{AskedBefore, Since, stated_in};
 use super::served::{Aside, Beside, Flight, Reading, Through, Write};
 use super::sources::{Deadline, created, pause, proof_bytes, token_bytes};
 use super::spool::{self, Cut, Drained, SPOOL, Spooled, UNREAD};
@@ -861,7 +862,13 @@ fn start_from(
                 std::env::home_dir(),
             )
             .keeping(&diagnostics, || Box::new(opened.store.reader()));
-            (Given::default(), Some(watching))
+            // Known before the first hook is served, and before the part takes them up again.
+            let launches = OfThisHome::kept_in(&config.home).placed_by(&opened.store.reader());
+            let given = Given {
+                launches: Some(Arc::new(launches)),
+                ..Given::default()
+            };
+            (given, Some(watching))
         }
     };
     // From here on a start that fails closes its store as a stop does.
@@ -1454,13 +1461,7 @@ pub fn serve_within(
     let started = started_parts(&home, &stands, &diagnostics, port, &hub, bounds.grace);
     let mut parts = match started {
         Ok(parts) => parts,
-        Err(error) => {
-            let _ = remove_api_file(&home);
-            let _ = closed(running);
-            close_takes(&takes);
-            let _ = standing.leave();
-            return Err(error);
-        }
+        Err(error) => return Err(unstarted(error, &standing, running, &takes)),
     };
     let first = Arc::clone(&standing);
     let heard = Arc::clone(&asked);
@@ -1714,6 +1715,28 @@ fn closed(running: Running) -> io::Result<()> {
         .stop()
         .and_then(SqliteStore::close)
         .map_err(|error: StoreError| io::Error::other(format!("the store did not close: {error}")))
+}
+
+/// Ends a daemon one of whose parts did not start, as `error` says, and gives the error of its end. Where
+/// the home at the path is another's by then, or none, which is a reason for a part not to start, it ends as
+/// the stop for that does: it leaves what is there, and says that its home is gone.
+fn unstarted(
+    error: io::Error,
+    standing: &Standing,
+    running: Running,
+    takes: &Mutex<Taken>,
+) -> io::Error {
+    let _ = standing.remove_api_file();
+    let _ = if standing.stands() {
+        closed(running)
+    } else {
+        let_the_store_go(running)
+    };
+    close_takes(takes);
+    match standing.leave() {
+        Err(gone) if !standing.stands() => gone,
+        _ => error,
+    }
 }
 
 /// Ends the writer thread of the store as [`closed`] does, and lets the store go without its close,
@@ -2062,13 +2085,14 @@ impl Drain {
             return None;
         }
         let call = Call::of(body)?;
+        let framed = stated_in(&hook.note);
         let ahead = with_the_turn(&self.hub, Hub::asks_the_router, |hub| {
             let since = Since {
                 at: hub.now(),
                 most: Duration::ZERO,
             };
             let holds = holds_from(hook.stamp.at, since.at);
-            holds.then(|| hub.reads_ahead(&hook.harness, call, since))?
+            holds.then(|| hub.reads_ahead(&hook.harness, call, since, Some(&framed)))?
         })?;
         let read = |reading: laid::Reading| reading.read(&SoFar::default());
         let laid = ahead.reading.map_or(Laid::Late, read);
@@ -3877,7 +3901,7 @@ where
         return None;
     };
     let (call, harness) = (Call::of(body)?, harness.to_owned());
-    let reads = move |hub: &mut Hub<S>| hub.reads_ahead(&harness, call, since);
+    let reads = move |hub: &mut Hub<S>| hub.reads_ahead(&harness, call, since, None);
     let ahead = on_the_hub_where(hub, Hub::asks_the_router, reads).await??;
     let deadline = ahead.deadline();
     let Some(reading) = ahead.reading else {
@@ -8979,8 +9003,9 @@ mod tests {
         stop(started).expect("the daemon stops");
     }
 
-    /// The start of the parts tells each how to ask whether the home stands: the importer, which
-    /// asks before each of its looks, asks by what the start was given.
+    /// The start of the parts tells each how to ask whether the home stands: the part of the launched
+    /// sessions, which asks as it starts, and the importer, which asks on its own thread before each of its
+    /// looks, ask by what the start was given.
     #[test]
     fn the_parts_of_a_daemon_ask_whether_the_home_stands() {
         let home = TestHome::new("parts-that-ask").expect("a home of the test");
@@ -8988,17 +9013,124 @@ mod tests {
         let (diagnostics, _said) = Diagnostics::new();
         let (asked, hears) = mpsc::channel();
         let stands: Stands = Arc::new(move || {
-            let _ = asked.send(());
+            let _ = asked.send(std::thread::current().id());
             false
         });
         let mut parts = started_parts(home.folder(), &stands, &diagnostics, 9, &started.hub, WAIT)
             .expect("the parts start");
-        hears.recv_timeout(WAIT).expect("a part asks");
+        let here = std::thread::current().id();
+        let (mut starts, mut importer) = (false, false);
+        while !(starts && importer) {
+            let by = hears.recv_timeout(WAIT).unwrap_or_else(|_| {
+                panic!("a part does not ask: as it starts {starts}, on its own thread {importer}")
+            });
+            starts |= by == here;
+            importer |= by != here;
+        }
         for part in parts.iter_mut().rev() {
             part.stop();
         }
         drop(parts);
         stop(started).expect("the daemon stops");
+    }
+
+    /// A daemon one of whose parts did not start says why, and removes its `api.json`. One whose home was
+    /// another's by then leaves that of the other daemon, and says that its home is gone.
+    #[test]
+    fn a_start_that_ends_leaves_what_is_there_where_the_home_is_another() {
+        for another in [false, true] {
+            let home = TestHome::new("unstarted").expect("a home of the test");
+            let (diagnostics, said) = Diagnostics::new();
+            let started = started_saying(&home, diagnostics.clone());
+            let takes = started
+                .hub
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .takes();
+            let standing = Standing::new(
+                home.folder().to_owned(),
+                started.lock,
+                diagnostics,
+                Arc::new(Notify::new()),
+            );
+            let api = home.folder().join(API_FILE);
+            if another {
+                std::fs::remove_file(home.folder().join(LOCK_FILE)).expect("the file goes");
+                std::fs::write(&api, "of another daemon").expect("its file");
+            }
+            let why = io::Error::other("the part does not start");
+            let error = unstarted(why, &standing, started.running, &takes).to_string();
+            assert_eq!(api.exists(), another, "the api.json, another {another}");
+            assert_eq!(
+                error.contains("deleted or replaced under it"),
+                another,
+                "{error}"
+            );
+            assert_eq!(
+                error.contains("the part does not start"),
+                !another,
+                "{error}"
+            );
+            let lines = said.taken();
+            assert_eq!(lines.contains("takes nothing more"), another, "{lines}");
+            if !another {
+                drop(started.hub);
+                let clock = SimulatedClock::new(
+                    Timestamp::from_unix_millis(1_893_456_000_000).expect("a time"),
+                );
+                let id = draw(&clock, &SeededEntropy::new(9)).expect("seeded entropy draws");
+                let roots = Roots::of_this_process();
+                let opened = SqliteStore::open(home.folder(), id, &roots, crate::cli::db::pause())
+                    .expect("the store opens");
+                assert!(opened.checked.is_none(), "the store was not closed");
+            }
+        }
+    }
+
+    /// The end of a daemon one of whose parts did not start, over a home that another took the place of,
+    /// removes no body there, though the store that goes had one of the same bytes to remove. No home that
+    /// is in use can be moved on Windows.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_that_ends_removes_no_body_of_another_home() {
+        let home = TestHome::new("unstarted-body").expect("a home of the test");
+        let away = TestHome::new("unstarted-body-away").expect("a place for it");
+        let other = TestHome::new("unstarted-body-other").expect("another home");
+        let (told, body) = mpsc::channel();
+        let started =
+            started_reading_kept(&home, Arc::new(ClaudeCode::observing()), |mut store| {
+                let body = one_body(&mut store);
+                // A folder in the place of the file keeps the removal waiting.
+                let place = place_of(&home, &body);
+                std::fs::remove_file(&place).expect("the file goes");
+                std::fs::create_dir(&place).expect("a folder takes its name");
+                assert!(store.remove_body(&body).expect("the body is removed"));
+                let there = place_of(&other, &body);
+                std::fs::create_dir_all(there.parent().expect("a folder")).expect("its folder");
+                std::fs::write(&there, b"a body").expect("the body of the other home");
+                told.send(body).expect("the test hears");
+                Log::start(store, QUEUE_OF_JOBS)
+            });
+        let body = body.recv().expect("the body");
+        std::fs::rename(home.folder(), away.folder()).expect("the home moves away");
+        std::fs::rename(other.folder(), home.folder()).expect("another takes its place");
+        let takes = started
+            .hub
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .takes();
+        let standing = Standing::new(
+            home.folder().to_owned(),
+            started.lock,
+            Diagnostics::new().0,
+            Arc::new(Notify::new()),
+        );
+        let why = io::Error::other("the part does not start");
+        let _ = unstarted(why, &standing, started.running, &takes);
+        assert!(
+            place_of(&home, &body).is_file(),
+            "the end removed a body of the other home"
+        );
     }
 
     /// A daemon whose lock file went, which every system lets a person remove, stops as well: no
@@ -13184,7 +13316,7 @@ mod tests {
                 };
                 let input = call("Agent", &format!("hangs-{n}"));
                 let input = Call::of(input.as_bytes()).expect("the call of a worker");
-                let ahead = hub.reads_ahead("claude-code", input, since);
+                let ahead = hub.reads_ahead("claude-code", input, since, None);
                 let reading = ahead.expect("the router is asked").reading;
                 reading.expect("so many may be under way")
             })

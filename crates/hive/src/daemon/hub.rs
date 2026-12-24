@@ -77,9 +77,9 @@
 //!
 //! # The rules
 //!
-//! The adapter is told the version that a hook states only where this home launched the session
-//! with that version (`ruled.rs`), and gives an ask only under a version that it was tested
-//! against. Where the adapter gives an ask of an input, the job asks the list of rules in force
+//! The adapter is told the version with which this home launched the session of a hook, whatever
+//! the hook states (`ruled.rs`), and gives an ask only under a version that it was tested against.
+//! Where the adapter gives an ask of an input, the job asks the list of rules in force
 //! (`crate::rules::daemon`, `crate::rules::hook`) after it observed the input and before it hands
 //! anything to the ingest, and waits [`ASK_MOST`] for it at most: a rule that panics or takes too
 //! long costs that wait, and gives the answer of a list that cannot be reached. Of a call that starts workers
@@ -101,7 +101,7 @@
 //! An input that the hub took before is answered as it was then (`ruled.rs`), and its decisions,
 //! which the first take wrote, are not written again. So is the input of a second hook of one
 //! firing whose first was asked, where both say the same of the call (`twins.rs`). Where they
-//! differ, and where the first was not asked, since it stated no version, the rules are asked of
+//! differ, and where the first was not asked, as one of the spool, the rules are asked of
 //! the second, and its batch holds their decisions alone. An ask
 //! that the list did not answer is said on the standard error, a line for each rule and minute at
 //! the most (`ruled.rs`).
@@ -198,8 +198,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hive_adapter::{
-    Adapter, Cx, EndedTurn, Input, Known, ObserveError, Observed, OpenCall, Skipped, Standing,
-    Tested, Tree as SessionTree,
+    Adapter, Cx, EndedTurn, HarnessVersion, Input, Known, ObserveError, Observed, OpenCall,
+    Skipped, Standing, Tested, Tree as SessionTree,
 };
 use hive_api::contract::command::{Accepted, COMMAND, command_id};
 use hive_api::contract::cursor::{AnyUuid, Cursor};
@@ -208,6 +208,7 @@ use hive_api::contract::door::{
 };
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::findings::FindingView;
+use hive_api::contract::launch;
 use hive_api::contract::live::{CONTENT_TYPE, Frame};
 use hive_api::contract::resource::Resource;
 use hive_api::contract::router::RouterSessionView;
@@ -305,7 +306,7 @@ use super::taken::Taken;
 use super::telemetry::{
     self, NotReceived, PART_RECORDS, Received, Receiver, Signal, TELEMETRY_MOST,
 };
-use super::through::{Appends, AsRead, Doors, JobDoor, Says, where_logged};
+use super::through::{Appends, AsRead, Doors, JobDoor, LineRead, Says, where_logged};
 use super::twins::{Door as HookDoor, Name, Twins};
 use super::unseen::{Fate, UNSEEN_FOR_MS, Unended, Unseen, held_past};
 use super::watch::{HARNESS_PROCESS, Held, Lost, Start, Watched, harness_process};
@@ -493,6 +494,10 @@ pub struct Hub<S: Store> {
     opened: Used,
     /// The crates that serve resources beside the server of phase 1 (`parts::serves`).
     serves: Vec<Box<dyn Serve>>,
+    /// What answers the commands of the sessions that Hive launched, by the ids of their routes
+    /// ([`launch::COMMANDS`]), once the part that holds those sessions gave it (`served.rs`, A part
+    /// that controls sessions).
+    steered: Option<Box<dyn Serve>>,
     /// The resources of the server of phase 1 whose routes go to the `Serve` that names them all
     /// the same: none but in a test of `served.rs`, where a route of phase 1 stands in for the
     /// route of a command, as the server serves every resource of phase 1.
@@ -619,9 +624,8 @@ pub struct Given {
     /// The rules that the daemon keeps (block B28, `crate::rules::daemon`), whose list in force the
     /// start made, or `None` for a hub without a list.
     pub rules: Option<Arc<Rules>>,
-    /// What the daemon knows of the sessions that this home launched, by which the version that a
-    /// hook states counts (`ruled.rs`), or `None` where it knows none: no version then counts, and
-    /// no rule answers a session.
+    /// What the daemon knows of the sessions that this home launched, whose hooks alone are asked of
+    /// the rules (`ruled.rs`), or `None` where it knows none.
     pub launches: Option<Arc<dyn Launches>>,
     /// The standing rules of the inbox in force (block B11, `defined.rs`); by default none.
     pub standing: Arc<InForce>,
@@ -1967,6 +1971,7 @@ where
             hook_keys: given.hook_keys.unwrap_or_else(|| Arc::new(Keys::none())),
             opened: Used::default(),
             serves: parts::serves(),
+            steered: None,
             handed: Vec::new(),
             commands: Arc::default(),
             once,
@@ -2419,9 +2424,8 @@ where
         self.asks_within = within;
     }
 
-    /// Knows the launches of `launches`.
-    #[cfg(test)]
-    pub(crate) fn launched_by(&mut self, launches: Arc<dyn Launches>) {
+    /// Knows the launches of `launches` from now on, in place of those that it knew.
+    pub fn launched_by(&mut self, launches: Arc<dyn Launches>) {
         self.launches = Some(launches);
     }
 
@@ -2437,7 +2441,7 @@ where
     /// Hands what the hub says to a writer of diagnostics of its own, and gives the queue of that
     /// writer, which a test reads (`Queue::taken`).
     #[cfg(test)]
-    fn own_queue(&mut self) -> super::diagnostics::Queue {
+    pub(crate) fn own_queue(&mut self) -> super::diagnostics::Queue {
         let (diagnostics, queue) = Diagnostics::new();
         self.diagnostics = diagnostics;
         queue
@@ -3102,19 +3106,22 @@ where
     /// hub takes its hook and with no lock held (`placing/laid.rs`), and how long the hook waits for it, whose
     /// request came at `since`. `None` where the list in force does not hold the rule of the router, which
     /// alone asks for it, and for a session about whose calls no list is asked: one that the person started,
-    /// and one in a version that Hive was not tested with.
+    /// and one in a version that Hive was not tested with. A hook of the spool gives what its frame states of
+    /// that version as `framed`, and a hook that is posted gives `None` ([`ruled::known`]).
     pub fn reads_ahead(
         &self,
         harness: &str,
         call: laid::Call,
         since: Since,
+        framed: Option<&Option<HarnessVersion>>,
     ) -> Option<laid::Ahead> {
         let asker = self.rules.as_ref()?.asker();
         let placing = self.placing.as_ref().filter(|_| self.asks_the_router())?;
         let mut adapters = self.adapters.iter().map(|adapter| adapter.declaration());
         let of = adapters.find(|of| of.harness.as_str() == harness)?;
-        let launches = self.launches.as_ref()?;
-        of.tested(&launches.version(harness, call.session.as_str())?)
+        let launches = self.launches.as_deref()?;
+        let session = call.session.as_str();
+        of.tested(&ruled::launched_with(harness, session, framed, launches)?)
             .ok()?;
         let here = self.installation.node;
         let known = SessionTree::by_hand(&of.harness, of.session_ids, here, &call.session);
@@ -3367,12 +3374,18 @@ where
 
     /// The `Serve` that answers what `reached` reaches (`served.rs`), and its route: the one that names
     /// its resource, where the server of phase 1 does not serve that resource or a test handed it to a
-    /// `Serve`. `None` for any other route, and where no `Serve` names it that stands with the setting
-    /// steer as it is.
+    /// `Serve`. A command of a session is answered by the part that holds the sessions, once it runs,
+    /// and the other routes of their resource stay the server's. `None` for any other route, and where
+    /// no `Serve` names it that stands with the setting steer as it is.
     fn served_by(&self, reached: &Reached<'_>) -> Option<(&dyn Serve, &'static Route)> {
         let (Reached::Credential { route, .. } | Reached::Code { route, .. }) = reached else {
             return None;
         };
+        if let (Reached::Credential { .. }, Some(steered)) = (reached, &self.steered)
+            && launch::COMMANDS.contains(&route.id)
+        {
+            return Some((steered.as_ref(), *route));
+        }
         let resource = &route.resource;
         if server::SERVES.contains(resource) && !self.handed.contains(resource) {
             return None;
@@ -3670,6 +3683,7 @@ where
         let back = self.back();
         let settle = fold::Back::settle(back.as_ref(), |_| {});
         let (hub_clock, hub_entropy) = (Arc::clone(&self.clock), Arc::clone(&self.entropy));
+        let launches = self.launches.clone();
         let job = move |writer: &mut S, view: Viewing<S>| {
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
             viewed.catch_up(writer, view)?;
@@ -3688,6 +3702,10 @@ where
                     at: clock.now(),
                     hiding: None,
                     beside: None,
+                    launched: Some(LaunchedOf::new(
+                        &adapter.declaration().harness,
+                        launches.as_deref(),
+                    )),
                 };
                 let cx = Cx::new(node, clock, entropy, &known).with_person(Some(person));
                 let observed = adapter.observe(input(read), &cx).map_err(StoreError::new)?;
@@ -3712,6 +3730,7 @@ where
                     &sources,
                     &viewed,
                     (node, person),
+                    launches.as_deref(),
                 );
             }
             let (clock, entropy) = taking.sources();
@@ -3786,6 +3805,110 @@ where
     /// without a list.
     pub fn rules(&self) -> Option<Arc<Rules>> {
         self.rules.clone()
+    }
+
+    /// Hands what the control of a part made of one line of a session of `harness` to the ingest
+    /// on the writer of the store (`served.rs`, A part that controls sessions), filed as the events
+    /// of an input that a part hands are filed ([`Hub::hand`]), with the words of each request for a
+    /// permission and the item that asks the person. It gives the wait for the job, which
+    /// [`Hub::written`] takes back once it is kept. The batch asks only to be written, as that of a
+    /// hook: a crash of the node loses it together with what came after it, and the stream is read
+    /// again from its start. The events pass the door by which the line was `read`, as those of a hook, and
+    /// that of the hub's own jobs where none is given.
+    ///
+    /// # Errors
+    ///
+    /// Why the keeper took no job.
+    pub fn take(
+        &mut self,
+        harness: &HarnessName,
+        mut observed: Observed,
+        read: Option<LineRead>,
+    ) -> Result<Waiting, NotWritten> {
+        let harness = harness.clone();
+        let (through, withheld) = read.map_or_else(|| (self.through(), None), LineRead::into_parts);
+        if let Some(withheld) = withheld {
+            self.diagnostics
+                .say(withheld_line(harness.as_str(), &withheld));
+        }
+        let through = through.resolving(&self.resolve);
+        let taking = Taking::of(None, (&self.clock, &self.entropy), through);
+        let declarations = Arc::clone(&self.declarations);
+        let checkouts = self.checkouts.clone();
+        let node = self.installation.node;
+        let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
+        let inbox = self.inbox();
+        let back = self.back();
+        let settle = fold::Back::settle(back.as_ref(), |_| {});
+        let job = move |writer: &mut S, view: Viewing<S>| {
+            let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
+            viewed.catch_up(writer, view)?;
+            // A group that folded and that the events name comes back into the writer's tree before
+            // they are taken (`fold.rs`, one door back). They were observed before the job, and
+            // their ids are those that the harness's own ids derive, so what the store holds
+            // already is taken once.
+            if let Some(back) = &back {
+                back.door(&mut viewed, writer, view, &observed.events)?;
+            }
+            // What the session asks to do in a request goes with it, for the person to read before they
+            // answer, as for a hook.
+            let asked = std::mem::take(&mut observed.asked);
+            reported(inbox.as_ref(), &mut observed.events, asked, writer)?;
+            let seen: Vec<SeenSession> = observed.seen.iter().cloned().map(seen_of).collect();
+            let declarations = {
+                let viewed = &mut *viewed;
+                checkouts
+                    .as_deref()
+                    .and_then(|checkouts| {
+                        // The harness that Hive started says its own folder, as a hook does.
+                        let known = (&viewed.tree, &mut viewed.asked);
+                        declared_below(checkouts, &taking.through, &seen, known, node)
+                    })
+                    .unwrap_or(declarations)
+            };
+            let around = taking.around(declarations.as_ref());
+            ingest
+                .take_given_of(
+                    Some(&harness),
+                    Handed {
+                        events: observed.events,
+                        seen,
+                    },
+                    &viewed.tree,
+                    writer,
+                    &around,
+                )
+                .map_err(not_taken)?;
+            // The item of a request is raised in the job that writes the request: a session that waits
+            // for its answer has no later hook that would raise it.
+            inboxed(
+                inbox.as_ref(),
+                &mut viewed,
+                writer,
+                view,
+                (ingest, node),
+                &around,
+                None,
+            )?;
+            Ok(Took::Written)
+        };
+        self.hand_off_counted(job, settle, Durability::Written, false)
+    }
+
+    /// What an observation of a part's own reads of the daemon now ([`ObservedNow::with`]).
+    pub fn now_observed(&self) -> ObservedNow {
+        ObservedNow {
+            node: self.installation.node,
+            person: self.installation.person,
+            clock: Arc::clone(&self.clock),
+            entropy: Arc::clone(&self.entropy),
+            projections: self.projections_apart(),
+        }
+    }
+
+    /// Takes what answers the commands of the sessions that Hive launched.
+    pub fn steered_by(&mut self, commands: Box<dyn Serve>) {
+        self.steered = Some(commands);
     }
 
     /// The jobs of the hub that the keeper holds, to which an input of a part gives way.
@@ -4300,11 +4423,9 @@ where
         let settle = fold::Back::settle(back.as_ref(), settle);
         let inbox = self.inbox();
         let watch = Arc::clone(&self.watch);
-        let (stated, since, before) = match origin {
-            Origin::Spooled(note, ..) => (ruled::stated_in(note), None, None),
-            Origin::Posted(since, _, _, before) => {
-                (ruled::stated(request.headers), Some(since), before)
-            }
+        let (framed, since, before) = match origin {
+            Origin::Spooled(note, ..) => (Some(ruled::stated_in(note)), None, None),
+            Origin::Posted(since, _, _, before) => (None, Some(since), before),
         };
         let laid = origin.laid().cloned();
         let is_live = matches!(origin, Origin::Posted(..));
@@ -4324,7 +4445,7 @@ where
         let asks_within = self.asks_within;
         let launches = self.launches.clone();
         let job = move |writer: &mut S, view: Viewing<S>| {
-            let stated = ruled::known(stated, &harness, &body, launches.as_deref());
+            let stated = ruled::known(&harness, &body, framed.as_ref(), launches.as_deref());
             let mut taking = taking;
             let read = masked.as_ref().map_or(&body[..], |masked| &masked.text);
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
@@ -4353,6 +4474,10 @@ where
                     at: taking.sources().0.now(),
                     hiding: hiding.as_ref(),
                     beside: None,
+                    launched: Some(LaunchedOf::new(
+                        &adapter.declaration().harness,
+                        launches.as_deref(),
+                    )),
                 };
                 let mut observed = {
                     let (clock, entropy) = taking.sources();
@@ -4410,6 +4535,7 @@ where
                     &sources,
                     &viewed,
                     (node, person),
+                    launches.as_deref(),
                 );
             }
             let Observed {
@@ -4752,6 +4878,7 @@ where
                     at: clock.now(),
                     hiding: None,
                     beside: Some((session, opened.as_slice())),
+                    launched: Some(LaunchedOf::new(named, launches.as_deref())),
                 };
                 let cx = Cx::new(node, clock, entropy, &known).with_person(Some(person));
                 if end.harness == harness
@@ -4932,6 +5059,7 @@ where
         let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
         let back = self.back();
         let settle = fold::Back::settle(back.as_ref(), |_| {});
+        let launches = self.launches.clone();
         let job = move |writer: &mut S, view: Viewing<S>| {
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
             viewed.catch_up(writer, view)?;
@@ -4944,6 +5072,9 @@ where
                     at: clock.now(),
                     hiding: None,
                     beside: None,
+                    launched: named
+                        .as_ref()
+                        .map(|harness| LaunchedOf::new(harness, launches.as_deref())),
                 };
                 let cx = Cx::new(node, clock, entropy, &known).with_person(Some(person));
                 let Received {
@@ -6490,11 +6621,13 @@ fn skip_line(harness: &str, skipped: &Skipped) -> String {
 /// What the daemon knows of the sessions, for an adapter: those that Hive launched and ended, and
 /// those whose start the log holds.
 ///
-/// Hive launches no session and ends none before block B32, so the daemon knows none. The tree
+/// A session that Hive launched is answered with the run and the agent of its launch, so that its
+/// hooks, its transcript and its telemetry say the same of it as its stream does, and a request of
+/// which a hook and the stream both tell is one ([`LaunchedOf`]). The tree
 /// holds the sessions that the person started by hand too, but the contract asks for the sessions
 /// that Hive launched, and an adapter, or a later block, may read a tree that it is given as a
-/// launch. So a session is answered `None` whatever the tree holds of it, and the adapter derives
-/// the tree of a session started by hand from the harness's own id of it. Whether a session
+/// launch. So such a session is answered `None` whatever the tree holds of it, and the adapter derives
+/// its tree from the harness's own id of it. Whether a session
 /// started is the tree's to answer, for a session by hand as for any: the log holds its start.
 ///
 /// When a session ended ([`Known::ended_at`]) is the end of it that stands in that tree, from any
@@ -6518,6 +6651,66 @@ struct KnownSessions<'t> {
     /// What a late input opened in a session, told as standing beside what the log holds, where
     /// the input is that of an end taken again.
     beside: Option<(SessionId, &'t [Opens])>,
+    /// The sessions of the harness of the input that Hive launched, or `None` for an observation of
+    /// the part that holds them, which answers them itself (`launched/part.rs`).
+    launched: Option<LaunchedOf<'t>>,
+}
+
+/// The sessions of one harness that Hive launched. The log knows one by its `session.launched`, once
+/// it holds the starts of the session and of its agent, also after the session ended or the person
+/// took it up by hand. Until then the part knows it, which held it before its process began.
+#[derive(Clone, Copy)]
+struct LaunchedOf<'t> {
+    harness: &'t HarnessName,
+    launches: Option<&'t dyn Launches>,
+}
+
+impl<'t> LaunchedOf<'t> {
+    fn new(harness: &'t HarnessName, launches: Option<&'t dyn Launches>) -> Self {
+        Self { harness, launches }
+    }
+
+    /// The run, the agent and the session of the session that the harness names `id`, where Hive
+    /// launched it.
+    fn session(&self, tree: &Tree, id: &ExternalId) -> Option<SessionTree> {
+        tree.session_of(self.harness, id)
+            .filter(|(_, _, session)| tree.launched(*session))
+            .map(|(run, agent, session)| SessionTree::new(run, agent, session))
+            .or_else(|| self.launches?.tree(self.harness.as_str(), &id.reported()))
+    }
+}
+
+/// What an observation of a part's own reads of the daemon (`served.rs`, A part that controls
+/// sessions), taken under the lock of the hub and read without it.
+pub struct ObservedNow {
+    node: NodeId,
+    person: PersonId,
+    clock: Arc<dyn Clock>,
+    entropy: Arc<dyn Entropy>,
+    projections: Apart,
+}
+
+impl ObservedNow {
+    /// Runs `observe` once over the projections of the hub as they stand, under their lock and with the
+    /// turn at them (`turn.rs`), as whoever holds no lock of the hub.
+    pub fn with(&self, observe: &mut dyn FnMut(&Cx<'_>)) {
+        let followers = self.projections.lock();
+        let known = KnownSessions {
+            tree: tree_of(&followers),
+            open: one_of::<Outstanding>(&followers),
+            at: self.clock.now(),
+            hiding: None,
+            beside: None,
+            launched: None,
+        };
+        let cx = Cx::new(
+            self.node,
+            self.clock.as_ref(),
+            self.entropy.as_ref(),
+            &known,
+        );
+        observe(&cx.with_person(Some(self.person)));
+    }
 }
 
 /// The ends of turns that a stamped input is not told, since the hub keeps their inputs and takes
@@ -6614,6 +6807,7 @@ fn as_it_came(
     sources: &Drawn,
     viewed: &Viewed,
     (node, person): (NodeId, PersonId),
+    launches: Option<&dyn Launches>,
 ) {
     let (clock, entropy) = sources.sources();
     let known = KnownSessions {
@@ -6622,6 +6816,7 @@ fn as_it_came(
         at: clock.now(),
         hiding: None,
         beside: None,
+        launched: Some(LaunchedOf::new(&adapter.declaration().harness, launches)),
     };
     let cx = Cx::new(node, clock, entropy, &known).with_person(Some(person));
     if let Ok(came) = adapter.observe(came, &cx) {
@@ -6658,12 +6853,11 @@ fn ends_of(
 }
 
 impl Known for KnownSessions<'_> {
-    /// Hive launches no session before block B32.
-    fn session(&self, _harness_id: &ExternalId) -> Option<SessionTree> {
-        None
+    fn session(&self, harness_id: &ExternalId) -> Option<SessionTree> {
+        self.launched?.session(self.tree, harness_id)
     }
 
-    /// Hive ends no session before block B32.
+    /// The control that ends a launched session writes its end from its stream.
     fn ended(&self, _session: SessionId) -> Option<EndCause> {
         None
     }
@@ -8757,7 +8951,7 @@ mod tests {
             .tree()
             .session_of(&harness(), &id)
             .expect("the tree holds the session that the person started");
-        let tree = hub.tree();
+        let (tree, harness) = (hub.tree(), harness());
         let open = super::Outstanding::default();
         let known = KnownSessions {
             tree: &tree,
@@ -8765,6 +8959,7 @@ mod tests {
             at: start(),
             hiding: None,
             beside: None,
+            launched: Some(super::LaunchedOf::new(&harness, None)),
         };
         assert_eq!(known.session(&id), None, "no session that Hive launched");
         assert_eq!(known.ended(session), None, "no session that Hive ended");
@@ -8803,6 +8998,7 @@ mod tests {
                 at: start(),
                 hiding: None,
                 beside: None,
+                launched: None,
             };
             known.ended_at(session)
         };

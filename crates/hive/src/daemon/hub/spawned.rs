@@ -33,7 +33,8 @@
 //!
 //! An input that the hub took before writes none of this, since its first take did, and the desk keeps
 //! what it held for it. The second of the two hooks of one firing writes what the first could not
-//! (`twins.rs`): the first may state no version of its harness, and is then asked nothing.
+//! (`twins.rs`): the first may come before the hub knows that Hive launched the session, and is then
+//! asked nothing.
 
 use std::cell::Cell;
 use std::sync::atomic::AtomicUsize;

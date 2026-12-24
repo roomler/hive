@@ -1,22 +1,27 @@
 //! What the job of a hook reads for the rules (block B28, `crate::rules`), beside the input: the
-//! version of the harness that the hook states, and the cache of the session that asks. And what it
+//! version of the harness of a launched session, and the cache of the session that asks. And what it
 //! keeps of their answers: the answer to each input of late, and when a rule was last said not to
 //! be reached.
 //!
-//! # The version that a hook states
+//! # The version of a launched session
 //!
 //! The body of a hook of some harnesses names no version of its harness, and an adapter gives an
 //! ask, and a reply that says more than go on, only under a version that it was tested against
-//! (`hive_adapter::Input::stated`). So the shim of a session that Hive launched states the version
-//! that the launch knows, by the header [`HARNESS_VERSION`] (`cli/hook`), and the frame of the spool keeps it
-//! (`spool.rs`, [`Note::stated`]). A header that is empty, given twice or no text of a version
-//! states nothing, and never refuses the hook: such a hook is observed, and no rule steers it.
+//! (`hive_adapter::Input::stated`). The daemon knows the version with which its home launched a
+//! session ([`Launches`]), and gives the adapter that one beside each hook of the session
+//! ([`known`]). A session that this home did not launch has none: its hooks are observed, and no
+//! rule steers them.
 //!
-//! What a hook states is the word of whoever posts it, and any session of the node can post one.
-//! So the version counts only where the daemon knows it as well ([`known`]): this home launched the
-//! session that the input names, and with that version ([`Launches`]). A session that was not
-//! launched gains nothing by naming a version, and one that names another version than its launch
-//! is asked nothing. The adapter is told only a version that counts.
+//! What a hook states of its version, by the header `HARNESS_VERSION` of the shim (`cli/hook`), is
+//! the word of whoever posts it, and decides nothing here. A session that was not launched gains
+//! nothing by naming a version, and one that was launched cannot take itself out of the rules by
+//! naming none or another one. It gains no yes either: the list refuses and holds, and never
+//! grants (`hive_rules::contract::Go`).
+//!
+//! The frame of a hook of the spool is asked of no rule. Its version says there which hook it was:
+//! the one of the launch, whose answer the harness waits for, states the version of the launch
+//! (`spool.rs`, [`Note::stated`]). The answer of any other did nothing, so no decision is recorded
+//! of it.
 //!
 //! # The cache that the guard reads
 //!
@@ -111,7 +116,7 @@
 use core::time::Duration;
 use std::collections::{BTreeMap, VecDeque};
 
-use hive_adapter::HarnessVersion;
+use hive_adapter::{HarnessVersion, Tree};
 use hive_claude::adapter::HARNESS;
 use hive_core::clock::draw;
 use hive_core::event::rule::{self, Done};
@@ -130,7 +135,7 @@ use serde::Deserialize;
 
 use super::spool::Note;
 use super::stamp::{Stamp, StampClock};
-use crate::cli::hook::{ANSWER_WAIT, HARNESS_VERSION, WAITED_ANSWER_WAIT};
+use crate::cli::hook::{ANSWER_WAIT, WAITED_ANSWER_WAIT};
 use crate::rules::fallback::CLOSED_WAIT;
 use crate::rules::hook::{self as way_back, Decided, decisions};
 use crate::rules::ids::RuleEntropy;
@@ -530,19 +535,6 @@ impl Unasked {
     }
 }
 
-/// The version that the headers of a hook state, or `None` where they state none that reads (the
-/// module doc).
-pub fn stated(headers: &[(&str, &str)]) -> Option<HarnessVersion> {
-    let mut given = headers
-        .iter()
-        .filter(|(name, _)| name.eq_ignore_ascii_case(HARNESS_VERSION))
-        .map(|(_, value)| *value);
-    match (given.next(), given.next()) {
-        (Some(text), None) => HarnessVersion::from_reported(text).ok(),
-        _ => None,
-    }
-}
-
 /// The version that the frame of a hook of the spool keeps, or `None` where it keeps none that
 /// reads.
 pub fn stated_in(note: &Note) -> Option<HarnessVersion> {
@@ -556,6 +548,23 @@ pub trait Launches: Send + Sync {
     /// the thread of the keeper, so it answers from memory. The word of a session is no source of
     /// it.
     fn version(&self, harness: &str, session: &str) -> Option<HarnessVersion>;
+
+    /// The same of a session that may have ended since, as far as the daemon still knows it: a hook
+    /// of the spool may come long after its session. A hook that is posted is of a session that
+    /// goes on, and one that ended and goes on again was taken up by hand, so it is not asked for
+    /// this.
+    fn launched_once(&self, harness: &str, session: &str) -> Option<HarnessVersion> {
+        self.version(harness, session)
+    }
+
+    /// The run, the agent and the session of the session that the harness `harness` names
+    /// `session`, where this home launched it and the daemon still knows that beside the log. It is
+    /// asked as [`Launches::version`] is, and a session is the same whoever goes on with it, so it
+    /// is told of a session of the spool too. `None` where the daemon knows it by the log alone.
+    fn tree(&self, harness: &str, session: &str) -> Option<Tree> {
+        let _ = (harness, session);
+        None
+    }
 }
 
 /// The session that the input of a hook names.
@@ -564,20 +573,34 @@ struct Named {
     session_id: String,
 }
 
-/// The version `stated` beside `body`, an input of a hook of `harness`, where it counts: `launches`
-/// knows that this home launched the session of the input with that version (the module doc).
-/// `None` otherwise, and where the hub knows no launches.
+/// The version with which this home launched the session that `body` names, an input of a hook of
+/// `harness`, as `launches` knows it (the module doc). `None` for any other session, and where the
+/// hub knows no launches. Of a hook of the spool, whose frame states `framed`, it is `None` too
+/// unless the frame states that version.
 pub fn known(
-    stated: Option<HarnessVersion>,
     harness: &str,
     body: &[u8],
+    framed: Option<&Option<HarnessVersion>>,
     launches: Option<&dyn Launches>,
 ) -> Option<HarnessVersion> {
-    let (stated, launches) = (stated?, launches?);
+    let launches = launches?;
     let named: Named = serde_json::from_slice(body).ok()?;
-    launches
-        .version(harness, &named.session_id)
-        .filter(|launched| *launched == stated)
+    launched_with(harness, &named.session_id, framed, launches)
+}
+
+/// [`known`], of the session that the harness names `session`.
+pub fn launched_with(
+    harness: &str,
+    session: &str,
+    framed: Option<&Option<HarnessVersion>>,
+    launches: &dyn Launches,
+) -> Option<HarnessVersion> {
+    match framed {
+        None => launches.version(harness, session),
+        Some(framed) => launches
+            .launched_once(harness, session)
+            .filter(|launched| framed.as_ref() == Some(launched)),
+    }
 }
 
 /// What the shim did of a hook of the spool, which no daemon answered in time.
@@ -1037,24 +1060,6 @@ mod tests {
             assert!(not.line().contains(says), "{}", not.line());
             assert_eq!((not.point(), not.went()), (point, Went::On));
         }
-    }
-
-    #[test]
-    fn a_header_states_the_version_that_it_gives_once_and_nothing_else() {
-        let of =
-            |headers: &[(&str, &str)]| stated(headers).map(|version| version.as_str().to_owned());
-        assert_eq!(
-            of(&[("Host", "h"), ("hive-harness-version", "2.1.4")]),
-            Some("2.1.4".to_owned())
-        );
-        assert_eq!(of(&[("Host", "h")]), None, "none is given");
-        assert_eq!(of(&[(HARNESS_VERSION, "")]), None, "an empty one");
-        assert_eq!(of(&[(HARNESS_VERSION, "2.1 4")]), None, "no version");
-        assert_eq!(
-            of(&[(HARNESS_VERSION, "2.1.4"), (HARNESS_VERSION, "2.1.4")]),
-            None,
-            "given twice"
-        );
     }
 
     /// An end that comes after a refused one is let go where the list gave no answer. What a rule
