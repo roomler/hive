@@ -40,12 +40,25 @@ export function laterProblems(blocks) {
   return problems;
 }
 
+// The day on which the phase of a block was postponed, or null. The mark is in plan/rates.mjs.
+export const postponedOn = (b) => PHASES[b.phase].postponed || null;
+
+// The blocks of the phases that are not postponed: what is built now, and what the calendar holds.
+export const current = (plan) => plan.blocks.filter((b) => !postponedOn(b));
+
+// What is wrong with the marks of the postponed phases, as sentences.
+export const postponedProblems = (phases) => phases.filter((ph, i) => i > 0 && phases[i - 1].postponed && !ph.postponed).map((ph) => `phase ${ph.n}: follows a postponed phase and is not postponed`);
+
+// The acceptance whose days of use those of this one may run inside, or null.
+export const insideOf = (plan, b) => (b.accept && b.accept.inside ? plan.accept[b.phase - 1] : null);
+
 // What an acceptance starts after, in words: every block of its phase but those it leaves to the next
 // acceptance, and the blocks that the acceptance before it left to it. `name` writes a block.
 export function acceptAfter(plan, b, name) {
   const but = laterOf(b);
   const left = laterOf(plan.accept[b.phase - 1]);
-  return `every block of phase ${b.phase}${but.length ? " but " + but.map(name).join(", ") : ""}${left.length ? ", and " + left.map(name).join(", ") + " of phase " + (b.phase - 1) : ""}`;
+  const inside = insideOf(plan, b);
+  return `every block of phase ${b.phase}${but.length ? " but " + but.map(name).join(", ") : ""}${left.length ? ", and " + left.map(name).join(", ") + " of phase " + (b.phase - 1) : ""}${inside ? ", and all that " + name(inside.id) + " starts after" : ""}`;
 }
 
 export function load() {
@@ -97,16 +110,21 @@ export function load() {
   // acceptance blocks: one per phase from 1 on, depending on everything of its phase and on the acceptance before it.
   // `accept.later` names blocks of its phase that it does not start after. Each of them is closed before the
   // acceptance of the next phase starts instead, which then starts after it.
+  // `accept.inside` lets the days of use of an acceptance run inside those of the one before it. It then starts
+  // after all that the one before it starts after, and joins that one: it is not closed before it.
   const accept = {};
   for (const b of blocks) if (b.accept) accept[b.phase] = b;
   for (const p of PHASES) if (p.n >= 1 && !accept[p.n]) problems.push(`phase ${p.n}: no acceptance block`);
-  problems.push(...laterProblems(blocks));
+  problems.push(...laterProblems(blocks), ...postponedProblems(PHASES));
   for (const b of blocks) {
     b.depsOwn = [...b.deps];
     if (!b.accept) continue;
     const mine = blocks.filter((x) => x.phase === b.phase && x.id !== b.id && !laterOf(b).includes(x.id)).map((x) => x.id);
     const left = laterOf(accept[b.phase - 1]);
-    b.deps = [...new Set([...b.deps, ...mine, ...(accept[b.phase - 1] ? [accept[b.phase - 1].id] : []), ...left])];
+    const prev = accept[b.phase - 1];
+    if (b.accept.inside && !prev) { problems.push(`${b.id}: its days of use have no acceptance before it to run inside`); continue; }
+    b.deps = [...new Set([...b.deps, ...mine, ...(b.accept.inside ? prev.deps : prev ? [prev.id] : []), ...left])];
+    if (b.accept.inside) b.after = [...b.after, prev.id];
   }
   const freeze = blocks.find((b) => b.freeze);
   if (!freeze) problems.push("no block declares the contract freeze");
@@ -186,11 +204,13 @@ export function earlier(plan, id, joins = false, seen = new Set()) {
   return seen;
 }
 
+// An acceptance whose days of use run inside those of another stands in a wave after it, because it closes after it.
 export function waves(plan, rule = "ahead") {
   const level = {};
   const of = (id) => {
     if (level[id] !== undefined) return level[id];
-    const pre = before(plan, plan.byId[id], rule);
+    const b = plan.byId[id];
+    const pre = [...before(plan, b, rule), ...(b.accept ? b.after : [])];
     level[id] = pre.length ? 1 + Math.max(...pre.map(of)) : 0;
     return level[id];
   };
@@ -198,10 +218,12 @@ export function waves(plan, rule = "ahead") {
   return plan;
 }
 
-// A calendar: which block runs when, with at most `width` agents at work.
+// A calendar: which block runs when, with at most `width` agents at work. The postponed phases are not in it.
 // With `early`, that many agents are at work until phase 1 is built, and `width` after that.
 export function schedule(plan, { width, rule = "ahead", early = null }) {
-  const { blocks, byId } = plan;
+  const { byId } = plan;
+  const blocks = current(plan);
+  const phases = PHASES.filter((ph) => !ph.postponed);
   const pre = Object.fromEntries(blocks.map((b) => [b.id, before(plan, b, rule)]));
   // priority: the longest chain of wall clock that still hangs on a block
   const succ = Object.fromEntries(blocks.map((b) => [b.id, []]));
@@ -258,17 +280,32 @@ export function schedule(plan, { width, rule = "ahead", early = null }) {
         if (r.join) cause[r.id] = b.after.slice().sort((x, y) => end[y] - end[x])[0];
       }
     }
+    // an acceptance that waits for the one its days ran inside closes with it, and has nothing to join
+    for (const id of [...parked]) {
+      const b = byId[id];
+      if (!b.accept || !b.after.every(done)) continue;
+      parked.delete(id);
+      end[id] = t;
+      cause[id] = b.after.slice().sort((x, y) => end[y] - end[x])[0];
+    }
   }
   const firstBuiltAt = Math.max(...blocks.filter((b) => b.phase <= 1 && !b.accept).map((b) => end[b.id]));
   const last = blocks.slice().sort((a, b) => end[b.id] - end[a.id])[0];
   const path = [];
   for (let id = last.id; id; id = cause[id]) path.unshift(id);
-  const phaseOf = (pick) => Object.fromEntries(PHASES.map((p) => [p.n, Math.max(...blocks.filter((b) => b.phase === p.n && pick(b)).map((b) => end[b.id]))]));
-  const phaseStart = Object.fromEntries(PHASES.map((p) => [p.n, Math.min(...blocks.filter((b) => b.phase === p.n).map((b) => start[b.id]))]));
+  const phaseOf = (pick) => Object.fromEntries(phases.map((p) => [p.n, Math.max(...blocks.filter((b) => b.phase === p.n && pick(b)).map((b) => end[b.id]))]));
+  const phaseStart = Object.fromEntries(phases.map((p) => [p.n, Math.min(...blocks.filter((b) => b.phase === p.n).map((b) => start[b.id]))]));
+  // the days of use, where a day that two phases are in use counts once
+  let use = 0, until = 0;
+  for (const b of blocks.filter((x) => x.accept).sort((x, y) => start[x.id] - start[y.id])) {
+    const z = start[b.id] + b.accept.days * DAY_HOURS;
+    use += Math.max(0, z - Math.max(start[b.id], until));
+    until = Math.max(until, z);
+  }
   return {
     width, rule, start, end, hours: t, days: t / DAY_HOURS, peak, path,
     phaseStart, phaseBuilt: phaseOf((b) => !b.accept), phaseEnd: phaseOf(() => true),
-    busy: agentHours / room, slotHours: agentHours, firstBuiltAt,
+    use, busy: agentHours / room, slotHours: agentHours, firstBuiltAt,
   };
 }
 

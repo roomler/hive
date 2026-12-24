@@ -1,6 +1,6 @@
 // Renders a block of the plan as the text of its ticket, and the "Build plan" ticket that holds them all.
 // Pure functions: nothing here reads a file or calls the tracker.
-import { before, earlier, gateOf, laterOf, totals, schedule, money, hours, size, dur, personTime, percent } from "./lib.mjs";
+import { before, current, earlier, gateOf, insideOf, laterOf, totals, schedule, money, hours, size, dur, personTime, percent } from "./lib.mjs";
 import { MAP, ownerOf } from "./owner.mjs";
 import { MIXES, TIERS, CLASSES, PHASES, RATES, UNIT_HOURS, FINDINGS_SHARE, WIDTHS, PROFILES, PROFILE, DAY_HOURS, REPO, TRIGGER_LABEL } from "./rates.mjs";
 
@@ -214,7 +214,11 @@ export function ticketBody(plan, b, { numberOf = () => null, links = false } = {
     out.push(`- **Starts after** every block of phase ${b.phase}${but.length ? " but those below" : ""}: ${mine.map((x) => short(x.id)).join(", ")}.`);
     if (but.length) out.push(`- **Not waited for:** ${but.map(name).join("; ")}. This acceptance does not wait for them, and each is closed before ${name(plan.accept[b.phase + 1].id)} starts instead.`);
     if (left.length) out.push(`- **Starts after** as well, from phase ${b.phase - 1}: ${left.map(name).join("; ")}. ${name(plan.accept[b.phase - 1].id)} did not wait for them, and this acceptance does.`);
-    if (plan.accept[b.phase - 1]) out.push(`- **Not before** ${name(plan.accept[b.phase - 1].id)}. A phase is switched on only when the one before it is in daily use.`);
+    const inside = insideOf(plan, b);
+    if (inside) {
+      out.push(`- **Starts after** as well, all that ${name(inside.id)} starts after: ${inside.deps.map(short).join(", ")}.`);
+      out.push(`- **Closes after** ${name(inside.id)}. The ${b.accept.days} days of use of this block may run inside the ${inside.accept.days} days of that one, and this block is not closed before it.`);
+    } else if (plan.accept[b.phase - 1]) out.push(`- **Not before** ${name(plan.accept[b.phase - 1].id)}. A phase is switched on only when the one before it is in daily use.`);
   } else {
     out.push(b.depsOwn.length ? `- **Starts after** (merged first): ${b.depsOwn.map(name).join("; ")}.` : "- **Starts after** nothing.");
     if (gate) out.push(`- **Not before** ${name(gate)}. ${plan.byId[gate].freeze ? "No block is built on a contract before the freeze." : `A block is built once the phase two before its own is accepted.`}`);
@@ -245,6 +249,7 @@ export function ticketBody(plan, b, { numberOf = () => null, links = false } = {
 // The ticket that holds every block as a sub-ticket.
 export function trackingBody(plan, { numberOf = () => null, links = false } = {}) {
   const all = totals(plan.blocks);
+  const off = PHASES.filter((ph) => ph.postponed);
   const refOf = (id) => (numberOf(id) ? `#${numberOf(id)}` : `${id} ${plan.byId[id].title}`);
   const out = [];
   out.push(marker("plan"));
@@ -252,6 +257,7 @@ export function trackingBody(plan, { numberOf = () => null, links = false } = {}
   out.push("");
   out.push(`How Hive gets built: ${all.blocks} blocks of work in ${PHASES.length} phases, each block a ticket with its own brief, steps, tests, needs and estimate. The plan is written in Hive's own terms, as if Hive were building Hive. The whole of it, with the method behind the numbers, is in ${docRef("docs/plan.md", links)}. How it is tested is in ${docRef("docs/testing.md", links)}.`);
   out.push("");
+  if (off.length) out.push(`Postponed, by a decision of the person: ${off.map((ph) => `phase ${ph.n} · ${ph.name} on ${ph.postponed}`).join(", ")}. The blocks stay in the plan, and none of them starts until the person takes its phase up again. The calendar holds the other ${current(plan).length} blocks.`, "");
   out.push("Nothing is built yet, and every number is an estimate. They are replaced by measured figures as soon as phase 1 can measure.");
 
   out.push("", "## Totals", "");
@@ -264,13 +270,15 @@ export function trackingBody(plan, { numberOf = () => null, links = false } = {}
   out.push("", `Size 1 is one change of reviewable size and ${UNIT_HOURS} agent-hours. Cost is API-equivalent money at list prices: $${RATES.max} per agent-hour on \`max\`, $${RATES.deep} on \`deep\`, $${RATES.standard} on \`standard\`, $${RATES.fast.toFixed(2)} on \`fast\` and \`bulk\`.`);
 
   out.push("", "## Calendar", "");
-  const use = Object.values(plan.accept).reduce((n, b) => n + b.accept.days, 0);
-  const calendarRow = (name, opts, mark = "") => [`${mark}${name}${mark}`, `${mark}${(schedule(plan, { ...opts, rule: "ahead" }).hours / DAY_HOURS).toFixed(1)}${mark}`, use];
+  const calendarRow = (name, opts, mark = "") => {
+    const s = schedule(plan, { ...opts, rule: "ahead" });
+    return [`${mark}${name}${mark}`, `${mark}${(s.hours / DAY_HOURS).toFixed(1)}${mark}`, (s.use / DAY_HOURS).toFixed(1)];
+  };
   out.push(table(["Agents at work at once", "Build days", "Of them, days of use"], [
     ...WIDTHS.map((width) => calendarRow(`${width} throughout`, { width })),
     ...PROFILES.map((o) => calendarRow(`${o.early} while phase 1 is built, then ${o.width}`, o, o === PROFILE ? "**" : "")),
   ]));
-  out.push("", `A build day is ${DAY_HOURS} hours in which agents run and the person is within reach. Each phase is switched on only when the one before it is in daily use. A block is built once the phase two before its own is accepted, so building runs one phase ahead of the phase being accepted (decision D25). Speed comes first: the row in bold is the calendar the plan recommends, as far as the accounts' limits and the person's hours for gates allow it.`);
+  out.push("", `A build day is ${DAY_HOURS} hours in which agents run and the person is within reach. Each phase is switched on only when the one before it is in daily use, but for phase 3, whose days of use may run inside those of phase 2. A block is built once the phase two before its own is accepted, so building runs one phase ahead of the phase being accepted (decision D25). Speed comes first: the row in bold is the calendar the plan recommends, as far as the accounts' limits and the person's hours for gates allow it.`);
 
   out.push("", "## Blocks, by wave", "");
   out.push("Blocks of one wave can run side by side. A wave starts when what it starts after is merged.");

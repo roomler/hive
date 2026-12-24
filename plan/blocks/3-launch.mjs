@@ -383,17 +383,17 @@ export default [
   {
     id: "B52",
     title: "Accept phase 3 · Launch",
-    phase: 3, area: "accept", klass: "C", mix: "accept", lanes: 2, person: 360, deps: [], accept: { days: 3, later: ["B70", "B71"] }, labels: ["nodes"],
+    phase: 3, area: "accept", klass: "C", mix: "accept", lanes: 2, person: 360, deps: [], accept: { days: 3, inside: true, later: ["B70", "B71"] }, labels: ["nodes"],
     goal: "Phase 3 is in daily use: one real ticket went from trigger to merged change through a workflow, a schedule fired overnight and caught up after the laptop slept, and a preflight stopped a run before its first session.",
     tasks: [
-      [1, "One real ticket of this repository goes from the trigger label to a merged change through the `block` workflow. The other blocks of phase 4 are started the same way while the phase is in use."],
+      [1, "One real ticket of this repository goes from the trigger label to a merged change through the `block` workflow. The other tickets that the days of use turn up are started the same way while the phase is in use."],
       [1, "A schedule fires overnight, and catches up after the laptop slept through its time."],
       [0.5, "A preflight stops a real run before its first session, and the item says what is missing."],
       [1, "The three systems: a swarm with worktrees launched on each, and the cells of phase 3."],
       [0.5, "Re-basing. From here every block still open is run by Hive from its ticket."],
     ],
     out: ["Anything new. A fix lands in the block that owns the path."],
-    constraints: ["A phase is finished when it is in daily use, not when its tests pass.", "The ticket is a real one of this plan, not one made for the test."],
+    constraints: ["A phase is finished when it is in daily use, not when its tests pass.", "The ticket is a real one of this repository, not one made for the test.", "The three days of use may run inside the seven of B40, on the person's decision of 2026-12-24. The price is that a problem in those days is harder to trace to one phase."],
     done: [
       ["person", "A real ticket went from label to merged change through the workflow, and the ticket holds its plan, tree and checklist."],
       ["node", "A schedule set for the night fired after a laptop of each sleeping system woke."],
@@ -405,8 +405,8 @@ export default [
       ["live", "The ticket, the night and the stopped run."],
       ["node", "The cells of phase 3 through the test landscape."],
     ],
-    needs: ["Every block of phase 3, and phase 2 accepted."],
-    open: [["Which ticket is the first?", "A small block of phase 4 with no person line in its checklist."]],
+    needs: ["Every block of phase 3. Joins with B40."],
+    open: [["Which ticket is the first?", "A fix or a small change that the days of use turned up, in the name of the block that owns the path. No block of phase 4: that phase is postponed."]],
     refs: ["docs/architecture.md, section 12 (phases)", "docs/testing.md (acceptance)", "docs/plan.md, section 2 (Hive builds Hive)"],
   },
   // Added on the person's decision of 2026-12-25, with the next free numbers of the plan. The acceptance of

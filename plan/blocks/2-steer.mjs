@@ -478,7 +478,7 @@ export default [
     phase: 2, area: "accept", klass: "C", mix: "accept", lanes: 2, person: 600, deps: [], accept: { days: 7 }, labels: ["nodes"],
     goal: "Phase 2 is in daily use: a week of real work ran with rotation through Hive only, including an account change, and the shadow report's predicted saving was checked against the measured one.",
     tasks: [
-      [1, "The week: seven days of the person's real work with rotation through Hive only, including a change of account. The building of phase 3 falls into that week."],
+      [1, "The week: seven days of the person's real work with rotation through Hive only, including a change of account. The building of phase 3 falls into that week, and its three days of use may."],
       [1, "The saving: the shadow report's prediction for the routes now enforced, against what the same kind of work cost in the week."],
       [1, "The sanitizer's week: canary values are planted in the week's work, and none is found in the store, in a ticket or in the telemetry export."],
       [0.5, "The three systems: launch, steer and rotate on each, and one rotation on a locked-down node."],

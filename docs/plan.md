@@ -7,11 +7,11 @@ The plan is written in Hive's own terms, as if Hive were building Hive. A block 
 Nothing is built yet, and every number on this page is an estimate. [Section 5](#5-estimates) says where the numbers come from and how far to trust them. They are replaced by measured ones as soon as phase 1 can measure.
 
 <!-- generated:facts -->
-- **71 blocks** in 6 phases, 12 waves. Size 635.5 units, of which 75 are fixes that daily use is expected to turn up.
-- **1,271 agent-hours**, with a range of 842 to 2,160.
-- **$12,710 in API-equivalent money** with tiers chosen by route, range $8,410 to $21,610. With every hour at `max`, as the work is done today: $17,790.
-- **22.8 build days** with 24 agents at work while phase 1 is built and 10 after it, 27.5 with 10 throughout. 19 of those days are the phases in daily use before the next one is switched on.
-- **86 h of the person's time**: gates, answers, sign-ins, and the acceptance of each phase.
+- **55 blocks** in 4 phases, 9 waves. Another 16 blocks, of the phases 4 and 5, are [postponed](#postponed-phases) and in none of these figures. Size 486 units, of which 56.5 are fixes that daily use is expected to turn up.
+- **972 agent-hours**, with a range of 648 to 1,627.
+- **$9,710 in API-equivalent money** with tiers chosen by route, range $6,470 to $16,250. With every hour at `max`, as the work is done today: $13,610.
+- **14.0 build days** with 24 agents at work while phase 1 is built and 10 after it, 18.8 with 10 throughout. On 10.2 of those days a phase is in use and waits for its acceptance.
+- **60.5 h of the person's time**: gates, answers, sign-ins, and the acceptance of each phase.
 <!-- /generated:facts -->
 
 - [1. What a block is](#1-what-a-block-is)
@@ -240,7 +240,7 @@ Hive cannot run its own blocks before it exists. The shape is the same from the 
 | phase 4 | phase 3, as it is accepted | Hive. The trigger label starts the `block` workflow. The first ticket that goes from label to merge is the acceptance of phase 3 |
 | phase 5 | phase 4, as it is accepted | Hive, with workers on more than one node and a second harness for the review |
 
-Each phase is therefore accepted on the building of the next one. That is real work of the kind Hive was designed for: [an engineering programme](examples/engineering-program.md) with waves, gates and checks in the field. It follows from building one phase ahead, which [section 4](#one-phase-ahead) describes. Under the stricter order a phase would be accepted while nothing of Hive is being built.
+Each phase is therefore accepted on the building of the next one. While phase 4 is [postponed](#postponed-phases), phase 3 is the exception: it is accepted on the fixes and small changes that its days of use turn up. That is real work of the kind Hive was designed for: [an engineering programme](examples/engineering-program.md) with waves, gates and checks in the field. It follows from building one phase ahead, which [section 4](#one-phase-ahead) describes. Under the stricter order a phase would be accepted while nothing of Hive is being built.
 
 ## 3. The blocks
 
@@ -335,13 +335,15 @@ Each block is a ticket in the tracker, in the milestone of its phase. The tables
 | [B49](https://github.com/roomler/hive/issues/49) | Analyser: diagnosis and proposals | 6 | B20, B37 | B26 | B44, B45, B46 | 8 | 16 | $150 ($105 to $240) | 3 | B |
 | [B50](https://github.com/roomler/hive/issues/50) | Cockpit for launching | 6 | B38 | B26 | B43, B44, B45, B46, B47, B49 | 10 | 20 | $185 ($130 to $290) | 4 | B |
 | [B51](https://github.com/roomler/hive/issues/51) | Hive's own definitions: Hive builds Hive | 6 | B11 | B26 | B23, B43, B44, B45, B46, B48 | 5 | 10 | $110 ($77 to $175) | 2 | B |
-| [B52](https://github.com/roomler/hive/issues/52) | Accept phase 3 · Launch | 8 | every block of phase 3 but B70, B71 | B40 |  | 21 | 42 | $425 ($255 to $855) |  | C |
+| [B52](https://github.com/roomler/hive/issues/52) | Accept phase 3 · Launch | 8 | every block of phase 3 but B70, B71, and all that B40 starts after |  | B40 | 21 | 42 | $425 ($255 to $855) |  | C |
 | [B70](https://github.com/roomler/hive/issues/1588) | Prompts, commands and keys in the conversation of a session | 6 | B32, B38, B69 | B26 | B14, B27, B28, B30, B33, B36 | 10 | 20 | $185 ($110 to $365) | 3 | C |
 | [B71](https://github.com/roomler/hive/issues/1589) | Attach: the harness's own screen in the web UI | 6 | B32, B69 | B26 | B14, B28, B30, B33, B36, B38 | 7.5 | 15 | $155 ($92 to $310) | 2 | C |
 
 14 blocks, size 134, 268 agent-hours, $2,650.
 
 ### 4 · Spread
+
+Postponed on 2026-12-24, by a decision of the person. None of these blocks starts until the person takes the phase up again.
 
 | # | Block | Wave | Starts after | Not before | Joins with | Size | Agent-hours | Cost (range) | Workers | Class |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -359,6 +361,8 @@ Each block is a ticket in the tracker, in the milestone of its phase. The tables
 10 blocks, size 98, 196 agent-hours, $1,970.
 
 ### 5 · Know
+
+Postponed on 2026-12-24, by a decision of the person. None of these blocks starts until the person takes the phase up again.
 
 | # | Block | Wave | Starts after | Not before | Joins with | Size | Agent-hours | Cost (range) | Workers | Class |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -427,11 +431,13 @@ A block has two kinds of needs.
 | **starts after** | the other block is merged before this one begins | the SQLite store starts after the store interface |
 | **joins with** | this block is built against the contract, with the in-memory or mock implementation, and is joined with the real one when that is merged. It may start before it and cannot finish before it | the command line is built against the mock API server and joined with the real daemon |
 
+One acceptance joins another: B52 starts after all that B40 starts after, and is not closed before it. See [Days of use that overlap](#days-of-use-that-overlap).
+
 Joins are what make a wave wide. They also move risk to the moment of joining, so each join ends with the block's end-to-end tests running against the real parts.
 
 ### One phase ahead
 
-The phases of the [architecture](architecture.md#12-phases) stay as they are: each is useful alone, and each is switched on only when the one before it is in daily use. Building runs ahead of switching on, by one phase. A block is built once the phase two before its own is accepted.
+The phases of the [architecture](architecture.md#12-phases) stay as they are: each is useful alone, and each is switched on only when the one before it is in daily use. Phase 3 is the one exception: it may be switched on [while phase 2 has its days of use](#days-of-use-that-overlap). Building runs ahead of switching on, by one phase. A block is built once the phase two before its own is accepted.
 
 ```mermaid
 %%{init: {"flowchart": {"wrappingWidth": 420}}}%%
@@ -441,22 +447,34 @@ flowchart LR
     Z --> B2["build 2 · Steer"] --> A2{{"accept 2"}}
     A1 --> A2
     A1 --> B3["build 3 · Launch"] --> A3{{"accept 3"}}
-    A2 --> A3
-    A2 --> B4["build 4 · Spread"] --> A4{{"accept 4"}}
+    A2 -. "closed first" .-> A3
+    A2 --> B4["build 4 · Spread<br/>postponed"] --> A4{{"accept 4"}}
     A3 --> A4
-    A3 --> B5["build 5 · Know"] --> A5{{"accept 5"}}
+    A3 --> B5["build 5 · Know<br/>postponed"] --> A5{{"accept 5"}}
     A4 --> A5
 ```
 
 This is decision D25. It was the plan's proposal, and it was confirmed on 2026-12-05 with the instruction to put parallel work and speed first. The calendar below holds both alternatives for comparison: one phase at a time, and no gate between the phases at all.
 
-Speed first did not move the gate. With no gate, a block of phases 3 to 5 may start as soon as what it starts after is merged, and the calendar gains nothing by it. A phase is still switched on only when the one before it is in daily use, and those days of use are what the calendar is made of. Building everything at once is also how the first Hive came to have a knowledge graph before it could show what a session cost.
+Speed first did not move the gate. With no gate, a block of phase 3 may start as soon as what it starts after is merged, and the calendar gains next to nothing by it. The days of use are what the calendar is made of, and no order of building shortens them. Building everything at once is also how the first Hive came to have a knowledge graph before it could show what a session cost.
 
 What speed first does change is the width. The calendar below recommends a wide start, and says what still more width would buy.
 
+### Postponed phases
+
+On 2026-12-24 the person postponed the phases 4 and 5, which are B53 to B68: several machines, other agent programs and the knowledge base. They are postponed and not dropped. Their blocks keep their ids, their paths and their tickets, and the person takes a phase up again by a decision of their own.
+
+The mark `postponed` on the phase in [`plan/rates.mjs`](../plan/rates.mjs) says so, and it is the only place that does so for the scripts. The figures at the top of this page, the waves, the calendar and the longest chain leave a postponed phase out, and `just ready` lets none of its blocks start. The other tables still list its blocks, and their totals count them. Taking a phase up again takes the mark off.
+
+### Days of use that overlap
+
+On the same day the person decided that the three days of use of phase 3 count within the week of phase 2. B52 may start as soon as every block of phase 3 but B70 and B71, and all that B40 starts after, is merged, so its three days may run inside the seven of B40. It still needs phase 2 accepted before it closes, and it is not closed before B40. Where phase 3 is built late in that week, the days that are left run on after it.
+
+The price is that a problem in those days is harder to trace to one phase, because two are new at once. The exception holds for phase 3 alone. Phase 2 is still switched on only when phase 1 is in daily use.
+
 ### The waves
 
-A wave is the set of blocks that can start at the same step: everything they start after, and their gate, is in an earlier wave. Blocks of one wave can run side by side.
+A wave is the set of blocks that can start at the same step: everything they start after, and their gate, is in an earlier wave. Blocks of one wave can run side by side. B52 stands in the wave after B40, because it closes after it.
 
 <!-- generated:waves -->
 | Wave | Blocks | Which | Agent-hours |
@@ -469,28 +487,26 @@ A wave is the set of blocks that can start at the same step: everything they sta
 | 5 | 10 | [B24](https://github.com/roomler/hive/issues/24) [B26](https://github.com/roomler/hive/issues/26) [B27](https://github.com/roomler/hive/issues/27) [B30](https://github.com/roomler/hive/issues/30) [B31](https://github.com/roomler/hive/issues/31) [B35](https://github.com/roomler/hive/issues/35) [B36](https://github.com/roomler/hive/issues/36) [B37](https://github.com/roomler/hive/issues/37) [B38](https://github.com/roomler/hive/issues/38) [B69](https://github.com/roomler/hive/issues/1025) | 206 |
 | 6 | 14 | [B39](https://github.com/roomler/hive/issues/39) [B41](https://github.com/roomler/hive/issues/41) [B42](https://github.com/roomler/hive/issues/42) [B43](https://github.com/roomler/hive/issues/43) [B44](https://github.com/roomler/hive/issues/44) [B45](https://github.com/roomler/hive/issues/45) [B46](https://github.com/roomler/hive/issues/46) [B47](https://github.com/roomler/hive/issues/47) [B48](https://github.com/roomler/hive/issues/48) [B49](https://github.com/roomler/hive/issues/49) [B50](https://github.com/roomler/hive/issues/50) [B51](https://github.com/roomler/hive/issues/51) [B70](https://github.com/roomler/hive/issues/1588) [B71](https://github.com/roomler/hive/issues/1589) | 238 |
 | 7 | 1 | [B40](https://github.com/roomler/hive/issues/40) | 43 |
-| 8 | 6 | [B52](https://github.com/roomler/hive/issues/52) [B53](https://github.com/roomler/hive/issues/53) [B54](https://github.com/roomler/hive/issues/54) [B56](https://github.com/roomler/hive/issues/56) [B59](https://github.com/roomler/hive/issues/59) [B60](https://github.com/roomler/hive/issues/60) | 148 |
-| 9 | 6 | [B55](https://github.com/roomler/hive/issues/55) [B57](https://github.com/roomler/hive/issues/57) [B58](https://github.com/roomler/hive/issues/58) [B61](https://github.com/roomler/hive/issues/61) [B63](https://github.com/roomler/hive/issues/63) [B67](https://github.com/roomler/hive/issues/67) | 92 |
-| 10 | 4 | [B62](https://github.com/roomler/hive/issues/62) [B64](https://github.com/roomler/hive/issues/64) [B65](https://github.com/roomler/hive/issues/65) [B66](https://github.com/roomler/hive/issues/66) | 82 |
-| 11 | 1 | [B68](https://github.com/roomler/hive/issues/68) | 19 |
+| 8 | 1 | [B52](https://github.com/roomler/hive/issues/52) | 42 |
+| none, postponed | 16 | [B53](https://github.com/roomler/hive/issues/53) [B54](https://github.com/roomler/hive/issues/54) [B55](https://github.com/roomler/hive/issues/55) [B56](https://github.com/roomler/hive/issues/56) [B57](https://github.com/roomler/hive/issues/57) [B58](https://github.com/roomler/hive/issues/58) [B59](https://github.com/roomler/hive/issues/59) [B60](https://github.com/roomler/hive/issues/60) [B61](https://github.com/roomler/hive/issues/61) [B62](https://github.com/roomler/hive/issues/62) [B63](https://github.com/roomler/hive/issues/63) [B64](https://github.com/roomler/hive/issues/64) [B65](https://github.com/roomler/hive/issues/65) [B66](https://github.com/roomler/hive/issues/66) [B67](https://github.com/roomler/hive/issues/67) [B68](https://github.com/roomler/hive/issues/68) | 299 |
 <!-- /generated:waves -->
 
 ### The calendar
 
-A build day is twelve hours in which agents run and the person is within reach. The calendar is computed, not drawn: a block takes a fixed hour and a half for its plan, its last review and its gate, plus its steps spread over its workers, and an acceptance takes at least the days of use its phase asks for. When more blocks are ready than there are agents, the block with the longest chain of work behind it goes first.
+A build day is twelve hours in which agents run and the person is within reach. The calendar is computed, not drawn: a block takes a fixed hour and a half for its plan, its last review and its gate, plus its steps spread over its workers, and an acceptance takes at least the days of use its phase asks for. A day in which two phases are in use counts once. When more blocks are ready than there are agents, the block with the longest chain of work behind it goes first.
 
 The first column of figures is the order that was decided. The two after it are the alternatives. The last column is the share of the width that is occupied over the whole calendar, the days of use included. The row in bold is the calendar the plan recommends.
 
 <!-- generated:calendar -->
 | Agents at work at once | Build days, one phase ahead (D25) | One phase at a time | No gate between phases | Agent slots in use |
 |---|---|---|---|---|
-| 6 throughout | 41.4 | 50.2 | 41.5 | 74 % |
-| 10 throughout | 27.5 | 36.5 | 28.7 | 67 % |
-| 16 throughout | 23.7 | 31.1 | 23.8 | 48 % |
-| 24 throughout | 22.8 | 28.5 | 22.8 | 34 % |
-| 16 while phase 1 is built, then 10 | 23.7 | 34.7 | 24.3 | 66 % |
-| **24 while phase 1 is built, then 10** | **22.8** | 33.7 | 22.8 | 61 % |
-| no limit | 22.9 | 28.4 | 22.9 | at most 89 at once |
+| 6 throughout | 31.0 | 36.9 | 31.3 | 75 % |
+| 10 throughout | 18.8 | 26.6 | 19.7 | 74 % |
+| 16 throughout | 14.7 | 22.0 | 14.8 | 59 % |
+| 24 throughout | 13.8 | 19.9 | 13.8 | 42 % |
+| 16 while phase 1 is built, then 10 | 14.9 | 24.7 | 15.3 | 73 % |
+| **24 while phase 1 is built, then 10** | **14.0** | 23.8 | 13.8 | 65 % |
+| no limit | 13.9 | 19.8 | 13.9 | at most 89 at once |
 <!-- /generated:calendar -->
 
 <!-- generated:phaseDays -->
@@ -501,9 +517,7 @@ With 24 while phase 1 is built, then 10:
 | **0 · Foundations** | 0.0 | 2.2 | 2.2 (the freeze) |
 | **1 · See** | 2.2 | 5.4 | 6.8 |
 | **2 · Steer** | 3.7 | 5.8 | 13.8 |
-| **3 · Launch** | 6.8 | 11.3 | 16.8 |
-| **4 · Spread** | 13.8 | 16.7 | 20.8 |
-| **5 · Know** | 16.8 | 18.6 | 22.8 |
+| **3 · Launch** | 6.8 | 11.3 | 14.0 |
 
 With 10 agents throughout:
 
@@ -512,19 +526,17 @@ With 10 agents throughout:
 | **0 · Foundations** | 0.0 | 2.5 | 2.5 (the freeze) |
 | **1 · See** | 2.5 | 9.9 | 10.1 |
 | **2 · Steer** | 5.3 | 11.5 | 18.5 |
-| **3 · Launch** | 10.4 | 15.8 | 21.5 |
-| **4 · Spread** | 18.5 | 21.5 | 25.5 |
-| **5 · Know** | 21.5 | 23.3 | 27.5 |
+| **3 · Launch** | 10.4 | 15.8 | 18.8 |
 <!-- /generated:phaseDays -->
 
 What the calendar says:
 
 <!-- generated:reading -->
-- **The calendar is mostly days of use.** 19 of the 22.8 days are the phases in daily use before the next one is switched on. No number of agents and no order of building shortens them: with no limit on agents the calendar still takes 22.9 days.
-- **Width pays while phase 1 is built, and hardly after it.** Wave 4, the first after the freeze, has 22 blocks. With 24 agents until phase 1 is built and 10 after it, the calendar is 22.8 days: 4.7 days less than with 10 agents throughout, and 0.0 more than with 24 throughout. More agents than that buy 0.0 days at most.
-- **Building one phase ahead saves 9.0 days** at 10 agents against one phase at a time, 25 % of that calendar.
-- **Building further ahead gains nothing.** With no gate between the phases the recommended calendar takes 22.8 days, against 22.8 with the gate. In no row of the table is it more than 0.0 days shorter. A block built two phases ahead holds agents that the next acceptance is waiting for, and its phase is switched on no earlier.
-- **The wide stretch is short and dense.** It runs from the freeze on day 2.2 to day 5.4. In those 3.2 days about 516 agent-hours are worked, 161 a day against 56 a day over the whole calendar, and 30 blocks with 22.5 h of the person's time come to their gates. With 10 agents throughout, the same building takes 7.4 days.
+- **The calendar is mostly days of use.** On 10.2 of the 14.0 days a phase is in use and waits for its acceptance. No number of agents and no order of building shortens them: with no limit on agents the calendar still takes 13.9 days.
+- **Width pays while phase 1 is built, and hardly after it.** Wave 4, the first after the freeze, has 22 blocks. With 24 agents until phase 1 is built and 10 after it, the calendar is 14.0 days: 4.8 days less than with 10 agents throughout, and 0.2 more than with 24 throughout. More agents than that buy 0.1 days at most.
+- **Building one phase ahead saves 7.8 days** at 10 agents against one phase at a time, 29 % of that calendar.
+- **Building further ahead gains nothing.** With no gate between the phases the recommended calendar takes 13.8 days, against 14.0 with the gate. In no row of the table is it more than 0.2 days shorter. A block built two phases ahead holds agents that the next acceptance is waiting for, and its phase is switched on no earlier.
+- **The wide stretch is short and dense.** It runs from the freeze on day 2.2 to day 5.4. In those 3.2 days about 516 agent-hours are worked, 161 a day against 69 a day over the whole calendar, and 30 blocks with 22.5 h of the person's time come to their gates. With 10 agents throughout, the same building takes 7.4 days.
 <!-- /generated:reading -->
 
 The width is bounded from outside, by three things the calendar does not model: the limits of the person's accounts, the hours the person has for gates, and CI. The recommended row asks the most of all three in the wide stretch, and nothing has measured yet whether the accounts carry that many agents at once. Phase 1 is the first thing that can.
@@ -534,22 +546,24 @@ So the width is a setting and not a commitment. Where a limit or the person's da
 The longest chain, with no limit on width:
 
 <!-- generated:longest -->
-[B01](https://github.com/roomler/hive/issues/1) (0.4 d), then [B03](https://github.com/roomler/hive/issues/3) (0.7 d), then [B04](https://github.com/roomler/hive/issues/4) (0.5 d), then [B06](https://github.com/roomler/hive/issues/6) (0.7 d), then [B07](https://github.com/roomler/hive/issues/7) (0.5 d), then [B08](https://github.com/roomler/hive/issues/8) (0.6 d), then [B09](https://github.com/roomler/hive/issues/9) (0.7 d), then [B10](https://github.com/roomler/hive/issues/10) (0.9 d), then [B14](https://github.com/roomler/hive/issues/14) (1.1 d), then [B15](https://github.com/roomler/hive/issues/15) (1.2 d), then [B12](https://github.com/roomler/hive/issues/12) (1.4 d), then [B22](https://github.com/roomler/hive/issues/22) (1.6 d), then [B25](https://github.com/roomler/hive/issues/25) (1.7 d), then [B26](https://github.com/roomler/hive/issues/26) (3 days of use), then [B40](https://github.com/roomler/hive/issues/40) (7 days of use), then [B52](https://github.com/roomler/hive/issues/52) (3 days of use), then [B62](https://github.com/roomler/hive/issues/62) (4 days of use), then [B68](https://github.com/roomler/hive/issues/68) (2 days of use).
+[B01](https://github.com/roomler/hive/issues/1) (0.4 d), then [B03](https://github.com/roomler/hive/issues/3) (0.7 d), then [B04](https://github.com/roomler/hive/issues/4) (0.5 d), then [B06](https://github.com/roomler/hive/issues/6) (0.7 d), then [B07](https://github.com/roomler/hive/issues/7) (0.5 d), then [B08](https://github.com/roomler/hive/issues/8) (0.6 d), then [B09](https://github.com/roomler/hive/issues/9) (0.7 d), then [B10](https://github.com/roomler/hive/issues/10) (0.9 d), then [B14](https://github.com/roomler/hive/issues/14) (1.1 d), then [B15](https://github.com/roomler/hive/issues/15) (1.2 d), then [B12](https://github.com/roomler/hive/issues/12) (1.4 d), then [B22](https://github.com/roomler/hive/issues/22) (1.6 d), then [B25](https://github.com/roomler/hive/issues/25) (1.7 d), then [B26](https://github.com/roomler/hive/issues/26) (3 days of use), then [B40](https://github.com/roomler/hive/issues/40) (7 days of use).
 
-The building on this chain takes 3.9 days. The 19 days after it are days of use.
+The building on this chain takes 3.9 days. The other 10 days are days of use.
 <!-- /generated:longest -->
 
 ### The dates held to
 
 The calendar above is an estimate in build days, and it stays one. On 2026-12-17 the person committed to dates for the phases, and the plan holds to them. They are not estimates: where the work runs slower, it is caught up by working wider or in another way. The coordinator says a slip early, with its numbers. The milestones of the tracker carry the same dates.
 
+Phases 4 and 5 have been [postponed](#postponed-phases) since 2026-12-24, and have no date until the person takes them up again. The estimates are those of the calendar as it stood on 2026-12-17, before that decision.
+
 | A phase in daily use | Its acceptance | The date held to | The estimate, in calendar days from the start of the work on 2026-12-05 |
 |---|---|---|---|
 | **1 · See** | B26 done | 2026-12-26 | 2026-12-11 |
 | **2 · Steer** | B40 done | 2027-01-02 | 2026-12-18 |
 | **3 · Launch** | B52 done | 2027-01-05 | 2026-12-21 |
-| **4 · Spread** | B62 done | 2027-01-10 | 2026-12-25 |
-| **5 · Know**, the end | B68 done | 2027-01-12 | 2026-12-27 |
+| **4 · Spread** | B62 done | none, postponed | 2026-12-25 |
+| **5 · Know** | B68 done | none, postponed | 2026-12-27 |
 
 The blocks of phase 1 that B26 starts after are closed by 2026-12-22.
 
@@ -617,9 +631,10 @@ The plan's 600 units are then about 600 changes of that size, and some 200,000 a
 | **1 · See** | 19 | 172.5 | 345 (228 to 583) | $3,380 ($2,230 to $5,730) | $4,830 | 19 h |
 | **2 · Steer** | 15 | 139 | 278 (185 to 476) | $2,820 ($1,880 to $4,830) | $3,890 | 22 h |
 | **3 · Launch** | 14 | 134 | 268 (178 to 450) | $2,650 ($1,770 to $4,450) | $3,750 | 15 h |
-| **4 · Spread** | 10 | 98 | 196 (124 to 368) | $1,970 ($1,240 to $3,710) | $2,740 | 18 h |
-| **5 · Know** | 6 | 51.5 | 103 (70 to 165) | $1,030 ($705 to $1,660) | $1,440 | 7.5 h |
+| **4 · Spread**, postponed | 10 | 98 | 196 (124 to 368) | $1,970 ($1,240 to $3,710) | $2,740 | 18 h |
+| **5 · Know**, postponed | 6 | 51.5 | 103 (70 to 165) | $1,030 ($705 to $1,660) | $1,440 | 7.5 h |
 | **All** | **71** | **635.5** | **1,271** (842 to 2,160) | **$12,710** ($8,410 to $21,610) | **$17,790** | **86 h** |
+| **All but the postponed** | **55** | **486** | **972** (648 to 1,627) | **$9,710** ($6,470 to $16,250) | **$13,610** | **60.5 h** |
 <!-- /generated:summary -->
 
 <!-- generated:tiers -->
@@ -788,7 +803,7 @@ The tracker is GitHub, where a ticket is an issue.
 | the label `wave:<n>` | the wave |
 | the label `area:<name>` | the part of Hive |
 | the labels `platform` and `nodes` | as in [section 3](#3-the-blocks) |
-| the label `ready-for-agent` | the trigger label of the project. It is set on a ticket when everything under "starts after" and "not before" is closed, by the person, and from block B51 on by the script that runs after a merge. No ticket carries it yet |
+| the label `ready-for-agent` | the trigger label of the project. It is set on a ticket when everything under "starts after" and "not before" is closed and its phase is not [postponed](#postponed-phases), by the person, and from block B51 on by the script that runs after a merge. No ticket carries it yet |
 | the label `contract-change` | a ticket that asks for a change to what several blocks build on. See [Lanes and ownership](#lanes-and-ownership) |
 | "blocked by" | the tickets a block starts after, and its gate |
 | the ticket named "Build plan" | all blocks as its sub-tickets, listed by wave |

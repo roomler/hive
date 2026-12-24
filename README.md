@@ -71,7 +71,7 @@ Added in the second review: [Planner](docs/concepts/planner.md), [Sanitizer](doc
 | 4 · **Spread** | nodes and landscapes with their view, more harnesses | work runs on the machine that can reach what it needs |
 | 5 · **Know** | knowledge base and its graph, memory, brokered secrets | a new session starts from what earlier ones learned |
 
-Each phase has to be in daily use before the next one is switched on. An earlier attempt at this project grew too large to finish, and that rule is the answer to it. The [build plan](docs/plan.md) cuts the phases into blocks of work with an estimate each. Building runs one phase ahead of that rule, and no further.
+Each phase has to be in daily use before the next one is switched on. An earlier attempt at this project grew too large to finish, and that rule is the answer to it. It has one exception: the days of use of phase 3 [may run inside those of phase 2](docs/plan.md#days-of-use-that-overlap). Phases 4 and 5 are [postponed](docs/plan.md#postponed-phases). The [build plan](docs/plan.md) cuts the phases into blocks of work with an estimate each. Building runs one phase ahead of that rule, and no further.
 
 ## What Hive is not
 

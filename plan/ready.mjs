@@ -7,6 +7,8 @@
 // One pull request on its paths does not hold a block back: that of a block it joins, on a path the
 // two hold in turn. The block may start before that one is merged, and leaves the path alone until then.
 //
+// No block of a phase that the person postponed may start, whatever is merged. plan/rates.mjs marks the phase.
+//
 // It also prints what the block's coordinator has to read first: the open points with their
 // recommendations, and what only the person can provide.
 //
@@ -23,7 +25,7 @@
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { plan as loadPlan, before, earlier } from "./lib.mjs";
+import { plan as loadPlan, before, earlier, insideOf, postponedOn } from "./lib.mjs";
 import { ownerOf } from "./owner.mjs";
 import { repeatsOnly, titleOf } from "./ticket.mjs";
 import { REPO } from "./rates.mjs";
@@ -49,7 +51,13 @@ export function readiness(p, id, numberOf, tracker) {
     if (ok === false) out.problems++;
   };
 
-  out.lines.push(`${name(id)}, wave ${b.wave}`, "", "Starts after");
+  out.lines.push(`${name(id)}, wave ${b.wave}`, "");
+  if (postponedOn(b)) {
+    out.lines.push("Its phase");
+    say(false, `phase ${b.phase} was postponed on ${postponedOn(b)}, by a decision of the person. None of its blocks starts until the person takes it up again`);
+    out.lines.push("");
+  }
+  out.lines.push("Starts after");
   const pre = before(p, b);
   if (!pre.length) say(true, "nothing");
   for (const d of pre) {
@@ -59,6 +67,9 @@ export function readiness(p, id, numberOf, tracker) {
       say(t.closed && t.merged, `${name(d)} ${t.closed ? (t.merged ? "is closed" : `was closed ${t.how}, so its work is not merged`) : "is still open"}`);
     }
   }
+
+  const inside = insideOf(p, b);
+  if (inside) out.lines.push("", "Closes after"), say(null, `${name(inside.id)}. The days of use of this block may run inside its days`);
 
   out.lines.push("", "Paths");
   if (b.owns.length) say(true, `${b.owns.length} ${b.owns.length === 1 ? "pattern" : "patterns"} in plan/owners.toml`);

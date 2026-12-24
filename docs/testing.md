@@ -584,9 +584,11 @@ A phase is finished when it is in daily use, not when its tests pass. Its last b
 | Phase | Done when | In use for at least | Cells |
 |---|---|---|---|
 | **1 · See** | a real twelve-hour run with thirty-odd workers is drawn live, and its totals match a recount from the transcripts within 2 %. The recount is a program of its own, in another language, that shares no code with the importer | 3 days | an unmanaged node of each system, and a locked-down node in observe mode |
-| **2 · Steer** | a week of real work ran with rotation through Hive only, including an account change, and the shadow report's predicted saving was checked against the measured one. The building of phase 3 falls into that week | 7 days | steering on a node of each system, and a rotation on a locked-down node |
-| **3 · Launch** | one real ticket went from trigger to merged change through a workflow, a schedule fired overnight and caught up after the laptop slept, and a preflight stopped a run before its first session. The ticket is a block of phase 4 of the plan | 3 days | a launched swarm on a node of each system, and a schedule after sleep |
+| **2 · Steer** | a week of real work ran with rotation through Hive only, including an account change, and the shadow report's predicted saving was checked against the measured one. The building of phase 3 falls into that week, and its days of use may | 7 days | steering on a node of each system, and a rotation on a locked-down node |
+| **3 · Launch** | one real ticket went from trigger to merged change through a workflow, a schedule fired overnight and caught up after the laptop slept, and a preflight stopped a run before its first session. The ticket is a fix or a small change that the days of use turned up | 3 days, which may run inside the 7 of phase 2 | a launched swarm on a node of each system, and a schedule after sleep |
 | **4 · Spread** | one run had workers on two nodes, used a target through a route, and had its change reviewed by another harness | 4 days | every cell of the table above |
 | **5 · Know** | an agent in a fresh session answered "where did we decide this, and why" from the knowledge base, with the source | 2 days | a node of each system |
+
+Phase 3 is accepted after phase 2, also where [their days of use overlap](plan.md#days-of-use-that-overlap). Phases 4 and 5 are [postponed](plan.md#postponed-phases), and so are their acceptances.
 
 After each acceptance the plan is re-based: the measured agent-hours and cost of the blocks so far replace the planning constants, and the tickets still open are rendered again. See [the build plan](plan.md#re-basing).

@@ -5,7 +5,8 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { plan as loadPlan, before, gateOf, laterProblems } from "./lib.mjs";
+import { plan as loadPlan, before, current, gateOf, laterProblems, postponedProblems, schedule } from "./lib.mjs";
+import { DAY_HOURS, PHASES, PROFILE, WIDTHS } from "./rates.mjs";
 import { blockOfPull, readiness, ticketState, touched } from "./ready.mjs";
 
 const p = loadPlan("ahead");
@@ -158,6 +159,74 @@ test("an acceptance leaves to the next only blocks of its own phase, and the las
   assert.deepEqual(says(["B23"], ["B67"]), ["B68: leaves blocks to the next acceptance, and its phase is the last"]);
 });
 
+test("no block of a postponed phase may start, whatever is merged", () => {
+  const off = p.blocks.filter((b) => PHASES[b.phase].postponed);
+  assert.deepEqual([...new Set(off.map((b) => b.phase))], [4, 5]);
+  for (const b of off) {
+    for (const asked of [tracker({ closed: allBefore(b.id) }), null]) {
+      const r = readiness(p, b.id, numberOf, asked);
+      assert.equal(r.ok, false, b.id);
+      assert.equal(r.problems, 1, b.id);
+      assert.match(text(r), new RegExp(`Its phase\\n  NOT\\s+phase ${b.phase} was postponed on \\d{4}-\\d\\d-\\d\\d, by a decision of the person`));
+      assert.match(text(r), new RegExp(`${b.id} cannot start yet\\.$`));
+    }
+  }
+  assert.doesNotMatch(text(readiness(p, "B52", numberOf, tracker())), /was postponed on/);
+});
+
+test("the calendar leaves the postponed phases out, and the mark alone does it", () => {
+  const ids = current(p).map((b) => b.id).sort();
+  const s = schedule(p, PROFILE);
+  assert.deepEqual(Object.keys(s.end).sort(), ids);
+  assert.deepEqual(Object.keys(s.phaseEnd), PHASES.filter((ph) => !ph.postponed).map((ph) => String(ph.n)));
+  // Taken up again, every block is in the calendar and the last acceptance ends it.
+  const kept = PHASES.map((ph) => ph.postponed);
+  try {
+    for (const ph of PHASES) delete ph.postponed;
+    const all = schedule(p, PROFILE);
+    assert.equal(Object.keys(all.end).length, p.blocks.length);
+    assert.equal(all.path.at(-1), "B68");
+    assert.equal(readiness(p, "B53", numberOf, tracker({ closed: allBefore("B53") })).ok, true);
+  } finally {
+    PHASES.forEach((ph, i) => { if (kept[i]) ph.postponed = kept[i]; });
+  }
+});
+
+test("what comes after a postponed phase is postponed as well", () => {
+  assert.deepEqual(postponedProblems(PHASES), []);
+  assert.deepEqual(postponedProblems([{ n: 3 }, { n: 4, postponed: "2026-12-24" }, { n: 5 }]), ["phase 5: follows a postponed phase and is not postponed"]);
+});
+
+test("the days of use of phase 3 may run inside those of phase 2, and its acceptance closes after that one", () => {
+  // It may start while B40 is open, and not while a block is open that B40 starts after.
+  assert.ok(!before(p, p.byId.B52).includes("B40") && p.byId.B52.after.includes("B40"));
+  for (const id of before(p, p.byId.B40)) assert.ok(before(p, p.byId.B52).includes(id), `B52 starts after ${id}`);
+  const r = readiness(p, "B52", numberOf, tracker({ closed: allBefore("B52") }));
+  assert.equal(r.ok, true, text(r));
+  assert.match(text(r), /Closes after\n\s+B40 · .* \(#40\)\. The days of use of this block may run inside its days/);
+  assert.equal(readiness(p, "B52", numberOf, tracker({ closed: allBefore("B52").filter((n) => n !== 38) })).ok, false);
+  // No other acceptance does this.
+  for (const [id, prev] of [["B40", "B26"], ["B62", "B52"], ["B68", "B62"]]) assert.ok(before(p, p.byId[id]).includes(prev), `${id} starts after ${prev}`);
+  for (const opts of [...WIDTHS.map((width) => ({ width })), PROFILE, { width: 999 }]) {
+    const s = schedule(p, opts);
+    const name = JSON.stringify(opts);
+    assert.ok(s.start.B52 >= s.start.B40, `${name}: its days start with those of B40 or later`);
+    // With six agents phase 3 is built after the week, and nothing overlaps.
+    assert.equal(s.start.B52 < s.end.B40, opts.width !== 6, `${name}: whether its days start before B40 is closed`);
+    assert.equal(s.end.B52, Math.max(s.end.B40, s.start.B52 + p.byId.B52.wall), `${name}: it closes after its days and after B40, and nothing is added for the join`);
+    // A day in which both are in use counts once.
+    const both = Math.max(0, Math.min(s.start.B40 + 7 * DAY_HOURS, s.start.B52 + 3 * DAY_HOURS) - s.start.B52);
+    assert.ok(Math.abs(s.use - ((3 + 7 + 3) * DAY_HOURS - both)) < 1e-6, name);
+  }
+  // Where phase 3 is built when the week begins, its days are over before the week is, and it waits for B40.
+  const early = { ...p, blocks: p.blocks.map((b) => (b.phase === 3 && !b.accept ? { ...b, wall: 0.1 } : b)) };
+  early.byId = Object.fromEntries(early.blocks.map((b) => [b.id, b]));
+  const s = schedule(early, { width: 999 });
+  assert.ok(s.start.B52 + early.byId.B52.wall < s.end.B40);
+  assert.equal(s.end.B52, s.end.B40);
+  assert.equal(s.hours, s.end.B40);
+});
+
 test("without the tracker the answer says that it was not asked", () => {
   const r = readiness(p, "B08", numberOf, null);
   assert.equal(r.ok, true);
@@ -204,7 +273,10 @@ test("a block that joins the plan later takes the next free number and belongs t
     const left = p.accept[b.phase].accept.later || [];
     assert.equal(left.includes(b.id), b.phase === 3);
     assert.equal(before(p, p.accept[b.phase]).includes(b.id), b.phase !== 3);
-    assert.equal(before(p, p.accept[b.phase + 1]).includes(b.id), b.phase === 3);
+    // The acceptance of the next phase waits for it as well where it was left to that one, or where its own days of
+    // use may run inside those of this one, as those of B52 may inside those of B40.
+    const next = p.accept[b.phase + 1];
+    assert.equal(before(p, next).includes(b.id), left.includes(b.id) || Boolean(next.accept.inside));
     assert.ok(p.blocks.every((x) => x.accept || x.phase >= b.phase || !before(p, x).includes(b.id)));
   }
 });
