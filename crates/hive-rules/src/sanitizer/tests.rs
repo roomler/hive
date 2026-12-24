@@ -25,7 +25,7 @@ const EVEN: &str = "planted0value0one";
 
 const HANDLE: &str = "vault:acme/reports-db";
 
-fn handle(text: &str) -> SecretRef {
+pub(super) fn handle(text: &str) -> SecretRef {
     let handle =
         Handle::try_from(text.to_owned()).unwrap_or_else(|why| panic!("{text} is a handle: {why}"));
     SecretRef::Handle { handle }
@@ -288,7 +288,7 @@ fn a_value_is_found_in_the_escapes_of_a_program_and_of_an_id() {
     let finder = Planted::one("\u{ff21}planted-value");
     assert_eq!(
         masked(r"\ud800\uff21planted-value", &finder),
-        format!(r"\ud800{HANDLE}")
+        format!(r"\ud800[{HANDLE}]")
     );
     let finder = Planted::one("tab\tline\nfeed\rback\u{8}form\u{c}");
     assert_eq!(masked(r"tab\tline\nfeed\rback\bform\f", &finder), HANDLE);
@@ -343,7 +343,10 @@ fn a_value_whose_every_character_is_written_through_many_layers_is_found() {
     let value: String = EVEN.bytes().map(written).collect();
     let far = "far ".repeat(100);
     let text = format!("\\n{far}{value}{far}\\n");
-    assert_eq!(masked(&text, &finder), format!("\\n{far}{HANDLE}{far}\\n"));
+    assert_eq!(
+        masked(&text, &finder),
+        format!("\\n{far}[{HANDLE}]{far}\\n")
+    );
 }
 
 #[test]
@@ -398,7 +401,9 @@ fn a_value_in_an_address_inside_an_address_is_found() {
         .replace('%', "%25")
         .replace('"', "%22")
         .replace('\\', "%5C");
-    let shown = nested(HANDLE, 2).replace('"', "%22").replace('\\', "%5C");
+    // The last digit of what stands before the handle is a sign that a handle can hold.
+    let shown = nested(&format!("[{HANDLE}]"), 2);
+    let shown = shown.replace('"', "%22").replace('\\', "%5C");
     assert_eq!(masked(&nested(&deep, 1), &finder), nested(&shown, 1));
 }
 
@@ -454,7 +459,7 @@ fn the_margin_of_base64_ends_with_its_run() {
     let finder = Planted::one("::planted-value::");
     assert_eq!(
         masked("a::planted-value::b", &finder),
-        format!("a{HANDLE}b")
+        format!("a[{HANDLE}]b")
     );
 }
 
@@ -512,17 +517,17 @@ fn a_known_value_takes_no_cover_from_a_pattern() {
         let finder = Planted::one(value).and_pattern(part, "connection-string");
         assert_eq!(
             masked(&line, &finder),
-            format!("{LOOKS}{HANDLE}{LOOKS}node/x")
+            format!("{LOOKS}[{HANDLE}]{LOOKS}node/x")
         );
         let json = json!({ "url": line }).to_string();
-        let shown = json!({ "url": format!("{LOOKS}{HANDLE}{LOOKS}node/x") });
+        let shown = json!({ "url": format!("{LOOKS}[{HANDLE}]{LOOKS}node/x") });
         assert_eq!(masked(&json, &finder), shown.to_string());
     }
     // One that holds the whole of the hit covers it alone.
     let finder = Planted::one(EVEN).and_pattern(&EVEN[2..], "inner");
     assert_eq!(masked(EVEN, &finder), HANDLE);
     // A pattern that finds what was written names all of it.
-    let written = format!("db://user:{HANDLE}@node");
+    let written = format!("db://user:[{HANDLE}]@node");
     let finder = Planted::one(EVEN).and_pattern(&written, "connection-string");
     assert_eq!(masked(&format!("db://user:{EVEN}@node"), &finder), LOOKS);
 }
@@ -543,10 +548,10 @@ fn a_handle_that_holds_a_value_is_not_written() {
     // The handle of one value and the text beside it make another value.
     let finder = Planted::new(&[
         (EVEN, "vault:acme/reports"),
-        ("acme/reports-2030", "vault:acme/other"),
+        ("acme/reports, 2030", "vault:acme/other"),
     ]);
     assert_eq!(
-        masked(&format!("{EVEN}-2030, {EVEN}"), &finder),
+        masked(&format!("{EVEN}, 2030, {EVEN}"), &finder),
         "vault:acme/reports, vault:acme/reports"
     );
 }
@@ -1351,7 +1356,7 @@ proptest! {
                 });
                 prop_assert_eq!(place.secrets.iter().any(is_known), known, "byte {} of {:?}", at, hit);
                 let words = String::from_utf8_lossy(&rewritten.text[place.at.clone()]);
-                prop_assert_eq!(words.starts_with("vault:"), known, "{}", words);
+                prop_assert_eq!(words.trim_start_matches('[').starts_with("vault:"), known, "{}", words);
             }
         }
         prop_assert_eq!(put_back(&rewritten, came.as_bytes()), came.as_bytes());

@@ -5,12 +5,13 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use hive_core::event::ReadEvent;
+use hive_core::handle::Handle;
 use hive_core::strategy::{event_of, generators, runner_of};
 use proptest::strategy::{Strategy as _, ValueTree as _};
 use serde_json::{Value, json};
 
-use super::super::mask::{Masked, WORK, WORK_LEAST, mask};
-use super::super::tests::Planted;
+use super::super::mask::{Masked, Place, WORK, WORK_LEAST, mask};
+use super::super::tests::{Planted, handle};
 use super::layout::ORDERED;
 use super::{EventText, MaskedEvent, Stay, WORD, by_fields, event};
 
@@ -83,7 +84,15 @@ fn schema() -> BTreeMap<(String, String), BTreeSet<String>> {
             kind: name,
             fields: &mut fields,
         };
-        walk.node(kind, "", "", &mut Vec::new());
+        // A kind names what it narrows of the envelope, and all kinds share the rest.
+        let mut whole = kind.clone();
+        for (member, node) in schema["properties"].as_object().expect("the envelope") {
+            let own = &mut whole["properties"][member];
+            if own.is_null() {
+                *own = node.clone();
+            }
+        }
+        walk.node(&whole, "", "", &mut Vec::new());
     }
     fields
 }
@@ -218,13 +227,30 @@ fn given(came: &str, finder: &Planted) -> (EventText, Vec<Stay>) {
     }
 }
 
+/// The strings of an event that are handles.
+fn handles(event: &str) -> BTreeSet<String> {
+    let event: Value = serde_json::from_str(event).expect("JSON");
+    let mut paths = Vec::new();
+    strings(&event, "", &mut paths);
+    let said = paths
+        .iter()
+        .filter_map(|path| event.pointer(path)?.as_str());
+    let handles = said.filter(|said| Handle::try_from((*said).to_owned()).is_ok());
+    handles.map(str::to_owned).collect()
+}
+
 /// The event that `came` is masked to. It reads as its kind, nothing is found in it but what it says
-/// stays, each place says what stands there, and no number stands behind a handle, which would then be
-/// that of another secret.
+/// stays, each place says what stands there, and no string of it is the handle of another secret, as one
+/// with a number or another word behind a handle would be.
 fn masked(came: &str, finder: &Planted) -> (EventText, Vec<Stay>) {
     let (now, stays) = given(came, finder);
     assert!(is_read(&now.text), "reads no more: {}", now.text);
-    assert!(!now.text.contains(&format!("{HANDLE}_2")), "{}", now.text);
+    let known = handles(came);
+    for named in handles(&now.text) {
+        let put = |place: &Place| now.text[place.at.clone()] == named;
+        let is_known = known.contains(&named) || now.places.iter().any(put);
+        assert!(is_known, "{came} names {named}");
+    }
     if stays.is_empty() {
         assert_eq!(
             mask(now.text.as_bytes(), finder),
@@ -233,11 +259,16 @@ fn masked(came: &str, finder: &Planted) -> (EventText, Vec<Stay>) {
             now.text
         );
     }
+    assert!(now.places.is_sorted_by_key(|place| place.at.start));
     for place in &now.places {
         let (was, at) = (&came[place.was.clone()], &now.text[place.at.clone()]);
         let found = mask(was.as_bytes(), finder) != Masked::Clean;
         assert!(found, "{was} became {at}");
-        assert!(["vault", "maske"].contains(&&at[..5]), "{was} became {at}");
+        let words = at.trim_start_matches('[');
+        assert!(
+            ["vault", "maske"].contains(&&words[..5]),
+            "{was} became {at}"
+        );
     }
     (now, stays)
 }
@@ -271,6 +302,8 @@ fn no_field_of_any_kind_that_takes_a_word_from_outside_is_left() {
             for text in [
                 PLANTED.to_owned(),
                 format!("a {PLANTED} text"),
+                format!("{PLANTED}-old"),
+                format!("/srv/{PLANTED}/src"),
                 format!("connector:{PLANTED}"),
                 format!("tool.{PLANTED}"),
                 format!("vault:acme/{PLANTED}"),
@@ -291,8 +324,17 @@ fn no_field_of_any_kind_that_takes_a_word_from_outside_is_left() {
             *times += usize::from(reads);
         }
     }
+    let schema = schema();
+    let unnamed: Vec<_> = planted
+        .keys()
+        .filter(|at| !schema.contains_key(at))
+        .collect();
+    assert!(
+        unnamed.is_empty(),
+        "the walk of the schema does not name {unnamed:?}"
+    );
     let mut unseen = Vec::new();
-    for (at, types) in schema() {
+    for (at, types) in schema {
         let (kind, field) = &at;
         let by_hive = field == "/source" && BY_HIVE.contains(&kind.as_str());
         let closed = by_hive || types.iter().all(|of| CLOSED.contains(&of.as_str()));
@@ -654,6 +696,34 @@ fn a_list_is_put_in_order_and_its_places_follow() {
     for place in &now.places {
         assert_eq!(&now.text[place.at.clone()], one);
     }
+    // The handles of two secrets stand in another order than their values.
+    let other = "planted_value_02";
+    let came = finished(&[PLANTED, other]);
+    let handles = [(PLANTED, "vault:acme/two"), (other, "vault:acme/one")];
+    let (now, stays) = masked(&came, &Planted::new(&handles));
+    assert_eq!(stays, []);
+    let was = |place: &Place| came[place.was.clone()].to_owned();
+    let was: Vec<String> = now.places.iter().map(was).collect();
+    assert_eq!(was, [other, PLANTED]);
+}
+
+/// Each list of an event that wants an order is put in it.
+#[test]
+fn two_lists_of_one_event_are_put_in_order() {
+    let billing = json!({
+        "conditions": [{ "name": PLANTED, "setting": "fast" }, { "name": "q", "setting": "fast" }],
+        "uses": [{ "unit": PLANTED, "count": 2 }, { "unit": "q", "count": 3 }],
+    });
+    let came = drawn("model_request.completed", &json!({ "billing": billing }));
+    assert!(is_read(&came), "{came}");
+    let (now, stays) = masked(&came, &Planted::one(PLANTED));
+    assert_eq!(stays, []);
+    let now: Value = serde_json::from_str(&now.text).expect("JSON");
+    let billing = &now["data"]["billing"];
+    assert_eq!(billing["conditions"][0]["name"], "q");
+    assert_eq!(billing["conditions"][1]["name"], HANDLE);
+    let uses = json!([{ "unit": "q", "count": 3 }, { "unit": HANDLE, "count": 2 }]);
+    assert_eq!(billing["uses"], uses);
 }
 
 /// A class and a point take the form of the handle that is a name. A handle stays, and is told.
@@ -672,6 +742,51 @@ fn a_part_of_a_word_takes_the_name_of_the_secret() {
     assert_eq!(&now.text[stays[0].at.clone()], PLANTED);
     assert_eq!(stays.len(), 1);
     assert_eq!(stays[0].says, format!("/data/handle, of {HANDLE}"));
+    // The same, as JSON may write it.
+    let came = came.replace("vault:acme/", r"vault:acme\/");
+    assert!(is_read(&came), "{came}");
+    let (now, stays) = masked(&came, &finder);
+    assert_eq!((now.text.as_str(), stays.len()), (came.as_str(), 1));
+}
+
+/// A name that spells a handle around a value takes the handle in brackets, or gives way whole: the
+/// form of a name would make the handle of another secret of it.
+#[test]
+fn a_name_that_spells_a_handle_never_becomes_that_of_another_secret() {
+    let value = "Planted_value_01";
+    let encoded: String = value.bytes().map(|byte| format!("{byte:02x}")).collect();
+    let came = with_tools(&[
+        &format!("vault:acme/{value}"),
+        &format!("vault:acme/{encoded}"),
+    ]);
+    let (now, stays) = masked(&came, &Planted::one(value));
+    assert_eq!(stays, []);
+    assert_eq!(tools(&now.text), [&format!("vault:acme/[{HANDLE}]"), WORD]);
+}
+
+/// The path of an artifact refuses the colon of a handle, so it takes the form of a name. One that
+/// spells the beginning of a handle through the escapes of an address gives way whole.
+#[test]
+fn a_path_that_spells_a_handle_through_escapes_never_becomes_that_of_another_secret() {
+    let path = |path: &str| {
+        let workspace = "4a2d1782-69f0-7f59-99ab-c56acf1d4c36";
+        let kind = json!({ "kind": "file", "workspace": workspace, "path": path });
+        let came = drawn("artifact.produced", &json!({ "kind": kind }));
+        assert!(is_read(&came), "{came}");
+        let (now, stays) = masked(&came, &Planted::one(PLANTED));
+        assert_eq!(stays, []);
+        let now: Value = serde_json::from_str(&now.text).expect("JSON");
+        now["data"]["kind"]["path"].clone()
+    };
+    assert_eq!(path(&format!("out/{PLANTED}")), "out/vault_acme_reports_db");
+    for begins in [
+        "vault%3Aacme%2F",
+        "vault%253aacme%252f",
+        "v%61ult%3Aacme/",
+        "out/vault%3Aacme%2F",
+    ] {
+        assert_eq!(path(&format!("{begins}{PLANTED}")), WORD, "{begins}");
+    }
 }
 
 /// What stays is told, also of a string that was not read to its end, and of a value that takes marks of
@@ -695,6 +810,23 @@ fn what_stays_is_told_whatever_it_stands_in() {
     assert_eq!(now.text, came);
     let says: Vec<&str> = stays.iter().map(|stay| stay.says.as_str()).collect();
     assert_eq!(says, [format!("more than one field, of {HANDLE}")]);
+}
+
+/// Of one name in four spellings three can give way and still differ. The fourth stays, and what is
+/// told of it does not say it.
+#[test]
+fn a_name_that_holds_a_value_is_not_said() {
+    let mut came: Value = serde_json::from_str(&drawn("tool.called", &json!({}))).expect("JSON");
+    came[PLANTED] = 1.into();
+    for (at, sign) in PLANTED.char_indices().take(3) {
+        let written = format!("%{:02X}", u32::from(sign));
+        let (before, behind) = (&PLANTED[..at], &PLANTED[at + 1..]);
+        came[format!("{before}{written}{behind}")] = 1.into();
+    }
+    let (now, stays) = given(&came.to_string(), &Planted::one(PLANTED));
+    assert_eq!(stays.len(), 1, "{}", now.text);
+    let says = format!("a field whose name holds one, of {HANDLE}");
+    assert_eq!(stays[0].says, says);
 }
 
 /// No answer prints the text, which can hold a value, and what is said of a value that stays holds none,
@@ -753,10 +885,10 @@ fn a_folder_takes_the_handle_inside_its_path_and_the_place_is_named() {
     let (masked, _) = given(&came, &finder);
     for place in &masked.places {
         assert_eq!(&came[place.was.clone()], "planted-value-01");
-        assert_eq!(&masked.text[place.at.clone()], HANDLE);
+        assert_eq!(&masked.text[place.at.clone()], format!("[{HANDLE}]"));
     }
     let masked: Value = serde_json::from_str(&masked.text).unwrap_or_else(|why| panic!("{why}"));
-    assert_eq!(masked["data"]["folder"], format!("/srv/{HANDLE}/src"));
+    assert_eq!(masked["data"]["folder"], format!("/srv/[{HANDLE}]/src"));
 }
 
 #[test]
@@ -789,10 +921,10 @@ fn a_name_takes_its_handle_beside_one_whose_field_reads_none() {
         now.push(&masked.text[place.at.clone()]);
     }
     now.sort_unstable();
-    assert_eq!(now, [HANDLE, "vault_acme_reports_db"]);
+    assert_eq!(now, [&format!("[{HANDLE}]"), "vault_acme_reports_db"]);
     let masked: Value = serde_json::from_str(&masked.text).unwrap_or_else(|why| panic!("{why}"));
     assert_eq!(masked["source"], "vault_acme_reports_db");
-    assert_eq!(masked["data"]["tool"], format!("read_{HANDLE}"));
+    assert_eq!(masked["data"]["tool"], format!("read_[{HANDLE}]"));
 }
 
 /// A name of digits alone is a string all the same, also where each string is masked by itself.
@@ -845,4 +977,10 @@ fn a_name_that_cannot_be_read_to_its_end_gives_way_whole() {
     assert!(masked.places.iter().all(|place| place.secrets.is_empty()));
     let masked: Value = serde_json::from_str(&masked.text).unwrap_or_else(|why| panic!("{why}"));
     assert_eq!(masked["data"]["folder"], WORD);
+    // What was found in it before is named.
+    let deep = format!("/srv/planted-value-01/\\{}", "x5c".repeat(40));
+    let came = drawn("workspace.recorded", &json!({"folder": deep}));
+    let (masked, _) = given(&came, &finder);
+    let secrets: Vec<_> = masked.places.iter().flat_map(|one| &one.secrets).collect();
+    assert_eq!(secrets, [&handle(HANDLE)]);
 }
