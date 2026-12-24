@@ -112,6 +112,7 @@ fn spine_kinds() -> Vec<Generator> {
             (proptest::option::of(external_id()), super::body::body_ref())
                 .prop_map(|(prompt, body)| session::Prompted { prompt, body }),
         ),
+        kind(external_id().prop_map(|harness_id| session::PromptReached { harness_id })),
         kind(Just(session::Interrupted {})),
         kind(session_given()),
         kind(

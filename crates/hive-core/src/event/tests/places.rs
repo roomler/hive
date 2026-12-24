@@ -686,13 +686,21 @@ pub(in crate::event) const NAMED: &[(&str, &str, What)] = &[
         "/profile",
         Join(&[("session.status_read", "/profile")]),
     ),
-    // A prompt names the id that Hive gave the harness for it, which the turn that it starts names,
-    // and its text as a body. What a session was given names tools, skills, servers and a mode
+    // A prompt names the id that Hive gave the harness for it, which the sign that it reached its
+    // session names and the turn that it starts may name, and its text as a body. What a session was given names tools, skills, servers and a mode
     // as the harness names them.
     (
         "session.prompted",
         "/prompt",
-        Join(&[("turn.started", "/harness_id")]),
+        Join(&[
+            ("turn.started", "/harness_id"),
+            ("session.prompt_reached", "/harness_id"),
+        ]),
+    ),
+    (
+        "session.prompt_reached",
+        "/harness_id",
+        Join(&[("session.prompted", "/prompt")]),
     ),
     ("session.prompted", "/body", Label),
     ("session.given", "/on(started)/tools/#", CALL_TOOL),

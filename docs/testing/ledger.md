@@ -72,6 +72,7 @@ Row `kind`. The current version of each kind of the ledger of kinds, by its gold
 | `session.interrupted` | session, version 1 | [crates/hive-core/golden/session.interrupted/v1.jsonl](../../crates/hive-core/golden/session.interrupted/v1.jsonl) | tested |
 | `session.launched` | session, version 1 | [crates/hive-core/golden/session.launched/v1.jsonl](../../crates/hive-core/golden/session.launched/v1.jsonl) | tested |
 | `session.met` | session, version 1 | [crates/hive-core/golden/session.met/v1.jsonl](../../crates/hive-core/golden/session.met/v1.jsonl) | tested |
+| `session.prompt_reached` | session, version 1 | [crates/hive-core/golden/session.prompt_reached/v1.jsonl](../../crates/hive-core/golden/session.prompt_reached/v1.jsonl) | tested |
 | `session.prompted` | session, version 1 | [crates/hive-core/golden/session.prompted/v1.jsonl](../../crates/hive-core/golden/session.prompted/v1.jsonl) | tested |
 | `session.reported` | session, version 1 | [crates/hive-core/golden/session.reported/v1.jsonl](../../crates/hive-core/golden/session.reported/v1.jsonl) | tested |
 | `session.resumed` | session, version 1 | [crates/hive-core/golden/session.resumed/v1.jsonl](../../crates/hive-core/golden/session.resumed/v1.jsonl) | tested |
@@ -180,6 +181,7 @@ Row `command`. Each command of the table of commands that is in the binary, by i
 | `open` | phase 1, B17 | none | [crates/hive/src/cli/open/mod.rs](../../crates/hive/src/cli/open/mod.rs) | tested |
 | `plan` | phase 3, B45 | none | none | waits for B45 |
 | `preflight` | phase 3, B45 | none | none | waits for B45 |
+| `project` | phase 2, B27 | none | [crates/hive/src/cli/cost/mod.rs](../../crates/hive/src/cli/cost/mod.rs) | tested |
 | `proposals` | phase 2, B37 | none | none | waits for B37 |
 | `related` | phase 5, B64 | none | none | waits for B64 |
 | `rotate` | phase 2, B35 | none | [crates/hive/tests/canary.rs](../../crates/hive/tests/canary.rs) | waits for B35 |
@@ -308,6 +310,7 @@ Row `skipped`. Each test that a cfg of a system leaves out on some system, by it
 | `hive a_fifo_does_not_hold_its_open` | unix | [crates/hive/src/import/handle.rs](../../crates/hive/src/import/handle.rs) | A FIFO with the name of a transcript does not hold its open, which waits for no writer: it is closed and passed over at once. |
 | `hive a_fifo_named_tui_json_is_no_choice_and_nothing_waits_on_it` | unix | [crates/hive/src/cli/tui/remember.rs](../../crates/hive/src/cli/tui/remember.rs) | no reason given |
 | `hive a_file_of_the_memory_that_is_not_the_users_own_names_the_file` | unix | [crates/hive/src/import/memory.rs](../../crates/hive/src/import/memory.rs) | A file of the memory that is not the user's own fails the start with an error that names the file, so that the person knows which file to look at. |
+| `hive a_file_that_another_program_has_open_is_written_later` | windows | [crates/hive/src/daemon/defined/kept/tests.rs](../../crates/hive/src/daemon/defined/kept/tests.rs) | A file that another program has open is not written, and no scan waits for that program. |
 | `hive a_file_that_another_program_holds_is_locked_and_comes_back` | windows | [crates/hive/src/import/find.rs](../../crates/hive/src/import/find.rs) | A file that another program holds so that it does not open now is locked, and reads once it is let go: by an open that shares nothing, of the file and of its folder, by an oplock, and by a lock on its bytes, which its open passes and its read does not. A tick that finds the file or a folder over it held marks nothing, so it is shown from its start then, with what was appended meanwhile. While the folder is held the file is not looked at, and any other transcript may lie there; a hold of longer than a minute refuses both. |
 | `hive a_file_that_got_the_number_of_the_bound_one_is_another` | target_os = "linux" | [crates/hive/src/import/find.rs](../../crates/hive/src/import/find.rs) | Another file that got the number of the bound one, as a file system gives that of a removed file again, is another file: it is told by the time of its birth. |
 | `hive a_file_that_setup_made_and_that_is_a_link_now_is_emptied_where_it_leads` | unix | [crates/hive/src/setup/path/mod.rs](../../crates/hive/src/setup/path/mod.rs) | A person who keeps the start files in a folder of their own moves the file that setup made there, and puts a link in its place. Windows lets no user without a right of its own make a link. |

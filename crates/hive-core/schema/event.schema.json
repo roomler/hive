@@ -2873,6 +2873,42 @@
         "data",
         "actor"
       ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "type": "null"
+        },
+        "agent": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "data": {
+          "$ref": "#/$defs/session.prompt_reached"
+        },
+        "kind": {
+          "const": "session.prompt_reached"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "run",
+        "agent",
+        "session"
+      ]
     }
   ],
   "required": [
@@ -11355,8 +11391,22 @@
         "harness_id"
       ]
     },
+    "session.prompt_reached": {
+      "description": "`session.prompt_reached`: a prompt that Hive gave a live session reached it, as the harness\nitself said.\n\nA harness that takes an id with a prompt gives the prompt back under that id when the agent\ntakes it in, and this is that sign. It is written for a prompt that Hive gave the session, and\nfor no other. The time is that at which it came back, and not that at which it was sent: a prompt\nthat comes while a turn runs waits in the harness, the turn that runs takes it in, and no turn\nbegins with it. So the envelope names the session and no turn, and no actor, since who prompted\nis on `session.prompted`, which a reader joins by the id in the same session. A prompt without\nthis event was handed over and no more, and nothing says that it was lost. Its id is derived\nfrom the session and the id of the prompt, so a line that a source reads again gives the same\nevent. Serialised as `{\"harness_id\":\"prompt-01\"}`.",
+      "type": "object",
+      "properties": {
+        "harness_id": {
+          "description": "The id under which the harness gave the prompt back: the one that Hive gave it with the\nprompt.",
+          "$ref": "#/$defs/ExternalId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "harness_id"
+      ]
+    },
     "session.prompted": {
-      "description": "`session.prompted`: Hive gave a live session a prompt, a kind that only Hive writes.\n\nHive writes it for every prompt that it sends into a session, the brief of a launch and each\nfollow-up, before it sends it. The actor is none, a person, an agent, a schedule or a rule:\nwho prompted, and none where a step of a workflow or the run itself gave the brief of a first\ngeneration. The prompt names the id that Hive gave the harness for it, where the harness takes\none, and the harness reports the turn that the prompt starts under that id, so that a reader\njoins the turn to its prompt by id and never by its place. The text is a body, which passed the\ndoor of the sanitizer for what Hive sends into a harness, or the person typed it. The kind has\nno key and a made id. Serialised as `{\"prompt\":\"prompt-01\",\"body\":\"sha256:...\"}`.",
+      "description": "`session.prompted`: Hive gave a live session a prompt, a kind that only Hive writes.\n\nHive writes it for every prompt that it sends into a session, the brief of a launch and each\nfollow-up, before it sends it. The actor is none, a person, an agent, a schedule or a rule:\nwho prompted, and none where a step of a workflow or the run itself gave the brief of a first\ngeneration. The prompt names the id that Hive gave the harness for it, where the harness takes\none, by which a reader joins to it that it reached the session (`session.prompt_reached`), and\nthe turn that it starts where the harness names the turn by that id, and never by its place. The\ntext is a body, which passed the door of the sanitizer for what Hive sends into a harness, or\nthe person typed it. The kind has no key and a made id. Serialised as\n`{\"prompt\":\"prompt-01\",\"body\":\"sha256:...\"}`.",
       "type": "object",
       "properties": {
         "body": {

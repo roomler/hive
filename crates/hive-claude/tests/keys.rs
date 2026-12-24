@@ -40,6 +40,10 @@
 //! - **`model_request.completed`** has its key in the transcript alone, and one request stands on
 //!   as many lines as its answer has blocks.
 //! - The other kinds of a request to the model did not occur in the recorded session.
+//! - **`session.prompt_reached`** did not occur in it either: the person typed each of its prompts,
+//!   and the kind is about a prompt that Hive gave. Its key is the `uuid` that Hive gave the prompt,
+//!   and the harness gives it back on the output stream of a session that Hive launched, which is no
+//!   surface of the recording.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -393,6 +397,17 @@ const TABLE: &[Row] = &[
         hooks: Key::Without(Lines::Point("UserPromptExpansion")),
         status_line: NONE,
         transcript: Key::Without(Lines::Origin("plugin")),
+    },
+    // A prompt that Hive gave comes back on the output stream of the session that Hive launched, on a
+    // line of the type `user` that holds the `uuid` that Hive gave it and is marked as a replay. Hive
+    // did not launch the recorded session, so none of its prompts is one, and no surface shows an
+    // occurrence. UserPromptSubmit names a prompt by the harness's own id, which is that of a turn.
+    Row {
+        kind: "session.prompt_reached",
+        of: None,
+        hooks: NONE,
+        status_line: NONE,
+        transcript: NONE,
     },
 ];
 
