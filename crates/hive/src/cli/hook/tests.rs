@@ -564,6 +564,56 @@ fn the_longer_wait_is_for_the_points_that_the_harness_waits_for() {
     );
 }
 
+/// Before a call that starts workers the hook of a launch waits as long as at a point that the harness waits
+/// for, within the budget of the hook. No other call waits longer, nor does a hook that setup wrote.
+#[test]
+fn the_hook_of_a_launch_waits_longer_before_a_call_that_starts_workers() {
+    let made = stamp(0).at;
+    let setup = Around {
+        made: Some(made),
+        ..Around::here("claude-code", &[])
+    };
+    let launch = Around {
+        stated: HarnessVersion::from_reported("2.1.0").ok(),
+        ..setup.clone()
+    };
+    let after = |here: &Around, harness: &str, input: &str, spent: u64| {
+        let clock = SimulatedClock::new(made);
+        clock.advance(hive_core::time::Duration::from_millis(spent).expect("a duration"));
+        here.waits_for(harness, input.as_bytes(), &clock)
+    };
+    let input = |point: &str, tool: &str| {
+        format!(
+            r#"{{"hook_event_name":"{point}","session_id":"one","tool_name":"{tool}","tool_input":{{"prompt":"cut \ud83d"}}}}"#
+        )
+    };
+    let longer = (WAITED_ANSWER_WAIT, CLOSED_WAIT);
+    let as_before = (ANSWER_WAIT, CLOSED_WAIT);
+    for tool in ["Agent", "Task", "Workflow"] {
+        let call = input("PreToolUse", tool);
+        assert_eq!(after(&launch, "claude-code", &call, 0), longer, "{tool}");
+        let late = Duration::from_millis(300);
+        let (wait, closed) = after(&launch, "claude-code", &call, 4_200);
+        assert_eq!((wait, closed), (late, CLOSED_WAIT), "{tool}: what is left");
+        assert_eq!(after(&setup, "claude-code", &call, 0), as_before, "{tool}");
+        assert_eq!(after(&launch, "another", &call, 0), as_before, "{tool}");
+        let result = input("PostToolUse", tool);
+        assert_eq!(after(&launch, "claude-code", &result, 0), as_before);
+    }
+    for other in [
+        input("PreToolUse", "Bash"),
+        input("PreToolUse", "TaskCreate"),
+        r#"{"hook_event_name":"PreToolUse","tool_input":{"command":"Agent"}}"#.to_owned(),
+        r#"{"hook_event_name":"PreToolUse","tool_name":"Agent""#.to_owned(),
+    ] {
+        assert_eq!(
+            after(&launch, "claude-code", &other, 0),
+            as_before,
+            "{other}"
+        );
+    }
+}
+
 /// The wait at a point that the harness waits for stays within the budget of the hook, counted
 /// from the moment the system made the shim's process: it ends [`KEEP_ROOM`] before the 1.5
 /// seconds that the hooks of `SessionEnd` share, and before the five seconds that setup gives the
