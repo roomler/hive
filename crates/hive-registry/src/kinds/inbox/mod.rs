@@ -57,34 +57,45 @@
 //! file does not know, a kind whose recommendation no rule takes, a wait that is none, and a pattern
 //! that is too long or empty. The rest of the rules is the load's.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
 use hive_core::event::tool::ToolClass;
+use hive_core::event::workspace::Folder;
 use hive_core::id::ProjectId;
-use hive_core::name::RuleName;
+use hive_core::name::{LandscapeName, RuleName};
+use hive_core::place::{Spelling, System};
 use hive_core::time::Duration;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::file::{Root, Scope as FileScope};
+use crate::file::{FilePath, PROJECTS, Root, Scope as FileScope};
 use crate::format::Format;
 use crate::kind::{FileOf, Kind, Layout, Pattern as FilePattern};
-use crate::kinds::project::{self, ProjectKind, ProjectPath};
+use crate::kinds::project::{self, ProjectKind, ProjectPath, WorkspaceEntry};
 use crate::place::{Place, Places};
-use crate::problem::{Code, Problem};
+use crate::problem::{Code, Problem, Severity};
 use crate::registry::{Origin, Snapshot};
 
 /// The kind of the inbox file.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct InboxKind;
 
+/// The name of the inbox file, at the top of the home and of the folder of a project.
+const FILE: &str = "inbox.toml";
+
+/// The name of the project file beside it.
+const PROJECT_FILE: &str = "project.toml";
+
 /// The patterns of the inbox file.
 const PATTERNS: &[FilePattern] = &[
     FilePattern {
         scope: FileScope::Installation,
-        glob: "inbox.toml",
+        glob: FILE,
     },
     FilePattern {
         scope: FileScope::Project,
-        glob: "inbox.toml",
+        glob: FILE,
     },
 ];
 
@@ -698,6 +709,8 @@ pub enum Scope {
     Everywhere,
     /// In these projects and the projects under them.
     Projects(Vec<ProjectId>),
+    /// In these projects alone, and in none that stands under one of them.
+    Only(Vec<ProjectId>),
 }
 
 /// A standing rule in force, with its projects found.
@@ -724,6 +737,306 @@ pub struct DeclaredRule {
     pub line: u32,
 }
 
+/// A rule as a person confirms it: all that decides an answer, and the file that declares it.
+///
+/// A rule for a project holds in the projects under it as well. Here each of them is named, so that
+/// one which a session puts under them later is a change that the person sees.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Spelled {
+    /// Its name.
+    pub name: RuleName,
+    /// The file that declares it, as the registry shows it. With the name it says which rule this
+    /// is, since the checkouts of one project may each declare one of a name.
+    pub file: String,
+    /// The project whose file declares it, or `None` for the installation's own.
+    pub project: Option<ProjectId>,
+    /// The paths of the projects that it names, in their order and each once, also those at which no
+    /// project stands. None for a rule that names no project.
+    pub names: Vec<String>,
+    /// Where it holds.
+    pub holds_in: Reach,
+    /// What it does.
+    pub form: Form,
+}
+
+/// Where a rule holds, as a person confirms it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Reach {
+    /// Everywhere: for a rule that answers, in each project that is confirmed with it.
+    Everywhere,
+    /// In these projects, those that it names or whose file declares it, and those under them, in
+    /// the order of their paths.
+    Projects(Vec<ProjectId>),
+}
+
+/// A project of the tree, with its place there. Many are in the order of their paths, by their
+/// bytes.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct ProjectAt {
+    /// Its names from the top, joined by `/`. The last is its own.
+    pub path: String,
+    /// The project.
+    pub project: ProjectId,
+    /// The project under which it stands, or `None` at the top.
+    pub parent: Option<ProjectId>,
+}
+
+/// A rule as a file declares it now: what a person confirms of it, and where it stands.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SpelledAt {
+    /// What a person confirms.
+    pub rule: Spelled,
+    /// The line of the file at which it stands, from 1.
+    pub line: u32,
+    /// The folder of the checkout whose file it is, or `None` for a file of the home.
+    pub checkout: Option<PathBuf>,
+}
+
+/// The rules that [`declared`] gives of a snapshot, in its order, each as a person confirms it,
+/// where `projects` are those of the tree ([`projects`]).
+pub fn spelled(snapshot: &Snapshot, projects: &[ProjectAt]) -> Vec<SpelledAt> {
+    let spell = |(names, checkout, declared): (Vec<ProjectPath>, Option<PathBuf>, DeclaredRule)| {
+        let names: BTreeSet<String> = names.iter().map(text_of).collect();
+        let below = |path: &str| {
+            (names.iter()).any(|named| {
+                let below = path.strip_prefix(named.as_str());
+                below.is_some_and(|below| below.is_empty() || below.starts_with('/'))
+            })
+        };
+        let holds_in = match declared.rule.project {
+            None if names.is_empty() => Reach::Everywhere,
+            None => Reach::Projects(
+                (projects.iter())
+                    .filter(|at| below(&at.path))
+                    .map(|at| at.project)
+                    .collect(),
+            ),
+            Some(own) => Reach::Projects(under(own, projects)),
+        };
+        SpelledAt {
+            rule: Spelled {
+                name: declared.rule.name,
+                file: declared.file,
+                project: declared.rule.project,
+                names: names.into_iter().collect(),
+                holds_in,
+                form: declared.rule.form,
+            },
+            line: declared.line,
+            checkout,
+        }
+    };
+    named(snapshot).into_iter().map(spell).collect()
+}
+
+/// The project `own` and those under it, in the order of `projects`, where each stands after the one
+/// above it.
+fn under(own: ProjectId, projects: &[ProjectAt]) -> Vec<ProjectId> {
+    let mut held: Vec<ProjectId> = Vec::new();
+    for at in projects {
+        if at.project == own || at.parent.is_some_and(|above| held.contains(&above)) {
+            held.push(at.project);
+        }
+    }
+    held
+}
+
+/// The projects of the tree of a snapshot, in the order of their paths. A project that the tree
+/// leaves out, as one of two whose files claim one path or one id, is none of them, so no rule is
+/// confirmed for it.
+pub fn projects(snapshot: &Snapshot) -> Vec<ProjectAt> {
+    let placed = placed(snapshot);
+    let mut projects: Vec<ProjectAt> = (placed.iter())
+        .map(|(path, project)| ProjectAt {
+            path: text_of(path),
+            project: *project,
+            parent: path.parent().and_then(|above| placed.get(&above).copied()),
+        })
+        .collect();
+    projects.sort_unstable();
+    projects
+}
+
+/// A project file that loads, whether the tree holds its project or leaves it out.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Claim {
+    /// The file, as the registry shows it.
+    pub file: String,
+    /// The folder of the checkout whose file it is, or `None` for a file of the home.
+    pub checkout: Option<PathBuf>,
+    /// The id that it gives its project.
+    pub project: ProjectId,
+    /// The path that it gives it.
+    pub path: String,
+    /// The folders that it names, each with the node where it names one.
+    pub folders: Vec<(Option<LandscapeName>, Folder)>,
+}
+
+/// Every project file of a snapshot, with what it claims. Two files that claim one id with two paths,
+/// or one path with two ids, leave both projects out of the tree, and two that name one folder leave
+/// open whose it is. A session can write such a file in a folder of its own.
+///
+/// A folder of this node that lies on another machine ([`hive_core::place::reach`]) is none of a claim, so that
+/// nobody asks the disk for it. Its file counts as one that does not read ([`unread`]).
+pub fn claims(snapshot: &Snapshot) -> Vec<Claim> {
+    (snapshot.all::<ProjectKind>().iter())
+        .map(|one| {
+            let file = snapshot.shown(&one.origin, &one.path).unwrap_or_default();
+            let of = &one.definition;
+            Claim {
+                file: file.to_owned(),
+                checkout: checkout_of(&one.origin),
+                project: of.id,
+                path: text_of(&of.path),
+                folders: (of.workspaces.iter())
+                    .filter(|named| !names_elsewhere(&one.origin, named))
+                    .map(|one| (one.node.clone(), one.path.clone()))
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+/// Whether a project file that comes from `origin` names, with `named`, a folder of this node that lies on
+/// another machine ([`hive_core::place::reach`]).
+fn names_elsewhere(origin: &Origin, named: &WorkspaceEntry) -> bool {
+    let spelled = |folder: &Folder| Spelling::of(System::here(), folder);
+    let lies_in = match origin {
+        Origin::Root(root) => Folder::new(root.folder().display().to_string()).ok(),
+        _ => None,
+    };
+    let is_elsewhere = |lies_in: &Folder| spelled(&named.path).is_elsewhere(&spelled(lies_in));
+    named.node.is_none() && lies_in.is_none_or(|lies_in| is_elsewhere(&lies_in))
+}
+
+/// The folder of the checkout from which a definition comes.
+fn checkout_of(origin: &Origin) -> Option<PathBuf> {
+    match origin {
+        Origin::Root(Root::Repository(checkout)) => Some(checkout.clone()),
+        _ => None,
+    }
+}
+
+/// The id of each project of the tree of a snapshot, by its path.
+fn placed(snapshot: &Snapshot) -> BTreeMap<ProjectPath, ProjectId> {
+    let tree = project::tree(snapshot).projects;
+    let ids: BTreeSet<ProjectId> = tree.iter().map(|project| project.id).collect();
+    (snapshot.all::<ProjectKind>().iter())
+        .map(|one| (one.definition.path.clone(), one.definition.id))
+        .filter(|(_, id)| ids.contains(id))
+        .collect()
+}
+
+/// Whether the installation's own file reads now, or is not there. A file that does not load any
+/// more keeps in the snapshot what it said last, so its rules alone do not tell. `false` for a snapshot
+/// without a home, as one from before the first load: it does not say what the file says.
+pub fn reads(snapshot: &Snapshot) -> bool {
+    let homes = (snapshot.roots().iter()).filter(|root| matches!(root, Root::Home(_)));
+    let mut places: Vec<String> = Vec::new();
+    for home in homes {
+        places.push(home.folder().display().to_string());
+        let own = FilePath::new(FILE).and_then(|path| {
+            let shown = snapshot.shown(&Origin::Root(home.clone()), &path);
+            shown.map(str::to_owned)
+        });
+        places.extend(own);
+    }
+    let kept_out = |problem: &Problem| places.contains(&problem.file) && stops(problem);
+    !places.is_empty() && !snapshot.problems().iter().any(kept_out)
+}
+
+/// A file that may declare a rule or a project and that does not load now, or a folder that may hold
+/// one and that cannot be listed.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct NotRead {
+    /// The file or the folder, as the registry shows it.
+    pub file: String,
+    /// Where it lies, which says whose it is while nobody can read it.
+    pub lies_in: LiesIn,
+}
+
+/// Where a file that does not load lies.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum LiesIn {
+    /// In the home, and in the folder of no project: the installation's own.
+    Home,
+    /// In the folder that the home keeps for the project of this path, its names joined by `/`, or it
+    /// is that folder. Empty for the folder of all of them.
+    Kept(String),
+    /// In this checkout.
+    Checkout(PathBuf),
+}
+
+/// The files that may declare a rule or a project and that do not load now, in their order and each
+/// once: the installation's own, and those of every project. A folder that is not read may hold such
+/// a file, so it counts as one, and so does a project file that names a folder on another machine, for which
+/// nobody asks ([`claims`]).
+pub fn unread(snapshot: &Snapshot) -> Vec<NotRead> {
+    // Every file of another kind has one of these endings, and no folder of definitions has.
+    let of_another_kind = |file: &str| {
+        let name = file.rsplit(['/', '\\']).next().unwrap_or(file);
+        let ends = |ending: &&str| name.ends_with(ending);
+        ![FILE, PROJECT_FILE].contains(&name) && [".toml", ".md", ".yaml"].iter().any(ends)
+    };
+    let problems = (snapshot.problems().iter())
+        .filter(|problem| stops(problem) && !of_another_kind(&problem.file))
+        .map(|problem| problem.file.as_str());
+    let elsewhere = (snapshot.all::<ProjectKind>().into_iter())
+        .filter(|one| {
+            let mut named = one.definition.workspaces.iter();
+            named.any(|named| names_elsewhere(&one.origin, named))
+        })
+        .filter_map(|one| snapshot.shown(&one.origin, &one.path));
+    let files: BTreeSet<&str> = problems.chain(elsewhere).collect();
+    (files.into_iter())
+        .map(|file| NotRead {
+            file: file.to_owned(),
+            lies_in: lies_in(snapshot, file),
+        })
+        .collect()
+}
+
+/// Where the file that the registry shows as `file` lies: in the innermost checkout around it, or in
+/// the home.
+fn lies_in(snapshot: &Snapshot, file: &str) -> LiesIn {
+    // A folder of a root is held against the file as it is shown, also where its name is no text.
+    let below = |folder: &Path| {
+        let folder = folder.display().to_string();
+        Path::new(file).strip_prefix(folder).map(Path::to_owned)
+    };
+    let checkouts = snapshot.roots().iter().filter_map(|root| match root {
+        Root::Repository(checkout) => Some((checkout, below(checkout).ok()?)),
+        Root::Home(_) | Root::Kept { .. } => None,
+    });
+    let innermost = checkouts.min_by_key(|(_, below)| below.components().count());
+    if let Some((checkout, _)) = innermost {
+        return LiesIn::Checkout(checkout.clone());
+    }
+    let kept = snapshot.roots().iter().find_map(|root| match root {
+        Root::Home(home) => below(&home.join(PROJECTS)).ok(),
+        Root::Repository(_) | Root::Kept { .. } => None,
+    });
+    kept.map_or(LiesIn::Home, |below| {
+        let names = below.iter().map(|name| name.to_string_lossy());
+        let names: Vec<_> = names
+            .filter(|name| ![FILE, PROJECT_FILE].contains(&name.as_ref()))
+            .collect();
+        LiesIn::Kept(names.join("/"))
+    })
+}
+
+/// Whether `problem` says that a file or a folder is not read: a folder that cannot be listed is a
+/// warning, and a file that does not load is an error.
+fn stops(problem: &Problem) -> bool {
+    problem.severity == Severity::Error || problem.code == Code::Unreadable
+}
+
+/// The text of a path: its names joined by `/`.
+fn text_of(path: &ProjectPath) -> String {
+    let names: Vec<&str> = path.names().iter().map(|name| name.as_str()).collect();
+    names.join("/")
+}
+
 /// The rules in force in a snapshot, as [`declared`] gives them, without where each stands.
 pub fn in_force(snapshot: &Snapshot) -> Vec<StandingRule> {
     let declared = declared(snapshot);
@@ -734,7 +1047,18 @@ pub fn in_force(snapshot: &Snapshot) -> Vec<StandingRule> {
 /// those of each project's file, each in the order of its file. A path of `projects` that names no
 /// project holds in none, and a rule of a project's file whose project did not load holds nowhere
 /// and is left out.
+///
+/// Where two files disagree about a project, a rule holds in what either says of it, so that one that asks
+/// goes on asking in both. [`projects`] gives none of the two, and one of the files does not read
+/// ([`unread`]), so no rule answers there.
 pub fn declared(snapshot: &Snapshot) -> Vec<DeclaredRule> {
+    let named = named(snapshot);
+    named.into_iter().map(|(_, _, declared)| declared).collect()
+}
+
+/// The rules of [`declared`], each with the paths of the projects that its file names, and with the
+/// checkout whose file it is.
+fn named(snapshot: &Snapshot) -> Vec<(Vec<ProjectPath>, Option<PathBuf>, DeclaredRule)> {
     let projects: Vec<(ProjectPath, ProjectId)> = snapshot
         .all::<ProjectKind>()
         .iter()
@@ -767,7 +1091,7 @@ pub fn declared(snapshot: &Snapshot) -> Vec<DeclaredRule> {
                         .collect(),
                 ),
             };
-            rules.push(DeclaredRule {
+            let declared = DeclaredRule {
                 rule: StandingRule {
                     name: rule.name.clone(),
                     project: declared_by,
@@ -776,7 +1100,9 @@ pub fn declared(snapshot: &Snapshot) -> Vec<DeclaredRule> {
                 },
                 file: file.to_owned(),
                 line: place.line,
-            });
+            };
+            let names = rule.projects.iter().map(|(path, _)| path.clone());
+            rules.push((names.collect(), checkout_of(&one.origin), declared));
         }
     }
     rules

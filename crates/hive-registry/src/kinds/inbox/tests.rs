@@ -1,11 +1,15 @@
 //! The tests of the inbox file.
 
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use hive_core::time::Timestamp;
 
 use super::*;
-use crate::file::{FilePath, Memory};
+use crate::file::{FilePath, Files, Item, Memory, Stamp};
 use crate::kind::Kinds;
-use crate::registry::load;
+use crate::kinds::prices::PricesKind;
+use crate::registry::{Registry, load};
 
 // The evidence of the kind of definition `inbox` for the coverage ledger:
 // `every_kind_of_the_build_reads_the_file_of_the_home_and_of_a_project` below reads both files.
@@ -448,5 +452,553 @@ fn a_form_says_itself_in_the_words_of_its_file() {
     assert!(
         longer[0].form.says().ends_with("after = \"1h\" }"),
         "a wait is said in the longest unit that holds it whole"
+    );
+}
+
+/// The files of a home and of repositories, each a path below the folder of the test with its text,
+/// loaded with the home and each of `repositories` as a root.
+fn laid(files: &[(&str, String)], repositories: &[&str]) -> Snapshot {
+    let memory = Memory::new();
+    for (path, text) in files {
+        let path: PathBuf = Path::new(path).components().collect();
+        memory.write(&path, text.as_bytes());
+    }
+    let mut roots = vec![Root::Home(Path::new("home").to_owned())];
+    roots.extend(
+        repositories
+            .iter()
+            .map(|path| Root::Repository(Path::new(path).to_owned())),
+    );
+    load(
+        &Kinds::new().with(ProjectKind).with(InboxKind),
+        &roots,
+        &memory,
+    )
+}
+
+/// The id of a project of a test.
+fn id(last: char) -> String {
+    format!("0193a5b2-7c00-7abc-8def-0123456789a{last}")
+}
+
+fn in_projects(names: &str) -> String {
+    format!("[[rule]]\nname = \"tests\"\nprojects = [{names}]\nyes = {{ classes = [\"read\"] }}\n")
+}
+
+/// The rules of a snapshot as a person confirms them.
+fn spelled_of(snapshot: &Snapshot) -> Vec<SpelledAt> {
+    spelled(snapshot, &projects(snapshot))
+}
+
+/// The path of each project in which a rule is spelled to hold.
+fn held_by(snapshot: &Snapshot, rule: &Spelled) -> Vec<String> {
+    let Reach::Projects(held) = &rule.holds_in else {
+        panic!("the rule holds everywhere");
+    };
+    let path = |id: &ProjectId| {
+        let projects = projects(snapshot);
+        let at = projects.iter().find(|at| at.project == *id);
+        at.expect("a project of the tree").path.clone()
+    };
+    held.iter().map(path).collect()
+}
+
+/// The path of each project in which the one rule of the home is spelled to hold.
+fn held(snapshot: &Snapshot) -> Vec<String> {
+    let spelled = spelled_of(snapshot);
+    held_by(snapshot, &spelled.first().expect("the rule").rule)
+}
+
+/// A person confirms a rule for the projects that they see. So each project under a named one is
+/// spelled, and one that is put under it later is a change of what is spelled.
+#[test]
+fn a_rule_is_spelled_with_each_project_in_which_it_holds() {
+    let project = |last: char| format!("id = \"{}\"\n", id(last));
+    let kept =
+        |name: &str, last: char| (format!("home/projects/{name}/project.toml"), project(last));
+    let files = |more: bool| {
+        let mut files = vec![
+            (
+                "home/inbox.toml".to_owned(),
+                in_projects("\"tools\", \"clients\", \"tools\""),
+            ),
+            kept("clients", '1'),
+            // By the bytes of the paths `clients-old` and `clients/a-b` stand before `clients/a/b`.
+            kept("clients-old", '2'),
+            kept("clients/a", '3'),
+            kept("clients/a-b", '4'),
+            kept("clients/a/b", '5'),
+        ];
+        files.extend(more.then(|| kept("clients/new", '6')));
+        files
+    };
+    let snapshot = |more| {
+        let files = files(more);
+        let files: Vec<(&str, String)> = files
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.clone()))
+            .collect();
+        laid(&files, &[])
+    };
+    assert_eq!(
+        held(&snapshot(false)),
+        ["clients", "clients/a", "clients/a-b", "clients/a/b"],
+        "a rule holds in the projects that it names and in each under them. Spell each of them, or the person confirms a rule for projects that they do not see"
+    );
+    assert_eq!(
+        held(&snapshot(true)),
+        [
+            "clients",
+            "clients/a",
+            "clients/a-b",
+            "clients/a/b",
+            "clients/new"
+        ]
+    );
+    let whole = snapshot(false);
+    let spelled = spelled_of(&whole);
+    assert_eq!(
+        spelled[0].rule.names,
+        ["clients", "tools"],
+        "the paths that the file names are not all spelled, in their order and each once. Then the person does not see that a rule names a path at which no project stands yet"
+    );
+    let held = projects(&whole);
+    let paths: Vec<&str> = held.iter().map(|at| at.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "clients",
+            "clients-old",
+            "clients/a",
+            "clients/a-b",
+            "clients/a/b"
+        ]
+    );
+    let of = |last: char| Some(id(last).parse::<ProjectId>().expect("an id"));
+    let above: Vec<Option<ProjectId>> = held.iter().map(|at| at.parent).collect();
+    assert_eq!(
+        above,
+        [None, None, of('1'), of('1'), of('3')],
+        "each project stands with the one under which it is"
+    );
+}
+
+/// A session can write a project file that claims the path of another project. The tree then leaves
+/// both out, and no rule holds in either.
+#[test]
+fn a_rule_is_spelled_for_no_project_that_the_tree_leaves_out() {
+    let of = |last: char, name: &str| format!("id = \"{}\"\nname = \"{name}\"\n", id(last));
+    let home = ("home/inbox.toml", in_projects("\"shop\""));
+    let own = ("repo/.hive/project.toml", of('1', "shop"));
+    let one = laid(&[home.clone(), own.clone()], &["repo"]);
+    assert_eq!(held(&one), ["shop"]);
+    let false_one = ("other/.hive/project.toml", of('2', "shop"));
+    let both = laid(&[home.clone(), own, false_one], &["repo", "other"]);
+    assert_eq!(
+        held(&both),
+        Vec::<String>::new(),
+        "two project files claim one path, and a rule is spelled for one of them. Take the projects from the tree, or a session gives its own project the rules of another"
+    );
+    let files: Vec<(String, String)> = (claims(&both).into_iter())
+        .map(|claim| (claim.path, claim.project.to_string()))
+        .collect();
+    assert_eq!(
+        files,
+        [("shop".to_owned(), id('2')), ("shop".to_owned(), id('1'))],
+        "both claim it, and the person is told which file does"
+    );
+    let none = laid(&[home], &[]);
+    assert_eq!(
+        held(&none),
+        Vec::<String>::new(),
+        "it names a project and holds in none"
+    );
+}
+
+/// Two checkouts of one project may say two paths of it, as after a branch that renames it. Nobody can tell
+/// which of the two a person means, whichever the tree holds, so no rule holds in the project or under it.
+#[test]
+fn a_project_whose_files_disagree_is_none_in_which_a_rule_holds() {
+    let of = |last: char, name: &str, parent: &str| {
+        let parent = match parent {
+            "" => String::new(),
+            parent => format!("parent = \"{parent}\"\n"),
+        };
+        format!("id = \"{}\"\nname = \"{name}\"\n{parent}", id(last))
+    };
+    let files = |of_two: String| {
+        [
+            ("home/inbox.toml", String::new()),
+            ("top/.hive/project.toml", of('1', "top", "")),
+            ("one/.hive/project.toml", of('2', "shop", "top")),
+            ("two/.hive/project.toml", of_two),
+            ("part/.hive/project.toml", of('3', "part", "top/shop")),
+        ]
+    };
+    let roots = [["top", "one", "two", "part"], ["part", "two", "one", "top"]];
+    for (of_two, held) in [
+        (
+            of('2', "shop", "top"),
+            &["top", "top/shop", "top/shop/part"][..],
+        ),
+        (of('2', "store", "top"), &["top"]),
+        (of('2', "shop", ""), &["top"]),
+        (of('4', "shop", "top"), &["top"]),
+    ] {
+        for roots in roots {
+            let laid = laid(&files(of_two.clone()), &roots);
+            let projects = projects(&laid).into_iter().map(|at| at.path);
+            assert_eq!(
+                projects.collect::<Vec<_>>(),
+                held,
+                "a rule holds in a project of which another checkout says something else: {of_two}"
+            );
+        }
+    }
+}
+
+/// A rule is declared for what either of two files says that disagree about a project, so that one that asks
+/// goes on asking. Nothing is confirmed until they agree, since the later one of them does not read.
+#[test]
+fn a_rule_is_declared_for_both_of_two_files_that_disagree_and_one_of_them_does_not_read() {
+    let of = |last: char, name: &str| format!("id = \"{}\"\nname = \"{name}\"\n", id(last));
+    for (of_two, ids, agree) in [
+        (of('2', "shop"), &['2'][..], true),
+        (of('2', "store"), &['2'], false),
+        (of('4', "shop"), &['2', '4'], false),
+    ] {
+        for roots in [["one", "two"], ["two", "one"]] {
+            let files = [
+                ("home/inbox.toml", in_projects("\"shop\"")),
+                ("one/.hive/project.toml", of('2', "shop")),
+                ("two/.hive/project.toml", of_two.clone()),
+            ];
+            let laid = laid(&files, &roots);
+            let declared = declared(&laid);
+            assert_eq!(declared.len(), 1);
+            let Scope::Projects(holds_in) = &declared[0].rule.scope else {
+                panic!("it names a project: {declared:?}");
+            };
+            let holds_in: BTreeSet<String> = holds_in.iter().map(ToString::to_string).collect();
+            let ids: BTreeSet<String> = ids.iter().map(|last| id(*last)).collect();
+            assert_eq!(holds_in, ids, "{of_two}");
+            let unread = unread(&laid);
+            let lie_in: Vec<&LiesIn> = unread.iter().map(|one| &one.lies_in).collect();
+            let later = LiesIn::Checkout("two".into());
+            assert_eq!(
+                lie_in,
+                if agree { vec![] } else { vec![&later] },
+                "{of_two}"
+            );
+        }
+    }
+}
+
+/// What a project file claims beside its id and its path: the folders that it names, each with its node.
+#[test]
+fn a_claim_names_the_node_of_each_folder() {
+    let text = format!(
+        "id = \"{SHOP}\"\nname = \"shop\"\n\n[[workspace]]\npath = \"/work/shop\"\n\n[[workspace]]\nnode = \"laptop\"\npath = \"/work/shop\"\n"
+    );
+    let snapshot = laid(&[("repo/.hive/project.toml", text)], &["repo"]);
+    let claims = claims(&snapshot);
+    assert_eq!(claims.len(), 1);
+    let folders: Vec<(Option<String>, &str)> = (claims[0].folders.iter())
+        .map(|(node, folder)| (node.as_ref().map(ToString::to_string), folder.as_str()))
+        .collect();
+    assert_eq!(
+        folders,
+        [
+            (None, "/work/shop"),
+            (Some("laptop".to_owned()), "/work/shop")
+        ],
+        "a folder of another node is taken for one of this one, and the file claims a project here"
+    );
+}
+
+/// A folder on another machine is none of a claim, so that nobody asks the disk for it, and its file
+/// counts as one that does not read. The other folders and what it says of its project stay, since a project
+/// that moves with such a file moves all the same. One of another node is that node's to ask for, and one on
+/// the share of the file itself is asked for, since the daemon reads from there already.
+#[test]
+fn a_file_that_names_a_folder_on_another_machine_counts_as_one_that_does_not_read() {
+    let (machine, other) = match cfg!(windows) {
+        true => (r"\\server\share", r"\\server\other"),
+        false => ("/net/server", "/net/other"),
+    };
+    let on_it = format!("{machine}/repo");
+    let on_it = on_it.as_str();
+    for (why, checkout, node, path, reads_so) in [
+        ("a folder of this node", "repo", "", "/work/part", true),
+        ("one on another machine", "repo", "", machine, false),
+        (
+            "one of another node",
+            "repo",
+            "node = \"laptop\"\n",
+            machine,
+            true,
+        ),
+        ("one beside the file", on_it, "", machine, true),
+        ("one of a third machine", on_it, "", other, false),
+    ] {
+        let text = format!(
+            "id = \"{SHOP}\"\nname = \"shop\"\n\n[[workspace]]\npath = \"/work/shop\"\n\n[[workspace]]\n{node}path = '{path}/part'\n"
+        );
+        let file = format!("{checkout}/.hive/project.toml");
+        let snapshot = laid(&[(file.as_str(), text)], &[checkout]);
+        let claims = claims(&snapshot);
+        assert_eq!(claims.len(), 1, "{why}");
+        let said = (claims[0].project, claims[0].path.as_str());
+        assert_eq!(said, (SHOP.parse().expect("an id"), "shop"), "{why}");
+        assert_eq!(claims[0].folders.len(), 1 + usize::from(reads_so), "{why}");
+        let files = unread(&snapshot);
+        assert_eq!(files.is_empty(), reads_so, "{why}: {files:?}");
+        if let Some(file) = files.first() {
+            assert!(file.file.ends_with("project.toml"), "{why}: {files:?}");
+            assert_eq!(file.lies_in, LiesIn::Checkout(checkout.into()), "{why}");
+        }
+        assert!(reads(&snapshot), "it is not the installation's own");
+    }
+}
+
+/// A rule of the file of a project holds in it and in each under it. Every checkout of the project may
+/// declare one of a name, and each is a rule of its own file.
+#[test]
+fn a_rule_of_a_project_is_spelled_for_each_checkout_with_the_projects_under_it() {
+    let shop = format!("id = \"{SHOP}\"\nname = \"shop\"\n");
+    let part = format!("id = \"{}\"\nname = \"part\"\nparent = \"shop\"\n", id('1'));
+    let bolt = format!(
+        "id = \"{}\"\nname = \"bolt\"\nparent = \"shop/part\"\n",
+        id('2')
+    );
+    let asks = "[[rule]]\nname = \"own\"\nask = {}\n".to_owned();
+    let home = "[[rule]]\nname = \"all\"\nyes = { classes = [\"read\"] }\n".to_owned();
+    let snapshot = laid(
+        &[
+            ("home/inbox.toml", home),
+            ("one/.hive/project.toml", shop.clone()),
+            ("one/.hive/inbox.toml", asks.clone()),
+            ("part/.hive/project.toml", part),
+            ("bolt/.hive/project.toml", bolt),
+            ("two/.hive/project.toml", shop),
+            ("two/.hive/inbox.toml", asks),
+        ],
+        &["one", "two", "part", "bolt"],
+    );
+    let spelled = spelled_of(&snapshot);
+    assert_eq!(spelled.len(), 3);
+    let (all, own) = (&spelled[0], &spelled[1..]);
+    assert_eq!(all.rule.holds_in, Reach::Everywhere);
+    assert_eq!((all.rule.project, all.checkout.as_deref()), (None, None));
+    for (one, checkout) in own.iter().zip(["one", "two"]) {
+        assert_eq!(one.checkout.as_deref(), Some(Path::new(checkout)));
+        assert!(one.rule.file.contains(checkout), "{}", one.rule.file);
+        assert_eq!(one.rule.project, Some(self::shop()));
+        assert_eq!(
+            held_by(&snapshot, &one.rule),
+            ["shop", "shop/part", "shop/part/bolt"],
+            "the rule asks in each project under its own, however far down, and the person does not see that. That project could leave it unseen"
+        );
+    }
+    assert_eq!((all.line, own[0].line), (1, 1));
+}
+
+/// The registry keeps what a file said last while it does not load. So whether the file of the home
+/// reads is asked apart: a rule of a file that does not read answers nothing.
+#[test]
+fn the_file_of_the_home_reads_where_it_loads_or_is_not_there() {
+    let warned = in_projects("\"elsewhere\"");
+    assert!(reads(&loaded(None, None)), "a home without the file");
+    assert!(reads(&loaded(Some(EXAMPLE), None)));
+    assert!(
+        reads(&loaded(Some(&warned), None)),
+        "a warning keeps no file out"
+    );
+    assert!(
+        reads(&loaded(Some(EXAMPLE), Some("[[rule]]\nname = 1\n"))),
+        "a project's own file says nothing of the installation's"
+    );
+
+    // What stands before the first load says nothing of the file.
+    let kinds = || Kinds::new().with(ProjectKind).with(InboxKind);
+    let repository = Root::Repository(Path::new("repo").to_owned());
+    for roots in [&[][..], &[repository]] {
+        assert!(
+            !reads(&load(&kinds(), roots, &Memory::new())),
+            "no home is loaded, and its file is taken as one without a rule: every rule lapses at the start of the daemon"
+        );
+    }
+
+    let memory = Memory::new();
+    let home = Path::new("home");
+    let at = |seconds: i64| {
+        Timestamp::from_unix_millis(1_893_484_800_000 + seconds * 1000).expect("a time")
+    };
+    memory.write(&home.join("inbox.toml"), EXAMPLE.as_bytes());
+    let mut registry = Registry::new(Kinds::new().with(ProjectKind).with(InboxKind), home);
+    assert!(reads(&registry.load(&memory, at(0))));
+    memory.write(&home.join("inbox.toml"), b"[[rule]]\nname = \"te");
+    registry.scan(&memory, at(60)).expect("a change");
+    let broken = registry.current();
+    assert_eq!(
+        declared(&broken).len(),
+        3,
+        "the registry keeps what the file said"
+    );
+    assert!(
+        !reads(&broken),
+        "the file of the home does not load, and its rules are taken as if it did. Say that it does not read, or a rule answers that no file declares any more"
+    );
+    memory.write(&home.join("inbox.toml"), EXAMPLE.as_bytes());
+    registry.scan(&memory, at(120)).expect("a change");
+    assert!(reads(&registry.current()));
+}
+
+/// A file system one of whose folders cannot be listed, as after a change of rights.
+struct Shut(Memory, PathBuf);
+
+impl Files for Shut {
+    fn items(&self, folder: &Path) -> io::Result<Vec<Item>> {
+        if folder == self.1 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.0.items(folder)
+    }
+
+    fn stamp(&self, file: &Path) -> io::Result<Option<Stamp>> {
+        self.0.stamp(file)
+    }
+
+    fn read(&self, file: &Path) -> io::Result<Vec<u8>> {
+        self.0.read(file)
+    }
+
+    fn canonical(&self, path: &Path) -> io::Result<PathBuf> {
+        self.0.canonical(path)
+    }
+}
+
+/// Nobody knows every rule while the file of one project does not read, and a file of another kind
+/// says nothing of it.
+#[test]
+fn every_file_that_may_declare_a_rule_reads_or_the_whole_does_not() {
+    let broken = "[[rule]]\nname = 1\n";
+    let warned = in_projects("\"elsewhere\"");
+    assert_eq!(unread(&loaded(None, None)), [], "no file is there");
+    assert_eq!(unread(&loaded(Some(&warned), None)), [], "a warning");
+    let checkout = |path: &str| LiesIn::Checkout(path.into());
+    let kept_for = |path: &str| LiesIn::Kept(path.to_owned());
+    for (whose, snapshot, lies_in) in [
+        ("the home", loaded(Some(broken), None), LiesIn::Home),
+        ("a checkout", loaded(None, Some(broken)), checkout("repo")),
+        (
+            "a kept project",
+            loaded_with(None, None, Some(broken)),
+            kept_for("other"),
+        ),
+    ] {
+        let files = unread(&snapshot);
+        assert_eq!(
+            files.len(),
+            1,
+            "the file of {whose} does not load: {files:?}"
+        );
+        assert!(files[0].file.ends_with("inbox.toml"), "{files:?}");
+        assert_eq!(files[0].lies_in, lies_in, "the file of {whose}");
+    }
+
+    let kinds = Kinds::new().with(ProjectKind).with(InboxKind);
+    let home = Path::new("home");
+    let kept = home.join("projects").join("other");
+    let roots = [Root::Home(home.to_owned())];
+    let memory = || {
+        let memory = Memory::new();
+        memory.write(&home.join("inbox.toml"), EXAMPLE.as_bytes());
+        memory.write(&kept.join("project.toml"), b"id = 1\n");
+        memory
+    };
+    let snapshot = load(&kinds, &roots, &memory());
+    assert_ne!(said(&snapshot), [], "the file of the project does not load");
+    let files = unread(&snapshot);
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert!(
+        files[0].file.ends_with("project.toml"),
+        "nobody knows the projects of the rules while the file of one does not load: {files:?}"
+    );
+    assert_eq!(files[0].lies_in, kept_for("other"));
+    for (shut, lies_in) in [
+        (kept.clone(), kept_for("other")),
+        (home.join("projects"), kept_for("")),
+    ] {
+        let snapshot = load(&kinds, &roots, &Shut(memory(), shut));
+        assert!(reads(&snapshot), "the folder is not the installation's own");
+        let files = unread(&snapshot);
+        let lie_in: Vec<&LiesIn> = files.iter().map(|one| &one.lies_in).collect();
+        assert_eq!(
+            lie_in,
+            [&lies_in],
+            "nobody could list the folder of a project, which may hold rules: {:?}",
+            said(&snapshot)
+        );
+    }
+}
+
+/// A file of another kind declares no rule and no project, so it stops none where it does not load.
+#[test]
+fn a_file_of_another_kind_that_does_not_load_is_not_named() {
+    let kinds = (Kinds::new().with(ProjectKind).with(InboxKind)).with(PricesKind);
+    let home = Path::new("home");
+    let memory = Memory::new();
+    memory.write(&home.join("prices.toml"), b"[[price]\n");
+    let snapshot = load(&kinds, &[Root::Home(home.to_owned())], &memory);
+    assert_ne!(said(&snapshot), [], "the premise: the file does not load");
+    assert_eq!(unread(&snapshot), []);
+    assert!(reads(&snapshot));
+}
+
+/// A project may lie in the checkout of another one, and one project is kept in the folder of the one
+/// above it. What does not read stops the project whose file it is, and not the one around it.
+#[test]
+fn a_file_that_does_not_read_lies_in_the_innermost_folder_around_it() {
+    let kinds = Kinds::new().with(ProjectKind).with(InboxKind);
+    let (home, repo) = (Path::new("home"), Path::new("repo"));
+    let inner = repo.join("inner");
+    let below = home.join("projects").join("shop").join("part");
+    let memory = Memory::new();
+    for folder in [&inner.join(".hive"), &below] {
+        memory.write(&folder.join("project.toml"), b"id = 1\n");
+    }
+    let of_repo = format!("id = \"{SHOP}\"\nname = \"shop\"\n");
+    memory.write(&repo.join(".hive").join("project.toml"), of_repo.as_bytes());
+    let root = |folder: &Path| Root::Repository(folder.to_owned());
+    for checkouts in [[root(repo), root(&inner)], [root(&inner), root(repo)]] {
+        let mut roots = vec![Root::Home(home.to_owned())];
+        roots.extend(checkouts);
+        let files = unread(&load(&kinds, &roots, &memory));
+        let lie_in: Vec<LiesIn> = files.into_iter().map(|one| one.lies_in).collect();
+        assert_eq!(
+            lie_in,
+            [
+                LiesIn::Kept("shop/part".to_owned()),
+                LiesIn::Checkout(inner.clone())
+            ],
+        );
+    }
+}
+
+#[test]
+fn the_file_of_a_home_that_cannot_be_listed_does_not_read() {
+    let memory = Memory::new();
+    memory.write(&Path::new("home").join("inbox.toml"), EXAMPLE.as_bytes());
+    let kinds = Kinds::new().with(ProjectKind).with(InboxKind);
+    let snapshot = load(
+        &kinds,
+        &[Root::Home(Path::new("home").to_owned())],
+        &Shut(memory, PathBuf::from("home")),
+    );
+    assert!(declared(&snapshot).is_empty(), "nothing of it was read");
+    assert!(
+        !reads(&snapshot),
+        "nobody could list the folder of the home, and its file is taken as deleted. Say that it does not read, or every rule lapses where a folder is shut for a moment"
     );
 }

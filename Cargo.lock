@@ -1154,6 +1154,7 @@ name = "hive-orch"
 version = "0.0.0"
 dependencies = [
  "hive-analyse",
+ "hive-api",
  "hive-core",
  "hive-registry",
  "hive-store",

@@ -227,7 +227,17 @@ fn sorted(mut ids: Vec<NeedsYouId>) -> Vec<NeedsYouId> {
 /// A restart over the log gives the projections and the rows that were kept up.
 #[test]
 fn the_fold_forgets_what_no_longer_waits_and_keeps_what_waits() {
-    let (stages, request) = stages();
+    let (mut stages, request) = stages();
+    // The person confirmed the standing rules, at the installation and so in no group.
+    let confirmed = text(
+        event_id(0, 199),
+        0,
+        At::Installation,
+        person(),
+        "needs_you.rules_confirmed",
+        json!({"rules": BODY}),
+    );
+    stages[0].insert(0, confirmed);
     let whole: Vec<String> = stages.concat();
     let numbers: Vec<_> = (1..=5).map(|n| inbox_of(&whole).number(item(n))).collect();
 
@@ -260,6 +270,12 @@ fn the_fold_forgets_what_no_longer_waits_and_keeps_what_waits() {
             .expect("the fold reads");
         assert!(folds.failed.is_empty());
         let inbox = followed.get::<Inbox>().expect("the inbox is followed");
+        let given = inbox.confirmed(NodeId::new(at(0), random(1, 1)));
+        assert_eq!(
+            given.map(|given| given.event),
+            Some(event_id(0, 199)),
+            "the end of a fold forgets what the person confirmed"
+        );
         for (n, number) in (1..=5).zip(&numbers) {
             if inbox.entry(item(n)).is_some() {
                 assert_eq!(

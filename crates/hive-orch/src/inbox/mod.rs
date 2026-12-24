@@ -9,12 +9,15 @@
 //! rule takes, where [`way::way`] says that its answer reaches whoever asked. [`rank::rank`]
 //! gives the items that wait in the order of what their wait costs, from the facts of
 //! [`facts::StoreFacts`], and [`note::line`] the line that says that cost. [`answer`] checks an
-//! answer or a deferral of the person before the daemon writes it.
+//! answer or a deferral of the person before the daemon writes it. [`confirm::compare`] holds the
+//! standing rules that the files declare against those that the person confirmed, and says which of
+//! both are in force ([`confirm::in_force`]), each in the places alone that the person confirmed.
 //!
 //! The state of the inbox depends only on the set of events it took and on the time of the
 //! question, never on the order in which they came: the rule of a projection of `hive-store`.
 
 pub mod answer;
+pub mod confirm;
 pub mod due;
 pub mod facts;
 pub mod item;
