@@ -44,9 +44,11 @@
 //! A launch is kept in the folder [`LAUNCHING`] of the home from before its record is written until
 //! its session began, so that the record `session.launched` never stands in the log with nothing
 //! after it. Of a launch that was recorded and did not begin, since it failed or since the daemon was
-//! killed first, the part records the end `lost` of the session, once, and says it in the daemon's
-//! log; it is not launched again. A start of the part takes a launch for begun where its session's
-//! folder holds a reach or a stream.
+//! killed first, the part records the end `lost` of the session, once, and with it the end `not_started` of
+//! the run that the launch opened, since no agent of its work began. A run that the launch joined goes on, and
+//! so does one that it opened and that another launch joined. The part says it in the daemon's log, and the
+//! session is not launched again. A start of the part takes a launch for begun where its session's folder holds
+//! a reach or a stream.
 //!
 //! The commands of the sessions ([`super::commands`]) are checked under the lock of the hub and
 //! recorded on the writer of the store. What a command asks of a session is done on a thread of
@@ -176,14 +178,14 @@ use hive_claude::launch::rules::Hook;
 use hive_claude::launch::spawn::{Held, Spawn, Untold, WrittenBefore};
 use hive_core::clock::{Clock, Entropy};
 use hive_core::event::session::Ended;
-use hive_core::event::{Data, Event, EventFields, EventId, ReadEvent, Source};
+use hive_core::event::{Data, Event, EventFields, EventId, ReadEvent, Source, run};
 use hive_core::id::{AgentId, ExternalId, NodeId, RunId, SessionId, TurnId};
 use hive_core::placement::AccountRef;
-use hive_core::spine::EndCause;
+use hive_core::spine::{EndCause, RunOutcome};
 use hive_core::time::Timestamp;
-use hive_store::contract::{Entry, Scope};
+use hive_store::contract::{Entry, Scope, StoreError, Stored};
 
-use super::commands::{Commands, LaunchSeams, Recorded};
+use super::commands::{Commands, LaunchSeams, Recorded, text_of};
 #[cfg(target_os = "linux")]
 use super::keeper::boot;
 use super::keeper::{REACH, Record, STREAM, TREE, arrived, once, the_prompt};
@@ -261,6 +263,10 @@ pub struct Launching {
     /// The id of the event that says that it did not begin, made with the launch, so that a daemon
     /// killed as it says so says it once.
     pub end: EventId,
+    /// The id of the event that ends the run that the launch opened, where it did not begin, and `None`
+    /// where it joined a run.
+    #[serde(default)]
+    pub run_end: Option<EventId>,
     /// The node of the session.
     pub node: NodeId,
     /// Hive's id of the session.
@@ -547,7 +553,7 @@ pub(super) enum What {
     /// A stop, after which the part holds the session no more.
     Stop(SessionId),
     /// No command: a launch that was recorded and did not begin, which the part records as the end
-    /// of the session.
+    /// of the session, and as the end of the run that the launch opened and that no other launch joined.
     NotBegun(SessionId),
 }
 
@@ -561,6 +567,21 @@ impl What {
             | Self::Answer(session, ..)
             | Self::NotBegun(session)
             | Self::Stop(session) => *session,
+        }
+    }
+}
+
+impl Act {
+    /// What is still to do of an act that is not done, since a stop goes ahead of it: the ends of a launch that
+    /// never begins, or never began. The act itself, as the error, where nothing is.
+    fn left(self) -> Result<Self, Box<Self>> {
+        match self.what {
+            What::Launch(_, Kept { session, .. }) => Ok(Self {
+                what: What::NotBegun(session),
+                ..self
+            }),
+            What::NotBegun(_) => Ok(self),
+            _ => Err(Box::new(self)),
         }
     }
 }
@@ -2432,10 +2453,16 @@ impl Worker {
                 // The later will of the person: the prompt goes first, and takes the kept stop away
                 // before it is sent.
                 Some(Some(true)) => {
-                    for act in queue.acts.drain(..=stop).collect::<Vec<_>>() {
-                        if !matches!(act.what, What::Stop(_)) {
-                            self.not_done(session, &act, "the person stopped the session after it");
-                        }
+                    let before = queue.acts.drain(..=stop).collect::<Vec<_>>();
+                    let ends = before
+                        .into_iter()
+                        .filter(|act| !matches!(act.what, What::Stop(_)))
+                        .filter_map(|act| {
+                            self.passed(session, act, "the person stopped the session after it")
+                        })
+                        .collect::<Vec<_>>();
+                    for act in ends.into_iter().rev() {
+                        queue.acts.push_front(act);
                     }
                     return queue.next(counted.now());
                 }
@@ -2488,13 +2515,13 @@ impl Worker {
         }
         if stop.is_some() {
             // The stop goes ahead of what was not done before it, and of what came since.
-            queue.acts.retain(|other| {
-                if matches!(other.what, What::Stop(_)) {
-                    return true;
-                }
-                self.not_done(session, other, "the session is stopped first");
-                false
-            });
+            queue.acts = std::mem::take(&mut queue.acts)
+                .into_iter()
+                .filter_map(|other| match other.what {
+                    What::Stop(_) => Some(other),
+                    _ => self.passed(session, other, "the session is stopped first"),
+                })
+                .collect();
         }
         if let What::Launch(launch, kept) = act.what {
             let act = Act {
@@ -2548,9 +2575,13 @@ impl Worker {
                 self.unkept(&act);
                 if stop.is_some() {
                     // Each other stop of the session asked for what is done.
-                    for other in std::mem::take(&mut queue.acts) {
-                        self.unkept(&other);
-                    }
+                    queue.acts.retain(|other| {
+                        let ends = matches!(other.what, What::NotBegun(_));
+                        if !ends {
+                            self.unkept(other);
+                        }
+                        ends
+                    });
                 }
                 queue.next(now);
             }
@@ -2620,6 +2651,20 @@ impl Worker {
         });
     }
 
+    /// The command `act` of the session `session`, which a stop goes ahead of, is not done, for this
+    /// reason ([`Worker::not_done`]). A launch that the stop passes over never begins, and one that did not
+    /// begin has a run that is still to end, so what is left of either is given back.
+    fn passed(&self, session: SessionId, act: Act, why: &str) -> Option<Act> {
+        if matches!(act.what, What::Launch(..)) {
+            self.diagnostics.say(format!(
+                "launched: the launch of the session {session} is not sent: {why}"
+            ));
+        }
+        act.left()
+            .map_err(|act| self.not_done(session, &act, why))
+            .ok()
+    }
+
     /// Says that the command `act` of the session `session` is not done, for this reason, and keeps
     /// it no longer. Of a prompt that the session took before the daemon went it says nothing.
     fn not_done(&self, session: SessionId, act: &Act, why: &str) {
@@ -2636,8 +2681,8 @@ impl Worker {
             }
             What::Stop(_) => "the stop".into(),
             What::Launch(..) => "the launch".into(),
-            // Its session has an end, the stop's.
-            What::NotBegun(_) => return self.unkept(act),
+            // It is no command, and stays kept until its ends are recorded.
+            What::NotBegun(_) => return,
         };
         self.diagnostics.say(format!(
             "launched: {what} of the session {session} is not sent: {why}"
@@ -2679,7 +2724,11 @@ impl Worker {
     }
 
     /// Records that the launch of the session `session`, kept as `act` says, did not begin: by the end
-    /// `lost` of the session, since the log has no kind for it, with the words in the daemon's log.
+    /// `lost` of the session, since the log has no kind for it, with the words in the daemon's log, and by the
+    /// end `not_started` of the run that the launch opened. A session that the person stopped meanwhile has its
+    /// end already, and its run ends all the same. A run that another launch joined meanwhile goes on, since the
+    /// end of a run that Hive made stands for good, whatever its sessions do. The job that writes the ends looks
+    /// for both, so that nothing is recorded between the look and the ends.
     fn not_begun(&self, session: SessionId, act: &Act) -> Tried {
         let not_yet = |why: String| {
             Tried::Unanswered(format!(
@@ -2693,13 +2742,13 @@ impl Worker {
             Ok(launching) => launching,
             Err(why) => return not_yet(why),
         };
-        match self.kept(launching.end) {
-            // An earlier daemon recorded it, and was killed before it removed the file.
+        // The last that is written. An earlier daemon recorded it, and was killed before it removed the file.
+        match self.kept(launching.run_end.unwrap_or(launching.end)) {
             Some(true) => return Tried::Done,
             Some(false) => {}
             None => return not_yet("whether the log holds it is not known".into()),
         }
-        let event = Event::new(EventFields {
+        let session_ended = EventFields {
             id: launching.end,
             at: self.clock.now(),
             node: launching.node,
@@ -2713,16 +2762,44 @@ impl Worker {
                 cause: EndCause::Lost {},
                 harness_id: None,
             }),
-        });
-        let text = event
-            .map_err(|error| error.to_string())
-            .and_then(|event| serde_json::to_string(&event).map_err(|error| error.to_string()));
-        let text = match text {
-            Ok(text) => text,
-            Err(why) => return not_yet(why),
         };
+        let run_ended = launching.run_end.map(|id| EventFields {
+            id,
+            agent: None,
+            session: None,
+            data: Data::RunEnded(run::Ended {
+                outcome: RunOutcome::NotStarted,
+            }),
+            ..session_ended.clone()
+        });
+        let (run, agent) = (launching.run, launching.agent);
         let written = self.writer.write(Box::new(move |writing| {
-            writing.writer().append(vec![text]).map(|_| ())
+            let (mut stopped, mut joined) = (false, false);
+            let mut read = Ok(());
+            writing.view(&mut |reader| {
+                read = each_event(reader, &Scope::Session(session), &mut |event| {
+                    stopped |= matches!(event.data, Data::SessionEnded(_));
+                })
+                .and_then(|()| {
+                    each_event(reader, &Scope::Run(run), &mut |event| {
+                        joined |= matches!(event.data, Data::AgentStarted(_))
+                            && event.agent != Some(agent);
+                    })
+                });
+            });
+            read.map_err(|error| StoreError::new(format!("the log does not read: {error}")))?;
+            let texts = [
+                (!stopped).then_some(session_ended),
+                run_ended.filter(|_| !joined),
+            ]
+            .into_iter()
+            .flatten()
+            .map(text_of)
+            .collect::<Result<Vec<String>, StoreError>>()?;
+            if texts.is_empty() {
+                return Ok(());
+            }
+            writing.writer().append(texts).map(|_| ())
         }));
         match written {
             Ok(()) => {
@@ -3252,21 +3329,32 @@ fn met_by(error: &ControlError) -> Option<&io::Error> {
     error.downcast_ref::<io::Error>()
 }
 
-/// Hands each event of `session` that reads to `each`, in the order of the log.
-fn each_event(
+/// Hands each event of `scope` that reads to `each`, in the order of the log.
+pub(super) fn each_event(
     reader: &dyn hive_store::contract::Reader,
-    session: SessionId,
+    scope: &Scope,
     each: &mut dyn FnMut(&Event),
 ) -> Result<(), hive_store::contract::ReadError> {
-    let scope = Scope::Session(session);
+    each_stored(reader, scope, &mut |stored| {
+        if let ReadEvent::Read(event) = &stored.event {
+            each(event);
+        }
+    })
+}
+
+/// Hands each event of `scope` to `each` as the store holds it, in the order of the log.
+pub(super) fn each_stored(
+    reader: &dyn hive_store::contract::Reader,
+    scope: &Scope,
+    each: &mut dyn FnMut(&Stored),
+) -> Result<(), hive_store::contract::ReadError> {
     let mut after = None;
     loop {
-        let page = reader.read(&scope, after.as_ref(), EVENTS_PAGE)?;
-        for stored in page.entries.iter().filter_map(Entry::event) {
-            if let ReadEvent::Read(event) = &stored.event {
-                each(event);
-            }
-        }
+        let page = reader.read(scope, after.as_ref(), EVENTS_PAGE)?;
+        page.entries
+            .iter()
+            .filter_map(Entry::event)
+            .for_each(&mut *each);
         if !page.more || page.until.is_none() || page.until == after {
             return Ok(());
         }
@@ -3283,7 +3371,7 @@ fn last_turn(
     agent: AgentId,
 ) -> Result<Option<TurnId>, hive_store::contract::ReadError> {
     let (mut last, mut ended) = (None, None);
-    each_event(reader, session, &mut |event| {
+    each_event(reader, &Scope::Session(session), &mut |event| {
         if event.agent == Some(agent) {
             let named = match event.data {
                 Data::TurnEnded(_) => &mut ended,
@@ -3415,7 +3503,7 @@ impl Listener {
         );
         for (session, requests) in unasked {
             let (mut asked, mut unnamed) = (BTreeSet::new(), false);
-            let read = each_event(&*self.reader, session, &mut |event| {
+            let read = each_event(&*self.reader, &Scope::Session(session), &mut |event| {
                 if let Data::PermissionRequested(requested) = &event.data {
                     match &requested.harness_id {
                         Some(call) => {
@@ -3835,6 +3923,56 @@ mod tests {
                 drop(answer);
                 assert_eq!(became.iter().collect::<Vec<_>>(), [expected]);
             }
+        }
+    }
+
+    /// A launch that a stop goes ahead of leaves its ends to do, under its record and its file, and so does one
+    /// that did not begin. No other act leaves anything.
+    #[test]
+    fn a_launch_that_a_stop_goes_ahead_of_leaves_its_ends() {
+        use hive_core::id::{RANDOM_BYTES, WorkspaceId};
+        use hive_core::placement::{Placement, PlacementFields};
+
+        let at = Timestamp::from_unix_millis(1_790_000_000_000).expect("a time");
+        let session = SessionId::new(at, [1; RANDOM_BYTES]);
+        let event = EventId::new(at, [5; RANDOM_BYTES]);
+        let act = |what| Act {
+            record: Recorded { event },
+            what,
+            pending: Some("launching/1.json".into()),
+        };
+        let placement = Placement::new(PlacementFields::Observed {
+            harness: hive_claude::adapter::harness(),
+            node: NodeId::new(at, [4; RANDOM_BYTES]),
+            workspace: WorkspaceId::new(at, [6; RANDOM_BYTES]),
+            account: None,
+            model: None,
+            effort: None,
+        });
+        let launch = Launch::new(
+            session,
+            placement.expect("a placement"),
+            "workspace".into(),
+            "profile".into(),
+            "Pick the apples.".into(),
+        );
+        let kept = Kept {
+            session,
+            run: RunId::new(at, [2; RANDOM_BYTES]),
+            agent: AgentId::new(at, [3; RANDOM_BYTES]),
+            reach: String::new(),
+        };
+        for what in [
+            What::Launch(Box::new(launch), kept),
+            What::NotBegun(session),
+        ] {
+            let left = act(what).left().ok().expect("the ends are still to do");
+            assert!(matches!(left.what, What::NotBegun(of) if of == session));
+            assert_eq!(left.record.event, event);
+            assert!(left.pending.is_some(), "the launch is kept no longer");
+        }
+        for what in [What::Stop(session), What::Interrupt(session)] {
+            assert!(act(what).left().is_err());
         }
     }
 
