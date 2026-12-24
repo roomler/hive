@@ -21,10 +21,11 @@
 //! Every fact is kept by the point of its event, the time and then the id, so the projection
 //! depends on the set of events: an end written early is the same to it as an event of another
 //! session that comes late (the note of B06). An event that comes late changes the model time of
-//! the requests stamped after it and before the next event, and the pairs of the calls from its
-//! time on, and the projection works those out again. Time does not add up along the tree: an
-//! agent's time is its own, and a run's agent time is the sum of the agents' totals, kept apart
-//! from the run's duration.
+//! the requests stamped after it and before the next event, and the pair of its call or of its end,
+//! and the projection works those out again. Where every call and every end of the session states a
+//! harness id, a late one touches no pair but that of its own id. Else it may move every pair from its
+//! time on ([`Again`]). Time does not add up along the tree: an agent's time is its own, and a run's
+//! agent time is the sum of the agents' totals, kept apart from the run's duration.
 //!
 //! An event that comes again is taken in place of the earlier event of its id: the projection
 //! keeps the point of every event that it holds by its id in the track of its session, takes back
@@ -44,6 +45,7 @@ pub mod uses;
 
 use core::ops::Bound;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 
 use hive_core::event::tool::ToolClass;
 use hive_core::event::tool::ToolOutcome;
@@ -135,6 +137,12 @@ pub struct Track {
     pub used: BTreeMap<UseKey, Used>,
     /// The calls that no end took, by their point: the calls less those that `pairs` names.
     open: BTreeSet<Point>,
+    /// How many of its calls and its ends state no harness id. While there is one, an end may take a
+    /// call of another id than its own ([`Track::open_call_for`]).
+    unnamed: usize,
+    /// How many ends state each harness id, by a hash of it, which takes far less memory than the id.
+    /// Two ids of one hash count as one that two ends state, which costs time alone.
+    ended: BTreeMap<u32, u32>,
     /// The point of each event of the session, by its id: so a report reaches its request or its
     /// end, and an event that comes again finds the earlier one. It goes with the session.
     homes: BTreeMap<Uuid, Point>,
@@ -163,6 +171,24 @@ pub struct Time {
     /// Each report is kept while the session of its envelope stands, and the [`Track`] of that
     /// session names it.
     call_durations: Durations,
+}
+
+/// The ends whose pairs an event of a call or of an end may change, as it comes or goes.
+#[derive(Clone, Copy, Debug)]
+enum Again {
+    /// This one at most: the one end of the harness id that the event states, in a session where every
+    /// call and every end states one. An end takes a call of its own id alone there.
+    Of(Option<Point>),
+    /// Every end from this time on.
+    From(Timestamp),
+}
+
+/// The hash under which a session counts the ends of a harness id ([`Track::ended`]).
+fn hashed(id: &ExternalId) -> u32 {
+    let mut hasher = DefaultHasher::new();
+    id.hash(&mut hasher);
+    let [a, b, c, d, ..] = hasher.finish().to_le_bytes();
+    u32::from_le_bytes([a, b, c, d])
 }
 
 /// Counts a request or a call of a session whose envelope names an agent.
@@ -352,6 +378,119 @@ impl Track {
         }
     }
 
+    /// Takes back the pairs that a call or an end at `point` with this harness id may change as it comes
+    /// or goes, and says which they are, for [`Track::pair`] once it came or went. An end has `is_end`.
+    fn unpair(
+        &mut self,
+        point: Point,
+        id: Option<&ExternalId>,
+        is_end: bool,
+        durations: &Durations,
+    ) -> Again {
+        let again = self.moved(point, id, is_end);
+        match again {
+            Again::Of(end) => {
+                if let Some(end) = end
+                    && let Some(call) = self.pairs.get(&end).copied()
+                {
+                    self.count_pair(end, call, durations, false);
+                    self.pairs.remove(&end);
+                    self.open.insert(call);
+                }
+            }
+            Again::From(time) => self.unpair_from(time, durations),
+        }
+        again
+    }
+
+    /// The ends that a call or an end at `point` with this harness id may move as it comes or goes: the
+    /// end itself, or the one end that states the id of the call, else every one from its time on.
+    fn moved(&self, point: Point, id: Option<&ExternalId>, is_end: bool) -> Again {
+        let every = Again::From(point.0);
+        let Some(id) = id.filter(|_| self.unnamed == 0) else {
+            return every;
+        };
+        let itself = u32::from(is_end && self.ends.contains_key(&point));
+        let others = self.ended.get(&hashed(id)).copied().unwrap_or_default();
+        match (is_end, others.saturating_sub(itself)) {
+            (true, 0) => Again::Of(Some(point)),
+            (false, 0) => Again::Of(None),
+            // An end comes soon after its call as a rule, so few ends are read. One before the call
+            // takes another one, or none.
+            (false, 1) => Again::Of(
+                (self.ends.range(first_at(point.0)..))
+                    .find(|(_, end)| end.harness_id.as_ref() == Some(id))
+                    .map(|(end, _)| *end),
+            ),
+            _ => every,
+        }
+    }
+
+    /// Pairs the ends again whose pairs [`Track::unpair`] took back.
+    fn pair(&mut self, again: Again, durations: &Durations) {
+        match again {
+            Again::Of(end) => {
+                if let Some(end) = end {
+                    self.pair_end(end, durations);
+                }
+            }
+            Again::From(time) => self.pair_from(time, durations),
+        }
+    }
+
+    /// Pairs an end with the open call that it takes, where there is one.
+    fn pair_end(&mut self, end: Point, durations: &Durations) {
+        if let Some(call) = self.open_call_for(end) {
+            self.open.remove(&call);
+            self.pairs.insert(end, call);
+            paired();
+            self.count_pair(end, call, durations, true);
+        }
+    }
+
+    /// Takes a call of the session.
+    fn insert_call(&mut self, point: Point, call: Call) -> Option<Call> {
+        self.unnamed += usize::from(call.harness_id.is_none());
+        self.open.insert(point);
+        self.calls.insert(point, call)
+    }
+
+    /// Lets a call of the session go.
+    fn remove_call(&mut self, point: Point) -> Option<Call> {
+        let call = self.calls.remove(&point)?;
+        let unnamed = usize::from(call.harness_id.is_none());
+        self.unnamed = self.unnamed.saturating_sub(unnamed);
+        self.open.remove(&point);
+        Some(call)
+    }
+
+    /// Takes an end of a call of the session.
+    fn insert_end(&mut self, point: Point, end: End) {
+        match &end.harness_id {
+            Some(id) => *self.ended.entry(hashed(id)).or_default() += 1,
+            None => self.unnamed += 1,
+        }
+        self.ends.insert(point, end);
+    }
+
+    /// Lets an end of a call of the session go.
+    fn remove_end(&mut self, point: Point) {
+        let Some(end) = self.ends.remove(&point) else {
+            return;
+        };
+        let Some(id) = &end.harness_id else {
+            self.unnamed = self.unnamed.saturating_sub(1);
+            return;
+        };
+        let hash = hashed(id);
+        if let Some(count) = self.ended.get_mut(&hash) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.ended.remove(&hash);
+            }
+        }
+    }
+
     /// Takes back the pairs of the ends from a time on, and leaves every call from that time on
     /// out of the open calls, so that [`Track::pair_from`] pairs them again.
     fn unpair_from(&mut self, from: Timestamp, durations: &Durations) {
@@ -388,22 +527,18 @@ impl Track {
             while let Some(call) = calls.next_if(|call| call.0 <= end.0) {
                 self.open.insert(call);
             }
-            if let Some(call) = self.open_call_for(end) {
-                self.open.remove(&call);
-                self.pairs.insert(end, call);
-                self.count_pair(end, call, durations, true);
-            }
+            self.pair_end(end, durations);
         }
         self.open.extend(calls);
     }
 
     /// The open call that an end takes: the first with its harness id, else the first of its tool
-    /// where either has no harness id.
-    fn open_call_for(&self, end: Point) -> Option<Point> {
-        let end = self.ends.get(&end)?;
+    /// where either has no harness id. None is later than the end.
+    fn open_call_for(&self, point: Point) -> Option<Point> {
+        let end = self.ends.get(&point)?;
         let first = |fits: &dyn Fn(&Call) -> bool| {
             self.open
-                .iter()
+                .range(..=last_at(point.0))
                 .find(|point| self.calls.get(*point).is_some_and(fits))
                 .copied()
         };
@@ -484,24 +619,24 @@ impl Time {
                     (call.agent, call.tool.clone(), call.class.clone()),
                     |used| used.calls += 1,
                 );
-                if let Some(before) = track.calls.insert(point, call) {
+                let id = data.harness_id.as_ref();
+                let again = track.unpair(point, id, false, &self.call_durations);
+                if let Some(before) = track.insert_call(point, call) {
                     unname(&mut self.named, before.agent, session);
                 }
                 name(&mut self.named, event.agent, session);
-                track.unpair_from(event.at, &self.call_durations);
-                track.pair_from(event.at, &self.call_durations);
+                track.pair(again, &self.call_durations);
             }
             Data::ToolFinished(data) => {
-                track.ends.insert(
-                    point,
-                    End {
-                        harness_id: data.harness_id.clone(),
-                        tool: data.tool.clone(),
-                        outcome: data.outcome,
-                    },
-                );
-                track.unpair_from(event.at, &self.call_durations);
-                track.pair_from(event.at, &self.call_durations);
+                let id = data.harness_id.as_ref();
+                let again = track.unpair(point, id, true, &self.call_durations);
+                let end = End {
+                    harness_id: data.harness_id.clone(),
+                    tool: data.tool.clone(),
+                    outcome: data.outcome,
+                };
+                track.insert_end(point, end);
+                track.pair(again, &self.call_durations);
             }
             _ => {}
         }
@@ -619,16 +754,19 @@ impl Time {
         };
         track.homes.remove(&id);
         let at = point.0;
-        if track.calls.contains_key(&point) || track.ends.contains_key(&point) {
-            track.unpair_from(at, &self.call_durations);
-            if let Some(call) = track.calls.remove(&point) {
+        let call = track.calls.get(&point).map(|call| call.harness_id.clone());
+        let end = track.ends.get(&point).map(|end| end.harness_id.clone());
+        let is_end = end.is_some();
+        if let Some(id) = end.or(call) {
+            let again = track.unpair(point, id.as_ref(), is_end, &self.call_durations);
+            if let Some(call) = track.remove_call(point) {
                 unname(&mut self.named, call.agent, session);
                 track.use_tool((call.agent, call.tool, call.class), |used| {
                     used.calls = used.calls.saturating_sub(1);
                 });
             }
-            track.ends.remove(&point);
-            track.pair_from(at, &self.call_durations);
+            track.remove_end(point);
+            track.pair(again, &self.call_durations);
         }
         if let Some(request) = track.requests.remove(&point) {
             unname(&mut self.named, request.agent, session);
@@ -774,6 +912,26 @@ impl Projection for Time {
 #[cfg(test)]
 thread_local! {
     static VISITED: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+
+    // The pairs of a call and an end made, counted for the tests alone, which hold that a late call
+    // makes its own and no other.
+    static PAIRED: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// Counts a pair made, for the tests.
+#[cfg(test)]
+fn paired() {
+    PAIRED.with(|paired| paired.set(paired.get() + 1));
+}
+
+/// Counts nothing outside the tests.
+#[cfg(not(test))]
+fn paired() {}
+
+/// The pairs that the projections of this thread made since the last call, for the tests.
+#[cfg(test)]
+fn pairs_made() -> u64 {
+    PAIRED.with(|paired| paired.replace(0))
 }
 
 /// Counts a track visited, for the tests.
@@ -794,6 +952,7 @@ fn tracks_visited() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use hive_core::actor::Actor;
@@ -809,7 +968,9 @@ mod tests {
 
     use super::*;
     use crate::contract::suite::check_order_of_arrival;
-    use crate::contract::{MemoryStore, Position, Store, StoreId, Writer, catch_up, rebuild};
+    use crate::contract::{
+        Entry, MemoryStore, Position, Reader as _, Scope, Store, StoreId, Writer, catch_up, rebuild,
+    };
     use crate::projections::tree::Tree;
 
     /// A time of a test: a number of seconds after its start.
@@ -1318,6 +1479,147 @@ mod tests {
             [other],
             "the call that no end took stays open"
         );
+    }
+
+    /// Where every call and end states a harness id, each end is paired once, in whatever order the
+    /// events came: with the events of one moment, with the first behind the last, as hooks that the spool
+    /// held come behind live ones, and with those of one agent after those of another. Where each late
+    /// call paired every end after it again, the work grew with the square of the length. An end that
+    /// comes again, as that of a hook after telemetry wrote it, is paired alone as well.
+    #[test]
+    fn a_late_call_or_end_pairs_alone_where_each_states_its_harness_id() {
+        const CALLS: usize = 200;
+        let one = place(1);
+        let written = |apart: u64| {
+            let mut log = Log::new();
+            for n in 0..CALLS {
+                let (id, at) = (format!("call-{n}"), 10 * apart * n as u64);
+                let named = (Some(id.as_str()), "Read");
+                log.called(at, one, named, Some(ToolClass::Read));
+                log.call_ended(at + 25 * apart, one, named, ToolOutcome::Ok);
+            }
+            log.texts
+        };
+        let behind = |mut texts: Vec<String>| {
+            texts.rotate_left(CALLS);
+            texts
+        };
+        let by_agent = |texts: Vec<String>| {
+            let of = |agent: usize| texts.chunks(2).skip(agent).step_by(4).flatten().cloned();
+            (0..4).flat_map(of).collect::<Vec<String>>()
+        };
+        let ends_first = |texts: Vec<String>| {
+            let of = |first: usize| texts.iter().skip(first).step_by(2).cloned();
+            of(1).chain(of(0)).collect::<Vec<String>>()
+        };
+        let orders = [
+            ("in their order", written(1), written(1)),
+            ("of one moment", written(0), written(0)),
+            ("the first behind the last", behind(written(1)), written(1)),
+            (
+                "one agent after the other",
+                by_agent(written(1)),
+                written(1),
+            ),
+            ("the ends first", ends_first(written(1)), written(1)),
+        ];
+        for (order, texts, in_time) in orders {
+            let (want, _) = rebuilt(&in_time);
+            pairs_made();
+            let (time, _) = rebuilt(&texts);
+            assert_eq!(
+                pairs_made(),
+                CALLS as u64,
+                "{order}: each end is paired once: Track::moved in crates/hive-store/src/projections/time/mod.rs"
+            );
+            assert!(
+                time == want,
+                "{order}: the projection is that of the order of time"
+            );
+        }
+        let (mut time, _) = rebuilt(&written(1));
+        let mut again = store();
+        (again.append(written(1)[1..2].to_vec())).expect("the store in memory appends");
+        let page = (again.reader().read(&Scope::All, None, NonZeroUsize::MIN))
+            .expect("the store in memory reads");
+        let end = page.entries.first().and_then(Entry::event);
+        pairs_made();
+        assert!(time.replace(end.expect("the first end")));
+        assert_eq!(pairs_made(), 1, "an end that comes again is paired alone");
+        assert!(time == rebuilt(&written(1)).0, "and changes nothing");
+    }
+
+    /// Whatever calls and ends come and go, in whatever order, with an id that several state or with
+    /// none, the pairs and what they sum to are those of the whole session paired anew in the order of
+    /// its time.
+    #[test]
+    fn drawn_calls_and_ends_give_the_pairs_of_the_session_paired_anew() {
+        const ROUNDS: u64 = 400;
+        let durations = Durations::default();
+        for round in 0..ROUNDS {
+            let mut state = round;
+            let mut draw = |below: u64| {
+                state = (state.wrapping_mul(6_364_136_223_846_793_005))
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 33) % below
+            };
+            // One round in four has calls and ends with no id, and one in two has ids that come twice.
+            let (unnamed, ids) = (round % 4 == 0, if round % 2 == 0 { 6 } else { 1_000 });
+            let mut track = Track::default();
+            for n in 0..60 {
+                let known = track.calls.len() + track.ends.len();
+                let is_end = draw(2) == 0;
+                if known > 0 && draw(4) == 0 {
+                    let mut points = track.calls.keys().chain(track.ends.keys());
+                    let point = *points.nth(draw(known as u64) as usize).expect("a point");
+                    let is_end = track.ends.contains_key(&point);
+                    let id = match track.ends.get(&point) {
+                        Some(end) => end.harness_id.clone(),
+                        None => track.calls[&point].harness_id.clone(),
+                    };
+                    let again = track.unpair(point, id.as_ref(), is_end, &durations);
+                    track.remove_call(point);
+                    track.remove_end(point);
+                    track.pair(again, &durations);
+                } else {
+                    let point = (
+                        time(draw(12)),
+                        Uuid::from_u128((u128::from(draw(1 << 30)) << 16) | n),
+                    );
+                    let named = !unnamed || draw(4) > 0;
+                    let harness_id = named.then(|| external(&format!("call-{}", draw(ids))));
+                    let tool = external(["Read", "Bash"][draw(2) as usize]);
+                    let again = track.unpair(point, harness_id.as_ref(), is_end, &durations);
+                    if is_end {
+                        let outcome = [ToolOutcome::Ok, ToolOutcome::Failed][draw(2) as usize];
+                        track.insert_end(
+                            point,
+                            End {
+                                harness_id,
+                                tool,
+                                outcome,
+                            },
+                        );
+                    } else {
+                        let (agent, class) = (None, None);
+                        track.insert_call(
+                            point,
+                            Call {
+                                agent,
+                                harness_id,
+                                tool,
+                                class,
+                            },
+                        );
+                    }
+                    track.pair(again, &durations);
+                }
+                let mut anew = track.clone();
+                anew.unpair_from(Timestamp::MIN, &durations);
+                anew.pair_from(Timestamp::MIN, &durations);
+                assert_eq!(track, anew, "round {round}, step {n}");
+            }
+        }
     }
 
     #[test]
