@@ -388,8 +388,8 @@ fn is_below(rest: &str) -> bool {
     rest.is_empty() || rest.starts_with('/')
 }
 
-/// Whether a path is that of an instruction file.
-fn instructs(path: &str) -> bool {
+/// Whether a path is that of an instruction file, by its name.
+pub fn instructs(path: &str) -> bool {
     INSTRUCTIONS.contains(&path.rsplit('/').next().unwrap_or(path))
 }
 
