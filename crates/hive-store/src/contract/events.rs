@@ -4,7 +4,7 @@ use core::fmt;
 use core::num::{NonZeroU64, NonZeroUsize};
 use std::collections::BTreeSet;
 
-use hive_core::event::{NotAnEvent, ReadEvent, Stated};
+use hive_core::event::{KindName, NotAnEvent, ReadEvent, Stated};
 use hive_core::id::{ProjectId, RunId, SessionId};
 use hive_core::name::RunName;
 use serde_json::value::RawValue;
@@ -256,6 +256,39 @@ pub trait Reader: Send {
                 }
             }
         }
+    }
+
+    /// The events of one kind that a read of every event after a position gives, in its order and at
+    /// its positions: those whose text states the kind ([`Stated::kind`]), the events that this
+    /// build cannot read included. By default it reads every event ([`Scope::All`]) and leaves out
+    /// the others; a store that finds the kind of an event without its text gives the same and
+    /// decodes no text of another kind.
+    ///
+    /// A page holds at most `limit` events and may hold fewer, or none, while more follow: `more`
+    /// says whether the store holds a change after `until` that this call did not look at, and
+    /// `until` is the position up to which it looked, from which the next page starts. An event came
+    /// again ([`Stored::again`]) by the start of its own page, as in a read of every event. A
+    /// position that the store does not know is stale as for [`Reader::read`].
+    ///
+    /// It reads what the store holds, for a caller that starts at the beginning. It is not for
+    /// following: where an event of the kind is replaced by one of its id that states another
+    /// kind, a read after a position gives no notice of it, and a follower of every event sees
+    /// the new one. A row that a store cannot read as an event fails a read of every event; a store
+    /// that finds the kind without the text meets it only in a read of the kind that it keeps for
+    /// the row.
+    fn of_kind(
+        &self,
+        kind: &KindName,
+        after: Option<&Position>,
+        limit: NonZeroUsize,
+    ) -> Result<Page, ReadError> {
+        let mut page = self.read(&Scope::All, after, limit)?;
+        page.entries.retain(|entry| {
+            entry
+                .event()
+                .is_some_and(|event| event.stated.kind.as_ref() == Some(kind))
+        });
+        Ok(page)
     }
 
     /// The earlier places of an id: for each change of the id below `before` that is no longer its
