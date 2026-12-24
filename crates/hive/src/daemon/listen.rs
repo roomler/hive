@@ -695,6 +695,11 @@ pub fn run(config: &Config, clock: Arc<dyn Clock>, entropy: Arc<dyn Entropy>) ->
         queue.write_to(io::stderr())?;
     }
     diagnostics.say_panics();
+    if config.detached
+        && let Some(line) = super::command::started_in_a_session()
+    {
+        diagnostics.say(line);
+    }
     // On Windows the end of the session reaches the daemon through a window of its own, which
     // lets the session end once the guard `whole` is dropped after the stop (`session.rs`).
     #[cfg(windows)]

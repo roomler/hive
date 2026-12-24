@@ -25,15 +25,23 @@
 //!
 //! On Windows the starter of a home (`again.rs`) is started in the same way, as `hive daemon --again`.
 //!
+//! The child gets the environment of the command without two things that hold for the command alone
+//! ([`environment`]): the variable in which a harness names its process, and the one that lets a start
+//! through in the shell of a session (`command.rs`). The daemon hands its environment on to every
+//! session that it launches, and those would pass for processes of the session of the command.
+//!
 //! The command then waits for `api.json` of the home and for an answer with the proof of its nonce
 //! to `GET /v1/installation`, for as long as the daemon says that it starts (`starting.rs`), and at
 //! most [`super::command::WAIT_MOST`] where it says nothing. A child that ends first ends the wait
 //! with its code and the last lines of the log of the home, and so does the end of a daemon of the
 //! entry of the home that said that it starts.
 
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use super::command::{START_IN_SESSION, let_through_below};
+use super::harness::variables;
 use super::home::make_own_folder;
 
 /// A daemon that was started in the background.
@@ -73,7 +81,57 @@ pub fn program() -> io::Result<PathBuf> {
 /// the daemon.
 pub fn spawn_detached(program: &Path, home: &Path) -> io::Result<Spawned> {
     make_own_folder(home)?;
-    spawned(program, home, "--detached")
+    spawned(
+        program,
+        home,
+        "--detached",
+        &environment(let_through_below()),
+    )
+}
+
+/// [`spawn_detached`] by the starter (`again.rs`), whose environment a command made already.
+#[cfg(windows)]
+pub fn spawn_next(program: &Path, home: &Path) -> io::Result<Spawned> {
+    make_own_folder(home)?;
+    spawned(program, home, "--detached", &environment(started_below()))
+}
+
+/// The variable in which a daemon is told the process of the harness of the session in whose shell it
+/// was started, where that was let through ([`let_through_below`]): it says so in its log.
+const STARTED_BELOW: &str = "HIVE_DAEMON_STARTED_BELOW";
+
+/// The harness that [`STARTED_BELOW`] names to this process.
+pub fn started_below() -> Option<u32> {
+    std::env::var(STARTED_BELOW).ok()?.parse().ok()
+}
+
+/// The environment of a daemon and of its starter: that of this process without what holds for a
+/// command alone (the module doc), and with `below` in [`STARTED_BELOW`].
+fn environment(below: Option<u32>) -> Vec<(OsString, OsString)> {
+    environment_of(std::env::vars_os(), below)
+}
+
+/// [`environment`] of the variables `given`.
+fn environment_of(
+    given: impl Iterator<Item = (OsString, OsString)>,
+    below: Option<u32>,
+) -> Vec<(OsString, OsString)> {
+    let mut without = variables();
+    without.extend([START_IN_SESSION.to_owned(), STARTED_BELOW.to_owned()]);
+    let is = |name: &OsStr, other: &String| {
+        if cfg!(windows) {
+            name.eq_ignore_ascii_case(other)
+        } else {
+            name == OsStr::new(other)
+        }
+    };
+    let mut kept: Vec<(OsString, OsString)> = given
+        .filter(|(name, _)| !without.iter().any(|other| is(name, other)))
+        .collect();
+    kept.extend(below.map(|id| (STARTED_BELOW.into(), id.to_string().into())));
+    // Windows asks for a block in the order of the names, whatever their case.
+    kept.sort_by_key(|(name, _)| name.to_ascii_uppercase());
+    kept
 }
 
 /// Starts `program` as `hive daemon --again` in `home`, detached in the same way: the starter
@@ -81,29 +139,39 @@ pub fn spawn_detached(program: &Path, home: &Path) -> io::Result<Spawned> {
 #[cfg(windows)]
 pub fn spawn_starter(program: &Path, home: &Path) -> io::Result<Spawned> {
     make_own_folder(home)?;
-    spawned(program, home, "--again")
+    spawned(program, home, "--again", &environment(let_through_below()))
 }
 
 /// Starts `program` as `hive daemon` with `word` in `home`, which is there.
 #[cfg(windows)]
-fn spawned(program: &Path, home: &Path, word: &str) -> io::Result<Spawned> {
+fn spawned(
+    program: &Path,
+    home: &Path,
+    word: &str,
+    environment: &[(OsString, OsString)],
+) -> io::Result<Spawned> {
     use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
     use windows_sys::Win32::System::Threading::{
         CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
     };
 
     let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
-    let (process, watched, broke_away) =
-        match create::detached(program, home, word, flags | CREATE_BREAKAWAY_FROM_JOB) {
-            Ok((process, watched)) => (process, watched, true),
-            // A job that lets no process break away refuses the start as a whole: the daemon is
-            // started in the job, and lives as long as it does.
-            Err(error) if error.raw_os_error() == i32::try_from(ERROR_ACCESS_DENIED).ok() => {
-                let (process, watched) = create::detached(program, home, word, flags)?;
-                (process, watched, false)
-            }
-            Err(error) => return Err(error),
-        };
+    let (process, watched, broke_away) = match create::detached(
+        program,
+        home,
+        word,
+        environment,
+        flags | CREATE_BREAKAWAY_FROM_JOB,
+    ) {
+        Ok((process, watched)) => (process, watched, true),
+        // A job that lets no process break away refuses the start as a whole: the daemon is
+        // started in the job, and lives as long as it does.
+        Err(error) if error.raw_os_error() == i32::try_from(ERROR_ACCESS_DENIED).ok() => {
+            let (process, watched) = create::detached(program, home, word, environment, flags)?;
+            (process, watched, false)
+        }
+        Err(error) => return Err(error),
+    };
     Ok(Spawned {
         process,
         broke_away,
@@ -124,7 +192,7 @@ struct Watched(std::os::windows::io::OwnedHandle);
     reason = "the calls of Windows that start a process with the list of the handles it inherits, and read its end, which the standard library does not give"
 )]
 mod create {
-    use std::ffi::{OsStr, c_void};
+    use std::ffi::{OsStr, OsString, c_void};
     use std::fs::{File, OpenOptions};
     use std::io;
     use std::os::windows::ffi::OsStrExt as _;
@@ -136,10 +204,10 @@ mod create {
         CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-        GetExitCodeProcess, InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-        PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
-        WaitForSingleObject,
+        CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
+        EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, InitializeProcThreadAttributeList,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
+        STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
     };
 
     use super::Watched;
@@ -228,15 +296,23 @@ mod create {
         }
     }
 
-    /// Starts `program daemon <word> --home <home>` in `home` with `flags`, its standard
-    /// streams the null device and nothing else of this process inherited. It gives the id of the
+    /// Starts `program daemon <word> --home <home>` in `home` with `flags` and the variables
+    /// `environment`, its standard streams the null device and nothing else of this process inherited. It gives the id of the
     /// process and its handle.
     pub(super) fn detached(
         program: &Path,
         home: &Path,
         word: &str,
+        environment: &[(OsString, OsString)],
         flags: u32,
     ) -> io::Result<(u32, Watched)> {
+        // Each variable ends with a zero, and the block with one more.
+        let mut block: Vec<u16> = Vec::new();
+        for (name, value) in environment {
+            block.extend(name.encode_wide().chain([u16::from(b'=')]));
+            block.extend(wide(value));
+        }
+        block.extend(if block.is_empty() { &[0, 0][..] } else { &[0] });
         let input = null(false)?;
         let output = null(true)?;
         let mut attributes = Attributes::of([input.as_raw_handle(), output.as_raw_handle()])?;
@@ -259,8 +335,8 @@ mod create {
         startup.lpAttributeList = attributes.list();
         // SAFETY: as for the start info.
         let mut started: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: every text is ended by a zero and lives through the call, the command line is
-        // writable as the call asks, the list names two handles that are open and inheritable,
+        // SAFETY: every text is ended by a zero and lives through the call, and so does the block of
+        // the environment, in the units that the flag names; the command line is writable as the call asks, the list names two handles that are open and inheritable,
         // and `started` takes the handles of the new process.
         let made = unsafe {
             CreateProcessW(
@@ -269,8 +345,8 @@ mod create {
                 ptr::null(),
                 ptr::null(),
                 1,
-                flags | EXTENDED_STARTUPINFO_PRESENT,
-                ptr::null(),
+                flags | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                block.as_ptr().cast(),
                 folder.as_ptr(),
                 (&raw const startup).cast(),
                 &raw mut started,
@@ -319,7 +395,12 @@ impl Watched {
 /// The command of a daemon of `home` that runs detached: `program daemon <word> --home <home>`,
 /// with no standard stream of its parent, in its home.
 #[cfg(not(windows))]
-fn detached(program: &Path, home: &Path, word: &str) -> std::process::Command {
+fn detached(
+    program: &Path,
+    home: &Path,
+    word: &str,
+    environment: &[(OsString, OsString)],
+) -> std::process::Command {
     use std::process::Stdio;
 
     let mut command = std::process::Command::new(program);
@@ -330,6 +411,8 @@ fn detached(program: &Path, home: &Path, word: &str) -> std::process::Command {
             "--home".as_ref(),
             home.as_os_str(),
         ])
+        .env_clear()
+        .envs(environment.iter().map(|(name, value)| (name, value)))
         .current_dir(home)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -343,10 +426,15 @@ fn detached(program: &Path, home: &Path, word: &str) -> std::process::Command {
     unsafe_code,
     reason = "setsid between fork and exec, which the standard library does not give: the one way that a child begins a session of its own"
 )]
-fn spawned(program: &Path, home: &Path, word: &str) -> io::Result<Spawned> {
+fn spawned(
+    program: &Path,
+    home: &Path,
+    word: &str,
+    environment: &[(OsString, OsString)],
+) -> io::Result<Spawned> {
     use std::os::unix::process::CommandExt as _;
 
-    let mut command = detached(program, home, word);
+    let mut command = detached(program, home, word, environment);
     // SAFETY: the closure runs in the child between fork and exec, and calls setsid alone, which
     // is safe to call there: it allocates nothing and takes no lock.
     unsafe {
@@ -367,11 +455,44 @@ fn spawned(program: &Path, home: &Path, word: &str) -> io::Result<Spawned> {
 
 /// A system with neither sessions nor the flags of Windows starts the daemon as a plain child.
 #[cfg(not(any(unix, windows)))]
-fn spawned(program: &Path, home: &Path, word: &str) -> io::Result<Spawned> {
-    let child = detached(program, home, word).spawn()?;
+fn spawned(
+    program: &Path,
+    home: &Path,
+    word: &str,
+    environment: &[(OsString, OsString)],
+) -> io::Result<Spawned> {
+    let child = detached(program, home, word, environment).spawn()?;
     Ok(Spawned {
         process: child.id(),
         broke_away: true,
         watched: Watched(child),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A daemon gets neither the variable of the harness of the command that started it, nor the one
+    /// that let the start through, nor what an earlier daemon was told, and all else as it was.
+    #[test]
+    fn a_daemon_gets_no_variable_that_holds_for_the_command_alone() {
+        let given = |names: &[(&str, &str)]| -> Vec<(OsString, OsString)> {
+            names
+                .iter()
+                .map(|(name, value)| (name.into(), value.into()))
+                .collect()
+        };
+        let command = given(&[
+            ("PATH", "p"),
+            ("CLAUDE_PID", "41"),
+            (START_IN_SESSION, "1"),
+            (STARTED_BELOW, "40"),
+            ("HIVE_HOME", "h"),
+        ]);
+        let of = |below| environment_of(command.clone().into_iter(), below);
+        assert_eq!(of(None), given(&[("HIVE_HOME", "h"), ("PATH", "p")]));
+        let told = [(STARTED_BELOW, "41"), ("HIVE_HOME", "h"), ("PATH", "p")];
+        assert_eq!(of(Some(41)), given(&told));
+    }
 }

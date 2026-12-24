@@ -113,6 +113,51 @@ fn five() -> Drawn {
     Drawn::chain(&[(1, 10), (2, 20), (3, 30), (4, 40), (5, 50)])
 }
 
+/// The harness above a process is one that the climb meets, or one that the environment of a process on
+/// the way names and that runs the program of a harness. What was made later under its id is none.
+#[test]
+fn a_harness_above_is_met_by_the_climb_or_named_by_an_environment() {
+    let mut tree = five();
+    tree.others = [1, 2, 4, 5].into();
+    assert_eq!(harness_above(5, &mut tree), Some(3), "it is met");
+
+    let alone = || {
+        let mut tree = five();
+        tree.others = [1, 2, 3, 4, 5].into();
+        tree
+    };
+    assert_eq!(harness_above(5, &mut alone()), None, "nothing shows one");
+    for (made, found) in [(25, Some(9)), (45, None)] {
+        let mut tree = alone();
+        // The process 3 was started below the harness 9, which left the tree.
+        tree.around.insert(3, Around::Names(9));
+        let runs = Named::Runs {
+            made: Some(made),
+            parent: None,
+        };
+        tree.says(9, runs);
+        assert_eq!(harness_above(5, &mut tree), found, "made at {made}");
+        tree.others.push(9);
+        assert_eq!(harness_above(5, &mut tree), None, "another program");
+    }
+    // The climb breaks off, as above a command that a program of Git Bash took out of the tree.
+    let mut tree = Drawn::default();
+    let orphan = Named::Runs {
+        made: Some(50),
+        parent: Some(4),
+    };
+    tree.says(5, orphan);
+    tree.others = [5].into();
+    assert_eq!(harness_above(5, &mut tree), None);
+    tree.around.insert(5, Around::Names(3));
+    let runs = Named::Runs {
+        made: Some(30),
+        parent: None,
+    };
+    tree.says(3, runs);
+    assert_eq!(harness_above(5, &mut tree), Some(3), "it says so itself");
+}
+
 fn held(ids: &[u32]) -> Holders {
     Holders::Held(
         ids.iter()
@@ -940,6 +985,39 @@ mod system {
     use crate::daemon::harness::testing::Claude;
     use crate::daemon::sources::{self, Seen};
     use crate::daemon::watch::{self, Watched};
+
+    /// The system's own tree, in which the process of this id alone is a harness, and no environment
+    /// names one.
+    struct OneHarness(OfTheSystem, u32);
+
+    impl Tree for OneHarness {
+        fn named(&mut self, id: u32) -> Named {
+            self.0.named(id)
+        }
+
+        fn around(&mut self, _: Process) -> Around {
+            Around::Silent
+        }
+
+        fn role(&mut self, process: Process) -> Role {
+            if process.id == self.1 {
+                Role::Harness
+            } else {
+                Role::Other
+            }
+        }
+    }
+
+    /// The climb on the system leads from a process to the harness that started it. What a harness of
+    /// the tests starts runs its program too, so without the word of the test it is one itself.
+    #[test]
+    fn a_harness_above_is_found_on_the_system() {
+        let (claude, below) = Claude::with_a_child();
+        let mut tree = OneHarness(OfTheSystem::default(), claude.id());
+        assert_eq!(harness_above(below, &mut tree), Some(claude.id()));
+        let itself = harness_above(below, &mut OfTheSystem::default());
+        assert_eq!(itself, Some(below));
+    }
 
     /// The daemon's end of a connection that the test took, as the listener of the daemon gives it.
     struct Own<'stream> {

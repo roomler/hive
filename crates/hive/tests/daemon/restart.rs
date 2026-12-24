@@ -1126,6 +1126,7 @@ fn in_a_job(home: &Path, words: &[&str]) -> std::process::Output {
     let command = Command::new(super::commands::hive())
         .args(words)
         .env(hive::daemon::home::HOME_VAR, home)
+        .env(hive::daemon::command::START_IN_SESSION, "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

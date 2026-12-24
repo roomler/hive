@@ -34,7 +34,7 @@
 //! environment says nothing. Hive believes it only to refuse: a process that it names has to count as
 //! a session's by what the watch holds.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::path::Path;
 
@@ -145,6 +145,16 @@ pub fn named_in(variable: impl Fn(&str) -> Variable) -> Around {
         None if unread.get() => Around::Unread,
         None => Around::Silent,
     }
+}
+
+/// The variables in which a harness names its process to what it starts.
+pub fn variables() -> Vec<String> {
+    let names = RefCell::new(Vec::new());
+    named_in(|name| {
+        names.borrow_mut().push(name.to_owned());
+        Variable::Unset
+    });
+    names.into_inner()
 }
 
 /// A process that a test starts as the harness of a session.

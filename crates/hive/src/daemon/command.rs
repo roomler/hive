@@ -9,9 +9,13 @@
 //!   where it answers, also where it ran already. On Windows it starts the daemon by the entry of
 //!   `install` where that stands for the same program, so that a failure later starts it again, and
 //!   says so where nothing would start it again.
+//!   In the shell of a session it starts the daemon by the entry of `install` alone, and else refuses
+//!   ([`in_a_session`]).
 //! - `hive daemon stop` asks the daemon to stop and waits until the lock of the home is free. It
 //!   ends with 0 where no daemon runs any more.
-//! - `hive daemon restart` is `stop`, then `start`, and ends as `start` does.
+//! - `hive daemon restart` is `stop`, then `start`, and ends as `start` does. In the shell of a session it
+//!   stops nothing where the home has no entry, or where the system says beforehand that it starts none
+//!   by it. Where the start fails after the stop, it says that no daemon runs.
 //! - `hive daemon status` says whether a daemon of the home runs, its port, process and build. It
 //!   ends with 0 where it runs and with 3 where none runs.
 //! - `hive daemon install` starts the daemon at each logon of the user, and now. It ends with 0,
@@ -80,6 +84,7 @@
 //! Windows the starter of the home (`again.rs`) ends after its daemon, so it gets [`WAIT_MOST`] of its
 //! own from when the home is free, however long the daemon took.
 
+use std::cell::RefCell;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -90,7 +95,8 @@ use std::time::Duration;
 use hive_api::contract::error::ErrorCode;
 use serde_json::Value;
 
-use super::background::{Spawned, program, spawn_detached};
+use super::background::{Spawned, program, spawn_detached, started_below};
+use super::holder;
 use super::hook_key;
 use super::install::{self, ByEntry, Done, Entry, Installed, Locked, Warning};
 use super::kept::read_kept;
@@ -296,8 +302,15 @@ pub fn run(
             }
             stopped
         }
+        Command::Restart if !may_start(home, errors) => ExitCode::FAILURE,
         Command::Restart => match stop(home, &mut || pause(LOOK_PAUSE), output, errors) {
-            stopped if stopped == ExitCode::SUCCESS => start(home, output, errors),
+            stopped if stopped == ExitCode::SUCCESS => {
+                let started = start(home, output, errors);
+                if started != ExitCode::SUCCESS && !HomeLock::probe(home).unwrap_or(true) {
+                    let _ = writeln!(errors, "hive daemon restart: {NONE_LEFT}");
+                }
+                started
+            }
             failed => failed,
         },
         Command::Status => status(home, output, errors),
@@ -894,6 +907,136 @@ fn spawned(home: &Path, errors: &mut dyn Write) -> Option<Spawned> {
         .ok()
 }
 
+/// What `restart` says where its stop was done and its start was not.
+const NONE_LEFT: &str = "the daemon is stopped, and none runs now";
+
+/// The variable that lets `hive daemon start` start a daemon in the shell of a session, where it is `1`:
+/// for the tests of Hive that an agent runs, whose daemons end with their test. It opens nothing: the
+/// refusal keeps a daemon from ending with a session, and is no wall against a program of the user.
+pub const START_IN_SESSION: &str = "HIVE_START_IN_SESSION";
+
+/// The id of the harness below which this process runs, by what the inbox and `hive open` tell a
+/// process of a session ([`holder::harness_above`]).
+///
+/// A daemon that a command in the shell of a session starts stands in the tree of that session, and so
+/// does each keeper that it starts later. A stop of the session ends its tree, and would end every
+/// session that Hive launched with it.
+pub(crate) fn in_a_session() -> Option<u32> {
+    holder::harness_above(std::process::id(), &mut holder::OfTheSystem::default())
+}
+
+/// The harness for which a start is refused: none where [`START_IN_SESSION`] lets it through.
+pub(crate) fn refused_for() -> Option<u32> {
+    if let_through() { None } else { in_a_session() }
+}
+
+/// Whether [`START_IN_SESSION`] is set.
+fn let_through() -> bool {
+    std::env::var_os(START_IN_SESSION).is_some_and(|value| value == "1")
+}
+
+/// The harness below which [`START_IN_SESSION`] lets a start through.
+pub(super) fn let_through_below() -> Option<u32> {
+    let_through().then(in_a_session).flatten()
+}
+
+/// What a daemon says in its log where [`START_IN_SESSION`] let it start in the shell of a session. The
+/// variable itself does not reach the daemon (`background.rs`).
+pub(super) fn started_in_a_session() -> Option<String> {
+    let harness = started_below()?;
+    Some(format!(
+        "hive daemon: started in the shell of a session, whose harness is the process {harness}, since {START_IN_SESSION} is 1: it may end with that session"
+    ))
+}
+
+/// The entry of the home by which the system starts the daemon of `program`, `None` where it has none
+/// ([`install::starts_alone`]).
+fn entry_alone(program: &Path, home: &Path) -> io::Result<Option<Entry>> {
+    if !home.is_dir() {
+        return Ok(None);
+    }
+    let entry = Entry::of(program, home)?;
+    Ok(install::starts_alone(&entry)?.then_some(entry))
+}
+
+/// The id of the harness of the session in whose shell this process runs, where `hive daemon start`
+/// of `program` in `home` would be refused for it: setup asks before it makes anything.
+pub fn start_refused_for(program: &Path, home: &Path) -> Option<u32> {
+    let harness = refused_for()?;
+    (!matches!(entry_alone(program, home), Ok(Some(_)))).then_some(harness)
+}
+
+/// Whether `hive daemon restart` can start the daemon that it stops, or the refusal said.
+fn may_start(home: &Path, errors: &mut dyn Write) -> bool {
+    let Some(harness) = refused_for() else {
+        return true;
+    };
+    let why = match program().and_then(|program| entry_alone(&program, home)) {
+        Ok(Some(_)) => return true,
+        Ok(None) => None,
+        Err(error) => Some(error),
+    };
+    let _ = writeln!(
+        errors,
+        "hive daemon restart: {} The daemon is not stopped.",
+        refusal("restart", harness, why.as_ref())
+    );
+    false
+}
+
+/// Why `hive daemon <word>` starts no daemon in the shell of the session whose harness is the process
+/// `harness`, and what the person does: `why` the entry of the home starts none, where it has one.
+pub(super) fn refusal(word: &str, harness: u32, why: Option<&io::Error>) -> String {
+    let (entry, later) = why.map_or_else(
+        || {
+            (
+                "This home has no start at logon for this program, by which the system would start it"
+                    .to_owned(),
+                " Once hive daemon install was typed there, it works in a session too.",
+            )
+        },
+        |why| (format!("The start at logon of the home starts none: {why}"), ""),
+    );
+    format!(
+        "this command comes from a process of a session: it belongs to the process {harness}, which runs the session. A daemon that it starts ends with that session, and so does every session that Hive launched. {entry}. Type hive daemon {word} in a terminal that no session started.{later}"
+    )
+}
+
+/// `hive daemon start` in the shell of a session, whose harness is the process `harness`: `alone` has
+/// the system start the daemon by the entry of the home, and says whether it has one. Nothing else
+/// starts it. The rest is as in [`start_with`].
+fn start_in_a_session(
+    home: &Path,
+    harness: u32,
+    alone: &mut dyn FnMut(&Path) -> io::Result<bool>,
+    again: &mut Again<'_>,
+    pauses: &mut dyn FnMut(),
+    output: &mut dyn Write,
+    errors: &mut dyn Write,
+) -> ExitCode {
+    let why = RefCell::new(None);
+    start_with(
+        home,
+        &mut |home| match alone(home) {
+            Ok(true) => Some(ByEntry { broke_away: true }),
+            Ok(false) => None,
+            Err(error) => {
+                *why.borrow_mut() = Some(error);
+                None
+            }
+        },
+        &mut |_, errors| {
+            let said = refusal("start", harness, why.borrow().as_ref());
+            let _ = writeln!(errors, "hive daemon start: {said}");
+            None
+        },
+        again,
+        pauses,
+        output,
+        errors,
+    )
+}
+
 /// `hive daemon start`: done where the daemon of the home answers already, and else once the one
 /// that it starts detached answers ([`awaited`]). Where a daemon of the home says that it starts,
 /// it starts none, and waits for that one. Where the one that it started ended for a home that
@@ -902,7 +1045,25 @@ fn spawned(home: &Path, errors: &mut dyn Write) -> Option<Spawned> {
 /// On Windows it starts the daemon by the entry of the home where that stands for this program
 /// (`install::windows::start`): a stop ended the starter of the entry, and nothing would start a daemon
 /// that this command started itself again after a failure. Where nothing does, it says so.
+///
+/// In the shell of a session it is [`start_in_a_session`].
 fn start(home: &Path, output: &mut dyn Write, errors: &mut dyn Write) -> ExitCode {
+    if let Some(harness) = refused_for() {
+        let mut alone = |home: &Path| {
+            let entry = entry_alone(&program()?, home)?;
+            entry.as_ref().map(install::start_alone).transpose()?;
+            Ok(entry.is_some())
+        };
+        return start_in_a_session(
+            home,
+            harness,
+            &mut alone,
+            &mut again,
+            &mut || pause(LOOK_PAUSE),
+            output,
+            errors,
+        );
+    }
     start_with(
         home,
         &mut by_entry,
@@ -2214,6 +2375,59 @@ mod tests {
             &mut errors,
         );
         assert_eq!(code, ExitCode::FAILURE, "that one never answers");
+    }
+
+    /// In the shell of a session the daemon is started by the entry of the home alone. Without one, and
+    /// where the entry starts none, the start is refused, and the words name the process of the harness
+    /// and where to type the command. A daemon that runs already is done, as anywhere.
+    #[test]
+    fn a_start_in_a_session_goes_through_the_entry_alone() {
+        let start = |home: &Path, alone: &mut dyn FnMut(&Path) -> io::Result<bool>| {
+            let (mut output, mut errors) = (Vec::new(), Vec::new());
+            let code = start_in_a_session(
+                home,
+                4242,
+                alone,
+                &mut |_, _| None,
+                &mut || (),
+                &mut output,
+                &mut errors,
+            );
+            let said = |of: Vec<u8>| String::from_utf8(of).expect("text");
+            (code, said(output), said(errors))
+        };
+        let home = Home::new("start-session").expect("a home of the test");
+        let (none, fails) = ("has no start at logon", "the scheduler sleeps");
+        for (has, not) in [(none, fails), (fails, none)] {
+            let mut alone = |_: &Path| {
+                if has == none {
+                    Ok(false)
+                } else {
+                    Err(io::Error::other(fails))
+                }
+            };
+            let (code, _, errors) = start(home.folder(), &mut alone);
+            assert_eq!(code, ExitCode::FAILURE);
+            assert!(errors.contains("the process 4242"), "{errors}");
+            assert!(errors.contains(has) && !errors.contains(not), "{errors}");
+            let way = "Type hive daemon start in a terminal that no session started";
+            assert!(errors.contains(way), "{errors}");
+            // An install changes nothing where the entry stands and starts none.
+            let install = errors.contains("Once hive daemon install was typed there");
+            assert_eq!(install, has == none, "{errors}");
+            assert!(!errors.contains(START_IN_SESSION), "{errors}");
+        }
+        let mut alone = |home: &Path| {
+            // It answers this start, and the one after it.
+            answers_stops(home, &["200 OK", "200 OK"]);
+            Ok(true)
+        };
+        let (code, output, errors) = start(home.folder(), &mut alone);
+        assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+        assert!(output.contains("started in"), "{output}");
+        let (code, output, _) = start(home.folder(), &mut |_| panic!("one runs already"));
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(output.contains("runs already"), "{output}");
     }
 
     /// What a start by the entry said, whose daemon answers at once: that its starter could not leave

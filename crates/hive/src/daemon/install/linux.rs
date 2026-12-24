@@ -138,7 +138,7 @@ mod system {
     }
 
     /// Whether the user has a manager of its own that answers.
-    fn managed() -> io::Result<()> {
+    pub(in super::super) fn managed() -> io::Result<()> {
         system("systemctl", ["--user", "show-environment"])
             .map(drop)
             .map_err(|error| {
@@ -179,6 +179,12 @@ mod system {
         Ok((done, warnings))
     }
 
+    /// Has the manager of the user start the unit of an entry.
+    pub(in super::super) fn start_alone(entry: &Entry) -> io::Result<()> {
+        managed()?;
+        system("systemctl", ["--user", "start", &service(entry)]).map(drop)
+    }
+
     /// Disables the unit of an entry and stops it, removes its file, and reloads the manager.
     pub(in super::super) fn unregister(entry: &Entry) -> io::Result<Done> {
         let file = file(entry, &config()?);
@@ -207,7 +213,7 @@ mod system {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) use system::{installed, register, unregister};
+pub(super) use system::{installed, managed, register, start_alone, unregister};
 
 #[cfg(test)]
 mod tests {

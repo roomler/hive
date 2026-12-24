@@ -493,6 +493,7 @@ pub fn register(entry: &Entry) -> std::io::Result<(super::Done, Vec<super::Warni
                 crate::daemon::background::spawn_starter(&entry.program, &entry.home)
                     .map(|starter| starter.broke_away)
             },
+            crate::daemon::command::refused_for(),
         )?;
         if !broke_away {
             warnings.push(super::Warning::InJob);
@@ -510,6 +511,36 @@ pub fn start(entry: &Entry) -> Option<super::ByEntry> {
     let way = within(SCHEDULER_MOST, move || way(&asked, &user()?, task));
     // Of a Task Scheduler that says nothing, no entry is known.
     start_by(entry, way.unwrap_or(Way::Nothing), &mut || run(entry))
+}
+
+#[cfg(windows)]
+/// Whether the home has a task of `entry`, by which the Task Scheduler starts its daemon. The error says
+/// why it starts none by one that stands: that of an older Hive runs the program in another way, and
+/// no task starts where the user has no session at the desktop.
+pub fn starts_alone(entry: &Entry) -> std::io::Result<bool> {
+    let asked = entry.clone();
+    let way = within(SCHEDULER_MOST, move || way(&asked, &user()?, task))?;
+    let why = match way {
+        Way::Nothing => return Ok(false),
+        Way::Starter => "it is one of an older Hive, which hive daemon install writes anew",
+        Way::Task if !crate::setup::session::at_the_desktop() => {
+            "the Task Scheduler starts it at the desktop alone, and the user has no session there"
+        }
+        Way::Task => return Ok(true),
+    };
+    Err(std::io::Error::other(why))
+}
+
+#[cfg(windows)]
+/// Has the Task Scheduler start the daemon of the home by the task of `entry`, and starts nothing
+/// itself where that brings none.
+pub fn start_alone(entry: &Entry) -> std::io::Result<()> {
+    if goes_on(entry) || ran(entry, &mut || run(entry))? {
+        return Ok(());
+    }
+    Err(std::io::Error::other(
+        "the Task Scheduler started no daemon by the task of the home, as where the user has no session at the desktop",
+    ))
 }
 
 /// What the entry of a home is for a start of its daemon.
@@ -746,6 +777,9 @@ fn older(
 /// did not answer in time ([`within`]) counts as one that was taken: the task is registered, the run may
 /// still come, and the wait for the daemon says whether it did. It says whether what it started lives
 /// outside the job of this command.
+///
+/// In the shell of a session, whose harness is the process `harness`, nothing is started with `spawn`:
+/// that would end with the session.
 #[cfg_attr(
     not(windows),
     allow(
@@ -757,9 +791,16 @@ fn started(
     warnings: &[super::Warning],
     run: impl FnOnce() -> std::io::Result<()>,
     spawn: impl FnOnce() -> std::io::Result<bool>,
+    harness: Option<u32>,
 ) -> std::io::Result<bool> {
     match run() {
-        Err(_) if !warnings.is_empty() => spawn(),
+        Err(error) if !warnings.is_empty() => match harness {
+            Some(harness) => {
+                let said = crate::daemon::command::refusal("install", harness, Some(&error));
+                Err(std::io::Error::new(error.kind(), said))
+            }
+            None => spawn(),
+        },
         Err(error) if error.kind() == std::io::ErrorKind::TimedOut => Ok(true),
         ran => ran.map(|()| true),
     }
@@ -1614,6 +1655,18 @@ mod tests {
             (&[], Some(late), false, true),
             (&[], None, false, true),
         ] {
+            let in_a_session = started(
+                warnings,
+                || fails.map_or(Ok(()), |kind| Err(io::Error::from(kind))),
+                || panic!("nothing is started in the shell of a session"),
+                Some(4242),
+            );
+            assert_eq!(in_a_session.is_ok(), done && !spawns, "{in_a_session:?}");
+            if spawns {
+                let said = in_a_session.expect_err("it is refused").to_string();
+                assert!(said.contains("the process 4242"), "{said}");
+                assert!(said.contains("Type hive daemon install"), "{said}");
+            }
             let spawned = Cell::new(false);
             let ended = started(
                 warnings,
@@ -1622,6 +1675,7 @@ mod tests {
                     spawned.set(true);
                     Ok(false)
                 },
+                None,
             );
             // What the Task Scheduler starts is in no job of this command.
             assert_eq!(

@@ -66,7 +66,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::background::{program, spawn_detached};
+use super::background::{program, spawn_next};
 use super::command::Runs;
 use super::install::Entry;
 use super::logs::{Rotating, Rotation, Stamped};
@@ -191,7 +191,7 @@ fn went(entry: &Entry, told: &calls::Told, stands: Duration) -> Went {
             format!("the home {} is not there", entry.home.display()),
         ));
     }
-    let mut daemon = match spawn_detached(&entry.program, &entry.home) {
+    let mut daemon = match spawn_next(&entry.program, &entry.home) {
         Ok(daemon) => daemon,
         Err(error) if !entry.program.is_file() => {
             return Went::Gone(io::Error::new(
