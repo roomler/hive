@@ -165,6 +165,31 @@ pub struct Installation {
     pub serves: Vec<Resource>,
     /// The resources that are reserved by name.
     pub reserved: Vec<Resource>,
+    /// What the sanitizer cannot do now, and left out while it does all that it is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sanitizer: Option<SanitizerState>,
+}
+
+/// What the sanitizer of an installation cannot do now (`docs/concepts/sanitizer.md`, the rules).
+///
+/// Each state is a name of its own, so that a client reads one that a later revision adds as a state
+/// of which it can say nothing, and not as a sanitizer that does all that it is for. Serialised as
+/// `{"closed":{"since":"2026-12-23T17:00:00.000Z","why":"..."}}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SanitizerState {
+    /// The vault gives no values: no body is stored, and a name in an event is checked against no more
+    /// than the values that were known last. It ends by itself once the vault answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<SanitizerClosed>,
+}
+
+/// Since when the sanitizer is closed, and why.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SanitizerClosed {
+    /// When the server found it closed.
+    pub since: Timestamp,
+    /// Why, in the words of the server. They hold no value of a secret.
+    pub why: String,
 }
 
 /// The version of the API. Serialised as `{"major":1,"revision":0}`.

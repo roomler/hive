@@ -4437,6 +4437,17 @@
             },
             "type": "array"
           },
+          "sanitizer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SanitizerState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the sanitizer cannot do now, and left out while it does all that it is for."
+          },
           "serves": {
             "description": "The resources this server serves.",
             "items": {
@@ -8041,6 +8052,41 @@
           }
         ]
       },
+      "SanitizerClosed": {
+        "description": "Since when the sanitizer is closed, and why.",
+        "properties": {
+          "since": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When the server found it closed."
+          },
+          "why": {
+            "description": "Why, in the words of the server. They hold no value of a secret.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "since",
+          "why"
+        ],
+        "type": "object"
+      },
+      "SanitizerState": {
+        "description": "What the sanitizer of an installation cannot do now (`docs/concepts/sanitizer.md`, the rules).\n\nEach state is a name of its own, so that a client reads one that a later revision adds as a state\nof which it can say nothing, and not as a sanitizer that does all that it is for. Serialised as\n`{\"closed\":{\"since\":\"2026-12-23T17:00:00.000Z\",\"why\":\"...\"}}`.",
+        "properties": {
+          "closed": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SanitizerClosed"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The vault gives no values: no body is stored, and a name in an event is checked against no more\nthan the values that were known last. It ends by itself once the vault answers."
+          }
+        },
+        "type": "object"
+      },
       "ScheduleName": {
         "description": "The name of a schedule: a rule that starts runs or prompts an existing agent at set times.\nIt is unique within the project whose files declare the schedule, and among the\ninstallation's own schedules, so an actor that is a schedule names that project beside it,\nor none for one of the installation's own ([`Actor`](crate::actor::Actor)). In a run that\nproject is the run's or an ancestor of it: the types hold no tree, so they admit for a\nschedule what holds for a rule.",
         "maxLength": 64,
@@ -10448,7 +10494,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.22.0"
+    "version": "1.23.0"
   },
   "openapi": "3.1.1",
   "paths": {
