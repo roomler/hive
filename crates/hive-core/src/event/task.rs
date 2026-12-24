@@ -1,5 +1,6 @@
-//! The task family: a task was created, updated, an item of its checklist was checked, or a
-//! script that checks an item failed (`docs/concepts/task-and-checklist.md`).
+//! The task family: a task was created, updated or given another title, an item of its checklist
+//! was checked, a person took the tick of an item back, or a script that checks an item failed
+//! (`docs/concepts/task-and-checklist.md`).
 //!
 //! A task belongs to the envelope's run. Who made or changed it is the envelope's actor, where
 //! someone did: the coordinator that made it, a person who changed it, or none where Hive mirrored
@@ -23,7 +24,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use super::kind::{read_kind, sealed};
-use super::{Depth, EventError, EventFields, Keying, Kind, Version, Who};
+use super::{Depth, EventError, EventFields, EventId, Keying, Kind, Version, Who};
+use crate::actor::Actor;
 use crate::body::BodyRef;
 use crate::id::{AgentId, ExternalId};
 use crate::task::{
@@ -296,6 +298,65 @@ impl Kind for CheckFailed {
     }
 }
 
+/// `task.retitled`: a task that Hive keeps was given another title, a kind that only Hive writes.
+///
+/// The title of a task is that of its latest such event, by the time and then the id of the event,
+/// or that of its creation where none came. The actor is a person, an agent, a schedule or a rule:
+/// who changed it. Serialised as `{"task":"<id>","title":"sha256:..."}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Retitled {
+    /// The task.
+    pub task: TaskId,
+    /// What to do, in a few words, as it is said now, as a body.
+    pub title: BodyRef,
+}
+
+impl Kind for Retitled {
+    const NAME: &'static str = "task.retitled";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Run, Depth::Turn);
+    const WHO: Who = Who::Needed;
+    const KEYING: Keying = Keying::Unkeyed;
+}
+
+/// `task.item_unchecked`: a person took the tick of an item of a checklist back, a kind that only
+/// Hive writes.
+///
+/// The actor is a person. The event names the tick that it takes back by the id of that event
+/// (`task.item_checked`), so that a tick given later stands whatever the order in which the two
+/// come. It takes back that tick and no other: one that names a tick of another task or of
+/// another item takes nothing back, which only a reader of both events can see. It moves no
+/// status, so a task that was done with that item is done with an item open, which the record
+/// lists ([`Task::contradictions`](crate::task::Task::contradictions)) until a `task.updated`
+/// moves it. Serialised as `{"task":"<id>","item":"<id>","tick":"<id>"}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ItemUnchecked {
+    /// The task.
+    pub task: TaskId,
+    /// The item.
+    pub item: ChecklistItemId,
+    /// The tick that is taken back: the id of the event `task.item_checked`.
+    pub tick: EventId,
+}
+
+impl Kind for ItemUnchecked {
+    const NAME: &'static str = "task.item_unchecked";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Run, Depth::Turn);
+    const WHO: Who = Who::Needed;
+    const KEYING: Keying = Keying::Unkeyed;
+
+    /// Only a person takes a tick back.
+    fn check(&self, event: &EventFields) -> Result<(), EventError> {
+        match event.actor {
+            Some(Actor::Person { .. }) => Ok(()),
+            _ => Err(EventError::Actor),
+        }
+    }
+}
+
 /// Each item of a checklist listed once.
 fn once(checklist: &[ChecklistItemSpec]) -> Result<(), EventError> {
     let mut ids = BTreeSet::new();
@@ -457,6 +518,41 @@ mod tests {
             made(&in_session(&another_list, 2)).unwrap_err(),
             EventError::Mirror
         );
+    }
+
+    /// Only a person takes a tick back, and says which one. Anybody that acts gives a task another
+    /// title, and never none.
+    #[test]
+    fn a_person_alone_takes_a_tick_back_and_a_title_has_words() {
+        let tick = format!(r#"{{"task":"{OTHER}","item":"{ITEM}","tick":"{EVENT}"}}"#);
+        let unchecked = |actor: &str| {
+            let kind = "task.item_unchecked";
+            read(&text(EVENT, kind, &tick, actor, Depth::Run))
+        };
+        round_trip(&serde_json::to_string(&unchecked(PERSON).unwrap()).unwrap());
+        let agent = format!(r#"{{"kind":"agent","agent":"{AGENT}"}}"#);
+        let rule = r#"{"kind":"rule","rule":"tidy","project":null}"#;
+        for other in [agent.as_str(), rule] {
+            assert_eq!(
+                unchecked(other).unwrap_err(),
+                EventError::Actor,
+                "a tick is taken back by {other}: only a person does that, hold it in ItemUnchecked::check"
+            );
+        }
+        assert_eq!(unchecked("null").unwrap_err(), EventError::NoActor);
+        let retitled = |title: &str, actor: &str| {
+            let data = format!(r#"{{"task":"{OTHER}","title":{title}}}"#);
+            read(&text(EVENT, "task.retitled", &data, actor, Depth::Run))
+        };
+        let title = format!(r#""{BODY}""#);
+        for actor in [PERSON, agent.as_str(), rule] {
+            round_trip(&serde_json::to_string(&retitled(&title, actor).unwrap()).unwrap());
+        }
+        assert_eq!(retitled(&title, "null").unwrap_err(), EventError::NoActor);
+        assert!(matches!(
+            retitled("null", PERSON),
+            Err(EventError::Data { .. })
+        ));
     }
 
     #[test]
