@@ -210,6 +210,18 @@ const UNSERVED: &[(&str, &str)] = &[
     ),
     ("proposals.list", NO_PROPOSAL),
     ("proposals.get", NO_PROPOSAL),
+    (
+        "rotations.get",
+        "the daemon of this build says nothing of a rotation",
+    ),
+    (
+        "templates.list",
+        "the daemon of this build carries no template out",
+    ),
+    (
+        "kept-tasks.words",
+        "the daemon of this build keeps no task of its own",
+    ),
 ];
 
 /// Why no proposal is searched.
@@ -280,6 +292,10 @@ const FORMS: &[(&str, Asks)] = &[
         Asks::Once(Resource::ProjectMoves, &["project moves"]),
     ),
     ("answer", Asks::Once(Resource::Inbox, &["answer {item}"])),
+    (
+        "rotate",
+        Asks::Left("it gives the work of an agent to its next session"),
+    ),
     (
         "transcript",
         Asks::Left("the suite runs it beside the routes of the conversation"),
