@@ -814,10 +814,12 @@ fn a_conversation_is_refused_to_a_session_whatever_the_setting_says() {
             hub.asks_whose(&read(ROUTE, &of_the_page), b"").is_none(),
             "a page is the person's, {case}"
         );
-        // The routes of a conversation are left out: the tests of the resource that reads it hold them.
+        // The routes of a conversation and that of the titles of sessions are left out: the tests of the
+        // resources that read them hold them.
+        let left_out = |id: &str| id.starts_with("transcripts.") || id == "titles.list";
         let others = ROUTES
             .iter()
-            .filter(|route| route.method == Method::Get && !route.id.starts_with("transcripts."));
+            .filter(|route| route.method == Method::Get && !left_out(route.id));
         for route in others {
             let path = route.example_path();
             let asks = hub.asks_whose(&read(&path, &of_the_token), b"").is_some();
