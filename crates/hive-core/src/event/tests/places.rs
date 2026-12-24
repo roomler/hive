@@ -65,6 +65,10 @@ pub(in crate::event) const LEFT_OUT: &[(&str, &str)] = &[
         "Head",
         "a digest of the first line of a transcript, by which an importer tells a file that was replaced, which names nothing",
     ),
+    (
+        "HomeMark",
+        "a digest of an event, a machine and the place of a home, by which a daemon tells its own home from a copy, which names nothing",
+    ),
 ];
 
 use What::{Definition, Join, Label};

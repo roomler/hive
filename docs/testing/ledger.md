@@ -76,6 +76,7 @@ Row `kind`. The current version of each kind of the ledger of kinds, by its gold
 | `session.started` | session, version 1 | [crates/hive-core/golden/session.started/v1.jsonl](../../crates/hive-core/golden/session.started/v1.jsonl) | tested |
 | `session.status_read` | session, version 1 | [crates/hive-core/golden/session.status_read/v1.jsonl](../../crates/hive-core/golden/session.status_read/v1.jsonl) | tested |
 | `skill.loaded` | skill, version 1 | [crates/hive-core/golden/skill.loaded/v1.jsonl](../../crates/hive-core/golden/skill.loaded/v1.jsonl) | tested |
+| `steer.switched` | steer, version 1 | [crates/hive-core/golden/steer.switched/v1.jsonl](../../crates/hive-core/golden/steer.switched/v1.jsonl) | tested |
 | `task.check_failed` | task, version 1 | [crates/hive-core/golden/task.check_failed/v1.jsonl](../../crates/hive-core/golden/task.check_failed/v1.jsonl) | tested |
 | `task.created` | task, version 2 | [crates/hive-core/golden/task.created/v2.jsonl](../../crates/hive-core/golden/task.created/v2.jsonl) | tested |
 | `task.item_checked` | task, version 1 | [crates/hive-core/golden/task.item_checked/v1.jsonl](../../crates/hive-core/golden/task.item_checked/v1.jsonl) | tested |

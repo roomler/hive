@@ -1489,7 +1489,8 @@ fn subject(data: &Data) -> Option<Named> {
         | Data::BudgetReached(_)
         | Data::WorkspaceRecorded(_)
         | Data::ImportProgressed(_)
-        | Data::NeedsYouRulesConfirmed(_) => None,
+        | Data::NeedsYouRulesConfirmed(_)
+        | Data::SteerSwitched(_) => None,
     }
 }
 

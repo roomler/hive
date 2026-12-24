@@ -74,6 +74,7 @@ pub mod schedule;
 pub mod secret;
 pub mod session;
 pub mod skill;
+pub mod steer;
 pub mod task;
 pub mod template;
 pub mod timer;
@@ -447,6 +448,8 @@ kinds! {
     TaskRetitled(task::Retitled),
     /// `task.item_unchecked`
     TaskItemUnchecked(task::ItemUnchecked),
+    /// `steer.switched`
+    SteerSwitched(steer::Switched),
     ; tests:
     /// `probe.made`, in its second version, which the tests read from its first by its upcast.
     Probe(tests::Probe),
@@ -932,6 +935,9 @@ pub enum EventError {
     /// none where something did, or more than two, or a pin with one, that leave out the account that
     /// was chosen, or that name what nobody could weigh out of its order or twice.
     Limits,
+    /// A turn of the setting steer from a source other than Hive, or one that turns it on and names no
+    /// home.
+    Steer,
 }
 
 impl fmt::Display for EventError {
@@ -977,6 +983,9 @@ impl fmt::Display for EventError {
             ),
             Self::Timer => f.write_str(
                 "only Hive sets, fires and cancels a timer, and a firing begins no earlier than its timer was due and no later than its event, late by the time between the two",
+            ),
+            Self::Steer => f.write_str(
+                "only Hive says that steer was turned, and one that turns it on names its home",
             ),
             Self::Message => f.write_str("an agent sends a message to another agent"),
             Self::Iteration => f.write_str(
@@ -1145,6 +1154,9 @@ impl EventError {
             ),
             Self::Import => Across(
                 "only Hive records how far an import read, with no more whole lines than bytes and a head exactly where a whole line was read, a rule across the source and the data",
+            ),
+            Self::Steer => Across(
+                "only Hive says that steer was turned, and one that turns it on names its home, a rule across the source and the data",
             ),
             Self::Defined => Across(
                 "only Hive records the definitions of a run, and names them in the order of their kind, their origin, the name of a role and their version, each once, a rule across the source and the data and an order across the items of a list",
