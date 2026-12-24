@@ -47,6 +47,7 @@ use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::launch::{LaunchBody, PromptBody};
 use hive_api::contract::resource::Resource;
 use hive_api::contract::routes::path_value;
+use hive_api::server::read::{Keep, Views};
 use hive_api::server::{Answer, Asking, problem};
 use hive_core::actor::Actor;
 use hive_core::body::BodyRef;
@@ -906,6 +907,25 @@ fn conflict() -> Answer {
     )
 }
 
+/// The sessions in the tree of `run`. The list of them is asked, since the whole tree of a run of many
+/// sessions takes several times as long and the hub waits meanwhile. The list holds none of a run that was
+/// absorbed into another, and the tree does.
+///
+/// # Errors
+///
+/// A [`Problem`] where the views do not read.
+pub fn sessions_in(views: &dyn Views, run: RunId) -> Result<Vec<SessionId>, Problem> {
+    let keep = Keep {
+        run: Some(run),
+        ..Keep::default()
+    };
+    let (mut sessions, _) = views.sessions(&keep, None, usize::MAX)?;
+    if sessions.is_empty() {
+        sessions = (views.run_tree(run)?).map_or_else(Vec::new, |tree| tree.sessions);
+    }
+    Ok(sessions.into_iter().map(|view| view.session.id).collect())
+}
+
 impl Serve for Commands {
     /// None: the hub hands it the routes of [`hive_api::contract::launch::COMMANDS`] by their ids,
     /// and the resource `sessions` stays the server's.
@@ -950,11 +970,8 @@ impl Serve for Commands {
             Err(answer) => return Reply::Whole(answer),
         };
         if let Some(run) = recording.joins() {
-            match serving.state.views.run_tree(run) {
-                Ok(tree) => {
-                    let sessions = tree.into_iter().flat_map(|tree| tree.sessions);
-                    recording = recording.beside(sessions.map(|view| view.session.id));
-                }
+            match sessions_in(serving.state.views, run) {
+                Ok(sessions) => recording = recording.beside(sessions),
                 Err(unread) => return Reply::Whole(problem(&unread, &[])),
             }
         }
