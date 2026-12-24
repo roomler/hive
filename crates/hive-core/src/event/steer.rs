@@ -97,8 +97,9 @@ impl core::error::Error for HomeMarkError {}
 ///
 /// With steer on, an answer that is given through Hive goes into a running session, so turning it on
 /// gives a right. A session runs as the person's user and can write every file of the home, so the
-/// yes stands in the log and in no file, as the confirmation of the standing rules does
-/// ([`super::needs::RulesConfirmed`]).
+/// yes stands in the log and in no file of settings, as the confirmation of the standing rules does
+/// ([`super::needs::RulesConfirmed`]). That is a guard and no wall: the log is a file of the home too,
+/// and a process that writes into it can put such an event there.
 ///
 /// Who turned it and when are the envelope's actor and time. The actor is a person: a rule, a
 /// schedule or an agent turns nothing on. Hive alone writes it, so its source is `hive`, and no
