@@ -3,13 +3,14 @@
 //! came within the grain of the clock of the file system. The files lie in memory, and the kind of the
 //! tests counts what it makes a definition of.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use hive_core::time::Timestamp;
-use hive_registry::file::{Files, Item, MOST_BYTES, Memory, Scope, Stamp};
+use hive_registry::file::{Files, Item, MOST_BYTES, Memory, Root, Scope, Stamp};
 use hive_registry::format::Format;
 use hive_registry::kind::{FileOf, Kind, Kinds, Layout, Pattern};
 use hive_registry::problem::{Code, Problem};
@@ -54,31 +55,56 @@ impl Kind for NoteKind {
     }
 }
 
-/// Files in memory that count what is read.
+/// Files in memory that count what is read, with links between their folders.
 #[derive(Default)]
 struct Counted {
     memory: Memory,
+    /// The folder that each link leads to.
+    links: Mutex<BTreeMap<PathBuf, PathBuf>>,
     read: AtomicUsize,
     canonical: AtomicUsize,
 }
 
+impl Counted {
+    /// Makes a link, or lets one that is there lead elsewhere.
+    fn link(&self, link: &Path, to: &Path) {
+        let mut links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
+        links.insert(link.to_owned(), to.to_owned());
+    }
+
+    /// The path behind the link that it goes through.
+    fn behind(&self, path: &Path) -> PathBuf {
+        let links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut through = links.iter().filter_map(|(link, to)| {
+            let below = path.strip_prefix(link).ok()?;
+            Some(below.iter().fold(to.clone(), |path, name| path.join(name)))
+        });
+        through.next().unwrap_or_else(|| path.to_owned())
+    }
+
+    /// How often a canonical path was asked for since this was asked last.
+    fn asked(&self) -> usize {
+        self.canonical.swap(0, Relaxed)
+    }
+}
+
 impl Files for Counted {
     fn items(&self, folder: &Path) -> io::Result<Vec<Item>> {
-        self.memory.items(folder)
+        self.memory.items(&self.behind(folder))
     }
 
     fn stamp(&self, file: &Path) -> io::Result<Option<Stamp>> {
-        self.memory.stamp(file)
+        self.memory.stamp(&self.behind(file))
     }
 
     fn read(&self, file: &Path) -> io::Result<Vec<u8>> {
         self.read.fetch_add(1, Relaxed);
-        self.memory.read(file)
+        self.memory.read(&self.behind(file))
     }
 
     fn canonical(&self, path: &Path) -> io::Result<PathBuf> {
         self.canonical.fetch_add(1, Relaxed);
-        self.memory.canonical(path)
+        self.memory.canonical(&self.behind(path))
     }
 }
 
@@ -187,6 +213,219 @@ fn a_scan_asks_each_checkout_for_its_folder_a_few_times() {
         (MANY..=4 * MANY).contains(&asked),
         "{asked} questions for {MANY} checkouts"
     );
+}
+
+/// Where the rule of the checkouts that are added is stated.
+const ADDED: &str = "A checkout added in two phases, in crates/hive-registry/src/registry/mod.rs";
+
+/// The folder of a checkout.
+fn checkout(name: &str) -> PathBuf {
+    Path::new("work").join(name)
+}
+
+/// Writes the files of a checkout.
+fn write_checkout(files: &Counted, folder: &Path) {
+    let file = folder.join(".hive").join("project.toml");
+    files.memory.write(&file, b"");
+}
+
+/// A registry with so many checkouts for its roots, each asked for by the load or by its add.
+fn with_checkouts(count: usize) -> (Counted, Mutex<Registry>) {
+    let files = Counted::default();
+    let mut registry = Registry::new(Kinds::new(), Path::new("home"));
+    registry.load(&files, Timestamp::MIN);
+    for number in 0..count {
+        let folder = checkout(&format!("shop-{number}"));
+        write_checkout(&files, &folder);
+        registry.add_repository(&folder, &files);
+    }
+    files.asked();
+    (files, Mutex::new(registry))
+}
+
+/// Whether an add makes a root of the folder.
+fn is_new(registry: &Mutex<Registry>, files: &dyn Files, folder: &Path) -> bool {
+    Registry::add_repository_shared(registry, folder, files).new
+}
+
+/// The checkouts of a registry.
+fn checkouts(registry: &Mutex<Registry>) -> Vec<PathBuf> {
+    let registry = registry.lock().unwrap_or_else(PoisonError::into_inner);
+    registry.repositories()
+}
+
+/// A session waits for the add of its checkout, and every hook of the daemon behind it. So the add
+/// asks the file system for its own checkout, and for no other root.
+#[test]
+fn an_added_checkout_asks_as_much_among_many_roots_as_alone() {
+    let asks = |count: usize| {
+        let (files, registry) = with_checkouts(count);
+        let (one, two) = (checkout("new"), checkout("newer"));
+        write_checkout(&files, &one);
+        write_checkout(&files, &two);
+        assert!(is_new(&registry, &files, &one), "{ADDED}");
+        let shared = files.asked();
+        assert!(!is_new(&registry, &files, &one), "{ADDED}");
+        let again = files.asked();
+        // A root under another spelling is asked for once more, and no other root is.
+        let link = checkout("link");
+        files.link(&link, &one);
+        assert!(!is_new(&registry, &files, &link), "{ADDED}");
+        let respelt = files.asked();
+        let mut registry = registry
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        registry.add_repository(&two, &files);
+        let owned = files.asked();
+        registry.add_repository(&link, &files);
+        assert_eq!(registry.repositories().len(), count + 2, "{ADDED}");
+        [shared, again, respelt, owned, files.asked()]
+    };
+    let alone = asks(0);
+    assert_eq!(alone[1..3], [1, 2], "{ADDED}");
+    assert_eq!(alone[0], alone[3], "both forms ask the same: {ADDED}");
+    assert_eq!(alone[2], alone[4], "both forms ask the same: {ADDED}");
+    for count in [3, 40, 300] {
+        assert_eq!(asks(count), alone, "{count} checkouts: {ADDED}");
+    }
+}
+
+/// A folder that was moved, with a link in its old place: from the next scan on, the checkout in the
+/// new place is the root that it was in the old one.
+#[test]
+fn a_checkout_that_was_moved_behind_a_link_is_one_root_from_the_next_scan_on() {
+    let (files, registry) = with_checkouts(3);
+    let (old, new) = (checkout("shop-1"), checkout("moved"));
+    let roots = checkouts(&registry);
+    write_checkout(&files, &new);
+    files.link(&old, &new);
+    Registry::scan_shared(&registry, &files, Timestamp::MIN);
+    assert!(!is_new(&registry, &files, &new), "{ADDED}");
+    assert_eq!(checkouts(&registry), roots, "{ADDED}");
+}
+
+/// A link that leads elsewhere, as a junction that was made again: the checkout that it led to is a root
+/// of its own at once, and the one that it leads to is the root of the link from the next scan on.
+#[test]
+fn a_link_that_leads_elsewhere_is_the_root_of_the_checkout_that_it_leads_to() {
+    for (scanned, shared) in [(false, true), (true, true), (false, false), (true, false)] {
+        let (files, registry) = with_checkouts(0);
+        let (one, two, link) = (checkout("one"), checkout("two"), checkout("link"));
+        write_checkout(&files, &one);
+        write_checkout(&files, &two);
+        files.link(&link, &one);
+        assert!(is_new(&registry, &files, &link));
+        assert!(!is_new(&registry, &files, &one), "{ADDED}");
+        files.link(&link, &two);
+        if scanned {
+            Registry::scan_shared(&registry, &files, Timestamp::MIN);
+            assert!(!is_new(&registry, &files, &two), "{ADDED}");
+        }
+        if shared {
+            assert!(is_new(&registry, &files, &one), "{scanned}: {ADDED}");
+        } else {
+            let mut registry = registry.lock().unwrap_or_else(PoisonError::into_inner);
+            registry.add_repository(&one, &files);
+        }
+        let of_both = [link, one];
+        assert_eq!(
+            checkouts(&registry),
+            of_both,
+            "{scanned}, {shared}: {ADDED}"
+        );
+    }
+}
+
+/// An add says under which spelling the checkout is a root, which is the one that the snapshot names, also
+/// where two roots became one since.
+#[test]
+fn an_add_says_under_which_spelling_the_checkout_is_a_root() {
+    let (files, registry) = with_checkouts(2);
+    let (one, two, link) = (checkout("one"), checkout("two"), checkout("link"));
+    write_checkout(&files, &one);
+    write_checkout(&files, &two);
+    files.link(&link, &one);
+    let named = |folder: &Path, is: &Path| {
+        let added = Registry::add_repository_shared(&registry, folder, &files);
+        assert_eq!(added.root, Root::Repository(is.to_owned()), "{ADDED}");
+        assert!(added.snapshot.roots().contains(&added.root), "{ADDED}");
+    };
+    named(&link, &link);
+    named(&one, &link);
+    named(&two, &two);
+    files.link(&link, &two);
+    named(&two, &two);
+    Registry::scan_shared(&registry, &files, Timestamp::MIN);
+    named(&two, &link);
+    named(&link, &link);
+}
+
+/// A load asks for the path of each root that was added before it.
+#[test]
+fn a_load_asks_for_the_checkouts_that_were_added_before_it() {
+    let files = Counted::default();
+    let (one, two, link) = (checkout("one"), checkout("two"), checkout("link"));
+    write_checkout(&files, &one);
+    write_checkout(&files, &two);
+    files.link(&link, &one);
+    let mut registry = Registry::new(Kinds::new(), Path::new("home"));
+    registry.add_repository(&link, &files);
+    files.link(&link, &two);
+    registry.load(&files, Timestamp::MIN);
+    registry.add_repository(&two, &files);
+    assert_eq!(registry.repositories(), [link], "{ADDED}");
+}
+
+/// Files of which the first listing adds a checkout to the registry, as a session that starts while a
+/// scan reads.
+struct Meanwhile<'a> {
+    files: &'a Counted,
+    registry: &'a Mutex<Registry>,
+    checkout: PathBuf,
+    added: AtomicBool,
+}
+
+impl Files for Meanwhile<'_> {
+    fn items(&self, folder: &Path) -> io::Result<Vec<Item>> {
+        if !self.added.swap(true, Relaxed) {
+            assert!(is_new(self.registry, self.files, &self.checkout));
+        }
+        self.files.items(folder)
+    }
+
+    fn stamp(&self, file: &Path) -> io::Result<Option<Stamp>> {
+        self.files.stamp(file)
+    }
+
+    fn read(&self, file: &Path) -> io::Result<Vec<u8>> {
+        self.files.read(file)
+    }
+
+    fn canonical(&self, path: &Path) -> io::Result<PathBuf> {
+        self.files.canonical(path)
+    }
+}
+
+/// A scan is dropped where a checkout was added while it read. What it asked of the roots is kept all
+/// the same, so that sessions which start one after the other leave no path as it was long ago.
+#[test]
+fn a_scan_that_is_dropped_for_an_added_checkout_keeps_the_paths_that_it_asked_for() {
+    let (files, registry) = with_checkouts(3);
+    let (old, new, added) = (checkout("shop-1"), checkout("moved"), checkout("new"));
+    for folder in [&new, &added] {
+        write_checkout(&files, folder);
+    }
+    files.link(&old, &new);
+    let meanwhile = Meanwhile {
+        files: &files,
+        registry: &registry,
+        checkout: added.clone(),
+        added: AtomicBool::new(false),
+    };
+    let scanned = Registry::scan_shared(&registry, &meanwhile, Timestamp::MIN);
+    assert!(scanned.is_none(), "the scan is dropped");
+    assert!(checkouts(&registry).contains(&added));
+    assert!(!is_new(&registry, &files, &new), "{ADDED}");
 }
 
 #[test]
