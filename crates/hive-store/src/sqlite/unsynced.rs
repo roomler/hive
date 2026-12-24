@@ -36,7 +36,7 @@
 use core::cell::Cell;
 use core::num::NonZeroUsize;
 use core::time::Duration;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -54,7 +54,7 @@ use super::checkpoint::{After, Awaits, Bounds};
 use super::local::Roots;
 use super::{Durability, FILE, Opened, SqliteStore, Syncs, Temporary, moving, set_up};
 use crate::blobs::{FOLDER, clean};
-use crate::contract::{BlobError, Blobs, Reader as _, Store as _, Writer as _};
+use crate::contract::{BlobError, Blobs, Reader as _, Store as _, StoreError, Writer as _};
 use crate::log::writer::{Log, Running};
 
 /// The layer of files, the one place of the tests of the crate that calls SQLite through its
@@ -176,13 +176,13 @@ pub(super) mod layer {
 
     /// Has the layer keep `disk` as the model of the disk, until the guard that this gives is
     /// dropped.
-    pub(super) fn keep(disk: Arc<super::Disk>) -> Kept {
+    pub(in crate::sqlite) fn keep(disk: Arc<super::Disk>) -> Kept {
         *DISK.lock().unwrap_or_else(PoisonError::into_inner) = Some(disk);
         Kept
     }
 
     /// What [`keep`] gives: its drop ends the model of the disk.
-    pub(super) struct Kept;
+    pub(in crate::sqlite) struct Kept;
 
     impl Drop for Kept {
         fn drop(&mut self) {
@@ -504,6 +504,183 @@ pub(crate) fn folder_synced() -> std::io::Result<()> {
     Ok(())
 }
 
+/// What the blob store does with the file of a body, as it tells the layer in a test build alone
+/// ([`of_a_body`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum OfABody {
+    /// A put wrote the file under a name beside its place.
+    Written,
+    /// A put moved the file onto its name, and `synced` it before.
+    Moved { synced: bool },
+    /// The file on its name is about to be read and held to its hash.
+    Held,
+    /// The file on its name is about to be opened again for its sync.
+    Opens,
+    /// The file on its name is about to be synced.
+    Syncs,
+    /// The names in a folder are about to be synced, on Linux and macOS.
+    Names,
+    /// The sync of a file or of a folder failed, and nobody was told yet.
+    Failed,
+}
+
+/// What a test runs at each step of the bodies of a store. An error fails the step.
+type OnABody = Arc<dyn Fn(OfABody, &Path) -> std::io::Result<()> + Send + Sync>;
+
+/// What the tests run at the steps of the bodies, each by the home of its store.
+static ON_THE_BODIES: Mutex<Vec<(PathBuf, OnABody)>> = Mutex::new(Vec::new());
+
+/// A step of the file of a body, or of a folder of the bodies, on whichever thread takes it: it runs
+/// what a test set for the store of the home that the path stands in.
+pub(crate) fn of_a_body(step: OfABody, path: &Path) -> std::io::Result<()> {
+    let on = ON_THE_BODIES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|(home, _)| path.starts_with(home))
+        .map(|(_, on)| Arc::clone(on));
+    on.map_or(Ok(()), |on| on(step, path))
+}
+
+/// Runs `on` at each step of the bodies of the store of a home, until the guard that this gives is
+/// dropped. It runs on the thread that takes the step, and a wait in it holds the step.
+pub(super) fn on_the_bodies(
+    home: &Home,
+    on: impl Fn(OfABody, &Path) -> std::io::Result<()> + Send + Sync + 'static,
+) -> OnTheBodies {
+    let mut set = ON_THE_BODIES.lock().unwrap_or_else(PoisonError::into_inner);
+    set.push((home.folder().to_owned(), Arc::new(on)));
+    OnTheBodies(home.folder().to_owned())
+}
+
+/// What [`on_the_bodies`] gives: its drop ends what the test set to run.
+pub(super) struct OnTheBodies(PathBuf);
+
+impl Drop for OnTheBodies {
+    fn drop(&mut self) {
+        let mut set = ON_THE_BODIES.lock().unwrap_or_else(PoisonError::into_inner);
+        set.retain(|(home, _)| *home != self.0);
+    }
+}
+
+/// The model of the disk for the files of the bodies of a store: which of them are synced, and which
+/// names, of a file and of a folder. On Windows no folder is synced, since the file system logs a move
+/// of a file and writes its log with a sync of the file.
+#[derive(Default)]
+pub(super) struct Bodies {
+    /// The home of the store.
+    home: PathBuf,
+    /// The files that were synced, and the names, by their paths.
+    synced: Mutex<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)>,
+}
+
+/// What a loss of power leaves of the file of a body that was not synced.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Loss {
+    /// No file under the name.
+    Gone,
+    /// A file that holds nothing.
+    Empty,
+    /// A file of the length of the body that holds zeros.
+    Zeros,
+    /// The first half of the body.
+    Half,
+    /// The body.
+    Whole,
+}
+
+impl Loss {
+    /// Every one.
+    pub(super) const ALL: [Self; 5] = [
+        Self::Gone,
+        Self::Empty,
+        Self::Zeros,
+        Self::Half,
+        Self::Whole,
+    ];
+}
+
+impl Bodies {
+    /// The model of the bodies of the store of a home, before the first put.
+    pub(super) fn of(home: &Home) -> Arc<Self> {
+        Arc::new(Self {
+            home: home.folder().to_owned(),
+            synced: Mutex::default(),
+        })
+    }
+
+    /// Takes a step of the bodies.
+    pub(super) fn told(&self, step: OfABody, path: &Path) {
+        let mut state = self.synced.lock().unwrap_or_else(PoisonError::into_inner);
+        let (files, names) = &mut *state;
+        match step {
+            OfABody::Written | OfABody::Held | OfABody::Opens | OfABody::Failed => {}
+            OfABody::Moved { synced } => {
+                names.remove(path);
+                files.remove(path);
+                if synced {
+                    files.insert(path.to_owned());
+                }
+            }
+            OfABody::Syncs => {
+                files.insert(path.to_owned());
+            }
+            OfABody::Names => {
+                let entries = std::fs::read_dir(path).expect("a folder of the bodies is listed");
+                names.extend(entries.map(|entry| entry.expect("an entry reads").path()));
+            }
+        }
+    }
+
+    /// Whether a file stays whole under its name through a loss of power.
+    pub(super) fn lasts(&self, file: &Path) -> bool {
+        let state = self.synced.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut above = file.ancestors().take_while(|above| *above != self.home);
+        state.0.contains(file) && (cfg!(windows) || above.all(|above| state.1.contains(above)))
+    }
+
+    /// The files under the folder of the bodies as they stand, each by its path below the home, with
+    /// its bytes and whether it lasts.
+    pub(super) fn files(&self) -> Vec<(PathBuf, Vec<u8>, bool)> {
+        let mut folders = vec![self.home.join(FOLDER)];
+        let mut files = Vec::new();
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).into_iter().flatten() {
+                let path = entry.expect("an entry reads").path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    let below = path.strip_prefix(&self.home).expect("below the home");
+                    files.push((below.to_owned(), bytes_of(&path), self.lasts(&path)));
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+}
+
+/// Writes the files of [`Bodies::files`] into a home, as a loss of power leaves them: one that lasts
+/// is whole, and of any other one what `loss` says.
+pub(super) fn bodies_left(
+    files: &[(PathBuf, Vec<u8>, bool)],
+    into: &Home,
+    mut loss: impl FnMut() -> Loss,
+) {
+    for (below, bytes, lasts) in files {
+        let left = match if *lasts { Loss::Whole } else { loss() } {
+            Loss::Gone => continue,
+            Loss::Empty => Vec::new(),
+            Loss::Zeros => vec![0; bytes.len()],
+            Loss::Half => bytes[..bytes.len() / 2].to_vec(),
+            Loss::Whole => bytes.clone(),
+        };
+        let file = into.folder().join(below);
+        std::fs::create_dir_all(file.parent().expect("a folder")).expect("the folder is made");
+        std::fs::write(&file, left).expect("the file is written");
+    }
+}
+
 /// Runs `work` with the next sync of a folder of the bodies on this thread failing, and gives
 /// what it gave and how many such syncs failed while it ran. A sync that did not come by its end
 /// does not fail later.
@@ -524,7 +701,7 @@ const HELD: &[u8] = b"a body held before the group, which the group removes";
 
 /// Takes the lock of the tests of this module, so that the sync that fails is the one of the test
 /// that asked. A test that failed while it held the lock leaves nothing that the next one needs.
-fn one_at_a_time() -> MutexGuard<'static, ()> {
+pub(super) fn one_at_a_time() -> MutexGuard<'static, ()> {
     static ONE: Mutex<()> = Mutex::new(());
     ONE.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -539,7 +716,7 @@ fn made() -> Draw {
 }
 
 /// Opens the store of a home as the daemon opens it.
-fn open(home: &Home) -> Opened {
+pub(super) fn open(home: &Home) -> Opened {
     SqliteStore::open(
         home.folder(),
         made(),
@@ -552,7 +729,7 @@ fn open(home: &Home) -> Opened {
 /// Opens the store of a home as the daemon opens it, and the connection of its writer again
 /// through the layer, set up as the opening sets it up: the journal of write-ahead, and a commit
 /// that returns once the journal is synced.
-fn opened(home: &Home) -> SqliteStore {
+pub(super) fn opened(home: &Home) -> SqliteStore {
     layer::register();
     let mut store = open(home).store;
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -610,7 +787,7 @@ fn first_text() -> (String, Uuid) {
 }
 
 /// The reference of a body, as the store makes it.
-fn reference_of(body: &[u8]) -> BodyRef {
+pub(super) fn reference_of(body: &[u8]) -> BodyRef {
     let digest: String = Sha256::digest(body)
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -619,7 +796,7 @@ fn reference_of(body: &[u8]) -> BodyRef {
 }
 
 /// The file of a reference in the blob store of a home.
-fn file_of(home: &Home, body: &BodyRef) -> PathBuf {
+pub(super) fn file_of(home: &Home, body: &BodyRef) -> PathBuf {
     let digest = body
         .as_str()
         .strip_prefix("sha256:")
@@ -652,7 +829,7 @@ fn copied(from: &Path, to: &Path) {
 
 /// What a stop of the process leaves of the store of `from`, made in the home `to`: the database,
 /// its journal and the files of the bodies, copied while the writer of `from` is open.
-fn stopped(from: &Home, to: &Home) {
+pub(super) fn stopped(from: &Home, to: &Home) {
     for name in [FILE.to_owned(), format!("{FILE}-wal")] {
         let source = from.folder().join(&name);
         let bytes = std::fs::read(&source)
@@ -1078,7 +1255,7 @@ pub(super) struct Disk {
 impl Disk {
     /// The model of the disk of the store of a home that was opened as the daemon opens it, whose
     /// opening synced what it wrote: each file as it stands.
-    fn of(home: &Home) -> Arc<Self> {
+    pub(super) fn of(home: &Home) -> Arc<Self> {
         let at = |name: String| {
             let path = home.folder().join(name);
             let path = std::fs::canonicalize(&path)
@@ -1092,7 +1269,7 @@ impl Disk {
     }
 
     /// Takes a file of the model as it stands: what a sync that begins now puts on the disk.
-    fn synced(&self, path: &Path) {
+    pub(super) fn synced(&self, path: &Path) {
         self.synced_as(path, bytes_of);
     }
 
@@ -1109,10 +1286,16 @@ impl Disk {
         }
     }
 
+    /// The database file and its journal as they stand: what a loss of power leaves where the system wrote
+    /// all of both before it.
+    pub(super) fn now(&self) -> [Vec<u8>; 2] {
+        [bytes_of(&self.files[0].0), bytes_of(&self.files[1].0)]
+    }
+
     /// What a loss of power now leaves of the database file and of its journal: each as it stood
     /// at its last sync, and where `draws` are given, with any part of what was written to it
     /// since ([`torn`]).
-    fn left(&self, draws: Option<&mut Draws>) -> [Vec<u8>; 2] {
+    pub(super) fn left(&self, draws: Option<&mut Draws>) -> [Vec<u8>; 2] {
         let synced = |at: usize| {
             self.files[at]
                 .1
@@ -1158,12 +1341,12 @@ fn the_model_of_the_disk_reads_a_file_under_the_lock_of_its_bytes() {
 }
 
 /// The bytes of a file, none where it is not there.
-fn bytes_of(path: &Path) -> Vec<u8> {
+pub(super) fn bytes_of(path: &Path) -> Vec<u8> {
     std::fs::read(path).unwrap_or_default()
 }
 
 /// A seeded source of numbers for the parts of a file that a loss of power keeps (splitmix64).
-struct Draws(u64);
+pub(super) struct Draws(u64);
 
 impl Draws {
     /// The next number.
@@ -1279,7 +1462,7 @@ fn watched(store: &SqliteStore, gate: &Arc<Gate>, disk: Option<&Arc<Disk>>) {
 }
 
 /// The id and the text of the end of the run `n`, an event of its own.
-fn ended(n: u32) -> (Uuid, String) {
+pub(super) fn ended(n: u32) -> (Uuid, String) {
     let id = format!("019af81b-6c00-7707-8707-0707{n:08x}");
     let text = format!(
         r#"{{"id":"{id}","at":"2026-12-07T10:00:00.000Z","node":"019af81b-6c00-7707-8707-070707070700","source":"hook","run":"{id}","kind":"run.ended","version":1,"data":{{"outcome":"closed"}}}}"#
@@ -1288,7 +1471,7 @@ fn ended(n: u32) -> (Uuid, String) {
 }
 
 /// The journal of the store of a home.
-fn journal_of(home: &Home) -> PathBuf {
+pub(super) fn journal_of(home: &Home) -> PathBuf {
     home.folder().join(format!("{FILE}-wal"))
 }
 
@@ -2200,6 +2383,83 @@ struct Losses {
     short: u64,
     /// The times that the journal started again.
     restarts: u32,
+    /// The bodies that a commit of a copy put and that are unknown in it.
+    unknown: u32,
+}
+
+/// What a job of a round does with one of the bodies of the round.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OnABodyOfTheRound {
+    Put,
+    Remove,
+}
+
+/// The bodies of a round, by their numbers: of any length up to a few sectors.
+fn body_of_the_round(at: usize) -> Vec<u8> {
+    format!("the body {at} of the round. ")
+        .repeat(1 + at % 8 * 9)
+        .into_bytes()
+}
+
+/// What the jobs of a round did with its bodies, in the order in which they ran: the commit, the number
+/// of the body and what the job did.
+type DoneToBodies = Arc<Mutex<Vec<(u64, usize, OnABodyOfTheRound)>>>;
+
+/// Holds the bodies of a round in a copy that ends with the commit `last`, and gives how many of those
+/// that a commit put are unknown in it. A body that the last act on it removed reads as removed, one
+/// that no commit put as unknown, and neither has a file. A body that a commit put reads as it was put.
+/// It may be unknown only where the store was not synced through that commit, and then a put holds it
+/// again. No mark is left by the opening.
+fn bodies_of_a_copy(
+    home: &Home,
+    store: &mut SqliteStore,
+    done: &DoneToBodies,
+    (last, through): (u64, u64),
+    why: &str,
+) -> u32 {
+    let marks: u32 = store
+        .connection
+        .query_row("SELECT count(*) FROM bodies_owed", [], |row| row.get(0))
+        .expect("the marks are counted");
+    assert_eq!(marks, 0, "{why}: the opening leaves a mark");
+    let done = done.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let mut unknown = 0;
+    let of_a_round: BTreeSet<usize> = done.iter().map(|(_, at, _)| *at).collect();
+    for at in of_a_round {
+        let (body, mut state) = (body_of_the_round(at), None);
+        for (commit, of, act) in &done {
+            if *of == at && *commit <= last {
+                state = match (*act, state) {
+                    (OnABodyOfTheRound::Put, Some(Some(since))) => Some(Some(since)),
+                    (OnABodyOfTheRound::Put, _) => Some(Some(*commit)),
+                    (OnABodyOfTheRound::Remove, None) => None,
+                    (OnABodyOfTheRound::Remove, Some(_)) => Some(None),
+                };
+            }
+        }
+        let reference = reference_of(&body);
+        let read = Blobs::get(&*store, &reference);
+        let there = file_of(home, &reference).exists();
+        match (state, read) {
+            (None, Err(BlobError::Unknown)) | (Some(None), Err(BlobError::Removed)) => {
+                assert!(!there, "{why}: the body {at} left its file");
+            }
+            (Some(Some(_)), Ok(read)) => assert!(read == body, "{why}: the body {at} is another"),
+            (Some(Some(since)), Err(BlobError::Unknown)) => {
+                assert!(
+                    since > through,
+                    "{why}: the body {at} of the commit {since} is gone"
+                );
+                assert!(!there, "{why}: the body {at} left its file");
+                unknown += 1;
+                store.put(clean::passed(&body)).expect("it is put again");
+                let read = Blobs::get(&*store, &reference).expect("it is there again");
+                assert!(read == body, "{why}: the body {at} is another");
+            }
+            (state, read) => panic!("{why}: the body {at}, {state:?}, reads as {read:?}"),
+        }
+    }
+    unknown
 }
 
 /// One round of losses of power. The store, opened as the daemon opens it, commits groups of one
@@ -2218,9 +2478,13 @@ struct Losses {
 /// open, or holds a pass where it is shut, and until the checkpointer settles where its gate is
 /// open, so that what a loss of power finds comes from the draws and not from how soon a thread
 /// runs. Every fourth group, a
-/// loss of power: the copy that the model of the disk leaves, and three copies with any part of
-/// what was written since the last sync of each file, as draws of their own say, are each opened as
-/// the daemon opens a store.
+/// loss of power: the copy that the model of the disk leaves, three copies with any part of
+/// what was written since the last sync of each file, as draws of their own say, and two with all of
+/// it, are each opened as the daemon opens a store.
+/// Most jobs put a body besides, one of their own or one of eight, so that the same is put again, and some
+/// of the jobs handed as synced remove one. A copy holds each file of a body that was synced, and of any other one nothing,
+/// a part, zeros or all of it, as draws say, and nothing in one of the copies with the whole journal
+/// ([`bodies_of_a_copy`]).
 /// Each holds every commit up to some commit, whole, and none after it, and holds every commit
 /// that the store was synced through before the loss. Every commit appends an event of its own,
 /// the holding group's too, so that a store that says it is synced through one commit more than
@@ -2234,13 +2498,13 @@ fn losses_of_power(copier: Copier, seed: u64) -> Losses {
             store.checkpoints.alone();
             store.checkpoints.bound(Bounds {
                 after: u32::MAX,
-                most: 12,
+                most: 40,
             });
         }
         Copier::Checkpointer => {
             store.checkpoints.through(layer::NAME);
             store.checkpoints.bound(Bounds {
-                after: 4,
+                after: 8,
                 most: u32::MAX,
             });
         }
@@ -2250,6 +2514,21 @@ fn losses_of_power(copier: Copier, seed: u64) -> Losses {
     let gate = Arc::new(Gate::default());
     let late = Arc::new(Gate::default());
     late.set(true);
+    let bodies = Bodies::of(&home);
+    let _told = {
+        let (late, bodies) = (Arc::clone(&late), Arc::clone(&bodies));
+        on_the_bodies(&home, move |step, path| {
+            // A pass that is late has not synced a body either.
+            let syncer = std::thread::current().name() == Some("hive-store-syncer");
+            if syncer && step == OfABody::Syncs {
+                late.pass();
+            }
+            bodies.told(step, path);
+            Ok(())
+        })
+    };
+    let done: DoneToBodies = Arc::default();
+    let mut on_bodies = Draws(seed.rotate_left(32));
     {
         let (gate, late, disk) = (Arc::clone(&gate), Arc::clone(&late), Arc::clone(&disk));
         store.syncer.seam(move || {
@@ -2325,11 +2604,40 @@ fn losses_of_power(copier: Copier, seed: u64) -> Losses {
             };
             synced |= durable == Durability::Synced;
             let answer = answer.clone();
+            // One of eight, which other jobs put as well, or one of its own.
+            let place = match on_bodies.next() % 16 {
+                shared @ 0..8 => shared,
+                _ => u64::from(n) + 8,
+            };
+            let place = usize::try_from(place).expect("a number");
+            let act = match (on_bodies.next() % 4, durable) {
+                (0, Durability::Written) => None,
+                (0 | 1, Durability::Synced) => Some(OnABodyOfTheRound::Remove),
+                _ => Some(OnABodyOfTheRound::Put),
+            };
+            let done = Arc::clone(&done);
             log.run_as(
                 durable,
                 move |store: &mut SqliteStore| {
                     let commit = store.group_commit();
                     store.append(vec![text])?;
+                    let body = body_of_the_round(place);
+                    match act {
+                        None => {}
+                        Some(OnABodyOfTheRound::Put) => {
+                            store.put(clean::passed(&body)).map_err(StoreError::new)?;
+                        }
+                        Some(OnABodyOfTheRound::Remove) => {
+                            match store.remove_body(&reference_of(&body)) {
+                                Ok(_) | Err(BlobError::Unknown) => {}
+                                Err(error) => return Err(StoreError::new(error)),
+                            }
+                        }
+                    }
+                    if let (Some(commit), Some(act)) = (commit, act) {
+                        let mut done = done.lock().unwrap_or_else(PoisonError::into_inner);
+                        done.push((commit, place, act));
+                    }
                     Ok(commit)
                 },
                 move |done| {
@@ -2369,10 +2677,12 @@ fn losses_of_power(copier: Copier, seed: u64) -> Losses {
             syncs.passed(passes + 1, WAIT);
         }
         let through = syncs.synced_through();
-        for variant in 0..4 {
+        let files = bodies.files();
+        for variant in 0..6 {
             let left = match variant {
                 0 => disk.left(None),
-                _ => disk.left(Some(&mut tearing)),
+                1..=3 => disk.left(Some(&mut tearing)),
+                _ => disk.now(),
             };
             let after = Home::new(&format!("unsynced-lost-{seed}-{group}-{variant}"))
                 .expect("a home of the kit");
@@ -2380,7 +2690,11 @@ fn losses_of_power(copier: Copier, seed: u64) -> Losses {
             if !left[1].is_empty() {
                 std::fs::write(journal_of(&after), &left[1]).expect("the journal is written");
             }
-            let opened = SqliteStore::open(
+            bodies_left(&files, &after, || match variant {
+                4 => Loss::Gone,
+                _ => Loss::ALL[usize::try_from(tearing.next() % 5).expect("a loss")],
+            });
+            let mut opened = SqliteStore::open(
                 after.folder(),
                 made(),
                 &Roots::default(),
@@ -2421,6 +2735,11 @@ fn losses_of_power(copier: Copier, seed: u64) -> Losses {
                 losses.short += 1;
             }
             drop(reader);
+            let last = ended_at.map_or(u64::MAX, |gap| gap - 1);
+            let why = format!("{copier:?} {seed}, group {group}, variant {variant}");
+            let of_a_copy =
+                bodies_of_a_copy(&after, &mut opened.store, &done, (last, through), &why);
+            losses.unknown += of_a_copy;
             opened.store.close().expect("the copy closes");
         }
         if dark {
@@ -2452,7 +2771,7 @@ fn a_loss_of_power_leaves_the_commits_up_to_some_commit_where_the_writer_copies_
     for seed in [1, 2] {
         let losses = losses_of_power(Copier::Writer, seed);
         assert!(
-            losses.restarts >= 3 && losses.short >= 1 && losses.copies == 48,
+            losses.restarts >= 3 && losses.short >= 1 && losses.copies == 72 && losses.unknown >= 1,
             "the round {seed} saw too little: {losses:?}"
         );
     }
@@ -2463,10 +2782,10 @@ fn a_loss_of_power_leaves_the_commits_up_to_some_commit_where_the_writer_copies_
 #[test]
 fn a_loss_of_power_leaves_the_commits_up_to_some_commit_where_the_checkpointer_copies_it() {
     let _one = one_at_a_time();
-    for seed in [3, 4] {
+    for seed in [5, 6] {
         let losses = losses_of_power(Copier::Checkpointer, seed);
         assert!(
-            losses.restarts >= 3 && losses.short >= 1 && losses.copies == 48,
+            losses.restarts >= 3 && losses.short >= 1 && losses.copies == 72 && losses.unknown >= 1,
             "the round {seed} saw too little: {losses:?}"
         );
     }

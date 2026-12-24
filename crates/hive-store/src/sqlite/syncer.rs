@@ -39,6 +39,16 @@
 //! commits, never one in the middle, since SQLite reads the journal up to the first frame that
 //! does not hold, and every frame holds a check of the frames before it.
 //!
+//! # The bodies of a job
+//!
+//! A put of a job that asks only that what it wrote be written owes the sync of its file
+//! ([`super::owed`]). A pass syncs what is owed as it begins, each file and then the names of the
+//! folders, and the journal after them. Each body is owed before the commit whose rows name it ends,
+//! so the store is synced through no commit whose bodies are not on the disk. A commit under `FULL`
+//! syncs what is owed before it commits. Where the sync of a body fails, no journal is synced in that
+//! pass, and it is a sync that failed (# A sync that fails). So is one of the opening, from the start.
+//! A body whose file the opening could not open is owed as well, and the syncer runs a pass for it at once.
+//!
 //! # A commit beside a sync
 //!
 //! On Windows a flush of a file holds the writes of every handle to that file for the last part of
@@ -89,6 +99,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
+
+use super::owed::Owed;
 
 /// The most groups that the writer commits without a sync before it wakes the syncer, where a
 /// stream never empties its queue.
@@ -273,7 +285,8 @@ fn run(due: Vec<Then>) {
 impl Syncs {
     /// The last commit that ended before a sync that passed began, counted from 1 after the
     /// opening: a loss of power keeps every commit up to it. 0 is what the opening wrote, which it
-    /// synced.
+    /// synced. Where the opening could not open the file of a body whose sync was owed, it is commit 1
+    /// itself, and a pass of the syncer covers it.
     pub fn synced_through(&self) -> u64 {
         self.shared.lock().through
     }
@@ -363,6 +376,8 @@ pub(super) struct Syncer {
     /// The lock of the flushes of the store's threads, which the syncer holds through its sync
     /// (`checkpoint`).
     flushes: Arc<Mutex<()>>,
+    /// The bodies whose sync is owed, which a pass syncs before the journal.
+    owed: Arc<Owed>,
     /// The thread of the syncer, once it started.
     thread: Option<JoinHandle<()>>,
     /// Whether the thread was started, or its start tried and failed.
@@ -385,7 +400,7 @@ impl Syncer {
     /// The syncer of the journal of a database file, whose thread starts at its first wake. One of
     /// a store that is not `synced`, which only a test opens, syncs nothing, and moves
     /// [`Syncs::synced_through`] all the same.
-    pub(super) fn new(file: &Path, synced: bool, flushes: Arc<Mutex<()>>) -> Self {
+    pub(super) fn new(file: &Path, synced: bool, flushes: Arc<Mutex<()>>, owed: Arc<Owed>) -> Self {
         let mut journal = file.as_os_str().to_owned();
         journal.push("-wal");
         Self {
@@ -393,6 +408,7 @@ impl Syncer {
             synced,
             shared: Arc::default(),
             flushes,
+            owed,
             thread: None,
             started: false,
             woke: 0,
@@ -435,7 +451,14 @@ impl Syncer {
         commit
     }
 
-    /// Notes a sync that failed, of a commit under `FULL` or of the syncer.
+    /// Notes an opening that left a body whose sync is owed: it counts as a commit that no sync covered, so
+    /// what waits for a sync waits for that body as well, and the syncer runs a pass at once.
+    pub(super) fn opens_behind(&mut self) {
+        self.committed(false, false);
+        self.behind(true);
+    }
+
+    /// Notes a sync that failed, of a commit under `FULL`, of the syncer or of the opening.
     pub(super) fn fail(&self, why: String) {
         let fallen = self.shared.lock().failed(why);
         self.shared.changed.notify_all();
@@ -471,17 +494,14 @@ impl Syncer {
     fn wake(&mut self) {
         if !self.started {
             self.started = true;
-            let (journal, synced, shared, flushes) = (
-                self.journal.clone(),
-                self.synced,
-                Arc::clone(&self.shared),
-                Arc::clone(&self.flushes),
-            );
+            let (journal, synced, shared) =
+                (self.journal.clone(), self.synced, Arc::clone(&self.shared));
+            let (flushes, owed) = (Arc::clone(&self.flushes), Arc::clone(&self.owed));
             self.thread = std::thread::Builder::new()
                 .name("hive-store-syncer".to_owned())
                 .spawn(move || {
                     if catch_unwind(AssertUnwindSafe(|| {
-                        work(&journal, synced, &shared, &flushes)
+                        work(&journal, synced, &shared, &flushes, &owed)
                     }))
                     .is_err()
                     {
@@ -529,7 +549,7 @@ impl Drop for Syncer {
 /// synced through the last commit, or a sync failed: a pass that ran as the close came covers only
 /// the commits that ended before it began. Its handle of the journal opens at its first sync and
 /// closes as the thread ends.
-fn work(journal: &Path, synced: bool, shared: &Shared, flushes: &Mutex<()>) {
+fn work(journal: &Path, synced: bool, shared: &Shared, flushes: &Mutex<()>, owed: &Owed) {
     let mut handle: Option<File> = None;
     loop {
         let commit = {
@@ -554,7 +574,16 @@ fn work(journal: &Path, synced: bool, shared: &Shared, flushes: &Mutex<()>) {
             state.syncing = true;
             state.committed
         };
-        let done = pass(journal, synced, shared, flushes, &mut handle);
+        let done = bodies(synced, flushes, owed)
+            .map_err(|error| error.to_string())
+            .and_then(|()| {
+                pass(journal, synced, shared, flushes, &mut handle).map_err(|error| {
+                    format!(
+                        "the sync of the journal {} failed: {error}",
+                        journal.display()
+                    )
+                })
+            });
         let mut state = shared.lock();
         state.syncing = false;
         #[cfg(test)]
@@ -563,15 +592,9 @@ fn work(journal: &Path, synced: bool, shared: &Shared, flushes: &Mutex<()>) {
         }
         let (due, fallen) = match done {
             Ok(()) => (state.synced(commit), None),
-            Err(error) => {
+            Err(why) => {
                 handle = None;
-                (
-                    Vec::new(),
-                    Some(state.failed(format!(
-                        "the sync of the journal {} failed: {error}",
-                        journal.display()
-                    ))),
-                )
+                (Vec::new(), Some(state.failed(why)))
             }
         };
         drop(state);
@@ -594,6 +617,18 @@ fn ended(shared: &Shared) {
     };
     shared.changed.notify_all();
     fallen.tell();
+}
+
+/// The syncs of the bodies that are owed as the pass begins, each under the lock of the syncs, which the
+/// sync of the database file takes as well. A store that is not `synced` owes none.
+fn bodies(synced: bool, flushes: &Mutex<()>, owed: &Owed) -> io::Result<()> {
+    if !synced {
+        return Ok(());
+    }
+    owed.sync(&|sync| {
+        let _held = flushes.lock().unwrap_or_else(PoisonError::into_inner);
+        sync()
+    })
 }
 
 /// One sync of the journal through the syncer's own handle, which it opens where it has none. A
