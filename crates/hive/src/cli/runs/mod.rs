@@ -12,17 +12,22 @@
 //! installation: a run started by hand whose sessions all ended reads `quiet since 14:02, closes
 //! 15:02`, and once it closed `closed 15:02`, and its time stands at the last end of its
 //! sessions. `--live` keeps the runs that have
-//! not ended, `--ended` those that have. `--limit` and `--next` page as the API does, and where a
+//! not ended, `--ended` those that have. An empty run, in which nothing was asked, is left out,
+//! and a line under the rows says how many were; `--empty` shows them too. `--limit` and
+//! `--next` page as the API does, and where a
 //! page follows, the last line gives its `--next`, to be added to the same words. The token
 //! stands whole on that line, since a cut token names no page: the daemon's take some 52 columns,
 //! and the API allows 128. With `--json` it prints the page of `GET /v1/runs` as the daemon gave
 //! it.
 
-use hive_api::contract::views::RunPage;
+use hive_api::contract::query::EMPTY_FROM;
+use hive_api::contract::views::SiftedRuns;
+use hive_core::cost::Count;
 use hive_tui::page::RunState;
 use hive_tui::page::zone::Zone;
 
 use super::code::Code;
+use super::look::Look;
 use super::look::cockpit::run_word;
 use super::out::Style;
 use super::out::figure;
@@ -50,6 +55,37 @@ pub const PAGE: [Word; 2] = [
     },
 ];
 
+/// The word that shows what belongs to an empty run too, which the lists of runs and of sessions
+/// leave out.
+pub const EMPTY: Word = Word {
+    name: "--empty",
+    value: Value::Flag,
+    many: false,
+    required: false,
+    about: "Shows those in which nothing was asked too.",
+};
+
+/// The parameter that leaves out what belongs to an empty run, or none where the daemon is of a
+/// revision before it, which would refuse it: a daemon that has not started again since hive was
+/// brought up to date gives the whole list.
+pub fn without_empty(look: &Look<'_>) -> Option<(&'static str, String)> {
+    (look.installation.typed.api.revision >= EMPTY_FROM).then(|| ("empty", "false".to_owned()))
+}
+
+/// What a list says of the `things` that a page left out because nothing was asked in them, and
+/// how they are seen, or nothing where it left none out.
+pub fn left_out(count: Option<Count>, thing: &str) -> Option<String> {
+    let count = count.map_or(0, Count::get);
+    let (things, are) = match count {
+        0 => return None,
+        1 => (thing.to_owned(), "is"),
+        _ => (format!("{thing}s"), "are"),
+    };
+    Some(format!(
+        "{count} {things} in which nothing was asked {are} left out: --empty shows them too."
+    ))
+}
+
 /// The command.
 pub const COMMAND: Command = Command {
     name: "runs",
@@ -72,6 +108,7 @@ pub const COMMAND: Command = Command {
             required: false,
             about: "Shows the runs that have ended.",
         },
+        EMPTY,
         PAGE[0],
         PAGE[1],
     ],
@@ -128,15 +165,22 @@ const STATE: usize = 6;
 /// The words of a page with no run.
 pub const NO_RUN: &str = "No run.";
 
+/// The words of a page with no run that left empty runs out.
+const NO_RUN_SHOWN: &str = "No run to show.";
+
 /// The text of a page of runs, within 80 columns, with the times of a state in `zone`.
-pub fn render(page: &RunPage, zone: &Zone) -> String {
+pub fn render(page: &SiftedRuns, zone: &Zone) -> String {
     render_in(page, zone, Style::PLAIN)
 }
 
 /// [`render`], with the marks coloured where `style` colours.
-pub fn render_in(page: &RunPage, zone: &Zone, style: Style) -> String {
+pub fn render_in(page: &SiftedRuns, zone: &Zone, style: Style) -> String {
+    let left_out = left_out(page.left_out, "run").map(|said| format!(" {said}\n"));
     if page.items.is_empty() {
-        return format!(" {NO_RUN}\n");
+        return left_out.map_or_else(
+            || format!(" {NO_RUN}\n"),
+            |said| format!(" {NO_RUN_SHOWN}\n{said}"),
+        );
     }
     let mut table = Table::new(&COLUMNS);
     for (at, view) in page.items.iter().enumerate() {
@@ -155,6 +199,7 @@ pub fn render_in(page: &RunPage, zone: &Zone, style: Style) -> String {
         }
     }
     let mut text = table.render_in(WIDTH, style);
+    text.push_str(&left_out.unwrap_or_default());
     if let Some(next) = &page.next {
         text.push_str(&format!(" more: --next {}\n", next.as_str()));
     }
@@ -172,13 +217,16 @@ fn run(call: &mut Call<'_, '_>) -> Code {
     if call.parsed.flag("--ended") {
         params.push(("ended", "true".to_owned()));
     }
+    if !call.parsed.flag("--empty") {
+        params.extend(without_empty(look));
+    }
     for name in ["--limit", "--next"] {
         if let Some(value) = call.parsed.one(name) {
             params.push((&name[2..], value.to_owned()));
         }
     }
     let zone = Zone::or_utc(&look.installation.typed.zone);
-    match look.get::<RunPage>("runs.list", "/v1/runs", &params) {
+    match look.get::<SiftedRuns>("runs.list", "/v1/runs", &params) {
         Ok(got) => call.show(&got.raw, |style| render_in(&got.typed, &zone, style)),
         Err(fault) => call.fault(&fault),
     }
@@ -232,6 +280,44 @@ mod tests {
              \x202  trailer-2  media/clips    13m       1  $0.00 +1 unpriced  met\n\
              \x203  teaser-1   media/clips    18m       1  $0.00              stopped\n"
         );
+        assert_eq!(daemon.asked(), ["/v1/installation", "/v1/runs?empty=false"]);
+    }
+
+    /// The empty runs are left out and counted, `--empty` asks the whole list, and a daemon of a
+    /// revision before the parameter is not asked it.
+    #[test]
+    fn runs_in_which_nothing_was_asked_are_left_out_and_counted() {
+        let mut page = fake::page(runs());
+        page["left_out"] = json!(281);
+        let daemon = Fake::new().with("/v1/runs", page.clone());
+        let (_, output, _) = ran(&daemon, &["runs"]);
+        let said = " 281 runs in which nothing was asked are left out: --empty shows them too.";
+        assert_eq!(output.lines().last(), Some(said));
+        // Beside the page after it as well.
+        let token = "p.1893484800000.019af463-8f9b-7001-8203-040506070809";
+        page["next"] = json!(token);
+        let (_, output, _) = ran(&Fake::new().with("/v1/runs", page.clone()), &["runs"]);
+        assert!(
+            output.ends_with(&format!("{said}\n more: --next {token}\n")),
+            "{output}"
+        );
+        page["next"] = json!(null);
+        page["items"] = json!([]);
+        page["left_out"] = json!(1);
+        let (_, output, _) = ran(&Fake::new().with("/v1/runs", page), &["runs"]);
+        assert_eq!(
+            output,
+            " No run to show.\n 1 run in which nothing was asked is left out: --empty shows them too.\n"
+        );
+        let daemon = Fake::new();
+        let (_, output, _) = ran(&daemon, &["runs", "--empty"]);
+        assert_eq!(output, " No run.\n");
+        assert_eq!(daemon.asked(), ["/v1/installation", "/v1/runs"]);
+        let mut older = fake::installation("UTC");
+        older["api"]["revision"] = json!(super::EMPTY_FROM - 1);
+        let daemon = Fake::new().with("/v1/installation", older);
+        let (code, ..) = ran(&daemon, &["runs"]);
+        assert_eq!(code, Code::Done);
         assert_eq!(daemon.asked(), ["/v1/installation", "/v1/runs"]);
     }
 
@@ -254,9 +340,9 @@ mod tests {
             daemon.asked(),
             [
                 "/v1/installation",
-                "/v1/runs?ended=false&limit=3",
+                "/v1/runs?ended=false&empty=false&limit=3",
                 "/v1/installation",
-                &format!("/v1/runs?ended=true&next={token}"),
+                &format!("/v1/runs?ended=true&empty=false&next={token}"),
             ]
         );
         let empty = Fake::new();

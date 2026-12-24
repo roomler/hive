@@ -21,6 +21,8 @@
 //! row ([`titles`]).
 //!
 //! `--run`, `--state` and `--needs-you` narrow as the API does, a run named by its id or its name.
+//! The sessions of an empty run, in which nothing was asked, are left out unless `--run` names a
+//! run, and a line says how many were; `--empty` shows them too.
 //! `--limit` and `--next` page as the API does, and the text says the `--next` of the page after it
 //! on its last line, the token whole, as `hive runs` keeps it. With `--json` it prints the page of `GET /v1/sessions` as the daemon gave it,
 //! and asks nothing more.
@@ -28,7 +30,7 @@
 mod titles;
 
 use hive_api::contract::views::{
-    IdleFor, NodePage, NodeView, One, RunTree, RunView, SessionPage, SessionState, SessionView,
+    IdleFor, NodePage, NodeView, One, RunTree, RunView, SessionState, SessionView, SiftedSessions,
 };
 use hive_core::id::{AgentId, NodeId, RunId};
 use hive_core::placement::PlacementFields;
@@ -39,7 +41,7 @@ use super::look::{Fault, Look, named};
 use super::out::figure;
 use super::out::text::{Align, Column, Table, WIDTH, printable};
 use super::out::{Mark, Out};
-use super::runs::PAGE;
+use super::runs::{EMPTY, PAGE, left_out, without_empty};
 use super::words::{Call, Command, Kind, Run, Value, Word};
 
 /// The states that `--state` takes, as the API names them.
@@ -82,6 +84,7 @@ pub const COMMAND: Command = Command {
             required: false,
             about: "Shows the sessions that wait for the person.",
         },
+        EMPTY,
         PAGE[0],
         PAGE[1],
     ],
@@ -258,9 +261,13 @@ const COLUMNS: &[Column] = &[
 /// The text of a page of sessions, within 80 columns, with the names of `names`. Its last line
 /// says the `--next` of the page after it, where there is one, the token whole as `hive runs`
 /// keeps it, since a cut token names no page.
-pub fn render(page: &SessionPage, names: &Names) -> String {
+pub fn render(page: &SiftedSessions, names: &Names) -> String {
+    let left_out = left_out(page.left_out, "session");
     let mut text = if page.items.is_empty() {
-        "No session.\n".to_owned()
+        match left_out {
+            Some(_) => "No session to show.\n".to_owned(),
+            None => "No session.\n".to_owned(),
+        }
     } else {
         let mut table = Table::new(COLUMNS);
         table.give_way(&[HARNESS]);
@@ -269,6 +276,9 @@ pub fn render(page: &SessionPage, names: &Names) -> String {
         }
         table.render(WIDTH)
     };
+    if let Some(said) = left_out {
+        text.push_str(&format!("{said}\n"));
+    }
     if let Some(next) = &page.next {
         text.push_str(&format!("--next {} shows the next page.\n", next.as_str()));
     }
@@ -276,7 +286,7 @@ pub fn render(page: &SessionPage, names: &Names) -> String {
 }
 
 /// The cells of the row of a session, at `at` on its page.
-fn row(at: usize, session: &SessionView, names: &Names, page: &SessionPage) -> Vec<String> {
+fn row(at: usize, session: &SessionView, names: &Names, page: &SiftedSessions) -> Vec<String> {
     let (harness, node) = match &*session.session.placement {
         PlacementFields::Chosen { harness, node, .. }
         | PlacementFields::Observed { harness, node, .. } => {
@@ -302,7 +312,7 @@ fn row(at: usize, session: &SessionView, names: &Names, page: &SessionPage) -> V
 
 /// The text of the list with the state of each session that needs the person marked, where the
 /// output colours: the state is the last cell of its row, so the mark takes the end of the line.
-pub fn marked(text: &str, page: &SessionPage, out: &Out<'_>) -> String {
+pub fn marked(text: &str, page: &SiftedSessions, out: &Out<'_>) -> String {
     if !out.style.colour || page.items.is_empty() {
         return text.to_owned();
     }
@@ -345,12 +355,16 @@ fn run(call: &mut Call<'_, '_>) -> Code {
     if parsed.flag("--needs-you") {
         params.push(("needs_you", "true".to_owned()));
     }
+    // The sessions of a run that is named are asked for.
+    if !parsed.flag("--empty") && parsed.one("--run").is_none() {
+        params.extend(without_empty(look));
+    }
     for (word, param) in [("--limit", "limit"), ("--next", "next")] {
         if let Some(value) = parsed.one(word) {
             params.push((param, value.to_owned()));
         }
     }
-    let page = match look.get::<SessionPage>("sessions.list", "/v1/sessions", &params) {
+    let page = match look.get::<SiftedSessions>("sessions.list", "/v1/sessions", &params) {
         Ok(page) => page,
         Err(fault) => return call.fault(&fault),
     };
@@ -371,7 +385,9 @@ fn run(call: &mut Call<'_, '_>) -> Code {
 mod tests {
     use std::process::ExitCode;
 
+    use hive_api::contract::query::EMPTY_FROM;
     use hive_api::contract::views::One;
+    use hive_core::cost::Count;
     use hive_testkit::runner::home::Home;
 
     use super::*;
@@ -379,6 +395,70 @@ mod tests {
     use crate::cli::events::testing::{mock, ran};
     use crate::cli::look::fake;
     use crate::cli::out::text::width_of;
+
+    /// The sessions in which nothing was asked are left out and counted, and `--empty` asks the
+    /// whole list, as `--run` does: the sessions of a run that is named are asked for.
+    #[test]
+    fn sessions_in_which_nothing_was_asked_are_left_out_and_counted() {
+        let mut page = fake::page(serde_json::json!([]));
+        page["left_out"] = serde_json::json!(281);
+        let daemon = fake::Fake::new().with("/v1/sessions", page);
+        let (code, output, errors) = fake::ran(&daemon, &["sessions"]);
+        assert_eq!((code, errors.as_str()), (Code::Done, ""));
+        assert_eq!(
+            output,
+            "No session to show.\n281 sessions in which nothing was asked are left out: --empty shows them too.\n"
+        );
+        assert!(
+            output.lines().all(|line| width_of(line) <= WIDTH),
+            "{output}"
+        );
+        let run = "01a1b016-1680-7012-8001-000000000000";
+        for (words, target) in [
+            (vec!["sessions"], "/v1/sessions?empty=false".to_owned()),
+            (vec!["sessions", "--empty"], "/v1/sessions".to_owned()),
+            (
+                vec!["sessions", "--state", "idle"],
+                "/v1/sessions?state=idle&empty=false".to_owned(),
+            ),
+            (
+                vec!["sessions", "--run", run],
+                format!("/v1/sessions?run={run}"),
+            ),
+        ] {
+            let daemon = fake::Fake::new();
+            let (code, _, errors) = fake::ran(&daemon, &words);
+            assert_eq!((code, errors.as_str()), (Code::Done, ""), "{words:?}");
+            let asked = daemon.asked();
+            assert!(asked.contains(&target), "{words:?}: {asked:?}");
+        }
+        // A daemon of a revision before the parameter is not asked with it.
+        let mut older = fake::installation("UTC");
+        older["api"]["revision"] = serde_json::json!(EMPTY_FROM - 1);
+        let daemon = fake::Fake::new().with("/v1/installation", older);
+        let (code, ..) = fake::ran(&daemon, &["sessions"]);
+        assert_eq!(code, Code::Done);
+        let asked = daemon.asked();
+        assert!(asked.contains(&"/v1/sessions".to_owned()), "{asked:?}");
+    }
+
+    /// How many were left out stands under a page of sessions as well, before the page after it.
+    #[test]
+    fn a_page_of_sessions_says_under_its_rows_how_many_were_left_out() {
+        let home = Home::new("cli").expect("a home of the test");
+        let _api = mock("export-214", home.folder());
+        let (code, all, errors) = ran(&["sessions", "--json"], home.folder());
+        assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+        let mut page: SiftedSessions = serde_json::from_str(&all).expect("a page of sessions");
+        assert!(!page.items.is_empty(), "the log holds sessions");
+        page.left_out = Some(Count::new(2).expect("a count"));
+        let text = render(&page, &Names::default());
+        let last = text.lines().last();
+        assert_eq!(
+            last,
+            Some("2 sessions in which nothing was asked are left out: --empty shows them too.")
+        );
+    }
 
     /// The name of a state in the API.
     fn named(state: SessionState) -> String {
@@ -407,7 +487,7 @@ mod tests {
         let _api = mock(log, home.folder());
         let (code, all, errors) = ran(&["sessions", "--json"], home.folder());
         assert_eq!(code, ExitCode::SUCCESS, "{errors}");
-        let all: SessionPage = serde_json::from_str(&all).expect("a page of sessions");
+        let all: SiftedSessions = serde_json::from_str(&all).expect("a page of sessions");
         let mut narrowed = false;
         for asked in ["waiting", "idle", "running", "ended", "waiting,idle"] {
             let wanted: Vec<&SessionView> = all
@@ -419,7 +499,7 @@ mod tests {
             let (code, json, errors) =
                 ran(&["sessions", "--state", asked, "--json"], home.folder());
             assert_eq!(code, ExitCode::SUCCESS, "{asked}: {errors}");
-            let page: SessionPage = serde_json::from_str(&json).expect("a page of sessions");
+            let page: SiftedSessions = serde_json::from_str(&json).expect("a page of sessions");
             assert_eq!(
                 page.items.iter().collect::<Vec<_>>(),
                 wanted,
@@ -456,7 +536,7 @@ mod tests {
         let client = Client::find(home.folder()).expect("the api.json of the mock server");
         let (code, json, errors) = ran(&["sessions", "--json"], home.folder());
         assert_eq!(code, ExitCode::SUCCESS, "{errors}");
-        let page: SessionPage = serde_json::from_str(&json).expect("a page of sessions");
+        let page: SiftedSessions = serde_json::from_str(&json).expect("a page of sessions");
         let (code, text, errors) = ran(&["sessions"], home.folder());
         assert_eq!(code, ExitCode::SUCCESS, "{errors}");
         assert!(!page.items.is_empty(), "the golden log has sessions");
@@ -499,7 +579,7 @@ mod tests {
             let run = fake::run_view(12, name, "shop", 5, (0, 0), 1, 0, None);
             let agent = fake::agent_view(701, 12, "coordinator");
             let page = fake::page(serde_json::json!([view]));
-            let page: SessionPage = serde_json::from_value(page).expect("a page of sessions");
+            let page: SiftedSessions = serde_json::from_value(page).expect("a page of sessions");
             let tree = serde_json::json!({"run": run, "agents": [agent], "sessions": [view]});
             let names = Names {
                 trees: vec![serde_json::from_value(tree).expect("a tree")],
@@ -525,7 +605,7 @@ mod tests {
     #[test]
     fn the_next_page_of_sessions_is_never_cut() {
         let token = format!("p.1893484800000.{}", "a".repeat(110));
-        let page: SessionPage = serde_json::from_value(serde_json::json!({
+        let page: SiftedSessions = serde_json::from_value(serde_json::json!({
             "cursor": "store.1",
             "at": "2030-01-01T00:00:00.000Z",
             "narrowed": null,

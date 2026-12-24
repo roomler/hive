@@ -21,8 +21,8 @@ use hive_api::contract::inbox::InboxPage;
 use hive_api::contract::live::EventPage;
 use hive_api::contract::tasks::TaskPage;
 use hive_api::contract::views::{
-    AccountPage, Installation, NodePage, One, PlacementPage, ProjectPage, RunPage, RunTree,
-    SessionPage,
+    AccountPage, Installation, NodePage, One, PlacementPage, ProjectPage, RunTree, SiftedRuns,
+    SiftedSessions,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -45,9 +45,9 @@ fn held_to(route: &str, value: &Value) -> Result<(), String> {
         "installation.get" => through::<Installation>(value),
         "nodes.list" => through::<NodePage>(value),
         "projects.list" => through::<ProjectPage>(value),
-        "runs.list" => through::<RunPage>(value),
+        "runs.list" => through::<SiftedRuns>(value),
         "runs.tree" => through::<One<RunTree>>(value),
-        "sessions.list" => through::<SessionPage>(value),
+        "sessions.list" => through::<SiftedSessions>(value),
         "placements.list" => through::<PlacementPage>(value),
         "inbox.list" => through::<InboxPage>(value),
         "accounts.list" => through::<AccountPage>(value),
