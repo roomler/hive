@@ -38,8 +38,10 @@ use hive_testkit::runner::home::Home;
 
 use super::budgets::Told;
 use super::files::Stands;
+use super::kept::{Keeper, Kept};
 use super::line::Lines;
 use super::prices::Prices;
+use super::runs::Runs;
 use super::types;
 use super::worker::{Around, Facts, NoFacts, facts};
 use crate::enforce::{Spawn, WorkerType};
@@ -90,6 +92,8 @@ pub fn model(name: &str) -> DialSetting {
 pub struct World {
     pub home: Home,
     pub launched: bool,
+    /// The project of the run of the session.
+    pub project: u8,
     /// The agent that asks.
     pub agent: Option<AgentId>,
     /// The model that answered it last.
@@ -139,6 +143,7 @@ impl World {
         let world = Self {
             home: Home::new(name).expect("a home of the test"),
             launched: true,
+            project: 2,
             agent: Some(agent_id(21)),
             answered: None,
             version: Some("2.1.354"),
@@ -327,7 +332,7 @@ impl World {
                     agent: agent_id(20),
                 }),
                 at: at(5),
-                ..fields(102, started(2, Some(11)))
+                ..fields(102, started(self.project, Some(11)))
             },
             EventFields {
                 run: Some(run_id(13)),
@@ -421,7 +426,8 @@ impl World {
         store
     }
 
-    /// The facts of a spawn of the session 31 at `at`.
+    /// The facts of a spawn of the session 31 at `at`. They are read twice, by the lines of cost and by the
+    /// sums that are kept of them, and say the same.
     pub fn facts(&self, at: Timestamp) -> Result<Facts, NoFacts> {
         let (mut tree, mut told) = (Tree::default(), Told::default());
         let store = self.log(&[&*self.folded, &*self.lost].concat());
@@ -441,7 +447,7 @@ impl World {
         trees.push(project::tree(&stands.snapshot).projects);
         let mut held = Lines::default();
         held.learn(trees.iter().map(Vec::as_slice), &stands);
-        held.learn_run(run_id(12), project_id(2), &stands);
+        held.learn_run(run_id(12), project_id(self.project), &stands);
         let harness = Declaration::new(
             "claude-code".parse().expect("a harness"),
             BTreeSet::from([AdapterLevel::Exec]),
@@ -465,32 +471,58 @@ impl World {
             };
             (!self.no_spend).then(lines).ok_or_else(problem)
         };
-        facts(
-            session_id(31),
-            at,
-            &Around {
-                launched: self.launched,
-                tree: &tree,
-                told: &told,
-                stands: &stands,
-                projects: trees.last().expect("the tree of the files"),
-                held: &held,
-                accounts: &Self::accounts(),
-                prices: Some(&self.prices()),
-                zone: &Zone::utc(),
-                harnesses: &[harness],
-                agent: self.agent,
-                answered: self.answered.clone(),
-                tested: tested.as_ref(),
-                lines: &lines,
-                types: &|| types::of(&Disk, Some(&self.place()), Some(&self.config()), &[]),
-            },
-        )
+        let runs = Runs {
+            tree: &tree,
+            told: &told,
+        };
+        let line = runs.line(run_id(12));
+        let kept = Keeper::holding(self.lines(), &line, &Zone::utc(), runs);
+        let of = |kept: Option<Kept<'_>>,
+                  lines: &dyn Fn(Option<Timestamp>) -> Result<_, Problem>| {
+            facts(
+                session_id(31),
+                at,
+                &Around {
+                    launched: self.launched,
+                    tree: &tree,
+                    told: &told,
+                    stands: &stands,
+                    projects: trees.last().expect("the tree of the files"),
+                    held: &held,
+                    accounts: &Self::accounts(),
+                    prices: Some(&self.prices()),
+                    zone: &Zone::utc(),
+                    harnesses: core::slice::from_ref(&harness),
+                    agent: self.agent,
+                    answered: self.answered.clone(),
+                    tested: tested.as_ref(),
+                    kept,
+                    lines,
+                    types: &|| types::of(&Disk, Some(&self.place()), Some(&self.config()), &[]),
+                },
+            )
+        };
+        let facts = of(None, &lines);
+        if !self.no_spend {
+            let by_the_sums = of(Some(kept.as_it_is()), &|_| {
+                panic!("the sums that are kept say it")
+            });
+            let said = |facts: &Result<Facts, NoFacts>| {
+                let facts = facts.as_ref().ok()?;
+                Some((facts.spent(), facts.unplaced().clone()))
+            };
+            assert_eq!(said(&by_the_sums), said(&facts), "both sums say the same");
+        }
+        facts
     }
 
     fn lines(&self) -> Vec<CostLine> {
         let line = |(run, last_at, micros): &(u8, Timestamp, u64)| CostLine {
-            project: project_id(if *run == 11 { 1 } else { 2 }),
+            project: project_id(match *run {
+                11 => 1,
+                12 => self.project,
+                _ => 2,
+            }),
             run: run_id(*run),
             agent: agent_id(21),
             session: session_id(31),

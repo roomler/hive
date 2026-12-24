@@ -123,6 +123,27 @@ impl Lines {
         walk(line, &self.above)
     }
 
+    /// A project and those above it, which hold the work of each of its runs.
+    pub fn over(&self, project: ProjectId) -> Vec<ProjectId> {
+        walk(vec![project], &self.above)
+    }
+
+    /// Learns these project trees and no file.
+    #[cfg(test)]
+    pub fn knows(&mut self, trees: &[Vec<Project>]) {
+        let stands = Stands {
+            snapshot: Arc::default(),
+            own: None,
+            mains: Vec::new(),
+        };
+        self.learn(trees.iter().map(Vec::as_slice), &stands);
+    }
+
+    /// The runs whose work another project holds beside the one of the run and those above it.
+    pub fn runs_beside(&self) -> impl Iterator<Item = RunId> {
+        self.beside.keys().copied()
+    }
+
     /// Of [`Self::of`], each that no file and no tree of now gives, so that the work would not be held
     /// by it after a restart of the daemon.
     pub fn left(&self, run: RunId, project: ProjectId, tree: &[Project]) -> Vec<ProjectId> {

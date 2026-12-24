@@ -95,34 +95,139 @@ impl Spends {
         }
         spends
     }
+
+    /// Adds to what `place` spent on `day`, or over its life where it is a run: `money`, in micro-dollars,
+    /// and what the lines of each model of `open` spent, which hold a request of unknown cost.
+    pub fn put(
+        &mut self,
+        (place, day): (Place, Day),
+        money: u128,
+        open: impl Iterator<Item = (Option<DialSetting>, Weight)>,
+        prices: Prices<'_>,
+    ) {
+        let whole = Sum {
+            spent: Spent {
+                money: exact(money),
+                ..Spent::NONE
+            },
+            unpriced: BTreeMap::new(),
+        };
+        let open = open.map(|(model, weight)| Sum {
+            spent: weight.spent(),
+            unpriced: unpriced(model.as_ref(), &weight.rates, prices),
+        });
+        for sum in core::iter::once(whole).chain(open) {
+            match place {
+                Place::Run(run) => add(&mut self.runs, run, &sum),
+                Place::Project(project) => add(&mut self.projects, (project, day), &sum),
+                Place::Account(account) => add(&mut self.accounts, (account, day), &sum),
+            }
+        }
+    }
 }
 
 /// What one line spent, with the estimate of its requests of unknown cost. `rates` keeps the rates of
 /// each model that a line before it named.
 fn sum_of(line: &CostLine, prices: Prices<'_>, rates: &mut BTreeMap<Option<String>, Rates>) -> Sum {
-    let amounts = &line.amounts;
-    let mut spent = Spent {
-        money: amounts.cost.money,
-        unpriced: amounts.cost.unpriced,
-        estimate: Money::ZERO,
-    };
-    if spent.is_whole() {
+    if line.amounts.cost.unpriced == Count::ZERO {
         return Sum {
-            spent,
+            spent: weighed(line, &Rates::default()),
             unpriced: BTreeMap::new(),
         };
     }
     let model = line.model.as_ref();
-    let name = model.map(|model| model.as_str().to_owned());
     let rates = rates
-        .entry(name.clone())
+        .entry(name_of(model))
         .or_insert_with(|| prices.rates(model));
-    spent.estimate = rates.estimate(&amounts.tokens, amounts.requests, &spent);
-    let mut unpriced = BTreeMap::new();
-    if !model.is_some_and(|model| prices.has(model)) {
-        unpriced.insert(name, rates.by().cloned());
+    Sum {
+        spent: weighed(line, rates),
+        unpriced: unpriced(model, rates, prices),
     }
-    Sum { spent, unpriced }
+}
+
+/// What one line spent, its requests of unknown cost at `rates`, those of its model.
+fn weighed(line: &CostLine, rates: &Rates) -> Spent {
+    let amounts = &line.amounts;
+    let known = Spent {
+        money: amounts.cost.money,
+        unpriced: amounts.cost.unpriced,
+        estimate: Money::ZERO,
+    };
+    Spent {
+        estimate: rates.estimate(&amounts.tokens, amounts.requests, &known),
+        ..known
+    }
+}
+
+/// A model with no price now, by its name, with the one by whose prices its requests are estimated.
+fn unpriced(
+    model: Option<&DialSetting>,
+    rates: &Rates,
+    prices: Prices<'_>,
+) -> BTreeMap<Option<String>, Option<DialSetting>> {
+    let is_priced = model.is_some_and(|model| prices.has(model));
+    let named = (!is_priced).then(|| (name_of(model), rates.by().cloned()));
+    named.into_iter().collect()
+}
+
+/// The name of a model.
+pub fn name_of(model: Option<&DialSetting>) -> Option<String> {
+    model.map(|model| model.as_str().to_owned())
+}
+
+/// An amount as a sum of the API holds it, where one past the largest is that one.
+fn exact(micros: u128) -> Money {
+    let micros = u64::try_from(micros).map_or(MAX_EXACT, |micros| micros.min(MAX_EXACT));
+    Money::from_micros(micros).unwrap_or(Money::ZERO)
+}
+
+/// What lines of one model with a request of unknown cost spent at the rates of that model, in amounts
+/// that are never cut, so that a line that goes takes out what it gave.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Weight {
+    /// The rates of the model.
+    pub rates: Rates,
+    money: u128,
+    unpriced: u128,
+    estimate: u128,
+}
+
+impl Weight {
+    /// What `lines` spent.
+    pub fn of<'l>(rates: Rates, lines: impl Iterator<Item = &'l CostLine>) -> Self {
+        let mut weight = Self {
+            rates,
+            ..Self::default()
+        };
+        lines.for_each(|line| weight.put(line));
+        weight
+    }
+
+    /// Adds what a line spent.
+    pub fn put(&mut self, line: &CostLine) {
+        let spent = weighed(line, &self.rates);
+        self.money += u128::from(spent.money.micros());
+        self.unpriced += u128::from(spent.unpriced.get());
+        self.estimate += u128::from(spent.estimate.micros());
+    }
+
+    /// Takes out what a line that was put in spent.
+    pub fn take_out(&mut self, line: &CostLine) {
+        let spent = weighed(line, &self.rates);
+        let less = |sum: &mut u128, one: u64| *sum = sum.saturating_sub(u128::from(one));
+        less(&mut self.money, spent.money.micros());
+        less(&mut self.unpriced, spent.unpriced.get());
+        less(&mut self.estimate, spent.estimate.micros());
+    }
+
+    fn spent(&self) -> Spent {
+        let unpriced = u64::try_from(self.unpriced).map_or(MAX_EXACT, |one| one.min(MAX_EXACT));
+        Spent {
+            money: exact(self.money),
+            unpriced: Count::new(unpriced).unwrap_or(Count::ZERO),
+            estimate: exact(self.estimate),
+        }
+    }
 }
 
 /// Adds what a line says to the sum of a place.
