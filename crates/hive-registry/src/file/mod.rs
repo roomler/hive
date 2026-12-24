@@ -152,13 +152,14 @@ impl Root {
     /// or a junction. A folder that has no canonical path, as one that is not there, is compared
     /// as it is spelt.
     pub fn is(&self, other: &Self, files: &dyn Files) -> bool {
-        let canonical = |folder: &Path| {
-            files
-                .canonical(folder)
-                .unwrap_or_else(|_| folder.to_owned())
-        };
         core::mem::discriminant(self) == core::mem::discriminant(other)
-            && (self == other || canonical(&self.named()) == canonical(&other.named()))
+            && (self == other || self.place(files) == other.place(files))
+    }
+
+    /// The folder that names the root by its canonical path, or as it is spelt where it has none.
+    pub(crate) fn place(&self, files: &dyn Files) -> PathBuf {
+        let named = self.named();
+        files.canonical(&named).unwrap_or(named)
     }
 }
 

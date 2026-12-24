@@ -4,16 +4,19 @@
 //! before with it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use hive_core::plan::DefinitionVersion;
 
 use super::load::{self, Said};
 use super::{FileChange, FileState, Origin, Snapshot};
-use crate::file::{FilePath, Files, Lies, Root};
+use crate::file::{FilePath, Files, Lies, Root, Stamp};
 use crate::kind::Kinds;
 use crate::problem::Code;
+use crate::version::digest_of;
 
 /// What a registry keeps of the files that the kinds ship, read once when it is made.
 #[derive(Debug)]
@@ -34,7 +37,8 @@ impl Shipped {
 
 /// The snapshot of the roots as they stand, made from the snapshot before it (the module doc of
 /// `crate::registry`). A file whose stamp is the one it had is taken over from the snapshot
-/// before, and shared with it, unless `every` asks for every file to be read. A file that is read
+/// before, and shared with it, unless `every` asks for every file to be read or the stamp is not
+/// believed yet (the module doc there, A file that a scan passes over). A file that is read
 /// and does not load, and loaded before, keeps the definition, the version and the places it had,
 /// with the problems of its new text. A file that the listing may have missed, since its folder
 /// could not be listed, is taken over as it was: only a listing that saw the folder says that a file
@@ -47,18 +51,23 @@ pub(super) fn refresh(
     files: &dyn Files,
     every: bool,
 ) -> Snapshot {
-    let earlier: BTreeMap<(&Origin, &FilePath), &Arc<FileState>> = before
-        .files
-        .iter()
-        .map(|file| ((&file.origin, &file.path), file))
-        .collect();
+    let mut earlier: BTreeMap<&Origin, BTreeMap<&FilePath, &Arc<FileState>>> = BTreeMap::new();
+    for file in &before.files {
+        let of_root = earlier.entry(&file.origin).or_default();
+        of_root.insert(&file.path, file);
+    }
     let (roots, mut said) = load::roots_of(kinds, roots, &before.roots, files);
     said.extend(shipped.refused.iter().cloned());
     let mut read_files = shipped.files.clone();
     for root in &roots {
         let origin = Origin::Root(root.clone());
-        let of_root = before.files.iter().filter(|file| file.origin == origin);
-        let paths: Vec<&FilePath> = of_root.map(|file| &file.path).collect();
+        let earlier = earlier.get(&origin);
+        let paths: Vec<&FilePath> = earlier
+            .into_iter()
+            .flat_map(BTreeMap::keys)
+            .copied()
+            .collect();
+        let earlier = |path: &FilePath| earlier.and_then(|of_root| of_root.get(path)).copied();
         let listing = load::list(kinds, root, &paths, files);
         // A kept project whose own folder cannot be listed stands at or below a folder that the walk
         // for the kept projects told already with the same words: one cause is told once.
@@ -73,7 +82,7 @@ pub(super) fn refresh(
             }
         }
         for path in &listing.missed {
-            let old = earlier.get(&(&origin, path)).copied();
+            let old = earlier(path);
             read_files.extend(old.filter(|old| old.loaded.is_some()).cloned());
         }
         for listed in listing.files {
@@ -81,13 +90,14 @@ pub(super) fn refresh(
                 continue;
             };
             let origin = origin.clone();
-            let old = earlier.get(&(&origin, &listed.path)).copied();
+            let old = earlier(&listed.path);
             // A read that failed is tried again at the next scan, whatever the stamp says: the
             // failure may have passed, as a file that an editor or a scanner held a moment.
             if let Some(old) = old
                 && !every
                 && listed.stamp.is_some()
                 && old.stamp == listed.stamp
+                && old.settled.load(Ordering::Relaxed)
                 && !old
                     .problems
                     .iter()
@@ -97,6 +107,12 @@ pub(super) fn refresh(
                 continue;
             }
             let bytes = load::read_listed(files, root, &listed);
+            if let Some(old) = old
+                && holds_what_it_held(old, &bytes)
+            {
+                read_files.push(restamped(old, listed.stamp));
+                continue;
+            }
             let fresh = load::read(kind.as_ref(), origin, listed.path, listed.stamp, bytes);
             read_files.push(kept(old, fresh));
         }
@@ -106,6 +122,34 @@ pub(super) fn refresh(
         .filter_map(|root| lies(root, before, files, every))
         .collect();
     load::assemble(kinds, roots, checkouts, read_files, said)
+}
+
+/// Whether a file holds the bytes that it held when it was read last.
+fn holds_what_it_held(old: &FileState, bytes: &io::Result<Vec<u8>>) -> bool {
+    let now = bytes.as_deref().ok().map(digest_of);
+    now.is_some() && now == old.bytes
+}
+
+/// A file that was read again with the bytes that it had: itself where its stamp stands, which is
+/// believed from now on, and with the new stamp otherwise.
+fn restamped(old: &Arc<FileState>, stamp: Option<Stamp>) -> Arc<FileState> {
+    if old.stamp == stamp {
+        old.settled.store(true, Ordering::Relaxed);
+        return Arc::clone(old);
+    }
+    Arc::new(FileState {
+        kind: old.kind,
+        origin: old.origin.clone(),
+        path: old.path.clone(),
+        shown: old.shown.clone(),
+        stamp,
+        settled: AtomicBool::new(false),
+        bytes: old.bytes,
+        version: old.version.clone(),
+        loaded: old.loaded.clone(),
+        places: old.places.clone(),
+        problems: old.problems.clone(),
+    })
 }
 
 /// Where a checkout lies in git. What the snapshot before knew of it stays, whatever its file `.git`
@@ -153,18 +197,14 @@ pub(super) fn with_root(kinds: &Kinds, before: &Snapshot, root: Root, alone: Alo
     load::assemble(kinds, load::in_order(roots), checkouts, read_files, said)
 }
 
-/// A file that was read again, against what the snapshot before held of it. Where it loads with
-/// the version and the stamp it had, the earlier state is shared, and where it loads with the
-/// version it had and a new stamp, the earlier definition is shared. Where it does not load and
+/// A file that was read again and holds other bytes, against what the snapshot before held of it. Where
+/// it loads with the version it had, the earlier definition is shared. Where it does not load and
 /// loaded before, it keeps the last good definition, version and places, and says its problems.
 fn kept(old: Option<&Arc<FileState>>, fresh: FileState) -> Arc<FileState> {
     let Some(old) = old else {
         return Arc::new(fresh);
     };
     match (&fresh.loaded, &old.loaded) {
-        (Some(_), Some(_)) if fresh.version == old.version && fresh.stamp == old.stamp => {
-            Arc::clone(old)
-        }
         (Some(_), Some(last)) if fresh.version == old.version => Arc::new(FileState {
             loaded: Some(Arc::clone(last)),
             ..fresh
