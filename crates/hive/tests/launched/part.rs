@@ -6331,9 +6331,9 @@ fn an_answer_to_a_session_whose_stream_is_read_no_more_is_not_sent() {
     assert_eq!(verdicts(&kit), [""; 0]);
 }
 
-/// An answer that the part's thread takes no more, since it is gone, is told as not reached.
+/// Where the thread of a session is gone, another takes its place for the next answer.
 #[test]
-fn an_answer_that_the_part_does_not_take_is_told_too() {
+fn an_answer_after_the_thread_of_its_session_ended_is_told_too() {
     let home = Home::new("launched-part-untaken").expect("a folder");
     let _ends = Ends(home.folder().to_owned());
     let kit = installed(home.folder());
@@ -6346,7 +6346,7 @@ fn an_answer_that_the_part_does_not_take_is_told_too() {
             Step::End { exit: 0 },
         ],
     );
-    // What is told of it ends the thread of the part, as a fault of the daemon would.
+    // What is told of it ends the thread of the session, as a fault of the daemon would.
     launched
         .answers()
         .answer(
@@ -6354,28 +6354,19 @@ fn an_answer_that_the_part_does_not_take_is_told_too() {
             session,
             ExternalId::from_reported("call-9").expect("an id"),
             Judged::No,
-            |_| panic!("the thread of the part ends here, as the test means it to"),
+            |_| panic!("the thread of the session ends here, as the test means it to"),
         )
         .expect("the session is held");
-    let next = || {
+    // One that was given to the thread as it ended is told as not reached, and handed again.
+    daemon.within("another thread does the next answer", || {
         became(answer(
             &daemon,
             &launched.answers(),
             session,
-            "call-9",
+            "call-1",
             PermissionVerdict::Allow,
-        ))
-    };
-    daemon.within("the thread of the part is gone", || {
-        next() == Outcome::NotReached
+        )) == Outcome::Reached
     });
-    // The first one may still have been among those that the thread left behind as it ended. This one
-    // finds nobody who takes it.
-    assert_eq!(
-        next(),
-        Outcome::NotReached,
-        "look at untaken in crates/hive/src/daemon/launched/part.rs"
-    );
 }
 
 /// An answer that no keeper took waits for what the session wrote since, before it is tried again: a
@@ -6898,4 +6889,84 @@ fn an_answer_to_a_session_that_a_stop_lets_go_is_told_as_gone() {
         "look at answer in crates/hive/src/daemon/launched/part.rs: {}",
         daemon.diagnosed()
     );
+}
+
+/// A session whose keeper takes a connection and says nothing holds up no other: while a prompt to
+/// it waits for an answer, an answer to a permission of another session, a prompt to a third and a
+/// stop of a fourth are done.
+#[test]
+fn a_session_whose_keeper_says_nothing_holds_up_no_other() {
+    let home = Home::new("launched-part-silent").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, asked, _, taken) = asking(
+        &home,
+        &kit,
+        vec![
+            asks("call-1", "Bash"),
+            Step::Await(Awaited::Answer),
+            Step::Await(Awaited::Stop),
+        ],
+    );
+    let daemon = daemon.with_kit(&kit, turns(3));
+    let more: Vec<SessionId> = ["pears", "plums", "figs"]
+        .iter()
+        .map(|fruit| {
+            let session = daemon
+                .ask(
+                    &launched,
+                    "sessions.launch",
+                    None,
+                    &launch_body(&format!("Pick the {fruit}.")),
+                )
+                .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status))
+                .expect("a launch names its session");
+            daemon.within("the session is launched", || {
+                launched.held().contains(&session) && !taken.trees(session).is_empty()
+            });
+            session
+        })
+        .collect();
+    let folders = kept_folders(home.folder());
+    let own = std::fs::read(folders[&more[0]].join(REACH)).expect("the reach");
+    // A port that takes a connection and never answers it.
+    let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+    let mut reach: serde_json::Value = serde_json::from_slice(&own).expect("the reach reads");
+    reach["port"] = serde_json::json!(silent.local_addr().expect("the port's address").port());
+    std::fs::write(folders[&more[0]].join(REACH), reach.to_string()).expect("the reach");
+    let ask = |route: &str, session: SessionId, body: serde_json::Value| {
+        daemon
+            .ask(&launched, route, Some(session), &body)
+            .unwrap_or_else(|answer| panic!("{route} is refused: {}", answer.status));
+    };
+    ask("sessions.prompt", more[0], text(COUNT));
+    let (held_up, _) = silent.accept().expect("the part asks the silent keeper");
+    let told = answer(
+        &daemon,
+        &launched.answers(),
+        asked,
+        "call-1",
+        PermissionVerdict::Allow,
+    );
+    ask("sessions.prompt", more[1], text(CARRY));
+    ask("sessions.stop", more[2], serde_json::json!({}));
+    assert_eq!(
+        became(told),
+        Outcome::Reached,
+        "look at Hands in crates/hive/src/daemon/launched/part.rs"
+    );
+    daemon.within("the prompt reaches the third session", || {
+        replayed(&folders[&more[1]], CARRY)
+    });
+    daemon.within("the fourth session is stopped", || {
+        !launched.held().contains(&more[2])
+    });
+    assert!(
+        !daemon.diagnosed().contains("; it is tried again"),
+        "the silent keeper gave an answer, so nothing was held up"
+    );
+    // The keeper's own reach, by which the end of the test ends its session.
+    std::fs::write(folders[&more[0]].join(REACH), own).expect("the reach");
+    drop(held_up);
+    drop(silent);
 }

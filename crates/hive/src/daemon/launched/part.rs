@@ -50,19 +50,18 @@
 //!
 //! The commands of the sessions ([`super::commands`]) are checked under the lock of the hub and
 //! recorded on the writer of the store. What a command asks of a session is done on a thread of
-//! the part's own, once the event that records it is kept: the thread waits for the writer to keep
+//! that session, once the event that records it is kept: the thread waits for the writer to keep
 //! what came before it, and does the act only where the log then holds that event. A command whose
 //! record the store did not keep does nothing.
 //!
 //! The commands of one session are done in the order in which they were recorded. Where the
 //! writer does not tell yet whether a record is kept, or the keeper of the session does not answer,
 //! the command is tried again after a pause that grows from [`AGAIN_FIRST`] to [`AGAIN_LONGEST`], and
-//! the later commands of that session wait, while those of the other sessions go on. A keeper that
+//! the later commands of that session wait, while those of the other sessions go on. So does the
+//! wait for a keeper that takes a connection and says nothing: it holds the thread of its own
+//! session alone. Such a thread starts with a command and ends once none is left. A keeper that
 //! does not answer is asked for [`ACT_MOST`] at the most: a prompt is then given up, and a stop is
-//! left to the next start of the part. The part has one thread for this: a keeper that takes a
-//! connection and then says nothing holds it for 20 s at each try, and one that proved itself and then
-//! gives no answer for up to a minute more, in which no command of another session is done. What a
-//! running part does not do of a command whose record is
+//! left to the next start of the part. What a running part does not do of a command whose record is
 //! kept, it says in the daemon's log, and so does a start of a prompt or a stop that an earlier
 //! daemon kept. Of an interrupt that a kill cut nothing is said, since nothing is kept of it. Two
 //! commands do not wait:
@@ -88,7 +87,7 @@
 //! An answer of the person to a permission that a session asked for comes from another part of the
 //! daemon, the inbox, through [`Answers`]. It names the event that records it, the session and the
 //! harness's id of the call that waits, and takes its turn among the commands of the session: the
-//! part's thread waits for the writer to pass the job that wrote the event, and sends nothing where
+//! session's thread waits for the writer to pass the job that wrote the event, and sends nothing where
 //! the log does not hold it. What became of the answer is told once, as [`Outcome`], whatever
 //! happens to the session or to the part. An answer that did not reach the session is also said in
 //! the daemon's log, with its call.
@@ -146,7 +145,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SendError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{JoinHandle, ThreadId};
 
@@ -453,10 +452,11 @@ pub(super) struct Running {
     /// The sessions that the part holds, by Hive's id.
     pub(super) held: BTreeMap<SessionId, Holding>,
     /// Where the commands hand what they ask of a session.
-    acts: Sender<Act>,
+    acts: Sender<Word>,
     /// Open while the part runs: the intake takes nothing once it is shut.
     open: Arc<AtomicBool>,
-    /// The thread that does what the commands ask, and what is dropped as it ends.
+    /// The thread that gives the commands to the threads of their sessions, and what is dropped as
+    /// it ends, once each of those has ended.
     worker: Option<(JoinHandle<()>, Receiver<()>)>,
     /// The grace of the stop, for which the stop waits for that thread at most.
     grace: std::time::Duration,
@@ -509,6 +509,20 @@ pub(super) enum What {
     /// No command: a launch that was recorded and did not begin, which the part records as the end
     /// of the session.
     NotBegun(SessionId),
+}
+
+impl What {
+    /// The session that it is asked of.
+    fn session(&self) -> SessionId {
+        match self {
+            Self::Launch(_, kept) => kept.session,
+            Self::Prompt(session, ..)
+            | Self::Interrupt(session)
+            | Self::Answer(session, ..)
+            | Self::NotBegun(session)
+            | Self::Stop(session) => *session,
+        }
+    }
 }
 
 /// The person's answers to the permissions that the sessions of the part ask for: a handle for
@@ -795,7 +809,7 @@ impl Launched {
             running.take()
         };
         if let Some(mut running) = running {
-            drop(running.acts);
+            let _ = running.acts.send(Word::Shut);
             if let Some((worker, ended)) = running.worker.take() {
                 if ended.recv_timeout(running.grace) == Err(RecvTimeoutError::Timeout) {
                     running.diagnostics.say(format!(
@@ -1299,30 +1313,24 @@ impl Part for Launched {
         let kept: Vec<SessionId> = held.keys().copied().collect();
         let (acts, taken) = mpsc::channel();
         // What the commands kept and the part did not do before the daemon went, done first.
-        let mut before: BTreeMap<SessionId, Queue> = held
-            .iter()
-            .map(|(session, holding)| {
-                let acts = pending_in(&holding.folder, *session, with.diagnostics);
-                (*session, Queue::of(acts))
-            })
-            .collect();
         let launching = with.home.join(LAUNCHING);
-        for (session, act) in not_begun_in(&launching, &sessions, with.diagnostics) {
-            before.entry(session).or_default().acts.push_front(act);
+        let mut before = not_begun_in(&launching, &sessions, with.diagnostics);
+        for (session, holding) in &held {
+            before.extend(pending_in(&holding.folder, *session, with.diagnostics));
         }
         let_go_with(&sessions, with.diagnostics);
-        let worker = Worker {
+        let worker = Arc::new(Worker {
             shared: Arc::clone(&self.shared),
             control: Arc::clone(&control),
             spawn,
             sessions,
             writer: Arc::clone(with.writer),
-            reader: with.log.reader()?,
+            reader: Mutex::new(with.log.reader()?),
             clock: Arc::clone(with.clock),
             diagnostics: with.diagnostics.clone(),
             open: Arc::clone(&open),
             answered: Mutex::default(),
-        };
+        });
         let (awake, pauses) = mpsc::channel();
         let attacher = Attacher {
             shared: Arc::clone(&self.shared),
@@ -1340,10 +1348,13 @@ impl Part for Launched {
         let (ends, ended) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("hive-launched".into())
-            .spawn(move || {
-                // Dropped as the thread ends, by a panic as well.
-                let _ends: Sender<()> = ends;
-                worker.run(before, &taken);
+            .spawn({
+                let words = acts.clone();
+                move || {
+                    // Dropped as the thread ends, by a panic as well.
+                    let _ends: Sender<()> = ends;
+                    Hands::new(worker, words).run(before, &taken);
+                }
             })?;
         *running = Some(Running {
             held,
@@ -1374,7 +1385,10 @@ impl Part for Launched {
 impl Running {
     /// Hands `act` to the thread of the part, and gives it back where that thread ended.
     pub(super) fn hand(&self, act: Act) -> Option<Act> {
-        self.acts.send(act).err().map(|unsent| unsent.0)
+        match self.acts.send(Word::Act(act)) {
+            Err(SendError(Word::Act(act))) => Some(act),
+            _ => None,
+        }
     }
 }
 
@@ -1421,15 +1435,11 @@ fn launching_at(path: &Path) -> Result<Launching, String> {
     serde_json::from_slice(&bytes).map_err(|error| super::unread(&error))
 }
 
-/// The launches kept in `folder` ([`LAUNCHING`]) that did not begin, each with its session and the
-/// act that says so. One whose session has a reach or a stream in its folder under `sessions` began,
-/// and is kept no longer, and so is what a daemon killed as it wrote one left. A file that does not
-/// read is said and left.
-fn not_begun_in(
-    folder: &Path,
-    sessions: &Path,
-    diagnostics: &Diagnostics,
-) -> Vec<(SessionId, Act)> {
+/// The launches kept in `folder` ([`LAUNCHING`]) that did not begin, each as the act that says so.
+/// One whose session has a reach or a stream in its folder under `sessions` began, and is kept no
+/// longer, and so is what a daemon killed as it wrote one left. A file that does not read is said
+/// and left.
+fn not_begun_in(folder: &Path, sessions: &Path, diagnostics: &Diagnostics) -> Vec<Act> {
     let mut acts = Vec::new();
     for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
         let path = entry.path();
@@ -1459,16 +1469,13 @@ fn not_begun_in(
             let _ = fs::remove_file(&path);
             continue;
         }
-        acts.push((
-            launching.session,
-            Act {
-                record: Recorded {
-                    event: launching.event,
-                },
-                what: What::NotBegun(launching.session),
-                pending: Some(path),
+        acts.push(Act {
+            record: Recorded {
+                event: launching.event,
             },
-        ));
+            what: What::NotBegun(launching.session),
+            pending: Some(path),
+        });
     }
     acts
 }
@@ -2002,7 +2009,118 @@ pub(super) mod left {
     }
 }
 
-/// The thread of the part, which does what the commands ask once their records are kept.
+/// What the thread of the part is told.
+enum Word {
+    /// A command.
+    Act(Act),
+    /// The thread of the session has done each of the commands that it was given, which were this
+    /// many.
+    Idle(SessionId, u64),
+    /// The part stops.
+    Shut,
+}
+
+/// The thread of the part, which gives the commands of each session to a thread of that session, so
+/// that one whose keeper is slow to answer holds up no other. The thread of a session starts with a
+/// command and ends once it has done all that it was given.
+struct Hands {
+    worker: Arc<Worker>,
+    /// Where the thread of a session says that it is idle.
+    words: Sender<Word>,
+    threads: BTreeMap<SessionId, Hand>,
+}
+
+/// The thread of one session.
+struct Hand {
+    acts: Sender<Act>,
+    /// How many commands it was given.
+    given: u64,
+    thread: JoinHandle<()>,
+}
+
+impl Hands {
+    fn new(worker: Arc<Worker>, words: Sender<Word>) -> Self {
+        Self {
+            worker,
+            words,
+            threads: BTreeMap::new(),
+        }
+    }
+
+    /// Gives each command of `before` and each command told to the thread of its session, until the
+    /// part shuts, and then waits for the threads, each of which ends after the ask under way.
+    fn run(mut self, before: Vec<Act>, told: &Receiver<Word>) {
+        for act in before {
+            self.give(act);
+        }
+        for word in told {
+            match word {
+                Word::Act(act) => self.give(act),
+                Word::Idle(session, done) => idle(&mut self.threads, session, done),
+                Word::Shut => break,
+            }
+        }
+        let threads: Vec<JoinHandle<()>> = std::mem::take(&mut self.threads)
+            .into_values()
+            .map(|hand| hand.thread)
+            .collect();
+        for thread in threads {
+            let _ = thread.join();
+        }
+    }
+
+    /// Gives `act` to the thread of its session, which starts where none runs.
+    fn give(&mut self, mut act: Act) {
+        let session = act.what.session();
+        if let Some(hand) = self.threads.get_mut(&session) {
+            hand.given += 1;
+            match hand.acts.send(act) {
+                Ok(()) => return,
+                // The thread ended before its time: another takes its place.
+                Err(SendError(unsent)) => act = unsent,
+            }
+            self.threads.remove(&session);
+        }
+        let (acts, taken) = mpsc::channel();
+        let _ = acts.send(act);
+        let (worker, words) = (Arc::clone(&self.worker), self.words.clone());
+        let started = std::thread::Builder::new()
+            .name("hive-launched-session".into())
+            .spawn(move || {
+                worker.run(session, &taken, &|done| {
+                    let _ = words.send(Word::Idle(session, done));
+                });
+            });
+        match started {
+            Ok(thread) => {
+                self.threads.insert(
+                    session,
+                    Hand {
+                        acts,
+                        given: 1,
+                        thread,
+                    },
+                );
+            }
+            Err(error) => self.worker.diagnostics.say(format!(
+                "launched: a command of the session {session} is not done, since no thread starts for it: {error}"
+            )),
+        }
+    }
+}
+
+/// Lets the thread of `session` go, which says that it did `done` commands and has none left, and waits
+/// for its end. Where it was given another since, it stays: that one is still to be done.
+fn idle(threads: &mut BTreeMap<SessionId, Hand>, session: SessionId, done: u64) {
+    if threads.get(&session).is_some_and(|hand| hand.given == done)
+        && let Some(hand) = threads.remove(&session)
+    {
+        drop(hand.acts);
+        let _ = hand.thread.join();
+    }
+}
+
+/// What does the commands, on the thread of each session, once their records are kept.
 struct Worker {
     shared: Arc<Shared>,
     control: Arc<ClaudeControl>,
@@ -2011,7 +2129,7 @@ struct Worker {
     /// The folder of the home that holds the sessions' own folders.
     sessions: PathBuf,
     writer: Arc<dyn Write>,
-    reader: Box<dyn hive_store::contract::Reader>,
+    reader: Mutex<Box<dyn hive_store::contract::Reader>>,
     clock: Arc<dyn Clock>,
     diagnostics: Diagnostics,
     open: Arc<AtomicBool>,
@@ -2020,7 +2138,7 @@ struct Worker {
     answered: Mutex<BTreeMap<(SessionId, String), EventId>>,
 }
 
-/// The commands of one session that the part has not done, in the order in which they were
+/// The commands of a session that its thread has not done, in the order in which they were
 /// recorded.
 #[derive(Default)]
 struct Queue {
@@ -2028,7 +2146,7 @@ struct Queue {
     /// When the first of them is tried.
     again: Again,
     /// When its keeper did not answer it for the first time, by the milliseconds that the thread of
-    /// the part counted.
+    /// the session counted.
     since: Option<u64>,
     /// What the part last said of it, which it does not say again.
     said: Option<String>,
@@ -2037,11 +2155,18 @@ struct Queue {
 }
 
 impl Queue {
-    /// The queue of these acts, tried at once.
-    fn of(acts: Vec<Act>) -> Self {
-        Self {
-            acts: acts.into(),
-            ..Self::default()
+    /// Puts `act` behind the others. A stop and an interrupt are seen to at once, whatever waits, and
+    /// so is a prompt behind a stop, which it goes ahead of.
+    fn join(&mut self, act: Act, now: u64) {
+        let stops = |act: &Act| matches!(act.what, What::Stop(_));
+        if self.acts.is_empty() || (stops(&act) && !self.acts.iter().any(stops)) {
+            self.next(now);
+        } else if matches!(act.what, What::Stop(_) | What::Interrupt(_)) && !self.ended {
+            self.again.at = now;
+        }
+        self.acts.push_back(act);
+        if self.prompted_since().is_some() {
+            self.again.at = self.again.at.min(now);
         }
     }
 
@@ -2074,7 +2199,7 @@ impl Queue {
     }
 }
 
-/// The milliseconds by which the daemon's clock moved on since the thread of the part began, so
+/// The milliseconds by which the daemon's clock moved on since the thread that counts began, so
 /// that a clock set back lengthens no pause.
 struct Counted<'a> {
     clock: &'a dyn Clock,
@@ -2114,9 +2239,12 @@ enum Tried {
 }
 
 impl Worker {
-    /// Does each act of `queues` and each act handed, until the part shuts: those of one session in
-    /// their order, each once the one before it is done or given up (the module doc).
-    fn run(&self, mut queues: BTreeMap<SessionId, Queue>, taken: &Receiver<Act>) {
+    /// Does each act of the session `session` that is handed, until the part shuts, in their order,
+    /// each once the one before it is done or given up (the module doc). `idle` is told, with how
+    /// many it was handed, each time that none is left.
+    fn run(&self, session: SessionId, taken: &Receiver<Act>, idle: &dyn Fn(u64)) {
+        let mut queue = Queue::default();
+        let mut handed = 0;
         let mut counted = Counted::new(&*self.clock);
         loop {
             let now = counted.now();
@@ -2124,7 +2252,10 @@ impl Worker {
             // prompt that it goes ahead of is sent.
             loop {
                 match taken.try_recv() {
-                    Ok(act) => join(&mut queues, act, now),
+                    Ok(act) => {
+                        handed += 1;
+                        queue.join(act, now);
+                    }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => return,
                 }
@@ -2132,29 +2263,22 @@ impl Worker {
             if !self.open.load(Ordering::SeqCst) {
                 return;
             }
-            queues.retain(|_, queue| !queue.acts.is_empty());
-            // The one that waits longest first, so that no session holds back another.
-            let next = queues
-                .iter()
-                .min_by_key(|(_, queue)| queue.again.at)
-                .map(|(session, queue)| (*session, queue.again.at));
-            match next {
-                None => {
-                    let Ok(act) = taken.recv() else { return };
-                    join(&mut queues, act, counted.now());
-                }
-                Some((session, at)) if at <= now => {
-                    if let Some(queue) = queues.get_mut(&session) {
-                        self.step(session, queue, &mut counted);
+            if queue.acts.is_empty() {
+                idle(handed);
+                let Ok(act) = taken.recv() else { return };
+                handed += 1;
+                queue.join(act, counted.now());
+            } else if queue.again.at <= now {
+                self.step(session, &mut queue, &mut counted);
+            } else {
+                let slice = std::time::Duration::from_millis(AGAIN_PACE.min(queue.again.at - now));
+                match taken.recv_timeout(slice) {
+                    Ok(act) => {
+                        handed += 1;
+                        queue.join(act, counted.now());
                     }
-                }
-                Some((_, at)) => {
-                    let slice = std::time::Duration::from_millis(AGAIN_PACE.min(at - now));
-                    match taken.recv_timeout(slice) {
-                        Ok(act) => join(&mut queues, act, counted.now()),
-                        Err(RecvTimeoutError::Timeout) => {}
-                        Err(RecvTimeoutError::Disconnected) => return,
-                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
         }
@@ -2163,7 +2287,7 @@ impl Worker {
     /// Tries what is next of the commands of the session `session`: a stop where there is one and
     /// the person did not prompt the session after it, and the first of them otherwise. What it
     /// waits for next is counted from the end of the try, however long its keeper took to answer:
-    /// else the pause would be over at once, and the commands of the other sessions would wait.
+    /// else the pause would be over at once, and a slow keeper would be asked without a rest.
     fn step(&self, session: SessionId, queue: &mut Queue, counted: &mut Counted<'_>) {
         if let Some((stop, later)) = queue.prompted_since() {
             match queue.acts.get(later).map(|act| self.kept(act.record.event)) {
@@ -2499,6 +2623,8 @@ impl Worker {
     fn kept(&self, event: EventId) -> Option<bool> {
         self.writer.write(Box::new(|_| Ok(()))).ok()?;
         self.reader
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .get(uuid::Uuid::from_bytes(*event.as_bytes()))
             .ok()
             .map(|stored| stored.is_some())
@@ -2968,30 +3094,6 @@ fn took(folder: &Path, prompt: &ExternalId) -> bool {
         .any(|line| line.contains(&*prompt) && once(&line).as_deref() == Some(&*taken))
 }
 
-/// Puts `act` behind the other commands of its session. A stop and an interrupt are seen to at once,
-/// whatever waits, and so is a prompt behind a stop, which it goes ahead of.
-fn join(queues: &mut BTreeMap<SessionId, Queue>, act: Act, now: u64) {
-    let session = match &act.what {
-        What::Launch(_, kept) => kept.session,
-        What::Prompt(session, ..)
-        | What::Interrupt(session)
-        | What::Answer(session, ..)
-        | What::NotBegun(session)
-        | What::Stop(session) => *session,
-    };
-    let queue = queues.entry(session).or_default();
-    let stops = |act: &Act| matches!(act.what, What::Stop(_));
-    if queue.acts.is_empty() || (stops(&act) && !queue.acts.iter().any(stops)) {
-        queue.next(now);
-    } else if matches!(act.what, What::Stop(_) | What::Interrupt(_)) && !queue.ended {
-        queue.again.at = now;
-    }
-    queue.acts.push_back(act);
-    if queue.prompted_since().is_some() {
-        queue.again.at = queue.again.at.min(now);
-    }
-}
-
 /// The kind of the error of the system that the control met, where it met one.
 fn kind_of(error: &ControlError) -> Option<io::ErrorKind> {
     met_by(error).map(io::Error::kind)
@@ -3270,6 +3372,35 @@ mod tests {
         let mut value: serde_json::Value = serde_json::from_str(&text).expect("JSON");
         value["more"] = serde_json::json!(1);
         assert!(serde_json::from_value::<Kept>(value).is_err());
+    }
+
+    /// The thread of a session that says that it has nothing left stays where it was given a command
+    /// since, and goes once it did that one too.
+    #[test]
+    fn a_thread_that_was_given_a_command_as_it_fell_idle_stays() {
+        let at = Timestamp::from_unix_millis(1_790_000_000_000).expect("a time");
+        let session = SessionId::new(at, [1; hive_core::id::RANDOM_BYTES]);
+        let (acts, taken) = mpsc::channel::<Act>();
+        let ended = Arc::new(AtomicBool::new(false));
+        let thread = std::thread::spawn({
+            let ended = Arc::clone(&ended);
+            move || {
+                taken.iter().for_each(drop);
+                ended.store(true, Ordering::SeqCst);
+            }
+        });
+        let hand = Hand {
+            acts,
+            given: 2,
+            thread,
+        };
+        let mut threads = BTreeMap::from([(session, hand)]);
+        idle(&mut threads, session, 1);
+        assert!(threads.contains_key(&session), "a command is left undone");
+        assert!(!ended.load(Ordering::SeqCst));
+        idle(&mut threads, session, 2);
+        assert!(threads.is_empty());
+        assert!(ended.load(Ordering::SeqCst), "its end is waited for");
     }
 
     /// A part that is given nothing.
