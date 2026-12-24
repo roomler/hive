@@ -17,7 +17,8 @@
 //!   happens twice.
 //! - A command that the server takes is answered `202` with [`Accepted`]: the event that records
 //!   it, and the cursor after which that event appears on the live stream. The command that sets a
-//!   budget says more beside it ([`crate::contract::budgets`]). A command that a check
+//!   budget says more beside it ([`crate::contract::budgets`]). The one that says that a project moved is
+//!   recorded by no event, and its answer names none ([`crate::contract::project_moves`]). A command that a check
 //!   before writing refuses, such as an answer that does not fit its question, is
 //!   `422 command_refused`, with the rule in the message.
 //! - The codes `command_conflict` and `command_refused` and the answer `202`

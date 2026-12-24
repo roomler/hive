@@ -1164,6 +1164,7 @@ pub(crate) mod tests {
                 let answer = &operation["responses"]["202"];
                 let of = match route.id {
                     "budgets.set" => "BudgetAccepted",
+                    "project-moves.confirm" => "MoveAccepted",
                     _ => "Accepted",
                 };
                 assert_eq!(

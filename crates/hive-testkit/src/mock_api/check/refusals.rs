@@ -43,6 +43,9 @@ fn fitting(route: &str) -> String {
         "inbox.answer" => r#"{"choice":0}"#,
         "inbox.defer" => r#"{"until":"2026-12-06T11:00:00.000Z"}"#,
         "inbox.rules.confirm" => OTHER_RULES,
+        "project-moves.confirm" => {
+            r#"{"project":"019af463-8f9b-7abc-8abc-0123456789ab","shown":"sha256:0000000000000000000000000000000000000000000000000000000000000000","said":"gone"}"#
+        }
         "secrets.rotated" => r#"{"guard":"guarded"}"#,
         "secrets.scope" => {
             r#"{"scope":{"projects":{"kind":"every"},"roles":{"kind":"every"},"nodes":{"kind":"every"}}}"#

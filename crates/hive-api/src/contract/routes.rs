@@ -52,6 +52,7 @@ use super::inbox::{
 };
 use super::launch::{LaunchBody, PromptBody};
 use super::live::{EventItem, EventPage, FRAMES, FrameKind};
+use super::project_moves::{ConfirmMove, MoveAccepted, MovePage};
 use super::query::{
     AgentsQuery, BadParameter, CostQuery, EventsQuery, FindingsQuery, FromPairs, InboxQuery,
     LiveQuery, MarkedQuery, NoQuery, Pairs, Param, PlacementsQuery, ProjectsQuery,
@@ -903,6 +904,32 @@ pub const ROUTES: &[Route] = &[
         summary: "The titles of sessions of this node, each read from the end of the harness's own transcript. A session without one has no entry, and one that the server does not know is no error. A request of which the server can tell that a process of a session sent it is refused 403 origin_refused.",
     },
     Route {
+        id: "project-moves.list",
+        method: Method::Get,
+        path: "/v1/project-moves",
+        resource: Resource::ProjectMoves,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<NoQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<MovePage>),
+        errors: LIST,
+        summary: "The projects that have not the place that they had by the project files, or that no file declares any more, so that no work of theirs is launched by the router's rules: each with the place that it had, what the files say now, the pins that hold in each place, and the hash that project-moves.confirm takes.",
+    },
+    Route {
+        id: "project-moves.confirm",
+        method: Method::Post,
+        path: "/v1/project-moves",
+        resource: Resource::ProjectMoves,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<NoQuery>(),
+        request: Some(schema::<ConfirmMove>),
+        answer: Answer::AcceptedWith(schema::<MoveAccepted>),
+        errors: COMMAND,
+        summary: "Says of one project that it moved, so that its new place is the one that is kept, or that it is gone, by the hash of what the person was shown. Where the files say something else by now, or the project waits no more, it is 409 command_conflict. No event records it, so the answer names none. It is the person's alone, as an answer is: a command that a process of a session sends is refused, 422 command_refused.",
+    },
+    Route {
         id: "codes.make",
         method: Method::Post,
         path: "/v1/codes",
@@ -1120,6 +1147,8 @@ mod tests {
         ("transcripts.live", "GET", "/v1/transcripts/{session}/live"),
         ("budgets.set", "POST", "/v1/budgets"),
         ("titles.list", "GET", "/v1/titles"),
+        ("project-moves.list", "GET", "/v1/project-moves"),
+        ("project-moves.confirm", "POST", "/v1/project-moves"),
         ("codes.make", "POST", "/v1/codes"),
         ("open.redeem", "POST", "/v1/open"),
     ];
@@ -1141,6 +1170,7 @@ mod tests {
         "inbox.answer",
         "inbox.defer",
         "budgets.set",
+        "project-moves.confirm",
         "codes.make",
         "open.redeem",
     ];
