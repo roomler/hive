@@ -46,6 +46,7 @@ flowchart TB
 | Document | What it holds |
 |---|---|
 | [Install](docs/install.md) | download, check, install, the first look, an upgrade and the way out, on each system |
+| [Switching the old tools off](docs/switching-off.md) | the tools that Hive replaces: what to see first, how each is switched off, and the way back |
 | [Glossary](GLOSSARY.md) | every term, with one meaning each |
 | [Concepts](docs/concepts/README.md) | the map, and one short page per concept |
 | [Architecture](docs/architecture.md) | principles, the system, how a session reaches Hive, code layout, phases, decisions |

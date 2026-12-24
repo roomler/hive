@@ -1060,6 +1060,7 @@ dependencies = [
  "sha2 0.11.3",
  "socket2",
  "tokio",
+ "toml 1.2.3+spec-1.1.0",
  "uuid",
  "windows-sys",
  "zeroize",
