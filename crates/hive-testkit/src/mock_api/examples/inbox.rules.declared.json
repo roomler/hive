@@ -14,6 +14,7 @@
       "item": {
         "confirmed": null,
         "declared": "sha256:9c2e65ef79cb86cb63ec4983cd088a91c6a072d8b5f8ab8b32b3612aa9b20812",
+        "falls": [],
         "gone": [],
         "gone_projects": [],
         "projects": [

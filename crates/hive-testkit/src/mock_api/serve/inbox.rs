@@ -34,9 +34,9 @@ use std::fmt::Write as _;
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::inbox::{
     AnswerInForce, AnswerRequest, ConfirmRulesRequest, DeclaredProject, DeclaredRule,
-    DeclaredRules, DeferRequest, InboxItemView, ItemState, ItemWords, OptionSaid, RuleDoes,
-    RuleFolder, RuleOther, RuleProject, RuleReach, RuleRepository, Said, SpelledRule, SpelledRules,
-    WayView, Words,
+    DeclaredRules, DeferRequest, FallingFolder, InboxItemView, ItemState, ItemWords, OptionSaid,
+    RuleDoes, RuleFolder, RuleOther, RuleProject, RuleReach, RuleRepository, Said, SpelledRule,
+    SpelledRules, WayView, Words,
 };
 use hive_api::contract::views::ProjectView;
 use hive_core::actor::Actor;
@@ -342,6 +342,7 @@ pub(in crate::mock_api) fn declared(projects: &[ProjectView]) -> DeclaredRules {
             .collect(),
         gone_projects: Vec::new(),
         gone: Vec::new(),
+        falls: Vec::new(),
     }
 }
 
@@ -370,10 +371,16 @@ pub(super) fn not_confirmed(
             "The standing rules were confirmed since the client read them: read them again.",
         ));
     }
-    (Some(&request.rules) != declared.declared.as_ref()).then(|| {
-        Problem::new(
+    if Some(&request.rules) != declared.declared.as_ref() {
+        return Some(Problem::new(
             ErrorCode::CommandConflict,
             "The files declare other rules than those that this confirmation names: read them again.",
+        ));
+    }
+    (request.falls != FallingFolder::reference(&declared.falls)).then(|| {
+        Problem::new(
+            ErrorCode::CommandConflict,
+            "This confirmation names other folders than those that it takes from a project now, or another project for one of them: read the rules again.",
         )
     })
 }
@@ -432,8 +439,8 @@ pub(super) fn refused(
 mod tests {
     use hive_api::contract::error::ErrorCode;
     use hive_api::contract::inbox::{
-        AnswerRequest, ConfirmRulesRequest, DeclaredRule, DeclaredRules, RuleReach, RulesRefused,
-        WORDS_MOST, Words,
+        AnswerRequest, ConfirmRulesRequest, DeclaredRule, DeclaredRules, FallingFolder,
+        PlacedProject, RuleReach, RulesRefused, WORDS_MOST, Words,
     };
     use hive_core::actor::Actor;
     use hive_core::event::EventId;
@@ -582,7 +589,7 @@ mod tests {
         other.rules.reverse();
         let other = ConfirmRulesRequest {
             rules: other.reference(),
-            seen: None,
+            ..made.clone()
         };
         let conflict = Some(ErrorCode::CommandConflict);
         assert_eq!(asked(&other, &declared, Some(&person)), conflict);
@@ -591,6 +598,24 @@ mod tests {
             ..made.clone()
         };
         assert_eq!(asked(&since, &declared, Some(&person)), conflict);
+        // A folder falls that the person was not shown, and then to another project than they were shown.
+        let project = &declared.projects[0].says;
+        let placed = PlacedProject {
+            project: project.project,
+            path: project.path.clone(),
+        };
+        let mut falling = declared.clone();
+        falling.falls = vec![FallingFolder {
+            folder: "/srv/work/shop".to_owned(),
+            from: placed.clone(),
+            to: None,
+        }];
+        assert_eq!(asked(&made, &falling, Some(&person)), conflict);
+        let shown = falling.confirmation().expect("what was shown is confirmed");
+        assert_eq!(asked(&shown, &falling, Some(&person)), None);
+        assert_eq!(asked(&shown, &declared, Some(&person)), conflict);
+        falling.falls[0].to = Some(placed);
+        assert_eq!(asked(&shown, &falling, Some(&person)), conflict);
         let mut unread = declared.clone();
         unread.refused = Some(RulesRefused::NotPassed {});
         let refused = Some(ErrorCode::CommandRefused);

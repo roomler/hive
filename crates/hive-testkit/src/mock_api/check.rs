@@ -2767,7 +2767,7 @@ fn serving(example: &Value, got: &Value) -> Value {
 /// confirm what they were not shown. Where the rules are too long, or the sanitizer does not pass them,
 /// it gives neither them nor the projects. A rule and a project that hold a sign which a screen does not
 /// show say so. Where nobody confirmed any, each rule and each project is new, a rule that answers is
-/// not in force, and no folder is missed.
+/// not in force, and no folder is missed or falls to another project.
 ///
 /// The answer does not show whether the server leaves out a project with a folder in or below a folder
 /// of one that it gives, so the check cannot hold it to that ([`SpelledRules::projects`]).
@@ -2798,6 +2798,7 @@ fn hashed(example: &Value, got: &Value) -> Value {
         if let Some(RulesRefused::TooLong { .. } | RulesRefused::NotPassed {}) = read.refused {
             want["item"]["projects"] = serde_json::json!([]);
             want["item"]["rules"] = serde_json::json!([]);
+            want["item"]["falls"] = serde_json::json!([]);
         }
     }
     want
@@ -2827,6 +2828,7 @@ fn hides(value: &Value) -> bool {
 fn unconfirmed(want: &mut Value, read: &DeclaredRules) {
     want["gone"] = serde_json::json!([]);
     want["gone_projects"] = serde_json::json!([]);
+    want["falls"] = serde_json::json!([]);
     for at in 0..read.projects.len() {
         want["projects"][at]["was"] = Value::Null;
         want["projects"][at]["new"] = serde_json::json!(true);
@@ -4058,7 +4060,12 @@ mod tests {
                 "{member} with a sign of the server's"
             );
         }
+        let books = &example["item"]["projects"][0]["says"];
+        let from = serde_json::json!({ "project": books["project"], "path": books["path"] });
+        let falls = serde_json::json!({ "folder": "/srv/work/old", "from": from, "to": null });
+        let falling = serde_json::json!([falls]);
         for (list, was) in [
+            ("falls", falls),
             ("gone", example["item"]["rules"][0]["says"].clone()),
             (
                 "gone_projects",
@@ -4112,6 +4119,23 @@ mod tests {
                     given,
                     "{refused}, no {list}"
                 );
+            }
+            // Rules that were confirmed before stay so, and no folder falls by rules that are not given.
+            for (falls, holds) in [(serde_json::json!([]), true), (falling.clone(), given)] {
+                let mut says = example.clone();
+                says["item"]["refused"] = refused.clone();
+                says["item"]["declared"] = Value::Null;
+                says["item"]["confirmed"] = serde_json::json!({
+                    "event": "019af463-8f9b-7abc-8203-040506070809",
+                    "at": "2026-03-01T10:00:00.000Z",
+                    "rules": example["item"]["declared"],
+                });
+                if !given {
+                    says["item"]["rules"] = serde_json::json!([]);
+                    says["item"]["projects"] = serde_json::json!([]);
+                }
+                says["item"]["falls"] = falls;
+                assert_eq!(hashed(example, &says) == says, holds, "{refused}, falls");
             }
         }
         let mut none = example.clone();

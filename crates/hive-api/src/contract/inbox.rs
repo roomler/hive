@@ -56,12 +56,14 @@
 //!   nothing. A server compares what the form says and not the hashes alone, so an update of Hive
 //!   that writes a later version of the form asks for nothing either.
 //! - The same rules can be confirmed again, as after one of them lapsed ([`DeclaredRule::lapsed`]).
-//! - The command names the hash that the client read, and the confirmation against which it was shown
-//!   the differences. Where the files say something else by then, or the person confirmed since, it is
-//!   `409 command_conflict` and nothing is confirmed. It is `422 command_refused` where the answer
-//!   says that the rules cannot be confirmed ([`DeclaredRules::refused`]), and to every sender but the
-//!   person: the processes of a session confirm nothing, and nothing is confirmed while a process that
-//!   could have sent it is not known, as with an answer.
+//! - The command names the hash that the client read, the confirmation against which it was shown the
+//!   differences, and the folders that fall to another project with it, by a hash of their own
+//!   ([`ConfirmRulesRequest::falls`]). Where the files say something else by then, where the person confirmed
+//!   since, or where other folders fall or one of them elsewhere, it is `409 command_conflict` and nothing
+//!   is confirmed. It is `422 command_refused` where the answer says that the rules cannot be confirmed
+//!   ([`DeclaredRules::refused`]), and to every sender but the person: the processes of a session confirm
+//!   nothing, and nothing is confirmed while a process that could have sent it is not known, as with an
+//!   answer.
 //! - A client sends it only once the person was shown every project, every rule and every difference
 //!   to its end, as with an answer. It makes the canonical form of what it showed, in the version that
 //!   it knows itself, and sends nothing where [`DeclaredRules::version`] is another one or the hash of
@@ -415,6 +417,12 @@ pub enum RulesMark {
     StandingRules,
 }
 
+/// The reference to `text`: `sha256:` and its hash.
+fn reference_to(text: &str) -> BodyRef {
+    let text = format!("sha256:{}", digits(&Sha256::digest(text)));
+    BodyRef::try_from(text).unwrap_or_else(|_| unreachable!("a hash is a reference"))
+}
+
 impl SpelledRules {
     /// The version of the canonical form that this build makes. The first had no
     /// [`RuleProject::others`].
@@ -438,8 +446,7 @@ impl SpelledRules {
 
     /// The reference to the canonical form: `sha256:` and its hash, by which it is confirmed.
     pub fn reference(&self) -> BodyRef {
-        let text = format!("sha256:{}", digits(&Sha256::digest(self.text())));
-        BodyRef::try_from(text).unwrap_or_else(|_| unreachable!("a hash is a reference"))
+        reference_to(&self.text())
     }
 
     /// The rules that `text` spells, or `None` where it is no canonical form that this build knows
@@ -745,6 +752,57 @@ pub struct DeclaredRules {
     /// the order in which it was confirmed. One that answered is out of force already, and one that
     /// asks stays in force until the next confirmation.
     pub gone: Vec<SpelledRule>,
+    /// Each folder of the node of the server that the confirmation in force gives a project and that the
+    /// declared rules no longer give it, in the order of the form of that confirmation: the next one takes
+    /// the folder from the project, and the rules of another one may answer there from then on. An agent can
+    /// delete a project file, so a client shows each before it asks the person.
+    ///
+    /// None where no folder falls, where nobody confirmed any rules, and where `refused` says that the
+    /// server does not give the rules. It is no part of the canonical form, so the confirmation names it by
+    /// a hash of its own ([`ConfirmRulesRequest::falls`]). A server of an earlier revision leaves the member
+    /// out, so a client that finds such a folder by `was` and by `gone_projects`, and not here, says that it
+    /// does not know to whom the folder falls.
+    #[serde(default)]
+    pub falls: Vec<FallingFolder>,
+}
+
+/// A folder that the next confirmation of the standing rules takes from the project for which it was
+/// confirmed: each entry of [`DeclaredRules::falls`]. Its texts may hold signs that a screen does not show,
+/// as [`DeclaredRule::hidden_signs`] says of a rule, and a client looks through them itself.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct FallingFolder {
+    /// Its path, as the confirmation in force names it.
+    pub folder: String,
+    /// The project for which it was confirmed, as the confirmation in force holds it.
+    pub from: PlacedProject,
+    /// The project whose rules answer in the folder once the declared rules are confirmed: the one around
+    /// it, or the one at its place in another checkout of its repository. It may be the project of `from`
+    /// itself: the declared rules name the folder no more, and those of that project answer there by the folder of
+    /// it around this one, or by another checkout. `null` where no rule answers there then. For a folder that is
+    /// gone it is the one whose rules would answer if somebody made it again, since an agent can do so after the
+    /// person confirmed.
+    pub to: Option<PlacedProject>,
+}
+
+impl FallingFolder {
+    /// The reference to `falls` by which a confirmation names them, or `None` where no folder falls
+    /// ([`ConfirmRulesRequest::falls`]).
+    pub fn reference(falls: &[Self]) -> Option<BodyRef> {
+        let text = || {
+            serde_json::to_string(falls)
+                .unwrap_or_else(|_| unreachable!("the folders are written as JSON"))
+        };
+        (!falls.is_empty()).then(|| reference_to(&text()))
+    }
+}
+
+/// A project with its place among the others.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PlacedProject {
+    /// The project.
+    pub project: ProjectId,
+    /// Its names from the root down, joined by `/`. The last is its own.
+    pub path: String,
 }
 
 impl DeclaredRules {
@@ -768,6 +826,7 @@ impl DeclaredRules {
         shown.then(|| ConfirmRulesRequest {
             rules,
             seen: self.confirmed.as_ref().map(|given| given.event),
+            falls: FallingFolder::reference(&self.falls),
         })
     }
 }
@@ -926,6 +985,23 @@ pub struct ConfirmRulesRequest {
     /// given since is `409 command_conflict`.
     #[serde(default)]
     pub seen: Option<EventId>,
+    /// The folders that fall with this confirmation, as the person was shown them: `sha256:` and the hash of
+    /// [`DeclaredRules::falls`], or left out where none falls, so that a server of an earlier revision takes the
+    /// command.
+    ///
+    /// What is hashed is the list as one line of JSON, written as the canonical form of the rules is: each entry
+    /// with `folder`, `from` and `to`, in this order, and each project with `project` and then `path`. A
+    /// client makes it of what it showed. The hash of this list is
+    /// `sha256:508383c6e7033ddfc4a221868d4df6628fb652586157dc522e67c6983ef629e4`:
+    ///
+    /// `[{"folder":"/srv/work/the \"old\" café","from":{"project":"019af463-8f9b-7002-8203-040506070809","path":"clients/acme/café"},"to":{"project":"019af463-8f9b-7001-8203-040506070809","path":"clients/acme"}},{"folder":"C:\\work\\till","from":{"project":"019af463-8f9b-7004-8203-040506070809","path":"clients/acme/till"},"to":null}]`
+    ///
+    /// The disk says to which project a folder falls, and the hash of the rules does not hold it. So the server
+    /// asks the disk again as it confirms. Where other folders fall by then, or one of them to another project,
+    /// it is `409 command_conflict`. So it is where a folder falls and none is named here, as by a client that
+    /// does not know this member and showed none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub falls: Option<BodyRef>,
 }
 
 #[cfg(test)]
@@ -973,6 +1049,43 @@ mod tests {
 
     /// A list that a person can confirm holds as many projects as a person has: a hundred, each with
     /// two folders, under a dozen rules that each name ten of them.
+    /// The golden example of the folders that fall, one to another project and one to none.
+    const FALLS: &str = r#"[{"folder":"/srv/work/the \"old\" café","from":{"project":"019af463-8f9b-7002-8203-040506070809","path":"clients/acme/café"},"to":{"project":"019af463-8f9b-7001-8203-040506070809","path":"clients/acme"}},{"folder":"C:\\work\\till","from":{"project":"019af463-8f9b-7004-8203-040506070809","path":"clients/acme/till"},"to":null}]"#;
+    /// Its hash, computed apart from this crate.
+    const FALLS_HASH: &str =
+        "sha256:508383c6e7033ddfc4a221868d4df6628fb652586157dc522e67c6983ef629e4";
+
+    /// The words of the member hold the same example, so whoever writes it anew can hold itself against it.
+    #[test]
+    fn the_folders_that_fall_are_named_by_the_hash_of_the_golden_example() {
+        let falls: Vec<FallingFolder> = serde_json::from_str(FALLS).expect("the golden example");
+        let hash = FallingFolder::reference(&falls).expect("two folders");
+        assert_eq!(hash.as_str(), FALLS_HASH);
+        assert_eq!(FallingFolder::reference(&[]), None);
+        let schema = schemars::schema_for!(ConfirmRulesRequest).to_value();
+        let words = schema["properties"]["falls"]["description"].as_str();
+        let words = words.expect("the member is described");
+        assert!(
+            words.contains(FALLS) && words.contains(FALLS_HASH),
+            "{words}"
+        );
+        // Each part counts, and so do the order and their number.
+        let changed: [fn(&mut Vec<FallingFolder>); 7] = [
+            |falls| falls[0].folder.push('2'),
+            |falls| falls[0].from.path.push('2'),
+            |falls| falls[0].from.project = falls[1].from.project,
+            |falls| falls[0].to = None,
+            |falls| falls[1].to = Some(falls[0].from.clone()),
+            |falls| falls.reverse(),
+            |falls| falls.truncate(1),
+        ];
+        for (at, change) in changed.iter().enumerate() {
+            let mut other = falls.clone();
+            change(&mut other);
+            assert_ne!(FallingFolder::reference(&other), Some(hash.clone()), "{at}");
+        }
+    }
+
     #[test]
     fn a_hundred_projects_under_a_dozen_rules_fit_into_what_a_person_can_confirm() {
         let whole = SpelledRules::read(SPELLED).expect("the golden example");
@@ -1275,6 +1388,7 @@ mod tests {
                 .collect(),
             gone_projects: Vec::new(),
             gone: Vec::new(),
+            falls: Vec::new(),
         }
     }
 
@@ -1293,7 +1407,25 @@ mod tests {
         let mut stopped = declared();
         stopped.projects[1].claimed_by = Some("/srv/work/other/.hive/project.toml".to_owned());
         stopped.projects[2].not_loaded = Some("/srv/work/shop".to_owned());
-        assert_eq!(stopped.confirmation(), Some(made));
+        assert_eq!(stopped.confirmation().as_ref(), Some(&made));
+        // The folders that fall are named beside it, and an answer of an earlier revision says none.
+        assert_eq!(made.falls, None);
+        let mut falls = declared();
+        falls.falls = serde_json::from_str(FALLS).expect("the golden example");
+        let named = falls.confirmation().expect("what was shown is confirmed");
+        assert_eq!(named.falls.as_ref().map(BodyRef::as_str), Some(FALLS_HASH));
+        let but_for_them = ConfirmRulesRequest {
+            falls: None,
+            ..named
+        };
+        assert_eq!(but_for_them, made);
+        let mut says = serde_json::to_value(&falls).expect("the answer is written");
+        assert_eq!(says["falls"][1]["to"], serde_json::Value::Null);
+        let read: DeclaredRules = serde_json::from_value(says.clone()).expect("the answer reads");
+        assert_eq!(read, falls);
+        says.as_object_mut().expect("an object").remove("falls");
+        let earlier: DeclaredRules = serde_json::from_value(says).expect("an earlier answer reads");
+        assert_eq!(earlier, whole);
 
         let named = |rules: &mut DeclaredRules| {
             rules.declared = Some(rules.spelled().reference());
@@ -1401,20 +1533,29 @@ mod tests {
     }
 
     #[test]
-    fn a_confirmation_names_the_hash_and_the_confirmation_before_it_and_nothing_else() {
+    fn a_confirmation_names_the_hash_the_confirmation_before_it_and_what_falls_and_nothing_else() {
         for seen in [None, Some(EVENT)] {
             let body = json!({ "rules": SPELLED_HASH, "seen": seen });
             let read: ConfirmRulesRequest =
                 serde_json::from_value(body).expect("the JSON of the test reads as its type");
             assert_eq!(read.rules.as_str(), SPELLED_HASH);
             assert_eq!(read.seen.map(|event| event.to_string()).as_deref(), seen);
+            assert_eq!(read.falls, None);
+            // A server of an earlier revision refuses a member that it does not know.
+            let sent = serde_json::to_value(&read).expect("the command is written");
+            assert_eq!(sent, json!({ "rules": SPELLED_HASH, "seen": seen }));
         }
+        let falls = json!({ "rules": SPELLED_HASH, "seen": EVENT, "falls": FALLS_HASH });
+        let read: ConfirmRulesRequest =
+            serde_json::from_value(falls.clone()).expect("the JSON of the test reads as its type");
+        assert_eq!(serde_json::to_value(&read).expect("it is written"), falls);
         for wrong in [
             json!({}),
             json!({ "rules": null }),
             json!({ "rules": "take-recommendation" }),
             json!({ "rules": SPELLED_HASH, "seen": "x" }),
             json!({ "rules": SPELLED_HASH, "actor": "x" }),
+            json!({ "rules": SPELLED_HASH, "falls": [] }),
         ] {
             assert!(
                 serde_json::from_value::<ConfirmRulesRequest>(wrong.clone()).is_err(),
