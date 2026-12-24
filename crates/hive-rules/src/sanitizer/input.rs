@@ -670,6 +670,13 @@ mod tests {
                 assert_eq!((now.searched(), stands), (searched, !searched), "{came}");
             }
         }
+        // Where such a value stands there without an escape, the line is not passed on.
+        let one = format!("\\{}", "x5c".repeat(12));
+        let other = format!("%{}", "25".repeat(12));
+        let beside = json!([one, other]);
+        let came = format!("{{\"beside\":{beside},\"a\":\"planted\",\"b\":\"value\"}}");
+        let named = DEEP.replace(']', &format!(", and it holds {HANDLE}]"));
+        assert_eq!(passed(&came, &finder), format!("\"{named}\""));
         // A string that is held gives way to words, and what comes out is searched with them.
         let finder = Planted::one(VALUE);
         for came in [
