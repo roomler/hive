@@ -21,6 +21,8 @@ const MADE: &[&str] = &[
     "hook-key.json.new",
     "watch.json",
     "watch.json.new",
+    "checkouts.json",
+    "checkouts.json.new",
     "daemon.lock",
     "hive-daemon-0badcafe.task.xml",
     "logs/daemon.log",
@@ -158,6 +160,9 @@ fn real(path: &str) -> Option<Vec<u8>> {
         r#"{"key":null,"port":4242}"#.to_owned()
     } else if is("watch.json") {
         r#"{"version":1,"boot":null,"held":[]}"#.to_owned()
+    } else if is("checkouts.json") {
+        r#"{"version":1,"checkouts":[{"folder":"/work/shop","since":"2030-01-01T00:00:00.000Z"}]}"#
+            .to_owned()
     } else if path.starts_with("logs/") {
         "2030-01-01T00:00:00.000Z hive daemon: it serves\n2030".to_owned()
     } else if path.contains(".dropped") || path.contains(".count") {
@@ -824,6 +829,7 @@ fn a_folder_that_is_no_home_and_holds_names_of_hives_is_told() {
     };
     let theirs = [
         "api.json",
+        "checkouts.json",
         "export/state.json",
         "import/claude-code",
         "logs/daemon.log",

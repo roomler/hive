@@ -195,6 +195,10 @@ static HOME: &[Made] = &[
     is_told(watch::WATCH_FILE, |_, bytes| {
         told::object(bytes, &["boot", "held", "version"])
     }),
+    // The checkouts whose files the daemon reads, over a restart.
+    is_told("checkouts.json", |_, bytes| {
+        told::object(bytes, &["checkouts", "version"])
+    }),
     files(counts),
     // `<name of the task>.<part>.xml`, for as long as Windows registers the start at logon.
     files(|name| name.starts_with(install::NAME) && name.ends_with(".xml")),
