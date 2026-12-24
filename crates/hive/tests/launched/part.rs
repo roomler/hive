@@ -20,6 +20,7 @@ use hive::daemon::diagnostics::Diagnostics;
 use hive::daemon::hub::NotWritten;
 use hive::daemon::launched::commands::{
     Asked, Bodies, Commands, LaunchSeams, Placed, Placing, Profiles, Recording, Runs, Workspaces,
+    sessions_in,
 };
 use hive::daemon::launched::keeper::{
     ARRIVED, Ask, REACH, Reach, Record, STREAM, TREE, Tell, start_of,
@@ -40,7 +41,7 @@ use hive_adapter::{
 use hive_api::contract::launch::LaunchBody;
 use hive_api::contract::proof::ProofKey;
 use hive_api::server::Answer;
-use hive_api::server::read::World;
+use hive_api::server::read::{Projected, Unmade, World};
 use hive_claude::adapter::{ClaudeCode, declaration, harness};
 use hive_claude::launch::args::Definition;
 use hive_claude::launch::control::{Definitions, Judged, Logins, Observing};
@@ -2279,6 +2280,43 @@ fn a_launch_joins_a_run_that_goes_on_in_a_run_absorbed_into_it() {
     }
 }
 
+/// The sessions of `run` that the daemon tells a launch into it, over the views of what the log holds.
+fn sessions_shown(daemon: &Daemon, run: RunId) -> BTreeSet<SessionId> {
+    use hive_store::contract::Projection;
+    fn rebuilt<P: Projection>(mut projection: P, reader: &dyn Reader) -> P {
+        hive_store::contract::rebuild(&mut projection, reader).expect("the store in memory reads");
+        projection
+    }
+    let world = World::default();
+    let mut shown = None;
+    daemon.memory.run(|writing| {
+        writing.view(&mut |reader| {
+            let prices = hive_testkit::runner::bench::prices(Timestamp::MIN);
+            let zone = hive_store::projections::cost::day::Zone::named("UTC").expect("a zone");
+            let views = Projected {
+                tree: &rebuilt(Default::default(), reader),
+                activity: &rebuilt(Default::default(), reader),
+                decisions: &rebuilt(Default::default(), reader),
+                cost: &rebuilt(
+                    hive_store::projections::cost::Cost::new(prices, zone),
+                    reader,
+                ),
+                time: &rebuilt(Default::default(), reader),
+                limits: &rebuilt(Default::default(), reader),
+                tasks: &rebuilt(Default::default(), reader),
+                projects: &[],
+                world: &world,
+                made: &Unmade,
+                here: None,
+                at: at(),
+                rows: None,
+            };
+            shown = Some(sessions_in(&views, run).expect("the views read"));
+        });
+    });
+    BTreeSet::from_iter(shown.expect("the store is viewed"))
+}
+
 fn joins_through_an_absorbed_run(ended_before: bool) {
     let home = Home::new("launched-part-absorbed").expect("a folder");
     let daemon = Daemon::new(home.folder());
@@ -2288,8 +2326,8 @@ fn joins_through_an_absorbed_run(ended_before: bool) {
     let mut launched = part(seams, home.folder(), &Arc::new(Taken::default()));
     daemon.start(&mut launched);
     let id = |text: &str| ExternalId::from_reported(text).expect("an id");
-    let sessions =
-        ["by-hand", "went-on"].map(|text| SessionId::derived(&harness(), None, &id(text)));
+    let session = |text: &str| SessionId::derived(&harness(), None, &id(text));
+    let sessions = ["by-hand", "went-on"].map(session);
     let [run, later] = sessions.map(RunId::derived);
     let into = |run: RunId| {
         let mut body = launch_body("Pick the pears.");
@@ -2301,10 +2339,10 @@ fn joins_through_an_absorbed_run(ended_before: bool) {
         launch.beside(sessions)
     };
     let (open, ended) = ([into(run), into(later)], [into(run), into(later)]);
-    let versions = [launched.versions(), launched.versions()];
+    let versions = [(); 3].map(|()| launched.versions());
     // The part goes first, so that none of the launches begins.
     drop(launched);
-    let [first, second] = versions;
+    let [first, second, third] = versions;
     let source = |how: &str| format!(r#","source":"{how}""#);
     let of = "SessionStart";
     hook_after(&daemon, first, 0, &id("by-hand"), of, &source("startup"));
@@ -2327,6 +2365,20 @@ fn joins_through_an_absorbed_run(ended_before: bool) {
     );
     let start = of_kind(&daemon, "session.started").pop().expect("a start");
     append(resumed(&start, id("by-hand")));
+    // The daemon tells a launch the sessions of the run by either name, and those of no other run.
+    hook_after(&daemon, third, 4_000, &id("alone"), of, &source("startup"));
+    let alone = session("alone");
+    for (named, shown) in [
+        (run, sessions.to_vec()),
+        (later, sessions.to_vec()),
+        (RunId::derived(alone), vec![alone]),
+    ] {
+        assert_eq!(
+            sessions_shown(&daemon, named),
+            BTreeSet::from_iter(shown),
+            "look at sessions_in in crates/hive/src/daemon/launched/commands.rs"
+        );
+    }
     for launch in open {
         let decided = daemon.memory.run(|writing| launch.record(writing));
         assert!(
