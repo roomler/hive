@@ -13,7 +13,7 @@ Hive does not contain a loop and never will. Everything Hive knows about a harne
 | Job | Meaning |
 |---|---|
 | **Observe** | turn what the harness emits into Hive [events](event.md), for sessions Hive started and for sessions the person started by hand |
-| **Launch** | start a session from a placement and a brief, rendering Hive's definitions into the harness's own flags and files |
+| **Launch** | start a session from a placement and a brief, with the most that it may spend where a [budget](cost.md) holds it, rendering Hive's definitions into the harness's own flags and files |
 | **Steer** | send a follow-up prompt, interrupt, answer a permission, answer a question, stop |
 | **Carry over** | resume a session, or start a fresh one from a handoff or a pack |
 
