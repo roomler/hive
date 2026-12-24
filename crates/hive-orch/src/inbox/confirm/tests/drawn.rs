@@ -270,14 +270,13 @@ fn within_what_was(now: &Answers, before: &Answers) -> bool {
     pairs.all(|(now, before)| now.is_none_or(|now| before.is_some_and(|before| before <= now)))
 }
 
-/// What falls with the next confirmation is what the rules answer after it: each folder of `confirmed` in
-/// which another project answers then than the one that was confirmed for it, with that one, and no
-/// folder that this one still gives. One that is gone counts as if it stood there again. It gives how many
-/// fall to a project, and to none.
-fn falls_as_it_is_answered(confirmed: &List, files: &Files, world: &Drawn) -> (usize, usize) {
+/// What falls with the next confirmation is what the rules answer after it: each folder of `confirmed` that
+/// its project no longer gives, with the project that answers there then, and no other folder. One that is gone
+/// counts as if it stood there again. It gives how many fall to another project, to their own and to none.
+fn falls_as_it_is_answered(confirmed: &List, files: &Files, world: &Drawn) -> [usize; 3] {
     let falls = fallen(confirmed, files);
     let rules = Daemon::confirmed(files).look(files);
-    let mut to_none = 0;
+    let [mut to_own, mut to_none] = [0, 0];
     for project in &confirmed.projects {
         for folder in &project.folders {
             let path = Path::new(&folder.folder);
@@ -296,30 +295,20 @@ fn falls_as_it_is_answered(confirmed: &List, files: &Files, world: &Drawn) -> (u
             });
             // One that asks may stand before each rule that answers there, so that the few asks get none.
             let holds = match (falls, next) {
-                (None, None) => true,
-                (None, Some(next)) => next == project.at.project,
-                (Some(to), Some(next)) => to == Some(next) && next != project.at.project,
-                (Some(to), None) => to.is_none_or(|to| Some(to) == run),
+                (None, _) => gives,
+                (Some(to), Some(next)) => !gives && to == Some(next),
+                (Some(to), None) => !gives && to.is_none_or(|to| Some(to) == run),
             };
             assert!(
-                holds && !(gives && falls.is_some()),
+                holds,
                 "{:?} of {:?} falls to {falls:?}, and {next:?} answers there\n{world:#?}",
-                folder.folder,
-                project.at
+                folder.folder, project.at
             );
-            assert!(
-                gives
-                    || falls.is_some()
-                    || next == Some(project.at.project)
-                    || run == Some(project.at.project),
-                "{:?} of {:?} is told",
-                folder.folder,
-                project.at
-            );
+            to_own += usize::from(falls == Some(Some(project.at.project)));
             to_none += usize::from(falls == Some(None));
         }
     }
-    (falls.len() - to_none, to_none)
+    [falls.len() - to_own - to_none, to_own, to_none]
 }
 
 /// The folders of the sessions, one in each folder of a world, with its place in the checkout.
@@ -359,13 +348,12 @@ fn no_edit_of_a_file_makes_a_rule_answer_where_it_did_not_or_sooner() {
     // The lists made where the files of two projects give one folder, and where the tree leaves a
     // project out.
     let (mut shared, mut left_out) = (0, 0);
-    // The folders that fall to another project, and to none.
-    let (mut falls, mut to_none) = (0, 0);
+    // The folders that fall to another project, to their own and to none.
+    let mut fall = [0; 3];
     let mut tell = |confirmed: &List, files: &Files, world: &Drawn| {
         if files.unread().is_empty() {
-            let (to_one, none) = falls_as_it_is_answered(confirmed, files, world);
-            falls += to_one;
-            to_none += none;
+            let told = falls_as_it_is_answered(confirmed, files, world);
+            fall = std::array::from_fn(|at| fall[at] + told[at]);
         }
     };
     let mut look = |world: &Drawn| {
@@ -480,12 +468,13 @@ fn no_edit_of_a_file_makes_a_rule_answer_where_it_did_not_or_sooner() {
             }
         }
     }
+    let [falls, to_own, to_none] = fall;
     println!(
-        "DRAWN {worlds} worlds, {own} own, {beside} beside, {lost} lost, {shared} shared, {left_out} left out, {falls} fall, {to_none} to none"
+        "DRAWN {worlds} worlds, {own} own, {beside} beside, {lost} lost, {shared} shared, {left_out} left out, {falls} fall, {to_own} to their own, {to_none} to none"
     );
     let met = [worlds, own, beside, lost, shared, left_out, to_none];
     assert!(
-        met.iter().all(|many| *many >= WORLDS / 10) && falls >= WORLDS / 50,
-        "the worlds are too poor to show anything: {met:?}, {falls}"
+        met.iter().all(|many| *many >= WORLDS / 10) && falls >= WORLDS / 50 && to_own > 0,
+        "the worlds are too poor to show anything: {met:?}, {falls}, {to_own}"
     );
 }
