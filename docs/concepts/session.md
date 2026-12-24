@@ -78,7 +78,7 @@ What one real transcript already holds, per request: the model and effort, the c
 
 ### The import
 
-`hive import transcripts <dir>` adds a folder to the list that the daemon follows, and the daemon's importer reads the transcripts under it as the harness appends to them.
+`hive import transcripts <dir>` adds a folder to the list that the daemon follows, and the daemon's importer reads the transcripts under it as the harness appends to them. `hive setup` adds the folder of the transcripts of each profile that it sets up, and says so in a line for each: the folder, how many conversations are in it, their size, that they are read to show past sessions, and that they stay on this machine. `--no-import` leaves them out, and that choice stands for every later setup of the home. A folder that the importer would refuse is not listed, and setup says why. `hive setup --undo` takes off the list what setup put there and nothing else, and what was read goes with `--remove-home` alone.
 
 The import promises three things: whose lines it reads, which file is a session's, and what it remembers. [The limits of the import](#the-limits-of-the-import) name what it does not stand against, and what it costs.
 

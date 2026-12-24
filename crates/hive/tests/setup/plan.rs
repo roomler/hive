@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use hive::setup::harness::{Again, Look, Profile};
 use hive::setup::layout::Layout;
+use hive::setup::past::Past;
 use hive::setup::record::{FileDone, HarnessDone, LogonDone, PathDone, Record};
 use hive::setup::serving::Serving;
 use hive::setup::steps::{
@@ -53,6 +54,7 @@ fn found(installed: bool) -> Found {
         wrong: Vec::new(),
         serving: Serving::Not { before: false },
         first: None,
+        past: Vec::new(),
         entry: None,
         stale: Vec::new(),
         lines_kept: Vec::new(),
@@ -608,6 +610,91 @@ fn undo_takes_each_profile_of_this_program_and_names_what_stands_in_the_way() {
         plan_of.record.expect("undo has a record").harness,
         HarnessDone::NotAsked
     );
+}
+
+/// Setup lists the past sessions of each profile that it sets up, in a step of its own that says what
+/// Hive reads. What the importer refuses is said and no failure, and `--no-import` stands for every
+/// later setup.
+#[test]
+fn setup_lists_the_past_sessions_of_each_profile_and_no_import_stands() {
+    let mut found = found(false);
+    let (second, third) = (full(&["work", "second"]), full(&["work", "third"]));
+    found.profiles.extend([
+        (second.clone(), Profile::Clear),
+        (third.clone(), Profile::Clear),
+    ]);
+    let taken = Past::Taken {
+        conversations: 12,
+        bytes: 34_000_000,
+    };
+    found.past = vec![
+        (profile(), taken),
+        (second, Past::Left("why".to_owned())),
+        (third, Past::Listed),
+    ];
+    let of = |options: &Options, found: &Found| {
+        let plan = plan(options, found);
+        let imports: Vec<Step> = plan
+            .steps
+            .into_iter()
+            .filter(|step| step.name() == "import")
+            .collect();
+        (imports, plan.record.expect("setup has a record"))
+    };
+    let (steps, record) = of(&Options::default(), &found);
+    let list = &steps[0];
+    assert!(
+        matches!(list, Step::List { folder, .. } if *folder == profile().join("projects")),
+        "{steps:?}"
+    );
+    let line = list.line(&found.layout, false);
+    for part in [
+        "12 conversations",
+        "34 MB",
+        "stay on this machine",
+        "--no-import",
+    ] {
+        assert!(line.contains(part), "{part}: {line}");
+    }
+    assert!(
+        matches!(&steps[1], Step::Skip { says, .. } if says.contains("why") && says.contains(" import transcripts")),
+        "{steps:?}"
+    );
+    assert!(
+        matches!(&steps[2], Step::Skip { says, .. } if says.contains("already")),
+        "{steps:?}"
+    );
+    assert_eq!(steps.len(), 3, "{steps:?}");
+    assert_eq!(record.import_asked, Some(true));
+    assert!(record.listed.is_empty(), "the run names it");
+
+    let left_out = Options {
+        no_import: true,
+        ..Options::default()
+    };
+    found.past = Vec::new();
+    let (steps, record) = of(&left_out, &found);
+    assert!(matches!(&steps[..], [Step::Skip { .. }]), "{steps:?}");
+    assert_eq!(record.import_asked, Some(false));
+    found.record = Some(record.clone());
+    let (steps, again) = of(&Options::default(), &found);
+    assert!(matches!(&steps[..], [Step::Skip { .. }]), "{steps:?}");
+    assert_eq!(again.import_asked, Some(false), "it stands");
+
+    // What an earlier setup listed goes off with the word, and with undo before the program goes.
+    let folders = vec![profile().join("projects")];
+    found.record = Some(Record {
+        import_asked: Some(true),
+        listed: folders.clone(),
+        ..record
+    });
+    let off = Step::Unlist { folders };
+    assert!(of(&left_out, &found).0.contains(&off));
+    let undo = Options {
+        undo: true,
+        ..Options::default()
+    };
+    assert_eq!(of(&undo, &found).0, [off]);
 }
 
 /// An entry of the path that is not known for Hive's, as one that stood there before the first setup,

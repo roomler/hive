@@ -402,6 +402,8 @@ mod tests {
             },
             harness_asked: Some(true),
             looked_at: Vec::new(),
+            import_asked: None,
+            listed: Vec::new(),
         };
         assert_eq!(
             profiles(&machine, &folder, Some(&record), &[]),

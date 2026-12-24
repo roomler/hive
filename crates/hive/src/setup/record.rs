@@ -71,6 +71,14 @@ pub struct Record {
     /// no part of the install: nothing else reads them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub looked_at: Vec<PathBuf>,
+    /// Whether the past sessions are imported: `false` where the person passed `--no-import`, which
+    /// stands for every later setup of the home. `None` where no setup listed a folder yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_asked: Option<bool>,
+    /// The folders that setup put on the list of the import ([`super::past`]), each named before it is
+    /// listed. Undo takes these off, and no other.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listed: Vec<PathBuf>,
 }
 
 /// What setup did to the path.
@@ -145,6 +153,8 @@ impl Record {
             harness: HarnessDone::NotAsked,
             harness_asked: None,
             looked_at: Vec::new(),
+            import_asked: None,
+            listed: Vec::new(),
         }
     }
 
@@ -312,6 +322,8 @@ mod tests {
             },
             harness_asked: None,
             looked_at: Vec::new(),
+            import_asked: None,
+            listed: Vec::new(),
         }
     }
 

@@ -30,6 +30,8 @@ pub(crate) fn record(program: &Path) -> Record {
         harness: HarnessDone::NotAsked,
         harness_asked: Some(false),
         looked_at: Vec::new(),
+        import_asked: None,
+        listed: Vec::new(),
     }
 }
 

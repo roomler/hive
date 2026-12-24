@@ -54,17 +54,21 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use hive_claude::adapter::HARNESS;
+
 use super::binary::{self, Placed};
 use super::guard::{self, Guarded};
 use super::harness::{self, Again, Call, Look, Profile, Seen};
 use super::joins::{HomeLock, pause};
 use super::layout::Layout;
 use super::made::{self, Taken, Unproven};
+use super::past::{self, Past};
 use super::path::{self, Added, Note};
 use super::record::{self, FileDone, HarnessDone, LogonDone, PathDone, Record};
 use super::serving::Serving;
 use crate::cli::out::text::printable;
 use crate::daemon::command::REST_DONE;
+use crate::import::folders;
 
 /// One step of setup or undo.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -111,6 +115,20 @@ pub enum Step {
         folder: PathBuf,
         /// What setup did.
         done: PathDone,
+    },
+    /// Put the folder of the projects of a profile on the list of the import ([`past`]).
+    List {
+        /// The folder.
+        folder: PathBuf,
+        /// The conversations in it.
+        conversations: u64,
+        /// Their bytes.
+        bytes: u64,
+    },
+    /// Take the folders that setup listed for the import off the list.
+    Unlist {
+        /// The folders.
+        folders: Vec<PathBuf>,
     },
     /// Remove the binary, its leftovers and the folders that setup made.
     RemoveBinary {
@@ -175,6 +193,7 @@ impl Step {
             Self::RemoveBinary { .. } => "remove_binary",
             Self::RemoveHome { .. } => "remove_home",
             Self::Record => "record",
+            Self::List { .. } | Self::Unlist { .. } => "import",
             Self::Stands { .. } | Self::Forget { .. } => "harness",
             Self::Skip { step, .. } => step,
         }
@@ -227,6 +246,19 @@ impl Step {
                 "remove what the home still keeps of profiles that are not its own any more, in {}",
                 listed(folders)
             ),
+            Self::List {
+                folder,
+                conversations,
+                bytes,
+            } => format!(
+                "list {} for the import: {}",
+                folder.display(),
+                past::says(&Call::of(layout, &layout.program()), *conversations, *bytes)
+            ),
+            Self::Unlist { folders } => format!(
+                "take what setup listed for the import off the list, {}, whose sessions that Hive read stay in the home",
+                listed(folders)
+            ),
             Self::Record if undo => {
                 format!("remove the record {}", record::file(&layout.home).display())
             }
@@ -256,6 +288,8 @@ pub struct Options {
     /// `--gone <folder>`, each time it is given, with `--undo` alone: a profile that the person says is
     /// deleted for good.
     pub gone: Vec<PathBuf>,
+    /// `--no-import`.
+    pub no_import: bool,
     /// `--remove-home`, with `--undo` alone.
     pub remove_home: bool,
     /// `--dry-run`.
@@ -314,7 +348,7 @@ pub enum State {
 #[derive(Clone, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Ran {
     /// The step, by its name: `guard`, `stop_daemon`, `start_again`, `place_binary`, `add_path`,
-    /// `logon`, `harness`, `remove_path`, `remove_binary`, `remove_home`, `record`, or `words` for
+    /// `logon`, `harness`, `import`, `remove_path`, `remove_binary`, `remove_home`, `record`, or `words` for
     /// a word of undo that the record passes over.
     pub step: String,
     /// `done`, `skipped`, `failed`, `left`, or `planned` in a dry run.
@@ -366,6 +400,9 @@ pub struct Found {
     /// For undo, the records of profiles in the home whose folder nothing names
     /// ([`harness::unnamed`]).
     pub unnamed: Vec<PathBuf>,
+    /// For setup, what the look at the past sessions of each profile found ([`past::looked`]): none
+    /// where the person leaves them out.
+    pub past: Vec<(PathBuf, past::Past)>,
     /// The profiles of the records whose folder is not there, but for those of `gone`
     /// ([`harness::away`]).
     pub away: Vec<PathBuf>,
@@ -671,11 +708,64 @@ fn plan_setup(options: &Options, found: &Found) -> Plan {
             });
         }
     }
+    list_the_past(options, found, &mut record, &mut steps);
     steps.push(Step::Record);
     Plan {
         undo: false,
         steps,
         record: Some(record),
+    }
+}
+
+/// The steps that list the past sessions of the profiles that this setup sets up, or that say why a
+/// folder is not listed; and with `--no-import` the one that takes off what an earlier setup listed.
+fn list_the_past(options: &Options, found: &Found, record: &mut Record, steps: &mut Vec<Step>) {
+    let skip = |says: String| Step::Skip {
+        step: "import",
+        says,
+    };
+    let call = Call::of(&found.layout, &found.layout.program());
+    let later = call.line("import transcripts \"its folder\"", &[]);
+    if options.no_import {
+        record.import_asked = Some(false);
+        steps.push(skip(format!(
+            "--no-import: the past sessions are left out, also at a later setup. {later} lists a folder of them"
+        )));
+        if !record.listed.is_empty() {
+            steps.push(Step::Unlist {
+                folders: record.listed.clone(),
+            });
+        }
+        return;
+    }
+    if record.import_asked == Some(false) && !options.no_harness {
+        steps.push(skip(format!(
+            "the past sessions are left out, as an earlier setup was asked with --no-import. {later} lists a folder of them"
+        )));
+        return;
+    }
+    for (profile, looked) in &found.past {
+        // Setup stops for it before it changes anything of the profile.
+        if found.standing(profile).is_some() {
+            continue;
+        }
+        record.import_asked = Some(true);
+        let folder = past::projects(profile);
+        steps.push(match looked {
+            Past::Taken {
+                conversations,
+                bytes,
+            } => Step::List {
+                folder,
+                conversations: *conversations,
+                bytes: *bytes,
+            },
+            Past::Listed => skip(format!(
+                "{} is on the list of the import already",
+                folder.display()
+            )),
+            Past::Left(why) => skip(past::left(&call, &folder, why)),
+        });
     }
 }
 
@@ -729,6 +819,11 @@ fn plan_undo(options: &Options, found: &Found) -> Plan {
                 program: child.clone(),
                 words: words(&logon),
             });
+            if !record.listed.is_empty() {
+                steps.push(Step::Unlist {
+                    folders: record.listed.clone(),
+                });
+            }
             if matches!(
                 record.path,
                 PathDone::Registry { .. } | PathDone::Files { .. }
@@ -1375,6 +1470,8 @@ pub enum Done {
     /// Windows: the entry of the start at logon is registered and right, and its daemon does not run,
     /// since no session of the user is at the desktop, in which alone the entry starts it.
     AtTheDesktop,
+    /// Somebody listed the folder for the import since setup looked, so the entry is not setup's.
+    ListedBefore,
     /// The record goes with the home, as the last of it, so that an undo that ends before that is
     /// gone on with by the next.
     WithTheHome,
@@ -1695,6 +1792,14 @@ pub fn run(plan: &Plan, layout: &Layout, doer: &mut dyn Doer, output: &mut dyn W
             // undo takes out what the record names.
             record.logon = Some(LogonDone::Installed);
         }
+        if let Step::List { folder, .. } = step
+            && let Some(record) = record.as_mut()
+            && !record.listed.contains(folder)
+        {
+            // Before it is listed: a setup that ends right after leaves no entry that undo does not
+            // know.
+            record.listed.push(folder.clone());
+        }
         if let Step::StopDaemon { program, other } = step
             && doer.daemon_runs()
         {
@@ -1882,6 +1987,10 @@ fn note(record: &mut Record, step: &Step, done: &Done, undo: bool) {
                 _ => {}
             }
         }
+        (Step::List { folder, .. }, Done::ListedBefore) => {
+            record.listed.retain(|listed| listed != folder);
+        }
+        (Step::Unlist { .. }, _) => record.listed.clear(),
         (Step::RemovePath { .. }, _) => record.path = PathDone::NotAsked,
         (Step::RemoveBinary { .. }, _) => record.made.retain(|folder| folder.exists()),
         _ => {}
@@ -1950,6 +2059,26 @@ fn told(step: &Step, done: &Done, layout: &Layout, undo: bool) -> (State, String
                 format!("{} is this program: nothing is written", target.display()),
             ),
         },
+        (Step::List { folder, .. }, Done::ListedBefore) => (
+            State::Skipped,
+            format!("{} is on the list of the import already", folder.display()),
+        ),
+        (
+            Step::List {
+                folder,
+                conversations,
+                bytes,
+            },
+            _,
+        ) => done_with(format!(
+            "{} is listed for the import: {}",
+            folder.display(),
+            past::says(&Call::of(layout, &layout.program()), *conversations, *bytes)
+        )),
+        (Step::Unlist { folders }, _) => done_with(format!(
+            "what setup listed for the import is off the list, {}. The sessions that Hive read stay in the home",
+            listed(folders)
+        )),
         (Step::AddPath { folder }, Done::Path(added)) => match &added.done {
             PathDone::WasThere | PathDone::NotAsked => (
                 State::Skipped,
@@ -2167,6 +2296,21 @@ impl Doer for Real {
                 }
                 done => done,
             },
+            Step::List { folder, .. } => folders::add(&self.home, HARNESS, folder).map(|added| {
+                if added {
+                    Done::Nothing
+                } else {
+                    Done::ListedBefore
+                }
+            }),
+            Step::Unlist { folders } => folders
+                .iter()
+                .try_for_each(|folder| folders::remove(&self.home, HARNESS, folder).map(drop))
+                .map(|()| Done::Nothing)
+                .map_err(|error| {
+                    let list = folders::list_file(&self.home, HARNESS);
+                    io::Error::new(error.kind(), format!("{}: {error}", list.display()))
+                }),
             Step::RemovePath { folder, done } => {
                 // Without the user's folder, Hive's line is told by its form alone.
                 let user = self.user.as_deref().unwrap_or(Path::new(""));
@@ -2832,6 +2976,7 @@ mod tests {
             wrong: Vec::new(),
             serving: Serving::Not { before: false },
             first: None,
+            past: Vec::new(),
             entry: None,
             stale: Vec::new(),
             lines_kept: Vec::new(),
@@ -4227,6 +4372,7 @@ mod tests {
             wrong: Vec::new(),
             serving: Serving::Not { before: false },
             first: None,
+            past: Vec::new(),
             entry: None,
             stale: Vec::new(),
             lines_kept: Vec::new(),
