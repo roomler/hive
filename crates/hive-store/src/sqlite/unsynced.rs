@@ -3101,6 +3101,9 @@ fn a_pass_that_can_copy_nothing_more_is_followed_by_none() {
     settles(WAIT);
     let left = super::checkpoint::Journal::of(&reads).ok().flatten();
     let last = (afters_so_far(&log).last().copied()).expect("the writer ran groups");
+    // That job is a group too, which is answered before the writer reads the journal after it and says its
+    // length. Once the thread stopped, it did, and the pass that it waited for ended.
+    let store = running.stop().expect("the writer thread stops");
     settles(WAIT);
     assert!(
         last.frames >= 32 && last.waited == Some(true) && depth.frames() == 0,
@@ -3109,7 +3112,6 @@ fn a_pass_that_can_copy_nothing_more_is_followed_by_none() {
         depth.frames()
     );
     drop(reads);
-    let store = running.stop().expect("the writer thread stops");
     store.close().expect("the store closes");
 }
 
