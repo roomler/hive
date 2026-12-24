@@ -366,7 +366,8 @@ fn the_table_holds_each_rule_in_order_with_its_closed_points() {
             "\"format\":1,\"rules\":[",
             "{{\"answered\":\"home\",\"at\":[\"prompt.before_send\"],\"from\":\"built_in\",\"name\":\"cache-guard\",\"reports\":false,\"runs\":\"code\",\"unreachable\":\"open\"}},",
             "{{\"answered\":\"home\",\"at\":[\"tool.before_call\",\"permission.before_ask\"],\"from\":\"file\",\"name\":\"no-force-push\",\"reports\":false,\"runs\":\"code\",\"unreachable\":\"closed\"}},",
-            "{{\"answered\":\"home\",\"at\":[\"prompt.before_send\"],\"from\":\"file\",\"name\":\"no-secrets\",\"reports\":false,\"runs\":\"code\",\"unreachable\":\"open\"}}",
+            "{{\"answered\":\"home\",\"at\":[\"prompt.before_send\"],\"from\":\"file\",\"name\":\"no-secrets\",\"reports\":false,\"runs\":\"code\",\"unreachable\":\"open\"}},",
+            "{{\"answered\":\"home\",\"at\":[\"tool.before_call\",\"permission.before_ask\"],\"from\":\"built_in\",\"name\":\"unread-part\",\"reports\":false,\"runs\":\"code\",\"unreachable\":\"open\"}}",
             "],\"said\":\"{}\",\"version\":\"{}\"}}\n",
         ),
         SAID_OF_THREE, table.version

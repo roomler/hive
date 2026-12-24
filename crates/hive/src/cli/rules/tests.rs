@@ -74,6 +74,7 @@ The rules, in the order in which they are asked:
    1. cache-guard  from built_in  at prompt.before_send  runs code  fails open  answered on the home
    2. no-force-push  from file  at tool.before_call  runs code  fails closed  answered on the home
    3. review-when-done  from file  at agent.says_done,run.after_end  runs agent  fails open  answered on the home  reports only
+   4. unread-part  from built_in  at tool.before_call  runs code  fails open  answered on the home
 Where the node cannot be reached, these points refuse:
       tool.before_call by no-force-push
 Where the home cannot be reached, these points refuse:

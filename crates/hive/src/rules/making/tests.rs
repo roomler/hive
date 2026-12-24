@@ -11,11 +11,11 @@ use hive_rules::contract::{
     Answered, Ask, Can, Go, ListError, Point, RuleList, Runner, Subject, Through, Unreachable,
     Verdict, Wait,
 };
-use hive_rules::guard::{self, CacheClocks, CacheNow, GuardSettings, answers};
+use hive_rules::guard::{self, CacheClocks, CacheNow, GuardSettings, answers, unread};
 use hive_rules::list::Origin;
 use hive_rules::list::asker::Asker;
 use hive_rules::list::defined::{Act, Definition, When};
-use serde_json::value::to_raw_value;
+use serde_json::value::{RawValue, to_raw_value};
 
 use super::*;
 use crate::enforce::{Becomes, NoSpawns, SPAWNS, Spawn, Spawns};
@@ -187,6 +187,7 @@ fn the_built_in_rules_stand_before_the_rules_of_the_file() {
         (guard::NAME.to_owned(), Origin::BuiltIn),
         ("no-force-push".to_owned(), Origin::File),
         ("no-secrets".to_owned(), Origin::File),
+        (unread::NAME.to_owned(), Origin::BuiltIn),
     ];
     assert_eq!(names(&list), by_the_file);
     // Where the daemon takes the person's answers, the rule that keeps them the person's stands
@@ -235,6 +236,75 @@ fn the_list_names_the_rules_of_the_file_that_read_what_a_worker_starts_on() {
     assert_eq!(read.collect::<Vec<_>>(), [&name("first"), &name("second")]);
 }
 
+/// A call of which a part could not be read is asked of the person where no rule refused it: a rule
+/// that allows it does not answer for them, and a refusal stays a refusal.
+#[test]
+fn a_call_with_an_unread_part_is_the_persons_where_no_rule_refused_it() {
+    fn half(command: &str) -> Ask {
+        let mut ask = runs(&format!("{command} # HALF"));
+        if let Subject::ToolCall { input, .. } = &mut ask.subject {
+            let text = input.get().replace("HALF", "\\ud83d");
+            *input = RawValue::from_string(text).expect("a value of JSON");
+        }
+        ask
+    }
+    let permission = |mut ask: Ask| {
+        ask.point = Point::PermissionRequested;
+        ask
+    };
+    let at = [Point::ToolAboutToRun, Point::PermissionRequested];
+    let mut allows = deny("ls-is-fine", &at, Unreachable::Open);
+    allows.act = Act::Allow;
+    let mut refuses = deny("no-force-push", &at, Unreachable::Open);
+    refuses.when.input = vec!["--force".to_owned()];
+    let list = |rules: Vec<Definition>, handles: &Handles| {
+        let settings = Settings::default();
+        let definitions = Definitions { settings, rules };
+        make(SanitizerRules::of_this_build(), &definitions, handles)
+            .unwrap_or_else(|refused| panic!("{refused}"))
+    };
+    let by = |list: &Ordered, ask: &Ask| match list.answer(ask).go {
+        Go::On => "nobody".to_owned(),
+        Go::Refused { by, .. } => format!("refused by {}", by.as_str()),
+        Go::Held { by, reason, .. } => {
+            assert_eq!(reason, unread::REASON);
+            format!("held by {}", by.as_str())
+        }
+        other => panic!("{other:?}"),
+    };
+    let ruled = list(vec![allows, refuses], &handles());
+    for asked in [half as fn(&str) -> Ask, runs] {
+        for ask in [
+            asked("git push --force"),
+            permission(asked("git push --force")),
+        ] {
+            assert_eq!(by(&ruled, &ask), "refused by no-force-push");
+        }
+    }
+    for ask in [half("ls"), permission(half("ls"))] {
+        assert_eq!(by(&ruled, &ask), "held by unread-part");
+    }
+    assert_eq!(by(&ruled, &runs("ls")), "nobody");
+
+    // The daemon that takes the person's answers judges every call, with no file: a standing rule
+    // of the inbox may answer a request.
+    let taking = list(Vec::new(), &taking_answers());
+    assert_eq!(by(&taking, &half("ls")), "held by unread-part");
+    assert_eq!(by(&taking, &permission(half("ls"))), "held by unread-part");
+    let refused = format!("refused by {}", answers::NAME);
+    assert_eq!(by(&taking, &half(ANSWERS)), refused);
+
+    // Where nothing judges a call, nothing holds one.
+    let elsewhere = deny("no-secrets", &[Point::PromptSubmitted], Unreachable::Open);
+    let mut reports = deny("say-it", &at, Unreachable::Open);
+    reports.reports = true;
+    for rule in [elsewhere, reports] {
+        let nothing = list(vec![rule], &handles());
+        assert_eq!(by(&nothing, &half("ls")), "nobody");
+        assert_eq!(names(&nothing).len(), 1);
+    }
+}
+
 #[test]
 fn the_rule_of_the_router_stands_after_the_guard_where_its_level_changes_something() {
     for (router, stands) in [
@@ -255,6 +325,8 @@ fn the_rule_of_the_router_stands_after_the_guard_where_its_level_changes_somethi
         let mut wanted = vec![(guard::NAME.to_owned(), Origin::BuiltIn)];
         if stands {
             wanted.push((crate::enforce::NAME.to_owned(), Origin::BuiltIn));
+            // It judges a call, so the rule that ends the list stands too.
+            wanted.push((unread::NAME.to_owned(), Origin::BuiltIn));
         }
         assert_eq!(names(&list), wanted, "{router:?}");
         assert_eq!(
@@ -430,7 +502,10 @@ fn a_refused_list_leaves_the_last_good_list_in_force() {
     );
     assert_eq!(
         names(&asker.in_force()),
-        vec![("no-force-push".to_owned(), Origin::File)],
+        vec![
+            ("no-force-push".to_owned(), Origin::File),
+            (unread::NAME.to_owned(), Origin::BuiltIn),
+        ],
         "the good list stays in force"
     );
     assert_eq!(

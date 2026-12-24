@@ -3,7 +3,7 @@ use hive_core::event::placement::Level;
 use hive_core::id::NodeId;
 use hive_core::time::Timestamp;
 use hive_rules::contract::{Can, Go, RuleList as _, Subject, Through};
-use hive_rules::guard::{GuardSettings, answers};
+use hive_rules::guard::{GuardSettings, answers, unread};
 use hive_rules::list::Origin;
 use hive_rules::list::asker::Asked;
 
@@ -100,7 +100,7 @@ fn a_start_whose_file_makes_a_list_puts_that_list_in_force() {
         list.rules()
             .map(|(rule, _)| rule.name().as_str())
             .collect::<Vec<_>>(),
-        vec!["no-force-push"]
+        vec!["no-force-push", unread::NAME]
     );
     assert_eq!(in_force.table, Table::of(&list, &definitions));
     assert_eq!(table::read(home.path()), Some(in_force.table.clone()));
@@ -181,7 +181,10 @@ fn a_start_whose_file_is_refused_holds_what_its_rules_would_decide() {
         list.rules()
             .map(|(rule, from)| (rule.name().as_str().to_owned(), from.clone()))
             .collect::<Vec<_>>(),
-        vec![(HELD.to_owned(), Origin::BuiltIn)],
+        vec![
+            (HELD.to_owned(), Origin::BuiltIn),
+            (unread::NAME.to_owned(), Origin::BuiltIn),
+        ],
         "neither the rules of the file nor the guard that it switches on are in force"
     );
     for &point in Point::ALL {
@@ -317,7 +320,7 @@ fn the_first_file_that_makes_a_list_after_a_refused_start_ends_the_hold() {
     assert!(held_by_the_rule(&go_at(&asker, Point::ToolAboutToRun)));
     assert_eq!(
         table::read(home.path()).map(|table| table.rules.len()),
-        Some(1),
+        Some(2),
         "the table of the hold stays"
     );
     // The file mended: its list is in force, and nothing is held.

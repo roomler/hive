@@ -304,18 +304,19 @@ fn a_rule_does_not_take_the_name_of_the_guard_where_the_guard_stands() {
     assert_eq!(said(&loaded(rule)), []);
 }
 
-/// The daemon switches on the rule of the answers, and no line of the file does, so the file says
-/// at once that the name is taken, and not first where that rule stands.
+/// The daemon switches on the rule of the answers and that of an unread part, and no line of the
+/// file does, so the file says at once that the name is taken, and not first where that rule stands.
 #[test]
-fn a_rule_does_not_take_the_name_of_the_rule_that_keeps_the_answers() {
-    let rule = "[[rule]]\nname = \"answers-are-the-persons\"\nat = [\"tool.before_call\"]\ndo = \"allow\"\n";
-    for text in [
-        rule.to_owned(),
-        format!("{rule}\n[cache_guard]\nlarge = 150000\n"),
-    ] {
-        let snapshot = loaded(&text);
-        assert_eq!(said(&snapshot), [(2, 1, Code::DuplicateName)]);
-        assert!(snapshot.all::<RulesKind>().is_empty());
+fn a_rule_does_not_take_the_name_of_a_rule_that_the_daemon_switches_on() {
+    for name in ["answers-are-the-persons", "unread-part"] {
+        let rule =
+            format!("[[rule]]\nname = \"{name}\"\nat = [\"tool.before_call\"]\ndo = \"allow\"\n");
+        let with_the_guard = format!("{rule}\n[cache_guard]\nlarge = 150000\n");
+        for text in [rule, with_the_guard] {
+            let snapshot = loaded(&text);
+            assert_eq!(said(&snapshot), [(2, 1, Code::DuplicateName)], "{name}");
+            assert!(snapshot.all::<RulesKind>().is_empty());
+        }
     }
 }
 

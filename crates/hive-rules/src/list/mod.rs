@@ -3,7 +3,8 @@
 //! [`Ordered`] is the list of the contract ([`RuleList`]). It holds the rules in the order in
 //! which they are asked: the sanitizer's first, then the rules that it is given, in their order.
 //! The daemon gives it the rules built into Hive first and then the rules of the installation's
-//! file, in the order of the file (`crates/hive/src/rules/order.rs`). Each rule is checked once,
+//! file, in the order of the file (`crates/hive/src/rules/order.rs`), and may end the list with one
+//! more of its own ([`Ordered::ending`]). Each rule is checked once,
 //! when the list is made ([`crate::points::stands`] and the names), and a list that refuses one
 //! rule is no list: the caller keeps the list it had.
 //!
@@ -66,12 +67,25 @@ impl Ordered {
         built_in: Vec<Arc<dyn Rule>>,
         file: Vec<Arc<dyn Rule>>,
     ) -> Result<Self, ListError> {
+        Self::ending(sanitizer, built_in, file, None)
+    }
+
+    /// The list of [`Ordered::of`] with one more rule built into Hive, `last`, which is asked where
+    /// every other rule let the ask go on.
+    pub fn ending(
+        sanitizer: SanitizerRules,
+        built_in: Vec<Arc<dyn Rule>>,
+        file: Vec<Arc<dyn Rule>>,
+        last: Option<Arc<dyn Rule>>,
+    ) -> Result<Self, ListError> {
         let mut rules = sanitizer.rules().to_vec();
         let mut from = vec![Origin::Sanitizer; rules.len()];
         from.extend(std::iter::repeat_n(Origin::BuiltIn, built_in.len()));
         rules.extend(built_in);
         from.extend(std::iter::repeat_n(Origin::File, file.len()));
         rules.extend(file);
+        from.extend(last.iter().map(|_| Origin::BuiltIn));
+        rules.extend(last);
         let mut names = BTreeSet::new();
         let mut on: BTreeMap<Point, Vec<usize>> = BTreeMap::new();
         for (at, rule) in rules.iter().enumerate() {

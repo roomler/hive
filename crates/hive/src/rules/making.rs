@@ -11,8 +11,8 @@
 //! At the start there is no list before it, and the list in force fails closed instead: what the
 //! rules of the refused file would decide is held and asked of the person, until a file makes a
 //! list (`super::start`).
-//! With no file, the list holds the sanitizer's rules of the build alone, and every point fails
-//! open.
+//! With no file, the list holds the sanitizer's rules of the build and the rules built into Hive
+//! that no line of the file switches on (`super::order`), and every point fails open.
 //!
 //! A list is also refused where one of its rules closes a point at which a profile of Hive's
 //! setups still holds one of Hive's hooks of the type `http` ([`Profiles`], T41). Setup writes a
@@ -143,7 +143,8 @@ pub fn make(
         }
         file.push(Arc::new(rule));
     }
-    let list = Ordered::of(sanitizer, built_in, file).map_err(Refused::List)?;
+    let last = order::at_the_end(&[&built_in, &file], handles);
+    let list = Ordered::ending(sanitizer, built_in, file, last).map_err(Refused::List)?;
     let list = list.reading_starts_on(read_starts_on);
     guard(&list, handles.profiles.as_ref())?;
     Ok(list)

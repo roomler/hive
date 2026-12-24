@@ -5,13 +5,15 @@
 //! a rule later add their own lines and change no other. Each rule is on only where the person
 //! switched on what it is for: a build adds no behaviour that the person did not switch on. Most
 //! are switched on by their settings in the installation's file of rules. A rule that is on
-//! whatever that file says, or fails to say, stands before them ([`whatever_the_file_says`]).
+//! whatever that file says, or fails to say, stands before them ([`whatever_the_file_says`]). One rule
+//! stands after the installation's, at the end of the list ([`at_the_end`]).
 
 use std::sync::Arc;
 
 use hive_core::event::placement::Level;
-use hive_rules::contract::Rule;
+use hive_rules::contract::{Point, Rule};
 use hive_rules::guard::answers::AnswersAreThePersons;
+use hive_rules::guard::unread::UnreadPart;
 use hive_rules::guard::{CacheClocks, CacheGuard, GuardSettings};
 
 use crate::enforce::{SpawnRule, Spawns};
@@ -77,4 +79,18 @@ pub fn by_the_file(settings: &Settings, handles: &Handles) -> Vec<Arc<dyn Rule>>
         rules.push(Arc::new(SpawnRule::new(level, spawns)));
     }
     rules
+}
+
+/// The rule at the end of a list that holds `rules`: the one that holds for the person a call that
+/// they could not read whole. It stands at each point where one of them judges a call, which a rule
+/// that only reports does not. Where the daemon takes the person's answers it stands at every point
+/// of a call, since a standing rule of the inbox may answer one there.
+pub fn at_the_end(rules: &[&[Arc<dyn Rule>]], handles: &Handles) -> Option<Arc<dyn Rule>> {
+    let stands = |point: Point| {
+        let mut all = rules.iter().copied().flatten();
+        all.any(|rule| !rule.reports_only() && rule.points().contains(&point))
+    };
+    // B28
+    let rule = UnreadPart::at(|point| handles.takes_answers || stands(point))?;
+    Some(Arc::new(rule))
 }
