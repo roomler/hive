@@ -52,7 +52,9 @@ The router places the new session as it places any other. Each part that it keep
 
 The chart is about a session that a cause ends, and coming back to a session that was closed or stopped is the third case under [When it fires](#when-it-fires).
 
-The thresholds ("large", "close to the limit") are policy, with defaults taken from measurement. Hive shows the numbers behind each decision: what a cold resume would cost, what the rotation costs.
+Two facts stand beside the chart. A handoff takes one more turn, so a session whose account has no turn left is packed as one that is gone. And a handoff after which the session did nothing is current: the next generation starts from it, in the place of a pack and of a second turn that would ask for the same again.
+
+The thresholds ("large", "close to the limit") are policy, with defaults taken from measurement. A context is large from 100,000 tokens, where the settings name no other number. Hive shows the numbers behind each decision: what a cold resume would cost, what the rotation costs.
 
 ## When it fires
 
