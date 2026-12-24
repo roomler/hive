@@ -330,8 +330,12 @@ struct Entry {
     home: Option<PathBuf>,
     /// Whether it posts over HTTP, and so names neither.
     posts: bool,
-    /// Its command, as it stands.
+    /// Its command, and in the form with no shell, where it is not Hive's own, its words behind it.
     command: String,
+    /// The text of its command in the file, and how many handlers of the same point stand before it
+    /// with that same text.
+    text: String,
+    before: usize,
     /// Whether a shell reads the command, and so a variable or a `~` in it.
     shell: bool,
     /// Whether it is not Hive's and runs a program of Hive all the same, as a wrapper does: undo
@@ -391,11 +395,11 @@ impl Entry {
     fn stands(&self, profile: &Path) -> String {
         let line = fs::read_to_string(profile.join(SETTINGS))
             .ok()
-            .zip(serde_json::to_string(&self.command).ok())
+            .zip(serde_json::to_string(&self.text).ok())
             .and_then(|(text, command)| {
                 let from = text.find(&format!("\"{}\"", self.place))?;
-                let at = from + text[from..].find(&command)?;
-                Some(text[..at].matches('\n').count() + 1)
+                let (at, _) = text[from..].match_indices(&command).nth(self.before)?;
+                Some(text[..from + at].matches('\n').count() + 1)
             });
         line.map_or_else(
             || self.place.clone(),
@@ -427,8 +431,64 @@ fn plain(word: &Path, shell: bool) -> bool {
         && (!shell || word.exists() || !text.contains(['$', '%', '`']))
 }
 
+/// The first word of a command that a shell reads, without its quotes: what it runs.
+fn first_word(command: &str) -> String {
+    let command = command.trim_start();
+    let command = command.strip_prefix("& ").unwrap_or(command).trim_start();
+    let end = match command.chars().next() {
+        Some(quote @ ('"' | '\'')) => command[1..].find(quote).map(|at| at + 2),
+        _ => command.find(char::is_whitespace),
+    };
+    unquoted(&command[..end.unwrap_or(command.len())])
+}
+
+/// Whether a handler of a hook runs `program`, or names it whole in its command, whatever words follow:
+/// it calls nothing once that program is gone.
+fn calls(handler: &Value, program: &Path) -> bool {
+    let is_it = |word: &str| path_of(word).is_absolute() && names(word, program);
+    let text = |key: &str| handler.get(key).and_then(Value::as_str);
+    let Some(command) = text("command").filter(|_| text("type") == Some("command")) else {
+        return false;
+    };
+    match handler.get("args") {
+        Some(args) => {
+            let args = args.as_array().into_iter().flatten();
+            let mut args = args.filter_map(Value::as_str);
+            is_it(command) || args.any(|word| holds(word, program))
+        }
+        None => is_it(&first_word(command)) || holds(command, program),
+    }
+}
+
+/// What a handler that [`calls`] a program names of it and of a home, where its words are not those
+/// that setup writes. A home that is read wrong is none that stands, and so is not known.
+fn loose_names(handler: &Value, command: &str) -> (String, Option<String>) {
+    let Some(args) = handler.get("args") else {
+        let home = command
+            .split_once(&format!(" {HOME_WORD} "))
+            .map(|(_, home)| unquoted(home));
+        return (first_word(command), home);
+    };
+    let words: Vec<&str> = args
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let home = words
+        .windows(2)
+        .find(|words| words[0] == HOME_WORD)
+        .map(|words| words[1].to_owned());
+    (command.to_owned(), home)
+}
+
 /// Each entry in the settings that is Hive's, or that wraps a program of Hive.
 fn all_entries(settings: &Value, known: &Known) -> Vec<Entry> {
+    entries(settings, known, None)
+}
+
+/// [`all_entries`], and each other hook that calls `program`, which the last look asks for.
+fn entries(settings: &Value, known: &Known, program: Option<&Path>) -> Vec<Entry> {
     let handlers = settings
         .get("hooks")
         .and_then(Value::as_object)
@@ -445,18 +505,37 @@ fn all_entries(settings: &Value, known: &Known) -> Vec<Entry> {
                 .flatten()
                 .map(move |handler| (point, handler))
         })
-        .filter(|(_, handler)| known.runs_in_hook(handler))
-        .map(|(point, handler)| {
+        .scan(
+            Vec::new(),
+            |seen: &mut Vec<(&String, &str)>, (point, handler)| {
+                let command = handler.get("command").and_then(Value::as_str);
+                let this = (point, command.unwrap_or_default());
+                let before = seen.iter().filter(|seen| **seen == this).count();
+                seen.push(this);
+                Some((point, handler, before))
+            },
+        )
+        .filter_map(|(point, handler, before)| {
+            let known_as = known.runs_in_hook(handler);
+            let loose = !known_as && program.is_some_and(|program| calls(handler, program));
+            (known_as || loose).then_some((point, handler, before, loose))
+        })
+        .map(|(point, handler, before, loose)| {
             let wraps = !known.is_hook(handler);
             let posts = handler.get("type").and_then(Value::as_str) == Some("http");
-            let names = hook_names(handler).unwrap_or_else(|| {
-                let command = handler.get("command").and_then(Value::as_str);
-                let named = command.filter(|_| !posts).map(str::to_owned);
-                (named.unwrap_or_else(|| handler.to_string()), None)
-            });
-            let command = handler.get("command").and_then(Value::as_str);
+            let text = handler.get("command").and_then(Value::as_str);
+            let text = text.unwrap_or_default().to_owned();
+            let names = if loose {
+                loose_names(handler, &text)
+            } else {
+                hook_names(handler).unwrap_or_else(|| {
+                    let command = handler.get("command").and_then(Value::as_str);
+                    let named = command.filter(|_| !posts).map(str::to_owned);
+                    (named.unwrap_or_else(|| handler.to_string()), None)
+                })
+            };
             let shell = handler.get("args").is_none();
-            let mut command = command.unwrap_or_default().to_owned();
+            let mut command = text.clone();
             if wraps && !shell {
                 // The wrapper is the command, and the program stands among its words.
                 let args = handler.get("args").and_then(Value::as_array);
@@ -465,7 +544,8 @@ fn all_entries(settings: &Value, known: &Known) -> Vec<Entry> {
                     command.push_str(word);
                 }
             }
-            (point.clone(), names, posts, command, shell, wraps)
+            let stands = (text, before);
+            (point.clone(), names, posts, command, stands, shell, wraps)
         });
     let status = settings
         .get("statusLine")
@@ -478,6 +558,7 @@ fn all_entries(settings: &Value, known: &Known) -> Vec<Entry> {
                 status_names(command),
                 false,
                 command.to_owned(),
+                (command.to_owned(), 0),
                 true,
                 !known.is_line(command),
             )
@@ -485,12 +566,14 @@ fn all_entries(settings: &Value, known: &Known) -> Vec<Entry> {
     handlers
         .chain(status)
         .map(
-            |(place, (program, home), posts, command, shell, wraps)| Entry {
+            |(place, (program, home), posts, command, (text, before), shell, wraps)| Entry {
                 place,
                 program: path_of(&program).display().to_string(),
                 home: home.map(|home| path_of(&home)),
                 posts,
                 command,
+                text,
+                before,
                 shell,
                 wraps,
             },
@@ -560,7 +643,8 @@ pub struct Seen {
 }
 
 impl Look {
-    /// Reads each profile again for `program`; what a person types is a line of `call`. `dry` is a dry run, which has taken nothing out.
+    /// Reads each profile again for `program`, which any hook that calls it holds back, whatever words
+    /// follow the program there; what a person types is a line of `call`. `dry` is a dry run, which has taken nothing out.
     pub fn sees(&self, program: &Path, call: &Call, dry: bool) -> Seen {
         // What takes hooks out leaves none of them.
         let whole = call.whole();
@@ -598,7 +682,7 @@ impl Look {
                 }
                 Runs::Maybe(places) => {
                     let says = format!(
-                        "{file} runs it, or may, at {}, for a home that is not there or by words that only a shell resolves, so it is not known whose that is, and it is left: take it out by hand, or name the program and a home that stands by their whole paths",
+                        "{file} runs it, or may, at {}, for a home that is not there, by words that only a shell resolves or with words that setup does not write, so it is not known whose that is, and it is left: take it out by hand, or name the program and a home that stands by their whole paths",
                         places.join(", ")
                     );
                     seen.held.push((profile.clone(), says));
@@ -687,7 +771,7 @@ impl Look {
         };
         let (mut others, mut mine, mut maybe) = (Vec::new(), Vec::new(), Vec::new());
         let known = Known::of(&self.home, profile, program);
-        for entry in all_entries(&settings, &known) {
+        for entry in entries(&settings, &known, Some(program)) {
             match entry.whose(program, &self.home, self.default_home.as_deref()) {
                 Whose::This => push_once(&mut mine, entry.stands(profile)),
                 Whose::Other(home) if !others.contains(&home) => others.push(home),
@@ -2102,6 +2186,127 @@ mod tests {
         let seen = look.sees(&program, &call, false);
         assert_eq!(seen.held.len(), 1, "{seen:?}");
         assert!(seen.held[0].1.contains("Stop (line 4)"), "{seen:?}");
+    }
+
+    /// A hook that calls the program keeps it, whatever words follow, since it would call nothing once
+    /// that is gone. A program beside it, and a file whose name begins as its name does, keep nothing.
+    #[test]
+    fn a_hook_that_calls_the_program_keeps_it_whatever_words_follow() {
+        let test = Home::new("setup-harness-calls").expect("a folder of the test");
+        let program = test.folder().join("bin").join("hive");
+        let (home, other) = (test.folder().join("home"), test.folder().join("other"));
+        for folder in [&home, &other, &test.folder().join("bin")] {
+            fs::create_dir_all(folder).expect("a folder");
+        }
+        fs::write(&program, "a program").expect("a program");
+        let text = program.to_str().expect("text");
+        let (home_text, other_text) = (home.to_str().expect("text"), other.to_str().expect("text"));
+        let look = Look {
+            profiles: vec![test.folder().join("profile")],
+            taken: Vec::new(),
+            home: home.clone(),
+            default_home: None,
+            unnamed: Vec::new(),
+            away: Vec::new(),
+            leaves: false,
+            again: Again::default(),
+        };
+        let runs = |handler: Value| {
+            let settings = json!({"hooks": {"Stop": [{"hooks": [handler]}]}});
+            look.runs(&profile_with(&test, &settings), &program)
+        };
+        let args = |program: &str, args: &[&str]| {
+            runs(json!({"type": "command", "command": program, "args": args}))
+        };
+        let shell = |command: String| runs(json!({"type": "command", "command": command}));
+        let mine = ["hook", "--mine", "claude-code"];
+        for kept in [
+            args(text, &mine),
+            args(text, &[]),
+            args(
+                text,
+                &["hook", "--mine", "claude-code", "--home", home_text],
+            ),
+            args("nice", &[&[text][..], &mine].concat()),
+            args("sh", &["-c", &format!("'{text}' hook --mine claude-code")]),
+            shell(format!("\"{text}\" hook --mine claude-code")),
+            shell(format!("'{text}' hook claude-code --mine")),
+            shell(format!("& '{text}' list")),
+            shell(format!("true && '{text}' list")),
+            shell(format!("'{text}'")),
+        ] {
+            assert!(matches!(kept, Runs::Maybe(_)), "{kept:?}");
+        }
+        for of_another in [
+            args(
+                text,
+                &["hook", "--mine", "claude-code", "--home", other_text],
+            ),
+            shell(format!(
+                "\"{text}\" hook --mine claude-code --home \"{other_text}\""
+            )),
+        ] {
+            assert_eq!(of_another, Runs::ForOthers(vec![other.clone()]));
+        }
+        let beside = test.folder().join("elsewhere").join("hive");
+        let beside = beside.to_str().expect("text");
+        for free in [
+            args(beside, &mine),
+            args("notify", &["done"]),
+            args("notify", &[&format!("{text}.log")]),
+            shell(format!("\"{beside}\" hook --mine claude-code")),
+            shell(format!("cat \"{text}.log\"")),
+            runs(json!({"type": "prompt", "prompt": text})),
+        ] {
+            assert_eq!(free, Runs::No);
+        }
+        #[cfg(unix)]
+        {
+            let link = test.folder().join("a-link");
+            std::os::unix::fs::symlink(&program, &link).expect("a link");
+            let link = link.to_str().expect("text");
+            assert!(matches!(args(link, &mine), Runs::Maybe(_)));
+            let typed = shell(format!("{link} hook --mine claude-code"));
+            assert!(matches!(typed, Runs::Maybe(_)), "{typed:?}");
+        }
+    }
+
+    /// The line that is said is the one of the hook that keeps the program, also where another hook of
+    /// the point runs the same program for a home that stands.
+    #[test]
+    fn a_hook_with_words_of_the_persons_is_said_with_its_own_line() {
+        let test = Home::new("setup-harness-own-line").expect("a folder of the test");
+        let program = test.folder().join("bin").join("hive");
+        let other = test.folder().join("other");
+        let profile = test.folder().join("profile");
+        for folder in [&other, &profile] {
+            fs::create_dir_all(folder).expect("a folder");
+        }
+        let hook = |more: &[&str]| {
+            let args = [&["hook"][..], more, &["claude-code"]].concat();
+            json!({"type": "command", "command": program, "args": args}).to_string()
+        };
+        let of_other = json!({"type": "command", "command": program,
+            "args": ["hook", "claude-code", "--home", other]});
+        let text = format!(
+            "{{\n\"hooks\": {{\n\"Stop\": [{{\"hooks\": [\n{of_other},\n{}\n]}}]}}}}",
+            hook(&["--mine"])
+        );
+        fs::write(profile.join(SETTINGS), text).expect("the settings");
+        let look = Look {
+            profiles: vec![profile.clone()],
+            taken: Vec::new(),
+            home: test.folder().join("home"),
+            default_home: None,
+            unnamed: Vec::new(),
+            away: Vec::new(),
+            leaves: false,
+            again: Again::default(),
+        };
+        assert_eq!(
+            look.runs(&profile, &program),
+            Runs::Maybe(vec!["Stop (line 5)".to_owned()])
+        );
     }
 
     /// Where one of two hard links goes, the other stays: each is a program of its own.

@@ -1547,3 +1547,42 @@ fn undo_takes_hives_own_beside_a_hook_that_wraps_the_program() {
         assert!(!layout.program.exists(), "{}", said(&undo));
     }
 }
+
+/// A hook that calls the program with a word of the person's among Hive's own: undo names the file and
+/// the line and keeps the program, which such a hook would miss, and ends once the hook is gone.
+#[test]
+fn undo_keeps_the_program_for_a_hook_with_other_words() {
+    let copies = Copies::new();
+    let (layout, mut now) = over_a_line_of_the_person(&copies, false);
+    let file = layout.first.join("settings.json");
+    let handler = now["hooks"]["Stop"][0]["hooks"][0].clone();
+    let command = handler["command"].as_str().expect("a command");
+    let changed = match handler.get("args") {
+        Some(args) => {
+            let mut args = args.as_array().expect("the words").clone();
+            args.insert(1, json!("--mine"));
+            json!({"type": "command", "command": command, "args": args})
+        }
+        None => {
+            let command = command.replace(" hook claude-code", " hook --mine claude-code");
+            json!({"type": "command", "command": command})
+        }
+    };
+    assert_ne!(changed, handler);
+    now["hooks"]["Stop"][0]["hooks"][0] = changed.clone();
+    fs::write(&file, now.to_string()).expect("the settings");
+    let undo = layout.undo(&layout.first, &[]);
+    let says = said(&undo);
+    assert_eq!(undo.status.code(), Some(1), "{says}");
+    assert!(says.contains(&file.display().to_string()), "{says}");
+    assert!(says.contains("Stop (line "), "{says}");
+    assert!(layout.program.exists(), "{says}");
+    let left: Value =
+        serde_json::from_slice(&fs::read(&file).expect("the settings")).expect("JSON");
+    let hook = json!({"Stop": [{"hooks": [changed]}]});
+    assert_eq!(left["hooks"], hook, "it stays as it is: {says}");
+    fs::write(&file, json!({"statusLine": left["statusLine"]}).to_string()).expect("the settings");
+    let undo = layout.undo(&layout.first, &[]);
+    assert_eq!(undo.status.code(), Some(0), "{}", said(&undo));
+    assert!(!layout.program.exists(), "{}", said(&undo));
+}

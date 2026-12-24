@@ -158,7 +158,7 @@ Download, check and unpack the new version as above, and run its `setup`. It sto
 hive setup --undo
 ```
 
-It takes out the hooks and the status line, and puts your own status line back; then the start at logon, the folder on your path and, last of all, the program. A hook of which undo cannot show that it is this Hive's stays, as one that names its home by a variable, and so does the program then: undo names the file and the line, and goes on once you took the hook out. It keeps your home, `~/.hive`, or `%USERPROFILE%\.hive` on Windows, with the history. To remove that as well, say so in the same command, since afterwards the program is gone:
+It takes out the hooks and the status line, and puts your own status line back; then the start at logon, the folder on your path and, last of all, the program. A hook of which undo cannot show that it is this Hive's stays, as one that names its home by a variable or in which you changed the words behind the program, and so does the program then: undo names the file and the line, and goes on once you took the hook out. It keeps your home, `~/.hive`, or `%USERPROFILE%\.hive` on Windows, with the history. To remove that as well, say so in the same command, since afterwards the program is gone:
 
 ```sh undo
 hive setup --undo --remove-home
