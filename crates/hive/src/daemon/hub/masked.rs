@@ -5,6 +5,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use hive_claude::adapter::ClaudeCode;
+use hive_claude::hooks::payload::TASK_NOTIFICATION;
 use hive_core::event::{Data, Source};
 use hive_core::id::{NodeId, ProjectId};
 use hive_core::place::{Folder, Spelling};
@@ -562,6 +563,41 @@ fn a_worker_behind_a_text_that_was_withheld_is_not_the_agent_of_the_session() {
         let called = texts.iter().filter(called).count();
         assert_eq!(called, usize::from(!held), "{texts:?}");
         assert_eq!(queue.taken().contains("was read in part"), held);
+    }
+}
+
+/// The harness submits the notice of a task in the background as a prompt. Nobody typed it, also where a
+/// part of its text was withheld and the adapter reads an empty one. What the person typed stays theirs.
+#[test]
+fn a_notice_with_a_text_that_was_withheld_was_typed_by_nobody() {
+    let deep = format!("\\{}", "x5c".repeat(40));
+    // One with the form of a secret is withheld as well once patterns are looked for.
+    let formed = "postgres://app:Ab3dE5fG7h@db.example/shop";
+    for (said, held) in [
+        ("the build ended", false),
+        (VALUE, false),
+        (formed, false),
+        (&*deep, true),
+    ] {
+        for (begins, typed) in [(TASK_NOTIFICATION, false), ("go on: ", true)] {
+            let mut hubbed = hubbed(Vec::new(), Some(guard()));
+            let queue = hubbed.hub.own_queue();
+            let prompt = format!("{begins}{said}");
+            post(
+                &mut hubbed,
+                1,
+                "UserPromptSubmit",
+                json!({ "prompt": prompt }),
+            );
+            let texts = hubbed.texts();
+            let of = |kind: &str| {
+                let kind = format!(r#""kind":"{kind}""#);
+                texts.iter().filter(|text| text.contains(&kind)).count()
+            };
+            assert_eq!(of("turn.started"), 1, "{texts:?}");
+            assert_eq!(of("turn.reported"), usize::from(typed), "{texts:?}");
+            assert!(!held || queue.taken().contains("was read in part"));
+        }
     }
 }
 
