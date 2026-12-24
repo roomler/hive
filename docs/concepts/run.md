@@ -8,7 +8,7 @@ Cluster: how work is shaped · Related: [Agent](agent.md), [Swarm](swarm.md), [W
 
 ## What it is
 
-A run begins when something asks for work and ends when the **goal** is met, given up, failed or stopped, when the run is closed because nothing happened on it for a set time and nobody said what became of its goal, or when it is not started: its plan was rejected or its item expired, so no agent of the work starts, and the run ends as `not_started`. A person or a rule stops a run, and a person or a rule rejects its plan, with one command that writes `plan.rejected` and the run's end. Everything that happens because of that request belongs to the run: the plan, the coordinator, every worker at every depth, every rotation, every tool call, every task and every artifact.
+A run begins when something asks for work and ends when the **goal** is met, given up, failed or stopped, when the run is closed because nothing happened on it for a set time and nobody said what became of its goal, or when it is not started: its plan was rejected or its item expired, so no agent of the work starts, and the run ends as `not_started`. A run that a launch of a session opened ends so as well where the session never began. A person or a rule stops a run, and a person or a rule rejects its plan, with one command that writes `plan.rejected` and the run's end. Everything that happens because of that request belongs to the run: the plan, the coordinator, every worker at every depth, every rotation, every tool call, every task and every artifact.
 
 A run has:
 

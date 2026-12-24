@@ -13,11 +13,20 @@
 //!
 //! | Seam | What it gives | Its owner |
 //! |---|---|---|
-//! | placement | where the session runs, its model, effort and account, and the run and agent that it starts in | B36, the router's enforcement |
+//! | placement | where the session runs, its model, effort and account, and what started its agent in a run that the asker names | B36, the router's enforcement |
 //! | workspace | the folder of the project's workspace on this node | B27, the project tree |
 //! | profile | the home of the account's profile on this node | B31, accounts |
 //! | logins | how the session signs in to its account | B29, the vault |
 //! | definitions | the person's definition of the launch, its role rendered | B11, the registry |
+//! | runs | the versions of the definitions that stand for a run of a project | B11, the registry |
+//!
+//! A launch writes, before `session.launched` and in one append with it, the starts that Hive writes of what
+//! it launches: `agent.started`, and where the body names no run, `run.started` and `run.defined` of a run of
+//! the session's own before it. So no daemon that stops between them leaves a session without its run. The
+//! launch makes the ids of the run and of the agent. The part keeps them with the session, and the adapter is
+//! told them for each hook and each line of it, so what the session reports later stands under this agent
+//! and opens no second one. A run that the body names is used as it is: a launch into a run that the log does
+//! not hold, into one of another project, or into one whose end stands, is refused, and nothing is written.
 //!
 //! The daemon names the program of the harness on its node as setup finds it (B12), and a prompt's
 //! text is kept as a body through the door `stored` (B08's store of bodies, behind B30's
@@ -27,6 +36,7 @@
 //! The hub hands these routes to [`Commands`] by their ids, and turns the installation's setting
 //! `steer` on only where the part runs: the daemon's lines of contract change #320 (B14).
 
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
@@ -41,38 +51,50 @@ use hive_api::server::{Answer, Asking, problem};
 use hive_core::actor::Actor;
 use hive_core::body::BodyRef;
 use hive_core::event::session::{Ended, Interrupted, Launched as LaunchedKind, Prompted};
-use hive_core::event::{Data, Event, EventFields, EventId, Source};
-use hive_core::id::{AgentId, ExternalId, NodeId, ProjectId, RunId, SessionId};
+use hive_core::event::{Data, Event, EventFields, EventId, ReadEvent, Source, agent, run};
+use hive_core::id::{AgentId, ExternalId, NodeId, PersonId, ProjectId, RunId, SessionId};
+use hive_core::name::{AgentName, RoleName, RunName};
 use hive_core::placement::Placement;
-use hive_core::spine::EndCause;
+use hive_core::spine::{AgentRole, EndCause, Hosting, Shape, StepInstance, Trigger};
 use hive_core::time::Timestamp;
-use hive_store::contract::{Appended, StoreError};
+use hive_store::contract::{Appended, Claim, Projection as _, Scope, StoreError, Stored};
+use hive_store::ingest::ROOT;
+use hive_store::projections::tree::Tree;
 
 use hive_claude::launch::control::{Definitions, Logins};
 
 use super::keeper::{REACH, Reach};
-use super::part::{Act, Kept, Launching, Pending, Shared, What, keep_launching, keep_pending};
+use super::part::{
+    Act, Kept, Launching, Pending, Shared, What, each_stored, keep_launching, keep_pending,
+};
 use crate::daemon::parts::Serve;
 use crate::daemon::served::{Command, Decided, Reply, Serving, Writing};
 
-/// Where a launched session runs, and the run and agent that it starts in, as the router's
-/// enforcement decides them (B36). The seam is asked while the command is checked, under the lock
-/// of the hub, where nothing is written: a record of the run and the agent that B36 makes is
-/// written in the command's job, before the record of the launch.
+/// Where a launched session runs, as the router's enforcement decides it (B36), and what started its
+/// agent. The seam is asked while the command is checked, under the lock of the hub, where nothing is
+/// written.
 #[derive(Clone, Debug)]
 pub struct Placed {
-    /// The run of the session.
-    pub run: RunId,
-    /// The agent of the session.
-    pub agent: AgentId,
     /// Where it runs, its model, effort and account.
     pub placement: Placement,
+    /// The agent that started the agent of the session in a run that the asker names. The agent of a run
+    /// of its own has none, whatever this says.
+    pub parent: Option<AgentId>,
+    /// The step that started it, in a run of a workflow that the asker names. An agent with neither is the
+    /// coordinator of its run.
+    pub step: Option<StepInstance>,
 }
 
 /// The placement of a launch: B36's seam.
 pub trait Placing: Send + Sync {
-    /// Where the launch asked for runs, and the run and agent it starts in.
-    fn place(&self, asked: &LaunchBody) -> io::Result<Placed>;
+    /// Where the launch asked for runs, whose agent `agent` starts in the run `run`.
+    fn place(&self, asked: &LaunchBody, run: RunId, agent: AgentId) -> io::Result<Placed>;
+}
+
+/// The definitions that stand for the runs that launches open: a seam of B11.
+pub trait Runs: Send + Sync {
+    /// The definitions that stand now for a run of `project`, which `run.defined` names.
+    fn defined(&self, project: ProjectId) -> io::Result<run::Defined>;
 }
 
 /// The workspace of a launch on this node: B27's seam.
@@ -106,6 +128,8 @@ pub struct LaunchSeams {
     pub logins: Option<Arc<dyn Logins>>,
     /// The person's definition of the launch: B11.
     pub definitions: Option<Arc<dyn Definitions>>,
+    /// The definitions that stand for a run: B11.
+    pub runs: Option<Arc<dyn Runs>>,
     /// The program of the harness on this node, by an absolute path, as setup finds it (B12).
     pub program: Option<PathBuf>,
     /// Where the harness reads the settings that the administrator of the machine manages, whether
@@ -150,6 +174,13 @@ impl LaunchSeams {
         }
         if self.definitions.is_none() {
             return Some(missing("definitions", "B11, the registry", LAUNCHES));
+        }
+        if self.runs.is_none() {
+            return Some(missing(
+                "definitions of a run",
+                "B11, the registry",
+                LAUNCHES,
+            ));
         }
         if self.program.is_none() {
             return Some(missing("program of the harness", "B12, setup", LAUNCHES));
@@ -206,6 +237,180 @@ pub struct Recording {
     folder: PathBuf,
     /// What is kept of a launch until it began.
     launching: Option<Launching>,
+    /// The starts that a launch writes before its record.
+    starts: Option<Starts>,
+}
+
+/// The starts that a launch writes before its record: of its agent, and of a run of its own.
+struct Starts {
+    /// The project of the launch.
+    project: ProjectId,
+    /// The id of the start of the agent.
+    id: EventId,
+    /// The start of the agent, whose brief is kept as a body in the job.
+    agent: agent::Started,
+    /// The run of its own that the launch opens, and `None` where the body names a run.
+    run: Option<OwnRun>,
+    /// The runs around the sessions of the run that the body names ([`Recording::beside`]).
+    around: BTreeSet<RunId>,
+}
+
+/// The start of a run of a launch's own.
+struct OwnRun {
+    /// The id of its start.
+    id: EventId,
+    /// The id of the record of its definitions.
+    defined_id: EventId,
+    /// The definitions that stand for it.
+    defined: run::Defined,
+    /// Who asked for the launch, who owns the run.
+    owner: PersonId,
+    /// The names that it may take, in the order in which they are tried.
+    names: Vec<RunName>,
+}
+
+impl Starts {
+    /// The texts of these starts, in their order, in the tree of `fields`, the record of the launch, whose
+    /// first prompt `brief` keeps as a body. A run of its own claims its name first.
+    ///
+    /// The answer where the run that the body names is not one that the launch may join.
+    fn texts(
+        self,
+        writing: &mut dyn Writing,
+        fields: &EventFields,
+        brief: impl FnOnce() -> Result<BodyRef, StoreError>,
+    ) -> Result<Result<Vec<String>, Answer>, StoreError> {
+        let Some(id) = fields.run else {
+            return Err(StoreError::new("a launch has no run"));
+        };
+        let of_the_run = |id, actor, data| EventFields {
+            id,
+            agent: None,
+            session: None,
+            actor,
+            data,
+            ..fields.clone()
+        };
+        let mut texts = Vec::new();
+        if let Some(own) = self.run {
+            let mut held = None;
+            for name in own.names {
+                if writing.writer().claim(self.project, &name, id)? == Claim::Held {
+                    held = Some(name);
+                    break;
+                }
+            }
+            let name = held
+                .ok_or_else(|| StoreError::new("other runs hold every name of the launch's run"))?;
+            let started = run::Started {
+                project: self.project,
+                name,
+                trigger: Trigger::Person,
+                parent: None,
+                step: None,
+                r#loop: None,
+                shape: Some(Shape::OneAgent {}),
+                ticket: None,
+                owner: own.owner,
+            };
+            texts.push(text_of(of_the_run(
+                own.id,
+                fields.actor.clone(),
+                started.into(),
+            ))?);
+            texts.push(text_of(of_the_run(
+                own.defined_id,
+                None,
+                own.defined.into(),
+            ))?);
+        } else if let Some(refusal) = not_joined(writing, id, &self.around, self.project)? {
+            return Ok(Err(refusal));
+        }
+        let started = agent::Started {
+            brief: Some(brief()?),
+            ..self.agent
+        };
+        texts.push(text_of(EventFields {
+            id: self.id,
+            session: None,
+            data: started.into(),
+            ..fields.clone()
+        })?);
+        Ok(Ok(texts))
+    }
+}
+
+/// The refusal of a launch into the run `run` where the log holds no start of it, or one in another project
+/// than `project`, and where the run ended. Whether an end that the log holds still stands is the tree's to
+/// say, since a session that goes on takes back the end of a run that Hive opened around it: so the tree is made
+/// of the events of the run and of the runs `around` its sessions, which may be absorbed into it, where there is
+/// an end, and is not made for a run that never ended.
+fn not_joined(
+    writing: &dyn Writing,
+    run: RunId,
+    around: &BTreeSet<RunId>,
+    project: ProjectId,
+) -> Result<Option<Answer>, StoreError> {
+    let (mut of, mut read) = (None, Ok(()));
+    let mut ended = false;
+    writing.view(&mut |reader| {
+        let each_of_all = |each: &mut dyn FnMut(&Stored)| {
+            let others = around.iter().copied().filter(|other| *other != run);
+            std::iter::once(run)
+                .chain(others)
+                .try_for_each(|run| each_stored(reader, &Scope::Run(run), &mut *each))
+        };
+        read = each_of_all(&mut |stored| {
+            if let ReadEvent::Read(event) = &stored.event {
+                match &event.data {
+                    Data::RunStarted(started) if event.run == Some(run) => {
+                        of = of.or(Some(started.project));
+                    }
+                    Data::RunEnded(_) => ended = true,
+                    _ => {}
+                }
+            }
+        });
+        if ended && read.is_ok() {
+            let mut tree = Tree::default();
+            read = each_of_all(&mut |stored| tree.apply(stored));
+            ended = tree.run(run).is_some_and(|run| run.end.is_some());
+        }
+    });
+    read.map_err(|error| StoreError::new(format!("the run {run} does not read: {error}")))?;
+    Ok(match of {
+        Some(of) if of == project && ended => Some(refused(&format!(
+            "The run {run} has ended, so no session joins it."
+        ))),
+        Some(of) if of == project => None,
+        Some(_) => Some(refused(&format!("The run {run} is of another project."))),
+        None => Some(refused(&format!("Hive holds no run {run}."))),
+    })
+}
+
+/// The text of the event of `fields`.
+pub(super) fn text_of(fields: EventFields) -> Result<String, StoreError> {
+    let event = Event::new(fields)
+        .map_err(|error| StoreError::new(format!("the record does not make: {error}")))?;
+    serde_json::to_string(&event)
+        .map_err(|error| StoreError::new(format!("the record does not write: {error}")))
+}
+
+/// The names that a run of its own of the session `harness_id` may take: that of the ingest for a session
+/// started by hand, `session-` and the first eight letters and digits of the id, and the same with the first
+/// eight of the run's own id.
+fn names_of(harness_id: &ExternalId, run: RunId) -> Vec<RunName> {
+    let first = |text: &str| -> String {
+        let plain = text.chars().filter(char::is_ascii_alphanumeric);
+        plain.map(|c| c.to_ascii_lowercase()).take(8).collect()
+    };
+    // The end of the id of the run is random, where its beginning is the time.
+    let own: String = run.to_string().chars().rev().collect();
+    let name = format!("session-{}", first(harness_id.as_str()));
+    [name.clone(), format!("{name}-{}", first(&own))]
+        .iter()
+        .filter_map(|text| text.parse().ok())
+        .collect()
 }
 
 impl Commands {
@@ -257,10 +462,10 @@ impl Commands {
             if let Some(refusal) = seams.launch_missing() {
                 return Err(refusal);
             }
-            let (launch, kept) = launch_of(
+            let (launch, kept, starts) = launch_of(
                 seams,
                 &self.shared.given.declaration,
-                asked.node,
+                &asked,
                 &body,
                 &mut random,
                 &running.diagnostics,
@@ -269,6 +474,10 @@ impl Commands {
             let launching = Launching {
                 event: id,
                 end: EventId::new(asked.at, random()?),
+                run_end: match starts.run {
+                    Some(_) => Some(EventId::new(asked.at, random()?)),
+                    None => None,
+                },
                 node: asked.node,
                 session: kept.session,
                 run: kept.run,
@@ -287,6 +496,7 @@ impl Commands {
                 what: What::Launch(Box::new(launch), kept),
                 folder: running.launching.clone(),
                 launching: Some(launching),
+                starts: Some(starts),
             });
         }
         let Some(session) = asked.session else {
@@ -368,6 +578,7 @@ impl Commands {
             what,
             folder: holding.pending(),
             launching: None,
+            starts: None,
         })
     }
 }
@@ -388,6 +599,23 @@ impl Recording {
         }
     }
 
+    /// The run that the body of a launch names, and `None` where it names none and for any other command.
+    pub fn joins(&self) -> Option<RunId> {
+        let starts = self.starts.as_ref()?;
+        starts.run.is_none().then_some(self.fields.run)?
+    }
+
+    /// The launch into a run in whose tree `sessions` stand. The run that Hive opened around one of them, where
+    /// it did, is absorbed into the run that the body names or absorbed that one, and its events count for both:
+    /// the job looks at them too as it asks whether the end of the run stands.
+    #[must_use]
+    pub fn beside(mut self, sessions: impl IntoIterator<Item = SessionId>) -> Self {
+        if let Some(starts) = &mut self.starts {
+            starts.around = sessions.into_iter().map(RunId::derived).collect();
+        }
+        self
+    }
+
     /// Writes the event that records the command and hands what it asks to the part, which does
     /// it once the event is kept: the job of the command (`served.rs`). A command that the disk
     /// does not take is refused, and neither recorded nor done.
@@ -403,27 +631,32 @@ impl Recording {
             what,
             folder,
             launching,
+            starts,
         } = self;
+        let body = |text: &str| {
+            let bodies = shared.given.seams.bodies.as_ref();
+            bodies
+                .ok_or_else(|| StoreError::new("the daemon is given no store of bodies"))?
+                .keep(text)
+                .map_err(|error| StoreError::new(format!("the prompt is not kept: {error}")))
+        };
         if let (Some(text), What::Prompt(_, _, prompt, _)) = (text, &what) {
-            let bodies = shared
-                .given
-                .seams
-                .bodies
-                .clone()
-                .ok_or_else(|| StoreError::new("the daemon is given no store of bodies"))?;
-            let body = bodies
-                .keep(&text)
-                .map_err(|error| StoreError::new(format!("the prompt is not kept: {error}")))?;
             fields.data = Data::SessionPrompted(Prompted {
                 prompt: Some(prompt.clone()),
-                body,
+                body: body(&text)?,
             });
         }
-        let event = Event::new(fields)
-            .map_err(|error| StoreError::new(format!("the record does not make: {error}")))?;
-        let id = event.id;
-        let text = serde_json::to_string(&event)
-            .map_err(|error| StoreError::new(format!("the record does not write: {error}")))?;
+        let mut texts = match (starts, &what) {
+            (Some(starts), What::Launch(launch, _)) => {
+                match starts.texts(writing, &fields, || body(&launch.brief))? {
+                    Ok(texts) => texts,
+                    Err(refusal) => return Ok(Decided::Refused(refusal)),
+                }
+            }
+            _ => Vec::new(),
+        };
+        let id = fields.id;
+        texts.push(text_of(fields)?);
         // A launch, a prompt and a stop are kept for the next start of the part before their record
         // is written, so that a daemon killed, or a part stopped, before the act loses none.
         let kept = match &what {
@@ -457,12 +690,13 @@ impl Recording {
                 return Ok(Decided::Refused(not_taken_by_the_disk(&what, &folder)));
             }
         };
-        let appended = writing.writer().append(vec![text]);
+        // The starts of a launch and its record in one append, so that none stands without the others.
+        let appended = writing.writer().append(texts);
         let at = match appended.as_deref() {
             Ok(
                 [
-                    Appended::New(at) | Appended::Replaced { position: at, .. },
                     ..,
+                    Appended::New(at) | Appended::Replaced { position: at, .. },
                 ],
             ) => *at,
             _ => {
@@ -523,6 +757,9 @@ fn uuid_of(random: [u8; hive_core::id::RANDOM_BYTES]) -> ExternalId {
 /// events name the session that `session.launched` names before the harness says anything, also
 /// where the context of observation does not know the launch.
 ///
+/// The run is the one that `body` names, and else one of its own, which only a person opens so: a run that an
+/// agent or a rule starts names what started it, which the body of a launch does not.
+///
 /// The error of a seam is said in the daemon's log (`diagnostics`), not to the client: it may
 /// name a folder of the node.
 ///
@@ -530,24 +767,32 @@ fn uuid_of(random: [u8; hive_core::id::RANDOM_BYTES]) -> ExternalId {
 fn launch_of(
     seams: &LaunchSeams,
     declaration: &Declaration,
-    node: NodeId,
+    asked: &Asked<'_>,
     body: &LaunchBody,
     random: &mut dyn FnMut() -> Result<[u8; hive_core::id::RANDOM_BYTES], Answer>,
     diagnostics: &crate::daemon::diagnostics::Diagnostics,
-) -> Result<(Launch, Kept), Answer> {
+) -> Result<(Launch, Kept, Starts), Answer> {
     let failed = |seam: &str, error: io::Error| {
         diagnostics.say(format!("launched: the {seam} of a launch failed: {error}"));
         refused(&format!(
             "The {seam} of the launch failed; the daemon's log says why."
         ))
     };
-    let (Some(placing), Some(workspaces), Some(profiles)) =
-        (&seams.placement, &seams.workspace, &seams.profile)
-    else {
+    let (Some(placing), Some(workspaces), Some(profiles), Some(runs)) = (
+        &seams.placement,
+        &seams.workspace,
+        &seams.profile,
+        &seams.runs,
+    ) else {
         return Err(refused("A seam of the launch is missing."));
     };
+    let run = match body.run {
+        Some(run) => run,
+        None => RunId::new(asked.at, random()?),
+    };
+    let agent = AgentId::new(asked.at, random()?);
     let placed = placing
-        .place(body)
+        .place(body, run, agent)
         .map_err(|error| failed("placement", error))?;
     let workspace = workspaces
         .workspace(body.project, &placed.placement)
@@ -557,10 +802,47 @@ fn launch_of(
         .map_err(|error| failed("profile", error))?;
     let harness_id = uuid_of(random()?);
     let scope = match declaration.session_ids {
-        IdScope::Node => Some(node),
+        IdScope::Node => Some(asked.node),
         IdScope::Everywhere => None,
     };
     let session = SessionId::derived(&declaration.harness, scope, &harness_id);
+    let own = match (body.run, asked.actor) {
+        (Some(_), _) => None,
+        (None, Some(Actor::Person { person })) => Some(OwnRun {
+            id: EventId::new(asked.at, random()?),
+            defined_id: EventId::new(asked.at, random()?),
+            defined: runs
+                .defined(body.project)
+                .map_err(|error| failed("definitions of a run", error))?,
+            owner: *person,
+            names: names_of(&harness_id, run),
+        }),
+        (None, _) => {
+            return Err(refused(
+                "Only a person launches a session into a run of its own; name the run that it joins.",
+            ));
+        }
+    };
+    let (parent, step) = match own {
+        Some(_) => (None, None),
+        None => (placed.parent, placed.step),
+    };
+    let starts = Starts {
+        project: body.project,
+        id: EventId::new(asked.at, random()?),
+        agent: agent::Started {
+            name: name_of(parent.is_none() && step.is_none(), body.role.as_ref())?,
+            parent,
+            step,
+            template: None,
+            role: body.role.clone().map(|role| AgentRole::Role { role }),
+            hosting: Hosting::OwnSession,
+            brief: None,
+            worker: None,
+        },
+        run: own,
+        around: BTreeSet::new(),
+    };
     let mut launch = Launch::new(
         session,
         placed.placement,
@@ -573,11 +855,24 @@ fn launch_of(
     launch.prompt = Some(uuid_of(random()?));
     let kept = Kept {
         session,
-        run: placed.run,
-        agent: placed.agent,
+        run,
+        agent,
         reach: String::new(),
     };
-    Ok((launch, kept))
+    Ok((launch, kept, starts))
+}
+
+/// The name of the agent of a launch in the role `role`: that of the root of a run where it is the
+/// `coordinator`, and otherwise that of its role, or `worker` where it has none. Of two agents of one name the
+/// tree tells the address.
+fn name_of(coordinator: bool, role: Option<&RoleName>) -> Result<AgentName, Answer> {
+    let name = match role {
+        _ if coordinator => ROOT,
+        Some(role) => role.as_str(),
+        None => "worker",
+    };
+    name.parse()
+        .map_err(|_| refused("The role of the launch is no name of an agent."))
 }
 
 /// The answer to a command that the disk of Hive's home did not take. A stop says how the session is
@@ -650,12 +945,22 @@ impl Serve for Commands {
             node: serving.state.installation.node,
             at: serving.state.at,
         };
-        match self.asked(asked) {
-            Ok(recording) => Reply::Command(Command::new(
-                move |writing| recording.record(writing),
-                conflict(),
-            )),
-            Err(answer) => Reply::Whole(answer),
+        let mut recording = match self.asked(asked) {
+            Ok(recording) => recording,
+            Err(answer) => return Reply::Whole(answer),
+        };
+        if let Some(run) = recording.joins() {
+            match serving.state.views.run_tree(run) {
+                Ok(tree) => {
+                    let sessions = tree.into_iter().flat_map(|tree| tree.sessions);
+                    recording = recording.beside(sessions.map(|view| view.session.id));
+                }
+                Err(unread) => return Reply::Whole(problem(&unread, &[])),
+            }
         }
+        Reply::Command(Command::new(
+            move |writing| recording.record(writing),
+            conflict(),
+        ))
     }
 }

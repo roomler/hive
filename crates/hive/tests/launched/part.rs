@@ -10,7 +10,7 @@ use std::io::{self, BufRead as _, BufReader};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::ThreadId;
@@ -19,7 +19,7 @@ use std::time::Duration;
 use hive::daemon::diagnostics::Diagnostics;
 use hive::daemon::hub::NotWritten;
 use hive::daemon::launched::commands::{
-    Asked, Bodies, Commands, LaunchSeams, Placed, Placing, Profiles, Recording, Workspaces,
+    Asked, Bodies, Commands, LaunchSeams, Placed, Placing, Profiles, Recording, Runs, Workspaces,
 };
 use hive::daemon::launched::keeper::{
     ARRIVED, Ask, REACH, Reach, Record, STREAM, TREE, Tell, start_of,
@@ -34,14 +34,14 @@ use hive::daemon::parts::{Known, Log, Part, With};
 use hive::daemon::served::{Decided, Flight, Handing, OverStore, PartJob, Write, Writing};
 use hive::daemon::sources::SystemClock;
 use hive_adapter::{
-    AdapterLevel, Capability, Cx, HarnessVersion, Known as KnownSessions, Launch, Observed,
-    OpenCall, Standing as Stands, Tree,
+    Adapter as _, AdapterLevel, Capability, Cx, HarnessVersion, Input, Known as KnownSessions,
+    Launch, Observed, OpenCall, Standing as Stands, Tree,
 };
 use hive_api::contract::launch::LaunchBody;
 use hive_api::contract::proof::ProofKey;
 use hive_api::server::Answer;
 use hive_api::server::read::World;
-use hive_claude::adapter::{declaration, harness};
+use hive_claude::adapter::{ClaudeCode, declaration, harness};
 use hive_claude::launch::args::Definition;
 use hive_claude::launch::control::{Definitions, Judged, Logins, Observing};
 use hive_claude::launch::env::Login;
@@ -53,16 +53,22 @@ use hive_core::body::BodyRef;
 use hive_core::clock::{Clock, SeededEntropy, SimulatedClock};
 use hive_core::event::permission::{PermissionVerdict, Requested};
 use hive_core::event::{
-    Data, Event, EventFields, EventId, EventKey, KindName, ReadEvent, Source, turn,
+    Data, Event, EventFields, EventId, EventKey, KindName, ReadEvent, Source, run, turn,
 };
 use hive_core::id::{
     AccountFingerprint, AgentId, ExternalId, NodeId, PersonId, ProjectId, RANDOM_BYTES, RunId,
     SessionId, TurnId, WorkspaceId,
 };
+use hive_core::name::RunName;
 use hive_core::placement::{AccountRef, Placement, PlacementFields};
-use hive_core::spine::{EndCause, TurnEndCause};
+use hive_core::plan::DefinitionVersion;
+use hive_core::spine::{EndCause, RunOutcome, Shape, Trigger, TurnEndCause};
 use hive_core::time::Timestamp;
-use hive_store::contract::{Entry, MemoryStore, Reader, Scope, Store as _, StoreId, Writer};
+use hive_store::contract::{
+    Appended, Claim, Entry, MemoryStore, Reader, Scope, Store as _, StoreError, StoreId, Writer,
+    catch_up,
+};
+use hive_store::ingest::Ingest;
 use hive_testkit::fake::claude::HARNESS;
 use hive_testkit::fake::install::{Folder, Installed, Reached};
 use hive_testkit::fake::orphan::Orphans;
@@ -404,8 +410,25 @@ impl Observing for HeldLater {
     }
 }
 
-/// The placement of the tests: one run, a new agent for each launch.
-struct Placements(Mutex<u8>);
+/// The placement of the tests, which says that this agent started that of each launch.
+struct Placements(Option<AgentId>);
+
+/// The definitions that stand for a run of the tests: a router that Hive ships.
+struct Shipped;
+
+impl Runs for Shipped {
+    fn defined(&self, _: ProjectId) -> io::Result<run::Defined> {
+        let version = format!("sha256:{}", "ab".repeat(32));
+        Ok(run::Defined {
+            definitions: vec![run::Definition::Router {
+                origin: run::DefinitionOrigin::Shipped {},
+                version: DefinitionVersion::new(
+                    ExternalId::from_reported(&version).expect("a version"),
+                ),
+            }],
+        })
+    }
+}
 
 /// The account under which the tests place their sessions.
 fn placed_account() -> AccountRef {
@@ -416,12 +439,10 @@ fn placed_account() -> AccountRef {
 }
 
 impl Placing for Placements {
-    fn place(&self, _asked: &LaunchBody) -> io::Result<Placed> {
-        let mut count = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        *count += 1;
+    fn place(&self, _: &LaunchBody, _: RunId, _: AgentId) -> io::Result<Placed> {
         Ok(Placed {
-            run: RunId::new(at(), [1; RANDOM_BYTES]),
-            agent: AgentId::new(at(), [*count; RANDOM_BYTES]),
+            parent: self.0,
+            step: None,
             placement: Placement::new(PlacementFields::Observed {
                 harness: harness(),
                 node: NodeId::new(at(), [7; RANDOM_BYTES]),
@@ -496,11 +517,12 @@ fn every_seam(home: &Path) -> LaunchSeams {
         .after;
     std::fs::write(home.join("profile").join("settings.json"), settings).expect("the settings");
     LaunchSeams {
-        placement: Some(Arc::new(Placements(Mutex::new(0)))),
+        placement: Some(Arc::new(Placements(None))),
         workspace: Some(Arc::clone(&folders) as Arc<dyn Workspaces>),
         profile: Some(folders),
         logins: Some(Arc::new(OwnLogin)),
         definitions: Some(Arc::new(NoRole)),
+        runs: Some(Arc::new(Shipped)),
         program: Some(hive_testkit::fake::args::program().unwrap_or_else(|why| panic!("{why:?}"))),
         managed: Vec::new(),
         bodies: Some(Arc::new(Texts::default())),
@@ -1080,7 +1102,7 @@ fn a_launch_is_refused_naming_the_first_seam_that_the_daemon_is_not_given() {
     let home = Home::new("launched-part-seams").expect("a folder");
     let daemon = Daemon::new(home.folder());
     let every = every_seam(home.folder());
-    let steps: [(&str, Give); 7] = [
+    let steps: [(&str, Give); 8] = [
         ("placement (B36", |seams, every| {
             seams.placement.clone_from(&every.placement)
         }),
@@ -1095,6 +1117,9 @@ fn a_launch_is_refused_naming_the_first_seam_that_the_daemon_is_not_given() {
         }),
         ("definitions (B11", |seams, every| {
             seams.definitions.clone_from(&every.definitions);
+        }),
+        ("definitions of a run (B11", |seams, every| {
+            seams.runs.clone_from(&every.runs);
         }),
         ("program of the harness (B12", |seams, every| {
             seams.program.clone_from(&every.program);
@@ -1662,10 +1687,8 @@ fn a_launch_keeps_its_session_before_its_keeper_starts_so_that_a_daemon_killed_a
     daemon.within("the session takes its brief", || {
         taken.count(session) > 0 && stream_lines(&folder).len() >= 2
     });
-    let placed = BTreeSet::from([(
-        Some(RunId::new(at(), [1; RANDOM_BYTES])),
-        Some(AgentId::new(at(), [1; RANDOM_BYTES])),
-    )]);
+    let launch = of_kind(&daemon, "session.launched").remove(0);
+    let placed = BTreeSet::from([(launch.run, launch.agent)]);
     assert_eq!(
         taken.trees(session),
         placed,
@@ -1801,6 +1824,1026 @@ fn a_launch_that_fails_before_its_keeper_starts_keeps_nothing() {
     daemon.within("the launch is recorded as one that never began", || {
         ends(&daemon) == ["lost"] && left_launching(home.folder()) == 0
     });
+    assert_eq!(
+        run_ends(&daemon),
+        [RunOutcome::NotStarted],
+        "the run of a launch that failed stands for ever: look at not_begun in crates/hive/src/daemon/launched/part.rs"
+    );
+}
+
+/// The events of the kind `kind` that the store of `daemon` holds, in their order.
+fn of_kind(daemon: &Daemon, kind: &str) -> Vec<Event> {
+    let stores = daemon.memory.0.lock().expect("the store");
+    events(&stores.written.reader())
+        .iter()
+        .map(|text| match text.parse::<ReadEvent>() {
+            Ok(ReadEvent::Read(event)) => *event,
+            _ => panic!("an event of the store does not read"),
+        })
+        .filter(|event| event.data.name() == kind)
+        .collect()
+}
+
+/// A writer that counts the events of each append.
+struct Counting(MemoryStore, Vec<usize>);
+
+impl Writer for Counting {
+    fn store(&self) -> StoreId {
+        Writer::store(&self.0)
+    }
+
+    fn append(&mut self, batch: Vec<String>) -> Result<Vec<Appended>, StoreError> {
+        self.1.push(batch.len());
+        self.0.append(batch)
+    }
+
+    fn claim(&mut self, of: ProjectId, name: &RunName, run: RunId) -> Result<Claim, StoreError> {
+        self.0.claim(of, name, run)
+    }
+}
+
+/// A launch writes the start of a run of its own, its definitions, the start of its agent and its record in
+/// one append, all in one tree, so that no daemon that stops between them leaves a session without its run.
+#[test]
+fn a_launch_opens_its_run_and_its_agent_in_one_append_with_its_record() {
+    let home = Home::new("launched-part-opens").expect("a folder");
+    let daemon = Daemon::new(home.folder());
+    let mut launched = part(
+        every_seam(home.folder()),
+        home.folder(),
+        &Arc::new(Taken::default()),
+    );
+    daemon.start(&mut launched);
+    let body = launch_body("Pick the apples.");
+    let launch = recording(&launched, "sessions.launch", None, &body)
+        .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status));
+    let harness_id = launch.harness_id().expect("an id").clone();
+    drop(launched);
+    let store = StoreId::new(hive_core::clock::Draw::given(at(), [12; RANDOM_BYTES]));
+    let mut counting = Counting(MemoryStore::new(store), Vec::new());
+    let reader = counting.0.reader();
+    let decided = launch
+        .record(&mut OverStore::new(&mut counting, reader))
+        .expect("a record");
+    assert_eq!(
+        counting.1,
+        [4],
+        "the starts and the record are not one append: look at record in crates/hive/src/daemon/launched/commands.rs"
+    );
+    let texts = events(&counting.0.reader());
+    let read: Vec<Event> = texts
+        .iter()
+        .map(|text| match text.parse::<ReadEvent>() {
+            Ok(ReadEvent::Read(event)) => *event,
+            _ => panic!("an event of the launch does not read"),
+        })
+        .collect();
+    let [run_start, defined, agent_start, record] = read.as_slice() else {
+        panic!("a launch writes {} events", read.len());
+    };
+    let Data::RunStarted(run) = &run_start.data else {
+        panic!("the run starts first");
+    };
+    let person = PersonId::new(at(), [5; RANDOM_BYTES]);
+    assert_eq!(run_start.actor, Some(Actor::Person { person }));
+    assert_eq!((run.owner, run.trigger), (person, Trigger::Person));
+    assert_eq!(run.project, ProjectId::new(at(), [6; RANDOM_BYTES]));
+    assert_eq!(run.shape, Some(Shape::OneAgent {}));
+    assert_eq!(
+        run.name.as_str(),
+        format!("session-{}", &harness_id.as_str()[..8])
+    );
+    let Data::RunDefined(definitions) = &defined.data else {
+        panic!("the definitions of the run come right after its start");
+    };
+    assert_eq!(definitions.definitions.len(), 1);
+    let Data::AgentStarted(agent) = &agent_start.data else {
+        panic!("the agent starts before its session is launched");
+    };
+    assert_eq!(agent.name.as_str(), "coordinator");
+    assert!(agent.parent.is_none() && agent.worker.is_none() && agent.brief.is_some());
+    assert!(matches!(record.data, Data::SessionLaunched(_)));
+    assert!(
+        matches!(decided, Decided::Recorded { event, .. } if event == record.id),
+        "the command is answered with another event than its record"
+    );
+    assert!(record.run.is_some() && record.agent.is_some());
+    for start in [run_start, defined, agent_start] {
+        assert_eq!(start.run, record.run, "a start of another run");
+        assert_eq!((start.at, start.node), (record.at, record.node));
+    }
+    assert_eq!(agent_start.agent, record.agent);
+}
+
+/// What the daemon knows of the sessions for the hooks, over what the part holds.
+struct Holds(hive::daemon::launched::part::Versions);
+
+impl KnownSessions for Holds {
+    fn session(&self, harness_id: &ExternalId) -> Option<Tree> {
+        self.0.tree(HARNESS, harness_id.as_str())
+    }
+
+    fn ended(&self, _: SessionId) -> Option<EndCause> {
+        None
+    }
+
+    fn started(&self, _: SessionId) -> bool {
+        false
+    }
+}
+
+/// The tree of what the store of `daemon` holds.
+fn tree_of(stores: &Stores) -> hive_store::projections::tree::Tree {
+    let mut tree = hive_store::projections::tree::Tree::default();
+    catch_up(&mut tree, &stores.written.reader(), None).expect("the store reads");
+    tree
+}
+
+/// Takes the hook `point` of the session `harness_id` as the daemon does: the adapter observes it over what
+/// `part` holds, and the ingest takes what it gives.
+fn hook(daemon: &Daemon, part: &Launched, harness_id: &ExternalId, point: &str, more: &str) {
+    hook_after(daemon, part.versions(), 0, harness_id, point, more);
+}
+
+/// [`hook`] over what `versions` hold, `millis` milliseconds after the time of the tests.
+fn hook_after(
+    daemon: &Daemon,
+    versions: hive::daemon::launched::part::Versions,
+    millis: u64,
+    harness_id: &ExternalId,
+    point: &str,
+    more: &str,
+) {
+    let input = format!(
+        r#"{{"hook_event_name":"{point}","session_id":"{}","prompt_id":"p1","cwd":"/work/orchard"{more}}}"#,
+        harness_id.as_str()
+    );
+    let node = NodeId::new(at(), [7; RANDOM_BYTES]);
+    let clock = SimulatedClock::new(at());
+    clock.advance(hive_core::time::Duration::from_millis(millis).expect("a duration"));
+    let entropy = SeededEntropy::new(SEED.fetch_add(1, Ordering::SeqCst));
+    let known = Holds(versions);
+    let observed = ClaudeCode::observing()
+        .observe(
+            Input::new(&Source::Hook, input.as_bytes()),
+            &Cx::new(node, &clock, &entropy, &known),
+        )
+        .unwrap_or_else(|_| panic!("the hook {point} is not observed"));
+    assert!(
+        !observed.events.is_empty(),
+        "the hook {point} gives nothing"
+    );
+    let ingest = Ingest::new(hive_store::ingest::Home {
+        node,
+        person: PersonId::new(at(), [5; RANDOM_BYTES]),
+        unfiled: ProjectId::new(at(), [44; RANDOM_BYTES]),
+    });
+    let mut stores = daemon.memory.0.lock().expect("the store");
+    stores.commit();
+    let tree = tree_of(&stores);
+    ingest
+        .take(
+            observed.events,
+            &tree,
+            &mut stores.written,
+            &clock,
+            &entropy,
+        )
+        .expect("the ingest takes the hook");
+}
+
+/// The hooks of a launched session stand under the run and the agent that its launch started, also those
+/// that come after a restart of the daemon: no second run and no second agent stand beside them.
+#[test]
+fn the_first_hooks_of_a_launched_session_open_no_second_run_and_no_second_agent() {
+    let home = Home::new("launched-part-first-hooks").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    for restarted in [false, true] {
+        let daemon = Daemon::new(home.folder()).with_kit(&kit, turns(1));
+        let mut first = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
+        daemon.start(&mut first);
+        let session = daemon
+            .ask(
+                &first,
+                "sessions.launch",
+                None,
+                &launch_body("Pick the apples."),
+            )
+            .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status))
+            .expect("a launch names its session");
+        daemon.within("the launch began", || {
+            kept_folders(home.folder()).contains_key(&session) && left_launching(home.folder()) == 0
+        });
+        let folder = kept_folders(home.folder())
+            .remove(&session)
+            .expect("a folder");
+        let kept: hive::daemon::launched::part::Kept =
+            serde_json::from_slice(&std::fs::read(folder.join(KEPT)).expect("the record"))
+                .expect("JSON");
+        let reach: serde_json::Value = serde_json::from_str(&kept.reach).expect("JSON");
+        let harness_id =
+            ExternalId::from_reported(reach["session"].as_str().expect("an id")).expect("an id");
+        let holds = if restarted {
+            drop(first);
+            let mut again = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
+            daemon.start(&mut again);
+            again
+        } else {
+            first
+        };
+        hook(
+            &daemon,
+            &holds,
+            &harness_id,
+            "SessionStart",
+            r#","source":"startup""#,
+        );
+        hook(
+            &daemon,
+            &holds,
+            &harness_id,
+            "UserPromptSubmit",
+            r#","prompt":"Pick the apples.""#,
+        );
+        let launch = of_kind(&daemon, "session.launched").remove(0);
+        let (run, agent) = (launch.run.expect("a run"), launch.agent.expect("an agent"));
+        assert_eq!(of_kind(&daemon, "session.started").len(), 1);
+        for kind in ["run.started", "run.defined", "agent.started"] {
+            assert_eq!(
+                of_kind(&daemon, kind).len(),
+                1,
+                "a second {kind} of one session, restarted {restarted}"
+            );
+        }
+        let tree = tree_of(&daemon.memory.0.lock().expect("the store"));
+        assert_eq!(tree.runs().len(), 1, "one run, restarted {restarted}");
+        assert_eq!(
+            tree.agents(run).len(),
+            1,
+            "one agent, restarted {restarted}"
+        );
+        assert_eq!(tree.run_and_agent(session), Some((run, agent)));
+    }
+}
+
+/// The text of an event of Hive's own of the run `run`, `millis` milliseconds after the time of the tests.
+fn of_a_run(run: RunId, millis: i64, actor: Option<Actor>, data: Data) -> String {
+    let event = Event::new(EventFields {
+        id: EventId::new(
+            at(),
+            [SEED_OF_EVENTS.fetch_add(1, Ordering::SeqCst); RANDOM_BYTES],
+        ),
+        at: Timestamp::from_unix_millis(at().unix_millis() + millis).expect("a time"),
+        node: NodeId::new(at(), [7; RANDOM_BYTES]),
+        source: Source::Hive,
+        run: Some(run),
+        agent: None,
+        session: None,
+        turn: None,
+        actor,
+        data,
+    });
+    serde_json::to_string(&event.expect("an event of a run")).expect("JSON")
+}
+
+/// The bytes of the ids of [`of_a_run`], far from those that the tests name themselves.
+static SEED_OF_EVENTS: AtomicU8 = AtomicU8::new(100);
+
+/// The person of the tests.
+fn person() -> PersonId {
+    PersonId::new(at(), [5; RANDOM_BYTES])
+}
+
+/// The text of the start of the run `run` of the person in the project of the launches.
+fn started_run(run: RunId, name: &str) -> String {
+    let started = run::Started {
+        project: ProjectId::new(at(), [6; RANDOM_BYTES]),
+        name: name.parse().expect("a name"),
+        trigger: Trigger::Person,
+        parent: None,
+        step: None,
+        r#loop: None,
+        shape: Some(Shape::OneAgent {}),
+        ticket: None,
+        owner: person(),
+    };
+    let actor = Actor::Person { person: person() };
+    of_a_run(run, 0, Some(actor), started.into())
+}
+
+/// The text of the end of the run `run` with this outcome, a second after the time of the tests.
+fn ended_run(run: RunId, outcome: RunOutcome) -> String {
+    let person = Actor::Person { person: person() };
+    let actor = (outcome == RunOutcome::Stopped).then_some(person);
+    of_a_run(run, 1_000, actor, run::Ended { outcome }.into())
+}
+
+/// A launch into a run whose end stands is refused and writes nothing, whatever the outcome. The end of a
+/// run that Hive opened around a session started by hand is taken back once that session goes on, and a
+/// launch into it is taken then.
+#[test]
+fn a_launch_into_a_run_that_ended_is_refused_until_the_run_goes_on() {
+    let home = Home::new("launched-part-into-ended").expect("a folder");
+    let daemon = Daemon::new(home.folder());
+    let mut seams = every_seam(home.folder());
+    let parent = AgentId::new(at(), [31; RANDOM_BYTES]);
+    seams.placement = Some(Arc::new(Placements(Some(parent))));
+    let mut launched = part(seams, home.folder(), &Arc::new(Taken::default()));
+    daemon.start(&mut launched);
+    let into = |run: RunId, project: ProjectId| {
+        let mut body = launch_body("Pick the pears.");
+        body["run"] = serde_json::json!(run);
+        body["project"] = serde_json::json!(project);
+        recording(&launched, "sessions.launch", None, &body)
+            .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status))
+    };
+    let outcomes = [
+        ("met", RunOutcome::Met),
+        ("stopped", RunOutcome::Stopped),
+        ("not-started", RunOutcome::NotStarted),
+    ];
+    let project = ProjectId::new(at(), [6; RANDOM_BYTES]);
+    let mut ended = Vec::new();
+    for (count, (name, outcome)) in (40..).zip(outcomes) {
+        let run = RunId::new(at(), [count; RANDOM_BYTES]);
+        let mut stores = daemon.memory.0.lock().expect("the store");
+        (stores.written)
+            .append(vec![started_run(run, name), ended_run(run, outcome)])
+            .expect("the store takes it");
+        drop(stores);
+        ended.push((name, into(run, project)));
+    }
+    // The run around a session that the person started by hand, which the ingest files as it does any other.
+    let by_hand = ExternalId::from_reported("by-hand").expect("an id");
+    hook(
+        &daemon,
+        &launched,
+        &by_hand,
+        "SessionStart",
+        r#","source":"startup""#,
+    );
+    let adopted = RunId::derived(SessionId::derived(&harness(), None, &by_hand));
+    let unfiled = ProjectId::new(at(), [44; RANDOM_BYTES]);
+    let (stopped, goes_on) = (into(adopted, unfiled), into(adopted, unfiled));
+    let versions = launched.versions();
+    // The part goes first, so that none of the launches begins.
+    drop(launched);
+    let record = |launch: Recording| {
+        let before = daemon.memory.kinds().len();
+        let decided = daemon.memory.run(|writing| launch.record(writing));
+        let wrote = daemon.memory.kinds().len() - before;
+        (decided.expect("a decision"), wrote)
+    };
+    let mut stores = daemon.memory.0.lock().expect("the store");
+    (stores.written)
+        .append(vec![ended_run(adopted, RunOutcome::Stopped)])
+        .expect("the store takes it");
+    drop(stores);
+    ended.push(("around a session by hand", stopped));
+    for (name, launch) in ended {
+        let (Decided::Refused(answer), wrote) = record(launch) else {
+            panic!("a launch into a run that ended is taken: {name}");
+        };
+        assert_eq!((answer.status, wrote), (422, 0), "{name}");
+        assert!(
+            String::from_utf8_lossy(&answer.body).contains("has ended"),
+            "{name}"
+        );
+    }
+    hook_after(
+        &daemon,
+        versions,
+        2_000,
+        &by_hand,
+        "UserPromptSubmit",
+        r#","prompt":"Go on.""#,
+    );
+    let (decided, wrote) = record(goes_on);
+    assert!(
+        matches!(decided, Decided::Recorded { .. }),
+        "a launch into a run that went on is refused: look at not_joined in crates/hive/src/daemon/launched/commands.rs"
+    );
+    assert_eq!(wrote, 2, "the start of the agent and the record");
+}
+
+/// The run around a session that the person started by hand is open again where that conversation went on under a
+/// new id of the harness: the run around the later session is absorbed into it. A launch joins it then, by the
+/// name of either run, once it is told the sessions of the run, and none does once the later session's run
+/// ended, whether or not the first run holds an end of its own.
+#[test]
+fn a_launch_joins_a_run_that_goes_on_in_a_run_absorbed_into_it() {
+    for ended_before in [true, false] {
+        joins_through_an_absorbed_run(ended_before);
+    }
+}
+
+fn joins_through_an_absorbed_run(ended_before: bool) {
+    let home = Home::new("launched-part-absorbed").expect("a folder");
+    let daemon = Daemon::new(home.folder());
+    let mut seams = every_seam(home.folder());
+    let parent = AgentId::new(at(), [31; RANDOM_BYTES]);
+    seams.placement = Some(Arc::new(Placements(Some(parent))));
+    let mut launched = part(seams, home.folder(), &Arc::new(Taken::default()));
+    daemon.start(&mut launched);
+    let id = |text: &str| ExternalId::from_reported(text).expect("an id");
+    let sessions =
+        ["by-hand", "went-on"].map(|text| SessionId::derived(&harness(), None, &id(text)));
+    let [run, later] = sessions.map(RunId::derived);
+    let into = |run: RunId| {
+        let mut body = launch_body("Pick the pears.");
+        body["run"] = serde_json::json!(run);
+        body["project"] = serde_json::json!(ProjectId::new(at(), [44; RANDOM_BYTES]));
+        let launch = recording(&launched, "sessions.launch", None, &body)
+            .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status));
+        assert_eq!(launch.joins(), Some(run));
+        launch.beside(sessions)
+    };
+    let (open, ended) = ([into(run), into(later)], [into(run), into(later)]);
+    let versions = [launched.versions(), launched.versions()];
+    // The part goes first, so that none of the launches begins.
+    drop(launched);
+    let [first, second] = versions;
+    let source = |how: &str| format!(r#","source":"{how}""#);
+    let of = "SessionStart";
+    hook_after(&daemon, first, 0, &id("by-hand"), of, &source("startup"));
+    let append = |text: String| {
+        daemon
+            .memory
+            .run(|writing| writing.writer().append(vec![text]).map(|_| ()))
+            .expect("the store takes it");
+    };
+    if ended_before {
+        append(ended_run(run, RunOutcome::Stopped));
+    }
+    hook_after(
+        &daemon,
+        second,
+        3_000,
+        &id("went-on"),
+        of,
+        &source("resume"),
+    );
+    let start = of_kind(&daemon, "session.started").pop().expect("a start");
+    append(resumed(&start, id("by-hand")));
+    for launch in open {
+        let decided = daemon.memory.run(|writing| launch.record(writing));
+        assert!(
+            matches!(decided, Ok(Decided::Recorded { .. })),
+            "a launch into a run that went on is refused: look at not_joined in crates/hive/src/daemon/launched/commands.rs"
+        );
+    }
+    let person = Actor::Person { person: person() };
+    let outcome = RunOutcome::Stopped;
+    append(of_a_run(
+        later,
+        9_000,
+        Some(person),
+        run::Ended { outcome }.into(),
+    ));
+    for launch in ended {
+        let decided = daemon.memory.run(|writing| launch.record(writing));
+        assert!(
+            matches!(decided, Ok(Decided::Refused(answer)) if answer.status == 422),
+            "a launch into a run that ended with the run absorbed into it is taken"
+        );
+    }
+}
+
+/// The text of the report of the importer that the session of `start` resumed the conversation `earlier`.
+fn resumed(start: &Event, earlier: ExternalId) -> String {
+    use hive_core::event::ReportKey;
+    use hive_core::event::session::{Derivation, DerivedHow, ReportOn, Reported};
+
+    let source = Source::TranscriptImport;
+    let key = ReportKey {
+        about: start.id,
+        kind: KindName::of::<Reported>(),
+        source: source.clone(),
+    };
+    let on = ReportOn::Started {
+        model: None,
+        effort: None,
+        account: None,
+        derived_from: Some(vec![Derivation {
+            how: DerivedHow::Resumed,
+            session: earlier,
+        }]),
+    };
+    let report = Event::new(EventFields {
+        id: EventId::reported(&key),
+        source,
+        data: Reported {
+            about: start.id,
+            on,
+        }
+        .into(),
+        actor: None,
+        ..(**start).clone()
+    });
+    serde_json::to_string(&report.expect("a report")).expect("JSON")
+}
+
+/// The definitions of a launch, which say that they are asked for, wait until the test lets them go, and
+/// then do not read.
+struct Waits {
+    asked: AtomicBool,
+    go: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Definitions for Waits {
+    fn definition(&self, _: &Launch) -> io::Result<Definition> {
+        self.asked.store(true, Ordering::SeqCst);
+        let go = self.go.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = go.recv_timeout(WAIT);
+        Err(io::Error::other("the definition of the test does not read"))
+    }
+}
+
+/// The person stops a session while its launch is under way, and the launch then fails: the session has the
+/// one end that the stop wrote, and the run that the launch opened ends too, once, also after a restart. So it
+/// does where the person prompted the session after the stop.
+#[test]
+fn a_launch_that_fails_under_a_stop_ends_its_run() {
+    for then_prompted in [false, true] {
+        fails_under_a_stop(then_prompted);
+    }
+}
+
+fn fails_under_a_stop(then_prompted: bool) {
+    let home = Home::new("launched-part-stop-under-launch").expect("a folder");
+    let kit = installed(home.folder());
+    let daemon = Daemon::new(home.folder());
+    let (go, waits) = mpsc::channel();
+    let definitions = Arc::new(Waits {
+        asked: AtomicBool::new(false),
+        go: Mutex::new(waits),
+    });
+    let mut seams = every_seam(home.folder());
+    seams.definitions = Some(Arc::clone(&definitions) as Arc<dyn Definitions>);
+    let mut first = part(seams, &kit, &Arc::new(Taken::default()));
+    daemon.start(&mut first);
+    let launch = launch_body("Pick the apples.");
+    let session = daemon
+        .ask(&first, "sessions.launch", None, &launch)
+        .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status));
+    daemon.within("the launch is under way", || {
+        definitions.asked.load(Ordering::SeqCst)
+    });
+    daemon
+        .ask(&first, "sessions.stop", session, &serde_json::json!({}))
+        .unwrap_or_else(|answer| panic!("the stop is refused: {}", answer.status));
+    if then_prompted {
+        let prompt = serde_json::json!({ "text": "Go on." });
+        daemon
+            .ask(&first, "sessions.prompt", session, &prompt)
+            .unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status));
+    }
+    go.send(()).expect("the launch goes on");
+    daemon.within("the launch is kept no longer", || {
+        left_launching(home.folder()) == 0
+    });
+    drop(first);
+    let mut again = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
+    daemon.start(&mut again);
+    assert_eq!(ends(&daemon), ["stopped"]);
+    assert_eq!(
+        run_ends(&daemon),
+        [RunOutcome::NotStarted],
+        "look at passed in crates/hive/src/daemon/launched/part.rs"
+    );
+}
+
+/// Definitions that wait as [`Waits`] do, and do not read, for a launch whose brief says that it fails, and
+/// that are none for any other.
+struct WaitsFor(Waits);
+
+impl Definitions for WaitsFor {
+    fn definition(&self, launch: &Launch) -> io::Result<Definition> {
+        if launch.brief.contains("fails") {
+            return self.0.definition(launch);
+        }
+        Ok(Definition::default())
+    }
+}
+
+/// The text of the start of the agent of a second launch, which joined the run `run`.
+fn joined_run(run: RunId) -> String {
+    let started = hive_core::event::agent::Started {
+        name: "worker".parse().expect("a name"),
+        parent: Some(AgentId::new(at(), [31; RANDOM_BYTES])),
+        step: None,
+        template: None,
+        role: None,
+        hosting: hive_core::spine::Hosting::OwnSession,
+        brief: None,
+        worker: None,
+    };
+    let event = Event::new(EventFields {
+        id: EventId::new(at(), [98; RANDOM_BYTES]),
+        at: at(),
+        node: NodeId::new(at(), [7; RANDOM_BYTES]),
+        source: Source::Hive,
+        run: Some(run),
+        agent: Some(AgentId::new(at(), [32; RANDOM_BYTES])),
+        session: None,
+        turn: None,
+        actor: None,
+        data: started.into(),
+    });
+    serde_json::to_string(&event.expect("the start of an agent")).expect("JSON")
+}
+
+/// A launch opens a run, a second launch joins that run while the first is under way, and the first fails: its
+/// session ends, and the run goes on with the session of the second and takes a third.
+#[test]
+fn a_launch_that_fails_leaves_its_run_to_a_launch_that_joined_it() {
+    let home = Home::new("launched-part-opener-fails").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let daemon = Daemon::new(home.folder()).with_kit(&kit, turns(1));
+    let (go, waits) = mpsc::channel();
+    let definitions = Arc::new(WaitsFor(Waits {
+        asked: AtomicBool::new(false),
+        go: Mutex::new(waits),
+    }));
+    let mut seams = every_seam(home.folder());
+    seams.definitions = Some(Arc::clone(&definitions) as Arc<dyn Definitions>);
+    let parent = AgentId::new(at(), [31; RANDOM_BYTES]);
+    seams.placement = Some(Arc::new(Placements(Some(parent))));
+    let taken = Arc::new(Taken::default());
+    let mut launched = part(seams, &kit, &taken);
+    daemon.start(&mut launched);
+    daemon
+        .ask(
+            &launched,
+            "sessions.launch",
+            None,
+            &launch_body("It fails."),
+        )
+        .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status));
+    daemon.within("the launch is under way", || {
+        definitions.0.asked.load(Ordering::SeqCst)
+    });
+    let run = of_kind(&daemon, "run.started")[0].run.expect("a run");
+    let mut body = launch_body("Pick the pears.");
+    body["run"] = serde_json::json!(run);
+    let second = daemon
+        .ask(&launched, "sessions.launch", None, &body)
+        .unwrap_or_else(|answer| panic!("the second launch is refused: {}", answer.status))
+        .expect("a session");
+    go.send(()).expect("the launch goes on");
+    daemon.within("the second session speaks", || taken.count(second) > 0);
+    daemon.within("the launch is kept no longer", || {
+        left_launching(home.folder()) == 0
+    });
+    assert_eq!(ends(&daemon), ["lost"]);
+    assert!(
+        run_ends(&daemon).is_empty(),
+        "the run ends under the second session: look at not_begun in crates/hive/src/daemon/launched/part.rs"
+    );
+    let third = recording(&launched, "sessions.launch", None, &body)
+        .unwrap_or_else(|answer| panic!("the third launch is refused: {}", answer.status));
+    let decided = daemon.memory.run(|writing| third.record(writing));
+    assert!(matches!(decided, Ok(Decided::Recorded { .. })));
+}
+
+/// The same where the end of the first launch was not written before the daemon went: the next start leaves the
+/// run to the launch that joined it meanwhile.
+#[test]
+fn the_next_start_leaves_the_run_of_a_launch_that_never_began_to_one_that_joined_it() {
+    let home = Home::new("launched-part-opener-cut").expect("a folder");
+    let kit = installed(home.folder());
+    let daemon = Daemon::new(home.folder());
+    launch_cut(&daemon, &kit, &daemon.memory);
+    let run = of_kind(&daemon, "run.started")[0].run.expect("a run");
+    daemon.memory.run(|writing| {
+        let texts = vec![joined_run(run)];
+        writing.writer().append(texts).expect("the store takes it");
+    });
+    let mut next = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
+    daemon.start(&mut next);
+    daemon.within("the launch is kept no longer", || {
+        left_launching(home.folder()) == 0
+    });
+    assert_eq!(ends(&daemon), ["lost"]);
+    assert!(run_ends(&daemon).is_empty(), "the run ends under its agent");
+}
+
+/// The writer of the test, which writes `text` before the job number `before` that the part hands it, as a
+/// command recorded then does.
+struct Meanwhile {
+    memory: Arc<Memory>,
+    before: usize,
+    text: String,
+    jobs: AtomicUsize,
+}
+
+impl Write for Meanwhile {
+    fn write(&self, job: PartJob) -> Result<(), NotWritten> {
+        if self.jobs.fetch_add(1, Ordering::SeqCst) == self.before {
+            let texts = vec![self.text.clone()];
+            self.memory
+                .run(|writing| writing.writer().append(texts).map(|_| ()))
+                .map_err(NotWritten::Store)?;
+        }
+        self.memory.write(job)
+    }
+
+    fn hand(&self, handing: Handing) -> Result<Observed, NotWritten> {
+        self.memory.hand(handing)
+    }
+
+    fn ask_shadow(&self) {}
+
+    fn flight(&self) -> Arc<Flight> {
+        self.memory.flight()
+    }
+}
+
+/// A stop that is recorded as the part says that a launch never began, before any of the jobs by which it does,
+/// is the one end of the session.
+#[test]
+fn a_stop_recorded_as_a_launch_is_told_as_not_begun_is_the_one_end_of_its_session() {
+    // Whether the launch was recorded, whether its ends were, and the ends.
+    const JOBS: usize = 3;
+    for before in 0..JOBS {
+        let home = Home::new("launched-part-stop-meanwhile").expect("a folder");
+        let kit = installed(home.folder());
+        let mut daemon = Daemon::new(home.folder());
+        launch_cut(&daemon, &kit, &daemon.memory);
+        let record = of_kind(&daemon, "session.launched").remove(0);
+        let writer = Arc::new(Meanwhile {
+            memory: Arc::clone(&daemon.memory),
+            before,
+            text: stop_of(&record),
+            jobs: AtomicUsize::new(0),
+        });
+        daemon.writer = Arc::clone(&writer) as Arc<dyn Write>;
+        let mut next = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
+        daemon.start(&mut next);
+        daemon.within("the launch is kept no longer", || {
+            left_launching(home.folder()) == 0
+        });
+        assert_eq!(writer.jobs.load(Ordering::SeqCst), JOBS);
+        assert_eq!(ends(&daemon), ["stopped"], "a stop before the job {before}");
+        assert_eq!(run_ends(&daemon), [RunOutcome::NotStarted]);
+    }
+}
+
+/// The text of the end that a stop writes of the session of the launch `record`.
+fn stop_of(record: &Event) -> String {
+    let stop = Event::new(EventFields {
+        id: EventId::new(at(), [99; RANDOM_BYTES]),
+        data: Data::SessionEnded(hive_core::event::session::Ended {
+            cause: EndCause::Stopped {},
+            harness_id: None,
+        }),
+        ..(**record).clone()
+    });
+    serde_json::to_string(&stop.expect("the end of the session")).expect("JSON")
+}
+
+/// A daemon that was killed after a stop of a session whose launch never began: the next start writes the end
+/// of the run that the launch opened, and no second end of the session, also where it is killed as it does so.
+#[test]
+fn the_run_of_a_stopped_launch_that_never_began_ends_at_the_next_start() {
+    let home = Home::new("launched-part-stopped-cut").expect("a folder");
+    let kit = installed(home.folder());
+    let daemon = Daemon::new(home.folder());
+    launch_cut(&daemon, &kit, &daemon.memory);
+    let record = of_kind(&daemon, "session.launched").remove(0);
+    let stop = vec![stop_of(&record)];
+    daemon.memory.run(|writing| {
+        writing.writer().append(stop).expect("the store takes it");
+    });
+    let entry = std::fs::read_dir(home.folder().join(LAUNCHING))
+        .expect("the folder")
+        .flatten()
+        .next()
+        .expect("the launch is kept");
+    let kept = std::fs::read(entry.path()).expect("the file");
+    for _ in 0..2 {
+        std::fs::write(entry.path(), &kept).expect("the file");
+        let mut next = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
+        daemon.start(&mut next);
+        daemon.within("the launch is kept no longer", || {
+            left_launching(home.folder()) == 0
+        });
+        assert_eq!(ends(&daemon), ["stopped"]);
+        assert_eq!(
+            run_ends(&daemon),
+            [RunOutcome::NotStarted],
+            "look at not_begun in crates/hive/src/daemon/launched/part.rs"
+        );
+    }
+}
+
+/// A launch opens its run under the first eight letters and digits of the id of its session, and where another
+/// run of the project holds that name, under one that holds eight of the run's own id too. Its agent, whose
+/// role is told, has no parent, whatever the placement says of one.
+#[test]
+fn a_launch_whose_name_another_run_holds_takes_its_second_name() {
+    let home = Home::new("launched-part-second-name").expect("a folder");
+    let daemon = Daemon::new(home.folder());
+    let mut seams = every_seam(home.folder());
+    let parent = AgentId::new(at(), [31; RANDOM_BYTES]);
+    seams.placement = Some(Arc::new(Placements(Some(parent))));
+    let mut launched = part(seams, home.folder(), &Arc::new(Taken::default()));
+    daemon.start(&mut launched);
+    let mut body = launch_body("Pick the apples.");
+    body["role"] = serde_json::json!("picker");
+    let launch = recording(&launched, "sessions.launch", None, &body)
+        .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status));
+    let harness_id = launch.harness_id().expect("an id").as_str().to_owned();
+    drop(launched);
+    let first: String = harness_id
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(8)
+        .collect();
+    let first = format!("session-{first}");
+    let holds = RunId::new(at(), [50; RANDOM_BYTES]);
+    daemon.memory.run(|writing| {
+        let texts = vec![started_run(holds, &first)];
+        writing.writer().append(texts).expect("the store takes it");
+        launch.record(writing).expect("the record is written");
+    });
+    let started = of_kind(&daemon, "run.started").pop().expect("the run");
+    let run = started.run.expect("a run");
+    let own: String = run
+        .to_string()
+        .chars()
+        .rev()
+        .filter(char::is_ascii_alphanumeric)
+        .take(8)
+        .collect();
+    let Data::RunStarted(started) = &started.data else {
+        panic!("the start of a run: {started:?}");
+    };
+    assert_eq!(started.name.as_str(), format!("{first}-{own}"));
+    let agent = of_kind(&daemon, "agent.started").remove(0);
+    let Data::AgentStarted(agent) = &agent.data else {
+        panic!("the start of an agent: {agent:?}");
+    };
+    assert!(agent.parent.is_none(), "the root of a run has a parent");
+    assert_eq!(serde_json::json!(agent.role)["role"], "picker");
+}
+
+/// A launch into a run that the body names writes no start of a run and joins that one, under what the
+/// placement says started its agent. One into a run that Hive does not hold, or of another project, is
+/// refused and writes nothing.
+#[test]
+fn a_launch_into_a_run_that_the_asker_names_joins_it_and_makes_none() {
+    let home = Home::new("launched-part-joins").expect("a folder");
+    let daemon = Daemon::new(home.folder());
+    let mut seams = every_seam(home.folder());
+    let parent = AgentId::new(at(), [31; RANDOM_BYTES]);
+    seams.placement = Some(Arc::new(Placements(Some(parent))));
+    let mut launched = part(seams, home.folder(), &Arc::new(Taken::default()));
+    daemon.start(&mut launched);
+    let named = RunId::new(at(), [30; RANDOM_BYTES]);
+    let mut body = launch_body("Pick the pears.");
+    body["run"] = serde_json::json!(named);
+    let of = |key: &str, value: serde_json::Value| {
+        let mut body = body.clone();
+        body[key] = value;
+        recording(&launched, "sessions.launch", None, &body)
+            .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status))
+    };
+    let joins = of("run", serde_json::json!(named));
+    let refused = [
+        (
+            of(
+                "run",
+                serde_json::json!(RunId::new(at(), [32; RANDOM_BYTES])),
+            ),
+            "Hive holds no run",
+        ),
+        (
+            of(
+                "project",
+                serde_json::json!(ProjectId::new(at(), [33; RANDOM_BYTES])),
+            ),
+            "is of another project",
+        ),
+    ];
+    // The part goes first, so that what the jobs keep of the launches stays.
+    drop(launched);
+    let start = started_run(named, "harvest");
+    let mut memory = MemoryStore::new(StoreId::new(hive_core::clock::Draw::given(
+        at(),
+        [13; RANDOM_BYTES],
+    )));
+    memory.append(vec![start]).expect("the store takes it");
+    let reader = memory.reader();
+    joins
+        .record(&mut OverStore::new(&mut memory, reader))
+        .expect("a record");
+    let joined: Vec<serde_json::Value> = events(&memory.reader())[1..]
+        .iter()
+        .map(|text| serde_json::from_str(text).expect("JSON"))
+        .collect();
+    let kinds: Vec<&str> = joined
+        .iter()
+        .filter_map(|event| event["kind"].as_str())
+        .collect();
+    assert_eq!(kinds, ["agent.started", "session.launched"]);
+    for event in &joined {
+        assert_eq!(
+            event["run"],
+            serde_json::json!(named),
+            "it is in another run"
+        );
+    }
+    assert_eq!(joined[0]["data"]["parent"], serde_json::json!(parent));
+    assert_eq!(joined[0]["data"]["name"], "worker");
+    for (launch, words) in refused {
+        let reader = memory.reader();
+        let decided = launch
+            .record(&mut OverStore::new(&mut memory, reader))
+            .expect("a decision");
+        let Decided::Refused(answer) = decided else {
+            panic!("a launch is not refused: {words}");
+        };
+        assert_eq!(answer.status, 422);
+        assert!(String::from_utf8_lossy(&answer.body).contains(words));
+    }
+    assert_eq!(events(&memory.reader()).len(), 3, "a refused launch wrote");
+    // The launch that joined the run is kept until it began, and a refused one is not. It ends no run.
+    let kept: Vec<Launching> = std::fs::read_dir(home.folder().join(LAUNCHING))
+        .expect("the folder")
+        .flatten()
+        .map(|entry| {
+            let bytes = std::fs::read(entry.path()).expect("the file");
+            serde_json::from_slice(&bytes).expect("a launch")
+        })
+        .collect();
+    assert_eq!(kept.len(), 1, "a refused launch is kept");
+    assert!(
+        kept[0].run_end.is_none(),
+        "the run that it joined would end"
+    );
+}
+
+/// Only a person launches a session into a run of its own, since the start of a run that anybody else
+/// starts names what started it.
+#[test]
+fn a_launch_of_a_rule_names_the_run_that_it_joins() {
+    let home = Home::new("launched-part-rule").expect("a folder");
+    let daemon = Daemon::new(home.folder());
+    let mut launched = part(
+        every_seam(home.folder()),
+        home.folder(),
+        &Arc::new(Taken::default()),
+    );
+    daemon.start(&mut launched);
+    let rule: Actor =
+        serde_json::from_str(r#"{"kind":"rule","rule":"until-green","project":null}"#)
+            .expect("a rule");
+    let body = launch_body("Pick the apples.");
+    let refused = asked_by(&launched.commands(), &rule, "sessions.launch", None, &body)
+        .err()
+        .expect("a launch of a rule into a run of its own is refused");
+    assert_eq!(refused.status, 422);
+    assert!(String::from_utf8_lossy(&refused.body).contains("Only a person"));
+}
+
+/// The outcomes of the ends of runs that the store of `daemon` holds.
+fn run_ends(daemon: &Daemon) -> Vec<RunOutcome> {
+    of_kind(daemon, "run.ended")
+        .iter()
+        .filter_map(|event| match &event.data {
+            Data::RunEnded(ended) => Some(ended.outcome),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A launch into a run that was there, which never begins, leaves that run as it is.
+#[test]
+fn a_launch_that_never_began_ends_no_run_that_it_joined() {
+    let home = Home::new("launched-part-joined-failed").expect("a folder");
+    let kit = installed(home.folder());
+    let daemon = Daemon::new(home.folder());
+    launch_cut(&daemon, &kit, &daemon.memory);
+    let entry = std::fs::read_dir(home.folder().join(LAUNCHING))
+        .expect("the folder")
+        .flatten()
+        .next()
+        .expect("the launch is kept");
+    let mut left: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(entry.path()).expect("the file")).expect("JSON");
+    assert!(left["run_end"].is_string(), "the launch opened no run");
+    left["run_end"] = serde_json::Value::Null;
+    std::fs::write(entry.path(), left.to_string()).expect("the file");
+    let mut next = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
+    daemon.start(&mut next);
+    daemon.within("the launch is kept no longer", || {
+        left_launching(home.folder()) == 0
+    });
+    assert_eq!(ends(&daemon), ["lost"]);
+    assert!(run_ends(&daemon).is_empty(), "the run that it joined ends");
 }
 
 /// The causes of the ends of sessions that the store of `daemon` holds.
@@ -1874,6 +2917,7 @@ fn a_launch_recorded_and_not_begun_at_a_kill_is_said_once_by_the_next_start() {
             ["lost"],
             "look at not_begun in crates/hive/src/daemon/launched/part.rs"
         );
+        assert_eq!(run_ends(&daemon), [RunOutcome::NotStarted]);
     }
     assert_eq!(
         daemon
@@ -1928,6 +2972,7 @@ fn a_launch_that_began_is_not_said_as_one_that_did_not() {
     let left = Launching {
         event: serde_json::from_value(launch["id"].clone()).expect("an id"),
         end: EventId::new(at(), [78; RANDOM_BYTES]),
+        run_end: None,
         node: NodeId::new(at(), [7; RANDOM_BYTES]),
         session,
         run: kept.run,
