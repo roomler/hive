@@ -210,6 +210,10 @@ const UNSERVED: &[(&str, &str)] = &[
     ),
     ("proposals.list", NO_PROPOSAL),
     ("proposals.get", NO_PROPOSAL),
+    (
+        "templates.list",
+        "the daemon of this build carries no template out",
+    ),
 ];
 
 /// Why no proposal is searched.
