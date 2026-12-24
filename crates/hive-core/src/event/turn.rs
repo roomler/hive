@@ -45,6 +45,9 @@ impl Kind for Started {
 
 /// Who prompted a turn, as the turn's record says it, from the actor of the event that says who:
 /// `turn.reported`, or the kind that Hive wrote when it prompted. No actor is the harness or Hive.
+///
+/// It says what the log was told, which a source can have wrong, and is no ground for a right: what somebody
+/// may do follows from the credential of their request.
 pub fn prompter(actor: Option<&Actor>) -> Prompter {
     match actor {
         None => Prompter::System {},
