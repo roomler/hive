@@ -2,10 +2,13 @@
 //! card shows, and the list of the API (`docs/concepts/task-and-checklist.md`).
 //!
 //! It reads the events that make and move a task, `task.created` of each version and
-//! `task.updated`, whoever wrote them: a task that Hive keeps, and a task mirrored from a harness's
-//! own list, which names the harness's id of it (`harness_id`) and sits in the session whose list
-//! holds it. Of each task it keeps its creations and its changes, and from them its run, its
-//! session, its owner, its status and the times of its creation and of its latest change.
+//! `task.updated`, and those that tick a line of its checklist or say that the script of a line
+//! failed, `task.item_checked` and `task.check_failed`, whoever wrote them: a task that Hive keeps,
+//! and a task mirrored from a harness's own list, which names the harness's id of it (`harness_id`)
+//! and sits in the session whose list holds it. Of each task it keeps these events, and from them
+//! its run, its session, its owner, its status, its checklist with the check of each line, and the
+//! times of its creation and of its latest change. A tick is no change of the task: it moves
+//! neither its status nor that time.
 //!
 //! Its state depends on the set of events and not on the order in which they came, so it takes
 //! each event as the earliest or the latest of its task, by its time and then its id. The creation
@@ -31,26 +34,41 @@
 //! beside its facts, made again from the facts of a task each time they change, so that the counts
 //! of one card read the tasks of that card and no other.
 //!
-//! The ticks of the items of a checklist are not read: they are of the tasks that Hive keeps, which
-//! a later block adds, so the checklist of a record holds each item with no check. An event of
-//! these kinds that this build cannot read, such as one of a version that a later build writes,
-//! names no task that this build can read, and is left out.
+//! A line of a checklist holds its earliest tick of the kind that the line names, or, where it has
+//! none, its earliest tick of another kind, which the record lists as a contradiction
+//! ([`Task::contradictions`]). A tick stands by the id of its line, so it stands whatever changes
+//! move the line. It is no part of the projection whether a tick or a change was allowed: that is
+//! decided before the event is written (`hive_orch::tasks`). For that decision the state of a task
+//! says as well every agent that ever owned it, every line that it ever had with the actor who
+//! wrote it, and how often the script of a line failed.
+//!
+//! An event of these kinds that this build cannot read, such as one of a version that a later build
+//! writes, names no task that this build can read, and is left out.
 
 #[cfg(test)]
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use hive_core::actor::Actor;
 use hive_core::event::{Data, ReadEvent, task};
 use hive_core::id::{AgentId, ExternalId, RunId, SessionId};
-use hive_core::task::{ChecklistItem, ChecklistItemSpec, Task, TaskFields, TaskId, TaskStatus};
+use hive_core::task::{
+    Check, Checker, ChecklistItem, ChecklistItemId, ChecklistItemSpec, Evidence, Task, TaskFields,
+    TaskId, TaskStatus,
+};
 use hive_core::time::Timestamp;
 use uuid::Uuid;
 
 use crate::contract::{Projection, Reads, Stored};
 
 /// The kinds that the projection reads.
-pub const KINDS: &[&str] = &["task.created", "task.updated"];
+pub const KINDS: &[&str] = &[
+    "task.created",
+    "task.updated",
+    "task.item_checked",
+    "task.check_failed",
+];
 
 /// The counts of the tasks of a run or of an agent, as a card shows them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -92,11 +110,30 @@ pub struct TaskState {
     pub created_at: Timestamp,
     /// The time of its latest change, or of its creation where none came after it.
     pub changed_at: Timestamp,
-    /// The record of the task, where the projection holds its creation and its run: its checklist
-    /// holds each item with no check. A task known by its changes alone has none, and nor has a
+    /// The record of the task, where the projection holds its creation and its run, with the check
+    /// of each line of its checklist. A task known by its changes alone has none, and nor has a
     /// task whose fields the record of the core refuses ([`Task::new`]), such as a checklist that
     /// names an item twice: either still counts, and the route of the tasks does not list it.
     pub record: Option<Task>,
+    /// Every agent that owned the task at any time, the one of now among them.
+    pub owners: BTreeSet<AgentId>,
+    /// Every line that its checklist held at any time, those of now among them, each with the actor
+    /// who wrote it, or `None` where Hive did. Where two events give one id other words, which no
+    /// change that Hive admits does, the one who wrote the later words.
+    pub lines: BTreeMap<ChecklistItemId, Option<Actor>>,
+    /// The lines whose script failed, each with how often it did and its latest failure.
+    pub failed: BTreeMap<ChecklistItemId, Failed>,
+}
+
+/// The failures of the script of a line.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Failed {
+    /// How often it failed.
+    pub times: u32,
+    /// When it failed last.
+    pub at: Timestamp,
+    /// The latest failure: how the script ended, how long it took and what it printed.
+    pub last: task::CheckFailed,
 }
 
 /// An event of a task, by its time and its id, which order the events of a task.
@@ -107,6 +144,7 @@ type At = (Timestamp, Uuid);
 struct Made {
     run: Option<RunId>,
     session: Option<SessionId>,
+    actor: Option<Actor>,
     data: task::Created,
 }
 
@@ -116,6 +154,7 @@ struct Moved {
     run: Option<RunId>,
     status: TaskStatus,
     owner: Option<AgentId>,
+    actor: Option<Actor>,
     /// The checklist that it names, where it names one.
     checklist: Option<Vec<ChecklistItemSpec>>,
 }
@@ -125,6 +164,9 @@ struct Moved {
 struct Facts {
     creations: BTreeMap<At, Made>,
     changes: BTreeMap<At, Moved>,
+    /// The ticks, each with its line and the check that it fills in.
+    ticks: BTreeMap<At, (ChecklistItemId, Check)>,
+    failures: BTreeMap<At, task::CheckFailed>,
 }
 
 impl Facts {
@@ -151,10 +193,73 @@ impl Facts {
         (self.changes.values().rev()).find_map(|change| change.checklist.as_ref())
     }
 
+    /// The check of a line: its earliest tick of the kind that the line names, or its earliest.
+    fn check(&self, line: &ChecklistItemSpec) -> Option<Check> {
+        let ticks = || {
+            let ticks = self.ticks.values();
+            ticks
+                .filter(|(id, _)| *id == line.id)
+                .map(|(_, check)| check)
+        };
+        ticks()
+            .find(|check| gives(&line.by, &check.evidence))
+            .or_else(|| ticks().next())
+            .cloned()
+    }
+
+    /// Every agent that owned the task at any time.
+    fn owners(&self) -> BTreeSet<AgentId> {
+        let made = self.creations.values().filter_map(|made| made.data.owner);
+        let given = self.changes.values().filter_map(|change| change.owner);
+        made.chain(given).collect()
+    }
+
+    /// Every line that the task had at any time, with who wrote it: the actor of the first event
+    /// that gave the line the words that it has.
+    fn lines(&self) -> BTreeMap<ChecklistItemId, Option<Actor>> {
+        let made = (self.creations.iter())
+            .map(|(at, made)| (at, made.data.checklist.as_slice(), &made.actor));
+        let changed = self.changes.iter().filter_map(|(at, change)| {
+            let checklist = change.checklist.as_deref()?;
+            Some((at, checklist, &change.actor))
+        });
+        let mut named: Vec<_> = made.chain(changed).collect();
+        named.sort_by_key(|(at, ..)| *at);
+        let mut lines: BTreeMap<ChecklistItemId, (&ChecklistItemSpec, &Option<Actor>)> =
+            BTreeMap::new();
+        for (_, checklist, actor) in named {
+            for line in checklist {
+                let wrote = lines.entry(line.id).or_insert((line, actor));
+                if wrote.0 != line {
+                    *wrote = (line, actor);
+                }
+            }
+        }
+        let lines = lines.into_iter();
+        lines.map(|(id, (_, actor))| (id, actor.clone())).collect()
+    }
+
+    /// The failures of the scripts, by their lines.
+    fn failed(&self) -> BTreeMap<ChecklistItemId, Failed> {
+        let mut failed: BTreeMap<ChecklistItemId, Failed> = BTreeMap::new();
+        for ((at, _), failure) in &self.failures {
+            let times = failed.get(&failure.item).map_or(0, |failed| failed.times);
+            let latest = Failed {
+                times: times.saturating_add(1),
+                at: *at,
+                last: failure.clone(),
+            };
+            failed.insert(failure.item, latest);
+        }
+        failed
+    }
+
     /// Takes back an event of the task.
     fn take_back(&mut self, id: Uuid) {
         self.creations.retain(|(_, held), _| *held != id);
         self.changes.retain(|(_, held), _| *held != id);
+        self.ticks.retain(|(_, held), _| *held != id);
+        self.failures.retain(|(_, held), _| *held != id);
     }
 
     /// The run of the task: of its creation, or of its earliest change where none came.
@@ -200,7 +305,7 @@ impl Facts {
                 status,
                 checklist: checklist
                     .iter()
-                    .map(|spec| ChecklistItem::new(spec.clone(), None))
+                    .map(|spec| ChecklistItem::new(spec.clone(), self.check(spec)))
                     .collect(),
                 ticket: made.data.ticket.clone(),
                 harness_id: harness_id.clone(),
@@ -217,6 +322,9 @@ impl Facts {
             created_at: first,
             changed_at: last,
             record,
+            owners: self.owners(),
+            lines: self.lines(),
+            failed: self.failed(),
         })
     }
 }
@@ -330,7 +438,7 @@ impl Projection for Tasks {
     }
 
     fn version(&self) -> u32 {
-        1
+        2
     }
 
     fn reads(&self) -> Reads {
@@ -345,6 +453,8 @@ impl Projection for Tasks {
         let id = match &event.data {
             Data::TaskCreated(created) => created.id,
             Data::TaskUpdated(updated) => updated.task,
+            Data::TaskItemChecked(checked) => checked.task,
+            Data::TaskCheckFailed(failed) => failed.task,
             _ => return,
         };
         let before = self.filed(id);
@@ -354,6 +464,7 @@ impl Projection for Tasks {
                 let made = Made {
                     run: event.run,
                     session: event.session,
+                    actor: event.actor.clone(),
                     data: created.clone(),
                 };
                 facts.creations.insert(at, made);
@@ -363,9 +474,19 @@ impl Projection for Tasks {
                     run: event.run,
                     status: updated.status,
                     owner: updated.owner,
+                    actor: event.actor.clone(),
                     checklist: updated.checklist.clone(),
                 };
                 facts.changes.insert(at, moved);
+            }
+            // An event that was read holds the rules of its check, so the check is made.
+            Data::TaskItemChecked(checked) => {
+                if let Ok(check) = checked.check_of(event) {
+                    facts.ticks.insert(at, (checked.item, check));
+                }
+            }
+            Data::TaskCheckFailed(failed) => {
+                facts.failures.insert(at, failed.clone());
             }
             _ => {}
         }
@@ -398,6 +519,17 @@ impl Projection for Tasks {
         self.of_owner.clear();
         self.of_event.clear();
     }
+}
+
+/// Whether evidence is of the kind that a checker gives, as the record of the core counts a line.
+fn gives(by: &Checker, evidence: &Evidence) -> bool {
+    matches!(
+        (by, evidence),
+        (Checker::Agent {}, Evidence::Agent { .. })
+            | (Checker::Script { .. }, Evidence::Script { .. })
+            | (Checker::Verifier { .. }, Evidence::Verifier { .. })
+            | (Checker::Person {}, Evidence::Person {})
+    )
 }
 
 /// Takes a task out of the tasks filed under a key.

@@ -5,8 +5,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use hive_core::body::BodyRef;
 use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
 use hive_core::event::{Data, Event, EventFields, EventId, Source, task};
-use hive_core::id::{AgentId, ExternalId, NodeId, RANDOM_BYTES, RunId, SessionId};
-use hive_core::task::{Checker, ChecklistItemId, ChecklistItemSpec, TaskId, TaskStatus};
+use hive_core::id::{AgentId, ExternalId, NodeId, PersonId, RANDOM_BYTES, RunId, SessionId};
+use hive_core::task::{
+    Checker, ChecklistItemId, ChecklistItemSpec, Evidence, ExitStatus, TaskContradiction, TaskId,
+    TaskStatus,
+};
 use hive_core::time::{Duration, Timestamp};
 
 use proptest::prelude::*;
@@ -113,6 +116,10 @@ struct Log {
 
 impl Log {
     fn write(&mut self, second: u64, place: In, data: Data) -> EventId {
+        self.write_by(second, place, None, data)
+    }
+
+    fn write_by(&mut self, second: u64, place: In, actor: Option<Actor>, data: Data) -> EventId {
         self.made += 1;
         let at = time(second);
         let event = Event::new(EventFields {
@@ -124,7 +131,7 @@ impl Log {
             agent: place.agent,
             session: place.session,
             turn: None,
-            actor: None,
+            actor,
             data,
         })
         .expect("an event of a task keeps the rules of its kind");
@@ -173,6 +180,34 @@ impl Log {
         self.write(second, place, updated.into());
     }
 
+    /// A line of a task ticked, by an actor or by the end of a script.
+    fn ticked(
+        &mut self,
+        second: u64,
+        (task, line): (TaskId, u8),
+        actor: Option<Actor>,
+        evidence: Evidence,
+    ) -> EventId {
+        let checked = task::ItemChecked {
+            task,
+            item: item(line).id,
+            evidence,
+        };
+        self.write_by(second, of_run(1), actor, checked.into())
+    }
+
+    /// The script of a line of a task failed with this exit code.
+    fn failed(&mut self, second: u64, (task, line): (TaskId, u8), code: u32) -> EventId {
+        let failed = task::CheckFailed {
+            task,
+            item: item(line).id,
+            exit: ExitStatus::Code { code },
+            took: Duration::from_millis(900).expect("a duration"),
+            output: Some(title('e')),
+        };
+        self.write(second, of_run(1), failed.into())
+    }
+
     /// The projection of the texts, appended to a store in one batch in their order.
     fn tasks(&self) -> Tasks {
         let mut store = store();
@@ -183,6 +218,30 @@ impl Log {
         rebuild(&mut tasks, &store.reader()).expect("the store in memory reads");
         tasks
     }
+}
+
+fn by_agent(number: u8) -> Option<Actor> {
+    Some(Actor::Agent {
+        agent: agent(number),
+    })
+}
+
+fn by_person() -> Option<Actor> {
+    Some(Actor::Person {
+        person: PersonId::new(time(0), random(8, 1)),
+    })
+}
+
+fn passed() -> Evidence {
+    Evidence::Script {
+        exit: ExitStatus::Code { code: 0 },
+        took: Duration::from_millis(1_200).expect("a duration"),
+        output: Some(title('d')),
+    }
+}
+
+fn reviewed() -> Evidence {
+    Evidence::Verifier { review: title('f') }
 }
 
 fn progress(done: u32, of: u32) -> Option<Progress> {
@@ -387,6 +446,159 @@ fn a_record_holds_what_its_events_say() {
     );
 }
 
+/// The sketch of the page of a task, from its events: one line ticked by a script with how it
+/// ended, how long it took and what it printed, one by a verifier, one open for the person, and the
+/// task in review. The person's tick then fills the last one.
+#[test]
+fn the_sketch_of_the_page_stands_in_the_record() {
+    let line = |number, by| ChecklistItemSpec { by, ..item(number) };
+    let checklist = vec![
+        line(
+            1,
+            Checker::Script {
+                command: title('b'),
+            },
+        ),
+        line(
+            2,
+            Checker::Verifier {
+                role: "reviewer".parse().expect("a role"),
+            },
+        ),
+        line(3, Checker::Person {}),
+    ];
+    let mut log = Log::default();
+    let task = hive_task(1);
+    let made = task::Created {
+        id: task,
+        title: Some(title('a')),
+        description: None,
+        owner: Some(agent(2)),
+        checklist: checklist.clone(),
+        ticket: None,
+        harness_id: None,
+    };
+    log.write_by(1, of_run(1), by_agent(1), made.into());
+    log.failed(2, (task, 1), 101);
+    log.failed(3, (task, 1), 1);
+    log.ticked(4, (task, 1), None, passed());
+    log.ticked(5, (task, 2), by_agent(3), reviewed());
+    log.moved(6, in_session(1, 2, 1), task, TaskStatus::InReview);
+    let tasks = log.tasks();
+    let state = tasks.task(task).expect("the task");
+    let record = state.record.expect("its record");
+    assert_eq!(
+        (record.status, record.progress()),
+        (TaskStatus::InReview, (2, 3))
+    );
+    assert_eq!(record.contradictions(), []);
+    let checks: Vec<_> = (record.checklist.iter())
+        .map(|line| line.check.clone().map(|check| check.into_fields()))
+        .map(|check| check.map(|check| (check.at, check.by, check.evidence)))
+        .collect();
+    assert_eq!(
+        checks,
+        [
+            Some((time(4), None, passed())),
+            Some((time(5), by_agent(3), reviewed())),
+            None
+        ]
+    );
+    let failed = &state.failed[&item(1).id];
+    assert_eq!(
+        (
+            state.failed.len(),
+            failed.times,
+            failed.at,
+            failed.last.exit
+        ),
+        (1, 2, time(3), ExitStatus::Code { code: 1 }),
+        "the script failed twice, and the latest failure stands"
+    );
+    assert_eq!(state.changed_at, time(6), "a tick is no change of the task");
+
+    log.ticked(7, (task, 3), by_person(), Evidence::Person {});
+    let state = log.tasks().task(task).expect("the task");
+    assert_eq!(state.record.expect("its record").progress(), (3, 3));
+    assert_eq!(state.changed_at, time(6));
+}
+
+/// The first tick of the kind that a line names stands, before one of another kind that came
+/// earlier and one of its own kind that came later. A tick of another kind alone is held, so that
+/// the record lists it, and counts for nothing.
+#[test]
+fn the_first_tick_that_fits_its_line_stands() {
+    let mut log = Log::default();
+    let task = hive_task(1);
+    log.hive_task(1, of_run(1), task, None);
+    log.ticked(2, (task, 1), None, passed());
+    let record = |log: &Log| {
+        let state = log.tasks().task(task).expect("the task");
+        state.record.expect("its record")
+    };
+    let wrong = record(&log);
+    assert_eq!(wrong.progress(), (0, 1));
+    assert_eq!(
+        wrong.contradictions(),
+        [TaskContradiction::WrongEvidence { item: item(1).id }]
+    );
+    log.ticked(9, (task, 1), by_person(), Evidence::Person {});
+    log.ticked(5, (task, 1), by_person(), Evidence::Person {});
+    let right = record(&log);
+    assert_eq!((right.progress(), right.contradictions()), ((1, 1), vec![]));
+    let check = right.checklist[0].check.clone().expect("a check");
+    assert_eq!((check.at, check.by.clone()), (time(5), by_person()));
+}
+
+/// What a decision needs beside the record: every agent that owned the task, also one that gave it
+/// away, and every line that it had with the one who wrote it, also a line that is gone. A change
+/// that names a line again does not make its sender the one who wrote it. One that gives it other
+/// words does.
+#[test]
+fn a_task_keeps_its_owners_and_who_wrote_each_line() {
+    let mut log = Log::default();
+    let task = hive_task(1);
+    log.hive_task(1, of_run(1), task, Some(agent(1)));
+    let changed = |lines: Vec<ChecklistItemSpec>, owner| task::Updated {
+        task,
+        status: TaskStatus::Todo,
+        owner,
+        checklist: Some(lines),
+    };
+    let two = vec![item(1), item(2)];
+    log.write_by(
+        2,
+        of_run(1),
+        by_agent(2),
+        changed(two, Some(agent(2))).into(),
+    );
+    let three = vec![item(2), item(3)];
+    log.write_by(3, of_run(1), by_agent(3), changed(three, None).into());
+    let state = log.tasks().task(task).expect("the task");
+    assert_eq!(state.owner, None);
+    assert_eq!(state.owners, [agent(1), agent(2)].into());
+    assert_eq!(
+        state.lines,
+        [
+            (item(1).id, None),
+            (item(2).id, by_agent(2)),
+            (item(3).id, by_agent(3))
+        ]
+        .into()
+    );
+    let mut other = item(2);
+    other.by = Checker::Script {
+        command: title('b'),
+    };
+    log.write_by(4, of_run(1), by_agent(4), changed(vec![other], None).into());
+    let state = log.tasks().task(task).expect("the task");
+    assert_eq!(
+        state.lines[&item(2).id],
+        by_agent(4),
+        "who wrote the words that stand"
+    );
+}
+
 #[test]
 fn the_list_is_narrowed_and_in_the_order_of_creation() {
     let mut log = Log::default();
@@ -453,6 +665,13 @@ fn the_tasks_are_the_same_whatever_the_order_of_arrival() {
     log.moved(1, place, mirrored(session(1), "3"), TaskStatus::Doing);
     log.hive_task(5, of_run(2), hive_task(1), None);
     log.hive_task(6, of_run(2), hive_task(1), Some(agent(3)));
+    log.ticked(9, (hive_task(1), 1), by_person(), Evidence::Person {});
+    log.ticked(8, (hive_task(1), 1), None, passed());
+    log.ticked(7, (hive_task(1), 1), by_person(), Evidence::Person {});
+    log.failed(6, (hive_task(1), 2), 1);
+    log.failed(5, (hive_task(1), 2), 2);
+    // A tick of a task that the log holds nothing else of.
+    log.ticked(3, (hive_task(9), 1), None, passed());
     // A creation in a version that this build does not read, which the projection leaves.
     log.mirror(7, place, "4");
     let later = log.texts.pop().expect("a text");
@@ -461,6 +680,7 @@ fn the_tasks_are_the_same_whatever_the_order_of_arrival() {
     let whole = log.tasks();
     assert_eq!(whole.progress(run(1)), progress(1, 2));
     assert_eq!(whole.task(mirrored(session(1), "4")), None);
+    assert_eq!(whole.task(hive_task(9)), None, "a tick alone makes no task");
     check_order_of_arrival(store, Tasks::default, Tasks::clone, &log.texts);
 }
 
@@ -506,7 +726,7 @@ fn the_counts_of_a_card_read_the_tasks_of_that_card_alone() {
 
 /// The log of the tests of an event that comes again: two tasks of Hive in two runs, one of which
 /// changes in both, and one mirrored from the list of a harness, each made and changed more than
-/// once, with a checklist and with owners.
+/// once, with a checklist and with owners, and with ticks and failures of their lines.
 fn many() -> Vec<Value> {
     let mut log = Log::default();
     log.hive_task(10, of_run(1), hive_task(1), Some(agent(1)));
@@ -530,6 +750,10 @@ fn many() -> Vec<Value> {
             checklist: Some(vec![item(number)]),
         };
         log.write(second, of_run(1), data.into());
+    }
+    for (second, task, line) in [(27, 1, 1), (28, 1, 2), (29, 2, 1)] {
+        log.ticked(second, (hive_task(task), line), None, passed());
+        log.failed(second - 4, (hive_task(task), line), 1);
     }
     let read = |text: &String| serde_json::from_str(text).expect("a text of the log is JSON");
     log.texts.iter().map(read).collect()
@@ -652,9 +876,9 @@ proptest! {
     fn a_task_whose_events_come_again_stands_as_a_rebuild_gives_it(
         drawn in proptest::collection::vec(
             (
-                0..15_usize,
-                0..15_usize,
-                0..15_usize,
+                0..21_usize,
+                0..21_usize,
+                0..21_usize,
                 0..60_i64,
                 any::<bool>(),
                 proptest::bool::weighted(0.1),
