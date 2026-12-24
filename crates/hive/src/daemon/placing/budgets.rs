@@ -31,6 +31,7 @@ use hive_core::placement::AccountRef;
 use hive_core::time::Timestamp;
 use hive_router::budget::{Budget, Place};
 use hive_store::contract::{Projection, Reads, Stored};
+use hive_store::log::fold::{Group, Key, Parted};
 use hive_store::projections::cost::day::{Day, Zone};
 use hive_store::projections::cost::lines::listed;
 use uuid::Uuid;
@@ -245,6 +246,17 @@ impl Projection for Told {
 
     fn reset(&mut self) {
         *self = Self::default();
+    }
+}
+
+/// It keeps what it holds of a group that folds: a budget and the start of a run count on after the end
+/// of the run, for a run below it and for its sum. So it holds nothing for the sake of a group, and it
+/// takes each event that comes again in place ([`Projection::replace`]).
+impl Parted for Told {
+    fn forget(&mut self, _: &Group) {}
+
+    fn holds(&self, _: &Key) -> bool {
+        false
     }
 }
 

@@ -298,6 +298,7 @@ impl Hubbed {
                 body,
             },
             note,
+            None,
         );
         let Served::Waits(waiting) = served else {
             panic!("a hook of the spool is a job of the hub");
@@ -1496,7 +1497,8 @@ fn an_ask_that_no_rule_answered_is_counted_as_what_became_of_it() {
         };
         let mut hub = native(Some(rules));
         hub.hub.home = Some(home.folder().to_owned());
-        let most = if status == 200 { MOST } else { WITHIN };
+        // The bound of the socket only where it is over: the thread of the rules answers in real time.
+        let most = if ago == MOST { MOST } else { WITHIN };
         let answer = hub.posted_ago(1, ago, most, &before_call(1_000, "Bash"));
         assert_eq!(answer.status, status, "{case}: {answer:?}");
         let in_the_log = hub.decided() == [("first".to_owned(), Done::Unreached)];

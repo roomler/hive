@@ -114,6 +114,8 @@ pub struct Around<'a> {
     pub projects: &'a [Project],
     /// Which projects hold the work of a run, which learned the tree and the files of `stands`.
     pub held: &'a Lines,
+    /// Whether the place of each run was asked for them.
+    pub all: bool,
     /// The person's accounts.
     pub accounts: &'a [Account],
     /// The prices, or `None` where no table loads.
@@ -176,6 +178,8 @@ pub struct Facts {
     unplaced: BTreeSet<ProjectId>,
     /// Those of a run above the work, whose files may cap it.
     uncapped: BTreeSet<ProjectId>,
+    /// Whether the place of each run was asked for the projects that hold it.
+    all: bool,
 }
 
 /// Why the daemon has no facts of a spawn, so that the worker starts as it was asked for.
@@ -185,6 +189,8 @@ pub enum NoFacts {
     Unknown,
     /// What was spent does not read.
     NoSpend(Problem),
+    /// The files of its place were not read in the time that its hook has.
+    Late,
 }
 
 /// The facts of a spawn that `session` asks for. `at` is the time of the daemon, and never the one that
@@ -332,6 +338,7 @@ pub fn facts(session: SessionId, at: Timestamp, around: &Around<'_>) -> Result<F
         left,
         unplaced,
         uncapped,
+        all: around.all,
     })
 }
 
@@ -472,6 +479,12 @@ impl Facts {
     /// What nobody could hold the worker to since a project has no place yet, in words for the coordinator.
     fn without_a_place(&self) -> Option<String> {
         let mut said = Vec::new();
+        if !self.all && !self.budgets.is_empty() {
+            said.push(
+                "Hive has not read yet where each run works, so the budgets of this worker may lack what was spent there."
+                    .to_owned(),
+            );
+        }
         if !self.unplaced.is_empty() {
             said.push(format!(
                 "Hive has read no file of {}, so the budgets of this worker may lack what was spent there today.",
@@ -485,6 +498,19 @@ impl Facts {
             ));
         }
         (!said.is_empty()).then(|| said.join(" "))
+    }
+
+    /// The model whose price a budget took for one that has none of its own, or `None` where it has one,
+    /// where nobody knows any, or where no budget holds the work.
+    pub fn price_by(&self, model: &DialSetting) -> Option<DialSetting> {
+        if self.budgets.is_empty() {
+            return None;
+        }
+        let prices = Prices {
+            table: self.prices.as_ref(),
+            at: self.at,
+        };
+        prices.by(model, self.model.as_ref())
     }
 
     /// How many definitions of types do not read, where a budget holds the work.
@@ -974,10 +1000,14 @@ mod tests {
         let app = "name = \"app\"\nparent = \"shop/web/site\"\n";
         world.writes("tree/site/app/.hive/project.toml", &declares(4, app));
         world.checkouts = vec!["tree/site/app", "main", "tree/site"];
-        world.project = 4;
-        for (spent, wanted) in [(100_000_000, None), (1_000_000, Some(Tier::Deep))] {
-            world.spent = vec![(12, at(6), spent)];
-            assert_eq!(tier(&of_reviewer(&world)), wanted, "{spent}: {RULES}");
+        world.alone = true;
+        // The run is filed under the lower one, or under a project that no file names.
+        for project in [4, 9] {
+            world.project = project;
+            for (spent, wanted) in [(100_000_000, false), (1_000_000, true)] {
+                world.spent = vec![(12, at(6), spent)];
+                assert_eq!(starts(&world), wanted, "{project}, {spent}: {RULES}");
+            }
         }
     }
 

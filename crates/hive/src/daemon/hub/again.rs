@@ -2,7 +2,7 @@
 //! hook and the stream of a launch, the telemetry and the transcript of a session give the same
 //! events, so the store puts one text of an id in place of another at each call of a tool. Every
 //! projection that the daemon follows is then what a rebuild from the start gives, and so are the
-//! four that the writer keeps for itself. Those that take such an event in place or by its group
+//! five that the writer keeps for itself. Those that take such an event in place or by its group
 //! read no more of the log for it than that group: nothing but the event, for what a session does
 //! many times a day.
 
@@ -18,8 +18,8 @@ use hive_core::id::{
 use hive_core::name::RunName;
 use hive_core::time::Timestamp;
 use hive_store::contract::{
-    Counts, Difference, Earlier, Entry, MemoryStore, Page, Position, ReadError, Reader, Scope,
-    Store as _, StoreError, StoreId, Stored, Writer as _,
+    Counts, Difference, Earlier, Entry, MemoryStore, Page, Position, Projection as _, ReadError,
+    Reader, Scope, Store as _, StoreError, StoreId, Stored, Writer as _,
 };
 use hive_store::log::follow::Followers;
 use hive_testkit::mock_api::golden::GoldenLog;
@@ -29,8 +29,10 @@ use uuid::Uuid;
 
 use super::{
     Activity, Cost, Decisions, Inbox, Limits, Outstanding, Recorded, ShadowLedger, Tasks, Time,
-    Tree, Unended, Zone, follow_four, followed, no_prices, settled,
+    Tree, Unended, Zone, follow_five, followed, no_prices, settled,
 };
+use crate::daemon::placing::budgets::Told;
+use crate::daemon::placing::kept::Moved;
 
 /// Where an event that comes again is taken.
 const AGAIN: &str = "crates/hive-store/src/log/follow/again.rs, and takes_again and step_back of the projection that differs";
@@ -230,7 +232,9 @@ fn as_rebuilt(
     let mut rebuilt = make();
     rebuilt.rebuild(reader).expect("the store in memory reads");
     settled(&rebuilt);
-    let differs = kept.differs(&rebuilt);
+    let mut differs = kept.differs(&rebuilt);
+    // The marks of the sums say what came since these were brought up, and a rebuild marks all.
+    differs.retain(|one| one.name != Moved::default().name());
     assert!(
         differs.is_empty(),
         "{}: an event that comes again left what a rebuild does not give: look at {AGAIN}: {:?}",
@@ -242,33 +246,41 @@ fn as_rebuilt(
     );
 }
 
-/// The four projections that the writer keeps, which follow the log apart from those of the hub.
+/// The five projections that the writer keeps, which follow the log apart from those of the hub.
 #[derive(Default, PartialEq)]
-struct Four {
+struct Five {
     tree: Tree,
     open: Outstanding,
     ledger: ShadowLedger,
     inbox: Inbox,
+    told: Told,
     at: Option<Position>,
 }
 
-impl Four {
-    /// Follows the log as the view of the writer does, and says whether the four were built from
+impl Five {
+    /// Follows the log as the view of the writer does, and says whether the five were built from
     /// the whole of it.
     fn follow(&mut self, reader: &dyn Reader) -> bool {
         let (tree, open) = (&mut self.tree, &mut self.open);
-        let four = (tree, open, &mut self.ledger, &mut self.inbox);
-        let reached = follow_four(four, reader, self.at.as_ref()).expect("the store reads");
+        let five = (
+            tree,
+            open,
+            &mut self.ledger,
+            &mut self.inbox,
+            &mut self.told,
+        );
+        let reached = follow_five(five, reader, self.at.as_ref()).expect("the store reads");
         self.at = reached.at;
         reached.rebuilt
     }
 
-    /// Whether the four are what the projections of the hub hold.
+    /// Whether the five are what the projections of the hub hold.
     fn is_that_of(&self, kept: &Followers) -> bool {
         Some(&self.tree) == kept.get::<Tree>()
             && Some(&self.open) == kept.get::<Outstanding>()
             && Some(&self.ledger) == kept.get::<ShadowLedger>()
             && Some(&self.inbox) == kept.get::<Inbox>()
+            && Some(&self.told) == kept.get::<Told>()
     }
 }
 
@@ -322,8 +334,8 @@ fn an_event_of_a_golden_log_that_comes_again_leaves_what_a_rebuild_gives() {
             (followers.catch_up(&counted)).expect("the store in memory reads");
             settled(followers);
         }
-        let mut four = Four::default();
-        four.follow(&counted);
+        let mut five = Five::default();
+        five.follow(&counted);
         for (kind, of) in kinds {
             let mut placed = !texts[of]["run"].is_null() || !texts[of]["session"].is_null();
             let forms = forms(&texts, of);
@@ -339,9 +351,9 @@ fn an_event_of_a_golden_log_that_comes_again_leaves_what_a_rebuild_gives() {
                 settled(&kept);
                 let read = counted.read.take();
                 assert!(read.passes <= 1, "{}: {read:?}: look at {AGAIN}", when());
-                let rebuilt = four.follow(&counted);
-                let read_of_four = counted.read.take();
-                assert_eq!(rebuilt, read_of_four.passes > 0, "{}", when());
+                let rebuilt = five.follow(&counted);
+                let read_of_five = counted.read.take();
+                assert_eq!(rebuilt, read_of_five.passes > 0, "{}", when());
                 near.catch_up(&counted).expect("the store in memory reads");
                 settled(&near);
                 let read = counted.read.take();
@@ -360,7 +372,7 @@ fn an_event_of_a_golden_log_that_comes_again_leaves_what_a_rebuild_gives() {
                     assert_eq!(read, one, "{}: look at {AGAIN}", when());
                 }
                 assert!(
-                    four.is_that_of(&kept),
+                    five.is_that_of(&kept),
                     "{}: the view of the writer is not what the hub holds: look at {AGAIN}",
                     when()
                 );
@@ -514,7 +526,7 @@ fn short_of(text: &str) -> String {
 proptest! {
     /// Drawn texts of the small world come in drawn batches, the later ones most often at an
     /// earlier time, so that they take the place of those before them: after each batch, what is
-    /// kept up is what a rebuild gives, and so are the four of the view of the writer. A call or a
+    /// kept up is what a rebuild gives, and so are the five of the view of the writer. A call or a
     /// request stands open in between, which it does at the end of no golden log. Every start is in
     /// the log before them, as a writer has it, so one is lost or comes back only with an event
     /// that comes again, and no other event says a start.
@@ -528,7 +540,7 @@ proptest! {
         let first = events[0]["at"].clone();
         let mut store = store();
         let reader = store.reader();
-        let (mut near, mut four) = (frugal(), Four::default());
+        let (mut near, mut five) = (frugal(), Five::default());
         // Later than every drawn text, so that each of those takes the place of the one of its id.
         let there = events.iter().filter(|event| whole || starts(event)).map(|event| {
             let mut event = event.clone();
@@ -572,10 +584,10 @@ proptest! {
                 format!("batches of {size}, whole {whole}, up to {}", said.join("\n"))
             };
             as_rebuilt(&near, frugal, &reader, &when);
-            four.follow(&reader);
-            let mut anew = Four::default();
+            five.follow(&reader);
+            let mut anew = Five::default();
             anew.follow(&reader);
-            prop_assert!(four == anew, "{}: the view of the writer differs", when());
+            prop_assert!(five == anew, "{}: the view of the writer differs", when());
         }
     }
 }
@@ -680,8 +692,8 @@ fn an_event_that_a_second_source_gives_reads_nothing_but_itself() {
     let mut kept = projections();
     (kept.catch_up(&counted)).expect("the store in memory reads");
     settled(&kept);
-    let mut four = Four::default();
-    four.follow(&counted);
+    let mut five = Five::default();
+    five.follow(&counted);
     let one = Read {
         passes: 0,
         of_a_group: 0,
@@ -708,7 +720,7 @@ fn an_event_that_a_second_source_gives_reads_nothing_but_itself() {
             kept.catch_up(&counted).expect("the store in memory reads");
             let of_the_hub = counted.read.take();
             settled(&kept);
-            four.follow(&counted);
+            five.follow(&counted);
             let of_the_view = counted.read.take();
             for (whose, read) in [
                 ("the hub", of_the_hub),
@@ -723,7 +735,7 @@ fn an_event_that_a_second_source_gives_reads_nothing_but_itself() {
             }
         }
         let when = || format!("{} that a second source gives", text["kind"]);
-        assert!(four.is_that_of(&kept), "{}", when());
+        assert!(five.is_that_of(&kept), "{}", when());
         as_rebuilt(&kept, projections, &reader, &when);
     }
     assert!(

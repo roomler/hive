@@ -1,0 +1,513 @@
+//! What the job of a hook does for the enforcement of the router: it lays the facts of a worker that
+//! a session is about to spawn on the desk that the rule of the router asks, takes what is held for it
+//! in the same job, and writes what the log says of it (`crate::daemon::placing`).
+//!
+//! - **Before the list is asked** the facts are read ([`Spawned::open`]): the tree and the budgets of
+//!   the commands as the writer sees them, and what was spent from the projections of the hub, by
+//!   which every view of cost answers. Where the list in force does not hold the rule of the router
+//!   nothing is read.
+//! - **The files of the place** were read before the hub took the hook (`placing/laid.rs`), and those of
+//!   the place of every run that the daemon had not asked yet (`placing/learning.rs`). The job takes what
+//!   they say, and reads none by itself: it is on the thread that writes the log.
+//! - **What was spent** is kept as sums, which the hub brings up to its projections with each batch
+//!   ([`Placing::keep_up`]). The job sums the lines of cost only where the sums lack a part.
+//! - **After the list answered** the desk is closed ([`Spawned::close`]), and a refusal of a budget is
+//!   written in the batch of the input.
+//! - **Where the list gave no answer in time** and is asked again (`ruled.rs`, A call that starts workers), the
+//!   desk drops the facts, and the job of the next ask lays those of then ([`Spawned::leaves`]).
+//! - **A call that no rule was asked about** may go on as well: no time was left for the list, or its shim
+//!   had answered it, and it came from the spool. Its facts are laid once the answer stands, and the desk
+//!   is closed on them, so that the next call finds what its worker is about to spend. A call that was
+//!   refused so holds nothing, and neither does a hook of the spool that is older than a hold may be
+//!   ([`step::holds_from`]).
+//! - **What the shim did** stands, also where the daemon took the hook and its answer reached nobody. The
+//!   hook that such a shim leaves in the spool lays the facts of a call that went on and has no hold, since the
+//!   daemon refused it, and gives back what is held for one that the shim refused
+//!   ([`Spawned::refused_by_its_shim`]). A `budget.refused` that the daemon wrote then stays in the log beside
+//!   the decision that says that the call went on.
+//! - **The result of the call** names the worker, and its decision is written in the batch of that
+//!   result ([`Spawned::results`]). A call that ended with no worker, and one that its turn left, gives
+//!   back what is held for it.
+//! - **A job that is not kept** takes its steps back ([`Spawned::settle`]), so that its input finds the
+//!   desk as it stood when it comes again.
+//!
+//! An input that the hub took before writes none of this, since its first take did, and the desk keeps
+//! what it held for it. The second of the two hooks of one firing writes what the first could not
+//! (`twins.rs`): the first may state no version of its harness, and is then asked nothing.
+
+use std::cell::Cell;
+use std::sync::atomic::AtomicUsize;
+
+use hive_adapter::HarnessVersion;
+use hive_api::contract::query::Day;
+use hive_api::server::read::Unmade;
+use hive_claude::versions::worker;
+use hive_core::account::Account;
+use hive_core::event::placement::{Decided as Placed, Level};
+use hive_core::id::{ProjectId, SessionId};
+use hive_rules::contract::Ask;
+use hive_store::projections::cost::day::Zone;
+use hive_store::projections::tree::places::Place;
+
+use super::turn::Apart;
+use super::{
+    Adapter, Arc, Clock, Cost, Data, Diagnostics, Entropy, Event, FoldedRead, Followers, Mark,
+    Mutex, Named, NodeId, Project, Projected, Reader, Rows, Tested, Timestamp, Tree, Views, World,
+    lock, one_of, projected,
+};
+use crate::daemon::placing::budgets::Told;
+use crate::daemon::placing::desk::{Back, Desk, Ends};
+use crate::daemon::placing::files::Grounds;
+use crate::daemon::placing::kept::{Keeper, Moved};
+use crate::daemon::placing::laid::{Laid, Said};
+use crate::daemon::placing::learning::{Learning, Unlearned};
+use crate::daemon::placing::line::Lines;
+use crate::daemon::placing::runs::Runs;
+use crate::daemon::placing::step::{self, Stood, Unplaced, Untested};
+use crate::daemon::placing::types::Types;
+use crate::daemon::placing::worker::{Around, NoFacts, facts};
+use crate::daemon::ruled::NotReached;
+#[cfg(test)]
+use crate::daemon::sources::Hand;
+use crate::enforce::worker::Record;
+use crate::enforce::{Spawn, spawned};
+use crate::rules::daemon::Rules;
+use crate::rules::hook::{Decided, NotRecorded};
+
+/// What the hub keeps for the enforcement of the router.
+#[derive(Clone)]
+pub(super) struct Placing {
+    /// The desk that the rule of the router asks.
+    pub(super) desk: Arc<Desk>,
+    /// The definition files of a place.
+    pub(super) grounds: Arc<dyn Grounds>,
+    /// What the daemon said of the workers that it placed nowhere, and when.
+    pub(super) unplaced: Arc<Mutex<Unplaced>>,
+    /// The sessions whose workers nothing holds, since Hive was not tested with their version.
+    pub(super) untested: Arc<Mutex<Untested>>,
+    /// Which projects hold the work of a run, as the daemon learned them since it started.
+    pub(super) held: Arc<Mutex<Lines>>,
+    /// The runs whose place the daemon has yet to ask for the projects that hold them.
+    pub(super) unlearned: Arc<Mutex<Unlearned>>,
+    /// The sums of what was spent. Its lock is taken under that of the projections.
+    pub(super) sums: Arc<Mutex<Keeper>>,
+    /// How many readings ahead are under way.
+    pub(super) under_way: Arc<AtomicUsize>,
+    /// What ends the wait for a reading ahead of a test in the place of the time.
+    #[cfg(test)]
+    pub(super) hand: Option<Hand>,
+}
+
+impl Placing {
+    /// Brings the sums up to `followers`, which `state` reads, or forgets them where that is `None`, as
+    /// where the list in force does not hold the rule of the router. Says where they do not read. The places
+    /// of the sessions that started since on the node `here` are told to the grounds in either case.
+    pub(super) fn keep_up(
+        &self,
+        followers: &Followers,
+        here: NodeId,
+        state: Option<&Projected<'_>>,
+    ) -> Option<String> {
+        let moved = one_of::<Moved>(followers);
+        let tree = one_of::<Tree>(followers);
+        let begun = moved.begun().into_iter();
+        for place in begun.filter_map(|session| place_of(tree, session, here)) {
+            self.grounds.met(&place);
+        }
+        lock(&self.unlearned).met(moved.sessions());
+        let reached = followers.at();
+        let Some(state) = state.filter(|_| reached.is_some()) else {
+            lock(&self.sums).forget();
+            moved.forget();
+            return None;
+        };
+        let runs = Runs {
+            tree: one_of(followers),
+            told: one_of(followers),
+        };
+        let kept = lock(&self.sums).bring_up(moved, reached, state, runs);
+        kept.err()
+            .and_then(|_| lock(&self.unplaced).of_no_sums(state.at))
+    }
+
+    /// The places that are to be read before a budget is weighed, by `tree`, on the node `here`.
+    pub(super) fn learning(&self, tree: &Tree, here: NodeId) -> Option<Learning> {
+        Learning::of(&self.grounds, (&self.unlearned, &self.held), tree, here)
+    }
+}
+
+/// The place that `session` runs in, by its last placement, where it is on the node `here`.
+pub(super) fn place_of(tree: &Tree, session: SessionId, here: NodeId) -> Option<Place> {
+    let (_, placement) = tree.placements(session).pop()?;
+    let place = tree.place(placement.workspace())?;
+    (place.node == here).then_some(place)
+}
+
+/// What a job takes along from the hub.
+pub(super) struct Taken {
+    /// The projections of the hub.
+    pub(super) followers: Apart,
+    /// The world of the hub.
+    pub(super) world: Arc<World>,
+    /// The projects of a hub whose world has no tree.
+    pub(super) projects: Vec<Project>,
+    /// The adapters.
+    pub(super) adapters: Vec<Arc<dyn Adapter>>,
+    /// The node of the home.
+    pub(super) here: NodeId,
+    /// The rows of what folded, with their mark, where the hub reads any.
+    pub(super) rows: Option<(Arc<dyn FoldedRead + Send + Sync>, Mark)>,
+    /// A reader of the log apart of the hub.
+    pub(super) log: Arc<dyn Reader + Send + Sync>,
+    /// The clock.
+    pub(super) clock: Arc<dyn Clock>,
+    /// The writer of diagnostics.
+    pub(super) diagnostics: Diagnostics,
+}
+
+/// The enforcement of the router in the job of one hook (the module doc).
+pub(super) struct Spawned {
+    placing: Placing,
+    taken: Taken,
+    /// What takes the steps of this job back, in their order.
+    steps: Arc<Mutex<Vec<Back>>>,
+    /// Whether this job laid facts on the desk, so that it closes no ask of another.
+    laid: Cell<bool>,
+    /// Why the router is not asked of the call, which the daemon says once it knows what became of it.
+    nowhere: Cell<Option<&'static str>>,
+}
+
+impl Spawned {
+    pub(super) fn new(placing: Placing, taken: Taken) -> Self {
+        Self {
+            placing,
+            taken,
+            steps: Arc::default(),
+            laid: Cell::new(false),
+            nowhere: Cell::new(None),
+        }
+    }
+
+    /// What the settling of the job does: where the job is not kept its steps are taken back.
+    pub(super) fn settle(&self) -> impl FnOnce(bool) + Send + 'static {
+        let (desk, steps) = (Arc::clone(&self.placing.desk), Arc::clone(&self.steps));
+        move |kept| {
+            let steps = std::mem::take(&mut *lock(&steps));
+            if !kept {
+                desk.take_back(steps);
+            }
+        }
+    }
+
+    fn say(&self, line: Option<String>) {
+        if let Some(line) = line {
+            self.taken.diagnostics.say(line);
+        }
+    }
+
+    /// Says of the session of `observed` that nothing holds its workers, where the list in force holds the
+    /// router, since `version` of its harness is one that Hive was not tested with.
+    pub(super) fn untested(
+        &self,
+        rules: &Rules,
+        (harness, version): (&str, &HarnessVersion),
+        observed: &[Event],
+    ) {
+        let mut untested = lock(&self.placing.untested);
+        for event in observed {
+            let Some(session) = event.session else {
+                continue;
+            };
+            if matches!(event.data, Data::SessionEnded(_)) {
+                untested.ended(session);
+            } else if step::holds(&rules.asker().in_force()) {
+                self.say(untested.met(session, harness, version));
+            }
+        }
+    }
+
+    /// The level at which the router asks about `ask` in the list in force, or `None` where it does not.
+    pub(super) fn level_of(&self, ask: &Ask, rules: &Rules) -> Option<Level> {
+        step::level_of(ask, &rules.asker().in_force(), &self.placing.desk)
+    }
+
+    /// The shim refused the call that `observed` holds, so it starts no worker, whatever the daemon answered.
+    pub(super) fn refused_by_its_shim(&self, observed: &[Event]) {
+        let session = observed.iter().find_map(|event| event.session);
+        if let Some((session, call)) = session.zip(step::called(observed)) {
+            lock(&self.steps).extend(self.placing.desk.refused(session, &call));
+        }
+    }
+
+    /// Lays the facts on the desk where the list in force asks the router at `ask`, an ask of an input of a
+    /// session that Hive launched where `launched` says so, with a version that Hive was tested with where
+    /// there is one, for which `laid` was read ahead. `observed` are the events of the input, and `tree` and
+    /// `told` are those that the writer sees.
+    pub(super) fn open(
+        &self,
+        ask: &Ask,
+        rules: &Rules,
+        (launched, tested, laid): (bool, Option<&Tested>, Option<&Laid>),
+        observed: &[Event],
+        (tree, told): (&Tree, &Told),
+    ) {
+        if !step::is_asked(ask, &rules.asker().in_force()) {
+            return;
+        }
+        // The level is of no account here: the desk is asked with the one of the rule.
+        let Some(spawn) = spawned(ask, Level::Shadow) else {
+            return;
+        };
+        let session = spawn.session;
+        let taken = &self.taken;
+        // Which day is weighed and which holds count goes by the clock of the daemon, and not by the time that
+        // the hook names.
+        let now = taken.clock.now();
+        let place = place_of(tree, session, taken.here);
+        let laid = laid.filter(|laid| laid.is_of(place.as_ref()));
+        let laid = laid.and_then(Laid::files);
+        // Where they came too late the router is not asked. The worker starts, so it holds its price, by the
+        // files as they were read before, for which no disk is asked.
+        let is_late = laid.is_none();
+        let before;
+        let Said { stands, types, all } = match laid {
+            Some(files) => files,
+            None => {
+                before = Said {
+                    stands: self.placing.grounds.stands(None),
+                    types: Types::default(),
+                    all: false,
+                };
+                &before
+            }
+        };
+        let types = || types.clone();
+        let harnesses: Vec<_> = (taken.adapters.iter())
+            .map(|adapter| adapter.declaration().clone())
+            .collect();
+        let followers = taken.followers.lock();
+        let cost = one_of::<Cost>(&followers);
+        let named = Named::default();
+        let lines = |from: Option<Timestamp>| {
+            #[cfg(test)]
+            tests::SUMMED.with(|summed| summed.set(summed.get() + 1));
+            let day = |from| cost.zone().day(from).to_string().parse().ok();
+            let from: Option<Day> = from.and_then(day);
+            let state = Projected {
+                rows: taken.rows.as_ref().map(|(folds, mark)| Rows {
+                    folds: folds.as_ref(),
+                    mark: *mark,
+                    log: taken.log.as_ref(),
+                    named: &named,
+                }),
+                ..projected(
+                    &followers,
+                    &taken.projects,
+                    &taken.world,
+                    taken.here,
+                    now,
+                    &Unmade,
+                )
+            };
+            state.cost_lines(from.as_ref(), None)
+        };
+        let trees = &taken.world.projects;
+        let none = [(None, taken.projects.clone())];
+        let trees = if trees.is_empty() {
+            &none
+        } else {
+            trees.as_slice()
+        };
+        let projects = trees.last().map_or(&[][..], |(_, tree)| tree.as_slice());
+        let mut held = lock(&self.placing.held);
+        held.learn(trees.iter().map(|(_, tree)| tree.as_slice()), stands);
+        // Files that came too late say nothing of the run.
+        let run = tree.run_and_agent(session);
+        if let Some(run) = run.and_then(|(run, _)| tree.run(run)) {
+            held.learn_run(run.id, run.project, stands);
+        }
+        let sums = lock(&self.placing.sums);
+        let around = Around {
+            launched,
+            tree,
+            told,
+            stands,
+            projects,
+            held: &held,
+            all: *all,
+            accounts: &taken.world.accounts,
+            prices: Some(cost.prices()),
+            zone: cost.zone(),
+            harnesses: &harnesses,
+            agent: ask.agent,
+            answered: ask
+                .agent
+                .and_then(|agent| step::answered(cost, session, agent)),
+            tested,
+            kept: sums.at(followers.at(), one_of(&followers), &taken.world.accounts),
+            lines: &lines,
+            types: &types,
+        };
+        match facts(session, now, &around) {
+            Ok(facts) => {
+                let name = |of: &ProjectId| {
+                    let named = projects.iter().find(|one| one.id == *of);
+                    named.map_or_else(|| of.to_string(), |one| one.name.as_str().to_owned())
+                };
+                let left: Vec<String> = facts.left().iter().map(name).collect();
+                self.say(lock(&self.placing.unplaced).of_left(&left, now));
+                if !facts.knows_its_runs() {
+                    self.say(lock(&self.placing.unplaced).of_unknown_run(now));
+                }
+                self.placing.desk.open(
+                    facts,
+                    (spawn.clone(), step::called(observed)),
+                    |session, agent| {
+                        step::is_counted(cost, session, agent) || has_ended(tree, agent)
+                    },
+                    |session| is_over(tree, session),
+                );
+                self.laid.set(true);
+                if is_late {
+                    self.knows_nothing(spawn, &NoFacts::Late);
+                }
+            }
+            Err(why) => self.knows_nothing(spawn, &why),
+        }
+    }
+
+    /// Lays on the desk that the router is not asked of `spawn`, and `why`.
+    fn knows_nothing(&self, spawn: Spawn, why: &NoFacts) {
+        let why = step::why_none(why);
+        self.placing.desk.knows_nothing(spawn, why);
+        self.nowhere.set(Some(why));
+        self.laid.set(true);
+    }
+
+    /// The list is asked again of the call: nothing became of it yet.
+    pub(super) fn leaves(&self) {
+        if self.laid.take() {
+            self.placing.desk.leaves();
+        }
+    }
+
+    /// Closes the desk with what became of the call, by what the list `decided` in time or by what became of
+    /// a call for which it was not reached, and gives the events of a refusal.
+    pub(super) fn close(
+        &self,
+        (decided, not_reached): (Option<&Decided>, Option<&NotReached>),
+        told: &Told,
+        made: (&dyn Clock, &dyn Entropy),
+    ) -> Result<Vec<Event>, NotRecorded> {
+        if !self.laid.take() {
+            return Ok(Vec::new());
+        }
+        let desk = &self.placing.desk;
+        let went = step::went(decided.map(|decided| &decided.asked), not_reached);
+        let now = self.taken.clock.now();
+        if let Some(why) = self.nowhere.take() {
+            self.say(lock(&self.placing.unplaced).nowhere(why, went, now));
+        }
+        let (weighed, unread) = desk.weighed();
+        let (outcome, back) = desk.close(went);
+        lock(&self.steps).extend(back);
+        let Some(outcome) = outcome else {
+            return Ok(Vec::new());
+        };
+        let lines = {
+            let mut unplaced = lock(&self.placing.unplaced);
+            [
+                unplaced.of_record(outcome.record.as_ref(), went, now),
+                weighed.and_then(|(model, by)| unplaced.weighed(&model, &by, now)),
+                unplaced.unread(unread, now),
+            ]
+        };
+        for line in lines {
+            self.say(line);
+        }
+        let (Some(Record::Refused(refusal)), Some(decided)) = (&outcome.record, decided) else {
+            return Ok(Vec::new());
+        };
+        let ask = &decided.ask;
+        let stood = Stood {
+            node: ask.node,
+            run: ask.run,
+            agent: ask.agent,
+            session: ask.session,
+            turn: ask.turn,
+        };
+        let zone: Zone = one_of::<Cost>(&self.taken.followers.lock()).zone().clone();
+        let accounts: &[Account] = &self.taken.world.accounts;
+        step::of_refusal(refusal, stood, (told, &zone, accounts), made)
+    }
+
+    /// What the events `observed` of an input say of the calls that wait: the decision of a worker that
+    /// the result of its call names, and what is given back of a call that ended with none.
+    pub(super) fn results(
+        &self,
+        ask: Option<&Ask>,
+        observed: &[Event],
+        made: (&dyn Clock, &dyn Entropy),
+    ) -> Result<Vec<Event>, NotRecorded> {
+        let desk = &self.placing.desk;
+        let mut steps = lock(&self.steps);
+        let mut events = Vec::new();
+        if let Some(ran) = ask.and_then(|ask| step::ran(ask, observed))
+            && let Some((called, back)) = desk.ran(ran.session, ran.call, ran.agent)
+        {
+            steps.push(back);
+            let of_call = |event: &&Event| match &event.data {
+                Data::ToolFinished(finished) => finished.harness_id.as_ref() == Some(ran.call),
+                _ => false,
+            };
+            if let (Some(decided), Some(finished)) = (called.decided, observed.iter().find(of_call))
+            {
+                self.moved(&decided, &ran.models);
+                let of_worker = step::of_worker((called.at, decided), ran.agent, finished, made)?;
+                events.push(of_worker);
+            }
+        }
+        for event in observed {
+            if let Some((session, call)) = step::failed(event) {
+                steps.extend(desk.refused(session, call));
+            }
+            let ended = match &event.data {
+                Data::TurnEnded(_) => event.session.zip(Some(Ends::Agent(event.agent))),
+                // The end of a worker stands beside its session, which it names in its data alone.
+                Data::AgentFinished(finished) => {
+                    let worker = finished.worker.as_ref();
+                    worker.map(|worker| (worker.session, Ends::Agent(event.agent)))
+                }
+                Data::SessionEnded(_) => event.session.map(|session| (session, Ends::Session)),
+                _ => None,
+            };
+            if let Some((session, ends)) = ended {
+                steps.extend(desk.ended(session, ends));
+            }
+        }
+        Ok(events)
+    }
+
+    /// Says that a worker ran on another model than the one that its call was given.
+    fn moved(&self, decided: &Placed, models: &[hive_core::placement::DialSetting]) {
+        let now = self.taken.clock.now();
+        let models: Vec<_> = models.iter().map(worker::without_window).collect();
+        self.say(lock(&self.placing.unplaced).moved(decided, &models, now));
+    }
+}
+
+/// Whether `session` ended or is lost, or the tree holds it no more.
+fn is_over(tree: &Tree, session: SessionId) -> bool {
+    let agent = tree.run_and_agent(session).map(|(_, agent)| agent);
+    let sessions = agent.map(|agent| tree.sessions(agent)).unwrap_or_default();
+    !(sessions.iter()).any(|one| one.id == session && one.end.is_none())
+}
+
+/// Whether an agent ended, by the tree.
+fn has_ended(tree: &Tree, agent: hive_core::id::AgentId) -> bool {
+    tree.agent(agent)
+        .is_some_and(|node| node.agent.end.is_some())
+}
+
+#[cfg(test)]
+mod tests;

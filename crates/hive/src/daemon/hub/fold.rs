@@ -148,6 +148,7 @@ pub use self::ready::{Ready, Wanted, lend};
 use super::turn::{Apart, with_the_turn_kept};
 use super::{Beside, Given, Hub, Parts, Seed, Took, Viewed, Viewing, Waiting, lock, projected};
 use crate::daemon::listen::CLOSE_EVERY;
+use crate::daemon::placing::kept::Moved;
 use crate::daemon::quiet::Spent;
 use crate::daemon::router::Routing;
 use crate::daemon::taken::HOLD_MS;
@@ -1949,6 +1950,9 @@ impl<S> Back<S> {
         // holds only until they come back.
         projections.end_back();
         if !back.is_empty() {
+            if let Some(moved) = projections.get::<Moved>() {
+                moved.came_back();
+            }
             Counted::of((self.rows_of)(writer), &mut self.counts.keys()).unfold(&back)?;
             self.joined.let_go(&back);
         }

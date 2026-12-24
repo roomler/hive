@@ -106,6 +106,8 @@ pub struct Moved {
     /// to another one.
     met: BTreeSet<SessionId>,
     starts: RefCell<Starts>,
+    /// Each session of which a start or a placement was read since somebody asked for them.
+    begun: RefCell<BTreeSet<SessionId>>,
 }
 
 /// The starts of the sessions that stand, or that folded since the last new day. Where one that folded comes
@@ -207,6 +209,19 @@ impl Moved {
         (marks.places, marks.back) = (true, true);
     }
 
+    /// The sessions that the log speaks of since, among them each that may run elsewhere now or that is new,
+    /// or `None` where it may be any.
+    pub fn sessions(&self) -> Option<BTreeSet<SessionId>> {
+        let marks = self.marks.borrow();
+        (!marks.whole).then(|| marks.sessions.clone())
+    }
+
+    /// The sessions that started, were met or were placed since this was asked last, also where nobody keeps the
+    /// sums.
+    pub fn begun(&self) -> BTreeSet<SessionId> {
+        self.begun.take()
+    }
+
     /// Forgets what the log said, where nobody keeps the sums: whoever does next reads all anew.
     pub fn forget(&self) {
         self.marks.replace(Marks::default());
@@ -233,6 +248,9 @@ impl Moved {
         let marks = self.marks.get_mut();
         let stood = self.met.contains(&session) && !marks.fresh.contains(&session);
         let is_start = matches!(event.data, Data::SessionStarted(_));
+        if is_start || matches!(event.data, Data::SessionMet(_) | Data::PlacementDecided(_)) {
+            self.begun.get_mut().insert(session);
+        }
         match event.data {
             Data::SessionStatusRead(_) => {
                 self.read.insert(session);

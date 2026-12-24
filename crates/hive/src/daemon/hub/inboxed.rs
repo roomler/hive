@@ -2405,6 +2405,7 @@ fn spool(hubbed: &mut Hubbed, ms: u64, seed: u8, point: &str, more: &str, note: 
             body: input.as_bytes(),
         },
         note,
+        None,
     );
     let Served::Waits(waiting) = served else {
         panic!("a hook of the spool is a job of the hub");

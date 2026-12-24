@@ -118,6 +118,8 @@ pub struct World {
     /// The folders of the home that are checkouts: the one that the session runs in, then the nearest
     /// of its main checkout, then any others.
     pub checkouts: Vec<&'static str>,
+    /// Whether no main checkout has a project at the folder of the first of them.
+    pub alone: bool,
     /// One more folder that is a checkout, of another session.
     pub other: Option<&'static str>,
     /// Whether the registry holds no file of a checkout.
@@ -130,6 +132,8 @@ pub struct World {
     pub lost: Vec<u8>,
     /// Whether what was spent does not read.
     pub no_spend: bool,
+    /// Whether the place of each run was asked.
+    pub all: bool,
     /// From when the lines of cost were asked for, each time that they were, or `None` for every one.
     pub asked: RefCell<Vec<Option<Timestamp>>>,
 }
@@ -155,12 +159,14 @@ impl World {
             account: None,
             more: Vec::new(),
             checkouts: Vec::new(),
+            alone: false,
             other: None,
             unloaded: false,
             trees: Vec::new(),
             folded: Vec::new(),
             lost: Vec::new(),
             no_spend: false,
+            all: true,
             asked: RefCell::default(),
         };
         let tier = |tier: &str, family: &str, effort: &str| {
@@ -191,7 +197,7 @@ impl World {
     }
 
     /// The configuration folder that the session runs with.
-    fn config(&self) -> std::path::PathBuf {
+    pub fn config(&self) -> std::path::PathBuf {
         self.home.folder().join("config")
     }
 
@@ -250,6 +256,7 @@ impl World {
         )
     }
 
+    /// The registry of the home, its files read.
     pub fn registry(&self) -> Registry {
         let mut registry = Registry::new(kinds::every(), self.home.folder());
         registry.load(&Disk, at(0));
@@ -442,6 +449,7 @@ impl World {
             snapshot: self.registry().current(),
             own: named(0),
             mains: named(1).into_iter().collect(),
+            alone: self.alone || named(1).is_none(),
         };
         let mut trees = self.trees.clone();
         trees.push(project::tree(&stands.snapshot).projects);
@@ -489,6 +497,7 @@ impl World {
                     stands: &stands,
                     projects: trees.last().expect("the tree of the files"),
                     held: &held,
+                    all: self.all,
                     accounts: &Self::accounts(),
                     prices: Some(&self.prices()),
                     zone: &Zone::utc(),
@@ -583,7 +592,7 @@ pub fn fingerprint() -> AccountFingerprint {
     AccountFingerprint::try_from(print).expect("a fingerprint of a test")
 }
 
-fn node() -> NodeId {
+pub fn node() -> NodeId {
     NodeId::new(at(0), random(5))
 }
 
