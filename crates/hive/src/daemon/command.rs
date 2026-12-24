@@ -832,10 +832,8 @@ fn stop(
 ) -> ExitCode {
     #[cfg(windows)]
     let mut starter = {
-        let mut found = home
-            .is_dir()
-            .then(|| super::again::Starter::of(home).ok())
-            .flatten();
+        let found = home.is_dir().then(|| super::again::Starter::of(home));
+        let mut found = found.and_then(|found| looked_for(found, errors));
         move || found.as_mut().and_then(super::again::Starter::runs)
     };
     #[cfg(not(windows))]
@@ -843,13 +841,36 @@ fn stop(
     stop_beside(home, &mut starter, pauses, output, errors)
 }
 
+/// What the look for the starter of a home found. Where the system does not let the command look, it says
+/// so, since a starter that was not told may start another daemon.
+#[cfg(windows)]
+fn looked_for<T>(found: io::Result<T>, errors: &mut dyn Write) -> Option<T> {
+    found
+        .inspect_err(|error| {
+            let _ = writeln!(
+                errors,
+                "hive daemon stop: the process that starts a daemon again after a failure was not looked for, so another daemon may come: {error}"
+            );
+        })
+        .ok()
+}
+
+/// What runs of the starter of a home, by the ids of the processes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Runs {
+    /// The starter.
+    pub starter: u32,
+    /// The daemon that it started, while that runs.
+    pub daemon: Option<u32>,
+}
+
 /// `hive daemon stop` as [`stop`] says it. `starter` tells what starts the daemon again after a failure
-/// to start none any more, and gives its process while it runs: it ends once the daemon that it started
+/// to start none any more, and says what runs while its process does: it ends once the daemon that it started
 /// has ended. Where the home is free and it runs still, its daemon may have been made just before it was
 /// told, and is asked to stop once it holds the home.
 fn stop_beside(
     home: &Path,
-    starter: &mut dyn FnMut() -> Option<u32>,
+    starter: &mut dyn FnMut() -> Option<Runs>,
     pauses: &mut dyn FnMut(),
     output: &mut dyn Write,
     errors: &mut dyn Write,
@@ -859,8 +880,7 @@ fn stop_beside(
         return ExitCode::SUCCESS;
     }
     let told = starter();
-    // The process of the starter where the home is free and it runs still, and whether that was so at any
-    // look.
+    // What runs of the starter where the home is free and it runs still, and whether that was so at any look.
     let (mut left, mut young) = (None, false);
     let mut took = false;
     let mut why = asked_to_stop(home);
@@ -915,10 +935,13 @@ fn stop_beside(
         }
         pauses();
     }
-    if let Some(process) = left {
+    if let Some(Runs { starter, daemon }) = left {
+        let daemon = daemon.map_or_else(String::new, |daemon| {
+            format!(" with the daemon that it started, the process {daemon},")
+        });
         let _ = writeln!(
             errors,
-            "hive daemon stop: no daemon runs in {}, and the process {process}, which starts one again after a failure, did not end within {} s. It starts none any more",
+            "hive daemon stop: no daemon holds {}, and the process {starter}, which starts one again after a failure,{daemon} did not end within {} s. It starts none any more",
             home.display(),
             WAIT_MOST.as_secs()
         );
@@ -1312,11 +1335,19 @@ mod tests {
         assert!(said.contains("no daemon runs in"), "{said}");
     }
 
+    /// A starter that runs, with the daemon that it started or without.
+    fn runs(daemon: Option<u32>) -> Runs {
+        Runs {
+            starter: 41,
+            daemon,
+        }
+    }
+
     /// What a stop beside a starter did in a home that `pauses` changes, by the count of the pauses: its
-    /// end, that count, and all that it said. `starter` gives the process of the starter while that runs.
+    /// end, that count, and all that it said. `starter` says what runs of the starter.
     fn stopped_beside(
         home: &Path,
-        starter: &mut dyn FnMut() -> Option<u32>,
+        starter: &mut dyn FnMut() -> Option<Runs>,
         changes: &mut dyn FnMut(u128),
     ) -> (ExitCode, u128, String) {
         let mut pauses = 0;
@@ -1340,19 +1371,26 @@ mod tests {
     #[test]
     fn a_stop_is_not_done_while_a_starter_runs() {
         let home = Home::new("stop-starter").expect("a home of the test");
-        let (code, pauses, said) = stopped_beside(home.folder(), &mut || Some(41), &mut |_| ());
-        assert_eq!(code, ExitCode::FAILURE, "{said}");
-        assert_eq!(pauses, looks());
-        assert!(
-            said.contains(
-                "the process 41, which starts one again after a failure, did not end within 15 s"
+        for (daemon, says) in [
+            (None, "after a failure, did not end within 15 s"),
+            (
+                Some(43),
+                "after a failure, with the daemon that it started, the process 43, did not end",
             ),
-            "{said}"
-        );
+        ] {
+            let mut starter = || Some(runs(daemon));
+            let (code, pauses, said) = stopped_beside(home.folder(), &mut starter, &mut |_| ());
+            assert_eq!(code, ExitCode::FAILURE, "{said}");
+            assert_eq!(pauses, looks());
+            assert!(
+                said.contains("the process 41, which") && said.contains(says),
+                "{said}"
+            );
+        }
         let left = std::cell::Cell::new(4);
         let mut starter = || {
             left.set(left.get() - 1);
-            (left.get() > 0).then_some(41)
+            (left.get() > 0).then_some(runs(None))
         };
         let (code, pauses, said) = stopped_beside(home.folder(), &mut starter, &mut |_| ());
         assert_eq!((code, pauses), (ExitCode::SUCCESS, 2), "{said}");
@@ -1364,7 +1402,7 @@ mod tests {
     fn a_stop_that_fails_says_that_no_other_daemon_comes() {
         let home = Home::new("stop-held").expect("a home of the test");
         let _lock = HomeLock::take(home.folder()).expect("the lock of the home");
-        for (runs, says) in [(Some(41), true), (None, false)] {
+        for (runs, says) in [(Some(runs(None)), true), (None, false)] {
             let mut told = 0;
             let mut starter = || {
                 told += 1;
@@ -1377,17 +1415,35 @@ mod tests {
         }
     }
 
-    /// A daemon that its starter had only just made as the stop came holds the home later: the stop asks
-    /// it then, and is done once it has ended.
+    /// A look for a starter that the system does not let the command make is said.
+    #[cfg(windows)]
+    #[test]
+    fn a_starter_that_is_not_looked_for_is_said() {
+        let mut errors = Vec::new();
+        assert_eq!(looked_for(Ok(41), &mut errors), Some(41));
+        assert!(errors.is_empty());
+        let refused = Err::<u32, _>(io::ErrorKind::PermissionDenied.into());
+        assert_eq!(looked_for(refused, &mut errors), None);
+        let said = String::from_utf8_lossy(&errors).into_owned();
+        assert!(said.contains("another daemon may come"), "{said}");
+    }
+
+    /// A daemon that its starter had only just made as the stop came holds the home later, in which the
+    /// `api.json` of one before may lie: the stop asks it once it answers. It says that it stopped one,
+    /// also where the starter ends some looks after its daemon.
     #[test]
     fn a_daemon_that_was_only_just_started_is_stopped_too() {
         let home = Home::new("stop-young").expect("a home of the test");
         let folder = home.folder();
         let mut lock = None;
         let mut took: Option<Arc<AtomicBool>> = None;
-        let runs = std::cell::Cell::new(true);
-        let (code, _, said) =
-            stopped_beside(folder, &mut || runs.get().then_some(41), &mut |pause| {
+        let mut ends = 0;
+        let lives = std::cell::Cell::new(true);
+        stale_api_file(folder);
+        let (code, _, said) = stopped_beside(
+            folder,
+            &mut || lives.get().then_some(runs(None)),
+            &mut |pause| {
                 if pause == 3 {
                     lock = Some(HomeLock::take(folder).expect("the lock of the home"));
                 }
@@ -1399,24 +1455,37 @@ mod tests {
                     .is_some_and(|took| took.load(Ordering::SeqCst))
                 {
                     drop(lock.take());
-                    runs.set(false);
+                    ends += 1;
+                    lives.set(ends < 3);
                 }
-            });
+            },
+        );
         assert_eq!(code, ExitCode::SUCCESS, "{said}");
         assert!(took.is_some_and(|took| took.load(Ordering::SeqCst)));
         assert!(said.contains("stopped in"), "{said}");
+    }
+
+    /// Writes the `api.json` of a daemon that is gone: nothing answers on its port.
+    fn stale_api_file(home: &Path) {
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+        write_api_file(home, &api_file(&port)).expect("api.json is written");
+    }
+
+    /// The `api.json` of a daemon that listens on `listener`.
+    fn api_file(listener: &TcpListener) -> ApiFile {
+        ApiFile {
+            api: MAJOR,
+            port: listener.local_addr().expect("its address").port(),
+            token: Token::from_bytes([7; 32]),
+            proof: ProofKey::from_bytes([9; 32]),
+        }
     }
 
     /// A daemon of the home that answers one stop after the other with `statuses`, and says once it took
     /// one.
     fn answers_stops(home: &Path, statuses: &'static [&'static str]) -> Arc<AtomicBool> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
-        let file = ApiFile {
-            api: MAJOR,
-            port: listener.local_addr().expect("its address").port(),
-            token: Token::from_bytes([7; 32]),
-            proof: ProofKey::from_bytes([9; 32]),
-        };
+        let file = api_file(&listener);
         write_api_file(home, &file).expect("api.json is written");
         let took = Arc::new(AtomicBool::new(false));
         let takes = Arc::clone(&took);

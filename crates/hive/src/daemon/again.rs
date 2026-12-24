@@ -19,8 +19,9 @@
 //!   with 1, and makes neither.
 //! - **The end of the session is no failure.** While Windows ends the session of the user, no daemon is
 //!   started, however the last one ended, and none is said to have failed.
-//! - **One starter a home.** One that finds another that was made before it ends with 0 and starts
-//!   nothing.
+//! - **One starter a home.** One that finds another that was made before it ends with 0. It looks
+//!   before each start, since the other may not have made its event yet at the first. One that was told
+//!   to start none any more is no other: it only waits for its daemon, which may hang, and then goes.
 //!
 //! While the daemon runs, the starter waits for its end and does nothing else: it has no timer, and
 //! opens nothing of the store. The daemon needs nothing of it: it inherits no pipe, and where the
@@ -57,6 +58,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::background::{program, spawn_detached};
+use super::command::Runs;
 use super::install::Entry;
 use super::logs::{Rotating, Rotation, Stamped};
 use super::sources::{SystemClock, created};
@@ -88,15 +90,20 @@ enum Went {
     Gone(io::Error),
 }
 
-/// Starts daemons with `runs`, one after the other, until one is done. `waits` waits for a pause and
+/// Starts daemons with `runs`, one after the other, until one is done, or `another` says before a start
+/// that the home has another starter. `waits` waits for a pause and
 /// says whether the starter was told in it to start none any more, and `says` gets each line for the log.
 fn keeps(
+    another: &mut dyn FnMut() -> bool,
     runs: &mut dyn FnMut() -> Went,
     waits: &mut dyn FnMut(Duration) -> bool,
     says: &mut dyn FnMut(&str),
 ) -> io::Result<()> {
     let mut tries = 0;
     loop {
+        if another() {
+            return Ok(());
+        }
         let why = match runs() {
             Went::Done => return Ok(()),
             Went::Gone(error) => {
@@ -132,9 +139,6 @@ pub fn run(home: &Path) -> io::Result<()> {
     let entry = Entry::of(&program()?, home)?;
     let name = name_of(&entry);
     let (told, heard) = calls::Told::new(&name)?;
-    if beside_another(&name) {
-        return Ok(());
-    }
     if !heard {
         say(
             &entry.home,
@@ -142,26 +146,29 @@ pub fn run(home: &Path) -> io::Result<()> {
         );
     }
     keeps(
-        &mut || went(&entry, &told),
+        &mut || beside_another(&name, std::process::id()),
+        &mut || went(&entry, &told, STOOD),
         &mut |pause| told.within(pause),
         &mut |line| say(&entry.home, line),
     )
 }
 
-/// Whether a starter of the name `name` runs that was made before this process.
-fn beside_another(name: &str) -> bool {
-    let own = std::process::id();
+/// Whether a starter of the name `name` runs that was made before the process `own`, and was not told to
+/// start none any more.
+fn beside_another(name: &str, own: u32) -> bool {
     let Some(made) = created(own) else {
         return false;
     };
     calls::starters(name)
+        .unwrap_or_default()
         .iter()
+        .filter(|starter| !starter.told())
         .any(|starter| created(starter.id).is_some_and(|of| (of, starter.id) < (made, own)))
 }
 
 /// Starts the daemon of the entry and waits until it ends. One that was told starts none, and takes no
-/// end of its daemon for a failure.
-fn went(entry: &Entry, told: &calls::Told) -> Went {
+/// end of its daemon for a failure. `stands` is how long a daemon ran whose failure is none of a row.
+fn went(entry: &Entry, told: &calls::Told, stands: Duration) -> Went {
     if told.within(Duration::ZERO) || calls::session_ends() {
         return Went::Done;
     }
@@ -210,13 +217,8 @@ fn went(entry: &Entry, told: &calls::Told) -> Went {
     }
     Went::Failed {
         why: format!("the daemon, the process {process}, ended with {code}"),
-        stood: stood(calls::ran(&daemon)),
+        stood: calls::ran(&daemon).is_some_and(|ran| ran >= stands),
     }
-}
-
-/// Whether a daemon that ran so long, where the system says it, ran for [`STOOD`].
-fn stood(ran: Option<Duration>) -> bool {
-    ran.is_some_and(|ran| ran >= STOOD)
 }
 
 /// Writes a line to the log of the home, where that can be written. A home that is gone is not made for
@@ -240,9 +242,12 @@ fn named(home: &Path) -> io::Result<String> {
     Ok(name_of(&Entry::of(&program()?, home)?))
 }
 
-/// Whether the home has a starter.
+/// Whether the home has a starter that starts another daemon, and was not told to start none any more.
 pub fn stands(home: &Path) -> bool {
-    home.is_dir() && named(home).is_ok_and(|name| !calls::starters(&name).is_empty())
+    home.is_dir()
+        && named(home)
+            .and_then(|name| calls::starters(&name))
+            .is_ok_and(|starters| starters.iter().any(|starter| !starter.told()))
 }
 
 /// The starters of a home for a command that tells them to start no daemon any more: one, or none, and
@@ -258,21 +263,24 @@ impl Starter {
     /// The starter of a home that is there.
     pub fn of(home: &Path) -> io::Result<Self> {
         let name = named(home)?;
-        let found = calls::starters(&name);
+        let found = calls::starters(&name)?;
         Ok(Self { name, found })
     }
 
-    /// Tells the starter to start no daemon any more, and gives the id of its process while that runs. It
-    /// ends once the daemon that it started has ended.
-    pub fn runs(&mut self) -> Option<u32> {
+    /// Tells the starter to start no daemon any more, and says what runs while its process does. It ends
+    /// once the daemon that it started has ended.
+    pub fn runs(&mut self) -> Option<Runs> {
         self.found.retain(|starter| !starter.ended());
         if self.found.is_empty() {
-            self.found = calls::starters(&self.name);
+            self.found = calls::starters(&self.name).unwrap_or_default();
         }
         for starter in &self.found {
             starter.tell();
         }
-        self.found.first().map(|starter| starter.id)
+        self.found.first().map(|starter| Runs {
+            starter: starter.id,
+            daemon: child(starter.id),
+        })
     }
 
     /// Tells the starter as [`Starter::runs`] does, and waits with `pauses` until its process has ended.
@@ -280,6 +288,18 @@ impl Starter {
     pub fn ends(mut self, pauses: &mut dyn FnMut()) -> io::Result<()> {
         gone(&mut || self.runs().is_some(), pauses)
     }
+}
+
+/// The daemon that the starter of the process `starter` started, while it runs: its one child. A process
+/// that is older than the starter is the child of another one, whose id Windows gave out again.
+fn child(starter: u32) -> Option<u32> {
+    let made = created(starter)?;
+    calls::processes()
+        .ok()?
+        .into_iter()
+        .filter(|(_, parent)| *parent == starter)
+        .map(|(id, _)| id)
+        .find(|id| created(*id).is_some_and(|of| of >= made))
 }
 
 /// Waits with `pauses` until `there`, which tells a starter to end, finds none, at most
@@ -395,7 +415,9 @@ mod calls {
         fn of(name: &str, id: u32) -> Option<Self> {
             let event = wide(&of_process(name, id));
             // SAFETY: the name is ended by a zero and lives through the call.
-            let told = owned(unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, event.as_ptr()) })?;
+            let told = owned(unsafe {
+                OpenEventW(EVENT_MODIFY_STATE | PROCESS_SYNCHRONIZE, 0, event.as_ptr())
+            })?;
             // SAFETY: the call takes numbers and gives a handle or none.
             let process = owned(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, id) })?;
             let starter = Self { id, process, told };
@@ -408,6 +430,12 @@ mod calls {
             unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) == WAIT_OBJECT_0 }
         }
 
+        /// Whether it was told to start no daemon any more.
+        pub(super) fn told(&self) -> bool {
+            // SAFETY: the handle is open with the right to wait for it.
+            unsafe { WaitForSingleObject(self.told.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+        }
+
         /// Tells it to start no daemon any more. The handle has the right to that, so the call does not
         /// fail, and one that did would leave the starter there, which the caller sees.
         pub(super) fn tell(&self) {
@@ -417,12 +445,18 @@ mod calls {
     }
 
     /// The starters `name` among the processes that run.
-    pub(super) fn starters(name: &str) -> Vec<Running> {
+    pub(super) fn starters(name: &str) -> io::Result<Vec<Running>> {
+        let found = processes()?.into_iter();
+        Ok(found.filter_map(|(id, _)| Running::of(name, id)).collect())
+    }
+
+    /// The processes that run, each with the one that started it, by their ids.
+    pub(super) fn processes() -> io::Result<Vec<(u32, u32)>> {
         let mut found = Vec::new();
         // SAFETY: the call takes two numbers and gives a handle or INVALID_HANDLE_VALUE.
         let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if raw == INVALID_HANDLE_VALUE {
-            return found;
+            return Err(io::Error::last_os_error());
         }
         // SAFETY: the call gave a handle of a snapshot, which this value owns and closes.
         let snapshot = unsafe { OwnedHandle::from_raw_handle(raw) };
@@ -433,11 +467,11 @@ mod calls {
         // SAFETY: the snapshot is open, and the entry holds its own size, as the call asks.
         let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &raw mut entry) };
         while more != 0 {
-            found.extend(Running::of(name, entry.th32ProcessID));
+            found.push((entry.th32ProcessID, entry.th32ParentProcessID));
             // SAFETY: as above.
             more = unsafe { Process32NextW(snapshot.as_raw_handle(), &raw mut entry) };
         }
-        found
+        Ok(found)
     }
 
     /// The handle `raw` that a call gave, or `None` for none.
@@ -498,9 +532,18 @@ mod tests {
     /// What a starter did whose daemons went as `went` says, one after the other, and which is told
     /// to end once they are used up: its end, the seconds of each pause, and its lines.
     fn kept(went: Vec<Went>) -> (io::Result<()>, Vec<u64>, Vec<String>) {
+        kept_beside(went, &mut || false)
+    }
+
+    /// The same where `another` says whether the home has another starter.
+    fn kept_beside(
+        went: Vec<Went>,
+        another: &mut dyn FnMut() -> bool,
+    ) -> (io::Result<()>, Vec<u64>, Vec<String>) {
         let left = RefCell::new(went.into_iter());
         let (mut pauses, mut lines) = (Vec::new(), Vec::new());
         let ended = keeps(
+            another,
             &mut || left.borrow_mut().next().unwrap_or(Went::Done),
             &mut |pause| {
                 pauses.push(pause.as_secs());
@@ -546,6 +589,46 @@ mod tests {
         assert_eq!(lines.len(), PAUSES.len() + 2, "{lines:?}");
     }
 
+    /// Another starter of the home, which may be seen only at a later start, ends this one.
+    #[test]
+    fn a_starter_looks_for_another_before_each_start() {
+        let looks = Cell::new(0);
+        let went = (0..4).map(|_| failed(false)).collect();
+        let (ended, pauses, _) = kept_beside(went, &mut || {
+            looks.set(looks.get() + 1);
+            looks.get() == 3
+        });
+        assert!(ended.is_ok(), "{ended:?}");
+        assert_eq!(pauses, [5, 10], "two starts, and none at the third look");
+    }
+
+    /// A starter that is older than another one is the one that stays, but where it was told to start none
+    /// any more: it may wait long for a daemon that hangs, and the other starts the next.
+    #[test]
+    fn a_starter_that_was_told_keeps_no_other_away() {
+        let home = Home::new("again-older").expect("a home");
+        let name = named(home.folder()).expect("a name");
+        let (_told, _) = calls::Told::new(&name).expect("an event");
+        // A program that waits for its input stands for the younger one.
+        let shell = std::env::var_os("SystemRoot").expect("the folder of Windows");
+        let mut younger =
+            std::process::Command::new(Path::new(&shell).join("System32").join("findstr.exe"))
+                .arg("x")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("it starts");
+        let before = beside_another(&name, younger.id());
+        let mut found = Starter::of(home.folder()).expect("the look for a starter");
+        let runs = found.runs();
+        let after = beside_another(&name, younger.id());
+        drop(younger.stdin.take());
+        younger.wait().expect("it ends with its input");
+        assert!(before, "the older one stays");
+        assert_eq!(runs.map(|runs| runs.starter), Some(std::process::id()));
+        assert!(!after, "it was told, and still runs");
+    }
+
     /// A home or a program that is not there is not waited for, and the end says so.
     #[test]
     fn a_starter_ends_where_what_it_starts_is_gone() {
@@ -574,7 +657,8 @@ mod tests {
         let (told, heard) = calls::Told::new(&name).expect("an event");
         assert!(heard);
         assert!(stands(one.folder()) && !stands(other.folder()));
-        assert!(!beside_another(&name), "it is no other than itself");
+        let own = std::process::id();
+        assert!(!beside_another(&name, own), "it is no other than itself");
         of(&other).ends(&mut none).expect("the other home has none");
         assert!(!told.within(Duration::ZERO), "it was not told");
         let looks = Cell::new(0);
@@ -582,6 +666,7 @@ mod tests {
         assert_eq!(why.map_err(|why| why.kind()), Err(io::ErrorKind::TimedOut));
         assert_eq!(looks.get(), GONE_LOOKS);
         assert!(told.within(Duration::ZERO), "it was told");
+        assert!(!stands(one.folder()), "it starts none any more");
         drop(told);
         assert!(!stands(one.folder()));
     }
@@ -597,19 +682,22 @@ mod tests {
         assert!(!stands(home.folder()), "nobody finds it");
     }
 
-    /// The time that a process ran is that of the system, and the pauses begin anew after a minute of it.
+    /// A daemon that failed counts as one of a row by the time for which its process ran.
     #[test]
-    fn a_process_that_ended_at_once_did_not_stand() {
-        assert!(stood(Some(Duration::from_secs(60))));
-        assert!(!stood(Some(Duration::from_secs(59))) && !stood(None));
+    fn a_daemon_that_failed_stood_where_it_ran_long_enough() {
         let home = Home::new("again-ran").expect("a home");
         let shell = std::env::var_os("SystemRoot").expect("the folder of Windows");
+        // It knows none of the words, and ends with a failure.
         let program = Path::new(&shell).join("System32").join("whoami.exe");
-        // It knows none of the words, and ends.
-        let ended = spawn_detached(&program, home.folder()).expect("it starts");
-        calls::waited(&ended).expect("its end is seen");
-        let ran = calls::ran(&ended).expect("the system says it");
-        assert!(ran > Duration::ZERO && ran < STOOD, "{ran:?}");
+        let entry = Entry::of(&program, home.folder()).expect("an entry");
+        let (told, _) = calls::Told::new(&name_of(&entry)).expect("an event");
+        for (stands, says) in [(Duration::from_nanos(1), true), (STOOD, false)] {
+            let went = went(&entry, &told, stands);
+            assert!(
+                matches!(&went, Went::Failed { stood, .. } if *stood == says),
+                "{went:?}"
+            );
+        }
     }
 
     /// A starter says nothing in a home that is gone, and so does not make it anew.
