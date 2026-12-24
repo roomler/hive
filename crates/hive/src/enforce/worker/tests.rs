@@ -139,6 +139,8 @@ struct Desk {
     asked: Option<&'static str>,
     /// Whether the routes of the project read.
     routes: bool,
+    /// Why the launches of the project wait, where they do.
+    waits: Option<Why>,
     /// What the short names give in this call.
     gives: &'static [(&'static str, &'static str)],
     /// The models that the price table has no price for, each of a family that it knows.
@@ -233,6 +235,7 @@ impl Desk {
             left_out: &[],
             asked: None,
             routes: true,
+            waits: None,
             gives: GIVES,
             new: &[],
         }
@@ -366,12 +369,13 @@ impl Desk {
         } else {
             Line::Read(&steps)
         };
-        outcome(&Known {
+        let rules = Rules::new(policy);
+        let known = Known {
             level: self.level,
             launched: self.launched,
             at: at(),
             request: &request,
-            router: self.routes.then_some(&Rules::new(policy)),
+            router: (self.routes && self.waits.is_none()).then_some(&rules),
             gives: &|name| {
                 let mut of = self.gives.iter().filter(|(one, _)| *one == name);
                 of.next().map(|(_, model)| setting(model))
@@ -407,7 +411,11 @@ impl Desk {
             script: self.script,
             asked: asked.as_ref(),
             price_by: &price_by,
-        })
+        };
+        match &self.waits {
+            None => outcome(&known),
+            Some(why) => waits(&known, why),
+        }
     }
 
     fn some(&self) -> Outcome {
@@ -1736,6 +1744,63 @@ fn routes_that_do_not_read_are_said_and_are_no_way_past_a_budget() {
     let waits = desk(Level::Enforce, 60, 35);
     assert!(waits.since.is_some(), "{waits:?}");
     assert_eq!(desk(Level::Advise, 92, 0).record, Some(Record::NoRoutes));
+}
+
+/// A session can write a file of routes that never loads, so its worker does not start as it was asked
+/// for: at `enforce` it waits, and the coordinator reads which file.
+#[test]
+fn a_worker_whose_routes_nobody_knows_waits_at_enforce_and_reads_the_file() {
+    const WHY: &str = "the router file tree/.hive/router.toml never loaded, so nobody knows which rule holds this work.";
+    let desk = |level: Level, spent: u64| {
+        let mut desk = Desk::new(level).budget(Place::Project(project()), spent);
+        desk.asked = Some("opus");
+        desk.waits = Some(Why::NeverLoaded {
+            file: "tree/.hive/router.toml".to_owned(),
+        });
+        desk
+    };
+    let refused = desk(Level::Enforce, 0).some();
+    let says = format!(
+        "Hive starts no worker here yet: {WHY} Once that is mended the same call starts it."
+    );
+    assert_eq!(refused.becomes, Becomes::Refused(says));
+    assert_eq!(refused.record, Some(Record::NoRoutes));
+    // Nothing is held for it, and no money is waited for.
+    assert_eq!((refused.hold, refused.since), (None, None));
+
+    let advice = format!("The router would start no worker here yet: {WHY}");
+    let advised = desk(Level::Advise, 0).some();
+    assert_eq!(advised.becomes, Becomes::Advised(advice.clone()));
+    assert_eq!(advised.record, Some(Record::NoRoutes));
+    assert_eq!(advised.hold, dollars(9));
+    // The placement of a fork is never applied.
+    let mut of_fork = desk(Level::Enforce, 0);
+    of_fork.of = fork();
+    assert_eq!(of_fork.some().becomes, Becomes::Advised(advice));
+
+    // A reached budget is said before it, at each level.
+    for level in [Level::Advise, Level::Enforce] {
+        let reached = desk(level, 100).some();
+        let says = "Hive starts no worker here: the budget of the project's day leaves too little";
+        assert!(words(&reached).starts_with(says), "{level:?}: {reached:?}");
+    }
+    // So is an account that the project may not use, and a worker in the cloud that a budget holds.
+    let mut other = desk(Level::Enforce, 0);
+    (other.allowed, other.known) = (Some("client"), true);
+    assert!(!words(&other.some()).contains("router.toml"));
+    let mut cloud = desk(Level::Enforce, 0);
+    cloud.cloud = true;
+    assert!(!words(&cloud.some()).contains("router.toml"));
+
+    // Nothing places the workers of a script, and nothing becomes of a spawn in shadow or in a session
+    // of the person.
+    let mut script = desk(Level::Enforce, 0);
+    script.script = true;
+    assert_eq!(script.outcome(), None);
+    assert_eq!(desk(Level::Shadow, 0).outcome(), None);
+    let mut by_hand = desk(Level::Enforce, 0);
+    by_hand.launched = false;
+    assert_eq!(by_hand.outcome(), None);
 }
 
 /// A session gave the file of its worktree another name: the file reads, and says another thing than the
