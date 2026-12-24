@@ -11,8 +11,9 @@
 //! posts its reading again, which the daemon takes as one more reading.
 //!
 //! The sweep lists the folder of each harness and nothing below it, follows no link, and leaves
-//! what is no file. A file whose time it cannot read, or that it cannot remove, stays, and the
-//! start says how many stayed so; a start never fails for the sweep.
+//! what is no file. Where a link stands in the place of `statusline` itself, it lists nothing, as
+//! what the link leads to is not of the home. A file whose time it cannot read, or that it cannot
+//! remove, stays, and the start says how many stayed so; a start never fails for the sweep.
 
 use std::fs;
 use std::io;
@@ -42,7 +43,12 @@ pub struct Swept {
 /// (the module doc).
 pub fn sweep(home: &Path, now: Timestamp) -> Swept {
     let mut swept = Swept::default();
-    let harnesses = match fs::read_dir(home.join(READINGS)) {
+    let readings = home.join(READINGS);
+    // `read_dir` follows a link in this place, unlike the types of the entries below.
+    if fs::symlink_metadata(&readings).is_ok_and(|kind| !kind.is_dir()) {
+        return swept;
+    }
+    let harnesses = match fs::read_dir(&readings) {
         Ok(harnesses) => harnesses,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return swept,
         Err(_) => {
@@ -195,6 +201,53 @@ mod tests {
         );
         assert_eq!(names(&claude.join("a-folder")), ["below"]);
         assert_eq!(said(home.folder(), sweep(home.folder(), now())), None);
+    }
+
+    /// A link in the place of the folder of the readings leads out of the home: no file behind it
+    /// goes, however old, and once the folder stands there itself the same file does.
+    #[test]
+    fn nothing_is_swept_behind_a_link_in_the_place_of_the_folder() {
+        let home = Home::new("readings-link").expect("a home of the test");
+        let readings = home.folder().join(READINGS);
+        let away = home.folder().join("away");
+        fs::create_dir_all(away.join(HARNESS)).expect("the folder is made");
+        written_ago(
+            &away.join(HARNESS).join("old"),
+            KEPT + Duration::from_secs(1),
+        );
+        link_to_folder(&away, &readings);
+        assert_eq!(sweep(home.folder(), now()), Swept::default());
+        assert_eq!(names(&away.join(HARNESS)), ["old"]);
+        #[cfg(unix)]
+        fs::remove_file(&readings).expect("the link is removed");
+        #[cfg(windows)]
+        fs::remove_dir(&readings).expect("the link is removed");
+        fs::rename(&away, &readings).expect("the folder is moved");
+        assert_eq!(
+            sweep(home.folder(), now()),
+            Swept {
+                removed: 1,
+                left: 0
+            }
+        );
+    }
+
+    /// A link at `link` to the folder `target`: a junction on Windows, which each user may make.
+    fn link_to_folder(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).expect("the link is made");
+        #[cfg(windows)]
+        {
+            // `mklink` reads a `/` as the start of a switch, so each path is written with the
+            // separator of the system alone.
+            let made = std::process::Command::new("cmd")
+                .args(["/D", "/C", "mklink", "/J"])
+                .arg(link.components().collect::<std::path::PathBuf>())
+                .arg(target.components().collect::<std::path::PathBuf>())
+                .output()
+                .expect("mklink runs");
+            assert!(made.status.success(), "a junction is made: {made:?}");
+        }
     }
 
     #[test]
