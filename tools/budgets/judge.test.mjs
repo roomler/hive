@@ -1,7 +1,7 @@
 // Tests of the judge of the performance budgets. No runner and no clock: the nights are given.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { acceptedOf, deviation, LEARNING, measureOf, measuresOf, median, nightOf, verdictOf, WINDOW, windowOf } from "./judge.mjs";
+import { acceptedOf, deviation, LEARNING, LEAST, measureOf, measuresOf, median, nightOf, SHARE, verdictOf, WINDOW, windowOf } from "./judge.mjs";
 
 const steady = [100, 102, 98, 101, 99, 100, 103];
 
@@ -27,6 +27,37 @@ test("a window that spreads wide passes what is within three of its deviations",
   assert.equal(deviation(wide), 50);
   assert.equal(verdictOf(340, wide).verdict, "held", "a fifth over the median, within three deviations");
   assert.equal(verdictOf(351, wide).verdict, "regressed");
+});
+
+test("the time of a short test regresses by more than the least difference, and the seeded slow query still does", () => {
+  const seconds = { unit: "seconds" };
+  // The nights of the trends on hosted runners from 19 December 2026 on, each with its last value.
+  // Three tests of a few milliseconds opened a ticket on 24 December and changed in nothing.
+  for (const [value, window] of /** @type {[number, number[]][]} */ ([
+    [0.005, [0.004, 0.004, 0.004, 0.004, 0.005]],
+    [0.014, [0.011, 0.01, 0.012, 0.01, 0.012]],
+    [0.015, [0.012, 0.011, 0.013, 0.011, 0.013]],
+  ])) {
+    assert.equal(verdictOf(value, window).verdict, "regressed", `${value} s without the least difference`);
+    assert.equal(verdictOf(value, window, seconds).verdict, "held", `${value} s`);
+  }
+  // The reads of a week in the store, with the index of a session taken away on a branch.
+  const reads = [2.89, 3.792, 2.84, 3.997, 4.367];
+  assert.equal(verdictOf(4.319, reads, seconds).verdict, "held", "the night before the seed");
+  const slow = verdictOf(6.393, [...reads, 4.319], seconds);
+  assert.equal(slow.verdict, "regressed", "the seeded slow query");
+  assert.equal(slow.limit?.toFixed(2), "5.24", "by the limit that the record printed for it");
+});
+
+test("the least difference holds for the time of a test alone, both ways, and moves no limit of a test over 100 ms", () => {
+  const short = [0.01, 0.01, 0.01, 0.01, 0.01];
+  assert.equal(verdictOf(0.029, short, { unit: "seconds" }).verdict, "held");
+  assert.equal(verdictOf(0.031, short, { unit: "seconds" }).verdict, "regressed", "a short test that grows threefold is still seen");
+  assert.equal(verdictOf(0.03, [0.045, 0.045, 0.045, 0.045, 0.045], { unit: "seconds" }).verdict, "held", "nor does it improve by less");
+  assert.equal(verdictOf(12.1, [10, 10, 10, 10, 10], { unit: "ms" }).verdict, "regressed", "a percentile that a test states is judged by its share");
+  assert.equal(LEAST.seconds, SHARE / 10, "a fifth of 100 ms");
+  const longer = [0.11, 0.11, 0.11, 0.11, 0.11];
+  assert.equal(verdictOf(0.12, longer, { unit: "seconds" }).limit, verdictOf(0.12, longer).limit);
 });
 
 test("a window of fewer nights than it needs is learning, and a measure of context is never judged", () => {

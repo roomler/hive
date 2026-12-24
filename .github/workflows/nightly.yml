@@ -407,9 +407,10 @@ jobs:
           NIGHT: ${{ needs.plan.outputs.night }}
           WEEK: ${{ needs.plan.outputs.week }}
           SHARDS: ${{ needs.plan.outputs.shards }}
+          ENDED: ${{ needs.mutants-shards.result }}
         run: |
           mkdir -p mutants-in
-          node tools/nightly/mutants.mjs judge mutants-in/* --system "$SYSTEM" --night "$NIGHT" --week "$WEEK" --shards "$SHARDS"
+          node tools/nightly/mutants.mjs judge mutants-in/* --system "$SYSTEM" --night "$NIGHT" --week "$WEEK" --shards "$SHARDS" --ended "$ENDED"
       - name: Keep the result
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

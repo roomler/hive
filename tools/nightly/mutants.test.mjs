@@ -140,6 +140,13 @@ test("the week holds the share of each crate against its floor, over every shard
   ]);
 });
 
+test("a shard that was stopped at its time limit fails the lane in other words than one that left nothing", () => {
+  const of = { system: "linux-x86_64", night: "2026-12-24", week: false };
+  assert.deepEqual(resultOf(of, [], config, 1, "cancelled").failures, ["linux-x86_64: ran out of its time: 1 of 1 shards stopped at the limit of the job, and the mutants that survived there stand in the log of the shard alone"]);
+  assert.deepEqual(resultOf(of, [], config, 1, "failure").failures, ["linux-x86_64: 1 of 1 shards left nothing: their job ended before cargo-mutants did"]);
+  assert.equal(resultOf(of, [shard("0/1", { caught: ["c:1:1: one"] })], config, 1, "success").passed, true);
+});
+
 test("a crate with a core that yields no viable mutant fails the week, and passes a night", () => {
   const none = (/** @type {boolean} */ week) => resultOf({ system: "linux-x86_64", night: "2026-12-20", week }, [shard("0/2", { unviable: ["c:1:1: one"] }, 0), shard("1/2", {}, 0)], config, 2);
   assert.deepEqual(none(true).failures, ["linux-x86_64: a yields no viable mutant in the week: the expression of its cores matches none, or none of them builds"]);

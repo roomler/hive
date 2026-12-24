@@ -88,5 +88,6 @@ test("the mutants run in the shards of the plan, and their lane is judged also w
   assert.match(judge, /^ {4}if: \$\{\{ !cancelled\(\) && needs\.plan\.result == 'success' && /m, "and is judged also where a shard failed or ended early");
   assert.match(judge, /^ {6}- name: Take what the shards found\n[\s\S]*pattern: mutants-shard-\*\n/m, "and takes in what each kept");
   assert.match(judge, /SHARDS: \$\{\{ needs\.plan\.outputs\.shards \}\}\n[\s\S]*mutants\.mjs judge mutants-in\/\* .*--shards "\$SHARDS"/, "the lane holds what the shards kept to the shards of the plan");
+  assert.match(judge, /ENDED: \$\{\{ needs\.mutants-shards\.result \}\}\n[\s\S]*mutants\.mjs judge .*--ended "\$ENDED"/, "and is told how the job of the shards ended, so that a time limit is named as one");
   assert.match(jobs.get("plan") ?? "", /^ {6}shards: \$\{\{ steps\.plan\.outputs\.shards \}\}$/m, "the plan gives its shards to the lane");
 });

@@ -90,7 +90,7 @@ test("the record marks the flaky tests of the night in the history, and opens th
 
 test("a night on which the lane tests did not run leaves the list and the tickets of the flaky tests as they are", async (t) => {
   for (const [lanes, jobs] of /** @type {const} */ ([
-    [["tests"], { tests: { result: "cancelled" } }],
+    [["tests"], { tests: { result: "skipped" } }],
     [["measure"], { measure: { result: "success" } }],
   ])) {
     const folder = fs.mkdtempSync(path.join(os.tmpdir(), "hive-flaky-"));

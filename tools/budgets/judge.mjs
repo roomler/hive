@@ -11,8 +11,8 @@
 // The window of a measure is the last WINDOW nights on the same system whose verdict was held,
 // improved, learning or accepted, from the last accepted night on: a night that regressed never
 // enters it. A measure regresses where its value is worse than the median of the window by more
-// than the larger of SHARE of that median and SPREAD median absolute deviations of the window, and
-// improves where it is better by as much. With fewer than LEARNING nights in the window the verdict
+// than the largest of SHARE of that median, SPREAD median absolute deviations of the window and,
+// for the time of a whole test, LEAST, and improves where it is better by as much. With fewer than LEARNING nights in the window the verdict
 // is learning, and nothing fails. A measure of context is kept and never judged. A regression is
 // accepted by a comment of a member on the ticket of the lane, `accept: <system> <budget>
 // <measure>: <reason>`: the next night of that measure is written as accepted, and its window
@@ -30,6 +30,18 @@ export const LEARNING = 5;
 export const SHARE = 0.2;
 /** The median absolute deviations of the window that a regression passes, where they are more than the share. */
 export const SPREAD = 3;
+/**
+ * The least difference that a regression passes, by the unit of its measure, where it is more than
+ * the share and the spread: 20 ms of the time that the runner gave a whole test, in `seconds`. That
+ * time is rounded to a millisecond and holds the start of a process, so a fifth of a test of 5 ms is
+ * one step of its clock. In the first nights of the trends, 19 to 24 December 2026 on four systems,
+ * no test under 100 ms ran more than 14 ms over its own median, and four of them ran more than 10 ms
+ * over it. A fifth of 100 ms is these 20 ms, so a test that takes longer is
+ * judged as if there were no least. A measure in another unit has none: a test states it itself, as
+ * the percentile of many calls in `ms`, and there a small difference is what the budget is for.
+ * @type {Record<string, number>}
+ */
+export const LEAST = { seconds: 0.02 };
 /** The mark of a line of a measure. */
 export const MARK = "hive-budget ";
 /** The units that a measure may have. */
@@ -124,15 +136,15 @@ export function windowOf(history) {
  * The verdict on the value of a night against its window.
  * @param {number} value
  * @param {number[]} window
- * @param {{ better?: string, judged?: boolean }} [how]
+ * @param {{ better?: string, judged?: boolean, unit?: string }} [how]
  * @returns {{ verdict: "context" | "learning" | "held" | "improved" | "regressed", median?: number, deviation?: number, limit?: number }}
  */
-export function verdictOf(value, window, { better = "lower", judged = true } = {}) {
+export function verdictOf(value, window, { better = "lower", judged = true, unit = "" } = {}) {
   if (!judged) return { verdict: "context" };
   if (window.length < LEARNING) return { verdict: "learning" };
   const centre = median(window);
   const spread = deviation(window);
-  const margin = Math.max(SHARE * Math.abs(centre), SPREAD * spread);
+  const margin = Math.max(SHARE * Math.abs(centre), SPREAD * spread, LEAST[unit] ?? 0);
   const worse = better === "higher" ? centre - value : value - centre;
   const verdict = worse > margin ? "regressed" : -worse > margin ? "improved" : "held";
   return { verdict, median: centre, deviation: spread, limit: better === "higher" ? centre - margin : centre + margin };
