@@ -187,14 +187,14 @@ fn first_line(input: &mut dyn Read) -> Option<String> {
 }
 
 /// The refusal `problem` of the daemon with `status`.
-pub(super) fn refused(status: u16, problem: Problem) -> Fault {
+pub(in crate::cli) fn refused(status: u16, problem: Problem) -> Fault {
     Fault::Refused { status, problem }
 }
 
 /// The fault of an answer that is neither taken, a conflict nor a refusal: its problem where its
 /// body reads as one, as `404 not_found` or `501 not_built`, else an answer that does not read,
 /// which ends with the code of another version where the daemon is of a later revision (`newer`).
-pub(super) fn other_of(route: &'static str, answered: &Answered, newer: bool) -> Fault {
+pub(in crate::cli) fn other_of(route: &'static str, answered: &Answered, newer: bool) -> Fault {
     match serde_json::from_slice::<Problem>(&answered.body) {
         Ok(problem) if answered.status != 202 => refused(answered.status, problem),
         _ => Fault::Unread { route, newer },
@@ -202,7 +202,7 @@ pub(super) fn other_of(route: &'static str, answered: &Answered, newer: bool) ->
 }
 
 /// The fault of a command that got no answer, in the words of a look.
-pub(super) fn unanswered(error: &io::Error) -> Fault {
+pub(in crate::cli) fn unanswered(error: &io::Error) -> Fault {
     if let Some(NotTheDaemon { port }) = NotTheDaemon::of(error) {
         return Fault::NotTheDaemon { port };
     }
