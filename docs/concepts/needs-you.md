@@ -37,7 +37,7 @@ The question of a permission shows the call as the session asked for it, since t
 
 The item of a permission goes once the harness decided the request, or once what asked has ended: the turn, where its own agent asked, the worker, where a worker inside the session did, and in each case the session. A worker in the background goes on after the turn that launched it, and so does the item of what it asks. Where the harness reports no end of a worker, the item stands until the session ends. Where Hive stops a session that it launched, the end of the session has the time of the stop. So the item of what the session asks after that, while its harness still shuts down, outlasts the end: it goes once Hive finds the harness gone, and where no hook had named the harness it stands until you put it aside.
 
-The item of a question, or of a session that is done, goes with the end of its session, unless the harness reports that the session was taken up again before the item came. Where a session goes on after its end and its harness reports nothing of that, or late, such an item goes although the session runs. Nothing raises an item of these two kinds yet.
+The item of a question, or of a session that is done, goes with the end of its session, unless the harness reports that the session was taken up again, or a turn of it that started after the end, before the item came. Where a session goes on after its end and its harness reports neither, or late, such an item goes although the session runs. Nothing raises an item of these two kinds yet.
 
 An item's options do not change once it is raised. The recommendation and the choice of an answer name an option by its place in the list, and rest on that.
 

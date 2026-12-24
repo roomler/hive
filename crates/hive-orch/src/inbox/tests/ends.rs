@@ -240,6 +240,40 @@ fn a_session_that_goes_on_after_its_end_keeps_what_was_raised_since() {
     let late = [session_ended(2, 1), done(3, 1)];
     assert_eq!(then(&late, &[]), [withdraw(1, 2)]);
     assert_eq!(then(&late, &[resumed(4, 1)]), [withdraw(1, 2)]);
+
+    // A turn that starts after the end says that the session goes on as a resume does. One of before the end
+    // or of after the item says nothing, nor does one of another session.
+    let turned = |minute, s| {
+        [
+            session_ended(2, 1),
+            turn_started(minute, (s, 1)),
+            asks(4, 1),
+        ]
+    };
+    assert_eq!(then(&turned(3, 1), &[]), []);
+    assert_eq!(then(&turned(3, 1), &ended), [withdraw(1, 5)]);
+    for (minute, s) in [(1, 1), (5, 1), (3, 2)] {
+        assert_eq!(
+            then(&turned(minute, s), &[]),
+            [withdraw(1, 2)],
+            "{minute} of {s}"
+        );
+    }
+    // The later of a resume and of a start of a turn counts.
+    let both = [
+        resumed(1, 1),
+        session_ended(2, 1),
+        turn_started(3, (1, 1)),
+        done(4, 1),
+    ];
+    assert_eq!(then(&both, &[]), []);
+    let both = [
+        turn_started(1, (1, 1)),
+        session_ended(2, 1),
+        resumed(3, 1),
+        done(4, 1),
+    ];
+    assert_eq!(then(&both, &[]), []);
 }
 
 #[test]
@@ -256,6 +290,9 @@ fn what_ended_is_the_same_whatever_the_order_in_which_it_came() {
         resumed(5, 1),
         about(5, 3, "call-3"),
         raised(6, 5, At::Session(1), json!({"kind": "done"}), None),
+        session_ended(7, 1),
+        turn_started(8, (1, 2)),
+        raised(9, 6, At::Session(1), question(), None),
     ];
     check_order_of_arrival(store, Inbox::new, Clone::clone, &log);
 }
