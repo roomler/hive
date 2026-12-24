@@ -162,7 +162,7 @@ export default [
       [1, "`~/.hive/accounts.toml`, grown from what B11 reads in phase 1: profiles on other nodes, an API key named by handle, a budget per day."],
       [1.5, "The order: the first account with a profile on the node and every window under `new_sessions_until` gets new sessions. Running sessions stay. A reset sends new sessions back. A weekly window that is used up is skipped. When the whole order is used up, Hive waits or asks."],
       [1.5, "Between subscriptions: a move from one subscription account to another of the same provider raises a needs-you item first. `ask` is the default. `auto` and `never` are the other values. The item is raised once per window, and the answer holds for every agent until that window resets."],
-      [1, "Limits: each account's windows are asked for at an interval and read from every status line. Burn rate and reset time."],
+      [1, "Limits: each account's windows are read from every status line. Burn rate and reset time."],
       [1, "Which accounts a project may use: the allow list by tag, tightened down the tree."],
       [1, "`hive accounts`: the order, the windows, the headroom, and why the last placement chose its account. Reorder and skip."],
       [0.5, "A guard in the build: a check that fails when any code opens a harness's credential file, its keychain entry or its token file."],

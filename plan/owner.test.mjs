@@ -1526,10 +1526,10 @@ test("the check lets a block that brings a command plug it into the command line
   const r = withChanges("B34", ["A\tcrates/hive/src/cli/jobs/list.rs", "M\tcrates/hive/src/cli/mod.rs", "M\tcrates/hive/Cargo.toml", "M\tcrates/hive-orch/src/jobs/mod.rs"]);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /4 paths\. 2 its own, 2 shared\./);
-  // B31 builds the accounts behind a command of B15, and owns no path in the binary.
-  const none = withChanges("B31", ["M\tcrates/hive/src/cli/mod.rs"]);
+  // B48 builds the sync with a tracker in the crate of the orchestrator, and owns no path in the binary.
+  const none = withChanges("B48", ["M\tcrates/hive/src/cli/mod.rs"]);
   assert.equal(none.status, 1, none.stdout + none.stderr);
-  assert.match(none.stdout, /is shared among the blocks that own a path in crates\/hive: .*\. B31 owns none there\./);
+  assert.match(none.stdout, /is shared among the blocks that own a path in crates\/hive: .*\. B48 owns none there\./);
   // The folder of a command belongs to its block, also inside the folder of the command line.
   assert.equal(withChanges("B15", ["M\tcrates/hive/src/cli/jobs/mod.rs"]).status, 1);
   assert.equal(withChanges("B15", ["A\tcrates/hive/src/cli/status/mod.rs", "M\tcrates/hive/src/cli/mod.rs"]).status, 0);
@@ -1629,7 +1629,7 @@ test("in the map of this repository a block cannot take a crate, the web UI, the
   // B08 has a command, so it may add a module of its own to the binary, beside the command line.
   assert.equal(taken("crates/hive/src/extra/**").ok, true);
   assert.match(taken("crates/hive/src/cli/extra/**").problems.join("\n"), /belongs to B07 and B15 already, by crates\/hive\/src\/cli\/\*\*/);
-  assert.match(taken("crates/hive/src/extra/**", "B31").problems.join("\n"), /B31 owns no path in crates\/hive yet/);
+  assert.match(taken("crates/hive/src/extra/**", "B48").problems.join("\n"), /B48 owns no path in crates\/hive yet/);
   // A file beside the folder of another block would be the same module.
   assert.match(taken("crates/hive-store/src/ingest.rs").problems.join("\n"), /is one module with crates\/hive-store\/src\/ingest\/\*\*, which belongs to B07 and B09/);
   // So would a folder beside the file of another block. In the web UI that holds for main as well:

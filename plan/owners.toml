@@ -447,9 +447,22 @@ B29 = [
   "crates/hive/tests/canary.rs",
 ]
 
-B30 = ["crates/hive-rules/src/sanitizer/**", "crates/hive-registry/src/kinds/sanitizer/**", "crates/hive/src/cli/sanitize/**", "crates/hive/src/sanitizer/**"]
+B30 = [
+  "crates/hive-rules/src/sanitizer/**",
+  "crates/hive-registry/src/kinds/sanitizer/**",
+  "crates/hive/src/cli/sanitize/**",
+  "crates/hive/src/sanitizer/**",
+  "crates/hive-registry/schemas/hive-sanitizer.schema.json",
+]
 
-B31 = ["crates/hive-router/src/accounts/**", "crates/hive-registry/src/kinds/accounts/**", "tools/lint/no-credential-reads/**"]
+B31 = [
+  "crates/hive-router/src/accounts/**",
+  "crates/hive-registry/src/kinds/accounts/**",
+  "tools/lint/no-credential-reads/**",
+  "crates/hive-registry/schemas/hive-accounts.schema.json",
+  "crates/hive/src/accounts/**",
+  "crates/hive/tests/orders.rs",
+]
 
 B32 = [
   "crates/hive-claude/src/launch/**",
@@ -474,7 +487,7 @@ B35 = ["crates/hive-orch/src/rotation/**", "crates/hive-orch/src/handoff/**", "c
 
 B36 = ["crates/hive-router/src/enforce/**", "crates/hive-router/src/budget/**", "crates/hive-router/src/escalate/**", "crates/hive-router/tests/holds.rs", "crates/hive-router/tests/limits.rs", "crates/hive/src/cli/why/**", "crates/hive/src/enforce/**"]
 
-B37 = ["crates/hive-analyse/src/optimizer/**", "crates/hive-analyse/src/proposals/**"]
+B37 = ["crates/hive-analyse/src/optimizer/**", "crates/hive-analyse/src/proposals/**", "crates/hive/src/daemon/proposals.rs", "crates/hive/src/cli/proposals/**"]
 
 B38 = ["ui/src/tabs/cockpit/actions/**", "crates/hive-tui/src/actions/**", "crates/hive/src/cli/steer/**", "ui/tests/steer/**", "crates/hive/tests/steer.rs", "ui/tests/actions/**"]
 
@@ -498,7 +511,14 @@ B69 = [
 
 B41 = ["crates/hive-mcp/**", "crates/hive/src/setup/toolbelt/**"]
 
-B42 = ["crates/hive-orch/src/tasks/**", "crates/hive-orch/src/messages/**", "crates/hive/src/cli/tasks/**", "crates/hive-store/src/projections/tasks/**"]
+B42 = [
+  "crates/hive-orch/src/tasks/**",
+  "crates/hive-orch/src/messages/**",
+  "crates/hive/src/cli/tasks/**",
+  "crates/hive-store/src/projections/tasks/**",
+  "crates/hive/src/daemon/tasks/**",
+  "crates/hive/src/daemon/messages/**",
+]
 
 B43 = [
   "crates/hive-orch/src/runs/**",
@@ -506,15 +526,22 @@ B43 = [
   "crates/hive-orch/src/worktree/**",
   "crates/hive-registry/src/kinds/swarm/**",
   "crates/hive/src/cli/run/**",
+  "crates/hive-registry/schemas/hive-swarm.schema.json",
 ]
 
-B44 = ["crates/hive-orch/src/workflow/**", "crates/hive-registry/src/kinds/workflow/**", "crates/hive/src/cli/workflow/**"]
+B44 = ["crates/hive-orch/src/workflow/**", "crates/hive-registry/src/kinds/workflow/**", "crates/hive/src/cli/workflow/**", "crates/hive-registry/schemas/hive-workflow.schema.json"]
 
 B45 = ["crates/hive-orch/src/planner/**", "crates/hive/src/cli/preflight/**", "crates/hive/src/cli/plan/**"]
 
-B46 = ["crates/hive-orch/src/templates/**", "crates/hive-registry/src/kinds/template/**", "templates/**", "crates/hive/src/cli/templates/**"]
+B46 = ["crates/hive-orch/src/templates/**", "crates/hive-registry/src/kinds/template/**", "templates/**", "crates/hive/src/cli/templates/**", "crates/hive-registry/schemas/hive-template.schema.json"]
 
-B47 = ["crates/hive-orch/src/schedules/**", "crates/hive-orch/src/loops/**", "crates/hive-registry/src/kinds/schedule/**", "crates/hive/src/cli/schedule/**"]
+B47 = [
+  "crates/hive-orch/src/schedules/**",
+  "crates/hive-orch/src/loops/**",
+  "crates/hive-registry/src/kinds/schedule/**",
+  "crates/hive/src/cli/schedule/**",
+  "crates/hive-registry/schemas/hive-schedule.schema.json",
+]
 
 B48 = ["crates/hive-orch/src/tracker/**"]
 
@@ -538,9 +565,16 @@ B52 = []
 
 B53 = ["crates/hive/src/node/**", "crates/hive-api/src/node_link/**", "crates/hive-store/src/queue/**"]
 
-B54 = ["crates/hive-registry/src/kinds/landscape/**", "crates/hive-orch/src/routes/**", "crates/hive-orch/src/turns/**", "crates/hive/src/cli/route/**", "crates/hive/src/cli/nodes/**"]
+B54 = [
+  "crates/hive-registry/src/kinds/landscape/**",
+  "crates/hive-orch/src/routes/**",
+  "crates/hive-orch/src/turns/**",
+  "crates/hive/src/cli/route/**",
+  "crates/hive/src/cli/nodes/**",
+  "crates/hive-registry/schemas/hive-landscape.schema.json",
+]
 
-B55 = ["crates/hive-mcp/src/connectors/**", "crates/hive-registry/src/kinds/connector/**"]
+B55 = ["crates/hive-mcp/src/connectors/**", "crates/hive-registry/src/kinds/connector/**", "crates/hive-registry/schemas/hive-connector.schema.json"]
 
 B56 = ["crates/hive-acp/**", "crates/hive-testkit/src/acp/**"]
 
