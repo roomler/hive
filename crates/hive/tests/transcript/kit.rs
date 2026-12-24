@@ -481,10 +481,20 @@ pub struct Got {
 impl Stream {
     /// The next frame that has a name, or `None` where the stream ended whole.
     pub fn next(&mut self) -> Option<Got> {
+        self.next_of("a frame of any name")
+    }
+
+    /// [`Stream::next`] for a test that waits for `what`, which it says where no frame came within
+    /// [`WAIT`]. The timeout of the socket alone never passes: the daemon keeps a stream that rests
+    /// open with comments.
+    fn next_of(&mut self, what: &str) -> Option<Got> {
+        let bound = Deadline::after(WAIT);
         let mut got = Got::default();
         loop {
+            assert!(!bound.passed(), "no frame within {WAIT:?}: {what}");
             let mut line = String::new();
-            let read = self.reader.read_line(&mut line).expect("a line of a frame");
+            let read = (self.reader.read_line(&mut line))
+                .unwrap_or_else(|why| panic!("no line of a frame, {why}: {what}"));
             if read == 0 {
                 return None;
             }
@@ -530,7 +540,8 @@ impl Stream {
 
     /// The next frame, which has this name.
     pub fn one(&mut self, event: &str) -> Got {
-        let got = self.next().expect("the stream goes on");
+        let got =
+            (self.next_of(event)).unwrap_or_else(|| panic!("the stream ended before {event}"));
         assert_eq!(got.event, event, "{got:?}");
         got
     }
