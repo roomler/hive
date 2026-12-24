@@ -21,7 +21,7 @@ pub(super) fn fallen(confirmed: &List, files: &Files) -> Vec<Falls> {
         confirmed,
         &files.list,
         &once,
-        &|path| files.at(path),
+        &|path| files.at_once_made(path),
         &found,
     )
 }
@@ -55,7 +55,7 @@ type Case<'a> = (
 
 #[test]
 fn a_folder_falls_to_the_project_whose_rules_answer_there_after_the_next_confirmation() {
-    let cases: [Case<'_>; 13] = [
+    let cases: [Case<'_>; 14] = [
         ("nothing", &|_| {}, &[]),
         (
             "another rule",
@@ -107,7 +107,15 @@ fn a_folder_falls_to_the_project_whose_rules_answer_there_after_the_next_confirm
                 world.rm("w/shop");
                 world.rm("w/shop-next");
             },
-            &[("w/shop", "shop", None)],
+            &[("w/shop", "shop", Some("clients"))],
+        ),
+        (
+            "the folder around them goes as well",
+            &|world| {
+                world.rm("w");
+                world.rm("w/shop-next");
+            },
+            &[("w", "clients", None), ("w/shop", "shop", None)],
         ),
         (
             "every file goes",
@@ -204,7 +212,7 @@ fn the_rules_of_the_next_confirmation_are_made_where_a_folder_falls_and_once() {
             &before.list,
             &files.list,
             &once,
-            &|path| files.at(path),
+            &|path| files.at_once_made(path),
             &found,
         );
         assert_eq!((falls.len(), made.get()), (makes, makes));

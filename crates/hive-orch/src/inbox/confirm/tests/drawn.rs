@@ -272,7 +272,8 @@ fn within_what_was(now: &Answers, before: &Answers) -> bool {
 
 /// What falls with the next confirmation is what the rules answer after it: each folder of `confirmed` in
 /// which another project answers then than the one that was confirmed for it, with that one, and no
-/// folder that this one still gives. It gives how many fall to a project, and to none.
+/// folder that this one still gives. One that is gone counts as if it stood there again. It gives how many
+/// fall to a project, and to none.
 fn falls_as_it_is_answered(confirmed: &List, files: &Files, world: &Drawn) -> (usize, usize) {
     let falls = fallen(confirmed, files);
     let rules = Daemon::confirmed(files).look(files);
@@ -282,7 +283,7 @@ fn falls_as_it_is_answered(confirmed: &List, files: &Files, world: &Drawn) -> (u
             let path = Path::new(&folder.folder);
             let run = files.run(path);
             let answers = |run: ProjectId| {
-                let said = files.answers(&rules, path, run);
+                let said = files.answers_at(&rules, &|| files.at_once_made(path), run);
                 said.iter().any(Option::is_some)
             };
             let next = run.filter(|run| answers(*run));

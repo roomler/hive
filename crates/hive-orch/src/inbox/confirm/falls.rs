@@ -6,6 +6,9 @@
 //! its place in another checkout of its repository, and the rules of that one answer there. A session can
 //! take such a file away, so the person is told of each folder before the question, with the project to
 //! which it falls.
+//!
+//! It can take the folder away as well and make it again after the yes. So a folder that is gone falls to the
+//! project whose rules would answer if it stood there again, and not to none.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -24,15 +27,16 @@ pub struct Falls {
     pub folder: String,
     /// The project for which it was confirmed, at its place in the confirmed list.
     pub from: ProjectAt,
-    /// The project whose rules answer in the folder once the declared list is confirmed, at its place in
-    /// that one. `None` where no rule answers there then.
+    /// The project whose rules answer in the folder once the declared list is confirmed, or would if the
+    /// folder stood there again, at its place in that one. `None` where no rule answers there then.
     pub to: Option<ProjectAt>,
 }
 
 /// Each folder of this node that the list `confirmed` gives a project and that `declared` no longer gives
 /// it, in the order of `confirmed`. `once` gives the rules in force right after the person confirmed
 /// `declared`, and is asked only where a folder falls. `at` says where a session asks now that works in a
-/// confirmed folder, or `None` where none stands there, and `found` what stands at a folder.
+/// confirmed folder, and for one that is gone where it would if somebody made the folder again, with nothing in
+/// it. `None` is where nobody can tell. `found` says what stands at a folder.
 ///
 /// A folder in which the rules of its own project answer after that confirmation as well does not fall, as
 /// one that its file named beside another folder of the project around it.

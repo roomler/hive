@@ -185,6 +185,14 @@ impl World {
 
     /// The folder that the system finds at `path`, by the one path that it knows it by.
     pub(super) fn real(&self, path: &Path) -> Option<PathBuf> {
+        let real = self.leads(path);
+        let mut folders = self.folders.iter();
+        let stands = folders.any(|one| one.starts_with(&real));
+        stands.then(|| PathBuf::from(with_slashes(&real)))
+    }
+
+    /// Where the links on the way of `path` lead, whether a folder stands there or not.
+    fn leads(&self, path: &Path) -> PathBuf {
         let mut real = path.to_owned();
         let link = |path: &Path| {
             let mut links = self.links.iter();
@@ -193,9 +201,7 @@ impl World {
         while let Some(next) = link(&real) {
             real = next;
         }
-        let mut folders = self.folders.iter();
-        let stands = folders.any(|one| one.starts_with(&real));
-        stands.then(|| PathBuf::from(with_slashes(&real)))
+        real
     }
 
     /// What the daemon finds at `path`.
@@ -375,7 +381,19 @@ impl Files {
 
     /// Where a session in `folder` asks.
     pub(super) fn at(&self, folder: &Path) -> Option<Where> {
-        let found = self.world.found(folder)?;
+        self.at_in(&self.world, folder)
+    }
+
+    /// Where a session in `folder` asks, or would where that one is gone and somebody made it again.
+    pub(super) fn at_once_made(&self, folder: &Path) -> Option<Where> {
+        let mut world = self.world.clone();
+        world.folders.insert(world.leads(folder));
+        self.at_in(&world, folder)
+    }
+
+    /// Where a session in `folder` asks in `world`, by the project files of this one.
+    fn at_in(&self, world: &World, folder: &Path) -> Option<Where> {
+        let found = world.found(folder)?;
         let folder = PathBuf::from(found.real);
         let declares = self.declares(&folder);
         Some(Where {
@@ -387,9 +405,19 @@ impl Files {
 
     /// What the rules answer a session in `folder` whose run is filed to `run`.
     pub(super) fn answers(&self, rules: &InForce, folder: &Path, run: ProjectId) -> Answers {
+        self.answers_at(rules, &|| self.at(folder), run)
+    }
+
+    /// What the rules answer a session that asks at `at` and whose run is filed to `run`.
+    pub(super) fn answers_at(
+        &self,
+        rules: &InForce,
+        at: &dyn Fn() -> Option<Where>,
+        run: ProjectId,
+    ) -> Answers {
         let asker = Asker {
             run,
-            at: &|| self.at(folder),
+            at,
             found: &|path| self.world.found(path),
         };
         answers(&|case| rules.decide(case, &asker, case.raised_at))
