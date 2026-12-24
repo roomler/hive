@@ -5,8 +5,9 @@
 // It reads the result of each lane on each system from the folder into which the job downloaded
 // what the lanes uploaded (lane.mjs), and makes of them the outcome of each ticket of a lane:
 // failed where a system failed it, or where the job of the lane failed on a system before the lane
-// wrote its result there; not run where the plan left the lane out or its job was cancelled or
-// skipped. It adds the line of the night to the history (history.mjs) and keeps the tickets
+// wrote its result there; not run where the plan left the lane out or its job was skipped. A job
+// that the forge stopped at its time limit is no lane that failed at its work, and its ticket says
+// that it ran out of its time. It adds the line of the night to the history (history.mjs) and keeps the tickets
 // (tickets.mjs). It marks the flaky tests that the lane `tests` found, and keeps a ticket for each
 // that stays flaky for a week (flaky.mjs).
 //
@@ -51,6 +52,17 @@ export function readResults(folder) {
 }
 
 /**
+ * The failure of a system that left no result. The forge gives a job that it stopped at its time
+ * limit the result `cancelled`, and a run that somebody cancels has no record, so a job that is
+ * cancelled where the record runs is one that ran out of its time. A job of several systems gives
+ * one result: where another system failed it is `failure`, and the time cannot be told from
+ * another end.
+ * @param {string} system
+ * @param {string} result the result of the job of the lane
+ */
+const unwrittenOf = (system, result) => `${system}: ${result === "cancelled" ? "ran out of its time: the job of the lane was stopped at its limit" : "the job of the lane ended"} before the lane wrote its result`;
+
+/**
  * The outcome of each ticket of the night, or null where its lane did not run.
  * @param {{ lane: string, system: string, passed: boolean, failures: string[] }[]} results
  * @param {{ lanes: string[], jobs: Record<string, { result: string }> }} run the lanes of the plan, and the jobs of the workflow as `needs` gives them
@@ -61,7 +73,7 @@ export function outcomesOf(results, { lanes, jobs }) {
   const outcomes = new Map();
   for (const [lane, tickets] of Object.entries(TICKETS)) {
     const job = jobs[lane]?.result;
-    const ran = lanes.includes(lane) && (job === "success" || job === "failure");
+    const ran = lanes.includes(lane) && (job === "success" || job === "failure" || job === "cancelled");
     for (const ticket of tickets) {
       if (!ran) {
         outcomes.set(ticket, null);
@@ -70,7 +82,7 @@ export function outcomesOf(results, { lanes, jobs }) {
       const failures = [];
       for (const system of systemsOf(lane)) {
         const found = results.filter((r) => r.lane === ticket && r.system === system);
-        if (found.length === 0) failures.push(`${system}: the job of the lane ended before the lane wrote its result`);
+        if (found.length === 0) failures.push(unwrittenOf(system, job));
         for (const r of found) failures.push(...(r.passed && r.failures.length === 0 ? [] : r.failures.length ? r.failures : [`${system}: the lane failed and named no failure`]));
       }
       outcomes.set(ticket, { passed: failures.length === 0, failures });

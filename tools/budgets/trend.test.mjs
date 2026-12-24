@@ -212,7 +212,7 @@ test("a lane that did not run is not judged, though it wrote its results", async
   const forge = { open: async () => [], comments: async () => [], create: async () => 8, edit: async () => {}, comment: async () => {}, close: async () => {} };
   /** @type {string[]} */
   const printed = [];
-  await record({ folder, ...NIGHT, event: "schedule", lanes: ["measure"], jobs: { measure: { result: "cancelled" } }, act: true }, { history, forge, print: (text) => printed.push(text) });
+  await record({ folder, ...NIGHT, event: "schedule", lanes: ["measure"], jobs: { measure: { result: "skipped" } }, act: true }, { history, forge, print: (text) => printed.push(text) });
   assert.deepEqual(read.filter((file) => file !== NIGHTS), [], printed.join("\n"));
   assert.deepEqual([...(written[0]?.keys() ?? [])].filter((file) => file !== NIGHTS), [], "no line of a trend is written");
 });

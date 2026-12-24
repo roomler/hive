@@ -30,10 +30,20 @@ test("a ticket fails where one system failed it, or where its job ended on a sys
   assert.deepEqual(outcomesOf([{ ...schema, passed: false, failures: [fault] }], { lanes: ["schema"], jobs: judged }).get("schema"), { passed: false, failures: [fault] });
 });
 
-test("a lane that the plan left out, or whose job was cancelled or skipped, did not run, and its tickets are left alone", () => {
-  const outcomes = outcomesOf([], { lanes: ["tests"], jobs: { measure: { result: "skipped" }, tests: { result: "cancelled" } } });
+test("a lane that the plan left out, or whose job was skipped, did not run, and its tickets are left alone", () => {
+  const outcomes = outcomesOf([], { lanes: ["tests"], jobs: { measure: { result: "success" }, tests: { result: "skipped" } } });
   assert.deepEqual([...outcomes], [["budgets", null], ["soak", null], ["tests", null], ["kill", null], ["fuzz", null], ["mutants", null], ["schema", null], ["browsers", null], ["ledger", null]]);
   assert.deepEqual(nightLineOf(NIGHT, new Map([["budgets", null], ["soak", { passed: false }], ["tests", { passed: true }]])), { ...NIGHT, lanes: { budgets: "not run", soak: "failed", tests: "passed" } });
+});
+
+test("a lane whose job was stopped at its time limit fails in other words than one that failed", () => {
+  const time = (system) => `${system}: ran out of its time: the job of the lane was stopped at its limit before the lane wrote its result`;
+  const results = [...every("budgets"), ...every("soak")].filter((r) => r.system !== "windows-x86_64");
+  const outcomes = outcomesOf(results, { lanes: ["measure", "browsers"], jobs: { measure: { result: "cancelled" }, browsers: { result: "cancelled" } } });
+  assert.deepEqual(outcomes.get("budgets"), { passed: false, failures: [time("windows-x86_64")] });
+  assert.deepEqual(outcomes.get("soak"), { passed: false, failures: [time("windows-x86_64")] });
+  assert.deepEqual(outcomes.get("browsers"), { passed: false, failures: [time("linux-x86_64")] });
+  assert.equal(nightLineOf(NIGHT, outcomes).lanes.browsers, "failed");
 });
 
 test("the kill tests have a line of their own in the record: a step that its bound ended fails the ticket kill, and not tests", () => {

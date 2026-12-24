@@ -1,6 +1,6 @@
 // Usage: node tools/nightly/mutants.mjs cores
 //        node tools/nightly/mutants.mjs run --shard <k>/<n> --week <true|false> --out <folder>
-//        node tools/nightly/mutants.mjs judge <folder>... --system <name> --night <date> --week <true|false> --shards <list>
+//        node tools/nightly/mutants.mjs judge <folder>... --system <name> --night <date> --week <true|false> --shards <list> --ended <result>
 //
 // The lane `mutants` of the night: mutation testing of the pure cores, on Linux x86_64 alone
 // (block B23).
@@ -28,8 +28,10 @@
 //            nightly-out/mutants-<system>.json in the form of lane.mjs. The judge is given the
 //            folder of each shard, or the files of the one folder into which the download of the
 //            workflow unpacks a run of one shard alone, so a ran.json given as a file is a shard.
-//            A shard of the plan, given as its list of JSON, that left nothing fails the lane, and
-//            a night whose shards found no mutant to test passes and says so. On a night a mutant that
+//            A shard of the plan, given as its list of JSON, that left nothing fails the lane.
+//            Where the job of the shards ended as `cancelled`, which is what the forge makes of a
+//            job at its time limit, the failure says that the shard ran out of its time and that
+//            what it found stands in its log alone, judged by nobody. A night whose shards found no mutant to test passes and says so. On a night a mutant that
 //            survives fails the lane, unless mutants.json lists it as one that changes nothing a
 //            test can see, with its reason. In the week the lane holds the share of the mutants
 //            that the tests catch against the floor of each crate in mutants.json, and lists the
@@ -210,10 +212,12 @@ export function mutantOf(line) {
  * @param {{ shard: string, crates: Record<string, { code: number | null, mutated: boolean, lists: Record<string, string[]> }> }[]} shards
  * @param {{ crates: Record<string, { floor: number, same: { file: string, mutant: string, reason: string }[] }> }} config
  * @param {number} expected the shards that the run had
+ * @param {string} [ended] the result of the job of the shards, as `needs` gives it: `cancelled` where the time limit stopped a shard and none failed
  */
-export function resultOf({ system, night, week }, shards, config, expected) {
+export function resultOf({ system, night, week }, shards, config, expected, ended = "") {
   const failures = [];
-  if (shards.length < expected) failures.push(`${system}: ${expected - shards.length} of ${expected} shards left nothing: their job ended before cargo-mutants did`);
+  const without = `${expected - shards.length} of ${expected} shards`;
+  if (shards.length < expected) failures.push(ended === "cancelled" ? `${system}: ran out of its time: ${without} stopped at the limit of the job, and the mutants that survived there stand in the log of the shard alone` : `${system}: ${without} left nothing: their job ended before cargo-mutants did`);
   /** @type {Record<string, { caught: number, missed: number, timeout: number, unviable: number, share: number }>} */
   const shares = {};
   const survivors = [];
@@ -357,11 +361,11 @@ if (isMain(import.meta.url)) {
   } else if (command === "judge") {
     const at = rest.findIndex((a) => a.startsWith("--"));
     const folders = at < 0 ? rest : rest.slice(0, at);
-    const flags = flagsOf(at < 0 ? [] : rest.slice(at), ["system", "night", "week", "shards"]);
+    const flags = flagsOf(at < 0 ? [] : rest.slice(at), ["system", "night", "week", "shards", "ended"]);
     const shards = shardsIn(folders);
     const planned = JSON.parse(flags.shards ?? "[0]");
     if (!Array.isArray(planned) || planned.length === 0) throw new Error(`--shards is the list of the shards of the plan, not ${flags.shards}`);
-    const result = resultOf({ system: flags.system ?? "", night: flags.night ?? "", week: flags.week === "true" }, shards, configIn(root), planned.length);
+    const result = resultOf({ system: flags.system ?? "", night: flags.night ?? "", week: flags.week === "true" }, shards, configIn(root), planned.length, flags.ended);
     fs.mkdirSync(path.join(root, OUT), { recursive: true });
     fs.writeFileSync(path.join(root, OUT, `mutants-${result.system}.json`), `${JSON.stringify(result, null, 2)}\n`);
     for (const line of reportOf(result)) process.stdout.write(`${line}\n`);
