@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hive_api::contract::door::Token;
-use hive_api::server::rows::{COSTS, SESSIONS};
+use hive_api::contract::error::Problem;
+use hive_api::server::read::{Projected, Rows};
+use hive_api::server::rows::{COSTS, SESSIONS, cost_lines_of_session, sessions_of_cost_in};
 use hive_core::clock::{Clock as _, SimulatedClock};
 use hive_core::id::{RANDOM_BYTES, RunId, SessionId};
 use hive_core::time::Timestamp;
@@ -33,7 +35,9 @@ use hive_api::contract::resource::Resource;
 use hive_api::server::Asking;
 use hive_api::server::stream::Next;
 
-use super::super::super::{Hub, Request, Served, Writes, lock, step_apart, with_the_turn};
+use super::super::super::{
+    Beside, Hub, Request, Served, Writes, lock, projected, step_apart, with_the_turn,
+};
 use super::super::ready::{Call, MOST_OF_ALL, ROUNDS, Ready, RowsOfCall};
 use super::super::{Handed, Hashes, Keys, Wanted, rows_of};
 use super::before::{of_the_step, post_beside};
@@ -55,7 +59,7 @@ struct Noted {
     reads: AtomicUsize,
     /// Whether every read of it fails.
     fails: AtomicBool,
-    /// What comes once while a page is read, after the store gave its rows.
+    /// What comes once while a page is read or a key is looked for, after the store gave its rows.
     during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -63,6 +67,14 @@ impl Noted {
     /// How often the rows were read since the last call.
     fn reads(&self) -> usize {
         self.reads.swap(0, Ordering::SeqCst)
+    }
+
+    /// Runs what comes once while the store is read.
+    fn meanwhile(&self) {
+        let during = lock(&self.during).take();
+        if let Some(during) = during {
+            during();
+        }
     }
 }
 
@@ -97,10 +109,7 @@ impl FoldedRead for Disk {
         limit: NonZeroUsize,
     ) -> Result<Vec<Row>, StoreError> {
         let page = (self.read()?).page(mark, family, order, after, narrow, limit);
-        let during = lock(&self.noted.during).take();
-        if let Some(during) = during {
-            during();
-        }
+        self.noted.meanwhile();
         page
     }
 
@@ -109,7 +118,9 @@ impl FoldedRead for Disk {
     }
 
     fn found(&self, key: &Key) -> Result<Vec<FoldedAt>, StoreError> {
-        self.read()?.found(key)
+        let found = self.read()?.found(key);
+        self.noted.meanwhile();
+        found
     }
 
     fn group(&self, run: RunId) -> Result<Option<Group>, StoreError> {
@@ -1126,6 +1137,24 @@ fn the_rows_that_wait_for_all_requests_together_are_bounded() {
     drop(ready);
     assert_eq!(held(), 0, "an answered request holds nothing");
 
+    // A row that is read by its key counts as those of a page do.
+    let mut call = Call::with(Ready::default());
+    let looking = call
+        .looking(&fold)
+        .expect("the rows are read before a call");
+    let row = looking.row(&mark(), FAMILY, &group.rows[0].key);
+    assert!(row.is_err(), "the row was not read before the call");
+    let asks = looking.missed();
+    assert!(call.wants(Some(&fold), asks), "the row is asked for");
+    let ready = call.wanted().expect("what is to be read").read();
+    assert!(
+        held() > 0,
+        "a row read by its key counts: Ready::read in crates/hive/src/daemon/hub/fold/ready.rs"
+    );
+    drop(ready);
+    assert_eq!(held(), 0, "an answered request holds nothing");
+    let _ = before.reads();
+
     fold.joined.read.store(MOST_OF_ALL, Ordering::SeqCst);
     let (rows, ready) = read_in_calls(&fold, (None, SCAN), Ready::default(), || {});
     assert_eq!((rows.len(), before.reads()), (SCAN.get(), 1), "one page");
@@ -1134,6 +1163,100 @@ fn the_rows_that_wait_for_all_requests_together_are_bounded() {
     assert_eq!(rows, group.rows[1_000..], "the call reads the rest itself");
     drop(ready);
     assert_eq!(held(), MOST_OF_ALL, "only what others hold");
+}
+
+/// What was read before the rows changed goes before the rows are read again, so that no request holds
+/// both.
+#[test]
+fn what_was_read_in_vain_goes_before_the_next_read() {
+    let kept = Kept::default();
+    let (fold, before) = fold_over(&kept);
+    let group = group_of(1, 1_000, 3);
+    lock(&kept.0)
+        .fold(core::slice::from_ref(&group))
+        .expect("the store takes the rows");
+    let (_, ready) = read_in_calls(&fold, (None, SCAN), Ready::default(), || {});
+    let own = fold.joined.read.load(Ordering::SeqCst);
+    assert!(own > 0, "what was read counts");
+    fold.joined.held().changes += 1;
+    let beside = Arc::new(AtomicUsize::new(usize::MAX));
+    let (joined, seen) = (Arc::clone(&fold.joined), Arc::clone(&beside));
+    *lock(&before.during) = Some(Box::new(move || {
+        seen.store(joined.read.load(Ordering::SeqCst), Ordering::SeqCst);
+    }));
+    let (rows, _ready) = read_in_calls(&fold, (None, SCAN), ready, || {});
+    assert_eq!(rows, group.rows, "the rows are read again");
+    assert_eq!(
+        (
+            beside.load(Ordering::SeqCst),
+            fold.joined.read.load(Ordering::SeqCst)
+        ),
+        (0, own),
+        "the bytes held while the rows are read again, and after: Wanted::read in crates/hive/src/daemon/hub/fold/ready.rs"
+    );
+}
+
+/// A look for a key lets the rows that wait go before it reads the store, so that nobody who needs
+/// them waits for the disk.
+#[test]
+fn a_look_for_a_key_reads_the_store_with_the_rows_that_wait_free() {
+    let kept = Kept::default();
+    let mut bench = Bench::new("fold-ready-key", at(DAY_MS));
+    let (itself, noted) = Disk::of(Box::new(kept.clone()));
+    let hub = bench.hub_by(rows_of::<SqliteStore>, Box::new(itself));
+    let fold = hub.fold.as_ref().expect("the hub folds");
+    let group = group_of(1, 1_000, 1);
+    lock(&kept.0)
+        .fold(core::slice::from_ref(&group))
+        .expect("the store takes the rows");
+    // The screen knows no key, so the store is asked for every one.
+    *fold.joined.known() = None;
+    let free = Arc::new(AtomicBool::new(false));
+    let (joined, seen) = (Arc::clone(&fold.joined), Arc::clone(&free));
+    *lock(&noted.during) = Some(Box::new(move || {
+        seen.store(joined.held.try_lock().is_ok(), Ordering::SeqCst);
+    }));
+    let found = (fold.joined)
+        .found(&Key::Run(group.group.run))
+        .expect("the rows read");
+    assert_eq!(found.len(), 1, "the store holds the key");
+    assert!(
+        free.load(Ordering::SeqCst),
+        "the rows that wait are free while the store is read: Joined::found in crates/hive/src/daemon/hub/fold.rs"
+    );
+}
+
+/// A request that the door or its own query refuses reads no row, neither before a call nor in it.
+#[test]
+fn a_refused_request_reads_no_row() {
+    let mut bench = Bench::new("fold-ready-refused", first_of_the_week());
+    let (mut hub, by_calls, before) = watched(&mut bench);
+    posted(&bench, &mut hub, &[of_the_step(0)]);
+    folds(&bench, &mut hub);
+    let _ = (by_calls.reads(), before.reads());
+    let host = format!("127.0.0.1:{PORT}");
+    for (path, query, token, status) in [
+        ("/v1/cost", "", 9, 401),
+        ("/v1/sessions", "", 9, 401),
+        ("/v1/events", "", 9, 401),
+        ("/v1/cost", "from=yesterday", 7, 400),
+        ("/v1/runs", "limit=0", 7, 400),
+        ("/v1/nothing", "", 7, 404),
+    ] {
+        let bearer = format!("Bearer {}", Token::from_bytes([token; 32]).as_str());
+        let answer = hub.handle(&Request {
+            method: "GET",
+            path,
+            query,
+            headers: &[("Host", host.as_str()), ("Authorization", bearer.as_str())],
+            body: b"",
+        });
+        assert_eq!(
+            (answer.status, by_calls.reads(), before.reads()),
+            (status, 0, 0),
+            "the status of {path}?{query}, and the reads in its calls and before them"
+        );
+    }
 }
 
 /// A key whose rows go from those that wait to the store is found all along, by the hub itself and
@@ -1188,4 +1311,89 @@ fn a_key_is_found_while_its_rows_go_to_the_store() {
         });
     }
     assert_eq!(missed.into_inner(), 0, "a folded key is always found");
+}
+
+/// What the sums of the budgets read of the lines of cost, those of one folded session and the folded
+/// sessions of a run, is the same while the rows wait for the writer, while they stand in the store as
+/// well, and once they stand there alone, and so it is where they are read before the call.
+#[test]
+fn the_costs_of_a_folded_session_are_read_once_wherever_its_rows_stand() {
+    let steps = [of_the_step(0), of_the_step(1)];
+    let mut bench = Bench::new("fold-ready-costs", first_of_the_week());
+    let (mut hub, _, _) = watched(&mut bench);
+    let sessions = posted(&bench, &mut hub, &steps);
+    folds(&bench, &mut hub);
+    assert_eq!(folded(&hub), 2, "both sessions folded");
+    let of_hub = hub.rows.as_ref().expect("the hub reads rows");
+    let many = NonZeroUsize::new(100).expect("a limit");
+    let (every, order) = (Narrow::default(), Order::OldestFirst);
+    let rows = (of_hub.folds)
+        .page(&of_hub.mark, COSTS, order, None, &every, many)
+        .expect("the rows read");
+    let runs: BTreeSet<RunId> = rows.iter().filter_map(|row| row.run).collect();
+    assert_eq!((sessions.len(), runs.len()), (2, 2), "each has a run");
+    let groups: Vec<Folded> = (runs.iter())
+        .map(|run| Folded {
+            group: Group::of(*run),
+            rows: (rows.iter().filter(|row| row.run == Some(*run)).cloned()).collect(),
+            ..group_of(1, 1_000, 0)
+        })
+        .collect();
+
+    let followers = lock(&hub.followers);
+    let beside = Beside::of(&followers, &hub.routing, None, None);
+    let (node, now) = (hub.installation.node, bench.clock.now());
+    let read = |folds: &dyn FoldedRead| {
+        let state = Projected {
+            rows: Some(Rows {
+                folds,
+                mark: mark(),
+                log: &hub.reader,
+                named: &of_hub.named,
+            }),
+            ..projected(&followers, &hub.projects, &hub.world, node, now, &beside)
+        };
+        let lines = (sessions.iter()).map(|session| cost_lines_of_session(&state, *session));
+        let lines = lines.collect::<Result<Vec<_>, _>>()?;
+        let of_runs = runs.iter().map(|run| sessions_of_cost_in(&state, *run));
+        Ok::<_, Problem>((lines, of_runs.collect::<Result<Vec<_>, _>>()?))
+    };
+
+    for (stored, waits) in [(true, false), (false, true), (true, true)] {
+        let kept = Kept::default();
+        let (fold, _) = fold_over(&kept);
+        if stored {
+            let taken = lock(&kept.0).fold(&groups);
+            taken.expect("the store takes the rows");
+        }
+        if waits {
+            let taken = fold.joined.held().rows.fold(&groups);
+            taken.expect("the rows wait");
+        }
+        let place = format!("in the store {stored}, waits {waits}");
+        let (lines, of_runs) = read(fold.joined.as_ref()).expect("the rows read");
+        for (session, lines) in sessions.iter().zip(&lines) {
+            assert_eq!(lines.len(), 1, "{place}: its one line, once");
+            assert_eq!(lines[0].session, *session, "{place}");
+        }
+        let named: BTreeSet<SessionId> = of_runs.iter().flatten().copied().collect();
+        assert!(of_runs.iter().all(|of| of.len() == 1), "{place}");
+        assert_eq!(named, sessions.iter().copied().collect(), "{place}");
+
+        let mut ready = Ready::default();
+        let in_a_call = loop {
+            let mut call = Call::with(ready);
+            let looking = call
+                .looking(&fold)
+                .expect("the rows are read before a call");
+            let gave = read(&looking);
+            let asks = RowsOfCall::missed(looking);
+            if !call.wants(Some(&fold), asks) {
+                break gave.expect("the rows read");
+            }
+            assert!(gave.is_err(), "{place}: a part of the rows is no answer");
+            ready = call.wanted().expect("what is to be read").read();
+        };
+        assert_eq!(in_a_call, (lines, of_runs), "{place}: read before the call");
+    }
 }

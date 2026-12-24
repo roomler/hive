@@ -890,8 +890,13 @@ impl FoldedRead for Joined {
     }
 
     fn found(&self, key: &Key) -> Result<Vec<FoldedAt>, StoreError> {
-        let may = || self.may_hold(key);
-        self.held().found(self.store.as_ref(), key, may)
+        // The order of [`Held::found`], with the rows that wait let go before the store is read, so
+        // that nobody who needs them waits for the disk.
+        let mut found = self.held().rows.found(key)?;
+        if self.may_hold(key) {
+            found.extend(self.store.found(key)?);
+        }
+        Ok(each_once(found))
     }
 
     fn group(&self, run: RunId) -> Result<Option<Group>, StoreError> {
