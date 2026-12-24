@@ -111,9 +111,9 @@ use hive_adapter::Observed;
 use hive_claude::sessions;
 use hive_core::clock::Clock;
 use hive_core::event::import::Progressed;
-use hive_core::event::{Data, ReadEvent, Source};
+use hive_core::event::{Data, KindName, ReadEvent, Source};
 use hive_core::place::Folder;
-use hive_store::contract::{Entry, Reader, Scope, StoreError};
+use hive_store::contract::{Entry, Reader, StoreError};
 use serde_json::Value;
 use tokio::sync::oneshot;
 
@@ -625,6 +625,7 @@ impl Keeper {
 /// each event of the kind that this build reads. Once the daemon stops, the read ends at its next
 /// page, with an error.
 fn bodies(reader: &dyn Reader, kind: &str, stopping: &AtomicBool) -> io::Result<Vec<Value>> {
+    let name = KindName::try_from(kind.to_owned()).map_err(io::Error::other)?;
     let mut bodies = Vec::new();
     let mut after = None;
     loop {
@@ -632,18 +633,15 @@ fn bodies(reader: &dyn Reader, kind: &str, stopping: &AtomicBool) -> io::Result<
             return Err(io::Error::other("the daemon stops"));
         }
         let page = reader
-            .read(&Scope::All, after.as_ref(), PAGE)
+            .of_kind(&name, after.as_ref(), PAGE)
             .map_err(io::Error::other)?;
         for entry in page.entries {
             let Entry::Event(stored) = entry else {
                 continue;
             };
-            let ReadEvent::Read(event) = &stored.event else {
+            let ReadEvent::Read(_) = &stored.event else {
                 continue;
             };
-            if event.data.name() != kind {
-                continue;
-            }
             let text: Value = serde_json::from_str(stored.text.get()).map_err(io::Error::other)?;
             bodies.extend(text.get("data").cloned());
         }

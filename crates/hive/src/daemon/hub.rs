@@ -502,6 +502,9 @@ pub struct Hub<S: Store> {
     /// The word of the start (`starting.rs`), to which the read of the whole log says how far it is
     /// until the daemon serves. A hub that no start of a daemon makes has none.
     starting: Option<Arc<Starting>>,
+    /// The reader through which the start takes the whole log, where it is not the hub's own
+    /// ([`Given::log`]), until the hub hands its store over.
+    log: Option<Arc<dyn Reader + Send + Sync>>,
 }
 
 /// The scheduler of the hub, with what it was opened with, so that the hub opens it again after
@@ -571,6 +574,10 @@ pub struct Given {
     /// The word of the start of the daemon (`starting.rs`), to which the read of the whole log says
     /// how far it is, or `None` to say nothing.
     pub starting: Option<Arc<Starting>>,
+    /// The reader through which the start takes the whole log, or `None` for that of the hub:
+    /// [`Hub::folding`] then has the log read ahead (`SqliteStore::log_ahead`). The hub lets it go as
+    /// it hands its store over.
+    pub log: Option<Arc<dyn Reader + Send + Sync>>,
     /// The rules that the daemon keeps (block B28, `crate::rules::daemon`), whose list in force the
     /// start made, or `None` for a hub without a list.
     pub rules: Option<Arc<Rules>>,
@@ -1833,6 +1840,7 @@ where
             standing: items::Standing::new(given.standing, started),
             fold: None,
             starting: given.starting,
+            log: given.log,
         };
         if let Some((rows, read)) = folds {
             let seed = Seed {
@@ -1995,6 +2003,7 @@ where
     {
         match std::mem::replace(&mut self.writes, Writes::Gone) {
             Writes::Own(store) => {
+                self.log = None;
                 let (keeper, handle) = start(store)?;
                 self.writes = Writes::Kept(Arc::new(keeper));
                 self.turn.jobs_run_apart();
@@ -5117,11 +5126,15 @@ where
                     );
                     let mut wholes = fold::Wholes::default();
                     wrote = true;
+                    let log: &(dyn Reader + Sync) = match &self.log {
+                        Some(log) => log.as_ref(),
+                        None => &self.reader,
+                    };
                     // At the start of the daemon the read of the log says how far it is.
-                    let says = (self.starting.as_ref()).map(|word| word.reading(&self.reader));
+                    let says = (self.starting.as_ref()).map(|word| word.reading(log));
                     let reader: &dyn Reader = match &says {
                         Some(says) => says,
-                        None => &self.reader,
+                        None => log,
                     };
                     followers
                         .rebuild_folded(

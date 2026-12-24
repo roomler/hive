@@ -13,7 +13,7 @@ use hive_core::id::{ProjectId, RunId};
 use hive_core::name::RunName;
 use hive_core::place::{Spelling, System};
 use hive_store::contract::{Counts, Difference, MemoryStore, Page, ReadError, Stored};
-use hive_store::contract::{Position, StoreId};
+use hive_store::contract::{Position, Scope, StoreId};
 use hive_store::ingest::attribute::Declarations;
 use hive_testkit::runner::home::Home;
 use hive_testkit::runner::process::Deadline as Bound;

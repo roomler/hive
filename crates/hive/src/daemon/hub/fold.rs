@@ -114,6 +114,7 @@ use hive_store::log::fold::{
 use hive_store::log::follow::Followers;
 use hive_store::projections::cost::Cost;
 use hive_store::projections::tree::Tree;
+use hive_store::sqlite::SqliteStore;
 use sha2::{Digest as _, Sha256};
 
 use self::before::Before;
@@ -1081,18 +1082,16 @@ pub(super) fn answers(
     )
 }
 
-impl<S> Hub<S>
-where
-    S: Store + FoldedWrite + 'static,
-    S::Reader: Reader + FoldedRead + Send + Sync + 'static,
-{
+impl Hub<SqliteStore> {
     /// [`Hub::with`], over a store that keeps the answer rows, which the daemon makes: the start
-    /// takes the log through the rebuild that folds as it goes, and the projections fold the groups
-    /// that ended past the hold (the module doc of `fold.rs`).
-    pub fn folding(parts: Parts<S>, given: Given) -> Self {
+    /// takes the log through the rebuild that folds as it goes, read ahead on a thread of its own
+    /// ([`Given::log`]), and the projections fold the groups that ended past the hold (the module doc
+    /// of `fold.rs`).
+    pub fn folding(parts: Parts<SqliteStore>, mut given: Given) -> Self {
+        given.log = (given.log).or_else(|| Some(Arc::new(parts.store.log_ahead())));
         let read = Box::new(parts.store.reader());
         let apart = Arc::new(parts.store.reader());
-        let mut hub = Self::folding_by(parts, given, rows_of::<S>, read);
+        let mut hub = Self::folding_by(parts, given, rows_of::<SqliteStore>, read);
         hub.read_rows_apart_on(apart);
         hub
     }
