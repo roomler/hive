@@ -33,9 +33,11 @@
 //!   What the lines of a model spent is kept at the rates of the last ask, and counted anew where these
 //!   changed.
 //! - **What folded stays.** The projections forget a run with its sessions a day after they ended, and what
-//!   it spent counts on in a run above it that still stands. A fold may come between the log and the keeper:
-//!   a session that the log speaks of is read from its rows then, and so is each one that may count elsewhere
-//!   by what came, as where the start of its agent or of its run came late, once after it folded.
+//!   it spent counts on in a run above it that still stands.
+//! - **No fold comes between the log and the keeper.** The hub brings the keeper up in the hold in which its
+//!   projections take the log, and folds in a later one. Were a fold to come between the two, the sessions
+//!   that the log speaks of and those of a run that starts would be read from their rows. One that counts
+//!   elsewhere by the event of another one would stay as the keeper knew it.
 //! - **What is let go.** With each new day the keeper forgets the sessions whose lines are all older than
 //!   the day before it, unless a run that stands, or one above it, holds them.
 //! - **A run that was let go of and is asked for again** is read alone, with the rows of what folded of it:
@@ -855,13 +857,6 @@ impl Keeper {
         // projections hold nothing of it, and something of every other one that gave or gives a line.
         let stands =
             |session: &SessionId| gives(state, *session) || tree.run_and_agent(*session).is_some();
-        // One that may count elsewhere folded with what came, or since it was read last, and then its rows
-        // say what it gave before. They change no more, so they are read once.
-        for session in sessions.iter().filter(|session| !stands(session)) {
-            if self.rests.remove(session).is_some() {
-                folded.insert(*session);
-            }
-        }
         sessions.retain(stands);
         for session in folded.into_iter().filter(|session| !stands(session)) {
             let lines = rows::cost_lines_of_session(state, session)?;
