@@ -2369,6 +2369,8 @@ fn joins_through_an_absorbed_run(ended_before: bool) {
         launch.beside(sessions)
     };
     let (open, ended) = ([into(run), into(later)], [into(run), into(later)]);
+    // A run that the log does not hold, beside the sessions of the two that it holds.
+    let unheld = into(RunId::new(at(), [77; RANDOM_BYTES]));
     let versions = [(); 3].map(|()| launched.versions());
     // The part goes first, so that none of the launches begins.
     drop(launched);
@@ -2416,6 +2418,11 @@ fn joins_through_an_absorbed_run(ended_before: bool) {
             "a launch into a run that went on is refused: look at not_joined in crates/hive/src/daemon/launched/commands.rs"
         );
     }
+    let decided = daemon.memory.run(|writing| unheld.record(writing));
+    assert!(
+        matches!(decided, Ok(Decided::Refused(answer)) if answer.status == 422),
+        "the start of another run is taken for that of the run that the body names"
+    );
     let person = Actor::Person { person: person() };
     let outcome = RunOutcome::Stopped;
     append(of_a_run(
@@ -3158,14 +3165,17 @@ fn a_launch_that_began_is_not_said_as_one_that_did_not() {
     let mut again = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
     daemon.start(&mut again);
     assert_eq!(left_launching(home.folder()), 0);
-    daemon
-        .ask(&again, "sessions.prompt", Some(session), &text(COUNT))
-        .unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status));
-    daemon.within("the session goes on", || replayed(&folder, COUNT));
     assert!(
         ends(&daemon).is_empty(),
         "a session that runs is said to have ended"
     );
+    daemon
+        .ask(&again, "sessions.prompt", Some(session), &text(COUNT))
+        .unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status));
+    daemon.within("the session goes on", || replayed(&folder, COUNT));
+    // It ends by itself after that prompt, and has that end alone.
+    daemon.within("its own end is recorded", || !ends(&daemon).is_empty());
+    assert_eq!(ends(&daemon), ["closed"]);
 }
 
 /// The variable that makes [`cut_keeper`] play a keeper cut once it wrote a file of its own: the
@@ -3260,6 +3270,14 @@ fn a_launch_that_fails_once_its_keeper_wrote_its_reach_or_its_tree_keeps_its_ses
             daemon.diagnosed().contains("whose launch failed is kept")
         });
         assert_eq!(launched.held(), [session], "it is not held: {left}");
+        if left == TREE {
+            drop(launched);
+            let mut next = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
+            daemon.start(&mut next);
+            daemon.within("the next start records its end: look at take_up", || {
+                ends(&daemon) == ["lost"]
+            });
+        }
     }
 }
 
@@ -6362,7 +6380,7 @@ fn verdicts(kit: &Path) -> Vec<String> {
 }
 
 /// An event in the log of `daemon` that stands for the record of an answer: the last event of the log
-/// again, under an id of its own.
+/// again, under an id of its own, but no end of a session, which would then have two.
 fn a_record(daemon: &Daemon) -> EventId {
     let mut stores = daemon
         .memory
@@ -6370,8 +6388,12 @@ fn a_record(daemon: &Daemon) -> EventId {
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     let texts = events(&stores.written.reader());
-    let mut event: serde_json::Value =
-        serde_json::from_str(texts.last().expect("an event")).expect("JSON");
+    let mut event: serde_json::Value = (texts
+        .iter()
+        .rev()
+        .map(|text| serde_json::from_str(text).expect("JSON")))
+    .find(|event: &serde_json::Value| event["kind"] != "session.ended")
+    .expect("an event");
     let count = u8::try_from(texts.len()).expect("a short log");
     let id = EventId::new(at(), [count; RANDOM_BYTES]);
     event["id"] = serde_json::json!(id.to_string());
@@ -7068,7 +7090,11 @@ fn the_persons_answers_reach_the_launched_session_that_asked_and_no_other() {
         Outcome::Gone,
         "an answer to a session that ended by itself is not told as gone"
     );
-    let kinds = daemon.memory.kinds();
+    // Its own end is the one event that the part adds.
+    daemon.within("its end is recorded", || !ends(&daemon).is_empty());
+    let mut kinds = daemon.memory.kinds();
+    kinds.retain(|kind| kind != "session.ended");
+    assert_eq!(ends(&daemon), ["closed"]);
     assert!(
         kinds.starts_with(&kinds_before)
             && kinds[kinds_before.len()..]
@@ -7921,6 +7947,424 @@ fn a_part_that_starts_again_tells_only_the_requests_that_still_wait() {
             vec!["call-1"; expected - 1],
             "asks again: {asks_again}, ends: {ends}"
         );
+    }
+}
+
+/// A launched session that ends by itself, with no hook that tells of it, has one end in the log, by the exit
+/// code of its harness, and none more after a restart of the daemon.
+#[test]
+fn a_session_that_ends_by_itself_has_one_end_by_its_exit_code() {
+    for (exit, cause) in [(0, "closed"), (1, "crashed")] {
+        let home = Home::new("launched-part-own-end").expect("a folder");
+        let _ends = Ends(home.folder().to_owned());
+        let kit = installed(home.folder());
+        let steps = vec![
+            Step::Start { resumed_from: None },
+            Step::Await(Awaited::FollowUp),
+            Step::Await(Awaited::FollowUp),
+            Step::End { exit },
+        ];
+        let (daemon, launched, session, folder) = one_session(&home, &kit, steps);
+        assert!(ends(&daemon).is_empty(), "it has an end while it runs");
+        daemon
+            .ask(&launched, "sessions.prompt", Some(session), &text(CARRY))
+            .unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status));
+        daemon.within(
+            "the end is recorded: look at Ender in crates/hive/src/daemon/launched/part.rs",
+            || !ends(&daemon).is_empty(),
+        );
+        daemon.within("its keeper goes", || !folder.join(REACH).exists());
+        drop(launched);
+        let mut again = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
+        daemon.start(&mut again);
+        daemon.within("the part lets the session go", || again.held().is_empty());
+        assert_eq!(ends(&daemon), [cause], "exit {exit}");
+        let end = of_kind(&daemon, "session.ended").remove(0);
+        let launch = of_kind(&daemon, "session.launched").remove(0);
+        assert_eq!(
+            (end.run, end.agent, end.session, end.node),
+            (launch.run, launch.agent, launch.session, launch.node)
+        );
+    }
+}
+
+/// A launched session that ended while no daemon ran is recorded as lost by the next start, before the part lets
+/// it go, unless the log holds an end of it, as one that a hook told. The loss is at the last time that the
+/// session showed life, and at that of its launch where the log holds no start of it, but never later than the
+/// clock, as where that was set back.
+#[test]
+fn a_session_that_ended_while_no_daemon_ran_is_recorded_as_lost_before_it_is_let_go() {
+    for (told, hooked, set_back) in [
+        (false, true, false),
+        (false, true, true),
+        (false, false, false),
+        (true, false, false),
+    ] {
+        let home = Home::new("launched-part-end-unseen").expect("a folder");
+        let kit = installed(home.folder());
+        let (mut daemon, launched, _, folder) = one_session(&home, &kit, turns(1));
+        let mut lives = of_kind(&daemon, "session.launched").remove(0).at;
+        if hooked {
+            let named = folder.file_name().and_then(|name| name.to_str());
+            let id = ExternalId::from_reported(named.expect("the harness's id")).expect("an id");
+            let source = r#","source":"startup""#;
+            hook(&daemon, &launched, &id, "SessionStart", source);
+            let prompt = r#","prompt":"Pick the apples.""#;
+            let versions = launched.versions();
+            hook_after(&daemon, versions, 60_000, &id, "UserPromptSubmit", prompt);
+            lives = (at()
+                .checked_add(hive_core::time::Duration::from_millis(60_000).expect("a minute")))
+            .expect("a time");
+        }
+        drop(launched);
+        drop(Ends(home.folder().to_owned()));
+        daemon.within("its keeper goes", || !folder.join(REACH).exists());
+        let clock = after_the_start(30_000);
+        if set_back {
+            lives = clock.now();
+            daemon.clock = Arc::clone(&clock) as Arc<dyn Clock>;
+        }
+        if told {
+            let stop = vec![stop_of(&of_kind(&daemon, "session.launched").remove(0))];
+            daemon.memory.run(|writing| {
+                writing.writer().append(stop).expect("the store takes it");
+            });
+        } else {
+            // A log that takes nothing: the session stays kept for the next start.
+            daemon.writer = Arc::new(TakesNothing) as Arc<dyn Write>;
+            let mut refused = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
+            daemon.start(&mut refused);
+            daemon.within("the daemon says that the end is not recorded", || {
+                daemon.diagnosed().contains("is not recorded yet")
+            });
+            assert_eq!(refused.held().len(), 1, "it is let go without an end");
+            drop(refused);
+            daemon.writer = Arc::clone(&daemon.memory) as Arc<dyn Write>;
+        }
+        let mut again = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
+        daemon.start(&mut again);
+        daemon.within("its end stands", || !ends(&daemon).is_empty());
+        daemon.within("the part lets the session go", || {
+            clock.advance(hive_core::time::Duration::from_millis(1_000).expect("a second"));
+            again.held().is_empty()
+        });
+        assert_eq!(ends(&daemon), [if told { "stopped" } else { "lost" }]);
+        if !told {
+            let lost = of_kind(&daemon, "session.ended").remove(0);
+            assert_eq!(lost.at, lives, "hooked: {hooked}, set back: {set_back}");
+        }
+    }
+}
+
+/// An end that stands no more counts for nothing: a session that went on after it, and then ends by itself, has
+/// a second one. Where the first was a stop that no person prompted the session after, as where a line of its
+/// stream came after the record of the stop, the second is that stop again, by who stopped it. A prompt of a rule
+/// changes nothing of that.
+#[test]
+fn a_session_that_went_on_after_its_end_has_an_end_that_stands() {
+    let person = Actor::Person {
+        person: PersonId::new(at(), [5; RANDOM_BYTES]),
+    };
+    for (stopped, prompted, cause) in [
+        (true, None, "stopped"),
+        (true, Some(&person), "closed"),
+        (true, Some(&a_rule()), "stopped"),
+        (false, None, "closed"),
+    ] {
+        let case = format!("stopped: {stopped}, prompted: {prompted:?}");
+        let home = Home::new("launched-part-end-again").expect("a folder");
+        let _ends = Ends(home.folder().to_owned());
+        let kit = installed(home.folder());
+        let (daemon, launched, session, folder) = one_session(&home, &kit, turns(1));
+        let named = folder.file_name().and_then(|name| name.to_str());
+        let id = ExternalId::from_reported(named.expect("the harness's id")).expect("an id");
+        hook(
+            &daemon,
+            &launched,
+            &id,
+            "SessionStart",
+            r#","source":"startup""#,
+        );
+        let launch = of_kind(&daemon, "session.launched").remove(0);
+        if stopped {
+            let stop = vec![stop_of(&launch)];
+            daemon.memory.run(|writing| {
+                writing.writer().append(stop).expect("the store takes it");
+            });
+        } else {
+            hook(
+                &daemon,
+                &launched,
+                &id,
+                "SessionEnd",
+                r#","reason":"other""#,
+            );
+        }
+        assert_eq!(ends(&daemon).len(), 1, "{case}");
+        let versions = launched.versions();
+        let prompt = r#","prompt":"Pick the apples.""#;
+        hook_after(&daemon, versions, 60_000, &id, "UserPromptSubmit", prompt);
+        let record = prompted.map(|by| {
+            let commands = launched.commands();
+            asked_by(
+                &commands,
+                by,
+                "sessions.prompt",
+                Some(session),
+                &text(CARRY),
+            )
+        });
+        if let Some(record) = record {
+            let record = record.unwrap_or_else(|answer| panic!("{case}: {}", answer.status));
+            let kept = daemon.memory.run(|writing| record.record(writing));
+            assert!(matches!(kept, Ok(Decided::Recorded { .. })), "{case}");
+        } else {
+            let line = hive_claude::steer::prompt(CARRY, None);
+            let reach: Reach = serde_json::from_slice(
+                &std::fs::read(folder.join(REACH)).expect("the reach of the keeper"),
+            )
+            .expect("the reach reads");
+            let sent = hive::daemon::launched::keeper::ask(&reach, &Ask::Send { line, by: None });
+            sent.expect("the keeper")
+                .read_line(&mut String::new())
+                .expect("its answer");
+        }
+        daemon.within(
+            "the second end is recorded: look at Ender::end in crates/hive/src/daemon/launched/part.rs",
+            || ends(&daemon).len() == 2,
+        );
+        assert_eq!(ends(&daemon)[1], cause, "{case}");
+        let last = of_kind(&daemon, "session.ended").remove(1);
+        assert_eq!(last.actor.is_some(), cause == "stopped", "{case}");
+    }
+}
+
+/// A harness that a signal ended is recorded as killed, where the part follows its stream.
+#[cfg(unix)]
+#[test]
+fn a_session_whose_harness_is_killed_ends_as_killed() {
+    let home = Home::new("launched-part-end-killed").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, _, folder) = one_session(&home, &kit, turns(1));
+    let record: Record =
+        serde_json::from_slice(&std::fs::read(folder.join(TREE)).expect("the record of its tree"))
+            .expect("the record reads");
+    let killed = std::process::Command::new("kill")
+        .args(["-KILL", &record.harness.to_string()])
+        .status();
+    assert!(killed.is_ok_and(|status| status.success()), "no kill");
+    daemon.within("the end is recorded", || !ends(&daemon).is_empty());
+    assert_eq!(ends(&daemon), ["killed"], "look at signalled in keeper.rs");
+    drop(launched);
+}
+
+/// The writer of the test that takes no job.
+struct TakesNothing;
+
+/// The writer of a store that takes no event while the test says so, and does every other job.
+struct TakesNoEvent {
+    memory: Arc<Memory>,
+    refuses: AtomicBool,
+}
+
+impl TakesNoEvent {
+    fn before(memory: &Arc<Memory>) -> Arc<Self> {
+        Arc::new(Self {
+            memory: Arc::clone(memory),
+            refuses: AtomicBool::new(false),
+        })
+    }
+}
+
+impl Write for TakesNoEvent {
+    fn write(&self, job: PartJob) -> Result<(), NotWritten> {
+        if !self.refuses.load(Ordering::SeqCst) {
+            return self.memory.write(job);
+        }
+        let reader = {
+            let mut stores = (self.memory.0.lock()).unwrap_or_else(PoisonError::into_inner);
+            stores.commit();
+            stores.written.reader()
+        };
+        let empty = StoreId::new(hive_core::clock::Draw::given(at(), [22; RANDOM_BYTES]));
+        let mut refusing = Refusing(MemoryStore::new(empty));
+        job(&mut OverStore::new(&mut refusing, reader)).map_err(NotWritten::Store)
+    }
+
+    fn hand(&self, handing: Handing) -> Result<Observed, NotWritten> {
+        self.memory.hand(handing)
+    }
+
+    fn ask_shadow(&self) {}
+
+    fn flight(&self) -> Arc<Flight> {
+        self.memory.flight()
+    }
+}
+
+/// A clock that stands `millis` milliseconds after the time of the tests.
+fn after_the_start(millis: u64) -> Arc<SimulatedClock> {
+    let clock = Arc::new(SimulatedClock::new(at()));
+    clock.advance(hive_core::time::Duration::from_millis(millis).expect("a duration"));
+    clock
+}
+
+/// The harness's id of the session that `folder` holds.
+fn id_in(folder: &Path) -> ExternalId {
+    let named = folder.file_name().and_then(|name| name.to_str());
+    ExternalId::from_reported(named.expect("the harness's id")).expect("an id")
+}
+
+/// A stop whose recorded end was taken back, since the session went on before the stop was done, lets the
+/// session go once an end of it stands again, and not while the log takes none.
+#[test]
+fn a_stop_lets_its_session_go_once_an_end_of_it_stands() {
+    let home = Home::new("launched-part-stop-stands").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (mut daemon, launched, session, folder) = one_session(&home, &kit, turns(3));
+    let id = id_in(&folder);
+    let source = r#","source":"startup""#;
+    hook(&daemon, &launched, &id, "SessionStart", source);
+    drop(launched);
+    let refusing = TakesNoEvent::before(&daemon.memory);
+    let writer = Holding::before(&(Arc::clone(&refusing) as Arc<dyn Write>));
+    daemon.writer = Arc::clone(&writer) as Arc<dyn Write>;
+    let mut again = part(every_seam(home.folder()), &kit, &Arc::default());
+    daemon.start(&mut again);
+    writer.holds.store(true, Ordering::SeqCst);
+    let asked = writer.waits.load(Ordering::SeqCst);
+    let nothing = serde_json::json!({});
+    (daemon.ask(&again, "sessions.stop", Some(session), &nothing))
+        .unwrap_or_else(|answer| panic!("the stop is refused: {}", answer.status));
+    daemon.within("the thread of the stop asks for its record", || {
+        writer.waits.load(Ordering::SeqCst) > asked
+    });
+    let prompt = r#","prompt":"Pick the apples.""#;
+    hook_after(
+        &daemon,
+        again.versions(),
+        60_000,
+        &id,
+        "UserPromptSubmit",
+        prompt,
+    );
+    refusing.refuses.store(true, Ordering::SeqCst);
+    writer.holds.store(false, Ordering::SeqCst);
+    daemon.within("the end is refused", || {
+        let said = daemon.diagnosed();
+        said.contains("is stopped, and its end is not recorded yet") || again.held().is_empty()
+    });
+    assert_eq!(
+        again.held(),
+        [session],
+        "it is let go with no end that stands: look at Worker::stop in crates/hive/src/daemon/launched/part.rs"
+    );
+    refusing.refuses.store(false, Ordering::SeqCst);
+    daemon.within("the part lets the session go", || again.held().is_empty());
+    assert_eq!(ends(&daemon), ["stopped", "stopped"]);
+    let last = of_kind(&daemon, "session.ended").remove(1);
+    assert!(last.actor.is_some(), "the stop names nobody");
+}
+
+/// A launched session that the person resumed by hand in a terminal, after its harness ended, runs in a process
+/// that no keeper holds: the next start of the part lets it go and writes no loss of it, whether or not the log
+/// holds the end of the harness that Hive started. Where no hook told of the resume, it is lost.
+#[test]
+fn a_session_resumed_by_hand_is_not_lost_at_the_next_start() {
+    for (seen, resumed, expected) in [
+        (true, true, &["closed"][..]),
+        (false, true, &[]),
+        (false, false, &["lost"]),
+    ] {
+        let case = format!("its end seen: {seen}, resumed: {resumed}");
+        let home = Home::new("launched-part-by-hand").expect("a folder");
+        let _ends = Ends(home.folder().to_owned());
+        let kit = installed(home.folder());
+        let (daemon, launched, session, folder) = one_session(&home, &kit, turns(1));
+        let id = id_in(&folder);
+        let source = r#","source":"startup""#;
+        hook(&daemon, &launched, &id, "SessionStart", source);
+        let versions = launched.versions();
+        if seen {
+            (daemon.ask(&launched, "sessions.prompt", Some(session), &text(CARRY)))
+                .unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status));
+            daemon.within("its end is recorded", || !ends(&daemon).is_empty());
+            daemon.within("its keeper goes", || !folder.join(REACH).exists());
+            drop(launched);
+        } else {
+            drop(launched);
+            last_turn(&daemon, &folder);
+        }
+        if resumed {
+            let source = r#","source":"resume""#;
+            hook_after(&daemon, versions, 600_000, &id, "SessionStart", source);
+            assert_eq!(recorded(&daemon, "session.resumed"), 1, "{case}");
+        }
+        let mut again = part(every_seam(home.folder()), &kit, &Arc::default());
+        daemon.start(&mut again);
+        daemon.within("the part lets the session go", || again.held().is_empty());
+        assert_eq!(
+            ends(&daemon),
+            expected,
+            "{case}: look at Ender::end in crates/hive/src/daemon/launched/part.rs"
+        );
+    }
+}
+
+/// An end that the log refuses is tried again while the part runs, and is then at the time at which the part saw
+/// the harness end.
+#[test]
+fn an_end_that_the_log_refused_is_tried_again_and_keeps_its_time() {
+    let home = Home::new("launched-part-end-refused").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (mut daemon, launched, session, folder) = one_session(&home, &kit, turns(1));
+    drop(launched);
+    let refusing = TakesNoEvent::before(&daemon.memory);
+    daemon.writer = Arc::clone(&refusing) as Arc<dyn Write>;
+    let clock = after_the_start(5_000);
+    let seen = clock.now();
+    daemon.clock = Arc::clone(&clock) as Arc<dyn Clock>;
+    let taken = Arc::new(Taken::default());
+    let mut again = part(every_seam(home.folder()), &kit, &taken);
+    daemon.start(&mut again);
+    daemon.within("the stream is read again", || {
+        taken.count(session) == stream_lines(&folder).len()
+    });
+    (daemon.ask(&again, "sessions.prompt", Some(session), &text(CARRY)))
+        .unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status));
+    refusing.refuses.store(true, Ordering::SeqCst);
+    daemon.within("the end is refused", || {
+        daemon.diagnosed().contains("it is tried again")
+    });
+    assert!(ends(&daemon).is_empty(), "the log took the end");
+    refusing.refuses.store(false, Ordering::SeqCst);
+    daemon.within(
+        "the end is tried again: look at Ender::run in crates/hive/src/daemon/launched/part.rs",
+        || {
+            clock.advance(hive_core::time::Duration::from_millis(1_000).expect("a second"));
+            !ends(&daemon).is_empty()
+        },
+    );
+    let end = of_kind(&daemon, "session.ended").remove(0);
+    assert_eq!(end.at, seen, "the end is at the time of a later try");
+}
+
+impl Write for TakesNothing {
+    fn write(&self, _: PartJob) -> Result<(), NotWritten> {
+        Err(NotWritten::Lost)
+    }
+
+    fn hand(&self, _: Handing) -> Result<Observed, NotWritten> {
+        Err(NotWritten::Lost)
+    }
+
+    fn ask_shadow(&self) {}
+
+    fn flight(&self) -> Arc<Flight> {
+        Arc::default()
     }
 }
 
