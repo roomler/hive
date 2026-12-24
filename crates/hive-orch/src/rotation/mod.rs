@@ -10,9 +10,11 @@
 //!   A session that the person started by hand is left alone.
 //! - [`price`]: the two numbers that Hive shows with each decision, what a resume would cost and
 //!   what the rotation costs.
+//! - [`record`]: the events of a rotation, which leave the run and the agent as they are.
 //! - [`settings`]: the file with which the person switches policy on and sets its bounds.
 
 pub mod decide;
 pub mod policy;
 pub mod price;
+pub mod record;
 pub mod settings;
