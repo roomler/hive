@@ -1220,7 +1220,8 @@ fn a_resume_is_resumed_and_starts_nothing() {
 
 /// A start of a session that ended is its resume, whatever its source, where it comes at the time of the
 /// end or after it. One from before the end, as the spool brings it late, gives nothing, nor does one of a
-/// session that has not ended: a resume alone is written always.
+/// session that has not ended: a resume alone is written always. A compaction resumes nothing at any time,
+/// since the harness that runs the session goes on in it.
 #[test]
 fn a_start_of_a_session_that_ended_is_its_resume() {
     let sources = [
@@ -1242,7 +1243,7 @@ fn a_start_of_a_session_that_ended_is_its_resume() {
             (Some(at(1)), false),
             (None, false),
         ] {
-            let resumes = resumes || source == json!("resume");
+            let resumes = (resumes && source != json!("compact")) || source == json!("resume");
             let known = Over {
                 at: ended,
                 started: true,
@@ -1290,7 +1291,7 @@ fn a_start_of_a_session_that_ended_is_its_resume() {
 
 /// A session that ends and starts anew under its id goes on once: the start that comes again with its
 /// stamp writes nothing new, and so do the first start and a compaction of before the end that the spool
-/// brings after it.
+/// brings after it, and a compaction after the end.
 #[test]
 fn a_session_that_starts_anew_goes_on_once() {
     let unprompted = bytes(&without(session_end(), &["prompt_id"]));
@@ -1303,6 +1304,7 @@ fn a_session_that_starts_anew_goes_on_once() {
         (&unprompted, 4_000, 2, &["session.ended"]),
         (&begins, 0, 1, &[]),
         (&compacted, 2_000, 3, &[]),
+        (&compacted, 30_000, 7, &[]),
         (&begins, 60_000, 4, &["session.resumed"]),
         (&begins, 60_000, 4, &[]),
         (&unprompted, 64_000, 5, &["session.ended"]),
