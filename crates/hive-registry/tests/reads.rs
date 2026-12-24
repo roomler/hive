@@ -14,7 +14,7 @@ use hive_registry::file::{Files, Item, MOST_BYTES, Memory, Root, Scope, Stamp};
 use hive_registry::format::Format;
 use hive_registry::kind::{FileOf, Kind, Kinds, Layout, Pattern};
 use hive_registry::problem::{Code, Problem};
-use hive_registry::registry::Registry;
+use hive_registry::registry::{ReadCheckout, Registry, Snapshot};
 use hive_registry::version::VERIFY_EVERY;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -52,6 +52,34 @@ impl Kind for NoteKind {
     fn make(&self, fields: NoteFields, _: &FileOf<'_>) -> Result<String, Vec<Problem>> {
         self.0.fetch_add(1, Relaxed);
         Ok(fields.title)
+    }
+}
+
+/// A kind of which no file stands, which counts the snapshots that are made: each runs its checks across
+/// files once.
+struct SnapshotKind(Arc<AtomicUsize>);
+
+impl Kind for SnapshotKind {
+    type Fields = NoteFields;
+    type Definition = ();
+    const NAME: &'static str = "snapshot";
+
+    fn layout(&self) -> Layout {
+        Layout {
+            format: Format::Toml,
+            patterns: &[Pattern {
+                scope: Scope::Installation,
+                glob: "snapshots/*.toml",
+            }],
+        }
+    }
+
+    fn make(&self, _: NoteFields, _: &FileOf<'_>) -> Result<(), Vec<Problem>> {
+        Ok(())
+    }
+
+    fn check(&self, _: &Snapshot, _: &mut Vec<Problem>) {
+        self.0.fetch_add(1, Relaxed);
     }
 }
 
@@ -231,8 +259,13 @@ fn write_checkout(files: &Counted, folder: &Path) {
 
 /// A registry with so many checkouts for its roots, each asked for by the load or by its add.
 fn with_checkouts(count: usize) -> (Counted, Mutex<Registry>) {
+    with_checkouts_and(Kinds::new(), count)
+}
+
+/// The same with files of these kinds.
+fn with_checkouts_and(kinds: Kinds, count: usize) -> (Counted, Mutex<Registry>) {
     let files = Counted::default();
-    let mut registry = Registry::new(Kinds::new(), Path::new("home"));
+    let mut registry = Registry::new(kinds, Path::new("home"));
     registry.load(&files, Timestamp::MIN);
     for number in 0..count {
         let folder = checkout(&format!("shop-{number}"));
@@ -358,6 +391,63 @@ fn an_add_says_under_which_spelling_the_checkout_is_a_root() {
     Registry::scan_shared(&registry, &files, Timestamp::MIN);
     named(&two, &link);
     named(&link, &link);
+}
+
+/// Checkouts that were read one by one are added together with one snapshot, which holds the files of all.
+/// One that became a root meanwhile, and a second spelling among them, are no root of their own.
+#[test]
+fn checkouts_that_were_read_are_added_with_one_snapshot() {
+    let made = Arc::new(AtomicUsize::new(0));
+    let kinds = Kinds::new().with(SnapshotKind(Arc::clone(&made)));
+    let (files, registry) = with_checkouts_and(kinds, 2);
+    let folders: Vec<PathBuf> = (0..4)
+        .map(|number| checkout(&format!("new-{number}")))
+        .collect();
+    for folder in &folders {
+        write_checkout(&files, folder);
+    }
+    let (link, other) = (checkout("link"), checkout("other"));
+    files.link(&link, &folders[0]);
+    files.link(&other, &folders[3]);
+    let read = |folder: &PathBuf| match Registry::read_repository(&registry, folder, &files) {
+        ReadCheckout::New(read) => *read,
+        ReadCheckout::Root(added) => panic!("{added:?}: {ADDED}"),
+    };
+    let all: Vec<&PathBuf> = folders.iter().chain([&link]).collect();
+    let all_read = all.into_iter().map(read).collect();
+    assert!(is_new(&registry, &files, &other), "{ADDED}");
+    let before = checkouts(&registry);
+    made.store(0, Relaxed);
+    let added = Registry::add_read(&registry, all_read, &files);
+    assert_eq!(made.load(Relaxed), 1, "one snapshot for all: {ADDED}");
+    let is: Vec<(Root, bool)> = (added.iter())
+        .map(|one| (one.root.clone(), one.new))
+        .collect();
+    let root = |folder: &PathBuf| Root::Repository(folder.clone());
+    let expected = [
+        (root(&folders[0]), true),
+        (root(&folders[1]), true),
+        (root(&folders[2]), true),
+        (root(&other), false),
+        (root(&folders[0]), false),
+    ];
+    assert_eq!(is, expected, "{ADDED}");
+    assert_eq!(checkouts(&registry), [&before[..], &folders[..3]].concat());
+    let stands = registry
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .current();
+    for one in &added {
+        assert!(Arc::ptr_eq(&one.snapshot, &stands), "one snapshot: {ADDED}");
+    }
+    // It is the one that a scan of every root makes.
+    let scanned = Registry::scan_shared(&registry, &files, Timestamp::MIN);
+    assert!(scanned.is_none(), "{scanned:?}: {ADDED}");
+    assert!(matches!(
+        Registry::read_repository(&registry, &link, &files),
+        ReadCheckout::Root(added) if added.root == root(&folders[0])
+    ));
+    assert!(Registry::add_read(&registry, Vec::new(), &files).is_empty());
 }
 
 /// A load asks for the path of each root that was added before it.

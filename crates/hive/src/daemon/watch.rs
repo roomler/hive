@@ -1154,8 +1154,9 @@ impl Watched {
     }
 
     /// Whether a hook or a record of the harness named the process of `session` and it still runs, and the file
-    /// that the daemon before left cannot say that the session goes on in another one since.
-    fn told_of(&self, session: SessionId) -> bool {
+    /// that the daemon before left cannot say that the session goes on in another one since. Then the records
+    /// of the keepers are not asked for it.
+    pub fn told_of(&self, session: SessionId) -> bool {
         let hold = self.sessions.get(&session);
         hold.is_some_and(|hold| !hold.by_the_file && self.runs(hold.held))
             && !self.may_have_gone_on(session)

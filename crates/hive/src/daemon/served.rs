@@ -132,6 +132,7 @@ use hive_store::contract::{
 use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 
+use super::defined::moves::Moves;
 use super::hub::{Hub, NotWritten, with_the_turn};
 use super::inbox::serve::Shown;
 use super::quiet::Look;
@@ -140,12 +141,14 @@ use super::sources::Deadline;
 /// What a served resource is given with a request: the state of the daemon as the server of phase 1
 /// is given it, and the actor of the credential that passed the door, which is `None` for the one
 /// route that a code reaches.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Serving<'a> {
     /// The state of the daemon at the request.
     pub state: &'a State<'a>,
     /// The actor of the credential of the request: the actor of a command, which no body names.
     pub actor: Option<&'a Actor>,
+    /// Where the projects stood, where the daemon reads the files of the person (`defined/moves.rs`).
+    pub moves: Option<Arc<Moves>>,
     /// What the routes of the inbox read beside that state (`inbox/serve.rs`).
     pub inbox: Shown<'a>,
 }

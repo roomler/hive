@@ -1,0 +1,22 @@
+{
+  "route": "project-moves.confirm",
+  "log": "seed",
+  "request": {
+    "method": "POST",
+    "target": "/v1/project-moves",
+    "body": {
+      "project": "01a24a94-de80-7006-8001-000000000000",
+      "said": "moved",
+      "shown": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "answer": {
+    "status": 501,
+    "body": {
+      "cursor": null,
+      "error": "not_built",
+      "message": "This server does not serve the resource project-moves yet: GET /v1/installation names those that it serves.",
+      "parameter": null
+    }
+  }
+}

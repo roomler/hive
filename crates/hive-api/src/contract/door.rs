@@ -1162,6 +1162,7 @@ mod tests {
     use crate::contract::budgets::BudgetBody;
     use crate::contract::inbox::{AnswerRequest, ConfirmRulesRequest, DeferRequest};
     use crate::contract::launch::{LaunchBody, PromptBody};
+    use crate::contract::project_moves::ConfirmMove;
     use crate::contract::routes::ROUTES;
     use crate::contract::secrets::{RotatedBody, ScopeBody, StoreBody, UseBody};
 
@@ -1939,7 +1940,7 @@ mod tests {
         let code = Code::from_bytes([3; 32]);
         let code = code.as_str();
         type Held = fn(&str, &str, &str);
-        let rows: [(&str, Held, String, String); 11] = [
+        let rows: [(&str, Held, String, String); 12] = [
             (
                 "sessions.launch",
                 an_object_alone::<LaunchBody>,
@@ -1983,6 +1984,12 @@ mod tests {
                 an_object_alone::<ConfirmRulesRequest>,
                 format!(r#"{{"rules":"{rules}"}}"#),
                 format!(r#"["{rules}"]"#),
+            ),
+            (
+                "project-moves.confirm",
+                an_object_alone::<ConfirmMove>,
+                format!(r#"{{"project":"{ID}","shown":"{rules}","said":"gone"}}"#),
+                format!(r#"["{ID}","{rules}","gone"]"#),
             ),
             // The empty list reads as an answer that says nothing, and `[0]` as the first option.
             (
