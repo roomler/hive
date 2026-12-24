@@ -239,6 +239,61 @@ pub fn page_of_kind(
     Ok(Ok(page))
 }
 
+/// The rows of the next pages of a read of every event, from one read of the store.
+pub struct Stretch {
+    /// The rows in the order of their changes, `limit` of them to a page.
+    pub rows: Vec<Raw>,
+    /// The position of the last change of the store, where the log ends with the last page.
+    pub end: Option<Position>,
+    /// Whether the store holds more events after the rows.
+    pub more: bool,
+}
+
+/// The rows of the pages of at most `limit` events that reads of every event would give one after the
+/// other from a position on, or why the position is stale: `pages` of them at the most, and none after
+/// the one with which their texts reach `bytes`. Each page is a read of its own for what it says: an
+/// event of it came again where its id held a position at or before the end of the page before.
+pub fn stretch(
+    connection: &Connection,
+    store: StoreId,
+    after: Option<&Position>,
+    limit: NonZeroUsize,
+    pages: NonZeroUsize,
+    bytes: usize,
+) -> Result<Result<Stretch, Stale>, StoreError> {
+    let mut begun = match Begun::after(connection, store, after)? {
+        Ok(begun) => begun,
+        Err(stale) => return Ok(Err(stale)),
+    };
+    let most = limit.saturating_mul(pages);
+    let mut statement = connection.prepare(EVENTS_ALL).map_err(StoreError::new)?;
+    let rows = statement
+        .query_map(params![signed(begun.start)?, taken(most)], EventRow::of)
+        .map_err(StoreError::new)?;
+    let (mut start, mut held, mut more) = (begun.start, 0, false);
+    let mut checked: Vec<Raw> = Vec::new();
+    for row in rows {
+        let row = row.map_err(StoreError::new)?;
+        if let Some(last) = checked.last()
+            && checked.len() % limit == 0
+        {
+            if checked.len() == most.get() || held >= bytes {
+                more = true;
+                break;
+            }
+            start = last.change.get();
+        }
+        held += row.text.len();
+        checked.push(row.checked(&mut begun.given, start)?);
+    }
+    let end = begun.end()?;
+    Ok(Ok(Stretch {
+        rows: checked,
+        end,
+        more,
+    }))
+}
+
 /// The rows that a page of at most `limit` entries reads: one more, which says that more follow.
 fn taken(limit: NonZeroUsize) -> i64 {
     i64::try_from(limit.get())
@@ -280,6 +335,13 @@ impl<'c> Begun<'c> {
         }))
     }
 
+    /// The position of the last change of the store.
+    fn end(&mut self) -> Result<Option<Position>, StoreError> {
+        let (last, own) = self.last;
+        let check = own.map(|own| self.given.check(last, own)).transpose()?;
+        Ok(position(self.store, last, check))
+    }
+
     /// The page of the first `limit` of what was read, and where it ends.
     fn page(
         mut self,
@@ -290,11 +352,7 @@ impl<'c> Begun<'c> {
         let (entries, more) = merge(events, notices, limit.get());
         let until = match (more, entries.last()) {
             (true, Some(entry)) => Some(entry.position()),
-            _ => {
-                let (last, own) = self.last;
-                let check = own.map(|own| self.given.check(last, own)).transpose()?;
-                position(self.store, last, check)
-            }
+            _ => self.end()?,
         };
         Ok(Page {
             entries,
@@ -445,15 +503,9 @@ impl EventRow {
         })
     }
 
-    /// The event as the store holds it, for a read that started after the change `start`: its
-    /// text read by this build, which may read more of it than the build that stored it, at the
-    /// position that the read gives.
-    fn stored(
-        self,
-        given: &mut Given<'_>,
-        store: StoreId,
-        start: u64,
-    ) -> Result<Stored, StoreError> {
+    /// The row with what the store alone says of it, for a read that started after the change
+    /// `start`: the check that the read gives for its change.
+    fn checked(self, given: &mut Given<'_>, start: u64) -> Result<Raw, StoreError> {
         let change = u64::try_from(self.change).ok().and_then(NonZeroU64::new);
         let Some(change) = change else {
             return Err(StoreError::new(format!(
@@ -462,19 +514,43 @@ impl EventRow {
             )));
         };
         let check = given.check(change.get(), self.check)?;
+        let first = u64::try_from(self.first).unwrap_or_default();
+        Ok(Raw {
+            change,
+            check,
+            text: self.text,
+            again: first <= start,
+        })
+    }
+}
+
+/// An event as its row holds it, before its text is decoded, which needs the store no more.
+pub struct Raw {
+    change: NonZeroU64,
+    /// The check that the read gives.
+    check: u32,
+    text: String,
+    /// Whether its id held a position at or before the start of the read.
+    again: bool,
+}
+
+impl Raw {
+    /// The event as the store holds it: its text read by this build, which may read more of it than
+    /// the build that stored it, at the position that the read gives.
+    pub fn decoded(self, store: StoreId) -> Result<Stored, StoreError> {
+        let change = self.change;
         let text = RawValue::from_string(self.text).map_err(StoreError::new)?;
         let (event, stated) = ReadEvent::from_text_stated(text.clone()).map_err(|error| {
             StoreError::new(format!(
                 "the text of the change {change} is no event, though it was one when it was stored: {error}"
             ))
         })?;
-        let first = u64::try_from(self.first).unwrap_or_default();
         Ok(Stored {
-            position: Position::new(store, change, check),
+            position: Position::new(store, change, self.check),
             event,
             stated,
             text,
-            again: first <= start,
+            again: self.again,
         })
     }
 }
@@ -496,7 +572,7 @@ fn events(
         .map_err(StoreError::new)?;
     rows.into_iter()
         .map(|row| {
-            let stored = row.stored(given, store, start)?;
+            let stored = row.checked(given, start)?.decoded(store)?;
             Ok((
                 stored.position.change().get(),
                 Entry::Event(Box::new(stored)),
@@ -646,7 +722,8 @@ pub fn get(
         .optional()
         .map_err(StoreError::new)?;
     let mut given = Given::new(connection)?;
-    row.map(|row| row.stored(&mut given, store, 0)).transpose()
+    row.map(|row| row.checked(&mut given, 0)?.decoded(store))
+        .transpose()
 }
 
 /// The record of the differences of an id, where its events differed.

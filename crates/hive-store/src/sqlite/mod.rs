@@ -85,6 +85,7 @@ pub mod rollup;
 pub mod schema;
 pub mod syncer;
 
+mod ahead;
 mod append;
 #[cfg(test)]
 mod bench;
@@ -127,6 +128,7 @@ use crate::contract::{
     Appended, BlobError, Blobs, Claim, Counts, Difference, Earlier, Page, Passed, Position,
     ReadError, Reader, Scope, Store, StoreError, StoreId, Stored, Writer,
 };
+pub use ahead::LogAhead;
 pub use checkpoint::Depth;
 use local::{NotLocal, Roots};
 use rollup::{NotRolled, RollUp, RolledUp};
@@ -219,6 +221,16 @@ pub struct SqliteReader {
 }
 
 impl SqliteReader {
+    /// Another reader of the same store, on a connection of its own.
+    fn another(&self) -> Self {
+        Self {
+            id: self.id,
+            file: self.file.clone(),
+            connection: Mutex::new(None),
+            idle: Weak::clone(&self.idle),
+        }
+    }
+
     /// A connection that the store keeps, where it keeps one.
     fn kept(&self) -> Option<Connection> {
         let idle = self.idle.upgrade()?;
@@ -600,6 +612,13 @@ impl SqliteStore {
             connection: Mutex::new(Some(connection)),
             idle: Arc::downgrade(&self.idle),
         })
+    }
+
+    /// A reader of the store that reads the log ahead of its caller, for a caller that takes the whole
+    /// log while nobody writes to it, as the start of the daemon ([`LogAhead`]). What is written
+    /// meanwhile comes with a later page or with the next read, as `more` says.
+    pub fn log_ahead(&self) -> LogAhead {
+        LogAhead::new(self.reader())
     }
 
     /// Turns off the sync of the commits of the connection that writes, so that a commit returns
