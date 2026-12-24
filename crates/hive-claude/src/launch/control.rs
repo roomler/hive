@@ -104,6 +104,7 @@ use hive_core::account::LimitWindow;
 use hive_core::event::permission::PermissionVerdict;
 use hive_core::event::{Data, Event, Source};
 use hive_core::id::{ExternalId, TurnId};
+use hive_core::name::RoleName;
 use hive_core::placement::{AccountRef, Placement, PlacementFields};
 use hive_core::time::Timestamp;
 
@@ -123,6 +124,14 @@ pub trait Logins: Send + Sync {
     /// How a session placed on this account signs in: the person's own login of the profile, or
     /// the key of an API account, handed for this launch alone.
     fn login(&self, account: Option<&AccountRef>) -> io::Result<Login>;
+
+    /// Whether a session on this account could be given its login, asked before its launch is recorded: with
+    /// none before it is placed, and with the account of its placement after. An error says why not. It
+    /// reads nothing and waits for nothing, and here it is asked of none.
+    fn stands(&self, account: Option<&AccountRef>) -> io::Result<()> {
+        let _ = account;
+        Ok(())
+    }
 }
 
 /// The person's definitions that a launch follows: the registry's seam.
@@ -130,6 +139,13 @@ pub trait Definitions: Send + Sync {
     /// The definition of this launch: its role, rendered, and what the person's definitions ask
     /// the session to do more.
     fn definition(&self, launch: &Launch) -> io::Result<Definition>;
+
+    /// Whether a launch in the role `role` has a definition, asked before it is recorded. An error says why
+    /// not. It waits for nothing, and here it is asked of none.
+    fn stands(&self, role: Option<&RoleName>) -> io::Result<()> {
+        let _ = role;
+        Ok(())
+    }
 }
 
 /// The context in which the stream of a launched session is observed: the daemon's node, clock and
