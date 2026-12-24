@@ -2576,7 +2576,7 @@
             ]
           },
           "hidden_signs": {
-            "description": "Whether one of the texts of `says` holds a sign that a screen does not show, as\n[`DeclaredRule::hidden_signs`] says it of a rule: its path, the path or the node of one of its\nfolders, or the repository or the checkout of one. It says nothing of `was`, nor does a\n[`GoneProject`] of its own, so a client looks through those texts itself.",
+            "description": "Whether one of the texts of `says` holds a sign that a screen does not show, as\n[`DeclaredRule::hidden_signs`] says it of a rule: its path, the path or the node of one of its\nfolders, the path of one of its `others` or of the project there, or the repository or the\ncheckout of one. It says nothing of `was`, nor does a\n[`GoneProject`] of its own, so a client looks through those texts itself.",
             "type": "boolean"
           },
           "new": {
@@ -2700,7 +2700,7 @@
                 "type": "null"
               }
             ],
-            "description": "What `inbox.rules.confirm` takes: `sha256:` and the hash of the canonical form of the rules.\n`null` where `refused` says why nobody can confirm them.\n\nThe form is one line of JSON in UTF-8 with no whitespace outside its texts, in which only a\nquotation mark, a backslash and the control characters below U+0020 are escaped, as\n`JSON.stringify` of ECMAScript writes them. It holds `form`, `version`, `projects` and `rules`, in\nthis order: the mark `hive.standing_rules`, the version of the form, and the member `says` of each\nentry of `projects` and of `rules` of this answer, in its order. No member is left out, and one\nthat is `null` is written so. Their order is:\n\n- a project: `project`, `path`, `parent`, `folders`; a folder: `node`, `folder`, `stands`,\n  `repository`; in `repository` `common` and then `checkout`;\n- a rule: `rule`, `file`, `project`, `names`, `holds_in`, `does`; in `holds_in` `kind` and then\n  `projects`; in `does` `kind` and then `classes`, `patterns`, `also` of `yes`, `kinds`, `after` of\n  `recommended`, and `classes`, `patterns`, `consequences` of `ask`.\n\nThe hash of this form, with one rule of each kind, is\n`sha256:dcb0690a13d4cf22788753b0bcea6030874eef491626f5b62f6c4f3eaf65708d`:\n\n`{\"form\":\"hive.standing_rules\",\"version\":1,\"projects\":[{\"project\":\"019af463-8f9b-7003-8203-040506070809\",\"path\":\"clients\",\"parent\":null,\"folders\":[]},{\"project\":\"019af463-8f9b-7001-8203-040506070809\",\"path\":\"clients/acme\",\"parent\":\"019af463-8f9b-7003-8203-040506070809\",\"folders\":[{\"node\":null,\"folder\":\"/srv/work/acme\",\"stands\":true,\"repository\":null},{\"node\":\"laptop\",\"folder\":\"C:\\\\work\\\\acme\",\"stands\":false,\"repository\":null}]},{\"project\":\"019af463-8f9b-7002-8203-040506070809\",\"path\":\"clients/acme/shop\",\"parent\":\"019af463-8f9b-7001-8203-040506070809\",\"folders\":[{\"node\":null,\"folder\":\"/srv/work/shop\",\"stands\":true,\"repository\":{\"common\":\"/srv/work/shop.git\",\"checkout\":\"/srv/work/shop\"}}]}],\"rules\":[{\"rule\":\"tests\",\"file\":\"/srv/hive/inbox.toml\",\"project\":null,\"names\":[\"clients/acme\",\"clients/new\"],\"holds_in\":{\"kind\":\"projects\",\"projects\":[\"019af463-8f9b-7001-8203-040506070809\",\"019af463-8f9b-7002-8203-040506070809\"]},\"does\":{\"kind\":\"yes\",\"classes\":[\"execute\"],\"patterns\":[\"cargo test*\"],\"also\":[\"publishes\"]}},{\"rule\":\"after-half-an-hour\",\"file\":\"/srv/hive/inbox.toml\",\"project\":null,\"names\":[],\"holds_in\":{\"kind\":\"everywhere\"},\"does\":{\"kind\":\"recommended\",\"kinds\":[\"question\",\"limit\"],\"after\":1800000}},{\"rule\":\"never-quietly\",\"file\":\"/srv/work/shop/.hive/inbox.toml\",\"project\":\"019af463-8f9b-7002-8203-040506070809\",\"names\":[],\"holds_in\":{\"kind\":\"projects\",\"projects\":[\"019af463-8f9b-7002-8203-040506070809\"]},\"does\":{\"kind\":\"ask\",\"classes\":[\"connector:tracker\"],\"patterns\":[\"*--force*\"],\"consequences\":[\"merges\",\"deletes\"]}}]}`"
+            "description": "What `inbox.rules.confirm` takes: `sha256:` and the hash of the canonical form of the rules.\n`null` where `refused` says why nobody can confirm them.\n\nThe form is one line of JSON in UTF-8 with no whitespace outside its texts, in which only a\nquotation mark, a backslash and the control characters below U+0020 are escaped, as\n`JSON.stringify` of ECMAScript writes them. It holds `form`, `version`, `projects` and `rules`, in\nthis order: the mark `hive.standing_rules`, the version of the form, and the member `says` of each\nentry of `projects` and of `rules` of this answer, in its order. No member is left out, and one\nthat is `null` is written so. Their order is:\n\n- a project: `project`, `path`, `parent`, `folders`, `others`; a folder: `node`, `folder`,\n  `stands`, `repository`; one of `others`: `folder`, `repository`, `project`, `path`; in\n  `repository` `common` and then `checkout`;\n- a rule: `rule`, `file`, `project`, `names`, `holds_in`, `does`; in `holds_in` `kind` and then\n  `projects`; in `does` `kind` and then `classes`, `patterns`, `also` of `yes`, `kinds`, `after` of\n  `recommended`, and `classes`, `patterns`, `consequences` of `ask`.\n\nThe hash of this form, with one rule of each kind, is\n`sha256:d3160fc952a30f9639dc0fc3cb2f2bd8b0b4f1da40a8026922399ed71c870bbc`:\n\n`{\"form\":\"hive.standing_rules\",\"version\":2,\"projects\":[{\"project\":\"019af463-8f9b-7003-8203-040506070809\",\"path\":\"clients\",\"parent\":null,\"folders\":[],\"others\":[]},{\"project\":\"019af463-8f9b-7001-8203-040506070809\",\"path\":\"clients/acme\",\"parent\":\"019af463-8f9b-7003-8203-040506070809\",\"folders\":[{\"node\":null,\"folder\":\"/srv/work/acme\",\"stands\":true,\"repository\":null},{\"node\":\"laptop\",\"folder\":\"C:\\\\work\\\\acme\",\"stands\":false,\"repository\":null}],\"others\":[]},{\"project\":\"019af463-8f9b-7002-8203-040506070809\",\"path\":\"clients/acme/shop\",\"parent\":\"019af463-8f9b-7001-8203-040506070809\",\"folders\":[{\"node\":null,\"folder\":\"/srv/work/shop\",\"stands\":true,\"repository\":{\"common\":\"/srv/work/shop.git\",\"checkout\":\"/srv/work/shop\"}}],\"others\":[{\"folder\":\"/srv/work/till\",\"repository\":{\"common\":\"/srv/work/shop.git\",\"checkout\":\"/srv/work/till\"},\"project\":\"019af463-8f9b-7004-8203-040506070809\",\"path\":\"clients/acme/till\"}]}],\"rules\":[{\"rule\":\"tests\",\"file\":\"/srv/hive/inbox.toml\",\"project\":null,\"names\":[\"clients/acme\",\"clients/new\"],\"holds_in\":{\"kind\":\"projects\",\"projects\":[\"019af463-8f9b-7001-8203-040506070809\",\"019af463-8f9b-7002-8203-040506070809\"]},\"does\":{\"kind\":\"yes\",\"classes\":[\"execute\"],\"patterns\":[\"cargo test*\"],\"also\":[\"publishes\"]}},{\"rule\":\"after-half-an-hour\",\"file\":\"/srv/hive/inbox.toml\",\"project\":null,\"names\":[],\"holds_in\":{\"kind\":\"everywhere\"},\"does\":{\"kind\":\"recommended\",\"kinds\":[\"question\",\"limit\"],\"after\":1800000}},{\"rule\":\"never-quietly\",\"file\":\"/srv/work/shop/.hive/inbox.toml\",\"project\":\"019af463-8f9b-7002-8203-040506070809\",\"names\":[],\"holds_in\":{\"kind\":\"projects\",\"projects\":[\"019af463-8f9b-7002-8203-040506070809\"]},\"does\":{\"kind\":\"ask\",\"classes\":[\"connector:tracker\"],\"patterns\":[\"*--force*\"],\"consequences\":[\"merges\",\"deletes\"]}}]}`"
           },
           "gone": {
             "description": "Each rule that the confirmation in force holds and that stands among the rules no more, in\nthe order in which it was confirmed. One that answered is out of force already, and one that\nasks stays in force until the next confirmation.",
@@ -2742,7 +2742,7 @@
             "type": "array"
           },
           "version": {
-            "description": "The version of the canonical form, 1 today. A client makes the form in the version that it\nknows. Where this is another one it sends no confirmation, and says that it is too old for these\nrules.",
+            "description": "The version of the canonical form, 2 today. A client makes the form in the version that it\nknows. Where this is another one it sends no confirmation, and says that it is too old for these\nrules.",
             "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
@@ -7211,6 +7211,40 @@
         "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
         "type": "string"
       },
+      "RuleOther": {
+        "description": "A folder at the place of a project, whose own project file says another one. It stands on the node of\nthe server.",
+        "properties": {
+          "folder": {
+            "description": "Its path as the system of the node resolves it.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The path of the project in its file: its names from the root down, joined by `/`.",
+            "type": "string"
+          },
+          "project": {
+            "$ref": "#/components/schemas/ProjectId",
+            "description": "The id of the project in its file. It may be one that the list does not hold."
+          },
+          "repository": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuleRepository"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The git repository of which it lies in a checkout. `null` for a folder that holds its repository\nitself, and for one that its repository does not name back. The first is the checkout of the\nothers, and the second counts for itself alone."
+          }
+        },
+        "required": [
+          "folder",
+          "project",
+          "path"
+        ],
+        "type": "object"
+      },
       "RuleProject": {
         "description": "A project of the list that stands beside the standing rules.",
         "properties": {
@@ -7218,6 +7252,13 @@
             "description": "Its folders: those in which its project file stands, and those that such a file names. One\nin a git worktree that stands with another of them is not listed. They stand in the order of\ntheir paths by their bytes, those of this node first and those of another by its name. A\nfolder stands with one project alone: with the one whose project file stands in it, and\nwhere none does, with the one to which the server files it, by all files together. Another\none whose file names it too stands in the list without it, if need be with no folder, and\nclaims it ([`DeclaredProject::claimed_by`]). A folder that is not listed, since it lies in a\nworktree and stands with another of its project, is listed with no other project either.",
             "items": {
               "$ref": "#/components/schemas/RuleFolder"
+            },
+            "type": "array"
+          },
+          "others": {
+            "description": "The folders at the place of one of its folders in another checkout of the same repository, whose\nown project file says another project: two branches may each hold a project file of their own.\nEach stands here also where the server knows no project of that id, and where the worktree alone\nnames the repository, which then stands as `null`. One that stands in no list of folders, that its\nrepository names back, and that says what the form gives for its place already, is not named: a\nsecond worktree of a branch is nothing new to the person. They stand in the order of their paths\nby their bytes. A client shows them with the project: what the person was shown so is no move of\nit, and what one of them says later is.",
+            "items": {
+              "$ref": "#/components/schemas/RuleOther"
             },
             "type": "array"
           },
@@ -7244,7 +7285,8 @@
         "required": [
           "project",
           "path",
-          "folders"
+          "folders",
+          "others"
         ],
         "type": "object"
       },
@@ -10406,7 +10448,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.21.0"
+    "version": "1.22.0"
   },
   "openapi": "3.1.1",
   "paths": {

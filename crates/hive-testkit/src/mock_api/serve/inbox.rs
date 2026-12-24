@@ -35,7 +35,8 @@ use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::inbox::{
     AnswerInForce, AnswerRequest, ConfirmRulesRequest, DeclaredProject, DeclaredRule,
     DeclaredRules, DeferRequest, InboxItemView, ItemState, ItemWords, OptionSaid, RuleDoes,
-    RuleFolder, RuleProject, RuleReach, Said, SpelledRule, SpelledRules, WayView, Words,
+    RuleFolder, RuleOther, RuleProject, RuleReach, RuleRepository, Said, SpelledRule, SpelledRules,
+    WayView, Words,
 };
 use hive_api::contract::views::ProjectView;
 use hive_core::actor::Actor;
@@ -242,7 +243,8 @@ pub fn listed(items: Vec<InboxItemView>) -> Vec<InboxItemView> {
 
 /// The standing rules that the mock declares, over the `projects` of its log: one that says yes to
 /// the tests of the first project and of those under it, and one that takes the recommendation of a
-/// question everywhere, so that every project stands in the list. Each answers for the person and
+/// question everywhere, so that every project stands in the list. Beside the first stands a worktree on a
+/// branch with a project of its own, which no other project of the log is. Each rule answers for the person and
 /// nobody confirmed them, so neither is in force, as `inbox.rules` says. The mock writes no event, so
 /// they stand so after a confirmation, too.
 pub(in crate::mock_api) fn declared(projects: &[ProjectView]) -> DeclaredRules {
@@ -257,9 +259,22 @@ pub(in crate::mock_api) fn declared(projects: &[ProjectView]) -> DeclaredRules {
                 stands: true,
                 repository: None,
             }],
+            others: Vec::new(),
         })
         .collect();
     listed.sort_by(|one, other| one.path.cmp(&other.path));
+    if let Some(first) = listed.first_mut() {
+        let folder = format!("/srv/work/{}-next", first.path);
+        first.others.push(RuleOther {
+            repository: Some(RuleRepository {
+                common: format!("/srv/work/{}/.git", first.path),
+                checkout: folder.clone(),
+            }),
+            folder,
+            project: ("019af463-8f9b-7fff-8203-040506070809".parse()).expect("an id"),
+            path: format!("{}-next", first.path),
+        });
+    }
     let first = listed.first().map(|first| first.path.clone());
     let below = |path: &str| {
         (first.as_deref().and_then(|first| path.strip_prefix(first)))

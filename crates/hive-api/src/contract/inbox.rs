@@ -110,7 +110,9 @@
 //! does not declare, the person is asked in that place of the worktree too. A rule that the
 //! worktree declares in the words of the folder with which it stands is the same rule. So a new
 //! worktree changes nothing in the form, unless it brings a project that was not there into a
-//! folder of a project in which a rule holds, and one that is removed stops nothing.
+//! folder of a project in which a rule holds, or is the first with another project at the place of one,
+//! and one that is removed stops nothing. A worktree with another project than the checkout stands beside
+//! the project in the form ([`RuleProject::others`]), so that the person is shown both.
 //!
 //! A rule that asks holds in every folder of its projects, whichever checkout declares it, so a
 //! checkout that drops one from its own copy still asks.
@@ -387,7 +389,8 @@ pub struct SpelledRules {
     /// What this text is, so that its hash is the hash of nothing else.
     pub form: RulesMark,
     /// The version of the form, [`SpelledRules::VERSION`] where this build makes it. A change of the
-    /// form is a new version, and each build reads the versions before its own.
+    /// form is a new version, and each build reads the versions before its own from the second on:
+    /// no server gave a person the first to confirm.
     pub version: u32,
     /// Each project in which one of the rules holds, each project with a folder in or below a
     /// folder of one of those, and each project above any of these, in the order of their paths by
@@ -413,8 +416,9 @@ pub enum RulesMark {
 }
 
 impl SpelledRules {
-    /// The version of the canonical form that this build makes. It is the first.
-    pub const VERSION: u32 = 1;
+    /// The version of the canonical form that this build makes. The first had no
+    /// [`RuleProject::others`].
+    pub const VERSION: u32 = 2;
 
     /// These rules over these projects, in the form that this build makes.
     pub fn new(projects: Vec<RuleProject>, rules: Vec<SpelledRule>) -> Self {
@@ -450,7 +454,8 @@ impl SpelledRules {
     /// in which the form writes them. Every project that one of them names is there, also the one whose
     /// file declares it: each once, in the order of their paths, each after the one above it and with
     /// that one's path before its own name. Each path that a file names stands once and in its order, as
-    /// does each folder of a project, and no folder stands with two projects.
+    /// does each folder of a project, and no folder stands with two projects. A folder that stands beside a
+    /// project holds another one, and stands there once and in its order.
     fn is_whole(&self) -> bool {
         let path_of = |id: ProjectId| {
             let project = self.projects.iter().find(|one| one.project == id);
@@ -487,8 +492,18 @@ impl SpelledRules {
         let mut stands = BTreeSet::new();
         let folders = self.projects.iter().flat_map(|one| &one.folders);
         let apart = folders.map(place).all(|at| stands.insert(at));
+        let beside = self.projects.iter().all(|one| {
+            let another = |other: &RuleOther| {
+                let own =
+                    |folder: &RuleFolder| folder.node.is_none() && folder.folder == other.folder;
+                (other.project, &other.path) != (one.project, &one.path)
+                    && !one.folders.iter().any(own)
+            };
+            one.others.iter().all(another)
+                && (one.others.windows(2)).all(|two| two[0].folder < two[1].folder)
+        });
         let known = self.rules.iter().all(|rule| rule.does.is_known());
-        let projects = in_order && once && placed && filed && apart;
+        let projects = in_order && once && placed && filed && apart && beside;
         self.version == Self::VERSION && projects && named && declared && names && known
     }
 }
@@ -553,6 +568,31 @@ pub struct RuleProject {
     /// claims it ([`DeclaredProject::claimed_by`]). A folder that is not listed, since it lies in a
     /// worktree and stands with another of its project, is listed with no other project either.
     pub folders: Vec<RuleFolder>,
+    /// The folders at the place of one of its folders in another checkout of the same repository, whose
+    /// own project file says another project: two branches may each hold a project file of their own.
+    /// Each stands here also where the server knows no project of that id, and where the worktree alone
+    /// names the repository, which then stands as `null`. One that stands in no list of folders, that its
+    /// repository names back, and that says what the form gives for its place already, is not named: a
+    /// second worktree of a branch is nothing new to the person. They stand in the order of their paths
+    /// by their bytes. A client shows them with the project: what the person was shown so is no move of
+    /// it, and what one of them says later is.
+    pub others: Vec<RuleOther>,
+}
+
+/// A folder at the place of a project, whose own project file says another one. It stands on the node of
+/// the server.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct RuleOther {
+    /// Its path as the system of the node resolves it.
+    pub folder: String,
+    /// The git repository of which it lies in a checkout. `null` for a folder that holds its repository
+    /// itself, and for one that its repository does not name back. The first is the checkout of the
+    /// others, and the second counts for itself alone.
+    pub repository: Option<RuleRepository>,
+    /// The id of the project in its file. It may be one that the list does not hold.
+    pub project: ProjectId,
+    /// The path of the project in its file: its names from the root down, joined by `/`.
+    pub path: String,
 }
 
 /// A folder of a project in which standing rules answer once they are confirmed for it.
@@ -667,18 +707,19 @@ pub struct DeclaredRules {
     /// entry of `projects` and of `rules` of this answer, in its order. No member is left out, and one
     /// that is `null` is written so. Their order is:
     ///
-    /// - a project: `project`, `path`, `parent`, `folders`; a folder: `node`, `folder`, `stands`,
-    ///   `repository`; in `repository` `common` and then `checkout`;
+    /// - a project: `project`, `path`, `parent`, `folders`, `others`; a folder: `node`, `folder`,
+    ///   `stands`, `repository`; one of `others`: `folder`, `repository`, `project`, `path`; in
+    ///   `repository` `common` and then `checkout`;
     /// - a rule: `rule`, `file`, `project`, `names`, `holds_in`, `does`; in `holds_in` `kind` and then
     ///   `projects`; in `does` `kind` and then `classes`, `patterns`, `also` of `yes`, `kinds`, `after` of
     ///   `recommended`, and `classes`, `patterns`, `consequences` of `ask`.
     ///
     /// The hash of this form, with one rule of each kind, is
-    /// `sha256:dcb0690a13d4cf22788753b0bcea6030874eef491626f5b62f6c4f3eaf65708d`:
+    /// `sha256:d3160fc952a30f9639dc0fc3cb2f2bd8b0b4f1da40a8026922399ed71c870bbc`:
     ///
-    /// `{"form":"hive.standing_rules","version":1,"projects":[{"project":"019af463-8f9b-7003-8203-040506070809","path":"clients","parent":null,"folders":[]},{"project":"019af463-8f9b-7001-8203-040506070809","path":"clients/acme","parent":"019af463-8f9b-7003-8203-040506070809","folders":[{"node":null,"folder":"/srv/work/acme","stands":true,"repository":null},{"node":"laptop","folder":"C:\\work\\acme","stands":false,"repository":null}]},{"project":"019af463-8f9b-7002-8203-040506070809","path":"clients/acme/shop","parent":"019af463-8f9b-7001-8203-040506070809","folders":[{"node":null,"folder":"/srv/work/shop","stands":true,"repository":{"common":"/srv/work/shop.git","checkout":"/srv/work/shop"}}]}],"rules":[{"rule":"tests","file":"/srv/hive/inbox.toml","project":null,"names":["clients/acme","clients/new"],"holds_in":{"kind":"projects","projects":["019af463-8f9b-7001-8203-040506070809","019af463-8f9b-7002-8203-040506070809"]},"does":{"kind":"yes","classes":["execute"],"patterns":["cargo test*"],"also":["publishes"]}},{"rule":"after-half-an-hour","file":"/srv/hive/inbox.toml","project":null,"names":[],"holds_in":{"kind":"everywhere"},"does":{"kind":"recommended","kinds":["question","limit"],"after":1800000}},{"rule":"never-quietly","file":"/srv/work/shop/.hive/inbox.toml","project":"019af463-8f9b-7002-8203-040506070809","names":[],"holds_in":{"kind":"projects","projects":["019af463-8f9b-7002-8203-040506070809"]},"does":{"kind":"ask","classes":["connector:tracker"],"patterns":["*--force*"],"consequences":["merges","deletes"]}}]}`
+    /// `{"form":"hive.standing_rules","version":2,"projects":[{"project":"019af463-8f9b-7003-8203-040506070809","path":"clients","parent":null,"folders":[],"others":[]},{"project":"019af463-8f9b-7001-8203-040506070809","path":"clients/acme","parent":"019af463-8f9b-7003-8203-040506070809","folders":[{"node":null,"folder":"/srv/work/acme","stands":true,"repository":null},{"node":"laptop","folder":"C:\\work\\acme","stands":false,"repository":null}],"others":[]},{"project":"019af463-8f9b-7002-8203-040506070809","path":"clients/acme/shop","parent":"019af463-8f9b-7001-8203-040506070809","folders":[{"node":null,"folder":"/srv/work/shop","stands":true,"repository":{"common":"/srv/work/shop.git","checkout":"/srv/work/shop"}}],"others":[{"folder":"/srv/work/till","repository":{"common":"/srv/work/shop.git","checkout":"/srv/work/till"},"project":"019af463-8f9b-7004-8203-040506070809","path":"clients/acme/till"}]}],"rules":[{"rule":"tests","file":"/srv/hive/inbox.toml","project":null,"names":["clients/acme","clients/new"],"holds_in":{"kind":"projects","projects":["019af463-8f9b-7001-8203-040506070809","019af463-8f9b-7002-8203-040506070809"]},"does":{"kind":"yes","classes":["execute"],"patterns":["cargo test*"],"also":["publishes"]}},{"rule":"after-half-an-hour","file":"/srv/hive/inbox.toml","project":null,"names":[],"holds_in":{"kind":"everywhere"},"does":{"kind":"recommended","kinds":["question","limit"],"after":1800000}},{"rule":"never-quietly","file":"/srv/work/shop/.hive/inbox.toml","project":"019af463-8f9b-7002-8203-040506070809","names":[],"holds_in":{"kind":"projects","projects":["019af463-8f9b-7002-8203-040506070809"]},"does":{"kind":"ask","classes":["connector:tracker"],"patterns":["*--force*"],"consequences":["merges","deletes"]}}]}`
     pub declared: Option<BodyRef>,
-    /// The version of the canonical form, 1 today. A client makes the form in the version that it
+    /// The version of the canonical form, 2 today. A client makes the form in the version that it
     /// knows. Where this is another one it sends no confirmation, and says that it is too old for these
     /// rules.
     pub version: u32,
@@ -797,7 +838,8 @@ pub struct DeclaredProject {
     pub not_loaded: Option<String>,
     /// Whether one of the texts of `says` holds a sign that a screen does not show, as
     /// [`DeclaredRule::hidden_signs`] says it of a rule: its path, the path or the node of one of its
-    /// folders, or the repository or the checkout of one. It says nothing of `was`, nor does a
+    /// folders, the path of one of its `others` or of the project there, or the repository or the
+    /// checkout of one. It says nothing of `was`, nor does a
     /// [`GoneProject`] of its own, so a client looks through those texts itself.
     pub hidden_signs: bool,
 }
@@ -894,10 +936,10 @@ mod tests {
     const EVENT: &str = "019af463-8f9b-7007-8203-040506070809";
 
     /// The golden example of the canonical form of the standing rules, one of each form.
-    const SPELLED: &str = r#"{"form":"hive.standing_rules","version":1,"projects":[{"project":"019af463-8f9b-7003-8203-040506070809","path":"clients","parent":null,"folders":[]},{"project":"019af463-8f9b-7001-8203-040506070809","path":"clients/acme","parent":"019af463-8f9b-7003-8203-040506070809","folders":[{"node":null,"folder":"/srv/work/acme","stands":true,"repository":null},{"node":"laptop","folder":"C:\\work\\acme","stands":false,"repository":null}]},{"project":"019af463-8f9b-7002-8203-040506070809","path":"clients/acme/shop","parent":"019af463-8f9b-7001-8203-040506070809","folders":[{"node":null,"folder":"/srv/work/shop","stands":true,"repository":{"common":"/srv/work/shop.git","checkout":"/srv/work/shop"}}]}],"rules":[{"rule":"tests","file":"/srv/hive/inbox.toml","project":null,"names":["clients/acme","clients/new"],"holds_in":{"kind":"projects","projects":["019af463-8f9b-7001-8203-040506070809","019af463-8f9b-7002-8203-040506070809"]},"does":{"kind":"yes","classes":["execute"],"patterns":["cargo test*"],"also":["publishes"]}},{"rule":"after-half-an-hour","file":"/srv/hive/inbox.toml","project":null,"names":[],"holds_in":{"kind":"everywhere"},"does":{"kind":"recommended","kinds":["question","limit"],"after":1800000}},{"rule":"never-quietly","file":"/srv/work/shop/.hive/inbox.toml","project":"019af463-8f9b-7002-8203-040506070809","names":[],"holds_in":{"kind":"projects","projects":["019af463-8f9b-7002-8203-040506070809"]},"does":{"kind":"ask","classes":["connector:tracker"],"patterns":["*--force*"],"consequences":["merges","deletes"]}}]}"#;
+    const SPELLED: &str = r#"{"form":"hive.standing_rules","version":2,"projects":[{"project":"019af463-8f9b-7003-8203-040506070809","path":"clients","parent":null,"folders":[],"others":[]},{"project":"019af463-8f9b-7001-8203-040506070809","path":"clients/acme","parent":"019af463-8f9b-7003-8203-040506070809","folders":[{"node":null,"folder":"/srv/work/acme","stands":true,"repository":null},{"node":"laptop","folder":"C:\\work\\acme","stands":false,"repository":null}],"others":[]},{"project":"019af463-8f9b-7002-8203-040506070809","path":"clients/acme/shop","parent":"019af463-8f9b-7001-8203-040506070809","folders":[{"node":null,"folder":"/srv/work/shop","stands":true,"repository":{"common":"/srv/work/shop.git","checkout":"/srv/work/shop"}}],"others":[{"folder":"/srv/work/till","repository":{"common":"/srv/work/shop.git","checkout":"/srv/work/till"},"project":"019af463-8f9b-7004-8203-040506070809","path":"clients/acme/till"}]}],"rules":[{"rule":"tests","file":"/srv/hive/inbox.toml","project":null,"names":["clients/acme","clients/new"],"holds_in":{"kind":"projects","projects":["019af463-8f9b-7001-8203-040506070809","019af463-8f9b-7002-8203-040506070809"]},"does":{"kind":"yes","classes":["execute"],"patterns":["cargo test*"],"also":["publishes"]}},{"rule":"after-half-an-hour","file":"/srv/hive/inbox.toml","project":null,"names":[],"holds_in":{"kind":"everywhere"},"does":{"kind":"recommended","kinds":["question","limit"],"after":1800000}},{"rule":"never-quietly","file":"/srv/work/shop/.hive/inbox.toml","project":"019af463-8f9b-7002-8203-040506070809","names":[],"holds_in":{"kind":"projects","projects":["019af463-8f9b-7002-8203-040506070809"]},"does":{"kind":"ask","classes":["connector:tracker"],"patterns":["*--force*"],"consequences":["merges","deletes"]}}]}"#;
     /// Its hash, computed apart from this crate.
     const SPELLED_HASH: &str =
-        "sha256:dcb0690a13d4cf22788753b0bcea6030874eef491626f5b62f6c4f3eaf65708d";
+        "sha256:d3160fc952a30f9639dc0fc3cb2f2bd8b0b4f1da40a8026922399ed71c870bbc";
 
     #[test]
     fn the_canonical_form_of_the_rules_and_its_hash_are_those_of_the_golden_example() {
@@ -908,7 +950,7 @@ mod tests {
             SpelledRules::new(Vec::new(), Vec::new())
                 .reference()
                 .as_str(),
-            "sha256:88fd59d91dfc7f2b1e3f9af61b24844283708c9a623137878a37feb7bebc19fb",
+            "sha256:bd76b4d5baea711dfe8d4aed36bf6ff9c0acd7496927d8c9ffe089bdda1c86f9",
             "no rule at all has a canonical form as well"
         );
         let answers: Vec<bool> = read.rules.iter().map(|rule| rule.does.answers()).collect();
@@ -954,6 +996,7 @@ mod tests {
                         repository: None,
                     })
                     .to_vec(),
+                others: Vec::new(),
             })
             .collect();
         let rules = (0..12).map(|n| SpelledRule {
@@ -978,7 +1021,7 @@ mod tests {
     fn what_changes_an_answer_changes_the_hash() {
         let whole = SpelledRules::read(SPELLED).expect("the golden example");
         let mut others = vec![whole.reference()];
-        let changed: [fn(&mut SpelledRules); 19] = [
+        let changed: [fn(&mut SpelledRules); 24] = [
             |rules| rules.rules.swap(0, 1),
             |rules| {
                 rules.rules.pop();
@@ -1013,6 +1056,12 @@ mod tests {
                 let of = rules.projects[2].folders[0].repository.as_mut();
                 of.expect("a repository").checkout.push('s');
             },
+            // And which folder at its place says another one.
+            |rules| rules.projects[2].others.clear(),
+            |rules| rules.projects[2].others[0].folder.push('s'),
+            |rules| rules.projects[2].others[0].repository = None,
+            |rules| rules.projects[2].others[0].project = unknown_project(),
+            |rules| rules.projects[2].others[0].path.push('s'),
             |rules| rules.rules[2].project = None,
             |rules| {
                 rules.rules[1].does = RuleDoes::Recommended {
@@ -1037,6 +1086,21 @@ mod tests {
         }
     }
 
+    /// The one is the checkout that holds the repository, and the other a worktree that its repository
+    /// does not name back. The person is shown each of them.
+    #[test]
+    fn a_folder_beside_a_project_stands_in_the_form_without_a_repository() {
+        let mut rules = SpelledRules::read(SPELLED).expect("the golden example");
+        rules.projects[2].others[0].repository = None;
+        let text = rules.text();
+        let beside = r#"{"folder":"/srv/work/till","repository":null,"#;
+        assert!(
+            text.contains(beside),
+            "the form says that no repository names the folder: {text}"
+        );
+        assert_eq!(SpelledRules::read(&text), Some(rules));
+    }
+
     #[test]
     fn a_text_that_is_not_known_whole_spells_no_rules() {
         for (why, text) in [
@@ -1046,9 +1110,17 @@ mod tests {
             ),
             (
                 "a later version",
-                SPELLED.replace(r#""version":1"#, r#""version":2"#),
+                SPELLED.replace(r#""version":2"#, r#""version":3"#),
             ),
-            ("no version", SPELLED.replace(r#""version":1,"#, "")),
+            (
+                "the first version, which no server gave a person",
+                SPELLED.replace(r#""version":2"#, r#""version":1"#),
+            ),
+            ("no version", SPELLED.replace(r#""version":2,"#, "")),
+            (
+                "a project that does not say what stands beside it",
+                SPELLED.replacen(r#","others":[]"#, "", 1),
+            ),
             (
                 "a form of a later revision",
                 SPELLED.replace(r#""kind":"ask""#, r#""kind":"tell""#),
@@ -1125,8 +1197,16 @@ mod tests {
         let folder = whole.projects[1].folders[0].clone();
         let mut doubled = whole.clone();
         doubled.projects[1].folders.insert(0, folder.clone());
-        let mut shared = whole;
+        let mut shared = whole.clone();
         shared.projects[2].folders.insert(0, folder);
+        let mut beside = whole.clone();
+        let other = beside.projects[2].others[0].clone();
+        beside.projects[2].others.push(other.clone());
+        let mut itself = whole.clone();
+        itself.projects[2].others[0].project = second;
+        itself.projects[2].others[0].path = itself.projects[2].path.clone();
+        let mut own = whole;
+        own.projects[2].others[0].folder = own.projects[2].folders[0].folder.clone();
         for (why, rules) in [
             (
                 "projects in another order than that of their paths",
@@ -1145,6 +1225,9 @@ mod tests {
             ),
             ("a folder of a project twice", doubled),
             ("one folder with two projects", shared),
+            ("a folder beside a project twice", beside),
+            ("a folder beside a project that says the same one", itself),
+            ("a folder of a project that stands beside it too", own),
         ] {
             assert_eq!(SpelledRules::read(&rules.text()), None, "{why}");
         }

@@ -13,7 +13,7 @@
       "cursor": "$cursor:newest",
       "item": {
         "confirmed": null,
-        "declared": "sha256:5a4893e3cd03fd1002f36747bd4578dd19b4057ce1df51d86cc138197dfa663d",
+        "declared": "sha256:9c2e65ef79cb86cb63ec4983cd088a91c6a072d8b5f8ab8b32b3612aa9b20812",
         "gone": [],
         "gone_projects": [],
         "projects": [
@@ -29,6 +29,17 @@
                   "node": null,
                   "repository": null,
                   "stands": true
+                }
+              ],
+              "others": [
+                {
+                  "folder": "/srv/work/books-next",
+                  "path": "books-next",
+                  "project": "019af463-8f9b-7fff-8203-040506070809",
+                  "repository": {
+                    "checkout": "/srv/work/books-next",
+                    "common": "/srv/work/books/.git"
+                  }
                 }
               ],
               "parent": null,
@@ -51,6 +62,7 @@
                   "stands": true
                 }
               ],
+              "others": [],
               "parent": null,
               "path": "media",
               "project": "01a1b016-1680-7003-8001-000000000000"
@@ -71,6 +83,7 @@
                   "stands": true
                 }
               ],
+              "others": [],
               "parent": "01a1b016-1680-7003-8001-000000000000",
               "path": "media/clips",
               "project": "01a1b016-1680-7003-8002-000000000000"
@@ -139,7 +152,7 @@
             "was": null
           }
         ],
-        "version": 1
+        "version": 2
       }
     }
   }
