@@ -2,7 +2,7 @@
 //! the step makes the rows of its groups and lets the groups go, what a step holds the hub for does
 //! not grow with a session, and what comes while a step works changes no answer.
 
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::thread;
 
 use hive_api::contract::door::Token;
@@ -18,12 +18,13 @@ use super::super::super::{Hub, Request, Served, lock, tree_of};
 use super::super::{Place, Stepping, step_apart};
 use super::before::{first_of, of_the_step};
 use super::{
-    Bench, DAY_MS, PORT, Stamp, after, answered, asked, folded, post, same, session_of_the_week,
-    sessions_of, targets, texts, tick,
+    Bench, DAY_MS, PORT, Replays, Stamp, after, answered, asked, folded, post, same,
+    session_of_the_week, sessions_of, starts_of, targets, texts, tick,
 };
 use crate::daemon::bytes::moved_by;
 use crate::daemon::keep::QUEUE_OF_JOBS;
 use crate::daemon::listen::tick_of_the_ends;
+use crate::daemon::served::Writing;
 use crate::daemon::stamp::STAMP;
 
 /// The steps of the week whose one session has a prompt and an end: the cases `prompt`, `logout` and
@@ -351,6 +352,107 @@ fn late(bench: &Bench, hooks: &[(Stamp, String)], n: usize) -> (Stamp, String) {
     let millis = i64::try_from(n).expect("a few hooks");
     let at = after(bench.clock.now(), millis);
     (Stamp { at, seed }, input.clone())
+}
+
+/// Holds the writer of `hub` with a job: the channel that lets it go on, and the one that says that the
+/// jobs before this one ran.
+fn stands(hub: &Mutex<Hub<SqliteStore>>) -> (mpsc::Sender<()>, mpsc::Receiver<()>) {
+    let ((go, goes), (ran, runs)) = (mpsc::channel::<()>(), mpsc::channel());
+    let holds = move |_: &mut dyn Writing| {
+        let _ = ran.send(());
+        let _ = goes.recv();
+        Ok(())
+    };
+    let taken = lock(hub).write(Box::new(holds));
+    assert!(taken.is_ok(), "the writer takes the job that waits");
+    (go, runs)
+}
+
+/// A body of telemetry names two sessions, of which one folded long ago. While it waits for the writer,
+/// a step folds the other as well, so the writer's tree holds that one still, and the projections do
+/// not. The job of the body brings the first back and takes the tree again from the projections. It has
+/// the second brought back with it, and so starts no run a second time.
+#[test]
+fn a_session_that_folds_while_a_body_that_names_it_waits_is_not_started_again() {
+    let (old, new) = (of_the_step(PROMPTED[0]), of_the_step(PROMPTED[1]));
+    let mut bench = Bench::new("fold-behind-the-body", old[0].0.at);
+    let mut hub = bench.hub(true);
+    hub.receiving(Arc::new(Replays));
+    for (stamp, input) in &old {
+        post(&bench, &mut hub, stamp, input);
+    }
+    let first = first_of(&hub, "turn.started");
+    bench.clock.set(after(bench.clock.now(), 2 * DAY_MS));
+    tick(&mut hub);
+    let folds = folded(&hub);
+    assert!(folds > 0, "the first session folded");
+    let running = (hub.hand_over(|store| Log::start(store, QUEUE_OF_JOBS)))
+        .expect("the writer of the store starts");
+    for (stamp, input) in &new {
+        let stamp = Stamp {
+            at: after(stamp.at, 5 * DAY_MS),
+            seed: stamp.seed,
+        };
+        post(&bench, &mut hub, &stamp, input);
+    }
+    let second = (texts(&hub).into_iter().rev())
+        .find(|text| text.contains("\"kind\":\"turn.started\""))
+        .expect("a turn of the second session");
+    assert_ne!(first, second, "the turns are of two sessions");
+    bench.clock.set(after(bench.clock.now(), 2 * DAY_MS));
+    searched(&mut hub);
+    assert_eq!(folded(&hub), folds, "the second session stands");
+    let (runs, starts) = (runs_of(&mut hub), starts_of(&texts(&hub)));
+    let hub = Mutex::new(hub);
+
+    let (go, ran) = stands(&hub);
+    ran.recv().expect("the writer stands");
+    let again: Vec<String> = [first, second]
+        .iter()
+        .enumerate()
+        .map(|(n, text)| {
+            let mut event: Value = serde_json::from_str(text).expect("an event");
+            event["id"] = format!("01b90000-0000-7000-8ffa-{n:012}").into();
+            event.to_string()
+        })
+        .collect();
+    let telemetering = {
+        let served = lock(&hub).telemetry(
+            "POST",
+            "claude-code",
+            "logs",
+            &Request {
+                method: "POST",
+                path: "/telemetry/claude-code/v1/logs",
+                query: "",
+                headers: &[("Content-Type", "application/json")],
+                body: &[],
+            },
+        );
+        let Served::Telemetry(telemetering) = served else {
+            panic!("the hub takes the body");
+        };
+        telemetering
+    };
+    let body = (lock(&hub).telemetry_part(&telemetering, again.join("\n").into_bytes(), true))
+        .expect("the writer takes the body");
+    let rows = step_apart(&hub).expect("the step folds the second session");
+    go.send(()).expect("the writer waits");
+    let kept = body.kept_now();
+    let answer = with_the_turn(&hub, |_| true, |hub| hub.answer_kept(kept));
+    assert_eq!(answer.status, 200, "the body is taken");
+    assert!(rows.kept_now().0.is_ok(), "the job of the rows ends");
+
+    let mut hub = hub.into_inner().unwrap_or_else(PoisonError::into_inner);
+    let log = texts(&hub);
+    for n in 0..again.len() {
+        let id = format!("01b90000-0000-7000-8ffa-{n:012}");
+        assert!(log.iter().any(|text| text.contains(&id)), "the event {n}");
+    }
+    assert_eq!(starts_of(&log), starts, "no run is started again");
+    assert_eq!(runs_of(&mut hub), runs, "the runs stand");
+    drop(hub);
+    bench.store = Some(running.stop().expect("the writer stops"));
 }
 
 /// What a step of the fold is played beside: the hub, its writer until the stop, and the threads that
