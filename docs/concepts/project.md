@@ -78,7 +78,21 @@ A project can be **sealed**. Then content does not cross its edge, in either dir
 - the accounts, landscapes and secret handles it may use are listed in its own file. It inherits none from above;
 - nothing inside is promoted upward without the person.
 
-Totals still add up across a seal. Content does not.
+A list above a seal reaches nothing below it: it grants nothing there, and it tightens nothing. A budget is no such list. It crosses every seal, so a sealed project spends of what the projects above it may spend. A sealed project whose file has no list of accounts, of landscapes or of handles may use none of them, and what lies below it uses what its file lists.
+
+Of a project with several files, one that says `sealed` is enough to seal it. The lists of handles and landscapes above it are left aside only where the file in your home says so. A session that seals the project in the file of its own checkout is therefore given no handle and no landscape more. The lists of accounts above it are left aside where every loaded file of the project seals it, also where only repositories do. Where the files leave open what stands above a project, where the file of one of its checkouts or a kept file above it did not load, or where no file declares it, no handle is given to its work.
+
+An empty list of landscapes or of handles reads as no list. In a project that is not sealed it restricts nothing.
+
+A handle of the [vault](vault.md) has to pass twice: the lists of the project files let it through, and the scope that the person gave the handle names the project or, where a seal stands above it, one between the two. Without a seal, a scope of any project above it or of every project lets it through too.
+
+**A repository claims, and the person accepts.** Whoever writes a repository writes its project file, and can name any project of yours as its parent, or copy the id of one. So for handles, landscapes and content such a file may take away and never add. Until your home keeps a project and every project above it, its work is given none of them, by nobody's word, and no search leaves it or reaches it. The home keeps a project by a file under `~/.hive/projects/` that holds its id and names the folder of each checkout in a `[[workspace]]`. The lists of accounts are the exception: a repository that seals itself still leaves those above it aside.
+
+**The folder says whose the work is.** Of all folders that your home lists, for whatever project, the deepest one at or above the folder in which the work runs decides, and only its project works there. So `/home/you/clients` may be listed for `clients` and `/home/you/clients/acme` within it for the sealed `acme`, and work in the second is never that of `clients`, whatever a project file there says. A project below `clients` that shall work somewhere has that folder listed for itself. Work in a folder that no listing covers, or that two projects list, is given nothing. List a whole path, the one to which its links lead: a listing with `~`, by a relative path, by a link or with a `node` does not count here. A worktree beside its checkout needs a line of its own for now.
+
+While a project file in your home never loaded, the folders in it are not known, and one of them may be the deepest. So the work of every project is given nothing until you mend that file, and the refusal names it. A file that loaded once keeps its last word.
+
+Totals still add up across a seal. Content does not. The reference of a body counts as content, although the log holds it and not the words: it is made from the text alone, so the same text has the same reference in every project. Whoever sees a reference from behind a seal learns that both sides hold the same words, and can guess a short text by trying. So a reference does not leave its seal, in a search, a comparison or an export, and an export that leaves one out says so. The person's own cockpit shows it.
 
 Client work is what this is for. What an agent learned in one client's repository must not surface in another client's session. The person's own instruction file and personal memory still apply inside a seal, which is one more reason to keep project facts out of them.
 
