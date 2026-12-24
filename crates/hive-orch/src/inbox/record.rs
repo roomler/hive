@@ -16,6 +16,15 @@
 //! call never answers it: not the `allow` that an adapter writes for a call that ran without
 //! asking, and not the decision of a call made beside it. A doubt leaves the person asked.
 //!
+//! In a session that Hive launched the harness asks twice for one permission: on the stream of the
+//! session, by the id of the call, and through its hook, which names none and which the adapter may
+//! key by another call of the same tool. The answer goes to the request of the stream alone. So there
+//! only a request of the stream asks for an item, and only what the stream says of it is what it asks:
+//! an item never shows one call and answers another. Where the hook keyed its request by the call that
+//! the stream asks for, the two are one event, and the store holds the stream's. The launch is in the
+//! log before the harness of the session starts, so no request of it is read as one of a session that
+//! the person started.
+//!
 //! The confirmations of the standing rules sit at the installation and in no group, so the fold leaves
 //! them ([`Confirmations`]).
 //!
@@ -75,7 +84,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use hive_core::body::BodyRef;
 use hive_core::event::permission::{PermissionVerdict, ReportOn};
 use hive_core::event::tool::ToolClass;
-use hive_core::event::{Data, Event, EventId, ReadEvent};
+use hive_core::event::{Data, Event, EventId, ReadEvent, Source};
 use hive_core::id::{AgentId, ExternalId, NodeId, RunId, SessionId, TurnId};
 use hive_core::needs::{Answer, NeedsYouId, NeedsYouKind, RaisedItem};
 use hive_core::time::Timestamp;
@@ -135,6 +144,14 @@ pub struct Request {
     pub tool: ExternalId,
     /// Its class, or `None` where the adapter does not know the tool.
     pub class: Option<ToolClass>,
+}
+
+/// What a report says that a request asks.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Report {
+    asked: Option<BodyRef>,
+    /// Whether the stream of the session says it.
+    on_stream: bool,
 }
 
 /// A call of a tool, as the inbox keeps it.
@@ -281,7 +298,9 @@ pub struct Inbox {
     /// The runs of folded groups whose items at no session it keeps apart, for one that waits.
     kept_runs: BTreeSet<RunId>,
     requests: BTreeMap<EventId, Request>,
-    reports: BTreeMap<EventId, BTreeMap<Key, Option<BodyRef>>>,
+    /// The requests that the stream of a session asked.
+    streamed: BTreeSet<EventId>,
+    reports: BTreeMap<EventId, BTreeMap<Key, Report>>,
     calls: BTreeMap<TurnId, BTreeMap<Key, Call>>,
     decisions: BTreeMap<(SessionId, ExternalId), BTreeMap<Key, PermissionVerdict>>,
     asked_by: BTreeMap<EventId, BTreeSet<NeedsYouId>>,
@@ -304,7 +323,7 @@ impl Inbox {
     pub const NAME: &'static str = "inbox";
 
     /// The version of what it computes.
-    pub const VERSION: u32 = 6;
+    pub const VERSION: u32 = 7;
 
     /// An empty inbox.
     pub fn new() -> Self {
@@ -376,9 +395,12 @@ impl Inbox {
     }
 
     /// What a request asks, as the earliest report of it gives it: the command or the path, as a
-    /// body.
+    /// body. In a session that Hive launched only the stream says it, as the module says.
     pub fn asked(&self, request: EventId) -> Option<BodyRef> {
-        self.reports.get(&request)?.values().find_map(Clone::clone)
+        let launched = (self.requests.get(&request)).is_some_and(|of| self.launched(of.session));
+        (self.reports.get(&request)?.values())
+            .filter(|report| report.on_stream || !launched)
+            .find_map(|report| report.asked.clone())
     }
 
     /// The decision of the harness that is paired with a request, as the module says.
@@ -484,13 +506,19 @@ impl Inbox {
 
     /// The requests that no item is about yet, that the harness has not decided and that have not
     /// ended, in the order of time and then of id: what [`super::source::permissions`] raises items
-    /// for.
+    /// for. In a session that Hive launched, those of its stream alone, as the module says.
     pub fn unasked(&self) -> Vec<&Request> {
         self.open
             .iter()
             .filter_map(|(_, request)| self.requests.get(request))
+            .filter(|request| self.on_stream(request.event) || !self.launched(request.session))
             .filter(|request| self.decided(request.event).is_none())
             .collect()
+    }
+
+    /// Whether the stream of its session asked a request, which only a session has that Hive launched.
+    pub(super) fn on_stream(&self, request: EventId) -> bool {
+        self.streamed.contains(&request)
     }
 
     /// Whether Hive launched the session, so that the adapter's steer commands reach it.
@@ -555,6 +583,11 @@ impl Inbox {
                         tool: requested.tool.clone(),
                         class: requested.class.clone(),
                     };
+                    if event.source == Source::LaunchStream {
+                        self.streamed.insert(event.id);
+                    } else {
+                        self.streamed.remove(&event.id);
+                    }
                     let ended = self.ended(&asked).is_some();
                     if let Some(before) = self.requests.insert(event.id, asked) {
                         self.open.remove(&(before.at, before.event));
@@ -573,10 +606,12 @@ impl Inbox {
                             .requests
                             .insert(reported.about);
                     }
-                    self.reports
-                        .entry(reported.about)
-                        .or_default()
-                        .insert(key, asked.clone());
+                    let report = Report {
+                        asked: asked.clone(),
+                        on_stream: event.source == Source::LaunchStream,
+                    };
+                    let reports = self.reports.entry(reported.about).or_default();
+                    reports.insert(key, report);
                 }
             }
             Data::PermissionDecided(decided) => {
@@ -980,6 +1015,7 @@ impl Inbox {
         // what a session leaves of it.
         let Self {
             requests,
+            streamed,
             open,
             reports,
             asked_by,
@@ -1009,6 +1045,7 @@ impl Inbox {
             if let Some(asked) = requests.remove(request) {
                 open.remove(&(asked.at, asked.event));
             }
+            streamed.remove(request);
             reports.remove(request);
             asked_by.remove(request);
         }
@@ -1200,6 +1237,7 @@ impl Parted for Inbox {
             of_session: _,
             kept: _,
             requests: _,
+            streamed: _,
             reports: _,
             calls: _,
             decisions: _,
