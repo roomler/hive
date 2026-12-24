@@ -29,7 +29,7 @@
 //! A span is cut to the minute, so a figure of time changes once a minute at most, and the
 //! cockpit wakes once a minute when nothing else happens ([`crate::cockpit`]).
 
-use hive_api::contract::views::CostSum;
+use hive_api::contract::views::{CostSum, SanitizerState};
 use hive_core::account::{LimitWindow, Share};
 use hive_core::spine::{AgentOutcome, RunOutcome};
 use hive_core::time::{Duration, Timestamp};
@@ -106,6 +106,26 @@ pub fn countdown(now: Timestamp, at: Timestamp) -> Option<String> {
 /// The span from `since` to `now`, or `<1m` where `since` lies after `now`.
 pub fn since(since: Timestamp, now: Timestamp) -> String {
     now.since(since).map_or_else(|| "<1m".to_owned(), span)
+}
+
+/// What the installation says of its sanitizer, at `now`, a text for each thing: that it is closed, for how
+/// long, what that costs and what the person does, before the reason, so that a cut loses the end of the
+/// reason alone, which `hive doctor` says whole. A state that this build does not show is said as one, and
+/// not taken for an open sanitizer: one of a later revision, and the secrets to rotate, which have no words
+/// of their own yet.
+pub fn sanitizer(state: &SanitizerState, now: Timestamp) -> Vec<String> {
+    let said = match &state.closed {
+        Some(closed) => format!(
+            "Sanitizer closed {}, no body stored: make the vault answer (hive doctor). Why: {}",
+            since(closed.since, now),
+            closed.why
+        ),
+        None => {
+            "The daemon says something of the sanitizer that this build does not show: a newer hive shows it."
+                .to_owned()
+        }
+    };
+    vec![said]
 }
 
 /// A window of a limit: `5h`, `wk`, or the name that the harness reported.

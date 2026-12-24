@@ -38,7 +38,8 @@ use ratatui::buffer::CellWidth;
 use ratatui::style::Style;
 use ratatui::text::Span;
 
-/// The most items that the NEEDS YOU panel shows. The inbox shows them all.
+/// The most rows of the NEEDS YOU panel: its items, and above them what is said of the
+/// sanitizer. The inbox shows all items.
 pub const NEEDS_MOST: u16 = 5;
 
 /// The blank columns between two columns of a card.

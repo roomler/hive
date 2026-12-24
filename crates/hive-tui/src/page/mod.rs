@@ -61,6 +61,9 @@ pub struct Page {
     /// Whether the read of the inbox failed, so that an item may need the person that the page
     /// does not show.
     pub inbox_unread: bool,
+    /// What the sanitizer cannot do now ([`words::sanitizer`]), a text for each thing, which stands above
+    /// the items. It is empty while the sanitizer does all that it is for.
+    pub sanitizer: Vec<String>,
     /// The runs: the live ones first, newest first, the quiet ones among them after those that
     /// run, then those that ended today.
     pub runs: Vec<RunBlock>,
@@ -382,6 +385,9 @@ impl Page {
             head: head(loaded, now, zone),
             needs_you,
             inbox_unread: matches!(inbox, Inbox::Unread(_)),
+            sanitizer: (loaded.installation.sanitizer.as_ref())
+                .map(|state| words::sanitizer(state, now))
+                .unwrap_or_default(),
             runs,
             live: u32::try_from(running.len()).unwrap_or(u32::MAX),
             quiet: u32::try_from(quiet_runs.len()).unwrap_or(u32::MAX),
