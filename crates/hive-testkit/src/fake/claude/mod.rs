@@ -344,6 +344,7 @@ impl Dialect for Claude {
                 "--permission-prompt-tool" => &mut started.prompt_tool,
                 "--permission-mode" => &mut started.permission_mode,
                 "--effort" => &mut started.effort,
+                "--max-budget-usd" => &mut started.max_budget,
                 "--agents" => &mut started.agents,
                 "--agent" => &mut started.agent,
                 "--settings" => &mut started.settings,
