@@ -358,7 +358,7 @@ fn add_file(
             return Ok(false);
         }
         if read_start_file(start)? == read {
-            write_start_file(&start.file, &after)?;
+            write_start_file(&start.file, &after).map_err(|error| of_file(&start.file, &error))?;
             return Ok(true);
         }
     }
@@ -381,7 +381,7 @@ enum Read {
 fn read_start_file(start: &StartFile) -> io::Result<Read> {
     match fs::read(&start.file) {
         Ok(text) => Ok(Read::Text(text)),
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(of_file(&start.file, &error)),
         Err(_) if start.make && !is_link(&start.file) => Ok(Read::Missing),
         Err(_) => Ok(Read::Passed),
     }
@@ -418,9 +418,7 @@ pub fn undo_files(folder: &Path, files: &[FileDone], user: &Path) -> io::Result<
 /// [`undo_files`] for one file: whether another line stands between the marks. An error names the
 /// file.
 fn undo_file(folder: &Path, done: &FileDone, user: &Path) -> io::Result<bool> {
-    let named = |error: io::Error| {
-        io::Error::new(error.kind(), format!("{}: {error}", done.file.display()))
-    };
+    let named = |error: io::Error| of_file(&done.file, &error);
     let before = match fs::read(&done.file) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -459,6 +457,12 @@ fn said(file: &Path, why: &block::BlockError, undo: bool) -> io::Error {
         io::ErrorKind::InvalidData,
         format!("{}: {why}. {}", file.display(), why.remedy(undo)),
     )
+}
+
+/// An error of the system on a start file, with the name of the file, so that the person knows which
+/// one to look at.
+fn of_file(file: &Path, error: &io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{}: {error}", file.display()))
 }
 
 /// Whether `file` is a symbolic link, whether or not it leads to a file.
@@ -1211,6 +1215,40 @@ mod tests {
             fs::read_to_string(&file).expect("it reads"),
             format!("{TRIES}\n")
         );
+    }
+
+    #[test]
+    fn a_start_file_that_setup_cannot_read_is_named() {
+        let home = Home::new("setup-path-unread").expect("a folder of the test");
+        let user = home.folder();
+        // A folder in the place of the file, which no system reads as one.
+        fs::create_dir(user.join(".profile")).expect("the folder is made");
+        let error = add_files(
+            Path::new(BIN),
+            &env_of(Vec::new()),
+            user,
+            &mut |_: &PathDone| Ok(()),
+        )
+        .expect_err("setup stops");
+        assert!(error.to_string().contains(".profile"), "{error}");
+    }
+
+    #[test]
+    fn a_start_file_that_setup_cannot_write_is_named() {
+        let home = Home::new("setup-path-unwritten").expect("a folder of the test");
+        let user = home.folder();
+        // A folder in the place of the new file beside it, over which no system writes.
+        fs::create_dir(user.join(".profile.hive-new")).expect("the folder is made");
+        let error = add_files(
+            Path::new(BIN),
+            &env_of(Vec::new()),
+            user,
+            &mut |_: &PathDone| Ok(()),
+        )
+        .expect_err("setup stops");
+        let file = user.join(".profile").display().to_string();
+        assert!(error.to_string().contains(&file), "{error}");
+        assert!(!user.join(".profile").exists(), "nothing is written");
     }
 
     #[test]

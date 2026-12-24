@@ -105,7 +105,8 @@ where
 /// Every command that setup and undo print names the program and the home that it is for: a person
 /// may have a daily Hive beside the one of the test, and a bare `hive setup --undo` would undo that
 /// one. No home of a test is the default one. What a step ran stands in brackets, and is none to type,
-/// and neither is the name with a colon at which `hive daemon start` begins what it says.
+/// and neither is the name with a colon at which `hive daemon start` begins what it says. What that
+/// command says on Windows of a daemon that nothing starts again names `hive` alone, and is block B14's.
 fn every_command_is_whole(output: &Output) {
     const COMMANDS: [&str; 5] = [" setup", " daemon ", " doctor", " import", " selftest"];
     let text = [&output.stdout[..], b"\n", &output.stderr].concat();
@@ -113,6 +114,9 @@ fn every_command_is_whole(output: &Output) {
     // The outcome is JSON, which doubles the one and escapes the other.
     let text = text.replace("\\\\", "\\").replace("\\\"", "\"");
     for line in text.lines() {
+        if line.starts_with("hive daemon: where this daemon fails, nothing starts it again") {
+            continue;
+        }
         let said_by_setup = ["hive setup: ", "hive setup would: "]
             .iter()
             .find_map(|begins| line.strip_prefix(begins))

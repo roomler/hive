@@ -422,7 +422,7 @@ fn a_folder_where_hive_makes_a_file_stays_and_so_does_a_file_where_it_makes_a_fo
 
 /// A link at `link` to the folder `target`: a junction on Windows, which lets no user without a
 /// right of its own make a link, and each user make a junction.
-fn link_to_folder(target: &Path, link: &Path) {
+pub(in crate::setup) fn link_to_folder(target: &Path, link: &Path) {
     #[cfg(unix)]
     std::os::unix::fs::symlink(target, link).expect("the link is made");
     #[cfg(windows)]
@@ -1369,4 +1369,70 @@ fn the_place_of_a_mounted_disk_stays_and_is_no_failure() {
         holds_hive(&home),
         "the next undo finds nothing to lose there"
     );
+}
+
+/// Whoever removes the folder of a home by hand loses nothing but what Hive made only where nothing
+/// else lies in it, no link leads out of it, it is no link itself, and all of it could be read. The
+/// program in it is another step's.
+#[test]
+fn a_home_is_hives_alone_only_where_nothing_else_is_in_it() {
+    let paths = ["hive.db", "ids.json", "logs/daemon.log"];
+    let (test, home) = home_of("setup-made-holds", &paths);
+    let program = home.join("bin").join("hive");
+    fs::create_dir_all(home.join("bin")).expect("a folder");
+    fs::write(&program, "a program").expect("a program");
+    assert_eq!(holds(&home, &program), Holds::Hives);
+    assert_eq!(holds(&home, elsewhere()), Holds::More, "it is nobody's");
+
+    let link = test.folder().join("link");
+    link_to_folder(&home, &link);
+    assert_eq!(holds(&link, &link.join("bin").join("hive")), Holds::More);
+
+    let logs = test.folder().join("another-disk");
+    fs::rename(home.join("logs"), &logs).expect("the folder is moved");
+    link_to_folder(&logs, &home.join("logs"));
+    assert_eq!(holds(&home, &program), Holds::More, "a link in it");
+}
+
+/// A home of which a part does not read is not said to be Hive's alone.
+#[cfg(unix)]
+#[test]
+fn a_home_that_does_not_read_is_not_known_to_be_hives() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_test, home) = home_of("setup-made-holds-unread", &["hive.db", "logs/daemon.log"]);
+    let may = |mode| {
+        fs::set_permissions(home.join("logs"), fs::Permissions::from_mode(mode))
+            .expect("the rights are set");
+    };
+    may(0o000);
+    // The rights hold back no root.
+    let reads = fs::read_dir(home.join("logs")).is_ok();
+    let holds = holds(&home, elsewhere());
+    may(0o755);
+    assert_eq!(holds == Holds::Hives, reads);
+    assert_eq!(holds == Holds::Unread, !reads);
+}
+
+/// Files under names of Hive's in a folder that no database, no ids and no bytes prove to be a home are
+/// not said to be Hive's. In a home that is one they are.
+#[test]
+fn files_under_names_of_hives_are_hives_alone_only_in_a_proven_home() {
+    let (_test, home) = home_of("setup-made-strangers", &[]);
+    let file = home.join("vault").join("files").join("bank.age");
+    fs::create_dir_all(file.parent().expect("a folder")).expect("a folder");
+    fs::write(file, "mine").expect("a file of the person");
+    assert_eq!(holds(&home, elsewhere()), Holds::More);
+    assert!(!shows_hive(&home));
+    ids::write_ids(&home, &the_ids()).expect("the ids");
+    assert_eq!(holds(&home, elsewhere()), Holds::Hives);
+    assert!(shows_hive(&home));
+}
+
+/// An empty folder shows nothing of Hive, and a home that a daemon began does.
+#[test]
+fn an_empty_folder_shows_no_hive() {
+    let (_test, home) = home_of("setup-made-shows", &[]);
+    assert!(!shows_hive(&home));
+    fill(&home, &["setup/install.json"]);
+    assert!(shows_hive(&home), "by the bytes of the record");
 }

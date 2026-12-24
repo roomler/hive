@@ -554,14 +554,29 @@ fn harness(name: &str) -> bool {
 /// undo may still take what is there: where each file under a name of the list is Hive's by what it
 /// holds ([`told`]), and where the folder holds nothing at all, or what is nothing to lose.
 pub fn holds_hive(home: &Path) -> bool {
+    shown_to_be_hives(home, Path::new(""), false)
+}
+
+/// Whether undo would still take from `home` ([`holds_hive`]) once it took the installed program
+/// `program` and all that setup keeps in the home, its record among it.
+pub fn holds_hive_without_setup(home: &Path, program: &Path) -> bool {
+    shown_to_be_hives(home, program, true)
+}
+
+/// [`holds_hive`], of what is left once undo took what setup keeps, where it is `after` that.
+fn shown_to_be_hives(home: &Path, program: &Path, after: bool) -> bool {
     if is_home(home) {
         return true;
     }
-    let walk = Walk::of(home, Path::new(""), None);
+    let walk = Walk::of(home, program, None);
     let read = home.is_dir() && walk.failed.is_empty();
     let alone = walk.taken.stays.is_empty();
     let found = walk.unproven();
-    read && found.strangers.is_empty() && (alone || !found.left.is_empty())
+    let record = record::file(home);
+    let mut strangers = found.strangers.iter();
+    let stranger = strangers.any(|at| !(after && home.join(at) == record));
+    let left = (found.left.iter()).any(|at| !(after && at.starts_with("setup")));
+    read && !stranger && (alone || left)
 }
 
 /// Whether `home` is a home of Hive by what lies in it: its database is one of Hive, or its ids read.
@@ -686,6 +701,64 @@ fn listed<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> String {
 /// the installed program.
 pub fn look(home: &Path, program: &Path) -> Taken {
     Walk::of(home, program, None).taken()
+}
+
+/// What the folder of a home holds, for whoever would remove it by hand.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Holds {
+    /// What Hive made, and no more. A disk that is mounted at the folder is not seen on Linux and
+    /// macOS, and what lies on it is judged as any other.
+    Hives,
+    /// Something else too, or what nothing proves to be Hive's though it has one of its names, or it
+    /// leads elsewhere: a link in it, or itself one, as the place of a mounted disk is on Windows.
+    More,
+    /// Not known: a part of it did not read.
+    Unread,
+}
+
+/// What `home` holds beside the installed program `program`, whose removal is another step's, as it
+/// will be judged once undo took the record of setup away.
+pub fn holds(home: &Path, program: &Path) -> Holds {
+    let shown = holds_hive_without_setup(home, program);
+    let walk = Walk::of(home, program, None);
+    let unread = !walk.failed.is_empty();
+    let looked = Taken {
+        program: false,
+        ..walk.taken()
+    };
+    if unread {
+        Holds::Unread
+    } else if looked == Taken::default() && shown {
+        Holds::Hives
+    } else {
+        Holds::More
+    }
+}
+
+/// Whether something in `home` shows that Hive made it: its database, its ids, the record of setup, or a
+/// file that is Hive's by what it holds. An empty folder shows nothing.
+pub fn shows_hive(home: &Path) -> bool {
+    is_home(home)
+        || matches!(record::read(home), Ok(Some(_)))
+        || !Walk::of(home, Path::new(""), None)
+            .unproven()
+            .left
+            .is_empty()
+}
+
+/// What a person would lose with `home`, each by the word for it: only what is there.
+pub fn worth(home: &Path) -> Vec<&'static str> {
+    let vault = Folder::at(vault::folder(home));
+    let secrets =
+        vault.book().exists() || names(&vault.files()).is_ok_and(|names| !names.is_empty());
+    [
+        (home.join(sqlite::FILE).exists(), "database"),
+        (home.join(logs::LOGS).is_dir(), "logs"),
+        (secrets, "vault of secrets"),
+    ]
+    .into_iter()
+    .filter_map(|(there, word)| there.then_some(word))
+    .collect()
 }
 
 /// Removes what Hive made in `home`, and then the folder where it is empty (the module doc). A
@@ -1123,4 +1196,4 @@ fn remove_link(path: &Path, kind: fs::FileType) -> io::Result<()> {
 mod told;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
