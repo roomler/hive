@@ -560,6 +560,31 @@ impl Known for Held {
     }
 }
 
+/// Hive launched no session, and holds an end of the session of the tests at this time, and its start
+/// where `started` says so.
+struct Over {
+    at: Option<Timestamp>,
+    started: bool,
+}
+
+impl Known for Over {
+    fn session(&self, _: &ExternalId) -> Option<Tree> {
+        None
+    }
+
+    fn ended(&self, _: SessionId) -> Option<EndCause> {
+        None
+    }
+
+    fn started(&self, session: SessionId) -> bool {
+        self.started && session == by_hand().session
+    }
+
+    fn ended_at(&self, session: SessionId) -> Option<Timestamp> {
+        self.at.filter(|_| session == by_hand().session)
+    }
+}
+
 /// Hive launched every session, in this tree, and ended it where `ended` says so.
 struct Launched {
     tree: Tree,
@@ -1191,6 +1216,104 @@ fn a_resume_is_resumed_and_starts_nothing() {
         kinds(&observed(&session_resume(), &Nothing)),
         ["session.started", "session.reported", "session.resumed"]
     );
+}
+
+/// A start of a session that ended is its resume, whatever its source, where it comes at the time of the
+/// end or after it. One from before the end, as the spool brings it late, gives nothing, nor does one of a
+/// session that has not ended: a resume alone is written always.
+#[test]
+fn a_start_of_a_session_that_ended_is_its_resume() {
+    let sources = [
+        json!("startup"),
+        json!("clear"),
+        json!("fork"),
+        json!("compact"),
+        json!("teleport"),
+        Value::Null,
+        json!(7),
+        json!("resume"),
+    ];
+    let at = |ms: i64| Timestamp::from_unix_millis(START_MS + ms).unwrap();
+    for source in sources {
+        let input = with(session_start(), &[("source", source.clone())]);
+        for (ended, resumes) in [
+            (Some(at(-1)), true),
+            (Some(at(0)), true),
+            (Some(at(1)), false),
+            (None, false),
+        ] {
+            let resumes = resumes || source == json!("resume");
+            let known = Over {
+                at: ended,
+                started: true,
+            };
+            let observed = observed(&input, &known);
+            assert!(observed.skipped.is_empty(), "{:?}", observed.skipped);
+            let case = format!("{source}, ended at {ended:?}");
+            if !resumes {
+                assert!(observed.events.is_empty(), "{case}: {:?}", observed.events);
+                continue;
+            }
+            let event = one(&observed);
+            assert!(
+                matches!(
+                    &event.data,
+                    Data::SessionResumed(session::Resumed {
+                        rotation: None,
+                        placement: None,
+                    })
+                ),
+                "{case}: {event:?}"
+            );
+            assert_eq!((event.at, event.session), (at(0), Some(by_hand().session)));
+        }
+    }
+    let another = with(
+        session_start(),
+        &[("session_id", json!("9d3e5f71-0a2b-4c6d-8e1f-2a3b4c5d6e7f"))],
+    );
+    let known = |started| Over {
+        at: Some(at(-1)),
+        started,
+    };
+    assert_eq!(
+        kinds(&observed(&another, &known(true))),
+        ["session.started", "session.reported"],
+        "a session that did not end"
+    );
+    assert_eq!(
+        kinds(&observed(&session_start(), &known(false))),
+        ["session.started", "session.reported", "session.resumed"],
+        "an end whose start Hive does not hold"
+    );
+}
+
+/// A session that ends and starts anew under its id goes on once: the start that comes again with its
+/// stamp writes nothing new, and so do the first start and a compaction of before the end that the spool
+/// brings after it.
+#[test]
+fn a_session_that_starts_anew_goes_on_once() {
+    let unprompted = bytes(&without(session_end(), &["prompt_id"]));
+    let compacted = bytes(&with(session_start(), &[("source", json!("compact"))]));
+    let begins = bytes(&session_start());
+    let at = |ms: i64| Timestamp::from_unix_millis(START_MS + ms).unwrap();
+    let taken = Taken::default();
+    for (input, ms, seed, gives) in [
+        (&begins, 0, 1, &["session.started", "session.reported"][..]),
+        (&unprompted, 4_000, 2, &["session.ended"]),
+        (&begins, 0, 1, &[]),
+        (&compacted, 2_000, 3, &[]),
+        (&begins, 60_000, 4, &["session.resumed"]),
+        (&begins, 60_000, 4, &[]),
+        (&unprompted, 64_000, 5, &["session.ended"]),
+        (&begins, 60_000, 4, &[]),
+        (&begins, 70_000, 6, &["session.resumed"]),
+    ] {
+        let observed = observed_at(input, &taken, at(ms), &SeededEntropy::new(seed));
+        assert!(observed.skipped.is_empty(), "{:?}", observed.skipped);
+        assert_eq!(kinds(&observed), gives, "at {ms} ms, seed {seed}");
+        taken.take(&observed.events);
+    }
 }
 
 /// A resume of a session whose start Hive did not hold writes the start, its report and the
@@ -2941,7 +3064,8 @@ fn unknown_keys() -> BoxedStrategy<Vec<(String, Value)>> {
 
 /// What Hive holds of a session as it takes the events of its inputs, one after the other: the
 /// starts that it took, the calls and the requests that stand open, in the order in which it took
-/// them, and the ends of each turn, in the order of their times. Hive launched none of these
+/// them, the ends of each turn, in the order of their times, and the end of each session, until a
+/// resume at its time or later takes it back. Hive launched none of these
 /// sessions, so it ended none either: an end that the harness reported is no end that Hive made,
 /// as the daemon has it.
 #[derive(Default)]
@@ -2949,6 +3073,7 @@ struct Taken {
     started: Mutex<BTreeSet<SessionId>>,
     open: Mutex<BTreeMap<SessionId, Standing>>,
     ends: Mutex<BTreeMap<(SessionId, TurnId), Vec<EndedTurn>>>,
+    over: Mutex<BTreeMap<SessionId, Timestamp>>,
 }
 
 impl Taken {
@@ -2959,6 +3084,15 @@ impl Taken {
             };
             if let Data::SessionStarted(_) = &event.data {
                 self.started.lock().unwrap().insert(session);
+            }
+            let mut over = self.over.lock().unwrap();
+            match &event.data {
+                Data::SessionEnded(_) => {
+                    let end = over.entry(session).or_insert(event.at);
+                    *end = event.at.max(*end);
+                }
+                Data::SessionResumed(_) => over.retain(|of, end| *of != session || *end > event.at),
+                _ => {}
             }
             if let (Data::TurnEnded(ended), Some(agent), Some(turn)) =
                 (&event.data, event.agent, event.turn)
@@ -3004,6 +3138,10 @@ impl Known for Taken {
 
     fn started(&self, session: SessionId) -> bool {
         self.started.lock().unwrap().contains(&session)
+    }
+
+    fn ended_at(&self, session: SessionId) -> Option<Timestamp> {
+        self.over.lock().unwrap().get(&session).copied()
     }
 
     fn standing(&self, session: SessionId) -> Standing {
