@@ -28,8 +28,8 @@
 //! The command then waits for `api.json` of the home and for an answer with the proof of its nonce
 //! to `GET /v1/installation`, for as long as the daemon says that it starts (`starting.rs`), and at
 //! most [`super::command::WAIT_MOST`] where it says nothing. A child that ends first ends the wait
-//! with its code and the last lines of the log of the home, and so does the end of a daemon that the
-//! entry of the home started.
+//! with its code and the last lines of the log of the home, and so does the end of a daemon of the
+//! entry of the home that said that it starts.
 
 use std::io;
 use std::path::{Path, PathBuf};
