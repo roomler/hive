@@ -170,6 +170,7 @@ fn lies(root: &Root, before: &Snapshot, files: &dyn Files, every: bool) -> Optio
 /// The files of a root that no snapshot holds yet, listed and read, and what is said of the rest:
 /// what a checkout that is added brings (the module doc of `crate::registry`, A checkout added in
 /// two phases).
+#[derive(Debug)]
 pub(super) struct Alone {
     lies: Option<(Root, Lies)>,
     files: Vec<Arc<FileState>>,
@@ -183,18 +184,24 @@ pub(super) fn alone(kinds: &Kinds, root: &Root, files: &dyn Files) -> Alone {
     Alone { lies, files, said }
 }
 
-/// The snapshot `before` with the root `root` and its files: the roots, the files and what was
+/// The snapshot `before` with the roots `new` and their files: the roots, the files and what was
 /// said of the others taken over from `before` as they are, and the checks across files run again
 /// over all of them. Nothing here works on the file system.
-pub(super) fn with_root(kinds: &Kinds, before: &Snapshot, root: Root, alone: Alone) -> Snapshot {
+pub(super) fn with_roots(
+    kinds: &Kinds,
+    before: &Snapshot,
+    new: impl Iterator<Item = (Root, Alone)>,
+) -> Snapshot {
     let mut roots: BTreeSet<Root> = before.roots.iter().cloned().collect();
-    roots.insert(root);
     let mut checkouts = before.checkouts.clone();
-    checkouts.extend(alone.lies);
     let mut read_files = before.files.clone();
-    read_files.extend(alone.files);
     let mut said = before.said.clone();
-    said.extend(alone.said);
+    for (root, alone) in new {
+        roots.insert(root);
+        checkouts.extend(alone.lies);
+        read_files.extend(alone.files);
+        said.extend(alone.said);
+    }
     load::assemble(kinds, load::in_order(roots), checkouts, read_files, said)
 }
 
