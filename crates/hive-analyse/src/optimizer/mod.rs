@@ -2,10 +2,23 @@
 //! (`docs/concepts/optimizer.md`).
 //!
 //! The opening block of a session holds layers of text that a person keeps: instruction files and
-//! memory. [`find()`] looks for faults that need no model, each kind in a module of its own, and
-//! gives each [`Fault`] with the evidence it rests on. It reads no file, no clock and no
-//! environment: the layers come as values ([`Layer::read`]) and the projects as the core holds
-//! them. So the same input gives the same faults in the same order.
+//! memory. [`find()`] looks for the five kinds of fault that need no model, each in a module of its
+//! own, and gives each [`Fault`] with the evidence it rests on. It reads no file, no clock and no
+//! environment: the layers come as values ([`Layer::read`]), the projects as the core holds them,
+//! and what a repository holds through a seam ([`stale::Repository`]). So the same input gives the
+//! same faults in the same order.
+//!
+//! # What it says nothing about
+//!
+//! A fault is told to a person who then changes a file on its word, so a finder that cannot show a
+//! thing is silent. A path that the repository never held may be an example, or lie elsewhere: only
+//! one that it held and holds no more is stale.
+//!
+//! # It tells much and proposes little
+//!
+//! A fault is told, whatever its kind: with its lines, what shows it and what to look at. It proposes
+//! nothing by itself. Code proposes a change in two cases alone, and a person decides
+//! (`docs/concepts/optimizer.md`).
 //!
 //! # Whose text it is
 //!
@@ -18,15 +31,18 @@ pub mod breaker;
 pub mod owner;
 pub mod pins;
 pub mod repeat;
+pub mod stale;
 pub mod text;
 pub mod unused;
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use hive_core::id::{NodeId, ProjectId};
 use hive_core::spine::Project;
 use hive_store::contract::{NotPassed, Passed, Sanitizer};
 
+use stale::Repository;
 use text::Text;
 use unused::Carried;
 
@@ -220,6 +236,9 @@ impl Place {
 pub enum Evidence {
     /// The line holds a value that may change by itself.
     /// The same rule stands in another place, which each session that reads this one reads as well.
+    /// The thing named is gone.
+    Gone(stale::Gone),
+    /// The same rule stands in another place, which keeps it.
     Same {
         /// That place.
         other: Place,
@@ -267,6 +286,8 @@ pub struct Opening<'a> {
     pub projects: &'a [Project],
     /// The names of the nodes that Hive knows.
     pub nodes: &'a [(NodeId, String)],
+    /// The repository of each project that has one.
+    pub repositories: BTreeMap<ProjectId, &'a dyn Repository>,
     /// What the sessions of each project were given and used.
     pub carried: &'a [Carried],
 }
@@ -303,7 +324,8 @@ impl Opening<'_> {
 
 /// Every fault that code finds, in the order of their kinds and then of their places, each once.
 pub fn find(opening: &Opening<'_>) -> Vec<Fault> {
-    let mut faults = repeat::find(opening);
+    let mut faults = stale::find(opening);
+    faults.extend(repeat::find(opening));
     faults.extend(breaker::find(opening));
     faults.extend(unused::find(opening));
     faults.extend(owner::find(opening));
