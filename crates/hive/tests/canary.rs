@@ -208,7 +208,12 @@ const UNSERVED: &[(&str, &str)] = &[
         "project-moves.list",
         "the daemon of this build keeps no place of a project",
     ),
+    ("proposals.list", NO_PROPOSAL),
+    ("proposals.get", NO_PROPOSAL),
 ];
+
+/// Why no proposal is searched.
+const NO_PROPOSAL: &str = "the daemon of this build makes no proposal";
 
 /// Why no item of the inbox is searched. Once the daemon raises one for the call of [`ASKS`], it is
 /// asked for by the routes and by `hive answer`.
