@@ -98,8 +98,9 @@
 //! server names and holds the routes of `secrets` to `501 not_built` on it. The same holds for
 //! `transcripts` and `budgets`, unless the mock was started with them (`Options::transcripts`,
 //! `Options::budgets`): the seed log holds no conversation, and a command that sets a budget would
-//! write, so the check asks their door, their paths and their refusals on a server that names them,
-//! and the tests of each server hold their answers.
+//! write. The mock leaves `project-moves` out as well: its log holds no project that moved. So the
+//! check asks their door, their paths and their refusals on a server that names them, and the tests
+//! of each server hold their answers.
 //!
 //! A server built further than the mock names a resource of a later phase that the mock leaves
 //! out, as `secrets` once the daemon serves the vault, and `budgets` once it sets one. The example
@@ -187,7 +188,7 @@
 //! the conversations.
 //!
 //! Each bound stands a route above the count of a server that names the conversations. The first,
-//! 11,208, stands 126 above 11,082: a list that pages and narrows asks about as many as the route
+//! 11,356, stands 126 above 11,230: a list that pages and narrows asks about as many as the route
 //! of the router, which asks 126 by a count of the requests of a run on its path and on the paths
 //! near it, 21 of them pages of the walks of its narrowed lists. The second, 2,283, stands the same
 //! 126 above 2,157: a route opens at most one connection for each request that it asks, where each
@@ -204,7 +205,8 @@
 //! the mock without them, it asks 150. The decision of a launch at the level advise, with the budget
 //! and the lists that held it, raised the two counts by 123 and 40. The command that sets a budget,
 //! of which the mock serves nothing, raised the first by 75. The route of the titles raised the two
-//! bounds by 81 and 1, to a route above what a run then asked and opened.
+//! bounds by 81 and 1, to a route above what a run then asked and opened. The two routes of the
+//! projects that moved, of which the mock serves nothing, raised the first by 148.
 //!
 //! # The place of an ended stream
 //!
@@ -271,6 +273,7 @@ use hive_api::contract::live::{
     self as live, CONTENT_TYPE, CaughtUp, EventItem, EventPage, Frame, LAST_EVENT_ID, Reset,
     ResetReason, STREAMS_MOST,
 };
+use hive_api::contract::project_moves::{MoveAccepted, MovePage};
 use hive_api::contract::proof::{NONCE, Nonce, PROOF, ProofKey};
 use hive_api::contract::resource::Resource;
 use hive_api::contract::router::{RouterSessionPage, RouterSessionView};
@@ -299,7 +302,7 @@ const UNKNOWN_CURSOR: &str = "check-unknown.0";
 /// connections of a run"): one for each request and stream, which a server that keeps no
 /// connection takes. It stands a route above what a run asks of the mock, and each route that the
 /// check gains raises it by what that route asks.
-pub const RUN_CONNECTIONS_MOST: u64 = 11_208;
+pub const RUN_CONNECTIONS_MOST: u64 = 11_356;
 
 /// The most connections that one run of the check opens against a server of the seed log that
 /// keeps the contract and keeps a connection wherever a request lets it, as the mock does,
@@ -2950,6 +2953,8 @@ pub fn held_to_route(example: &Example) -> Result<(), String> {
         "inbox.rules.declared" => through::<One<DeclaredRules>>(&body),
         "transcripts.get" => through::<TranscriptPage>(&body),
         "titles.list" => through::<TitlePage>(&body),
+        "project-moves.list" => through::<MovePage>(&body),
+        "project-moves.confirm" => through::<MoveAccepted>(&body),
         "transcripts.live" => {
             let frames = body
                 .as_array()
@@ -3306,6 +3311,19 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
                     "place": { "kind": "run", "run": run("ep-7") },
                     "cap": 250_000_000,
                     "unit": "money",
+                })),
+            ),
+        ),
+        // The projects that moved, which the mock does not serve: its log holds none.
+        ("project-moves.list", get("/v1/project-moves".to_owned())),
+        (
+            "project-moves.confirm",
+            post(
+                "/v1/project-moves",
+                Some(serde_json::json!({
+                    "project": run("ep-7"),
+                    "shown": format!("sha256:{}", "0".repeat(64)),
+                    "said": "moved",
                 })),
             ),
         ),
@@ -3679,7 +3697,14 @@ mod tests {
         );
         assert_eq!(
             asked.unserved,
-            BTreeSet::from(["router", "secrets", "transcripts", "budgets", "titles"]),
+            BTreeSet::from([
+                "router",
+                "secrets",
+                "transcripts",
+                "budgets",
+                "titles",
+                "project-moves"
+            ]),
             "the check says which resources it left out, by their names, so that the test of a server holds them to those that it is not built for yet (Asked::unserved)"
         );
     }
@@ -3697,7 +3722,10 @@ mod tests {
             "the check fails the mock that serves the conversations:\n{}",
             listed(&failures)
         );
-        assert_eq!(asked.unserved, BTreeSet::from(["secrets", "budgets"]));
+        assert_eq!(
+            asked.unserved,
+            BTreeSet::from(["secrets", "budgets", "project-moves"])
+        );
         for (route, param) in [
             ("transcripts.get", "agent"),
             ("transcripts.get", "before"),
@@ -3735,7 +3763,7 @@ mod tests {
             "the check fails the mock that sets budgets:\n{}",
             listed(&failures)
         );
-        assert_eq!(asked.unserved, BTreeSet::from(["secrets"]));
+        assert_eq!(asked.unserved, BTreeSet::from(["project-moves", "secrets"]));
         let opened = api.accepted();
         assert!(
             asked.sent <= RUN_CONNECTIONS_MOST + asked.again
@@ -4162,13 +4190,14 @@ mod tests {
                         | Resource::Transcripts
                         | Resource::Budgets
                         | Resource::Titles
+                        | Resource::ProjectMoves
                 )
             })
             .map(|route| route.id)
             .collect();
         assert_eq!(
             left, left_out,
-            "the examples that the mock answers 501 not_built are those of secrets, transcripts, budgets and titles, which it leaves out"
+            "the examples that the mock answers 501 not_built are those of secrets, transcripts, budgets, titles and project-moves, which it leaves out"
         );
     }
 
