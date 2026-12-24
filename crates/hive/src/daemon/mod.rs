@@ -44,6 +44,8 @@
 //! - [`live`]: the live stream on a connection.
 //! - [`router`]: the list of the router, made from the ledger of shadow mode and the projection of
 //!   cost.
+//! - [`placing`]: what the daemon knows for the router's enforcement: the budgets set and reached, what
+//!   each place has spent and holds, and the definition files of a piece of work.
 //! - [`findings`]: the list of the findings, made from the findings that the analyser recorded,
 //!   the tree and the ratings of the home.
 //! - [`ui`]: the web UI from inside the binary, and the dev server in the mode of development.
@@ -111,6 +113,7 @@ pub mod open;
 pub mod opened;
 pub mod parts;
 pub mod paths;
+pub mod placing;
 pub mod quiet;
 pub mod readings;
 pub mod router;

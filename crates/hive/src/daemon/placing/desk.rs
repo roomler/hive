@@ -1,0 +1,1044 @@
+//! The desk that the rule of the router asks what becomes of a spawn ([`Desk`],
+//! `crate::enforce::Spawns`), and that keeps what is decided and held for each worker until it is known.
+//!
+//! The jobs of the writer run one at a time, and so do the asks of the rules. The job of a hook that
+//! may spawn a worker takes these steps, each within that one job:
+//!
+//! 1. It lays the facts of the spawn on the desk ([`Desk::open`]), with its call. The holds whose workers
+//!    are counted or ended are let go first, by the same projections that the spend of the facts was
+//!    read from.
+//! 2. The list asks the rule, on a thread of its own, and the rule asks the desk. The desk answers for
+//!    the session and the time of the facts alone, so an answer that comes late, after the next ask,
+//!    reads no facts of another ask.
+//! 3. It closes the ask ([`Desk::close`]) with what became of the call. A spawn that a rule refused
+//!    holds nothing. One that goes on as the router answered holds the price of its tier. One that goes
+//!    on as it was asked for, since no answer came in time or the router was not asked, starts a worker
+//!    as well: it holds the price of the model that the worker starts on, and of the dearest one where
+//!    nobody knows that. The router decided nothing of it.
+//!
+//! The rule that says what nobody could hold the worker to asks right after it, in the same ask
+//! ([`Spawns::unasked`]), and the desk answers from what it gave the first one.
+//!
+//! What is held is taken before the next job asks, so of two workers that are spawned at once at the
+//! last of a budget the second reads what is held for the first.
+//!
+//! **An ask that comes again** for a call that waits gets the answer that the call has, since the second
+//! of two hooks of one firing, or one whose answer was lost, is no second worker: it would find a budget
+//! taken by its own hold. Where a rule refuses it now, the call starts no worker, and what is held for it
+//! is given back.
+//!
+//! **The worker of a call** is known by the result of that call, which names the call, the worker and the
+//! model that ran ([`Desk::ran`]). The start of a worker names its session and its type alone, and a
+//! worker that a message woke or that a skill started names those as well, so no start is taken for the
+//! one of a call. A worker that its caller waits for has its result at its end: its decision is written
+//! then, at the time of the call. A call that the harness does not name holds as another does. No result
+//! names it, so its hold ends with the agent that called it or by its time.
+//!
+//! **An end** of an agent, or of a turn of it, ends what its own calls left, and no more ([`Ends`]): a
+//! worker that goes on while the agent that hosts it is done still waits for the results of its calls,
+//! and a call of an agent that nobody knows ends with no other one. Every call of a session ends with
+//! that session, as well where the daemon gives it as lost, and so does what is held for a worker of it that
+//! is known. A call waits for a day at the most, and where [`MOST_WAITING`] of them wait the oldest is
+//! dropped: its worker has no decision of the call then, and shadow mode decides it. What goes by its time
+//! goes by the clock of the daemon, and never by the time that a hook names: an old one would let every hold
+//! go, or be weighed by none.
+//!
+//! **What a job writes may be rolled back**, and its hook then comes again. So each step gives what
+//! takes it back ([`Back`]), which the job keeps until its batch is written ([`Desk::take_back`]). What an
+//! ask let go of by its time, by the end of its session or for want of room stays away: the first two would
+//! go again with the next ask, and the oldest call of a full desk has shadow mode as above.
+//!
+//! **What the desk keeps is in memory.** After a restart no worker waits and nothing is held: a worker
+//! that was called before has no decision here, and shadow mode decides it.
+
+use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use hive_core::event::placement::Decided;
+use hive_core::id::{AgentId, ExternalId, SessionId};
+use hive_core::time::Timestamp;
+
+use super::spent::Holds;
+use super::worker::Facts;
+use crate::enforce::worker::{Outcome, Record};
+use crate::enforce::{Becomes, Spawn, Spawns};
+
+/// The most calls that wait at one time.
+pub const MOST_WAITING: usize = 4_096;
+
+/// The most milliseconds for which a call waits for its result: a day.
+const WAITS_FOR: u64 = 86_400_000;
+
+/// The desk of the router (the module doc).
+#[derive(Default, Debug)]
+pub struct Desk(Mutex<State>);
+
+#[derive(Default, Debug)]
+struct State {
+    /// The workers that were called and are not known yet, by the session and the id of the call.
+    waiting: BTreeMap<(SessionId, ExternalId), Called>,
+    /// What is held for those, and for the ones that are known and have not spent yet.
+    holds: Holds,
+    /// The ask that is open.
+    open: Option<Open>,
+    /// How many calls came that the harness did not name.
+    unnamed: u64,
+}
+
+impl State {
+    /// An id for a call that the harness did not name. No harness gives it, since it begins with a blank.
+    fn unnamed(&mut self, at: Timestamp) -> ExternalId {
+        self.unnamed += 1;
+        let text = format!(" {} {}", at.unix_millis(), self.unnamed);
+        ExternalId::from_reported(&text)
+            .unwrap_or_else(|error| unreachable!("two numbers are an id: {error:?}"))
+    }
+
+    /// The call `call` of `session` starts no worker, or none that is known: it waits no more, and what is
+    /// held for it is given back.
+    fn ends(&mut self, session: SessionId, call: &ExternalId) -> Option<Back> {
+        let called = self.waiting.remove(&(session, call.clone()))?;
+        self.holds.given_back(session, call);
+        Some(Back::Ended(session, call.clone(), called))
+    }
+
+    /// The calls that wait of which `of` says so.
+    fn calls(&self, of: impl Fn(SessionId, &Called) -> bool) -> Vec<(SessionId, ExternalId)> {
+        let waiting = self.waiting.iter();
+        let of = waiting.filter(|((session, _), called)| of(*session, called));
+        of.map(|(call, _)| call.clone()).collect()
+    }
+}
+
+/// A worker that was called.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Called {
+    /// The time of the call, as its hook names it.
+    pub at: Timestamp,
+    /// When the daemon took it.
+    since: Timestamp,
+    /// The agent that called it, as far as it is known.
+    pub agent: Option<AgentId>,
+    /// The decision, or `None` where the router placed the worker nowhere, or where the call goes on as it
+    /// was asked for.
+    pub decided: Option<Decided>,
+    /// What the desk answered, which an ask that comes again gets as well.
+    outcome: Option<Outcome>,
+}
+
+/// An ask of the rules that may spawn a worker.
+#[derive(Debug)]
+struct Open {
+    facts: Facts,
+    /// When the daemon took it.
+    since: Timestamp,
+    /// The spawn as its call asks for it.
+    spawn: Spawn,
+    /// The call, where the harness names it.
+    call: Option<ExternalId>,
+    /// What the desk answered, once the rule asked.
+    answered: Option<(Spawn, Outcome)>,
+}
+
+/// What became of the call that spawns a worker, by the answer of the whole list.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Went {
+    /// It goes on, or waits for the person's yes: a worker may start by it.
+    On,
+    /// A rule refused it, the one of the router or another.
+    Refused,
+    /// The list did not answer in time, so the call goes on as it was, whatever the router would have
+    /// answered.
+    Unanswered,
+}
+
+/// What ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ends {
+    /// The whole session.
+    Session,
+    /// The agent, or a turn of it. `None` where nobody knows which agent it was.
+    Agent(Option<AgentId>),
+}
+
+/// What takes a step of a job back, where its batch is not written.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Back {
+    /// A worker was called: its call waits no more, and what is held for it is given back.
+    Called(SessionId, ExternalId),
+    /// The worker of a call is known: the call waits again, and what is held is held for a call.
+    Ran(SessionId, ExternalId, Called),
+    /// A call that waited starts no worker: it waits again. What was held for it is not taken again,
+    /// since the hook that ended it comes again.
+    Ended(SessionId, ExternalId, Called),
+}
+
+impl Desk {
+    /// The state, its lock taken. A step that panicked leaves what it did not reach as it stood.
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Lays the facts of `spawn` ready for the rule (the module doc), and `call` as the harness names it.
+    /// `done` says of the session that called a worker and of its agent whether a request of it is counted
+    /// or it ended, and `is_over` of a session whether it ended or is lost, by the projections that the
+    /// facts were read from.
+    pub fn open(
+        &self,
+        facts: Facts,
+        (spawn, call): (Spawn, Option<ExternalId>),
+        done: impl Fn(SessionId, AgentId) -> bool,
+        is_over: impl Fn(SessionId) -> bool,
+    ) {
+        let now = facts.at();
+        let mut state = self.state();
+        let too_long =
+            |called: &Called| now.unix_millis().abs_diff(called.since.unix_millis()) >= WAITS_FOR;
+        for (session, call) in state.calls(|session, called| too_long(called) || is_over(session)) {
+            state.ends(session, &call);
+        }
+        state.holds.settle(now, |session, agent| {
+            is_over(session) || done(session, agent)
+        });
+        state.open = Some(Open {
+            facts,
+            since: now,
+            spawn,
+            call,
+            answered: None,
+        });
+    }
+
+    /// Closes the open ask with what became of the call. It gives what the router answered, or `None`
+    /// where the rule did not ask, nothing became of the spawn or the answer came too late, and what takes
+    /// the step back.
+    pub fn close(&self, went: Went) -> (Option<Outcome>, Option<Back>) {
+        let mut state = self.state();
+        let Some(open) = state.open.take() else {
+            return (None, None);
+        };
+        let Open {
+            facts,
+            since,
+            spawn,
+            call,
+            ..
+        } = open;
+        let outcome = (open.answered)
+            .map(|(_, outcome)| outcome)
+            .filter(|_| went != Went::Unanswered);
+        let session = spawn.session;
+        // The rule of the router refused it, whatever the list says.
+        let is_refused = went == Went::Refused
+            || matches!(&outcome, Some(outcome) if matches!(outcome.becomes, Becomes::Refused(_)));
+        if is_refused {
+            let back = call.and_then(|call| state.ends(session, &call));
+            return (outcome, back);
+        }
+        let call = call.unwrap_or_else(|| state.unnamed(spawn.at));
+        // A hook that comes again after its answer was lost: what its call waits for and holds stands.
+        if state.waiting.contains_key(&(session, call.clone())) || state.holds.has(session, &call) {
+            return (outcome, None);
+        }
+        let called = Called {
+            at: spawn.at,
+            since,
+            agent: spawn.agent,
+            decided: match outcome.as_ref().map(|outcome| &outcome.record) {
+                Some(Some(Record::Decided(decided))) => Some((**decided).clone()),
+                _ => None,
+            },
+            outcome: outcome.clone(),
+        };
+        let price = match &outcome {
+            Some(outcome) => outcome.hold.or_else(|| facts.price_as_asked(&spawn)),
+            None => facts.price_as_asked(&spawn),
+        };
+        if let Some(price) = price {
+            let places = facts.places();
+            let of = (session, &call);
+            state.holds.take(of, price, places, since);
+        }
+        if state.waiting.len() >= MOST_WAITING {
+            let oldest = (state.waiting.iter()).min_by_key(|(_, called)| called.since);
+            if let Some(oldest) = oldest.map(|(call, _)| call.clone()) {
+                state.waiting.remove(&oldest);
+            }
+        }
+        state.waiting.insert((session, call.clone()), called);
+        (outcome, Some(Back::Called(session, call)))
+    }
+
+    /// The call `call` of `session` started the worker `agent`, as its result says: what was decided at
+    /// the call, or `None` where the call does not wait, with what takes the step back.
+    pub fn ran(
+        &self,
+        session: SessionId,
+        call: &ExternalId,
+        agent: AgentId,
+    ) -> Option<(Called, Back)> {
+        let mut state = self.state();
+        let called = state.waiting.remove(&(session, call.clone()))?;
+        state.holds.ran(session, call, Some(agent));
+        let back = Back::Ran(session, call.clone(), called.clone());
+        Some((called, back))
+    }
+
+    /// The call `call` of `session` ended with no worker, since it was refused or failed: what is held
+    /// for it is given back.
+    pub fn refused(&self, session: SessionId, call: &ExternalId) -> Option<Back> {
+        self.state().ends(session, call)
+    }
+
+    /// Something of `session` ended: what its calls left waits no longer. Another agent of the session goes
+    /// on with its own calls.
+    pub fn ended(&self, session: SessionId, ends: Ends) -> Vec<Back> {
+        let mut state = self.state();
+        let calls = state.calls(|of, called| {
+            of == session
+                && match ends {
+                    Ends::Session => true,
+                    Ends::Agent(agent) => called.agent == agent,
+                }
+        });
+        let ended = calls
+            .iter()
+            .filter_map(|(_, call)| state.ends(session, call));
+        ended.collect()
+    }
+
+    /// Takes the steps of a job back, the last first, whose batch was not written.
+    pub fn take_back(&self, steps: Vec<Back>) {
+        let mut state = self.state();
+        for step in steps.into_iter().rev() {
+            match step {
+                Back::Called(session, call) => {
+                    state.holds.given_back(session, &call);
+                    state.waiting.remove(&(session, call));
+                }
+                Back::Ran(session, call, called) => {
+                    state.holds.ran(session, &call, None);
+                    state.waiting.insert((session, call), called);
+                }
+                Back::Ended(session, call, called) => {
+                    state.waiting.insert((session, call), called);
+                }
+            }
+        }
+    }
+
+    /// How many workers wait, and how many holds stand.
+    pub fn stands(&self) -> (usize, usize) {
+        let state = self.state();
+        (state.waiting.len(), state.holds.len())
+    }
+}
+
+impl Spawns for Desk {
+    fn becomes(&self, spawn: &Spawn) -> Option<Becomes> {
+        let mut state = self.state();
+        let State {
+            holds,
+            open,
+            waiting,
+            ..
+        } = &mut *state;
+        let open = open
+            .as_mut()
+            .filter(|open| open.facts.are_of(spawn) && open.spawn.at == spawn.at)?;
+        let call = open.call.clone().map(|call| (spawn.session, call));
+        let before = call.as_ref().and_then(|call| waiting.get(call));
+        let outcome = match before.and_then(|called| called.outcome.clone()) {
+            Some(outcome) => outcome,
+            None => {
+                let others = call.map(|(session, call)| holds.without(session, &call));
+                let holds = others.as_ref().unwrap_or(holds);
+                open.facts.outcome(spawn, holds)?
+            }
+        };
+        let becomes = outcome.becomes.clone();
+        // Two calls of one message carry one time, so an answer that comes late for the first may be taken
+        // for one to the second. It never stands in the place of the answer to the call at hand.
+        let is_own = |of: &Spawn| {
+            let of = Spawn {
+                level: open.spawn.level,
+                ..of.clone()
+            };
+            of == open.spawn
+        };
+        if is_own(spawn) || !open.answered.as_ref().is_some_and(|(of, _)| is_own(of)) {
+            open.answered = Some((spawn.clone(), outcome));
+        }
+        Some(becomes)
+    }
+
+    /// The second rule asks with the call as the list left it, so the desk says it of the call that
+    /// starts the worker as it was placed, and of no other: not of one that nothing rewrote, and not
+    /// of one that a rule rewrote again.
+    fn unasked(&self, spawn: &Spawn) -> Option<String> {
+        let state = self.state();
+        let (asked, outcome) = state.open.as_ref()?.answered.as_ref()?;
+        let (model, effort) = match &outcome.becomes {
+            Becomes::Dial { model, effort } => (Some(model.clone()), effort.clone()),
+            Becomes::Defined => (None, None),
+            Becomes::Advised(_) | Becomes::Refused(_) => return None,
+        };
+        let placed = Spawn {
+            model,
+            effort,
+            ..asked.clone()
+        };
+        outcome.unasked.clone().filter(|_| placed == *spawn)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hive_core::event::budget::BudgetPlace;
+    use hive_core::event::placement::Level;
+    use hive_core::placement::{AccountRef, Tier};
+    use hive_router::budget::{Place, Spending};
+
+    use super::super::prices::Prices;
+    use super::super::spent::{Spends, Weighed};
+    use super::super::world::{
+        World, account_id, agent_id, at, fingerprint, id_of, project_id, run_id, session_id, spawn,
+    };
+    use super::*;
+    use crate::enforce::WorkerType;
+
+    /// Where the rules are stated.
+    const RULES: &str = "the module doc of crates/hive/src/daemon/placing/desk.rs";
+
+    /// A world where a budget of the run leaves the price of a deep worker and of a standard one.
+    fn world(name: &str) -> World {
+        let mut world = World::new(name);
+        let cap = world.price("opus") + world.price("sonnet");
+        world.set = vec![(BudgetPlace::Run {}, Some(run_id(12)), cap)];
+        world
+    }
+
+    fn call(name: &str) -> ExternalId {
+        ExternalId::from_reported(name).expect("the id of a call")
+    }
+
+    /// The desk with the facts of a reviewer at `minutes` laid ready, by the call `name`, no worker counted
+    /// and no session over.
+    fn opened(desk: &Desk, world: &World, minutes: i64, name: Option<&str>) {
+        let facts = world.facts(at(minutes)).expect("the facts of a test");
+        let spawn = spawn(at(minutes), Some("reviewer"), None);
+        let of = (spawn, name.map(call));
+        desk.open(facts, of, |_, _| false, |_| false);
+    }
+
+    /// The ask of the rule for a reviewer, and then the end of the ask.
+    fn asks(desk: &Desk, minutes: i64, went: Went) -> (Option<Tier>, Vec<Back>) {
+        let becomes = desk.becomes(&spawn(at(minutes), Some("reviewer"), None));
+        assert!(becomes.is_some(), "the desk answers");
+        let (outcome, back) = desk.close(went);
+        let tier = match outcome.and_then(|outcome| outcome.record) {
+            Some(Record::Decided(decided)) => Some(decided.placement.tier),
+            _ => None,
+        };
+        (tier, back.into_iter().collect())
+    }
+
+    /// A reviewer that is called by `name` and goes on.
+    fn called(desk: &Desk, world: &World, minutes: i64, name: &str) -> (Option<Tier>, Vec<Back>) {
+        opened(desk, world, minutes, Some(name));
+        asks(desk, minutes, Went::On)
+    }
+
+    /// What is held of the budget of the run, in the price of one worker of each family.
+    fn holds(desk: &Desk, world: &World) -> Vec<&'static str> {
+        let state = desk.state();
+        let nothing = Spends::default();
+        let weighed = Weighed {
+            spends: &nothing,
+            holds: &state.holds,
+        };
+        let held = weighed.held(Place::Run(run_id(12)), at(12));
+        let mut left = held.map_or(0, |held| held.money.micros());
+        let mut of = Vec::new();
+        for family in ["opus", "sonnet", "haiku"] {
+            while left >= world.price(family) {
+                left -= world.price(family);
+                of.push(family);
+            }
+        }
+        assert_eq!(left, 0, "what is held is the price of whole workers");
+        of
+    }
+
+    #[test]
+    fn of_workers_spawned_at_once_at_the_last_of_a_budget_the_next_reads_what_is_held() {
+        let world = world("desk-at-once");
+        let desk = Desk::default();
+        let tiers = ["a", "b", "c"].map(|name| called(&desk, &world, 10, name).0);
+        assert_eq!(
+            tiers,
+            [Some(Tier::Deep), Some(Tier::Standard), None],
+            "{RULES}"
+        );
+        assert_eq!(desk.stands(), (2, 2), "the refused one holds nothing");
+    }
+
+    /// The budget has room for one worker, whichever place of the work it is of.
+    #[test]
+    fn what_is_held_for_a_worker_holds_the_next_by_the_budget_of_each_place() {
+        let account = AccountRef::Listed {
+            account: account_id(1),
+        };
+        let project = |n: u8| BudgetPlace::Project {
+            project: project_id(n),
+        };
+        let of_account = BudgetPlace::Account {
+            account: account.clone(),
+        };
+        // The session may name its account by the fingerprint that the harness reported.
+        let print = AccountRef::Fingerprint {
+            fingerprint: fingerprint(),
+        };
+        for (n, (place, run, account)) in [
+            (BudgetPlace::Run {}, Some(run_id(12)), &account),
+            (BudgetPlace::Run {}, Some(run_id(11)), &account),
+            (project(2), None, &account),
+            (project(1), None, &account),
+            (of_account.clone(), None, &account),
+            (of_account, None, &print),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut world = World::new(&format!("desk-each-place-{n}"));
+            world.account = Some(account.clone());
+            world.set = vec![(place, run, world.price("opus"))];
+            let desk = Desk::default();
+            let tiers = ["a", "b"].map(|name| called(&desk, &world, 10, name).0);
+            assert_eq!(tiers, [Some(Tier::Deep), None], "{:?}: {RULES}", world.set);
+        }
+    }
+
+    /// In a version that nobody tested the call stays as it is, and its worker spends as any other.
+    #[test]
+    fn a_worker_that_is_only_advised_holds_the_price_of_the_model_it_starts_on() {
+        let mut world = world("desk-advised");
+        world.version = None;
+        world.defines("reviewer", &format!("model: {}\n", id_of("sonnet")));
+        let desk = Desk::default();
+        opened(&desk, &world, 10, Some("a"));
+        let becomes = desk.becomes(&spawn(at(10), Some("reviewer"), None));
+        assert!(matches!(becomes, Some(Becomes::Advised(_))), "{becomes:?}");
+        desk.close(Went::On);
+        assert_eq!(holds(&desk, &world), ["sonnet"], "{RULES}");
+    }
+
+    #[test]
+    fn a_call_that_another_rule_refused_holds_nothing() {
+        let world = world("desk-not-in-force");
+        let desk = Desk::default();
+        opened(&desk, &world, 10, Some("a"));
+        let refused = asks(&desk, 10, Went::Refused);
+        assert_eq!(refused, (Some(Tier::Deep), Vec::new()), "{RULES}");
+        assert_eq!(desk.stands(), (0, 0), "{RULES}");
+    }
+
+    /// The worker starts as it was asked for, on the model of its agent, and spends as any other. So its
+    /// price is held, and nothing is decided of it.
+    #[test]
+    fn a_worker_that_goes_on_as_it_was_asked_for_holds_the_price_of_the_model_it_starts_on() {
+        let mut world = world("desk-as-asked");
+        world.defines("reviewer", "model: sonnet\n");
+        for asked in [true, false] {
+            let desk = Desk::default();
+            opened(&desk, &world, 10, Some("a"));
+            if asked {
+                // The rule was asked, and the list answered too late.
+                let late = asks(&desk, 10, Went::Unanswered);
+                assert_eq!((late.0, late.1.len()), (None, 1), "{RULES}");
+            } else {
+                let (outcome, back) = desk.close(Went::On);
+                assert_eq!((outcome, back.is_some()), (None, true), "{RULES}");
+            }
+            assert_eq!(holds(&desk, &world), ["sonnet"], "{RULES}");
+            let ran = desk.ran(session_id(31), &call("a"), agent_id(41));
+            let (called, _) = ran.expect("the call waits");
+            assert_eq!(called.decided, None, "{RULES}");
+        }
+        // Where no budget holds the work nothing is held.
+        world.set.clear();
+        let desk = Desk::default();
+        opened(&desk, &world, 10, Some("a"));
+        asks(&desk, 10, Went::Unanswered);
+        assert_eq!(desk.stands(), (1, 0), "{RULES}");
+    }
+
+    #[test]
+    fn the_desk_answers_for_the_open_ask_alone() {
+        let world = world("desk-one-ask");
+        let desk = Desk::default();
+        let asked = |minutes: i64| desk.becomes(&spawn(at(minutes), Some("reviewer"), None));
+        assert_eq!(asked(10), None, "none is open: {RULES}");
+        opened(&desk, &world, 11, None);
+        // The answer to an ask of before, on the thread of the rules, comes after the next is open.
+        assert_eq!(asked(10), None, "{RULES}");
+        let mut other = spawn(at(11), Some("reviewer"), None);
+        other.session = session_id(32);
+        assert_eq!(desk.becomes(&other), None, "{RULES}");
+        assert_eq!(desk.close(Went::On).0, None, "the rule did not ask");
+        opened(&desk, &world, 11, None);
+        assert!(asked(11).is_some(), "{RULES}");
+        assert!(desk.close(Went::On).0.is_some(), "{RULES}");
+        assert_eq!(asked(11), None, "it is closed: {RULES}");
+        assert_eq!(desk.close(Went::On), (None, None), "{RULES}");
+    }
+
+    /// The account of the session is not known, so its budget holds nothing, and the coordinator reads
+    /// it beside the call that was rewritten.
+    #[test]
+    fn what_nobody_could_ask_is_said_of_the_call_as_the_worker_was_placed_alone() {
+        let mut world = world("desk-unasked");
+        let account = AccountRef::Listed {
+            account: account_id(1),
+        };
+        world.set.push((BudgetPlace::Account { account }, None, 1));
+        let desk = Desk::default();
+        opened(&desk, &world, 10, None);
+        let call = spawn(at(10), Some("reviewer"), None);
+        assert_eq!(desk.unasked(&call), None, "nothing is placed yet: {RULES}");
+        let becomes = desk.becomes(&call).expect("the desk answers");
+        let Becomes::Dial { model, effort } = becomes else {
+            panic!("the worker is placed: {becomes:?}");
+        };
+        let placed = Spawn {
+            model: Some(model),
+            effort,
+            ..call.clone()
+        };
+        let said = desk.unasked(&placed).expect("the account is not known");
+        assert!(
+            said.contains("not held to the budgets of the accounts"),
+            "{said}"
+        );
+        for (what, other) in [
+            ("the call that nothing rewrote", call.clone()),
+            (
+                "another effort",
+                Spawn {
+                    effort: Some("max".to_owned()),
+                    ..placed.clone()
+                },
+            ),
+            (
+                "another model",
+                Spawn {
+                    model: Some("haiku".to_owned()),
+                    ..placed.clone()
+                },
+            ),
+            (
+                "another session",
+                Spawn {
+                    session: session_id(32),
+                    ..placed.clone()
+                },
+            ),
+            (
+                "another time",
+                Spawn {
+                    at: at(11),
+                    ..placed.clone()
+                },
+            ),
+            (
+                "another type",
+                Spawn {
+                    of: WorkerType::Plain,
+                    ..placed.clone()
+                },
+            ),
+        ] {
+            assert_eq!(desk.unasked(&other), None, "{what}: {RULES}");
+        }
+        assert!(desk.close(Went::On).0.is_some(), "{RULES}");
+        assert_eq!(desk.unasked(&placed), None, "the ask is closed: {RULES}");
+
+        // Where each budget was asked, nothing is said.
+        world.set.pop();
+        opened(&desk, &world, 10, None);
+        assert!(desk.becomes(&call).is_some(), "{RULES}");
+        assert_eq!(desk.unasked(&placed), None, "{RULES}");
+    }
+
+    #[test]
+    fn a_worker_takes_the_decision_of_its_own_call_and_holds_until_it_is_counted() {
+        let world = world("desk-ran");
+        let desk = Desk::default();
+        let session = session_id(31);
+        called(&desk, &world, 10, "a");
+        called(&desk, &world, 11, "b");
+        // Both are reviewers, and the second one is known first.
+        let ran = |name: &str, agent: u8| {
+            let (called, _) = desk.ran(session, &call(name), agent_id(agent))?;
+            Some((called.at, called.decided?.placement.tier))
+        };
+        assert_eq!(ran("b", 42), Some((at(11), Tier::Standard)), "{RULES}");
+        assert_eq!(ran("b", 42), None, "it is known: {RULES}");
+        assert_eq!(ran("other", 43), None, "{RULES}");
+        assert_eq!(desk.ran(session_id(32), &call("a"), agent_id(41)), None);
+        assert_eq!(ran("a", 41), Some((at(10), Tier::Deep)), "{RULES}");
+        assert_eq!(desk.stands(), (0, 2), "both hold on: {RULES}");
+        // Each holds until a request of its own is counted.
+        let next = |counted: u8| {
+            let facts = world.facts(at(12)).expect("the facts of a test");
+            let spawn = spawn(at(12), Some("reviewer"), None);
+            let done = |of, agent| (of, agent) == (session, agent_id(counted));
+            desk.open(facts, (spawn, None), done, |_| false);
+        };
+        next(41);
+        assert_eq!(desk.stands(), (0, 1), "{RULES}");
+        next(42);
+        assert_eq!(desk.stands(), (0, 0), "{RULES}");
+    }
+
+    /// The first hook of a firing took the last of the budget for its worker. The second is of the same
+    /// one, and reads no other tier for it.
+    #[test]
+    fn an_ask_that_comes_again_for_a_call_gets_the_answer_that_the_call_has() {
+        let mut world = world("desk-same-answer");
+        let desk = Desk::default();
+        assert_eq!(called(&desk, &world, 10, "a").0, Some(Tier::Deep));
+        assert_eq!(called(&desk, &world, 11, "b").0, Some(Tier::Standard));
+        assert_eq!(
+            called(&desk, &world, 11, "b").0,
+            Some(Tier::Standard),
+            "{RULES}"
+        );
+        assert_eq!(
+            called(&desk, &world, 11, "a").0,
+            Some(Tier::Deep),
+            "{RULES}"
+        );
+        assert_eq!(holds(&desk, &world), ["opus", "sonnet"], "{RULES}");
+        // What was spent since changes nothing of it.
+        world.spent = vec![(12, at(11), world.price("opus"))];
+        assert_eq!(called(&desk, &world, 11, "c").0, None, "{RULES}");
+        assert_eq!(
+            called(&desk, &world, 11, "a").0,
+            Some(Tier::Deep),
+            "{RULES}"
+        );
+        world.spent.clear();
+        // One whose worker is known, and whose answer is kept no more, does not read its own hold.
+        let ran = desk.ran(session_id(31), &call("a"), agent_id(41));
+        assert!(ran.is_some(), "{RULES}");
+        assert_eq!(
+            called(&desk, &world, 11, "a").0,
+            Some(Tier::Deep),
+            "{RULES}"
+        );
+        // Where a rule refuses the second, the call starts no worker.
+        opened(&desk, &world, 11, Some("b"));
+        let (_, back) = asks(&desk, 11, Went::Refused);
+        assert_eq!(back.len(), 1, "{RULES}");
+        assert_eq!(holds(&desk, &world), ["opus"], "{RULES}");
+    }
+
+    /// The shim stamps a hook, and may keep it: the time of one says nothing of how long the others stand.
+    #[test]
+    fn an_ask_that_names_another_time_lets_no_hold_and_no_call_go() {
+        let world = world("desk-other-time");
+        let desk = Desk::default();
+        let days = 2 * 24 * 60;
+        for (n, named) in [10 - days, 10 + days].into_iter().enumerate() {
+            called(&desk, &world, 10, "a");
+            let facts = world.facts(at(11)).expect("the facts of a test");
+            let of = spawn(at(named), Some("reviewer"), None);
+            desk.open(facts, (of, None), |_, _| false, |_| false);
+            assert_eq!(desk.stands(), (1, 1), "{named}: {RULES}");
+            let other = spawn(at(11), Some("reviewer"), None);
+            assert_eq!(
+                desk.becomes(&other),
+                None,
+                "an ask of another time: {RULES}"
+            );
+            // It is weighed by what is held, and what it takes itself goes by the time of the daemon as well.
+            let (tier, back) = asks(&desk, named, Went::On);
+            assert_eq!(tier, Some(Tier::Standard), "{named}: {RULES}");
+            assert_eq!(desk.stands(), (2, 2), "{named}: {RULES}");
+            opened(&desk, &world, 12, None);
+            assert_eq!(desk.stands(), (2, 2), "{named}, {n}: {RULES}");
+            desk.take_back(back);
+        }
+    }
+
+    /// Two calls of one message carry one time.
+    #[test]
+    fn an_answer_that_comes_late_stands_for_no_other_call_of_the_same_time() {
+        let world = world("desk-late");
+        let desk = Desk::default();
+        let late = spawn(at(10), Some("explorer"), Some("haiku"));
+        for is_first in [false, true] {
+            opened(&desk, &world, 10, Some("b"));
+            if is_first {
+                assert!(desk.becomes(&late).is_some(), "{RULES}");
+            }
+            let own = desk.becomes(&spawn(at(10), Some("reviewer"), None));
+            assert!(own.is_some(), "{RULES}");
+            if !is_first {
+                assert!(desk.becomes(&late).is_some(), "{RULES}");
+            }
+            let (outcome, back) = desk.close(Went::On);
+            assert_eq!(outcome.map(|outcome| outcome.becomes), own, "{RULES}");
+            assert_eq!(holds(&desk, &world), ["opus"], "{is_first}: {RULES}");
+            desk.take_back(back.into_iter().collect());
+        }
+    }
+
+    /// The type is defined where nobody can read it, so nobody knows the model of the worker. The list gave
+    /// no answer in time, or it advised the coordinator and the worker starts as it was asked for.
+    #[test]
+    fn a_worker_of_which_nobody_knows_the_model_holds_the_price_of_the_dearest() {
+        for is_advised in [false, true] {
+            holds_the_dearest(is_advised);
+        }
+    }
+
+    fn holds_the_dearest(is_advised: bool) {
+        let mut world = world("desk-unknown-model");
+        world.set = vec![(BudgetPlace::Run {}, Some(run_id(12)), 1 << 50)];
+        world.agent = None;
+        world.answered = None;
+        let desk = Desk::default();
+        let mut of = spawn(at(10), Some("reviewer"), None);
+        of.agent = None;
+        if is_advised {
+            of.level = Level::Advise;
+        }
+        let facts = world.facts(at(10)).expect("the facts of a test");
+        assert_eq!(facts.asked(&of), None, "nobody knows it: {RULES}");
+        desk.open(
+            facts,
+            (of.clone(), Some(call("a"))),
+            |_, _| false,
+            |_| false,
+        );
+        if is_advised {
+            let becomes = desk.becomes(&of);
+            assert!(matches!(becomes, Some(Becomes::Advised(_))), "{becomes:?}");
+            desk.close(Went::On);
+        } else {
+            desk.close(Went::Unanswered);
+        }
+        let table = world.prices();
+        let prices = Prices {
+            table: Some(&table),
+            at: at(10),
+        };
+        let dearest = prices.dearest().expect("the shipped table has prices");
+        assert!(dearest >= world.price("opus"), "{RULES}");
+        let state = desk.state();
+        let nothing = Spends::default();
+        let weighed = Weighed {
+            spends: &nothing,
+            holds: &state.holds,
+        };
+        let held = weighed.held(Place::Run(run_id(12)), at(12));
+        let held = held.map(|held| held.money.micros());
+        assert_eq!(held, Some(dearest), "{RULES}");
+    }
+
+    #[test]
+    fn a_call_waits_for_a_day_and_until_its_session_is_over_and_so_many_at_the_most() {
+        let world = world("desk-waits");
+        let desk = Desk::default();
+        let open = |minutes: i64, over: bool| {
+            let facts = world.facts(at(minutes)).expect("the facts of a test");
+            let spawn = spawn(at(minutes), Some("reviewer"), None);
+            desk.open(facts, (spawn, None), |_, _| false, |_| over);
+        };
+        let day = 24 * 60;
+        called(&desk, &world, 10, "a");
+        open(9 + day, false);
+        assert_eq!(desk.stands(), (1, 0), "the hold has gone: {RULES}");
+        open(10 + day, false);
+        assert_eq!(desk.stands(), (0, 0), "{RULES}");
+        called(&desk, &world, 10, "a");
+        open(10, true);
+        assert_eq!(desk.stands(), (0, 0), "it is over: {RULES}");
+        // A session that is lost says no end of its workers.
+        called(&desk, &world, 10, "a");
+        let ran = desk.ran(session_id(31), &call("a"), agent_id(41));
+        assert!(ran.is_some(), "{RULES}");
+        open(10, false);
+        assert_eq!(desk.stands(), (0, 1), "its worker goes on: {RULES}");
+        open(10, true);
+        assert_eq!(desk.stands(), (0, 0), "it is over: {RULES}");
+        // The ask of one session lets the calls of another go that is over.
+        let mut of = spawn(at(10), Some("reviewer"), None);
+        of.session = session_id(32);
+        let facts = world.facts(at(10)).expect("the facts of a test");
+        desk.open(facts, (of, Some(call("b"))), |_, _| false, |_| false);
+        desk.close(Went::Unanswered);
+        assert_eq!(desk.stands(), (1, 1), "{RULES}");
+        let facts = world.facts(at(11)).expect("the facts of a test");
+        let of = spawn(at(11), Some("reviewer"), None);
+        let is_over = |session| session == session_id(32);
+        desk.open(facts, (of, None), |_, _| false, is_over);
+        assert_eq!(desk.stands(), (0, 0), "{RULES}");
+        // The oldest goes first.
+        called(&desk, &world, 10, "a");
+        let (called_first, _) = desk
+            .ran(session_id(31), &call("a"), agent_id(41))
+            .expect("the call waits");
+        {
+            let mut state = desk.state();
+            for n in 0..MOST_WAITING {
+                let one = Called {
+                    since: at(if n == 7 { 8 } else { 9 }),
+                    ..called_first.clone()
+                };
+                let of = (session_id(32), call(&format!("other-{n}")));
+                state.waiting.insert(of, one);
+            }
+        }
+        called(&desk, &world, 10, "b");
+        assert_eq!(desk.stands().0, MOST_WAITING, "{RULES}");
+        let stands = |session: u8, name: &str| {
+            let of = (session_id(session), call(name));
+            desk.state().waiting.contains_key(&of)
+        };
+        assert!(!stands(32, "other-7"), "{RULES}");
+        assert!(stands(31, "b") && stands(32, "other-6"), "{RULES}");
+    }
+
+    #[test]
+    fn a_call_that_starts_no_worker_gives_back_what_is_held() {
+        let world = world("desk-gives-back");
+        let desk = Desk::default();
+        let session = session_id(31);
+        called(&desk, &world, 10, "a");
+        assert_eq!(desk.refused(session, &call("other")), None, "{RULES}");
+        assert!(desk.refused(session, &call("a")).is_some(), "{RULES}");
+        assert_eq!(desk.stands(), (0, 0), "{RULES}");
+        called(&desk, &world, 11, "b");
+        called(&desk, &world, 11, "c");
+        let other = desk.ended(session_id(32), Ends::Session);
+        assert_eq!(other, Vec::new(), "{RULES}");
+        // A worker of the session goes on while a turn of the agent that hosts it ends.
+        for other in [Some(agent_id(22)), None] {
+            let other = desk.ended(session, Ends::Agent(other));
+            assert_eq!(other, Vec::new(), "{RULES}");
+        }
+        assert_eq!(desk.stands(), (2, 2), "{RULES}");
+        let own = desk.ended(session, Ends::Agent(Some(agent_id(21))));
+        assert_eq!(own.len(), 2, "{RULES}");
+        assert_eq!(desk.stands(), (0, 0), "{RULES}");
+        called(&desk, &world, 12, "d");
+        assert_eq!(desk.ended(session, Ends::Session).len(), 1, "{RULES}");
+        assert_eq!(desk.stands(), (0, 0), "{RULES}");
+    }
+
+    #[test]
+    fn a_call_of_an_agent_that_nobody_knows_ends_with_no_other() {
+        let mut world = world("desk-unknown-agent");
+        world.agent = None;
+        // Nobody knows the model of the agent, so the definition of the type gives the one of the worker.
+        world.defines("reviewer", &format!("model: {}\n", id_of("sonnet")));
+        let desk = Desk::default();
+        let session = session_id(31);
+        let facts = world.facts(at(10)).expect("the facts of a test");
+        let mut of = spawn(at(10), Some("reviewer"), None);
+        of.agent = None;
+        desk.open(
+            facts,
+            (of.clone(), Some(call("a"))),
+            |_, _| false,
+            |_| false,
+        );
+        assert!(desk.becomes(&of).is_some(), "{RULES}");
+        assert!(desk.close(Went::On).1.is_some(), "{RULES}");
+        let known = desk.ended(session, Ends::Agent(Some(agent_id(21))));
+        assert_eq!(known, Vec::new(), "{RULES}");
+        assert_eq!(desk.stands(), (1, 1), "{RULES}");
+        assert_eq!(desk.ended(session, Ends::Agent(None)).len(), 1, "{RULES}");
+        assert_eq!(desk.stands(), (0, 0), "{RULES}");
+    }
+
+    #[test]
+    fn a_hook_that_comes_again_holds_once() {
+        let world = world("desk-again");
+        let desk = Desk::default();
+        let session = session_id(31);
+        called(&desk, &world, 10, "a");
+        let (_, back) = called(&desk, &world, 10, "a");
+        assert_eq!(back, Vec::new(), "nothing is to be taken back: {RULES}");
+        assert_eq!(desk.stands(), (1, 1), "it waits: {RULES}");
+        desk.ran(session, &call("a"), agent_id(41))
+            .expect("the call waits");
+        let (_, back) = called(&desk, &world, 10, "a");
+        assert_eq!(back, Vec::new(), "{RULES}");
+        assert_eq!(desk.stands(), (0, 1), "its worker is known: {RULES}");
+    }
+
+    #[test]
+    fn a_step_whose_batch_was_not_written_is_taken_back() {
+        let world = world("desk-taken-back");
+        let desk = Desk::default();
+        let session = session_id(31);
+        let (_, back) = called(&desk, &world, 10, "a");
+        desk.take_back(back);
+        assert_eq!(desk.stands(), (0, 0), "a call: {RULES}");
+
+        // The hook comes again, and reads the budget as it did before.
+        assert_eq!(called(&desk, &world, 10, "a").0, Some(Tier::Deep));
+        let ran = desk.ran(session, &call("a"), agent_id(41));
+        let (first, back) = ran.expect("the call waits");
+        desk.take_back(vec![back]);
+        assert_eq!(desk.stands(), (1, 1), "a result: {RULES}");
+        // Nobody knows the worker of the call, so none that is counted ends what it holds.
+        let facts = world.facts(at(10)).expect("the facts of a test");
+        let next = spawn(at(10), Some("reviewer"), None);
+        desk.open(facts, (next, None), |_, _| true, |_| false);
+        assert_eq!(desk.stands(), (1, 1), "{RULES}");
+        let again = desk.ran(session, &call("a"), agent_id(41));
+        assert_eq!(again.map(|(called, _)| called), Some(first), "{RULES}");
+
+        // A call that came and ended in one batch is none, and neither is its worker.
+        let of_one = Desk::default();
+        let (_, mut back) = called(&of_one, &world, 10, "c");
+        back.extend(of_one.refused(session, &call("c")));
+        of_one.take_back(back);
+        assert_eq!(of_one.stands(), (0, 0), "the last is taken first: {RULES}");
+
+        // An end holds nothing again, since the hook that ended the call comes again.
+        called(&desk, &world, 11, "b");
+        let ended = desk.ended(session, Ends::Session);
+        desk.take_back(ended);
+        assert_eq!(desk.stands(), (1, 1), "the hold of the known one: {RULES}");
+        let again = desk.ran(session, &call("b"), agent_id(42));
+        assert!(again.is_some(), "it waits again: {RULES}");
+    }
+
+    #[test]
+    fn a_call_that_the_harness_does_not_name_holds_until_its_agent_is_done_or_its_time_is_over() {
+        let world = world("desk-unnamed");
+        let desk = Desk::default();
+        let mut tiers = Vec::new();
+        for _ in 0..3 {
+            opened(&desk, &world, 12, None);
+            tiers.push(asks(&desk, 12, Went::On).0);
+        }
+        // Each is a worker of its own.
+        assert_eq!(
+            tiers,
+            [Some(Tier::Deep), Some(Tier::Standard), None],
+            "{RULES}"
+        );
+        assert_eq!(desk.stands(), (2, 2), "{RULES}");
+        opened(&desk, &world, 22, None);
+        assert_eq!(desk.stands(), (2, 0), "{RULES}");
+        let ended = desk.ended(session_id(31), Ends::Agent(Some(agent_id(21))));
+        assert_eq!(ended.len(), 2, "{RULES}");
+    }
+}
