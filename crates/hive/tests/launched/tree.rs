@@ -24,6 +24,8 @@ use hive_core::clock::Clock as _;
 use hive_testkit::fake::args::{DIALECT, HOME, VARIABLES};
 use hive_testkit::fake::install::Folder;
 use hive_testkit::fake::orphan::{Orphans, runs};
+#[cfg(unix)]
+use hive_testkit::fake::orphan::{file, stay};
 use hive_testkit::fake::script::{Awaited, SCRIPT, Script, Step, Timed};
 use hive_testkit::runner::home::Home;
 use hive_testkit::runner::process::Deadline;
@@ -156,8 +158,8 @@ fn how(status: Option<&std::process::ExitStatus>) -> String {
 /// A program of the tests below, which plays a harness that writes its file once it is ready and
 /// reads its input to the end. As `polite:<file>` it lets `SIGTERM` be and ends with the code 7
 /// once its input closes; as `deaf:<file>` it runs on once its input closes and ends as `SIGTERM`
-/// asks it to; as `stubborn:<file>` it does neither, so that a hard end alone ends it. Without its
-/// variable it passes at once.
+/// asks it to; as `stubborn:<file>` it does neither, so that a hard end alone ends it within a
+/// minute. The other ways start processes or are what they start. Without its variable it passes at once.
 #[test]
 #[ignore = "a helper program that the tests of this file start; it does nothing without its variable"]
 fn harness() {
@@ -172,6 +174,16 @@ fn harness() {
         "breeder" => return breed(),
         "sleeper" => return sleep_a_minute(),
         "breeding" => start_the_breeder(),
+        #[cfg(unix)]
+        "stayer" => panic!("{}", stay(Path::new(file))),
+        #[cfg(unix)]
+        "between" => return start_the_stayer(Path::new(file)),
+        #[cfg(unix)]
+        "leaving" => leave(Path::new(file)),
+        #[cfg(target_os = "macos")]
+        "line" => start_a_line(&beside(file, LINE)),
+        #[cfg(target_os = "macos")]
+        "root" => start_as_root(&beside(file, ROOT)),
         _ => {}
     }
     std::fs::write(file, b"ready").expect("the harness says that it is ready");
@@ -179,8 +191,8 @@ fn harness() {
     if way == "polite" {
         std::process::exit(7);
     }
-    let (_open, never) = mpsc::channel::<()>();
-    let _ = never.recv();
+    // Longer than any end of a test takes, and not for ever: a keeper that is killed ends nothing.
+    sleep_a_minute();
 }
 
 /// Lets `SIGTERM` be, on Linux and macOS.
@@ -455,25 +467,10 @@ pub(crate) fn the_orphan(orphans: &Orphans) -> u32 {
     }
 }
 
-/// Whether the process `id` has ended: at the first look on Windows and Linux, where the end gave
-/// back once none of the tree runs, and within [`WAIT`] on macOS, where the system ends the group
-/// as it delivers the signal.
+/// Whether the process `id` has ended, at the first look: the end gives back once none of the tree
+/// runs.
 pub(crate) fn gone(id: u32) -> bool {
-    let deadline = Deadline::after(if cfg!(target_os = "macos") {
-        WAIT
-    } else {
-        Duration::ZERO
-    });
-    let (_open, pause) = mpsc::channel::<()>();
-    loop {
-        if runs(id) == Ok(false) {
-            return true;
-        }
-        if deadline.passed() {
-            return false;
-        }
-        let _ = pause.recv_timeout(Duration::from_millis(20));
-    }
+    runs(id) == Ok(false)
 }
 
 /// Whether the process `id` has ended within [`WAIT`].
@@ -563,6 +560,193 @@ fn a_stop_ends_an_orphan_that_made_a_session_of_its_own() {
     );
 }
 
+/// [`harness`] in the way `way`, in a session of its own and with no handle of this process.
+#[cfg(unix)]
+#[allow(
+    unsafe_code,
+    reason = "setsid between fork and exec, the call of the system that makes a session, which the standard library does not give"
+)]
+fn in_a_session_of_its_own(way: &str) -> Command {
+    use std::os::unix::process::CommandExt as _;
+    let mut command =
+        Command::new(std::env::current_exe().expect("the path of the test executable"));
+    command
+        .args([HARNESS_HELPER, "--exact", "--ignored"])
+        .env(HARNESS_ROLE, way)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: the closure calls `setsid` alone, which is safe between fork and exec: it takes no
+    // lock and no memory.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    command
+}
+
+/// The way of [`harness`] that starts a process between ([`start_the_stayer`]), as a tool call
+/// starts a shell, waits until that has ended, and goes on as a harness that heeds no ask. `ready`
+/// is the harness's file, beside which the folder of the orphans is.
+#[cfg(unix)]
+fn leave(ready: &Path) {
+    let stayer = file(ready.parent().expect("a folder"), SESSION, 1);
+    std::fs::create_dir_all(stayer.parent().expect("a folder")).expect("the folder is made");
+    let ended = in_a_session_of_its_own(&format!("between:{}", stayer.display()))
+        .status()
+        .expect("the process between starts");
+    assert!(ended.success(), "the process between ended with {ended}");
+}
+
+/// The way of [`harness`] between a harness and a process that stays, which it starts in a session
+/// of its own again: it ends once that one has written its file, so that process 1, or the keeper
+/// on Linux, adopts it.
+#[cfg(unix)]
+#[allow(
+    clippy::zombie_processes,
+    reason = "the process is started to run on after this one, which never waits for it"
+)]
+fn start_the_stayer(stayer: &Path) {
+    in_a_session_of_its_own(&format!("stayer:{}", stayer.display()))
+        .spawn()
+        .expect("the process that stays starts");
+    let deadline = Deadline::after(WAIT);
+    let (_open, pause) = mpsc::channel::<()>();
+    while !stayer.exists() {
+        assert!(
+            !deadline.passed(),
+            "the process did not stay within {WAIT:?}"
+        );
+        let _ = pause.recv_timeout(Duration::from_millis(20));
+    }
+}
+
+/// The orphan is neither in the group of its harness nor in a session with any process that runs,
+/// and the process that started it has ended. Beside it runs a process of the same kind that is not
+/// of the tree, which the end lets be.
+#[cfg(unix)]
+#[test]
+fn a_stop_ends_an_orphan_two_sessions_away_and_no_process_beside_the_tree() {
+    let home = Home::new(&word("leaving")).expect("a folder");
+    let orphans = Orphans::of(home.folder());
+    let (mut keeper, harness) = ready(&home, "leaving");
+    let orphan = the_orphan(&orphans);
+    assert_eq!(runs(orphan), Ok(true), "the orphan does not run");
+    // Started after the keeper, as the processes of the tree are.
+    let beside = Home::new(&word("beside")).expect("a folder");
+    let others = Orphans::of(beside.folder());
+    leave(&beside.folder().join("ready"));
+    let other = the_orphan(&others);
+    whole(&keeper.end());
+    assert!(
+        gone(harness),
+        "the harness ({harness}) runs on after the end"
+    );
+    assert!(
+        gone(orphan),
+        "the orphan ({orphan}) in a session of its own runs on after the end: look at linux::reap_orphans and macos::Watch in crates/hive/src/daemon/launched/tree.rs"
+    );
+    assert_eq!(
+        runs(other),
+        Ok(true),
+        "the end ended a process ({other}) that is not of the tree: look at kin::Kin::look in crates/hive/src/daemon/launched/tree.rs"
+    );
+}
+
+/// The name of the file that each process of a line holds locked ([`start_a_line`]).
+#[cfg(target_os = "macos")]
+const LINE: &str = "line";
+
+/// The name of the file with the id of the program that runs as root ([`start_as_root`]).
+#[cfg(target_os = "macos")]
+const ROOT: &str = "root";
+
+/// The file `name` beside the harness's file `ready`.
+#[cfg(target_os = "macos")]
+fn beside(ready: impl AsRef<Path>, name: &str) -> PathBuf {
+    ready.as_ref().with_file_name(name)
+}
+
+/// The way of [`harness`] that starts a line of processes in a session of its own, each of which
+/// starts the next and ends at once, for some seconds more than the grace of the end. Each of them
+/// holds the lock of `held`, which the first took.
+#[cfg(target_os = "macos")]
+#[allow(
+    unsafe_code,
+    reason = "fork without a program after it, setsid and _exit, the calls of the system by which a process starts the next faster than a program starts, which the standard library does not give"
+)]
+fn start_a_line(held: &Path) {
+    let held = File::create(held).expect("the file of the line");
+    held.lock().expect("the lock of the line");
+    let deadline = Deadline::after(Duration::from_millis(GRACE + 2_000));
+    // SAFETY: the child calls `setsid`, `fork`, `_exit` and the clock alone, which take no lock and
+    // no memory, and never gives back.
+    unsafe {
+        if libc::fork() != 0 {
+            return;
+        }
+        libc::setsid();
+        while !deadline.passed() && libc::fork() == 0 {}
+        libc::_exit(0);
+    }
+}
+
+/// The processes of the tree end faster than they are looked at. The end gives an error or waits
+/// until the last has ended: it never says that the tree has ended while one of them runs.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_end_never_says_whole_while_a_line_of_processes_of_the_tree_runs() {
+    let home = Home::new(&word("line")).expect("a folder");
+    let (mut keeper, _) = ready(&home, "line");
+    let said = keeper.end();
+    let line = File::open(beside(home.folder().join("ready"), LINE)).expect("the file of the line");
+    assert!(
+        !said.starts_with("whole") || line.try_lock().is_ok(),
+        "the end said {said:?} while a process of the tree runs: look at kin::Kin::look in crates/hive/src/daemon/launched/tree.rs"
+    );
+}
+
+/// The way of [`harness`] that starts a program that the system runs as root, whoever starts it, in
+/// a group of its own and for a minute at most, and writes its id.
+#[cfg(target_os = "macos")]
+#[allow(
+    clippy::zombie_processes,
+    reason = "the program is started to run on until the end ends it"
+)]
+fn start_as_root(id: &Path) {
+    use std::os::unix::process::CommandExt as _;
+    let program = Command::new("/usr/bin/top")
+        .args(["-l", "60", "-s", "1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .expect("the program starts");
+    std::fs::write(id, program.id().to_string()).expect("the id is written");
+}
+
+/// A program that runs as another user is of the tree too, and the system lets the person who
+/// started it end it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_stop_ends_a_program_that_runs_as_root() {
+    let home = Home::new(&word("root")).expect("a folder");
+    let (mut keeper, _) = ready(&home, "root");
+    let id = std::fs::read_to_string(beside(home.folder().join("ready"), ROOT))
+        .ok()
+        .and_then(|id| id.parse::<u32>().ok())
+        .expect("the id of the program");
+    assert_eq!(runs(id), Ok(true), "the program does not run");
+    whole(&keeper.end());
+    assert!(
+        gone(id),
+        "the program ({id}) runs on after the end: look at macos::process in crates/hive/src/daemon/launched/tree.rs"
+    );
+}
+
 #[cfg(windows)]
 #[test]
 fn a_keeper_that_is_killed_takes_its_tree_with_it() {
@@ -595,11 +779,11 @@ fn whole(said: &str) -> (String, u64) {
     (how.to_owned(), took)
 }
 
-/// Starts a keeper over [`harness`] in this way, once the harness is ready, and gives how the end
-/// went.
-fn ended(home: &Home, way: &str) -> (String, u64) {
+/// Starts a keeper over [`harness`] in this way, and gives it with the id of the harness, once the
+/// harness is ready.
+fn ready(home: &Home, way: &str) -> (Keeper, u32) {
     let ready = home.folder().join("ready");
-    let mut keeper = Keeper::over(home.folder(), Some(&format!("{way}:{}", ready.display())));
+    let keeper = Keeper::over(home.folder(), Some(&format!("{way}:{}", ready.display())));
     let harness = keeper
         .after(HARNESS)
         .parse::<u32>()
@@ -613,6 +797,13 @@ fn ended(home: &Home, way: &str) -> (String, u64) {
         );
         let _ = pause.recv_timeout(Duration::from_millis(20));
     }
+    (keeper, harness)
+}
+
+/// Starts a keeper over [`harness`] in this way, once the harness is ready, and gives how the end
+/// went.
+fn ended(home: &Home, way: &str) -> (String, u64) {
+    let (mut keeper, harness) = ready(home, way);
     let said = whole(&keeper.end());
     assert!(
         gone(harness),
@@ -766,9 +957,8 @@ fn sleep_a_minute() {
     let _ = pause.recv_timeout(Duration::from_secs(60));
 }
 
-/// A harness whose child, outside its group on Linux, heeds no ask and starts processes without
-/// pause: the hard end ends again, in each round, what was started since the last.
-#[cfg(any(target_os = "linux", windows))]
+/// A harness whose child, outside its group on Linux and macOS, heeds no ask and starts processes
+/// without pause: the hard end ends again, in each round, what was started since the last.
 #[test]
 fn a_tree_that_keeps_starting_processes_is_ended_whole() {
     let home = Home::new(&word("breeding")).expect("a folder");
