@@ -4,11 +4,14 @@
 // fails with a sentence that names the last. A mock that ends before it says anything fails the
 // server with its sentence, and is stopped with its home removed. The program of the mock is stood
 // in by `mock-stand-in.ts` and the preview by a listener that lets the port go and binds as Vite does
-// with `strictPort`, so the test runs where no mock is built and no browser is.
+// with `strictPort`, so the test runs where no mock is built and no browser is. Whether a mock is
+// stopped is asked of its process and never of its port, which any program may have once it is free.
 
 import assert from "node:assert/strict";
+import type { ChildProcess } from "node:child_process";
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { connect, createServer, type Server as Listener } from "node:net";
+import { createServer, type Server as Listener } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -32,17 +35,9 @@ function shut(listener: Listener): Promise<void> {
   return new Promise<void>((done) => listener.close(() => done()));
 }
 
-/** Whether something listens on the port of `url`. */
-function answers(url: string): Promise<boolean> {
-  const { hostname, port } = new URL(url);
-  return new Promise<boolean>((done) => {
-    const socket = connect(Number(port), hostname);
-    socket.once("connect", () => {
-      socket.destroy();
-      done(true);
-    });
-    socket.once("error", () => done(false));
-  });
+/** Whether `child` has ended, as the system told this process, which started it. */
+function ended(child: ChildProcess): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
 }
 
 /** Whether the process `pid` still runs. */
@@ -55,16 +50,28 @@ function alive(pid: number): boolean {
   }
 }
 
+/** A try of the mock that came as far as the preview: the port of the preview, the address of the
+ * mock and its process. */
+interface Try {
+  port: number;
+  api: string;
+  child: ChildProcess;
+}
+
 /** The parts of the mock with the stand-in program, given `modes` before the arguments of the mock,
  * and a preview that lets the port go, after which another listener takes the chosen port on each of
- * the first `taken` tries. */
-function standIns(taken: number, modes: string[] = []): { parts: Parts; tries: { port: number; api: string }[]; end(): Promise<void> } {
-  const tries: { port: number; api: string }[] = [];
+ * the first `taken` tries. Each try holds the very process of its mock, which Node names on its
+ * channel `child_process` as it is started. */
+function standIns(taken: number, modes: string[] = []): { parts: Parts; tries: Try[]; end(): Promise<void> } {
+  const tries: Try[] = [];
+  const started: ChildProcess[] = [];
+  const onStart = (message: unknown): void => void started.push((message as { process: ChildProcess }).process);
+  subscribe("child_process", onStart);
   const held: Listener[] = [];
   const parts: Parts = {
     command: () => [process.execPath, STAND_IN, ...modes],
     async preview(port, api, letGo) {
-      tries.push({ port, api });
+      tries.push({ port, api, child: started.at(-1)! });
       await letGo();
       if (tries.length <= taken) held.push(await listen(port));
       const server = await listen(port).catch((error: unknown) => {
@@ -74,7 +81,11 @@ function standIns(taken: number, modes: string[] = []): { parts: Parts; tries: {
       return { close: () => shut(server) };
     },
   };
-  return { parts, tries, end: async () => void (await Promise.all(held.map(shut))) };
+  const end = async (): Promise<void> => {
+    unsubscribe("child_process", onStart);
+    await Promise.all(held.map(shut));
+  };
+  return { parts, tries, end };
 }
 
 test("a port that another listener takes before the preview binds it makes the mock begin again on a new port", async () => {
@@ -85,12 +96,13 @@ test("a port that another listener takes before the preview binds it makes the m
       assert.equal(tries.length, 2);
       assert.notEqual(tries[1]!.port, tries[0]!.port);
       assert.equal(server.origin, `http://127.0.0.1:${tries[1]!.port}`);
-      assert.equal(await answers(tries[0]!.api), false, "the mock of the first try is stopped");
+      assert.equal(ended(tries[0]!.child), true, "the mock of the first try is stopped");
+      assert.equal(ended(tries[1]!.child), false, "the mock of the second try runs");
       await server.release?.(3);
     } finally {
       await server.stop();
     }
-    assert.equal(await answers(tries[1]!.api), false, "the mock is stopped with the server");
+    assert.equal(ended(tries[1]!.child), true, "the mock is stopped with the server");
   } finally {
     await end();
   }
@@ -105,7 +117,7 @@ test("where another listener takes every port that it chooses, the mock fails af
       assert.match(error.message, new RegExp(`port ${tries.at(-1)!.port} `));
       return true;
     });
-    for (const { api } of tries) assert.equal(await answers(api), false, "every mock that it started is stopped");
+    for (const { child } of tries) assert.equal(ended(child), true, "every mock that it started is stopped");
   } finally {
     await end();
   }
