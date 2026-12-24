@@ -124,6 +124,15 @@ pub trait Spawn: Send + Sync {
     /// Ends the process and every process that it started, and gives back once none runs.
     fn end(&self, process: &str) -> io::Result<()>;
 
+    /// How many bytes of its stream the process has written by now, up to the end of the last line that is
+    /// whole: what is written of a line that goes on lies after it. The lines that begin before it are those
+    /// of the past to whoever takes the process up again. A spawn that does not know, as here, says 0, and
+    /// each line counts as one that comes now.
+    fn written(&self, process: &str) -> io::Result<u64> {
+        let _ = process;
+        Ok(0)
+    }
+
     /// Takes the process up again, and gives its lines from this byte of its stream to `lines`.
     /// It changes nothing of the session. The error is of the kind `NotConnected` where the process
     /// no longer runs, and of another kind where the process was not reached and may still run, as

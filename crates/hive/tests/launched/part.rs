@@ -6317,6 +6317,66 @@ fn an_answer_in_the_reading_after_a_restart_goes_to_no_request_that_the_session_
     }
 }
 
+/// A part that starts again reads the stream of its session from the start. A request that the session
+/// closed before is given to nobody a second time, though the daemon still holds its call, and one that
+/// still waits is given once.
+#[test]
+fn a_part_that_starts_again_tells_only_the_requests_that_still_wait() {
+    for asks_again in [false, true] {
+        let home = Home::new("launched-part-past").expect("a folder");
+        let _ends = Ends(home.folder().to_owned());
+        let kit = installed(home.folder());
+        let mut steps = vec![
+            Step::Start { resumed_from: None },
+            Step::Await(Awaited::FollowUp),
+            asks("call-1", "Bash"),
+            Step::Stop,
+        ];
+        if asks_again {
+            steps.extend([asks("call-1", "Bash"), Step::Await(Awaited::Answer)]);
+        }
+        steps.extend([Step::Await(Awaited::FollowUp), Step::End { exit: 0 }]);
+        let daemon = Daemon::new(home.folder()).with_kit(&kit, steps);
+        let held = HeldLater::default();
+        held.0.store(true, Ordering::SeqCst);
+        let part = |taken: &Arc<Taken>| {
+            part_observing(
+                held.clone(),
+                every_seam(home.folder()),
+                Arc::clone(taken) as Arc<dyn Intake>,
+                helper(&kit, AGAIN_MOST),
+                &[Capability::AnswerPermission],
+            )
+        };
+        let taken = Arc::new(Taken::default());
+        let first = part(&taken);
+        let (daemon, launched, session, folder, taken) = asking_of(&home, daemon, first, taken);
+        let expected = if asks_again { 2 } else { 1 };
+        daemon.within("the session has asked, and its turn ended", || {
+            taken.requested(session).len() == expected
+                && stream_lines(&folder)
+                    .iter()
+                    .any(|line| line.contains("\"type\":\"result\""))
+        });
+        drop(launched);
+        let past = stream_lines(&folder).len();
+        let taken = Arc::new(Taken::default());
+        let mut again = part(&taken);
+        daemon.start(&mut again);
+        daemon.within("the stream is read again", || taken.count(session) >= past);
+        let waits = || taken.requested(session).len() == expected - 1;
+        daemon.within(
+            "what still waits is told: look at caught_up in crates/hive-claude/src/launch/control.rs, and at written in spawn.rs",
+            waits,
+        );
+        assert_eq!(
+            taken.requested(session),
+            vec!["call-1"; expected - 1],
+            "asks again: {asks_again}"
+        );
+    }
+}
+
 /// An answer that no keeper takes is given up at the bound of the tries. It never went out, so it is
 /// told as not reached. Another answer that then waits for the keeper is told by which record the
 /// harness was answered, though a try of it came to nothing before.

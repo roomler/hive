@@ -565,6 +565,31 @@ mod windows {
     }
 }
 
+/// The byte after the last line feed of `file`, and 0 where it holds none or is not there. It is read
+/// from its end, since a stream grows long.
+fn whole_lines(file: &Path) -> io::Result<u64> {
+    let mut file = match File::open(file) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        opened => opened?,
+    };
+    let mut end = file.seek(SeekFrom::End(0))?;
+    let mut bytes = Vec::new();
+    while end > 0 {
+        let begins = end.saturating_sub(TAIL);
+        file.seek(SeekFrom::Start(begins))?;
+        bytes.clear();
+        (&mut file).take(end - begins).read_to_end(&mut bytes)?;
+        if let Some(at) = bytes.iter().rposition(|byte| *byte == b'\n') {
+            return Ok(begins + u64::try_from(at).map_err(io::Error::other)? + 1);
+        }
+        end = begins;
+    }
+    Ok(0)
+}
+
+/// How many bytes one read takes, from the end of a stream on, in the search for its last whole line.
+const TAIL: u64 = 64 * 1024;
+
 /// Gives the lines of the stream's file in the folder `process` from byte `from` to its end.
 fn replay(process: &str, from: u64, lines: &dyn Lines) -> io::Result<()> {
     let mut file = File::open(Path::new(process).join(STREAM))?;
@@ -809,6 +834,10 @@ impl Spawn for KeeperSpawn {
         }
     }
 
+    fn written(&self, process: &str) -> io::Result<u64> {
+        whole_lines(&Path::new(process).join(STREAM))
+    }
+
     fn attach(&self, process: &str, from: u64, lines: Arc<dyn Lines>) -> io::Result<()> {
         let (error, keeper) = match reach_of(process) {
             Ok(reach) => match follow(self, process, &reach, from, Arc::clone(&lines)) {
@@ -841,7 +870,7 @@ mod tests {
     use hive_testkit::runner::home::Home;
     use hive_testkit::runner::process::Deadline;
 
-    use super::{Given, KeeperSpawn, Untold, answer_of, io, told};
+    use super::{Given, KeeperSpawn, STREAM, TAIL, Untold, answer_of, io, told, whole_lines};
     use crate::daemon::diagnostics::Diagnostics;
     use crate::daemon::launched::keeper::{Tell, write_tell};
     use crate::daemon::sources::SystemClock;
@@ -858,6 +887,33 @@ mod tests {
         let error = told(&mut words.as_slice()).expect_err("it is not taken");
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert!(!Untold::is(&error));
+    }
+
+    /// The end of a stream is that of its last whole line, however long the line that goes on after it.
+    #[test]
+    fn the_end_of_a_stream_is_that_of_its_last_whole_line() {
+        let home = Home::new("spawn-whole-lines").expect("a folder");
+        let file = home.folder().join(STREAM);
+        assert_eq!(whole_lines(&file).expect("no stream is an empty one"), 0);
+        let long = "a".repeat(usize::try_from(TAIL).expect("a small number") + 7);
+        for (words, end) in [
+            (String::new(), 0),
+            ("a".into(), 0),
+            ("a\n".into(), 2),
+            ("a\nb\n".into(), 4),
+            ("a\nb".into(), 2),
+            (long.clone(), 0),
+            (format!("a\n{long}"), 2),
+            (format!("{long}\nb"), TAIL + 8),
+        ] {
+            std::fs::write(&file, &words).expect("the stream");
+            assert_eq!(
+                whole_lines(&file).expect("it reads"),
+                end,
+                "{} bytes",
+                words.len()
+            );
+        }
     }
 
     /// A stream that was given whole stays so, whatever a later follower of it does, and one that

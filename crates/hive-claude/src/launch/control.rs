@@ -67,9 +67,13 @@
 //! the sink what the line says once a later look finds the call ([`ClaudeControl::look_again`]). Where
 //! the call never comes, as where its hook failed, the request is raised without it, in the turn of
 //! the session that its context names ([`ClaudeControl::raise`]). So is one whose line does not read
-//! whole, though it waits for an answer. A
-//! stream read again from its start holds many requests of calls that ended long ago: each leaves the
-//! control with the line that closed it, and no look finds it.
+//! whole, though it waits for an answer.
+//!
+//! A session taken up again gives its stream from the start, with the requests of calls that ended long
+//! ago. The control takes the end of the stream as it stands then ([`super::spawn::Spawn::written`]), once,
+//! so that a stream that grows meanwhile does not put it off, and holds back each request that it reads
+//! before that end. Each leaves the control with the line that closed it, and nobody is asked of it. Those
+//! that still wait at that end are told there, as those that come after it are told as they come.
 //!
 //! An answer to no request that waits, one already answered, one that the session closed, or one
 //! of another session, sends nothing and is refused with [`ControlError::Gone`]: what it answers
@@ -87,7 +91,7 @@ use std::fs;
 use std::hash::BuildHasher;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use hive_adapter::{
@@ -224,6 +228,9 @@ struct Asked {
     answering: bool,
     /// The line that asked, where nobody was told of the request when it was read.
     early: Option<Arc<Early>>,
+    /// Whether the reading of the stream has not come yet to the end that it had as the session was taken
+    /// up, so that a later line may close the request.
+    held_back: bool,
 }
 
 impl Asked {
@@ -312,6 +319,16 @@ fn observed(
         observed = Some(stream::observe(declaration, input, session, cx));
     });
     observed
+}
+
+/// Takes the line `early` from the request of `call` in `session`. False where it waits no longer, or
+/// where the call was asked for again.
+fn told(open: &Open, session: &str, call: &str, early: &Arc<Early>) -> bool {
+    let mut open = open.lock().unwrap_or_else(PoisonError::into_inner);
+    open.get_mut(session)
+        .and_then(|calls| calls.get_mut(call))
+        .and_then(|asked| asked.early.take_if(|kept| Arc::ptr_eq(kept, early)))
+        .is_some()
 }
 
 /// The control of Claude Code.
@@ -435,6 +452,8 @@ impl ClaudeControl {
             sink,
             key,
             open: Arc::clone(&self.open),
+            until: 0,
+            behind: AtomicBool::new(false),
             limited: Mutex::default(),
         });
         let process = self
@@ -480,6 +499,7 @@ impl ClaudeControl {
             let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
             open.iter()
                 .flat_map(|(session, calls)| calls.iter().map(move |call| (session, call)))
+                .filter(|(_, (_, asked))| !asked.held_back)
                 .filter_map(|(session, (call, asked))| {
                     let early = asked.early.as_ref()?;
                     Some((
@@ -543,11 +563,7 @@ impl ClaudeControl {
     /// Looks at the request of the line `early` no more. False where it waits no longer, or where the
     /// call was asked for again.
     fn told(&self, session: &str, call: &str, early: &Arc<Early>) -> bool {
-        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        open.get_mut(session)
-            .and_then(|calls| calls.get_mut(call))
-            .and_then(|asked| asked.early.take_if(|kept| Arc::ptr_eq(kept, early)))
-            .is_some()
+        told(&self.open, session, call, early)
     }
 
     /// The request that waits in the session under the id of its call, of the tool `tool` where one
@@ -855,6 +871,10 @@ struct Reader {
     /// The requests of the sessions that wait for Hive's answer, which the line opens or closes
     /// before the sink takes what it says.
     open: Open,
+    /// Where the stream ended as the session was taken up, by its bytes, and 0 for one that starts.
+    until: u64,
+    /// Whether the reading has not come to `until` yet.
+    behind: AtomicBool,
     /// The last reading of each window, by its time and the share by which it was ordered.
     limited: Mutex<BTreeMap<LimitWindow, (Timestamp, u32)>>,
 }
@@ -863,7 +883,7 @@ impl Reader {
     /// Opens or closes the requests that wait in the session, as the line says, and tells the context of
     /// those that it closes before anybody was told of them. Gives the call and the id of the request that
     /// the line opens.
-    fn wait(&self, line: &[u8]) -> Option<(String, String)> {
+    fn wait(&self, line: &[u8], held_back: bool) -> Option<(String, String)> {
         let waits = stream::waits(line)?;
         let mut opened = None;
         let mut gone: Vec<(String, Asked)> = Vec::new();
@@ -882,6 +902,7 @@ impl Reader {
                     waiting,
                     answering: false,
                     early: None,
+                    held_back,
                 };
                 calls.insert(call, asked);
             }
@@ -918,6 +939,35 @@ impl Reader {
         };
         if let Some((early, waiting)) = left {
             early.unasked(call, &waiting);
+        }
+    }
+
+    /// Tells the sink of each request that waits at the end of the stream as it stood when the session was
+    /// taken up, once the reading came there. The context hears of one that still tells no request.
+    fn caught_up(&self) {
+        if !self.behind.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let waiting: Vec<(String, String, Arc<Early>)> = {
+            let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+            open.get_mut(&self.key)
+                .into_iter()
+                .flatten()
+                .filter_map(|(call, asked)| {
+                    asked.held_back = false;
+                    let early = Arc::clone(asked.early.as_ref()?);
+                    Some((call.clone(), asked.waiting.request.clone(), early))
+                })
+                .collect()
+        };
+        for (call, request, early) in waiting {
+            if let Some(observed) = early.look() {
+                if told(&self.open, &self.key, &call, &early) {
+                    self.sink.take(observed);
+                }
+            } else if !self.observing.unheard() {
+                self.leave(&call, &request);
+            }
         }
     }
 
@@ -990,6 +1040,11 @@ impl Reader {
 
 impl Lines for Reader {
     fn line(&self, at: u64, line: &[u8]) {
+        let of_the_past = at < self.until;
+        if !of_the_past {
+            // The line that reached the end may have been given to a reader before this one.
+            self.caught_up();
+        }
         let stated = {
             let mut version = self.version.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(named) = stream::init_version(line, &self.session) {
@@ -997,11 +1052,11 @@ impl Lines for Reader {
             }
             version.clone()
         };
-        let opened = self.wait(line);
+        let opened = self.wait(line, of_the_past);
         let input = Input::new(&Source::LaunchStream, line).with_stated(stated.as_ref());
         let observed = observed(&self.declaration, &self.session, &*self.observing, input);
         if let Some(mut observed) = observed {
-            let early = opened.filter(|_| !requests(&observed));
+            let early = opened.filter(|_| of_the_past || !requests(&observed));
             if let Some((call, request)) = &early {
                 let kept = Early {
                     declaration: self.declaration.clone(),
@@ -1013,6 +1068,12 @@ impl Lines for Reader {
                 };
                 self.keep(call, request, Some(Arc::new(kept)));
             }
+            if of_the_past && early.is_some() {
+                observed
+                    .events
+                    .retain(|event| !matches!(event.data, Data::PermissionRequested(_)));
+                observed.asked.clear();
+            }
             let events = std::mem::take(&mut observed.events).into_iter();
             observed.events = events
                 .filter_map(|event| self.limit(at, line, event, &mut observed.skipped))
@@ -1020,10 +1081,15 @@ impl Lines for Reader {
             self.sink.take(observed);
             // Kept before it is said, so that no look comes too early for it.
             if let Some((call, request)) = early
+                && !of_the_past
                 && !self.observing.unheard()
             {
                 self.leave(&call, &request);
             }
+        }
+        let ends = u64::try_from(line.len()).map_or(u64::MAX, |len| at.saturating_add(len));
+        if of_the_past && ends.saturating_add(1) >= self.until {
+            self.caught_up();
         }
     }
 }
@@ -1117,6 +1183,7 @@ impl Control for ClaudeControl {
         let session = ExternalId::from_reported(&held.session).map_err(|_| ControlError::Gone)?;
         let version =
             HarnessVersion::from_reported(&held.version).map_err(|_| ControlError::Gone)?;
+        let until = self.seams.spawn.written(&held.process).map_err(attached)?;
         self.none_waits(&held.session);
         let lines: Arc<dyn Lines> = Arc::new(Reader {
             declaration: self.declaration.clone(),
@@ -1126,6 +1193,8 @@ impl Control for ClaudeControl {
             sink,
             key: held.session.clone(),
             open: Arc::clone(&self.open),
+            until,
+            behind: AtomicBool::new(until > 0),
             limited: Mutex::default(),
         });
         self.seams

@@ -1311,6 +1311,8 @@ struct Recorder {
     attach_fails: Mutex<Option<std::io::ErrorKind>>,
     /// The texts that the environment of the latest process that it started states.
     stated: Mutex<Vec<(String, String)>>,
+    /// How many bytes of whole lines it says that a process has written.
+    written: AtomicU64,
 }
 
 impl Recorder {
@@ -1324,6 +1326,7 @@ impl Recorder {
             lines: Mutex::default(),
             attach_fails: Mutex::default(),
             stated: Mutex::default(),
+            written: AtomicU64::new(0),
         })
     }
 
@@ -1338,6 +1341,7 @@ impl Recorder {
             lines: Mutex::default(),
             attach_fails: Mutex::default(),
             stated: Mutex::default(),
+            written: AtomicU64::new(0),
         })
     }
 
@@ -1431,6 +1435,10 @@ impl Spawn for Recorder {
     fn end(&self, process: &str) -> std::io::Result<()> {
         self.see(format!("end {process}"));
         Ok(())
+    }
+
+    fn written(&self, _process: &str) -> std::io::Result<u64> {
+        Ok(self.written.load(Ordering::SeqCst))
     }
 
     fn attach(&self, process: &str, from: u64, lines: Arc<dyn Lines>) -> std::io::Result<()> {
@@ -3352,6 +3360,103 @@ fn a_request_that_waits_no_longer_is_not_told_late() {
     let (control, spawn, _) = read_in(&scratch, Arc::new(Standing));
     spawn.write(&asks);
     assert_eq!(control.look_again(&|_| true), []);
+}
+
+/// A session that is taken up again gives its stream from the start. A request that closed before the end
+/// that the stream had then is told to nobody, though Hive holds its call now, and the context hears of
+/// it. One that waits at that end is told there, once, and not before, whatever is looked at meanwhile.
+/// Where the reading gives no line that ends there, it is told with the first line after it. That end stays
+/// where it was though the stream grows, and what comes after it is told as it comes.
+#[test]
+fn a_request_of_the_past_is_told_only_where_it_waits_at_the_end_of_the_stream() {
+    let asks = |request: &str, call: &str| can_use(request, "Bash", call, &json!({}));
+    let closes = json!({ "type": "control_cancel_request", "request_id": "req-1" });
+    let past = [asks("req-1", "toolu_1"), closes, asks("req-2", "toolu_1")];
+    let past = past.map(|line| serde_json::to_vec(&line).unwrap());
+    let given: usize = past.iter().map(|line| line.len() + 1).sum();
+    for reached in [true, false] {
+        // Where it is not reached, the end counts a line that the reading does not give.
+        let end = if reached { given } else { given + 7 };
+        let scratch = Scratch::new("control-past");
+        let daemon = Arc::new(HeldLater::default());
+        daemon.holds.store(true, Ordering::SeqCst);
+        let spawn = Recorder::reporting(Some(VERSION));
+        let control = control_seeing(
+            &scratch,
+            Arc::clone(&spawn) as Arc<dyn Spawn>,
+            program(),
+            &[Capability::AnswerPermission],
+            Arc::clone(&daemon) as Arc<dyn Observing>,
+        );
+        let launched = control.launch(launch_in(&scratch), &token(VERSION), Arc::new(Nowhere));
+        let reach = launched.unwrap().reach;
+        spawn.written.store(end as u64, Ordering::SeqCst);
+        let sink = Arc::new(AnswersAtOnce::default());
+        control
+            .reattach(&reach, Arc::clone(&sink) as Arc<dyn Sink>)
+            .unwrap();
+        spawn.written.store(u64::MAX, Ordering::SeqCst);
+        let lines = spawn.latest();
+        let mut at = 0;
+        for (n, line) in past.iter().enumerate() {
+            assert_eq!(control.look_again(&|_| true), []);
+            assert_eq!(told_of(&sink).0, 0, "before line {n}");
+            lines.line(at, line);
+            at += line.len() as u64 + 1;
+        }
+        assert_eq!(
+            told_of(&sink).0,
+            usize::from(reached),
+            "look at caught_up in crates/hive-claude/src/launch/control.rs"
+        );
+        let request = Unheard {
+            session: id(NEW),
+            call: "toolu_1".into(),
+        };
+        assert_eq!(*daemon.unasked.lock().unwrap(), [(request, true)]);
+        let closes = json!({ "type": "control_cancel_request", "request_id": "req-2" });
+        for (line, told) in [(closes, 1), (asks("req-3", "toolu_1"), 2)] {
+            lines.line(end as u64, &serde_json::to_vec(&line).unwrap());
+            assert_eq!(told_of(&sink).0, told, "after the end: {line}");
+        }
+        assert_eq!(control.look_again(&|_| true), []);
+        assert_eq!(told_of(&sink).0, 2);
+    }
+}
+
+/// A request of the past that waits at the end of the stream, and whose call Hive does not hold, is looked
+/// at again from then on.
+#[test]
+fn a_request_of_the_past_whose_call_is_not_held_is_looked_at_from_the_end_on() {
+    let scratch = Scratch::new("control-past-early");
+    let daemon = Arc::new(HeldLater::default());
+    let spawn = Recorder::reporting(Some(VERSION));
+    let control = control_seeing(
+        &scratch,
+        Arc::clone(&spawn) as Arc<dyn Spawn>,
+        program(),
+        &[Capability::AnswerPermission],
+        Arc::clone(&daemon) as Arc<dyn Observing>,
+    );
+    let launched = control.launch(launch_in(&scratch), &token(VERSION), Arc::new(Nowhere));
+    let reach = launched.unwrap().reach;
+    let asks = serde_json::to_vec(&can_use("req-1", "Bash", "toolu_1", &json!({}))).unwrap();
+    // One more whole line of two bytes and its line feed.
+    spawn.written.store(asks.len() as u64 + 4, Ordering::SeqCst);
+    let sink = Arc::new(AnswersAtOnce::default());
+    control
+        .reattach(&reach, Arc::clone(&sink) as Arc<dyn Sink>)
+        .unwrap();
+    let lines = spawn.latest();
+    lines.line(0, &asks);
+    assert_eq!(control.look_again(&|_| true), []);
+    assert_eq!(daemon.unheard.load(Ordering::SeqCst), 0);
+    lines.line(asks.len() as u64 + 1, b"{}");
+    assert_eq!(daemon.unheard.load(Ordering::SeqCst), 1);
+    assert_eq!(control.look_again(&|_| true).len(), 1);
+    daemon.holds.store(true, Ordering::SeqCst);
+    assert_eq!(control.look_again(&|_| true), []);
+    assert_eq!(told_of(&sink).0, 1);
 }
 
 /// The last turn of the session `NEW`, as Hive holds it.
