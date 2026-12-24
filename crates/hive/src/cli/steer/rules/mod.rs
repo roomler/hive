@@ -132,8 +132,16 @@ fn said(call: &mut Call<'_, '_>, code: Code, sentence: &str) -> Code {
 /// The word of `--seen` where nobody had confirmed any rules.
 const NONE: &str = "none";
 
+/// What a script names of what the person read. The confirmation itself is made of the answer that is shown.
+struct Named {
+    /// The hash of the rules.
+    rules: BodyRef,
+    /// The event of the confirmation that stood then, or `None` where nobody had confirmed any rules.
+    seen: Option<EventId>,
+}
+
 /// What a script confirms, by the words of `call`, or `None` where they name nothing.
-fn named_by(call: &Call<'_, '_>) -> Result<Option<ConfirmRulesRequest>, &'static str> {
+fn named_by(call: &Call<'_, '_>) -> Result<Option<Named>, &'static str> {
     let (hash, seen) = match (call.parsed.one("--hash"), call.parsed.one("--seen")) {
         (None, None) => return Ok(None),
         (Some(hash), Some(seen)) => (hash, seen),
@@ -162,7 +170,7 @@ fn named_by(call: &Call<'_, '_>) -> Result<Option<ConfirmRulesRequest>, &'static
             "--seen takes the id of an event, or none, as the last line of hive steer rules gives it."
         })?),
     };
-    Ok(Some(ConfirmRulesRequest { rules, seen }))
+    Ok(Some(Named { rules, seen }))
 }
 
 /// The word of `--seen` for `command`.
