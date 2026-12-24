@@ -9,6 +9,7 @@ pub mod carry;
 pub mod conversation;
 pub mod hooks;
 pub mod launch;
+pub mod offers;
 pub mod render;
 pub mod reply;
 pub mod sessions;

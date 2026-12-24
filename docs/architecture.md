@@ -378,7 +378,7 @@ Candidate building blocks, all existing and maintained as of December 2026:
 | telemetry in and out | none: OTLP over HTTP as JSON, written by hand | the `opentelemetry` crates are not yet 1.0, and their SDK reads the real clock and makes ids at random. The daemon takes in what a harness sends, and the export sends traces and metrics |
 | secrets | `keyring`, `age` | active |
 | matching patterns in text | `aho-corasick`, `regex` | mature. Many patterns in one pass over a text |
-| pseudo-terminal | `portable-pty` | only for harnesses with no structured interface |
+| pseudo-terminal | `portable-pty` | for harnesses with no structured interface, and for the harness's own screen that block B71 shows the person. Hive never reads what is drawn there |
 | git | the `git` command | simpler and safer than a library for worktrees |
 
 ## 9. Reuse
@@ -413,7 +413,7 @@ Claude Code's own background-session view covers one harness on one machine, and
 
 Two more findings shaped decisions:
 
-- **Screen-scraping harness terminals is a dead end.** A well-known project built on it was archived. Structured streams and hooks come first, and a pseudo-terminal is the last resort.
+- **Screen-scraping harness terminals is a dead end.** A well-known project built on it was archived. Structured streams and hooks come first, and a pseudo-terminal is the last resort. The screen of a harness that block B71 shows the person is no source of anything: Hive shows it and never reads it, so nothing is scraped.
 - **The established durable-workflow engines each need a server or a server database.** A few young Rust libraries run in-process on SQLite. All of them were previews or below 1.0 in December 2026, and all define workflows as code. Hive's workflows are files, and they stand on its own event log. See [the engine](concepts/workflow.md#the-engine).
 
 ## 10. What this replaces
@@ -436,7 +436,7 @@ Existing data is imported, not thrown away: the handoff archive, coordinator sta
 - An agent loop, a tool set or a compaction scheme.
 - A new skill format, a new tool protocol or a new agent protocol. Agent Skills, MCP and ACP exist.
 - A replicated transcript store, leases, promotion or failover.
-- A peer-to-peer viewer, a remote terminal, a remote desktop or any media transport. Carriers that exist are used.
+- A peer-to-peer viewer, a remote terminal, a remote desktop or any media transport. Carriers that exist are used. The terminal of block B71 is none of these: it shows the screen of a harness that runs on the node of the daemon.
 - A general workflow language. Six step kinds, and a script step for the rest.
 - A policy language for secrets. Scope lists come first.
 - A model in the path of a secret check. The sanitizer is code.

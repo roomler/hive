@@ -1,6 +1,6 @@
 # Later: several people, teleport, remote control
 
-Three things are wanted and are not in the five phases: use by several people, moving running work to another machine, and controlling a session from somewhere else. This page says how each would work, what today's design already carries toward it, and what has to stay true now so that it remains cheap later.
+Three things are wanted and are not in the five phases: use by several people, moving running work to another machine, and controlling a session from somewhere else. One part of the third is in the plan: block B71 attaches to a session of this node in phase 3. This page says how each would work, what today's design already carries toward it, and what has to stay true now so that it remains cheap later.
 
 None of it is built before the phase it depends on is in daily use. The first Hive took on a team server and a remote viewer before it could show what one session cost. See [the two lessons](architecture.md#1-two-lessons).
 
@@ -146,10 +146,10 @@ flowchart TB
 | Level | Gives | Works for | Built from |
 |---|---|---|---|
 | **1 · answer and steer** | answer needs-you items, send a prompt, interrupt, stop, rotate, teleport | every session whose adapter can steer | the API and the web UI, reachable from outside, and a push or chat connector for the phone |
-| **2 · attach** | the harness's own screen, to read and to type into | sessions Hive launched in a terminal it holds, and harnesses with an attach command of their own | a pseudo-terminal held by the node agent and relayed through the daemon |
+| **2 · attach** | the harness's own screen, to read and to type into | sessions Hive launched in a terminal it holds, and harnesses with an attach command of their own | a pseudo-terminal. For a session of this node Hive holds it beside the daemon, which is block B71 of the [build plan](plan.md#3--launch). For one of another node its node agent holds it, and the daemon relays it |
 | **3 · open the machine** | a shell or the desktop of the node | anything else: a session the person started in their own terminal, a vendor's login in a browser, a program with no command line | a carrier that already exists. Hive does not build one |
 
-Level 1 is worth the most and costs the least. On the measured day a tree of agents waited two hours in total for seven prompts. It belongs with the inbox in phase 2. Levels 2 and 3 need nodes and come after phase 4.
+Level 1 is worth the most and costs the least. On the measured day a tree of agents waited two hours in total for seven prompts. It belongs with the inbox in phase 2. Level 2 comes in phase 3 for the sessions that Hive launched on this node. For the sessions of other nodes it needs a node agent, and comes with level 3 after phase 4.
 
 ### Roomler as a carrier
 
@@ -170,7 +170,8 @@ The rule from the architecture stands: no code dependency in either direction. H
 
 - **Every remote command is an event with an actor.**
 - **Attach is a permission of its own**, separate from watching, and switched on per node.
-- **An open terminal is outside the interceptor's rules.** [Interceptors](concepts/interceptor.md) see what an agent's tools do. They do not see what a person types into a shell. Level 3 is as powerful as the user account on the node.
+- **Hive shows the screen of a session and never reads it.** What Hive knows of an attached session comes from hooks, the status line, telemetry and the transcript.
+- **An open terminal is outside the interceptor's rules.** [Interceptors](concepts/interceptor.md) see what an agent's tools do. They do not see what a person types into a shell. An attached session runs the harness, whose own shell mode the person can use. What its hooks see there is what the first task of block B71 has to show, and whatever does not hold is said before the terminal opens. Level 3 is as powerful as the user account on the node.
 - **The node agent dials out.** Remote control opens no port on a node.
 - **Only declared carriers.** Hive uses the carriers a landscape names. Whether a remote terminal into a company's machine is allowed is that company's decision, and Hive does not route around it.
 - **A harness's own remote control stays.** Where a vendor's app can continue a session, that keeps working, and Hive records the session like any other.
@@ -182,7 +183,9 @@ The rule from the architecture stands: no code dependency in either direction. H
 | answer and steer from outside | the inbox, tokens on the API | phase 2 |
 | a guest | tokens with roles | after phase 3 |
 | teleport | node agents | after phase 4 |
-| attach, open the machine | node agents, a carrier | after phase 4 |
+| attach, to a session of this node | the launch of sessions | phase 3, block B71 |
+| attach, to a session of another node | node agents | after phase 4 |
+| open the machine | node agents, a carrier | after phase 4 |
 | a team home | people and membership, a server database | after phase 3, when someone needs it |
 | linked homes | an exchange format | not planned |
 

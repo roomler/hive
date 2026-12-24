@@ -4,7 +4,9 @@
 //! `plan/owners.toml` says which.
 
 pub mod accounts;
+pub mod attach;
 pub mod cli;
+pub mod converse;
 pub mod daemon;
 pub mod doctor;
 pub mod enforce;

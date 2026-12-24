@@ -561,6 +561,24 @@ B51 = [".hive/**", "plan/next.mjs", "justfile (land)"]
 
 B52 = []
 
+# The person's decision of 2026-12-25 added these two blocks to phase 3, with the next free numbers of
+# the plan. What they change in the folders of other blocks is made in their names, as their open
+# points say.
+B70 = [
+  "crates/hive-claude/src/offers/**",
+  "crates/hive/src/converse/**",
+  "crates/hive/tests/converse/**",
+  "ui/src/converse/**",
+  "ui/tests/converse/**",
+]
+
+B71 = [
+  "crates/hive/src/attach/**",
+  "crates/hive/tests/attach/**",
+  "ui/src/attach/**",
+  "ui/tests/attach/**",
+]
+
 # 4 · Spread
 
 B53 = ["crates/hive/src/node/**", "crates/hive-api/src/node_link/**", "crates/hive-store/src/queue/**"]
