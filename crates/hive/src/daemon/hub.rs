@@ -6411,6 +6411,7 @@ mod tests {
     use hive_core::id::{AgentId, ExternalId, NodeId, PersonId, ProjectId, RunId};
     use hive_core::spine::{Agent, AgentOutcome, check_agents};
     use hive_core::time::{Duration, Timestamp};
+    use hive_router::shadow::writer::OfRoutes;
     use hive_store::contract::{
         Entry, MemoryStore, Position, Reader, Scope, Store, StoreError, StoreId,
     };
@@ -6665,7 +6666,7 @@ mod tests {
             &self,
             facts: &hive_router::shadow::decide::Facts,
             _: Option<&hive_core::place::Folder>,
-        ) -> Option<hive_router::contract::Policy> {
+        ) -> OfRoutes {
             let tier = hive_core::placement::Tier::Standard;
             let dials = if self.0 {
                 vec![hive_router::contract::Dial::new(
@@ -6679,7 +6680,7 @@ mod tests {
             } else {
                 Vec::new()
             };
-            Some(hive_router::contract::Policy::new(tier, dials))
+            OfRoutes::By(hive_router::contract::Policy::new(tier, dials))
         }
     }
 
@@ -6755,10 +6756,10 @@ mod tests {
             &self,
             facts: &hive_router::shadow::decide::Facts,
             checkout: Option<&hive_core::place::Folder>,
-        ) -> Option<hive_router::contract::Policy> {
+        ) -> OfRoutes {
             self.asked.fetch_add(1, Ordering::SeqCst);
             if self.none.load(Ordering::SeqCst) {
-                return None;
+                return OfRoutes::NoRoutes;
             }
             super::Policies::policy(&Dialled(true), facts, checkout)
         }
@@ -6820,6 +6821,48 @@ mod tests {
                 "a pass that was handed over is asked for again only by a later job"
             );
         }
+    }
+
+    /// Policies of a test by which every launch would wait.
+    struct Waiting(hive_router::rules::ways::Why);
+
+    impl super::Policies for Waiting {
+        fn policy(
+            &self,
+            _: &hive_router::shadow::decide::Facts,
+            _: Option<&hive_core::place::Folder>,
+        ) -> OfRoutes {
+            OfRoutes::Waits(self.0.clone())
+        }
+    }
+
+    /// A session whose launch would wait is decided by nothing, and the writer keeps why. Once the
+    /// policies change, the next pass decides it (the module doc of `router.rs`, The policy of a
+    /// session).
+    #[test]
+    fn a_session_whose_launch_would_wait_is_kept_with_the_reason_until_the_policies_change() {
+        let start = Timestamp::from_unix_millis(1_893_484_800_000).expect("a time");
+        let clock = Arc::new(SimulatedClock::new(start));
+        let (mut hub, bearer) = hub(&clock);
+        let why = hive_router::rules::ways::Why::NeverLoaded {
+            file: "/work/shop/.hive/router.toml".to_owned(),
+        };
+        hub.define_policies(Arc::new(Waiting(why.clone())));
+        let hook = r#"{"hook_event_name":"SessionStart","session_id":"s1","cwd":"/work/shop","source":"startup"}"#;
+        let (status, _) = ask(&mut hub, &bearer, "POST", "/hooks/claude-code", hook);
+        assert_eq!(status, 200);
+        assert!(pass(&mut hub), "the hook asks for a pass");
+        let kept: Vec<_> = (super::lock(&hub.routing.shadow).shadow.waiting().values())
+            .cloned()
+            .collect();
+        assert_eq!(kept, [why]);
+        assert_eq!(router_kinds(&mut hub, &bearer), ["undecided"]);
+        assert_eq!(shadow_decisions(&mut hub, &bearer).len(), 0);
+
+        hub.define_policies(Arc::new(Dialled(true)));
+        assert!(pass(&mut hub), "new policies ask for a pass");
+        assert_eq!(router_kinds(&mut hub, &bearer), ["decided"]);
+        assert_eq!(super::lock(&hub.routing.shadow).shadow.waiting().len(), 0);
     }
 
     /// A source of randomness of a test that gives nothing while `dry`.

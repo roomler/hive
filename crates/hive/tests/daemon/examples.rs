@@ -47,6 +47,7 @@ use hive_core::placement::Tier;
 use hive_core::time::{Duration, Timestamp};
 use hive_router::contract::{Dial, Policy};
 use hive_router::shadow::decide::Facts;
+use hive_router::shadow::writer::OfRoutes;
 use hive_store::contract::{Appended, Position, Writer};
 use hive_store::ingest::Home as Ids;
 use hive_store::sqlite::SqliteStore;
@@ -705,7 +706,7 @@ struct Dialled {
 }
 
 impl Policies for Dialled {
-    fn policy(&self, facts: &Facts, _: Option<&hive_core::place::Folder>) -> Option<Policy> {
+    fn policy(&self, facts: &Facts, _: Option<&hive_core::place::Folder>) -> OfRoutes {
         let dials = if self.dial {
             vec![Dial::new(
                 facts.found.harness().clone(),
@@ -717,7 +718,7 @@ impl Policies for Dialled {
         } else {
             Vec::new()
         };
-        Some(Policy::new(Tier::Standard, dials))
+        OfRoutes::By(Policy::new(Tier::Standard, dials))
     }
 }
 

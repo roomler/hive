@@ -36,8 +36,10 @@
 //!
 //! **The policy of a session** is the one that the snapshot of the registry that stands gives its
 //! project, with the router file of the checkout of its workspace as its own where the tree knows
-//! that checkout (D15 of B19, [`Policies`]). Where the daemon reads the files of the person, the
-//! snapshot is the one that stands when the job decides, and the writer first asks the registry
+//! that checkout (D15 of B19, [`Policies`]). While files disagree about that project, it is the policy
+//! by which a launch of the same work would be placed, and where that launch would wait the session is
+//! undecided and the writer keeps why (`hive_router::rules::ways`). Where the daemon reads the files
+//! of the person, the snapshot is the one that stands when the job decides, and the writer first asks the registry
 //! for the checkout of the workspace of each subject, once for each workspace in a run of the
 //! daemon (`Checkouts::below`): so a session that starts below a checkout, a worker in it, and a
 //! session that the start decides after a restart, before any hook made that checkout a root of
@@ -46,7 +48,7 @@
 //! the way to it anew, and asks for no folder on another machine: beside itself where the folder
 //! resolved when it was recorded, and on this node alone where it did not ([`Asks`]). The policies
 //! and the writer's memory are kept under one lock ([`Writing`]), so a new snapshot, which makes
-//! the writer forget its refusals and the sessions that had no policy (D16 of B19), cannot come
+//! the writer forget its refusals and the sessions that waited (D16 of B19), cannot come
 //! between the policies by which a job decides and what it keeps. Where the ledger holds a subject
 //! with more than one shadow decision, which no writer writes, the daemon says how many in its log
 //! ([`Ledger::twice`]), once each time the count rises.
@@ -66,12 +68,12 @@ use hive_core::clock::{Clock, Entropy, draw};
 use hive_core::event::{Event, EventId};
 use hive_core::id::{NodeId, SessionId, WorkspaceId};
 use hive_core::place::Folder;
-use hive_router::contract::{NoPlacement, Policy};
+use hive_router::contract::NoPlacement;
 use hive_router::rules::files;
 use hive_router::shadow::decide::{Facts, ShadowEvent};
 use hive_router::shadow::drift::Spellings;
 use hive_router::shadow::ledger::{Ledger, Subject};
-use hive_router::shadow::writer::Shadow;
+use hive_router::shadow::writer::{OfRoutes, Shadow};
 use hive_store::contract::StoreError;
 use hive_store::ingest::places::Resolve;
 use hive_store::projections::cost::Cost;
@@ -181,9 +183,10 @@ impl Routed<'_> {
 /// The policies by which the writer of shadow mode decides a session: those of one snapshot of the
 /// registry (`defined.rs`), or none.
 pub trait Policies: Send + Sync {
-    /// The policy of a session's facts, the checkout of its workspace being `checkout` where the
-    /// tree knows it, or `None` where there is none and the session waits.
-    fn policy(&self, facts: &Facts, checkout: Option<&Folder>) -> Option<Policy>;
+    /// What the routes give the request of a session's facts, the checkout of its workspace being
+    /// `checkout` where the tree knows it: its policy, or that there is none or why a launch of it would
+    /// wait, and then the session waits.
+    fn policy(&self, facts: &Facts, checkout: Option<&Folder>) -> OfRoutes;
 }
 
 /// The writer of shadow mode: its memory, and the policies of the snapshot of the registry that
@@ -209,8 +212,8 @@ impl fmt::Debug for Writing {
 pub struct NoPolicies;
 
 impl Policies for NoPolicies {
-    fn policy(&self, _: &Facts, _: Option<&Folder>) -> Option<Policy> {
-        None
+    fn policy(&self, _: &Facts, _: Option<&Folder>) -> OfRoutes {
+        OfRoutes::NoRoutes
     }
 }
 

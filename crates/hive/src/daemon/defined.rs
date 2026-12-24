@@ -124,10 +124,10 @@ use hive_registry::file::{Files, Root, Standing, repository_of};
 use hive_registry::kinds::{self, accounts, inbox, prices, project, role, router};
 use hive_registry::registry::{Origin, Registry, Snapshot};
 use hive_registry::version::SCAN_EVERY_MS;
-use hive_router::contract::Policy;
 use hive_router::rules::files;
-use hive_router::rules::order::Levels;
-use hive_router::shadow::decide::Facts;
+use hive_router::rules::ways::Ways;
+use hive_router::shadow::decide::{Facts, request};
+use hive_router::shadow::writer::OfRoutes;
 use hive_router::tiers::{UNPRICED, cost_of};
 use hive_store::ingest::Home;
 use hive_store::ingest::attribute::Declarations;
@@ -203,7 +203,7 @@ impl Defined {
             },
             prices: list.map(|list| list.table),
             declarations: Arc::new(Declared::of(snapshot, ids.node, places)),
-            policies: Arc::new(Policied::of(snapshot, places)),
+            policies: Arc::new(Policied::of(snapshot, ids.unfiled, places)),
             rules: rules_file::of_snapshot(snapshot, folder),
             standing: Arc::new(standing),
         }
@@ -211,22 +211,29 @@ impl Defined {
 }
 
 /// The policies of one snapshot by which the writer of shadow mode decides a session (`router.rs`):
-/// the policy that the router files of the snapshot give the project of the session's run at the
-/// time of its start (`hive_router::rules::files::policy`), with the router file of the checkout
-/// of its workspace as its own where the snapshot holds that checkout as a root (D15 of B19). A
-/// checkout is known by the key of its spelling on the node of the home, as a declared folder is.
+/// the policy that the router files of the snapshot give the request of the session, in the project of
+/// its run at the time of its start (`hive_router::rules::ways`), or why its launch would wait, with
+/// the router file of the checkout of its workspace as its own where the snapshot holds that checkout
+/// as a root (D15 of B19). A checkout is known by the key of its spelling on the node of the home, as a declared folder is.
 ///
 /// The writer asks it at each hook that starts a session or a worker, so it reads the price table
-/// of its snapshot once, and the levels of the files of each project, with its own checkout or
-/// none, once (`hive_router::rules::files::levels`): a policy is then those levels priced at the
-/// time of the session's start, as `files::policy` makes it. What it keeps grows with the projects
+/// of its snapshot once, and the ways up of each project, with its own checkout or none, once
+/// (`hive_router::rules::files::ways`): a policy is then the levels of the way that holds for the
+/// request, priced at the time of the session's start. What it keeps grows with the projects
 /// and the checkouts of the snapshot, never with the log.
+///
+/// A run stays in the project of its start. So a session that started in a folder without a project file
+/// stays under the home's project for unfiled work, also once the person wrote that file and the folder
+/// is a checkout of another project. That checkout is none of the session's then, and the session is
+/// placed as before. Where its file did not load, the checkout stays the session's own: a session may
+/// have broken it, and then the session waits.
 pub struct Policied {
     snapshot: Arc<Snapshot>,
+    unfiled: ProjectId,
     system: System,
     checkouts: BTreeMap<String, Origin>,
     prices: Option<prices::PriceList>,
-    levels: Mutex<BTreeMap<OfProject, Option<Levels>>>,
+    ways: Mutex<BTreeMap<OfProject, Arc<Ways>>>,
 }
 
 /// A project, with the key of the spelling of its own checkout where the session names one.
@@ -234,8 +241,8 @@ type OfProject = (ProjectId, Option<String>);
 
 impl Policied {
     /// The policies of `snapshot`, its checkouts spelled on `places`, the file system of the node
-    /// of the home.
-    pub fn of(snapshot: &Arc<Snapshot>, places: &dyn Resolve) -> Self {
+    /// of the home, which keeps the project `unfiled` for unfiled work.
+    pub fn of(snapshot: &Arc<Snapshot>, unfiled: ProjectId, places: &dyn Resolve) -> Self {
         let system = places.system();
         let checkouts = snapshot
             .roots()
@@ -252,36 +259,40 @@ impl Policied {
             .collect();
         Self {
             snapshot: Arc::clone(snapshot),
+            unfiled,
             system,
             checkouts,
             prices: prices::of(snapshot),
-            levels: Mutex::new(BTreeMap::new()),
+            ways: Mutex::new(BTreeMap::new()),
         }
     }
 }
 
 impl Policies for Policied {
-    fn policy(&self, facts: &Facts, checkout: Option<&Folder>) -> Option<Policy> {
+    fn policy(&self, facts: &Facts, checkout: Option<&Folder>) -> OfRoutes {
         let own = checkout.and_then(|folder| {
             let key = Spelling::of(self.system, folder).key().to_owned();
-            self.checkouts.contains_key(&key).then_some(key)
+            let origin = self.checkouts.get(&key)?;
+            let filed_later = facts.project == self.unfiled
+                && project::project_of(&self.snapshot, origin).is_some();
+            (!filed_later).then_some(key)
         });
-        let levels = self
-            .levels
+        let ways = self
+            .ways
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .entry((facts.project, own.clone()))
             .or_insert_with(|| {
                 let origin = own.as_ref().and_then(|key| self.checkouts.get(key));
-                files::levels(&self.snapshot, facts.project, origin)
+                Arc::new(files::ways(&self.snapshot, facts.project, origin))
             })
-            .clone()?;
+            .clone();
         let cost = |model: &DialSetting| {
             self.prices.as_ref().map_or(UNPRICED, |list| {
                 cost_of(&list.table, model, facts.started_at)
             })
         };
-        Some(levels.policy(&cost))
+        ways.of(&request(facts), &cost).into()
     }
 }
 
@@ -597,6 +608,7 @@ impl Watching {
             registry: Arc::clone(&self.registry),
             added: Arc::clone(&self.added),
             node: self.ids.node,
+            unfiled: self.ids.unfiled,
             files: Arc::clone(&self.files),
             places: Arc::clone(&self.places),
             home: self.home.clone(),
@@ -671,6 +683,7 @@ struct Below {
     registry: Arc<Mutex<Registry>>,
     added: Arc<AtomicU64>,
     node: NodeId,
+    unfiled: ProjectId,
     files: Arc<dyn Files>,
     places: Arc<dyn Resolve>,
     home: PathBuf,
@@ -727,7 +740,8 @@ impl Checkouts for Below {
         {
             return Arc::clone(policies);
         }
-        let policies: Arc<dyn Policies> = Arc::new(Policied::of(&snapshot, self.places.as_ref()));
+        let policies: Arc<dyn Policies> =
+            Arc::new(Policied::of(&snapshot, self.unfiled, self.places.as_ref()));
         *policied = Some((snapshot, Arc::clone(&policies)));
         policies
     }
@@ -1666,26 +1680,16 @@ mod tests {
         }
     }
 
-    /// The policies of a snapshot decide a session of a project by the router file of the checkout
-    /// of its workspace alone, where the snapshot holds that checkout as a root (D15 of B19): the
-    /// project `shop` has two checkouts, whose files name two default tiers, and a session in the
-    /// second is placed by the second's. A checkout is known by the key of its spelling on the node
-    /// of the home, so on Windows a checkout spelled in another case and with the other separator
-    /// is the same checkout, and on Linux it is none. Where no checkout of the snapshot is named,
-    /// the files of every checkout make one level, and the first checkout's default stands.
-    #[test]
-    fn the_policies_of_a_snapshot_take_the_router_file_of_the_checkout_of_the_workspace() {
+    /// A session of the harness that Hive ships dials for, in a project, with no role.
+    fn facts_of(project: ProjectId) -> Facts {
         use hive_core::id::{AgentId, RunId, SessionId, WorkspaceId};
-        use hive_core::placement::{Placement, PlacementFields, Tier};
-        use hive_registry::file::Memory;
-        use hive_router::shadow::decide::Facts;
+        use hive_core::placement::{Placement, PlacementFields};
 
-        let shop: ProjectId = project_id(5).parse().expect("an id");
-        let facts = Facts {
+        Facts {
             session: SessionId::new(start(), [0x21; RANDOM_BYTES]),
             agent: AgentId::new(start(), [0x22; RANDOM_BYTES]),
             run: RunId::new(start(), [0x23; RANDOM_BYTES]),
-            project: shop,
+            project,
             started_at: start(),
             role: None,
             found: Placement::new(PlacementFields::Observed {
@@ -1697,7 +1701,129 @@ mod tests {
                 account: None,
             })
             .expect("an observed placement"),
+        }
+    }
+
+    fn policy_of(given: OfRoutes) -> hive_router::contract::Policy {
+        match given {
+            OfRoutes::By(policy) => policy,
+            other => panic!("{other:?} and no policy"),
+        }
+    }
+
+    /// While files disagree about a project, each session is decided by its own request: by the way
+    /// that gives it the lowest tier (`hive_router::rules::ways`). The home keeps `clients` and
+    /// `play`, and a worktree of the shop says that its parent is `play`. A router file that never
+    /// loaded in the checkout of the session makes it wait, and the reason names the file.
+    #[test]
+    fn a_session_whose_files_disagree_is_decided_by_its_own_request_or_waits_with_the_reason() {
+        use hive_core::id::ReportedName;
+        use hive_core::placement::Tier;
+        use hive_core::spine::AgentRole;
+        use hive_registry::file::Memory;
+        use hive_router::rules::ways::Why;
+
+        let [clients, play, shop] =
+            [7, 8, 9].map(|number| project_id(number).parse::<ProjectId>().expect("an id"));
+        let (memory, home) = (Memory::new(), Path::new("/home/hive"));
+        let write = |file: PathBuf, text: String| memory.write(&file, text.as_bytes());
+        let rules = |session: &str, worker: &str| {
+            format!(
+                "[default]\ntier = \"{session}\"\n\n[[rule]]\nname = \"look\"\n\
+                 match = {{ kind = \"explore\" }}\ntier = \"{worker}\"\n"
+            )
         };
+        for (name, id, rules) in [
+            ("clients", clients, rules("fast", "deep")),
+            ("play", play, rules("max", "standard")),
+        ] {
+            let folder = home.join("projects").join(name);
+            write(folder.join("project.toml"), format!("id = \"{id}\"\n"));
+            write(folder.join("router.toml"), rules);
+        }
+        let declare = |checkout: &str, parent: &str| {
+            let text = format!("id = \"{shop}\"\nname = \"shop\"\nparent = \"{parent}\"\n");
+            let file = Path::new(checkout).join(".hive").join("project.toml");
+            write(file, text);
+        };
+        let git = |checkout: &str| Path::new(checkout).join(".git");
+        write(
+            git("/work/shop").join("HEAD"),
+            "ref: refs/heads/main\n".to_owned(),
+        );
+        write(
+            git("/work/tree"),
+            "gitdir: /work/shop/.git/worktrees/tree\n".to_owned(),
+        );
+        declare("/work/shop", "clients");
+        declare("/work/tree", "clients");
+
+        let unfiled = ids().unfiled;
+        let session = facts_of(shop);
+        let mut worker = session.clone();
+        worker.role = Some(AgentRole::Reported {
+            name: ReportedName::from_reported("Explore").expect("a name"),
+        });
+        let given = |facts: &Facts, checkout: &str| {
+            let roots = [
+                Root::Home(home.to_owned()),
+                Root::Repository("/work/shop".into()),
+                Root::Repository("/work/tree".into()),
+            ];
+            let snapshot = hive_registry::registry::load(&kinds::every(), &roots, &memory);
+            let policies = Policied::of(&Arc::new(snapshot), unfiled, &On(System::Linux));
+            let folder = Folder::new(checkout.to_owned()).expect("a folder");
+            policies.policy(facts, Some(&folder))
+        };
+        let tier = |facts: &Facts| {
+            let policy = policy_of(given(facts, "/work/tree"));
+            let tiered = hive_router::rules::matcher::matched(&policy, &request(facts));
+            tiered.tier
+        };
+        assert_eq!((tier(&session), tier(&worker)), (Tier::Fast, Tier::Deep));
+        declare("/work/tree", "play");
+        assert_eq!(
+            (tier(&session), tier(&worker)),
+            (Tier::Fast, Tier::Standard),
+            "the session by the way of clients, and the worker by the one of play"
+        );
+
+        let broken = Path::new("/work/tree").join(".hive").join("router.toml");
+        write(broken.clone(), "[[rule]\n".to_owned());
+        let why = Why::NeverLoaded {
+            file: broken.display().to_string(),
+        };
+        assert_eq!(given(&session, "/work/tree"), OfRoutes::Waits(why));
+
+        // A session that started before the folder had a project file is placed as before.
+        let before = facts_of(unfiled);
+        let policy = policy_of(given(&before, "/work/shop"));
+        assert_eq!(policy.default, Tier::Standard, "the shipped file's");
+        // Where that file does not load it waits, as does the session of the shop.
+        let file = Path::new("/work/shop").join(".hive").join("project.toml");
+        write(file.clone(), "id = \n".to_owned());
+        let why = Why::Unknown {
+            file: file.display().to_string(),
+        };
+        for facts in [&before, &session] {
+            assert_eq!(given(facts, "/work/shop"), OfRoutes::Waits(why.clone()));
+        }
+    }
+
+    /// The policies of a snapshot decide a session of a project by the router file of the checkout
+    /// of its workspace alone, where the snapshot holds that checkout as a root (D15 of B19): the
+    /// project `shop` has two checkouts, whose files name two default tiers, and a session in the
+    /// second is placed by the second's. A checkout is known by the key of its spelling on the node
+    /// of the home, so on Windows a checkout spelled in another case and with the other separator
+    /// is the same checkout, and on Linux it is none. Where no checkout of the snapshot is named,
+    /// the files of every checkout make one level, and the first checkout's default stands.
+    #[test]
+    fn the_policies_of_a_snapshot_take_the_router_file_of_the_checkout_of_the_workspace() {
+        use hive_core::placement::Tier;
+        use hive_registry::file::Memory;
+
+        let shop: ProjectId = project_id(5).parse().expect("an id");
+        let facts = facts_of(shop);
         let cases = [
             (
                 System::Windows,
@@ -1743,12 +1869,10 @@ mod tests {
                 &memory,
             ));
             assert_eq!(snapshot.problems(), &[], "the files of the test load");
-            let policies = Policied::of(&snapshot, &On(system));
+            let policies = Policied::of(&snapshot, ids().unfiled, &On(system));
             for (checkout, tier) in asked {
                 let folder = Folder::new(checkout.to_owned()).expect("a folder");
-                let policy = policies
-                    .policy(&facts, Some(&folder))
-                    .unwrap_or_else(|| panic!("a policy on {system:?} for {checkout}"));
+                let policy = policy_of(policies.policy(&facts, Some(&folder)));
                 assert_eq!(policy.default, tier, "on {system:?}, in {checkout}");
                 let own = (tier == Tier::Deep).then(|| Origin::Root(roots[1].clone()));
                 assert_eq!(
@@ -1757,7 +1881,7 @@ mod tests {
                     "the policy is the one that the files of the snapshot give"
                 );
             }
-            let policy = policies.policy(&facts, None).expect("a policy");
+            let policy = policy_of(policies.policy(&facts, None));
             assert_eq!(
                 policy.default,
                 Tier::Fast,
