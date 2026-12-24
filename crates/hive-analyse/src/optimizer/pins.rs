@@ -111,11 +111,7 @@ const BLANKS: [char; 2] = [' ', '\t'];
 impl Pins {
     /// Reads the pins of a file.
     pub(super) fn of(whole: &str) -> Self {
-        let lines: Vec<&str> = whole
-            .split_inclusive('\n')
-            .map(|line| line.strip_suffix('\n').unwrap_or(line))
-            .map(|line| line.strip_suffix('\r').unwrap_or(line))
-            .collect();
+        let lines = lines_of(whole);
         let read = marks(whole, &lines).and_then(|marks| {
             if marks.is_empty() {
                 return Ok(vec![false; lines.len()]);
@@ -156,6 +152,21 @@ impl Pins {
             doubt: Some(doubt),
         }
     }
+}
+
+/// Whether Hive can tell for sure what each line of a file is, so that no line of code is taken for a
+/// line of the text.
+pub(super) fn is_plain(whole: &str) -> bool {
+    plain(&lines_of(whole)).is_ok()
+}
+
+/// The lines of a file without their ends.
+fn lines_of(whole: &str) -> Vec<&str> {
+    whole
+        .split_inclusive('\n')
+        .map(|line| line.strip_suffix('\n').unwrap_or(line))
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect()
 }
 
 /// The marks of a file with their lines, in their order.

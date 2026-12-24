@@ -243,7 +243,7 @@ fn says_so(words: &str) -> bool {
 }
 
 /// Whether a text holds one of some words, whatever the case of its letters.
-fn has_one(words: &str, known: &[&str]) -> bool {
+pub(crate) fn has_one(words: &str, known: &[&str]) -> bool {
     let lower = words.replace('\u{2019}', "'").to_lowercase();
     let mut single = lower.split(|sign: char| !sign.is_alphanumeric() && sign != '\'');
     single.any(|word| known.contains(&word))

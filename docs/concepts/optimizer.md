@@ -51,7 +51,12 @@ Two rules are the same where the words and the signs are, and only the blanks be
 
 ## Propose
 
-A proposal is a diff with a saving attached: tokens per request, times requests per day, times the price. It prefers moving to deleting.
+Hive tells much and proposes little. Every finding is told, with its lines, what shows it and what to look at. By itself it proposes nothing: a line that looks needless may be the exception that somebody wrote down after an incident, and no code can tell. So code proposes a change in two cases alone, in which nothing is lost whatever the line means:
+
+- **a path to a file that git says was renamed** is written anew, in the form in which the old one stood, where the item is plainly an instruction with that one path in it, as *read* or *see*
+- **an item that stands twice in a row in one list of one file** stands there once, where nothing hangs on it
+
+A proposal is a diff with a saving attached: tokens per request, times requests per day, times the price. What becomes of any other line is the person's to decide, or that of a session that the person asks. Moving is better than deleting:
 
 ```mermaid
 flowchart LR
@@ -61,7 +66,7 @@ flowchart LR
     Q -- "applies to a few paths" --> P["move to a rule scoped<br/>to those paths"]
     Q -- "a fact or a piece of history" --> B["move to the knowledge base:<br/>found by search"]
     Q -- "true for several projects, or of a machine" --> U["move to the right owner:<br/>a parent project, or the node"]
-    Q -- "refers to something gone" --> D["propose deletion,<br/>with the evidence"]
+    Q -- "refers to something gone" --> D["look why it went:<br/>the line may say it"]
 ```
 
 Memory gets the same treatment within its size limit: merge near-duplicates, drop entries about things that no longer exist, promote an entry every session needs into the project prompt, demote a rarely relevant one to the knowledge base.
@@ -76,7 +81,7 @@ Shortening an instruction file is the riskiest edit in a project. A line that lo
 - **Masked text is in no proposal.** A change that touches a line in which the [sanitizer](sanitizer.md) hid something is not proposed.
 - **Moves before deletions.** Text that moves to a skill or a path-scoped rule is still there when it is needed.
 - **Small batches.** One instruction file and at most five changes with forty lines in all, so that an effect can be traced to its cause.
-- **Watched afterwards.** The version of each layer comes with what a session was given, which [no kind holds yet](event.md#what-no-kind-holds-yet). After a change the [analyser](analyser.md) watches failure and escalation rates for the roles that read the file, and proposes the revert when they rise.
+- **Watched afterwards.** The version of each layer comes with what a session was given, which [no kind holds yet](event.md#what-no-kind-holds-yet). After a change the [analyser](analyser.md) watches failure and escalation rates for the roles that read the file. When they rise, that is told beside the change, and the person takes it back with the diff that the log holds, turned round.
 - **The personal file belongs to the person.** Proposals for it never come from a project's agents or from a detector that a project added, and are never visible to anyone else.
 
 ## The largest lever is not the file
