@@ -146,17 +146,26 @@ impl InForce {
 
     /// Whether a rule may answer `asker` at all.
     fn may_answer(&self, asker: &Asker<'_>) -> bool {
-        (asker.at)().is_some_and(|at| {
-            let asked = (asker.run, &at);
-            let of = place::of(
-                &self.confirmed,
-                &self.stopped,
-                (&self.projects, &self.given),
-                asked,
-                asker.found,
-            );
-            of.is_some()
-        })
+        self.place_of(asker).is_some()
+    }
+
+    /// The project in which the rules answer `asker`, where any of them that answers holds in it.
+    pub(super) fn answers_in(&self, asker: &Asker<'_>) -> Option<ProjectId> {
+        let project = self.place_of(asker)?;
+        let upwards = self.upwards(project);
+        let mut answering = self.rules.iter().filter(|rule| rule.form.answers());
+        (answering.any(|rule| holds(rule, &upwards))).then_some(project)
+    }
+
+    /// The project that was confirmed for the place where `asker` asks ([`place::of`]).
+    fn place_of(&self, asker: &Asker<'_>) -> Option<ProjectId> {
+        place::of(
+            &self.confirmed,
+            &self.stopped,
+            (&self.projects, &self.given),
+            (asker.run, &(asker.at)()?),
+            asker.found,
+        )
     }
 
     /// The project `project` and those above it in the tree, nearest first.
