@@ -254,6 +254,11 @@ const FORMS: &[(&str, Asks)] = &[
         "secrets helper",
         Asks::Left("it gives a session with a grant the value, which the suite holds by itself"),
     ),
+    (
+        "steer launch",
+        Asks::Left("it starts a session of a harness"),
+    ),
+    ("steer prompt", Asks::Left("it gives a session a prompt")),
     ("steer stop", Asks::Left("it stops a session")),
     ("steer pause", Asks::Left("it interrupts a turn")),
     // With `--confirm` it writes, so that is not run.
