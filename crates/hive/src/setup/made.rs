@@ -199,6 +199,8 @@ static HOME: &[Made] = &[
     is_told("checkouts.json", |_, bytes| {
         told::object(bytes, &["checkouts", "version"])
     }),
+    // One that named none, set aside before the next is written.
+    file("checkouts.json.broken"),
     files(counts),
     // `<name of the task>.<part>.xml`, for as long as Windows registers the start at logon.
     files(|name| name.starts_with(install::NAME) && name.ends_with(".xml")),

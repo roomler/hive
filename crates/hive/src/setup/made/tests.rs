@@ -23,6 +23,7 @@ const MADE: &[&str] = &[
     "watch.json.new",
     "checkouts.json",
     "checkouts.json.new",
+    "checkouts.json.broken",
     "daemon.lock",
     "hive-daemon-0badcafe.task.xml",
     "logs/daemon.log",
