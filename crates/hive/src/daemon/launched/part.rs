@@ -62,7 +62,14 @@
 //! the command is tried again after a pause that grows from [`AGAIN_FIRST`] to [`AGAIN_LONGEST`], and
 //! the later commands of that session wait, while those of the other sessions go on. So does the
 //! wait for a keeper that takes a connection and says nothing: it holds the thread of its own
-//! session alone. Such a thread starts with a command and ends once none is left. A keeper that
+//! session alone. Such a thread starts with a command and ends once none is left. Where a fault ends
+//! it before that, the log says so, and the thread that the next command of the session starts takes
+//! first the prompts and stops that it left, in their order, a prompt that reached its session once by
+//! its id. It takes each a second time and no more, so that one at which the thread ends each time holds
+//! up no other, and what it leaves then is for the next start of the part. A stop that nobody took back by a
+//! later prompt does not lie until a next command: it is taken again at once, that one time. An interrupt lets go
+//! of every prompt that was left, those that were taken twice among them, since nothing more is to begin, and
+//! of the stop that such a prompt took back. They are said as not sent. A keeper that
 //! does not answer is asked for [`ACT_MOST`] at the most: a prompt is then given up, and a stop is
 //! left to the next start of the part. What a running part does not do of a command whose record is
 //! kept, it says in the daemon's log, and so does a start of a prompt or a stop that an earlier
@@ -2284,9 +2291,11 @@ pub(super) mod left {
 enum Word {
     /// A command.
     Act(Act),
-    /// The thread of the session has done each of the commands that it was given, which were this
-    /// many.
-    Idle(SessionId, u64),
+    /// The thread of the session, with its number ([`Hand::number`]), has done each of the commands
+    /// that it was given, which were this many.
+    Idle(SessionId, u64, u64),
+    /// A fault ended the thread of the session with that number.
+    Gone(SessionId, u64),
     /// The part stops.
     Shut,
 }
@@ -2299,13 +2308,28 @@ struct Hands {
     /// Where the thread of a session says that it is idle.
     words: Sender<Word>,
     threads: BTreeMap<SessionId, Hand>,
+    /// How many threads of sessions started.
+    started: u64,
+    /// The commands that a thread was given which a fault ended, by the events that record them: what is
+    /// kept of them is for the next thread of their session.
+    left: BTreeMap<SessionId, BTreeSet<EventId>>,
+    /// The commands at which two threads ended, by the events that record them: what is kept of them is for
+    /// the next start of the part, unless an interrupt lets go of it first.
+    twice: BTreeMap<SessionId, BTreeSet<EventId>>,
 }
 
 /// The thread of one session.
 struct Hand {
     acts: Sender<Act>,
+    /// Which of the threads that started it is, since a word of one may come once another took its
+    /// place.
+    number: u64,
     /// How many commands it was given.
     given: u64,
+    /// Those of them that no thread was given before, by the events that record them.
+    first: BTreeSet<EventId>,
+    /// Those that a thread was given before.
+    again: BTreeSet<EventId>,
     thread: JoinHandle<()>,
 }
 
@@ -2315,6 +2339,9 @@ impl Hands {
             worker,
             words,
             threads: BTreeMap::new(),
+            started: 0,
+            left: BTreeMap::new(),
+            twice: BTreeMap::new(),
         }
     }
 
@@ -2327,7 +2354,19 @@ impl Hands {
         for word in told {
             match word {
                 Word::Act(act) => self.give(act),
-                Word::Idle(session, done) => idle(&mut self.threads, session, done),
+                Word::Idle(session, number, done) => {
+                    if self.is_that(session, number) {
+                        idle(&mut self.threads, session, done);
+                    }
+                }
+                Word::Gone(session, number) => {
+                    if self.is_that(session, number) {
+                        self.gone(session);
+                        if self.stop_left(session) {
+                            self.start(session, None);
+                        }
+                    }
+                }
                 Word::Shut => break,
             }
         }
@@ -2340,26 +2379,64 @@ impl Hands {
         }
     }
 
+    /// Whether the thread of `session` that is given its commands now is the one with that number.
+    fn is_that(&self, session: SessionId, number: u64) -> bool {
+        (self.threads.get(&session)).is_some_and(|hand| hand.number == number)
+    }
+
     /// Gives `act` to the thread of its session, which starts where none runs.
     fn give(&mut self, mut act: Act) {
         let session = act.what.session();
+        let event = act.record.event;
         if let Some(hand) = self.threads.get_mut(&session) {
-            hand.given += 1;
             match hand.acts.send(act) {
-                Ok(()) => return,
+                Ok(()) => {
+                    hand.given += 1;
+                    hand.first.insert(event);
+                    return;
+                }
                 // The thread ended before its time: another takes its place.
                 Err(SendError(unsent)) => act = unsent,
             }
-            self.threads.remove(&session);
+            self.gone(session);
         }
+        self.start(session, Some(act));
+    }
+
+    /// Starts the thread of `session`, where none runs, with what an ended thread of it left and with `act`.
+    fn start(&mut self, session: SessionId, act: Option<Act>) {
+        let mut all = self.left_in(session);
+        self.left.remove(&session);
+        let again: BTreeSet<EventId> = all.iter().map(|act| act.record.event).collect();
+        let first: BTreeSet<EventId> = act.iter().map(|act| act.record.event).collect();
+        if let Some(act) = act {
+            // An interrupt is done before the prompts that were left, which are not sent then, and behind the
+            // last stop, so that it does not count as one that the person stopped the session after.
+            let place = if matches!(act.what, What::Interrupt(_)) {
+                last_stop(&all).map_or(0, |stop| stop + 1)
+            } else {
+                all.len()
+            };
+            all.insert(place, act);
+        }
+        let left = LeftByFaults {
+            again: again.clone(),
+            twice: self.twice.get(&session).cloned().unwrap_or_default(),
+        };
+        let given = u64::try_from(all.len()).unwrap_or(u64::MAX);
         let (acts, taken) = mpsc::channel();
-        let _ = acts.send(act);
+        for act in all {
+            let _ = acts.send(act);
+        }
+        self.started += 1;
+        let number = self.started;
         let (worker, words) = (Arc::clone(&self.worker), self.words.clone());
         let started = std::thread::Builder::new()
             .name("hive-launched-session".into())
             .spawn(move || {
-                worker.run(session, &taken, &|done| {
-                    let _ = words.send(Word::Idle(session, done));
+                let _tells = TellsFault(words.clone(), session, number);
+                worker.run(session, left, &taken, &|done| {
+                    let _ = words.send(Word::Idle(session, number, done));
                 });
             });
         match started {
@@ -2368,7 +2445,10 @@ impl Hands {
                     session,
                     Hand {
                         acts,
-                        given: 1,
+                        number,
+                        given,
+                        first,
+                        again,
                         thread,
                     },
                 );
@@ -2376,6 +2456,68 @@ impl Hands {
             Err(error) => self.worker.diagnostics.say(format!(
                 "launched: a command of the session {session} is not done, since no thread starts for it: {error}"
             )),
+        }
+    }
+
+    /// Lets the thread of `session` go, which ended before its time. Where a fault ended it, and not the
+    /// stop of the part, that is said, and what it was given for the first time is left to the next
+    /// thread of the session, and the rest to the next start of the part.
+    fn gone(&mut self, session: SessionId) {
+        let Some(hand) = self.threads.remove(&session) else {
+            return;
+        };
+        drop(hand.acts);
+        if hand.thread.join().is_ok() {
+            return;
+        }
+        self.left.entry(session).or_default().extend(hand.first);
+        self.twice.entry(session).or_default().extend(hand.again);
+        self.worker.diagnostics.say(format!(
+            "launched: a fault ended the thread that does the commands of the session {session}; what it left undone is taken again once, a stop now and a prompt with the next command of the session, and what is left after that by the next start of the daemon"
+        ));
+    }
+
+    /// Whether an ended thread of `session` left a stop to the next one that no later prompt of a person
+    /// took back.
+    fn stop_left(&self, session: SessionId) -> bool {
+        let left = self.left_in(session);
+        last_stop(&left).is_some_and(|stop| {
+            !left[stop..]
+                .iter()
+                .any(|act| matches!(act.what, What::Prompt(.., true)))
+        })
+    }
+
+    /// The prompts and stops kept in the folder of `session` that a thread of it left as a fault ended
+    /// it, in the order in which they were recorded. One that a thread took again is no more among them.
+    fn left_in(&self, session: SessionId) -> Vec<Act> {
+        (self.left.get(&session)).map_or_else(Vec::new, |left| self.worker.kept_of(session, left))
+    }
+}
+
+/// The place of the last stop of `acts`.
+fn last_stop(acts: &[Act]) -> Option<usize> {
+    acts.iter()
+        .rposition(|act| matches!(act.what, What::Stop(_)))
+}
+
+/// The commands that ended threads of a session left, by the events that record them.
+#[derive(Default)]
+struct LeftByFaults {
+    /// Those that this thread takes again.
+    again: BTreeSet<EventId>,
+    /// Those at which two threads ended, which it does not take.
+    twice: BTreeSet<EventId>,
+}
+
+/// Tells the thread of the part, as it is dropped by a panic, that a fault ended the thread of this
+/// session with this number.
+struct TellsFault(Sender<Word>, SessionId, u64);
+
+impl Drop for TellsFault {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.0.send(Word::Gone(self.1, self.2));
         }
     }
 }
@@ -2426,6 +2568,8 @@ struct Queue {
     said: Option<String>,
     /// Whether the session was stopped, and only its stream is still taken.
     ended: bool,
+    /// The commands that earlier threads of the session left as a fault ended them.
+    left: LeftByFaults,
 }
 
 impl Queue {
@@ -2460,10 +2604,11 @@ impl Queue {
     }
 
     /// The first act is done or given up, or another goes ahead of it: what is first now is tried
-    /// at `now`, and nothing is counted of it yet.
+    /// at `now`, and nothing is counted of it yet. What an earlier thread left stays known.
     fn next(&mut self, now: u64) {
         *self = Self {
             acts: std::mem::take(&mut self.acts),
+            left: std::mem::take(&mut self.left),
             again: Again {
                 at: now,
                 ..Again::default()
@@ -2525,9 +2670,18 @@ enum Tried {
 impl Worker {
     /// Does each act of the session `session` that is handed, until the part shuts, in their order,
     /// each once the one before it is done or given up (the module doc). `idle` is told, with how
-    /// many it was handed, each time that none is left.
-    fn run(&self, session: SessionId, taken: &Receiver<Act>, idle: &dyn Fn(u64)) {
-        let mut queue = Queue::default();
+    /// many it was handed, each time that none is left. `left` names what earlier threads left.
+    fn run(
+        &self,
+        session: SessionId,
+        left: LeftByFaults,
+        taken: &Receiver<Act>,
+        idle: &dyn Fn(u64),
+    ) {
+        let mut queue = Queue {
+            left,
+            ..Queue::default()
+        };
         let mut handed = 0;
         let mut counted = Counted::new(&*self.clock);
         loop {
@@ -2687,7 +2841,17 @@ impl Worker {
                     )),
                 }
             }
-            What::Interrupt(_) => self.interrupt(session),
+            What::Interrupt(_) => {
+                // Who interrupts the turn wants none of what the ended threads left to begin.
+                let left = std::mem::take(&mut queue.left);
+                for other in self.kept_of(session, &left.twice) {
+                    self.interrupted(session, &other);
+                }
+                queue.acts.retain(|other| {
+                    !left.again.contains(&other.record.event) || !self.interrupted(session, other)
+                });
+                self.interrupt(session)
+            }
             What::Answer(_, answer) => self.answer(session, answer, act.record.event, queue),
             What::Stop(_) => {
                 let before = queue.ended;
@@ -2805,6 +2969,36 @@ impl Worker {
         act.left()
             .map_err(|act| self.not_done(session, &act, why))
             .ok()
+    }
+
+    /// The commands of `events` that are kept in the folder of the session `session`, in the order in which
+    /// they were recorded.
+    fn kept_of(&self, session: SessionId, events: &BTreeSet<EventId>) -> Vec<Act> {
+        if events.is_empty() {
+            return Vec::new();
+        }
+        let Some(holding) = holding(&self.shared, session) else {
+            return Vec::new();
+        };
+        let mut kept = pending_in(&holding.folder, session, &self.diagnostics);
+        kept.retain(|act| events.contains(&act.record.event));
+        kept
+    }
+
+    /// Lets go of the command `act`, which an ended thread of the session `session` left, as the turn of the
+    /// session is interrupted after it, where it is a prompt, and says whether it is one. A stop that the
+    /// prompt of a person took back goes with it, or a later start would end the session.
+    fn interrupted(&self, session: SessionId, act: &Act) -> bool {
+        let What::Prompt(_, _, _, person) = act.what else {
+            return false;
+        };
+        if person && let Err(error) = self.stops_given_up(session, act, true) {
+            self.diagnostics.say(format!(
+                "launched: a stop of the session {session} that a later prompt took back is still kept ({error}), and the next start of the daemon does it"
+            ));
+        }
+        self.not_done(session, act, "its turn is interrupted first");
+        true
     }
 
     /// Says that the command `act` of the session `session` is not done, for this reason, and keeps
@@ -4014,7 +4208,10 @@ mod tests {
         });
         let hand = Hand {
             acts,
+            number: 1,
             given: 2,
+            first: BTreeSet::new(),
+            again: BTreeSet::new(),
             thread,
         };
         let mut threads = BTreeMap::from([(session, hand)]);
