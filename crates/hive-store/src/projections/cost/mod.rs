@@ -691,6 +691,32 @@ impl Cost {
 }
 
 impl Cost {
+    /// Whether anything that the projection keeps of a session says that the model was asked in it:
+    /// a request that completed, failed, was refused, was retried or fell back, a report on a
+    /// request, whether or not the request itself came, a compaction, or a reading of the status
+    /// that states a cost or a context above nothing. A session of which it keeps nothing, and one
+    /// of which it keeps only readings that state neither, says nothing of it.
+    pub fn asked_in(&self, session: SessionId) -> bool {
+        (self.of_session.get(&session).into_iter().flatten())
+            .filter_map(|id| self.held.get(id))
+            .any(|held| match held {
+                Held::Request(..)
+                | Held::Compaction(..)
+                | Held::Kind(..)
+                | Held::FellBack(..)
+                | Held::Report { .. } => true,
+                Held::Status(session, point) => (self.readings.get(session))
+                    .and_then(|readings| readings.get(point))
+                    .is_some_and(|status| {
+                        status
+                            .read
+                            .harness_cost
+                            .is_some_and(|cost| cost > Money::ZERO)
+                            || status.read.context.is_some_and(|context| context.get() > 0)
+                    }),
+            })
+    }
+
     /// Forgets the sessions of a group that folded: their chains, their readings, what each of
     /// their events gave, the reports in them and the fallbacks of their requests. A report of a
     /// forgotten session about a request of a session that stands is taken back from it as the
@@ -2247,5 +2273,163 @@ mod tests {
             folded.apply(event);
         }
         assert_eq!(folded, full, "the group comes back whole");
+    }
+
+    /// The log of one event of a session, as `add` writes it.
+    fn one(add: impl FnOnce(&mut Log, Place)) -> Vec<String> {
+        let mut log = Log::new();
+        add(&mut log, Place::of(1, 1, 1));
+        assert_eq!(log.texts.len(), 1, "one event");
+        log.texts
+    }
+
+    /// Each kind of event of the family says by itself that the model was asked in its session, and
+    /// a reading of the status does where it states a cost or a context.
+    #[test]
+    fn each_kind_alone_says_that_the_model_was_asked() {
+        let session = session_id(1);
+        let read = |cost: Option<u64>, context: Option<u64>| {
+            one(|log, place| {
+                let read = hive_core::event::session::StatusRead {
+                    harness_cost: cost.map(money),
+                    context: context.map(|context| Count::new(context).expect("a count")),
+                    context_window: Some(Count::new(200_000).expect("a count")),
+                    model: Some(dial("model-a")),
+                    ..status::tests::nothing()
+                };
+                status::tests::status(log, 1, place, read);
+            })
+        };
+        let cases = [
+            ("no event of the session", Vec::new(), false),
+            (
+                "a request",
+                one(|log, place| {
+                    log.request(1, place, "model-a", tokens(1, 1, 0, &[]), None);
+                }),
+                true,
+            ),
+            (
+                "a request that this build does not read",
+                one(|log, place| {
+                    log.request(1, place, "model-a", tokens(1, 1, 0, &[]), None);
+                    log.texts[0] = later_version(&log.texts[0]);
+                }),
+                true,
+            ),
+            (
+                "a failed request",
+                one(|log, place| {
+                    log.failed(1, place, "req-1");
+                }),
+                true,
+            ),
+            (
+                "a refused request",
+                one(|log, place| {
+                    log.refused(1, place, "req-1");
+                }),
+                true,
+            ),
+            (
+                "a retried request",
+                one(|log, place| {
+                    log.retried(1, place, "req-1");
+                }),
+                true,
+            ),
+            (
+                "a request that fell back",
+                one(|log, place| {
+                    log.fell_back(1, place, "req-1", ("model-a", "model-c"));
+                }),
+                true,
+            ),
+            (
+                "a report on a request that did not come",
+                one(|log, place| {
+                    let on = on_completed(None, None);
+                    log.report(1, Source::Telemetry, place, absent(1), on);
+                }),
+                true,
+            ),
+            (
+                "a compaction",
+                one(|log, place| {
+                    log.compacted(1, place, None);
+                }),
+                true,
+            ),
+            ("a reading that states neither", read(None, None), false),
+            (
+                "a reading that states nothing of both",
+                read(Some(0), Some(0)),
+                false,
+            ),
+            ("a reading that states a cost", read(Some(1), None), true),
+            ("a reading that states a context", read(None, Some(1)), true),
+        ];
+        for (what, texts, asked) in cases {
+            let cost = cost(&texts);
+            assert_eq!(cost.asked_in(session), asked, "{what}: Cost::asked_in");
+            assert!(!cost.asked_in(session_id(2)), "{what}, of another session");
+        }
+    }
+
+    /// What says that the model was asked goes with its event: where a reading that states nothing
+    /// takes the place of a reading that states a cost, where the event moves to another session,
+    /// and where the session folds.
+    #[test]
+    fn what_says_that_the_model_was_asked_goes_with_its_event() {
+        let (session, other) = (session_id(1), session_id(2));
+        let mut log = Log::new();
+        let place = Place::of(1, 1, 1);
+        log.failed(1, place, "req-1");
+        let moved = from_hook(&log.texts[0]).replacen(&session.to_string(), &other.to_string(), 1);
+        let mut followed = store();
+        followed
+            .append(log.texts.clone())
+            .expect("the store appends");
+        let mut cost = Cost::new(prices(), Zone::utc());
+        let reached = rebuild(&mut cost, &followed.reader()).expect("the store reads");
+        assert_eq!(
+            (cost.asked_in(session), cost.asked_in(other)),
+            (true, false)
+        );
+        followed.append(vec![moved]).expect("the store appends");
+        catch_up(&mut cost, &followed.reader(), reached.as_ref()).expect("the store reads");
+        assert_eq!(
+            (cost.asked_in(session), cost.asked_in(other)),
+            (false, true),
+            "the event stands in the other session"
+        );
+        let mut group = Group::of(run_id(1));
+        group.sessions.insert(other);
+        cost.forget(&group);
+        assert!(!cost.asked_in(other), "the session folded");
+
+        let mut log = Log::new();
+        let states = |cost: u64| hive_core::event::session::StatusRead {
+            harness_cost: Some(money(cost)),
+            ..status::tests::nothing()
+        };
+        status::tests::status(&mut log, 1, place, states(7));
+        let nothing = log.texts[0]
+            .replacen("\"source\":\"status_line\"", "\"source\":\"hook\"", 1)
+            .replacen("\"harness_cost\":7", "\"harness_cost\":0", 1);
+        let mut followed = store();
+        followed
+            .append(log.texts.clone())
+            .expect("the store appends");
+        let mut cost = Cost::new(prices(), Zone::utc());
+        let reached = rebuild(&mut cost, &followed.reader()).expect("the store reads");
+        assert!(cost.asked_in(session));
+        followed.append(vec![nothing]).expect("the store appends");
+        catch_up(&mut cost, &followed.reader(), reached.as_ref()).expect("the store reads");
+        assert!(
+            cost.status_readings(session).is_some(),
+            "the reading stands"
+        );
+        assert!(!cost.asked_in(session), "it states nothing");
     }
 }
