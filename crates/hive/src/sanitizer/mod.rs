@@ -54,8 +54,11 @@ use hive_vault::vault::Vault;
 
 use crate::vault::{self, By, NotOpened};
 
+mod searched;
 #[cfg(test)]
 pub(crate) mod tests;
+
+pub use searched::{Reading, Searched};
 
 /// How long a sanitizer that is closed waits before it tries again without a change of the vault,
 /// in milliseconds.

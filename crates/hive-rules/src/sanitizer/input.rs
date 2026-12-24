@@ -35,6 +35,7 @@ const NAMED: usize = 8;
 pub struct Input {
     text: Vec<u8>,
     withheld: Vec<Withheld>,
+    searched: bool,
 }
 
 /// A string that was withheld, or in which words were put that are alike for different values.
@@ -66,6 +67,17 @@ impl Input {
     /// What was withheld, in the order of the text: nothing is known by one of these strings.
     pub fn withheld(&self) -> &[Withheld] {
         &self.withheld
+    }
+
+    /// Whether the text was searched to its end as a whole, so that no part of it holds a value.
+    ///
+    /// Where it was not, each string was searched to its end by itself, and the escapes of all of them
+    /// together stand in too many orders. Across two strings a value was then looked for only as it is
+    /// written without an escape. So one that takes the marks of JSON between them can still stand
+    /// there, and whoever keeps more than one string of the text searches it again. It says nothing of
+    /// [`Input::emptied`] where something was withheld, since that is another text.
+    pub fn searched(&self) -> bool {
+        self.searched
     }
 
     /// The line with an empty string in the place of each one that was withheld, for whoever knows
@@ -112,6 +124,7 @@ pub fn input(line: &[u8], finder: &dyn Finder) -> Option<Input> {
         Input {
             text,
             withheld: vec![withheld],
+            searched: true,
         }
     }))
 }
@@ -124,6 +137,7 @@ fn string_by_string(line: &[u8], finder: &dyn Finder) -> Option<Input> {
     let mut input = Input {
         text: Vec::with_capacity(line.len()),
         withheld: Vec::new(),
+        searched: true,
     };
     let mut copied = 0;
     for (token, masked) in by_strings(line, finder, most)? {
@@ -167,8 +181,10 @@ fn string_by_string(line: &[u8], finder: &dyn Finder) -> Option<Input> {
         Masked::Clean => Some(input),
         Masked::Rewritten(rewritten) => moved(input, rewritten),
         // Each string was read to its end by itself. Only the orders of the escapes of all of them
-        // are too many, and what can be left is a value that takes the marks of JSON between two.
+        // are too many, and what can be left is a value that takes the marks of JSON between two. The
+        // answer says so.
         Masked::Held(held) => {
+            input.searched = false;
             let read = held.why() == Why::Layers && finder.find(&input.text).is_empty();
             read.then_some(input)
         }
@@ -242,7 +258,12 @@ fn told(text: Vec<u8>, places: &[Place], mut withheld: Vec<Withheld>) -> Input {
         withheld.extend(put_in(at, &text, inside.into_iter(), leaves));
     }
     withheld.sort_by_key(|one| one.at.start);
-    Input { text, withheld }
+    // What was masked in it was written over a text that was searched to its end, and searched again.
+    Input {
+        text,
+        withheld,
+        searched: true,
+    }
 }
 
 /// `input` as it is written once more, with what was withheld where it stands then, or `None` where a
@@ -629,5 +650,35 @@ mod tests {
         let now = given(&came, &finder);
         let now: Value = serde_json::from_slice(now.text()).expect("the line stays JSON");
         assert_eq!(now, json!([one, "a word", other, HANDLE]));
+    }
+
+    /// A value that takes the marks of JSON between two strings, written with an escape, is found in a line
+    /// that is searched as a whole. Where the strings of a line have too many layers together it is not,
+    /// and the answer says that the line was not searched to its end. It says so in no other case.
+    #[test]
+    fn a_line_that_was_not_searched_to_its_end_says_so() {
+        let finder = Planted::one("planted\",\"b\":\"value");
+        let call = r#"{"a":"plante\u0064","b":"value"}"#;
+        for (layers, searched) in [(2, true), (12, false)] {
+            let one = format!("\\{}", "x5c".repeat(layers));
+            let other = format!("%{}", "25".repeat(layers));
+            for beside in ["", "planted\",\"b\":\"value"] {
+                let beside = json!([one, other, beside]);
+                let came = format!("{{\"beside\":{beside},\"call\":{call}}}");
+                let now = given(&came, &finder);
+                let stands = String::from_utf8_lossy(now.text()).contains(call);
+                assert_eq!((now.searched(), stands), (searched, !searched), "{came}");
+            }
+        }
+        // A string that is held gives way to words, and what comes out is searched with them.
+        let finder = Planted::one(VALUE);
+        for came in [
+            json!([VALUE]).to_string(),
+            json!([deep(), VALUE]).to_string(),
+            json!([deep()]).to_string(),
+            format!("no JSON {}", deep()),
+        ] {
+            assert!(given(&came, &finder).searched(), "{came}");
+        }
     }
 }
