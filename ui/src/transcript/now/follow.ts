@@ -17,7 +17,8 @@
 // (`rests`), since a browser has few connections (`../read/sight.ts`). One that is shown loads again, and the
 // stream starts after that load, so no event is missed.
 //
-// A worker goes by its own end: it may work on while the turn of its host is done.
+// A worker goes by its own end: it may work on while the turn of its host is done. The title is that of the
+// session (`./title.ts`), so the conversation of a worker has none.
 
 import { type Ref, ref, type ShallowRef, shallowRef } from "vue";
 
@@ -31,6 +32,7 @@ import { RETRY_MS } from "../../shell/live/store.ts";
 import { nextMinute } from "../../shell/words.ts";
 import type { Whose } from "../place.ts";
 import { type Call, Calls } from "./calls.ts";
+import { Title, type Titled } from "./title.ts";
 
 /** The events of one page of the log. */
 const EVENTS_MOST = 1_000;
@@ -52,6 +54,8 @@ export interface Known {
 
 export interface Session {
   known: ShallowRef<Known | null>;
+  /** The title of the session, or `null` where none is known. */
+  title: ShallowRef<Titled | null>;
   /** The time that the page shows, in milliseconds since 1970, or `null` until the first load. */
   now: Ref<number | null>;
   /** Whether what is known is not what the daemon says now, as its last answer did not come. */
@@ -74,6 +78,7 @@ export function followSession(shell: Shell, whose: Whose): Session {
   const known = shallowRef<Known | null>(null);
   const now = ref<number | null>(null);
   const behind = ref(false);
+  const title = new Title(shell);
   let calls = new Calls();
   const abort = new AbortController();
   let run: RunId | null = null;
@@ -100,6 +105,7 @@ export function followSession(shell: Shell, whose: Whose): Session {
     // What ran in a turn before says nothing of one that began since: no log was read between the two.
     const before = known.value !== null && works(known.value.session, known.value.worker) ? known.value.running : null;
     known.value = knownWith(idle ? calls.running() : before);
+    if (whose.agent === null) title.follows(session);
     tick();
     shell.live.start(tree.cursor, null);
     if (!idle) {
@@ -165,6 +171,7 @@ export function followSession(shell: Shell, whose: Whose): Session {
 
   return {
     known,
+    title: title.now,
     now,
     behind,
     rests() {
@@ -175,6 +182,7 @@ export function followSession(shell: Shell, whose: Whose): Session {
     },
     stop() {
       abort.abort();
+      title.stop();
       unsubscribe();
       pacer.stop();
       cancelTick?.();

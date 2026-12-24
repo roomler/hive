@@ -31,6 +31,8 @@ class Daemon {
   /** What an answer of the log waits for. */
   log: Promise<void> | null = null;
   fails: { status: number; error: string } | null = null;
+  /** The title of the session, and who gave it. */
+  title: { text: string; by: string } | null = null;
 
   answer(target: string): Response {
     const [path = "", search = ""] = target.split("?");
@@ -39,6 +41,7 @@ class Daemon {
     if (this.fails !== null) return new Response(JSON.stringify({ error: this.fails.error, message: "no" }), { status: this.fails.status });
     const session = { session: { id: "s1", agent: "a1", generation: 1, started_at: AT, end: null }, run: "r1", state: this.state, since: AT };
     const said = (body: object): Response => new Response(JSON.stringify({ at: AT, cursor: `log.${this.events.length}`, ...body }));
+    if (path === "/v1/titles") return said({ items: this.title === null ? [] : [{ session: query.get("session"), title: { text: this.title.text }, by: this.title.by }] });
     if (path === "/v1/sessions/s1") return said({ item: session });
     if (path === "/v1/runs/r1/tree") {
       return said({ item: { run: { run: { id: "r1", name: "export" } }, sessions: [session], agents: [{ agent: { id: "a1", name: "lead" } }, { agent: { id: "a2", name: "counter", end: this.ended ? { at: AT } : null } }] } });
@@ -49,7 +52,7 @@ class Daemon {
   }
 }
 
-function running(daemon: Daemon, whose = { session: "s1", agent: null as string | null }) {
+function running(daemon: Daemon, whose = { session: "s1", agent: null as string | null }, serves: string[] = []) {
   const clock = new HandClock();
   const api = new Api(async (target) => {
     const answer = daemon.answer(target);
@@ -68,7 +71,7 @@ function running(daemon: Daemon, whose = { session: "s1", agent: null as string 
       }
     })();
   });
-  const shell: Shell = { api, live, clock, installation: ref({ zone: "UTC", serves: [] } as never), projects: ref([]), chosen: ref(["p1"]), within: computed(() => []), goWithin: () => {} };
+  const shell: Shell = { api, live, clock, installation: ref({ zone: "UTC", serves } as never), projects: ref([]), chosen: ref(["p1"]), within: computed(() => []), goWithin: () => {} };
   const session = followSession(shell, whose);
   const go = async (ms = RELOAD_GAP_MS): Promise<void> => {
     await settle();
@@ -175,6 +178,45 @@ test("a worker goes by its own calls and its own end, also while the turn of its
   await go();
   assert.deepEqual(daemon.asked, ["/v1/runs/r1/tree"], "nothing runs in a worker that ended");
   session.stop();
+});
+
+test("the title is asked for as the view opens and as a turn begins or ends, and one that came stays", async () => {
+  const daemon = new Daemon();
+  daemon.title = { text: "Count the \u{202e}barns", by: "harness" };
+  const { session, streams, go } = running(daemon, undefined, ["titles"]);
+  const asked = async (): Promise<number> => {
+    daemon.asked.length = 0;
+    streams[0]!.give(event("r1"));
+    await go();
+    return daemon.asked.filter((path) => path === "/v1/titles").length;
+  };
+  await go(0);
+  assert.equal(daemon.asked.filter((path) => path === "/v1/titles").length, 1);
+  assert.deepEqual(session.title.value, { by: "Titled by the harness", words: "Count the \\u{202e}barns" });
+  daemon.title = { text: "Mend the gate", by: "given" };
+  assert.equal(await asked(), 0, "an event in the turn asks for no title");
+  daemon.state = "waiting";
+  assert.equal(await asked(), 0, "a session that waits is in its turn");
+  daemon.state = "idle";
+  assert.equal(await asked(), 1);
+  assert.deepEqual(session.title.value, { by: "Named", words: "Mend the gate" });
+  daemon.title = null;
+  daemon.state = "running";
+  assert.equal(await asked(), 1);
+  assert.equal(session.title.value!.words, "Mend the gate", "the end of the file holds none, which takes none away");
+  session.stop();
+});
+
+test("no title is asked of a daemon that does not serve them, or for the conversation of a worker", async () => {
+  for (const [agent, serves] of [[null, ["transcripts"]], ["a2", ["titles"]]] as const) {
+    const daemon = new Daemon();
+    daemon.title = { text: "Count the barns", by: "harness" };
+    const { session, go } = running(daemon, { session: "s1", agent }, [...serves]);
+    await go(0);
+    assert.ok(session.known.value !== null && !daemon.asked.includes("/v1/titles"));
+    assert.equal(session.title.value, null);
+    session.stop();
+  }
 });
 
 test("a load that fails says so and is made again, a log that is another one is read from its start, and nothing waits after the end", async () => {

@@ -38,9 +38,10 @@ async function drawn(stream: () => Response, rest: (path: string) => object | nu
     if (target.startsWith("/v1/transcripts/s1/live")) return stream();
     if (target.startsWith("/v1/transcripts/s1")) return new Response(JSON.stringify(page(lines(1, 2), { newer: "2.a" })));
     const answer = rest(target.split("?")[0]!);
-    return answer === null ? never : new Response(JSON.stringify({ at: "2030-01-04T22:17:00.000Z", cursor: "c.1", item: answer }));
+    const holds = target.startsWith("/v1/titles") ? { items: answer } : { item: answer };
+    return answer === null ? never : new Response(JSON.stringify({ at: "2030-01-04T22:17:00.000Z", cursor: "c.1", ...holds }));
   }, { token: () => "t" });
-  const shell = { api, live: new LiveHub(clock, () => never), clock, installation: ref({ zone: "UTC", serves: [] }), projects: ref([]), chosen: ref(null), within: computed(() => []), goWithin: () => {} };
+  const shell = { api, live: new LiveHub(clock, () => never), clock, installation: ref({ zone: "UTC", serves: ["titles"] }), projects: ref([]), chosen: ref(null), within: computed(() => []), goWithin: () => {} };
   const app = createSSRApp(view, { whose: { session: "s1", agent } }).provide(SHELL, shell as never);
   // Vue waits for this before it draws a component, and the answers come meanwhile.
   app.mixin({
@@ -117,6 +118,18 @@ test("a conversation that is over promises no new line, and one that goes on doe
 test("a worker that the run does not hold has no head, and nothing of the session is said of it", async () => {
   const html = await drawn(LIVE, run("shop", "export", { kind: "observed", model: "model-a" }), "a9");
   assert.ok(!html.includes("<h2") && !html.includes('class="state"') && !html.includes('class="of"') && !html.includes('class="now"'), top(html));
+});
+
+test("the title of the session stands under the head as words of the session, with who gave it", async () => {
+  const known = run("shop", "export", { kind: "observed", model: null });
+  const titled = (text: string, by: string) => (path: string): object | null => (path === "/v1/titles" ? [{ session: "s1", title: { text, bytes: 1, cut: false, masked: 0 }, by }] : known(path));
+  const html = await drawn(LIVE, titled("<b>Mend</b> the\u{202e} gate", "harness"));
+  assert.ok(html.includes('<header class="about"><p class="titled"><span>Titled by the harness</span> <bdi class="text">&lt;b&gt;Mend&lt;/b&gt; the\\u{202e} gate</bdi></p>'), html.slice(html.indexOf('<header class="about">')).slice(0, 400));
+  assert.ok((await drawn(LIVE, titled("Mend the gate", "given"))).includes("<span>Named</span>"));
+  for (const without of [known, (path: string) => (path === "/v1/titles" ? [] : known(path))]) {
+    const plain = await drawn(LIVE, without);
+    assert.ok(!plain.includes("titled") && top(plain).startsWith("shop / export"), "without a title the head is what it was");
+  }
 });
 
 test("a name in the head is text, and what hides in it is seen", async () => {
