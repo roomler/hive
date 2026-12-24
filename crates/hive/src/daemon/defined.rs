@@ -807,6 +807,7 @@ mod tests {
     use hive_core::place::Folder;
     use hive_core::time::{Duration, Timestamp};
     use hive_registry::file::Disk as FilesOnDisk;
+    use hive_registry::problem::Severity;
     use hive_registry::version::VERIFY_EVERY;
     use hive_store::ingest::places::Disk;
     use hive_testkit::runner::home::Home as TestHome;
@@ -1469,7 +1470,11 @@ mod tests {
                 Root::Repository(PathBuf::from(at)),
             ];
             let snapshot = hive_registry::registry::load(&kinds::every(), &roots, &memory);
-            assert_eq!(snapshot.problems(), &[], "the files of the test load");
+            // That a folder lies on another machine may be said as a warning: the file loads.
+            let errors: Vec<_> = (snapshot.problems().iter())
+                .filter(|problem| problem.severity == Severity::Error)
+                .collect();
+            assert!(errors.is_empty(), "the files of the test load: {errors:?}");
             let (snapshot, home) = (Arc::new(snapshot), Path::new(case.home));
             let person = Some(Path::new(case.person));
             let places = Noted::new(case.system, &[case.away, case.near]);
