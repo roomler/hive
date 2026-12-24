@@ -53,7 +53,7 @@ fn rules() -> [Value; 3] {
 }
 
 /// An answer over the projects and the rules of the tests, all of it confirmed and in force.
-fn answer() -> Value {
+pub(super) fn answer() -> Value {
     let projects = projects().map(|says| {
         json!({"says": says, "was": null, "new": false, "claimed_by": null, "not_loaded": null,
             "hidden_signs": false})
@@ -78,7 +78,7 @@ fn hashed(mut item: Value) -> Value {
 }
 
 /// [`answer`] changed by `change`, with the hash of what it then holds.
-fn with(change: impl FnOnce(&mut Value)) -> Value {
+pub(super) fn with(change: impl FnOnce(&mut Value)) -> Value {
     let mut item = answer();
     change(&mut item);
     hashed(item)

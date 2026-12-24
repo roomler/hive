@@ -43,6 +43,8 @@ use places::{Places, gained};
 mod places;
 mod yes;
 
+pub mod panel;
+
 /// A line of what the person reads.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Line {
