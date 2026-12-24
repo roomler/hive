@@ -19,6 +19,7 @@ use hive::cli::status::MEMBERS;
 use hive_api::contract::cost::CostTable;
 use hive_api::contract::inbox::InboxPage;
 use hive_api::contract::live::EventPage;
+use hive_api::contract::tasks::TaskPage;
 use hive_api::contract::views::{
     AccountPage, Installation, NodePage, One, PlacementPage, ProjectPage, RunPage, RunTree,
     SessionPage,
@@ -50,6 +51,7 @@ fn held_to(route: &str, value: &Value) -> Result<(), String> {
         "placements.list" => through::<PlacementPage>(value),
         "inbox.list" => through::<InboxPage>(value),
         "accounts.list" => through::<AccountPage>(value),
+        "tasks.list" => through::<TaskPage>(value),
         "cost.get" => through::<CostTable>(value),
         "events.list" => through::<EventPage>(value),
         other => Err(format!("no type is named here for the route {other}")),
@@ -72,6 +74,7 @@ fn route_of(command: &str) -> Option<&'static str> {
         "cache" | "sessions" => "sessions.list",
         "events" | "jobs" => "events.list",
         "why" => "placements.list",
+        "tasks" => "tasks.list",
         _ => return None,
     })
 }

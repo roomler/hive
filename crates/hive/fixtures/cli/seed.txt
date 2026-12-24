@@ -40,6 +40,8 @@ No session.
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
 No decision of the router is recorded.
+-- hive tasks (0)
+No task.
 == after 17 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Sun 6 Dec  09:25
@@ -131,6 +133,8 @@ decided for its start 14m ago, at shadow: reported, and nothing changed
   harness   claude-code        as decided
   account   a                  as decided
   node      laptop             as decided
+-- hive tasks (0)
+No task.
 == after 57 ==
 -- hive status (0)
  HIVE  laptop, 2 nodes online, projects: all                    Sun 6 Dec  10:00
@@ -273,3 +277,5 @@ decided 14m ago, at advise: the person or the coordinator applies it
   harness   claude-code        as decided
   account   a                  differs
   node      laptop             as decided
+-- hive tasks (0)
+No task.

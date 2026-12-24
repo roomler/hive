@@ -42,6 +42,8 @@ No session.
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
 No decision of the router is recorded.
+-- hive tasks (0)
+No task.
 == after 731 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Fri 4 Jan  19:32
@@ -221,6 +223,14 @@ decided 22m ago, at enforce: set at the launch
   harness   hive-fake
   account   a
   node      laptop
+-- hive tasks (0)
+ #  id        list  owner       run         checked  open for  status  moved
+ 1  babc5d98  hive  researcher  export-214        -  -         done       6m
+ 2  dd68f1d3  hive  -           export-214        -  -         todo      30m
+ 3  2c264669  hive  -           export-214        -  -         todo      30m
+ 4  5672cbeb  hive  -           export-214        -  -         todo      30m
+ 5  46bfba46  hive  -           export-214        -  -         todo      30m
+ 6  93800d02  hive  -           export-214        -  -         todo      30m
 == after 1547 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Fri 4 Jan  20:02
@@ -404,6 +414,14 @@ decided 19m ago, at enforce: set at the launch
   harness   hive-fake
   account   a
   node      laptop
+-- hive tasks (0)
+ #  id        list  owner        run         checked  open for  status  moved
+ 1  babc5d98  hive  researcher   export-214        -  -         done      36m
+ 2  dd68f1d3  hive  developer-1  export-214        -  -         done       5m
+ 3  2c264669  hive  -            export-214        -  -         todo    1h00m
+ 4  5672cbeb  hive  -            export-214        -  -         todo    1h00m
+ 5  46bfba46  hive  developer-1  export-214        -  -         done       5m
+ 6  93800d02  hive  -            export-214        -  -         todo    1h00m
 == after 2221 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Fri 4 Jan  20:32
@@ -587,6 +605,14 @@ decided 49m ago, at enforce: set at the launch
   harness   hive-fake
   account   a
   node      laptop
+-- hive tasks (0)
+ #  id        list  owner        run         checked  open for  status  moved
+ 1  babc5d98  hive  researcher   export-214        -  -         done    1h06m
+ 2  dd68f1d3  hive  developer-1  export-214        -  -         done      35m
+ 3  2c264669  hive  -            export-214        -  -         todo    1h30m
+ 4  5672cbeb  hive  -            export-214        -  -         todo    1h30m
+ 5  46bfba46  hive  developer-1  export-214        -  -         done      35m
+ 6  93800d02  hive  -            export-214        -  -         todo    1h30m
 == after 2940 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Fri 4 Jan  21:02
@@ -771,6 +797,14 @@ decided 22m ago, at enforce: set at the launch
   harness   hive-fake
   account   a
   node      laptop
+-- hive tasks (0)
+ #  id        list  owner        run         checked  open for  status  moved
+ 1  babc5d98  hive  researcher   export-214        -  -         done    1h36m
+ 2  dd68f1d3  hive  developer-1  export-214        -  -         done    1h05m
+ 3  2c264669  hive  -            export-214        -  -         todo    2h00m
+ 4  5672cbeb  hive  -            export-214        -  -         todo    2h00m
+ 5  46bfba46  hive  developer-1  export-214        -  -         done    1h05m
+ 6  93800d02  hive  developer-2  export-214        -  -         done      29m
 == after 3442 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Fri 4 Jan  21:32
@@ -964,6 +998,14 @@ decided 19m ago, at enforce: set at the launch
   harness   hive-fake
   account   b
   node      laptop
+-- hive tasks (0)
+ #  id        list  owner        run         checked  open for  status  moved
+ 1  babc5d98  hive  researcher   export-214        -  -         done    2h06m
+ 2  dd68f1d3  hive  developer-1  export-214        -  -         done    1h35m
+ 3  2c264669  hive  -            export-214        -  -         todo    2h30m
+ 4  5672cbeb  hive  -            export-214        -  -         todo    2h30m
+ 5  46bfba46  hive  developer-1  export-214        -  -         done    1h35m
+ 6  93800d02  hive  developer-2  export-214        -  -         done      59m
 == after 3820 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Fri 4 Jan  22:02
@@ -1163,6 +1205,14 @@ decided 49m ago, at enforce: set at the launch
   harness   hive-fake
   account   b
   node      laptop
+-- hive tasks (0)
+ #  id        list  owner        run         checked  open for  status  moved
+ 1  babc5d98  hive  researcher   export-214        -  -         done    2h36m
+ 2  dd68f1d3  hive  developer-1  export-214        -  -         done    2h05m
+ 3  2c264669  hive  -            export-214        -  -         todo    3h00m
+ 4  5672cbeb  hive  -            export-214        -  -         todo    3h00m
+ 5  46bfba46  hive  developer-1  export-214        -  -         done    2h05m
+ 6  93800d02  hive  developer-2  export-214        -  -         done    1h29m
 == after 4332 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Fri 4 Jan  22:14
@@ -1362,3 +1412,11 @@ decided 1h01m ago, at enforce: set at the launch
   harness   hive-fake
   account   b
   node      laptop
+-- hive tasks (0)
+ #  id        list  owner        run         checked  open for  status  moved
+ 1  babc5d98  hive  researcher   export-214        -  -         done    2h48m
+ 2  dd68f1d3  hive  developer-1  export-214        -  -         done    2h17m
+ 3  2c264669  hive  -            export-214        -  -         todo    3h12m
+ 4  5672cbeb  hive  -            export-214        -  -         todo    3h12m
+ 5  46bfba46  hive  developer-1  export-214        -  -         done    2h17m
+ 6  93800d02  hive  developer-2  export-214        -  -         done    1h41m

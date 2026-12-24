@@ -37,6 +37,8 @@ No session.
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
 No decision of the router is recorded.
+-- hive tasks (0)
+No task.
 == after 69 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Tue 8 Jan  02:02
@@ -155,6 +157,9 @@ flowchart TB
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
 No decision of the router is recorded.
+-- hive tasks (0)
+ #  id        list  owner     run             checked  open for  status  moved
+ 1  d75aec0e  hive  importer  nightly-import        -  -         todo       2m
 == after 127 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Tue 8 Jan  02:04
@@ -301,3 +306,6 @@ flowchart TB
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
 No decision of the router is recorded.
+-- hive tasks (0)
+ #  id        list  owner     run             checked  open for  status  moved
+ 1  d75aec0e  hive  importer  nightly-import        -  -         done      <1m

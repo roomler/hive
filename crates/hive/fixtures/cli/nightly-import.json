@@ -27,3 +27,5 @@
 [{"at":"2030-01-08T02:04:00.000Z","cursor":"m1-7d7b556f2aa61d66.127","items":[],"narrowed":null,"next":null}]
 -- hive why --json (0)
 {"at":"2030-01-08T02:04:00.000Z","cursor":"m1-7d7b556f2aa61d66.127","items":[],"narrowed":null,"next":null}
+-- hive tasks --json (0)
+{"at":"2030-01-08T02:04:00.000Z","cursor":"m1-7d7b556f2aa61d66.127","items":[{"changed_at":"2030-01-08T02:04:00.000Z","created_at":"2030-01-08T02:00:00.000Z","session":null,"task":{"checklist":[],"description":null,"harness_id":null,"id":"01b8ff40-1500-7d0e-a419-c6f7d75aec0e","owner":"01b8ff40-1500-77a7-96cc-3a36af3eee4b","run":"01b8ff40-1500-79bb-9120-52f09f64c7ac","status":"done","ticket":null,"title":"sha256:01b8ff4015007288a20ac46236af453701b8ff4015007288a20ac46236af4537"}}],"narrowed":null,"next":null}
