@@ -244,6 +244,17 @@ pub enum RouterRefusal {
         /// The harness of the session.
         harness: HarnessName,
     },
+    /// The launch of the session waits, because nobody knows which rules hold for it: a router file in
+    /// reach never loaded, no project file declares the project or one above it, or the project files
+    /// disagree. No dial helps. Serialised as
+    /// `{"kind":"waits","file":"<path>","said":"the router file <path> never loaded"}`.
+    Waits {
+        /// The file to mend, as the problems of the registry name it, or `null` where no single file is
+        /// at fault.
+        file: Option<String>,
+        /// Why, in words, never empty.
+        said: String,
+    },
     /// A reason that this build does not know, from a later revision.
     #[serde(other)]
     Other,
@@ -545,6 +556,22 @@ mod tests {
                 },
             }
         );
+        for file in [Some(".hive/router.toml"), None] {
+            let waits = read(&view(
+                json!({ "kind": "refused", "why": { "kind": "waits", "file": file, "said": "why it waits" } }),
+                Value::Null,
+                Value::Null,
+            ));
+            assert_eq!(
+                waits.decision,
+                RouterDecision::Refused {
+                    why: RouterRefusal::Waits {
+                        file: file.map(str::to_owned),
+                        said: "why it waits".to_owned(),
+                    },
+                }
+            );
+        }
         let mut placed = decided();
         placed["level"] = json!("enforce");
         let placed = read(&view(
@@ -622,6 +649,24 @@ mod tests {
                     },
                 },
                 r#"{"kind":"refused","why":{"kind":"no_dial","tier":"deep","harness":"codex"}}"#,
+            ),
+            (
+                RouterDecision::Refused {
+                    why: RouterRefusal::Waits {
+                        file: Some("router.toml".to_owned()),
+                        said: "the router file router.toml never loaded".to_owned(),
+                    },
+                },
+                r#"{"kind":"refused","why":{"kind":"waits","file":"router.toml","said":"the router file router.toml never loaded"}}"#,
+            ),
+            (
+                RouterDecision::Refused {
+                    why: RouterRefusal::Waits {
+                        file: None,
+                        said: "the project files disagree".to_owned(),
+                    },
+                },
+                r#"{"kind":"refused","why":{"kind":"waits","file":null,"said":"the project files disagree"}}"#,
             ),
         ] {
             assert_eq!(
