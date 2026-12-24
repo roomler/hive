@@ -26,11 +26,11 @@
 //!
 //! The daemon keeps a [`Registry`], asks it when to scan next ([`Registry::next_scan`]), waits for
 //! that time on its runtime, and calls [`Registry::scan_shared`] with the time of its clock. A scan
-//! takes the stamp of every file of every root, reads again the files whose stamp moved and, at
-//! every [`crate::version::VERIFY_EVERY`]th scan, every file. Where the version of a file changed,
-//! appeared or went, or where a problem did, it makes a new snapshot and says what changed
-//! ([`Changed`]). Nothing waits here, and nothing reads a clock: a test moves its simulated clock
-//! and calls the scan.
+//! takes the stamp of every file of every root, reads again the files whose stamp moved, those that
+//! were read first by the scan before and, at every [`crate::version::VERIFY_EVERY`]th scan, every
+//! file (A file that a scan passes over). Where the version of a file changed, appeared or went, or
+//! where a problem did, it makes a new snapshot and says what changed ([`Changed`]). Nothing waits
+//! here, and nothing reads a clock: a test moves its simulated clock and calls the scan.
 //!
 //! A file that loaded once and no longer loads keeps its last definition and version in every
 //! later snapshot, and the snapshot holds its problems, until it loads again or goes. So a save
@@ -49,6 +49,23 @@
 //!
 //! A project file under a wrong name makes no project and is an `unreadable` error that names it: a
 //! folder named `project.toml`, and a file whose name differs from that one by its case alone.
+//!
+//! # A file that a scan passes over
+//!
+//! A file whose length, time and identity stand is taken as it was read. Two writes within the grain in
+//! which a file system keeps the time of a write give one time, though: a scan that reads a file between
+//! the two sees the stamp that stands after both, where the length and the identity stay. So a stamp is
+//! believed only once a later scan, [`crate::version::SCAN_EVERY_MS`] after, read the file again and
+//! found it and its text as they were: a write from then on has another time, on every file system whose
+//! grain is no longer than that. Each write is read twice for it, and a file at rest not at all.
+//!
+//! What sets the time of a file back, as a tool that copies a file with its time, is found by the full
+//! reading alone, about a minute later at the most. So is a second write where the file system keeps the
+//! time to more than the time between the two readings, which is short where the first came late in a
+//! long scan, or with a checkout that was added just before one.
+//!
+//! A file that is read again and holds the bytes that it held is not parsed again, at the full reading
+//! neither: what a kind makes of a text rests on the text and on where the file stands.
 //!
 //! # Keeping a version
 //!
@@ -107,12 +124,13 @@ mod scan;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hive_core::plan::DefinitionVersion;
 use hive_core::time::{Duration, Timestamp};
 
-use crate::version::{SCAN_EVERY_MS, VERIFY_EVERY};
+use crate::version::{Digest, SCAN_EVERY_MS, VERIFY_EVERY};
 
 use crate::file::{FilePath, Files, Lies, Root, Stamp};
 use crate::kind::{Kind, Kinds, Loaded};
@@ -153,6 +171,12 @@ struct FileState {
     shown: String,
     /// What a scan saw of the file when it was read, or `None` for a shipped file.
     stamp: Option<Stamp>,
+    /// Whether the file was read again at a later scan than the one that first saw its stamp, and held
+    /// the same text (the module doc, A file that a scan passes over).
+    settled: AtomicBool,
+    /// The hash of the bytes that were read last, whether they loaded or not: `None` where the last
+    /// read failed.
+    bytes: Option<Digest>,
     /// The version of the file that the definition was made from, where it loaded.
     version: Option<DefinitionVersion>,
     /// The `Loaded` of the definition, where it loaded.

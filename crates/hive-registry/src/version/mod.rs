@@ -28,18 +28,28 @@ use hive_core::plan::DefinitionVersion;
 pub const SCAN_EVERY_MS: u64 = 2_000;
 
 /// Every how many scans every file is read again, whatever its stamp says: about a minute. It
-/// finds a change that kept the stamp, on a file system that keeps the time of a write to the
-/// second or worse.
+/// finds a change that kept the stamp, as where a tool sets the time of a file back
+/// (`crate::registry`, A file that a scan passes over).
 pub const VERIFY_EVERY: u64 = 30;
 
 /// The prefix of every version.
 pub const PREFIX: &str = "sha256:";
 
+/// The SHA-256 of what a file holds, by which a scan knows bytes that it has read before.
+pub(crate) type Digest = [u8; 32];
+
+/// The hash of the bytes of a file.
+pub(crate) fn digest_of(bytes: &[u8]) -> Digest {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes).into()
+}
+
 /// The version of a file's text.
 pub fn version_of(text: &str) -> DefinitionVersion {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(text.as_bytes());
-    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    let hex: String = digest_of(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     let id = ExternalId::try_from(format!("{PREFIX}{hex}"))
         .unwrap_or_else(|_| unreachable!("71 printable characters are an external id"));
     DefinitionVersion::new(id)

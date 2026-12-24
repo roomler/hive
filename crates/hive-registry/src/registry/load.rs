@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use super::{FileState, Origin, Snapshot};
 use crate::file::{
@@ -17,7 +18,7 @@ use crate::file::{
 use crate::kind::{Erased, Kinds, Shipped, Source};
 use crate::place::{Place, Places};
 use crate::problem::{Code, Problem};
-use crate::version::version_of;
+use crate::version::{digest_of, version_of};
 
 /// The file of a kept project that makes its folder a root.
 const KEPT_FILE: &str = "project.toml";
@@ -162,12 +163,11 @@ pub(crate) fn roots_of(
     before: &[Root],
     files: &dyn Files,
 ) -> (Vec<Root>, Vec<Said>) {
-    let mut once: Vec<&Root> = Vec::new();
-    for root in roots {
-        if !once.iter().any(|earlier| earlier.is(root, files)) {
-            once.push(root);
-        }
-    }
+    // Each root is asked for its folder once, and not once for each other root.
+    let mut known = BTreeSet::new();
+    let is_new =
+        |root: &&Root| known.insert((root.in_repository(), root.scope(), root.place(files)));
+    let once: Vec<&Root> = roots.iter().filter(is_new).collect();
     let mut all: BTreeSet<Root> = once.iter().copied().cloned().collect();
     let mut said = Vec::new();
     for root in once {
@@ -642,6 +642,8 @@ pub(crate) fn read(
         path,
         shown,
         stamp,
+        settled: AtomicBool::new(false),
+        bytes: bytes.as_deref().ok().map(digest_of),
         version: None,
         loaded: None,
         places: Places::new(),

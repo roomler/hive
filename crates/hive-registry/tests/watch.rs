@@ -211,9 +211,10 @@ fn a_change_that_keeps_length_and_time_is_found_by_the_full_reading() {
     let modified = stamp
         .modified
         .unwrap_or_else(|| panic!("each of the three systems keeps the time of a write"));
+    // The scan after the load reads the file once more, and believes its stamp from then on.
+    assert!(watched.scan().is_none());
 
-    // A write in place of the same length, within the resolution of the time of the file system:
-    // the time is set back to the one the file had.
+    // A write in place of the same length, whose time is set back to the one the file had.
     let after = "title = \"PLAN\"\n";
     assert_eq!(before.len(), after.len());
     write(&file, after);
@@ -229,7 +230,7 @@ fn a_change_that_keeps_length_and_time_is_found_by_the_full_reading() {
     );
 
     // The scans before the full reading see no change; the full reading finds it.
-    for scan in 1..VERIFY_EVERY {
+    for scan in 2..VERIFY_EVERY {
         assert!(
             watched.scan().is_none(),
             "scan {scan} of {VERIFY_EVERY} read a file whose stamp did not move"
@@ -560,11 +561,13 @@ fn a_checkout_added_while_a_scan_is_held_stays_and_the_scan_is_not_counted() {
     let every = Duration::from_millis(SCAN_EVERY_MS).unwrap_or_else(|error| panic!("{error:?}"));
     let registry = Mutex::new(Registry::new(Kinds::new().with(NoteKind), &home));
     locked(&registry).load(&files, clock.now());
-    // A change of the same length that keeps the time: only the full reading finds it.
+    // The first scan reads the note once more, and believes its stamp from then on. A change of the same
+    // length that keeps the time is found by the full reading alone.
+    assert!(Registry::scan_shared(&registry, &files, clock.advance(every)).is_none());
     files
         .memory
         .write_keeping_stamp(&note(&home, "plan"), b"title = \"PLAN\"\n");
-    for scan in 1..VERIFY_EVERY {
+    for scan in 2..VERIFY_EVERY {
         assert!(
             Registry::scan_shared(&registry, &files, clock.advance(every)).is_none(),
             "scan {scan} of {VERIFY_EVERY} read a file whose stamp did not move"
@@ -632,12 +635,14 @@ fn two_scans_at_once_are_counted_once_and_leave_the_full_reading_its_turn() {
     let every = Duration::from_millis(SCAN_EVERY_MS).unwrap_or_else(|error| panic!("{error:?}"));
     let registry = Mutex::new(Registry::new(Kinds::new().with(NoteKind), &home));
     locked(&registry).load(&files, clock.now());
-    // A change of the same length that keeps the time: only the full reading finds it.
+    // The first scan reads the note once more, and believes its stamp from then on. A change of the same
+    // length that keeps the time is found by the full reading alone.
+    assert!(Registry::scan_shared(&registry, &files, clock.advance(every)).is_none());
     files
         .memory
         .write_keeping_stamp(&note(&home, "plan"), b"title = \"PLAN\"\n");
     // The scans before the two leave them the last two counts before the full reading.
-    for scan in 1..VERIFY_EVERY - 1 {
+    for scan in 2..VERIFY_EVERY - 1 {
         assert!(
             Registry::scan_shared(&registry, &files, clock.advance(every)).is_none(),
             "scan {scan} of {VERIFY_EVERY} read a file whose stamp did not move"

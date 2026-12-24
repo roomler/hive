@@ -1,0 +1,256 @@
+//! What a scan reads and parses (`hive_registry::registry`, A file that a scan passes over), by count
+//! and by no time: nothing of a file at rest, each write twice and parsed once, and no write lost that
+//! came within the grain of the clock of the file system. The files lie in memory, and the kind of the
+//! tests counts what it makes a definition of.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+use hive_core::time::Timestamp;
+use hive_registry::file::{Files, Item, MOST_BYTES, Memory, Scope, Stamp};
+use hive_registry::format::Format;
+use hive_registry::kind::{FileOf, Kind, Kinds, Layout, Pattern};
+use hive_registry::problem::{Code, Problem};
+use hive_registry::registry::Registry;
+use hive_registry::version::VERIFY_EVERY;
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+/// Where the rule is stated.
+const RULE: &str = "A file that a scan passes over, in crates/hive-registry/src/registry/mod.rs";
+
+/// How many files a test holds at rest.
+const MANY: usize = 40;
+
+/// A note, `notes/*.toml` in the home, which counts how many it makes.
+struct NoteKind(Arc<AtomicUsize>);
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NoteFields {
+    title: String,
+}
+
+impl Kind for NoteKind {
+    type Fields = NoteFields;
+    type Definition = String;
+    const NAME: &'static str = "note";
+
+    fn layout(&self) -> Layout {
+        Layout {
+            format: Format::Toml,
+            patterns: &[Pattern {
+                scope: Scope::Installation,
+                glob: "notes/*.toml",
+            }],
+        }
+    }
+
+    fn make(&self, fields: NoteFields, _: &FileOf<'_>) -> Result<String, Vec<Problem>> {
+        self.0.fetch_add(1, Relaxed);
+        Ok(fields.title)
+    }
+}
+
+/// Files in memory that count what is read.
+#[derive(Default)]
+struct Counted {
+    memory: Memory,
+    read: AtomicUsize,
+    canonical: AtomicUsize,
+}
+
+impl Files for Counted {
+    fn items(&self, folder: &Path) -> io::Result<Vec<Item>> {
+        self.memory.items(folder)
+    }
+
+    fn stamp(&self, file: &Path) -> io::Result<Option<Stamp>> {
+        self.memory.stamp(file)
+    }
+
+    fn read(&self, file: &Path) -> io::Result<Vec<u8>> {
+        self.read.fetch_add(1, Relaxed);
+        self.memory.read(file)
+    }
+
+    fn canonical(&self, path: &Path) -> io::Result<PathBuf> {
+        self.canonical.fetch_add(1, Relaxed);
+        self.memory.canonical(path)
+    }
+}
+
+/// A registry over a home of notes, with what it read and parsed.
+struct Watched {
+    files: Counted,
+    made: Arc<AtomicUsize>,
+    registry: Registry,
+}
+
+impl Watched {
+    /// A registry that loaded `count` notes, `plan-0` and so on, and nothing counted yet.
+    fn new(count: usize) -> Self {
+        let made = Arc::new(AtomicUsize::new(0));
+        let kinds = Kinds::new().with(NoteKind(Arc::clone(&made)));
+        let mut watched = Self {
+            files: Counted::default(),
+            made,
+            registry: Registry::new(kinds, Path::new("home")),
+        };
+        for note in 0..count {
+            watched.write(note, "title = \"one\"\n");
+        }
+        watched.registry.load(&watched.files, Timestamp::MIN);
+        assert_eq!(
+            watched.counted(),
+            (count, count),
+            "a load reads each file once"
+        );
+        watched
+    }
+
+    fn note(number: usize) -> PathBuf {
+        Path::new("home")
+            .join("notes")
+            .join(format!("plan-{number}.toml"))
+    }
+
+    fn write(&self, number: usize, text: &str) {
+        self.files
+            .memory
+            .write(&Self::note(number), text.as_bytes());
+    }
+
+    /// Writes a note of the length that it has within the grain of the clock.
+    fn write_within_the_grain(&self, number: usize, text: &str) {
+        let (file, files) = (Self::note(number), &self.files.memory);
+        let stamp = files.stamp(&file).unwrap_or_else(|error| panic!("{error}"));
+        files.write_keeping_stamp(&file, text.as_bytes());
+        let after = files.stamp(&file).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(stamp, after, "the stamp shows nothing of the write");
+    }
+
+    /// How many files were read, and how many texts parsed, since this was asked last.
+    fn counted(&self) -> (usize, usize) {
+        (self.files.read.swap(0, Relaxed), self.made.swap(0, Relaxed))
+    }
+
+    /// Scans once: whether anything changed, with how many files were read and parsed.
+    fn scan(&mut self) -> (bool, (usize, usize)) {
+        let changed = self.registry.scan(&self.files, Timestamp::MIN);
+        (changed.is_some(), self.counted())
+    }
+
+    fn title(&self, number: usize) -> String {
+        let snapshot = self.registry.current();
+        let all = snapshot.all::<NoteKind>();
+        let path = format!("notes/plan-{number}.toml");
+        let mut of_it = all.iter().filter(|one| one.path.as_str() == path);
+        let one = of_it.next().map(|one| one.definition.clone());
+        one.unwrap_or_else(|| panic!("the note {number}"))
+    }
+}
+
+#[test]
+fn a_scan_at_rest_reads_nothing_and_the_full_reading_parses_nothing() {
+    let mut watched = Watched::new(MANY);
+    let loaded = watched.registry.current();
+    for scan in 1..=2 * VERIFY_EVERY {
+        // The first scan reads each file once more, and every thirtieth is the full reading.
+        let reads = if scan == 1 || scan % VERIFY_EVERY == 0 {
+            MANY
+        } else {
+            0
+        };
+        assert_eq!(watched.scan(), (false, (reads, 0)), "scan {scan}: {RULE}");
+    }
+    assert!(Arc::ptr_eq(&loaded, &watched.registry.current()));
+}
+
+/// What a scan asks of the folders of its roots grows with their number, and not with its square.
+#[test]
+fn a_scan_asks_each_checkout_for_its_folder_a_few_times() {
+    let mut watched = Watched::new(0);
+    for number in 0..MANY {
+        let checkout = Path::new("work").join(format!("shop-{number}"));
+        let file = checkout.join(".hive").join("project.toml");
+        watched.files.memory.write(&file, b"");
+        watched.registry.add_repository(&checkout, &watched.files);
+    }
+    assert_eq!(watched.registry.repositories().len(), MANY);
+    watched.files.canonical.swap(0, Relaxed);
+    watched.scan();
+    let asked = watched.files.canonical.swap(0, Relaxed);
+    assert!(
+        (MANY..=4 * MANY).contains(&asked),
+        "{asked} questions for {MANY} checkouts"
+    );
+}
+
+#[test]
+fn a_write_is_read_twice_and_parsed_once() {
+    let mut watched = Watched::new(MANY);
+    watched.scan();
+    watched.write(3, "title = \"two\"\n");
+    assert_eq!(watched.scan(), (true, (1, 1)), "{RULE}");
+    assert_eq!(watched.title(3), "two");
+    assert_eq!(watched.scan(), (false, (1, 0)), "{RULE}");
+    assert_eq!(watched.scan(), (false, (0, 0)), "{RULE}");
+
+    // The same text with a new time is read twice too, and never parsed.
+    watched.write(3, "title = \"two\"\n");
+    assert_eq!(watched.scan(), (false, (1, 0)), "{RULE}");
+    assert_eq!(watched.scan(), (false, (1, 0)), "{RULE}");
+    assert_eq!(watched.scan(), (false, (0, 0)), "{RULE}");
+}
+
+#[test]
+fn a_write_within_the_grain_of_the_clock_is_found_by_the_next_scan() {
+    let mut watched = Watched::new(2);
+    // After the load, and after a scan that saw a write.
+    watched.write_within_the_grain(0, "title = \"two\"\n");
+    assert_eq!(watched.scan(), (true, (2, 1)), "{RULE}");
+    assert_eq!(watched.title(0), "two");
+    watched.write(1, "title = \"two\"\n");
+    assert_eq!(watched.scan(), (true, (2, 1)), "{RULE}");
+    watched.write_within_the_grain(1, "title = \"six\"\n");
+    assert_eq!(watched.scan(), (true, (1, 1)), "{RULE}");
+    assert_eq!(watched.title(1), "six");
+}
+
+/// A text that does not load has its stamp believed as any other: it is not read at each scan.
+#[test]
+fn a_file_that_does_not_load_is_not_read_at_each_scan() {
+    let too_long = usize::try_from(MOST_BYTES).unwrap_or(usize::MAX) + 1;
+    for (bytes, code) in [
+        (b"title = \n".to_vec(), Code::Syntax),
+        (b"title = \"\xff\"\n".to_vec(), Code::NotText),
+        (vec![b' '; too_long], Code::TooLarge),
+    ] {
+        let mut watched = Watched::new(1);
+        watched.files.memory.write(&Watched::note(0), &bytes);
+        assert_eq!(watched.scan(), (true, (1, 0)), "{code:?}: {RULE}");
+        let snapshot = watched.registry.current();
+        let codes: Vec<Code> = snapshot.problems().iter().map(|one| one.code).collect();
+        assert_eq!(codes, [code]);
+        assert_eq!(watched.title(0), "one", "the last good definition");
+        assert_eq!(watched.scan(), (false, (1, 0)), "{code:?}: {RULE}");
+        assert_eq!(watched.scan(), (false, (0, 0)), "{code:?}: {RULE}");
+    }
+}
+
+/// A file that broke and was put right within the grain has no problem any more, though its version is
+/// the one that it had.
+#[test]
+fn a_file_put_right_within_the_grain_has_no_problem() {
+    let mut watched = Watched::new(1);
+    watched.scan();
+    watched.write(0, "title = 'one\"\n");
+    assert_eq!(watched.scan(), (true, (1, 0)));
+    assert_eq!(watched.registry.current().problems().len(), 1);
+    watched.write_within_the_grain(0, "title = \"one\"\n");
+    assert_eq!(watched.scan(), (true, (1, 1)), "{RULE}");
+    assert_eq!(watched.registry.current().problems(), &[]);
+}
