@@ -14,6 +14,7 @@ use std::time::Duration;
 use hive::daemon::diagnostics::Diagnostics;
 use hive::daemon::kept::keep_a_port_of_the_system;
 use hive::daemon::listen::{Config, serve, start};
+use hive::daemon::logs::{Rotating, Rotation, Stamped};
 use hive::daemon::sources::pause;
 use hive::import::folders;
 use hive_api::contract::live::LAST_EVENT_ID;
@@ -184,6 +185,22 @@ pub struct Serving {
 impl Serving {
     /// The daemon of `home`, on a simulated clock and the randomness of `seed`.
     pub fn start(home: &Path, seed: u64) -> Self {
+        Self::saying(home, seed, Diagnostics::new().0)
+    }
+
+    /// The daemon of `home` as [`Serving::start`] starts it, with the log in its home that one which
+    /// runs detached writes, and the end of the log that takes lines.
+    pub fn logged(home: &Path, seed: u64) -> (Self, Diagnostics) {
+        let (diagnostics, queue) = Diagnostics::new();
+        let log = Rotating::open(home, Rotation::DAEMON).expect("the log opens");
+        let clock = Arc::new(SimulatedClock::new(at(1_893_456_000_000)));
+        queue
+            .write_to(Stamped::new(log, clock))
+            .expect("the log has its thread");
+        (Self::saying(home, seed, diagnostics.clone()), diagnostics)
+    }
+
+    fn saying(home: &Path, seed: u64, diagnostics: Diagnostics) -> Self {
         let clock = Arc::new(SimulatedClock::new(at(1_893_456_000_000)));
         let started = start(
             &Config {
@@ -194,7 +211,7 @@ impl Serving {
             },
             Arc::clone(&clock) as Arc<dyn Clock>,
             Arc::new(SeededEntropy::new(seed)),
-            Diagnostics::new().0,
+            diagnostics,
         )
         .unwrap_or_else(|why| panic!("the daemon of the test starts: {why}"));
         let (port, token) = (started.port, started.token.as_str().to_owned());
