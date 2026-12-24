@@ -12,7 +12,7 @@ use super::super::tests::{Told, draw_session, minute};
 use super::*;
 use crate::daemon::diagnostics::Diagnostics;
 use crate::daemon::sources::Shown;
-use crate::daemon::watch::Held;
+use crate::daemon::watch::{Held, Start};
 
 /// Writes in `home` what the launch of `session` and its keeper leave: the record that Hive keeps
 /// of the session, and the bytes `tree` as the record of its tree.
@@ -126,6 +126,53 @@ fn a_record_tells_a_session_with_more_rights_than_the_daemon() {
         assert_eq!(watched.closed(), Some((session, 41)));
         assert_eq!(told.asked_shown(), asked);
     }
+}
+
+/// The record of a keeper names the harness that Hive started, and none that runs the session beside it. Once a hook
+/// says that such a one acts and names no process, the record makes the session known no more, also after a restart
+/// of the daemon, until a start names its harness. A start of the spool, which says nothing of its harness, changes
+/// nothing of that, and neither does an act where no hook named the harness that Hive started.
+#[test]
+fn a_record_makes_no_session_known_in_which_another_harness_acts_that_names_none() {
+    let (home, told) = (home(), Arc::new(Told::default()));
+    let session = draw_session(1);
+    told.runs(41, 7);
+    told.runs(43, 7);
+    write_record(home.folder(), session, &record_of(41, Some(7)));
+    let knows = |watched: &mut Watched| {
+        watched.ask_the_keepers(session, home.folder());
+        watched.knows(session)
+    };
+    let again = Start {
+        session,
+        resumed: true,
+    };
+    let clock = SimulatedClock::new(minute(0));
+    let begins = || {
+        let (said, _lines) = Diagnostics::new();
+        let system = (Arc::clone(&told) as _, keeper::boot());
+        Watched::kept_in(home.folder(), system, &clock, &said)
+    };
+    let mut watched = begins();
+    watched.acts_unnamed(&[session], minute(1));
+    assert!(knows(&mut watched), "the record alone names the harness");
+    watched.acts_unnamed(&[session], minute(2));
+    assert!(knows(&mut watched), "no hook named it yet");
+    watched.watch(&[session], 41, minute(3));
+    watched.started(&[again], None, minute(4));
+    assert!(
+        knows(&mut watched),
+        "a start that says nothing of its harness"
+    );
+    watched.acts_unnamed(&[session], minute(5));
+    assert!(!knows(&mut watched), "another harness acts");
+    watched.watch(&[session], 41, minute(6));
+    assert!(!knows(&mut watched), "beside the one that Hive started");
+    let mut watched = begins();
+    assert!(!knows(&mut watched), "after a restart");
+    watched.started(&[again], Some(43), minute(7));
+    watched.watch(&[session], 43, minute(7));
+    assert!(knows(&mut watched), "a start names its harness");
 }
 
 /// Each question reads the records anew: a harness that ended since the last is not known any

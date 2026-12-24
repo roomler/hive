@@ -24,9 +24,6 @@ enum Act {
     /// A hook of a harness that took the session up and runs. It comes after so many further acts, as one of
     /// which the call waits.
     Hook(u32, usize),
-    /// A harness that took the session up and runs compacts it. That starts nothing, but where the log holds an
-    /// end of the session: there it counts as a start of that harness (`watch.rs`, A start that names no harness).
-    Compacts(u32),
     /// The process of the harness is killed, and leaves its record.
     Killed(u32),
     /// The harness reports the end of the session in a hook that names its process, and goes with its record. The
@@ -34,7 +31,7 @@ enum Act {
     Ends(u32, usize),
     /// The harness that nobody named reports the end, where it runs the session.
     Over,
-    /// The harness that nobody named does something in the session, where it runs it.
+    /// The harness that nobody named does something in the session, where it runs it. Its hook comes live.
     GoesOn,
     /// The tick of the ends, with the records of both harnesses.
     Tick,
@@ -53,7 +50,6 @@ fn act() -> impl Strategy<Value = Act> {
         2 => (0..4_usize).prop_map(Act::Unnamed),
         3 => (named(), prop_oneof![2 => Just(0), 1 => 1..4_usize])
             .prop_map(|(id, late)| Act::Hook(id, late)),
-        1 => named().prop_map(Act::Compacts),
         1 => named().prop_map(Act::Killed),
         2 => (named(), prop_oneof![2 => Just(0), 1 => 1..3_usize])
             .prop_map(|(id, late)| Act::Ends(id, late)),
@@ -106,8 +102,13 @@ struct Life {
     /// The last end that a hook reported, and the last event of the session but that.
     end: Option<i64>,
     went: i64,
-    /// The last end by a silence.
-    lost: Option<i64>,
+    /// Whether the harness that nobody names runs, whatever started after it.
+    beside: bool,
+    /// Whether it did something since the last start that named a harness, in a session of which a hook had
+    /// named one that ran.
+    acted: bool,
+    /// The processes that a hook named, and those of them that the file says so of.
+    heard: [BTreeSet<(u32, u64)>; 2],
 }
 
 impl Life {
@@ -130,7 +131,9 @@ impl Life {
             rested: false,
             end: None,
             went: 0,
-            lost: None,
+            beside: false,
+            acted: false,
+            heard: Default::default(),
         };
         life.starts(41);
         life.keeps();
@@ -142,6 +145,7 @@ impl Life {
         if self.watched.unread_since().is_none() {
             let named = self.harnesses.iter().map(|(&id, &(made, _, _))| (id, made));
             self.kept = named.collect();
+            self.heard[1] = self.heard[0].clone();
         }
     }
 
@@ -173,13 +177,31 @@ impl Life {
         self.runs(id);
         self.started(Some(id), self.at);
         self.watched.watch(&[self.session], id, minute(self.at));
+        self.hears(id);
+        self.acted = false;
         self.alone = Some(id);
         self.went = self.at;
+    }
+
+    /// Notes that a hook names the process `id`, where it runs.
+    fn hears(&mut self, id: u32) {
+        if let Some(&(made, _, true)) = self.harnesses.get(&id) {
+            self.heard[0].insert((id, made));
+        }
+    }
+
+    /// Whether a harness runs that a hook named.
+    fn one_was_heard(&self) -> bool {
+        let runs = |(&id, &(made, _, runs)): (&u32, &(u64, i64, bool))| {
+            runs && self.heard[0].contains(&(id, made))
+        };
+        self.harnesses.iter().any(runs)
     }
 
     /// A hook of the harness `id` that was fired at `fired` comes.
     fn hooks(&mut self, id: u32, fired: i64) {
         self.watched.watch(&[self.session], id, minute(fired));
+        self.hears(id);
         self.alone = self.alone.filter(|alone| *alone == id);
         self.went = self.went.max(fired);
     }
@@ -189,10 +211,15 @@ impl Life {
         if let Some(id) = id {
             self.watched.watch(&[self.session], id, minute(fired));
             (self.watched).reported_end(self.session, id, minute(fired));
+            self.hears(id);
             self.alone = self.alone.filter(|alone| *alone == id);
-        } else if self.last.1.is_none() {
-            // Nobody can say whose end it is, so nothing is judged until the next start.
-            self.last = (self.at, Some(0));
+        } else {
+            // Nobody can say whose end it is, so nothing is judged until the next start or act.
+            if self.last.1.is_none() {
+                self.last = (self.at, Some(0));
+            }
+            self.acted = false;
+            self.alone = None;
         }
         self.end = self.end.max(Some(fired));
     }
@@ -266,7 +293,7 @@ impl Life {
     /// Does `act`, and gives what broke.
     fn does(&mut self, act: Act) -> Result<(), &'static str> {
         self.at += 1;
-        let was_unnamed = self.is_unnamed();
+        let was_unnamed = self.is_unnamed() || self.acted;
         let mut ended = false;
         match act {
             Act::Starts(id) => self.starts(id),
@@ -276,6 +303,7 @@ impl Life {
             }
             Act::Unnamed(late) => {
                 self.last = (self.at, None);
+                self.beside = true;
                 self.alone = None;
                 self.rested = false;
                 self.late.push((late, self.at, Late::Start));
@@ -285,18 +313,6 @@ impl Life {
                     *wrote = self.at;
                     self.alone = self.alone.filter(|alone| *alone == id);
                     self.late.push((late, self.at, Late::Hook(id)));
-                }
-            }
-            Act::Compacts(id) => {
-                let is_over =
-                    self.ended().is_some() || self.lost.is_some_and(|lost| lost > self.went);
-                match self.harnesses.get_mut(&id) {
-                    Some((_, _, true)) if is_over => self.starts(id),
-                    Some((_, wrote, true)) => {
-                        *wrote = self.at;
-                        self.hooks(id, self.at);
-                    }
-                    _ => {}
                 }
             }
             Act::Ends(id, late) => {
@@ -314,8 +330,16 @@ impl Life {
                     }
                 }
             }
-            Act::Over if self.last.1.is_none() => self.ends(None, self.at),
-            Act::GoesOn if self.last.1.is_none() => self.went = self.at,
+            Act::Over if self.beside => {
+                self.beside = false;
+                self.ends(None, self.at);
+            }
+            Act::GoesOn if self.beside => {
+                self.watched.acts_unnamed(&[self.session], minute(self.at));
+                self.acted |= self.one_was_heard();
+                self.alone = None;
+                self.went = self.at;
+            }
             Act::Over | Act::GoesOn => {}
             Act::Killed(id) => {
                 if let Some((_, _, runs)) = self.harnesses.get_mut(&id) {
@@ -329,7 +353,7 @@ impl Life {
                 let mut late = std::mem::take(&mut self.late);
                 late.sort_by_key(|&(acts, _, _)| acts);
                 self.comes(late);
-                if self.is_unnamed() {
+                if self.is_unnamed() || self.acted {
                     for _ in 0..4 {
                         ended |= !self.ticks(None).gone.is_empty();
                     }
@@ -342,7 +366,6 @@ impl Life {
                             cause: EndCause::Lost {},
                         };
                         self.ticks(Some(end));
-                        self.lost = Some(self.at);
                     }
                 }
             }
@@ -352,6 +375,7 @@ impl Life {
                     // The daemon that ends wrote nothing, so what came to it is lost, or it alone knew that
                     // the record of a killed harness counts no more. So nothing is judged until the next start.
                     self.last = (self.at, Some(0));
+                    self.acted = false;
                 }
                 // It is so too with a harness that was named to it alone, so that one ends with it.
                 for (&id, (made, _, runs)) in &mut self.harnesses {
@@ -374,6 +398,7 @@ impl Life {
                 let clock = SimulatedClock::new(minute(self.at));
                 let told = Arc::clone(&self.told);
                 (self.watched, _) = start_on(&self.home, told, Some(BOOT), &clock);
+                self.heard[0] = self.heard[1].clone();
                 self.alone = None;
             }
         }
@@ -387,6 +412,9 @@ impl Life {
         if self.is_unnamed() && knows {
             return Err("the harness that nobody named passes as the person");
         }
+        if self.acted && knows {
+            return Err("the harness that nobody named acted, and passes as the person");
+        }
         if ended {
             return Err("the session goes on, and the watch ends it");
         }
@@ -398,8 +426,8 @@ impl Life {
 }
 
 proptest! {
-    /// Once the start came of a harness that nobody named, and until another one takes the session up, the
-    /// session is not known and the watch does not end it, whatever the earlier harnesses do and however they end,
+    /// Once the start came of a harness that nobody named, and until another one takes the session up, and once
+    /// such a harness acted beside one that a hook named, the session is not known and the watch does not end it, whatever the earlier harnesses do and however they end,
     /// in whatever order the hooks come, over a restart and a file that the system refuses. A silence ends it
     /// where no harness that names its process runs, and only there. A harness that names itself is known from
     /// its start on, until it is killed or another act comes.

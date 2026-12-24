@@ -3871,6 +3871,11 @@ where
             Origin::Spooled(note, _) => (ruled::stated_in(note), None),
             Origin::Posted(since, _) => (ruled::stated(request.headers), Some(since)),
         };
+        let is_live = matches!(origin, Origin::Posted(..));
+        // Whether a hook that names no process says that its harness names none: one that a command of Hive
+        // posts, and neither the status line nor what the harness posts itself (`watch.rs`, An act that names
+        // no harness).
+        let names_its_own = is_live && source == Source::Hook && door != HookDoor::Key;
         // A hook of the spool was answered by its shim, so no rule is asked of it (the module
         // doc, The rules).
         let rules = self.rules.clone().zip(since);
@@ -4065,13 +4070,10 @@ where
             let refusal = refusal.map(|decision| items::Refusal::of(&events, decision));
             // The process of the harness that the hook named, with the sessions that its events
             // name, which the job watches once it took the input (`watch.rs`).
-            let process = process.map(|id| {
-                let mut sessions: Vec<SessionId> =
-                    events.iter().filter_map(|event| event.session).collect();
-                sessions.sort_unstable();
-                sessions.dedup();
-                (id, sessions)
-            });
+            let mut sessions: Vec<SessionId> =
+                events.iter().filter_map(|event| event.session).collect();
+            sessions.sort_unstable();
+            sessions.dedup();
             // Those that start or go on in it, or in one that it did not name.
             let started: Vec<Start> = (events.iter())
                 .filter_map(|event| {
@@ -4088,17 +4090,26 @@ where
                 .filter(|event| matches!(event.data, Data::SessionEnded(_)))
                 .filter_map(|event| Some((event.session?, event.at)))
                 .collect();
-            let watched = |process: Option<(u32, Vec<SessionId>)>| {
+            // Those that a harness ended which nobody names, and those in which one acts (`watch.rs`, An act that
+            // names no harness).
+            let (over, unnamed): (Vec<SessionId>, Vec<SessionId>) = (sessions.iter().copied())
+                .filter(|_| names_its_own && !again && process.is_none())
+                .partition(|session| ended.iter().any(|(one, _)| one == session));
+            let watched = || {
                 let mut watch = lock(&watch);
                 // An input that was taken before was told to the watch then, and the spool names no
                 // process of it.
                 if process.is_some() || !again {
-                    if !started.is_empty() {
-                        watch.clock_is_at(hub_clock.now());
+                    watch.clock_is_at(hub_clock.now());
+                    if is_live {
+                        watch.come_live(&sessions, fired, hub_clock.now());
                     }
-                    watch.started(&started, process.as_ref().map(|(id, _)| *id), fired);
+                    // First what the hook says of its harness, so that the file is written once.
+                    watch.acts_unnamed(&unnamed, fired);
+                    watch.ends_unnamed(&over, fired);
+                    watch.started(&started, process, fired);
                 }
-                if let Some((id, sessions)) = process {
+                if let Some(id) = process {
                     watch.watch(&sessions, id, fired);
                     for &(session, at) in &ended {
                         watch.reported_end(session, id, at);
@@ -4139,7 +4150,7 @@ where
                         refusal.as_ref(),
                     )?);
                 }
-                watched(process);
+                watched();
                 if let Some(stamp) = stamp.filter(|_| twin.is_some()) {
                     // Its shim may have kept it in the spool as well, and its twin is known no more.
                     *lock(&recorded) = Some(stamp);
@@ -4270,7 +4281,7 @@ where
             if let Some((stamp, ruled)) = answered {
                 lock(&answers).keep(stamp, ruled);
             }
-            watched(process);
+            watched();
             Ok(Took::Hook {
                 adapter,
                 harness,

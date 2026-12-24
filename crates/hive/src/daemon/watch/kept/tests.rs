@@ -12,9 +12,10 @@ use super::*;
 use crate::daemon::diagnostics::Queue;
 use crate::daemon::harness::testing::Claude;
 use crate::daemon::holder::{self, Holder, Holders, Whose, climbed};
-use crate::daemon::hub::Request;
 use crate::daemon::hub::testing::Hubbed;
+use crate::daemon::hub::{Request, Served};
 use crate::daemon::listen::{self, Config, Started};
+use crate::daemon::spool::Note;
 use crate::daemon::watch::keepers::tests::{record_of, write_record};
 use crate::daemon::watch::{HARNESS_PROCESS, Looked, Start};
 
@@ -734,6 +735,95 @@ fn a_process_that_is_named_while_such_a_start_stands_counts_as_one_of_the_sessio
     }
 }
 
+/// The file of an earlier build says neither whether a hook named a process nor whether one said that its harness
+/// names none. A daemon that starts with it keeps what else it says: the start that named no harness, and the
+/// process that is the session's.
+#[test]
+fn a_file_that_does_not_say_who_named_a_process_keeps_the_rest() {
+    let (home, told) = (home(), Arc::new(Told::default()));
+    told.runs(41, 7);
+    let session = draw_session(1);
+    let mut before = start(&home, &told);
+    before.watch(&[session], 41, minute(-3));
+    before.acts_unnamed(&[session], minute(-2));
+    let text = std::fs::read_to_string(file(&home)).expect("the file");
+    let mut older: serde_json::Value = serde_json::from_str(&text).expect("it reads");
+    let id = session.to_string();
+    let took = [
+        ("/named/0", "by_a_hook"),
+        (&*format!("/unnamed/{id}"), "says_so"),
+    ]
+    .map(|(at, field)| {
+        let fields = older
+            .pointer_mut(at)
+            .and_then(serde_json::Value::as_object_mut);
+        fields.expect("an entry").remove(field)
+    });
+    assert_eq!(took, [Some(true.into()), Some(true.into())], "the premise");
+    std::fs::write(file(&home), older.to_string()).expect("a file of an earlier build");
+    let mut then = start(&home, &told);
+    then.watch(&[session], 41, minute(1));
+    assert!(!then.knows(session), "the start stands");
+    assert_eq!(then.harnesses(), [(session, under(41, 7))]);
+}
+
+/// After a restart the record of a harness names the process first. A harness that nobody names acts then: it is
+/// another one where a hook had named the process before the restart, and not where its record alone had.
+#[test]
+fn the_home_keeps_whether_a_hook_named_a_process() {
+    for by_a_hook in [true, false] {
+        let (home, told) = (home(), Arc::new(Told::default()));
+        told.runs(41, 7);
+        let session = draw_session(1);
+        let left = record(41, 7, "one", minute(-1));
+        let mut watched = start(&home, &told);
+        watched.watch_record(session, &left, minute(-1));
+        watched.look(|_| false);
+        if by_a_hook {
+            watched.watch(&[session], 41, minute(-1));
+        }
+        let mut then = start(&home, &told);
+        then.watch_record(session, &left, minute(1));
+        assert!(then.knows(session), "the premise");
+        then.acts_unnamed(&[session], minute(2));
+        assert_eq!(then.knows(session), !by_a_hook, "by a hook: {by_a_hook}");
+        // The home is written at the first act, and not at each one after it.
+        std::fs::remove_file(file(&home)).expect("the file of the watch");
+        then.acts_unnamed(&[session], minute(3));
+        assert!(!file(&home).exists(), "by a hook: {by_a_hook}");
+    }
+}
+
+/// A harness that nobody names acts after a start of the daemon, before the file of the home reads. Once it
+/// does, it says that a hook named another harness, so the last act counts, but where a start that names its
+/// harness came after it.
+#[test]
+fn an_act_before_the_file_reads_counts_once_it_does() {
+    let session = draw_session(1);
+    let again = [Start {
+        session,
+        resumed: true,
+    }];
+    for (started_at, knows) in [(None, false), (Some(1), false), (Some(3), true)] {
+        let (home, told) = (home(), Arc::new(Told::default()));
+        told.runs(41, 7);
+        start(&home, &told).watch(&[session], 41, minute(-9));
+        let closed = shut(&file(&home));
+        let clock = SimulatedClock::new(minute(0));
+        let (mut watched, _lines) = start_on(&home, Arc::clone(&told) as _, Some(BOOT), &clock);
+        if let Some(at) = started_at {
+            watched.started(&again, Some(41), minute(at));
+        }
+        for at in [0, 2] {
+            watched.acts_unnamed(&[session], minute(at));
+        }
+        drop(closed);
+        watched.look(|_| false);
+        watched.watch(&[session], 41, minute(4));
+        assert_eq!(watched.knows(session), knows, "a start at {started_at:?}");
+    }
+}
+
 /// A daemon that starts again serves the hooks at once and takes the spool beside them. So the start that named
 /// no harness may come after a hook of the earlier process that is later than it, and counts all the same,
 /// whatever the file says of the time at which that process was named, and also where it comes before the file
@@ -877,6 +967,134 @@ fn a_launched_session_is_known_while_the_file_is_refused() {
     write_record(home.folder(), session, &record_of(41, Some(7)));
     watched.ask_the_keepers(session, home.folder());
     assert!(watched.knows(session), "Watched::ask_the_keepers");
+    let again = [Start {
+        session,
+        resumed: true,
+    }];
+    watched.acts_unnamed(&[session], minute(2));
+    assert!(!watched.knows(session), "another harness acts");
+    watched.started(&again, Some(41), minute(3));
+    watched.acts_unnamed(&[session], minute(2));
+    assert!(watched.knows(session), "a start after that act");
+}
+
+/// A harness that nobody names acts beside the one that Hive started, and ends. The record of the keeper makes the
+/// session known from that end on, with this daemon and with one that starts before a tick, also where the act came
+/// before the file read.
+#[test]
+fn an_end_that_names_none_leaves_a_launched_session_to_its_keeper() {
+    let session = draw_session(1);
+    let again = [Start {
+        session,
+        resumed: true,
+    }];
+    for shuts in [false, true] {
+        let (home, told) = (home(), Arc::new(Told::default()));
+        told.runs(41, 7);
+        write_record(home.folder(), session, &record_of(41, Some(7)));
+        start(&home, &told).watch(&[session], 41, minute(-9));
+        let closed = shuts.then(|| shut(&file(&home)));
+        let clock = SimulatedClock::new(minute(0));
+        let (mut watched, _lines) = start_on(&home, Arc::clone(&told) as _, Some(BOOT), &clock);
+        watched.acts_unnamed(&[session], minute(2));
+        watched.ask_the_keepers(session, home.folder());
+        assert!(!watched.knows(session), "it acts, shut: {shuts}");
+        watched.ends_unnamed(&[session], minute(1));
+        assert!(
+            !watched.knows(session),
+            "an end of before the act, shut: {shuts}"
+        );
+        watched.ends_unnamed(&[session], minute(3));
+        assert!(watched.knows(session), "it ended, shut: {shuts}");
+        assert!(shuts || kept(&home).unnamed.is_empty(), "the home");
+        // One of the spool may be of the harness that Hive started, whatever the other one said before its end.
+        watched.started(&again, None, minute(4));
+        assert!(
+            watched.knows(session),
+            "a start of the spool, shut: {shuts}"
+        );
+        drop(closed);
+        for mut watched in [watched, start(&home, &told)] {
+            watched.look(|_| false);
+            watched.ask_the_keepers(session, home.folder());
+            assert!(watched.knows(session), "and later, shut: {shuts}");
+        }
+    }
+}
+
+/// A start that names no harness comes before the file reads, and so does the end of that one. Once the file does,
+/// the process that it names is the session's with its next hook.
+#[test]
+fn an_end_that_names_none_before_the_file_reads_takes_its_start_with_it() {
+    let session = draw_session(1);
+    let again = [Start {
+        session,
+        resumed: true,
+    }];
+    for (ended_at, knows) in [(2, true), (0, false)] {
+        let (home, told) = (home(), Arc::new(Told::default()));
+        told.runs(41, 7);
+        start(&home, &told).watch(&[session], 41, minute(-9));
+        let closed = shut(&file(&home));
+        let clock = SimulatedClock::new(minute(0));
+        let (mut watched, _lines) = start_on(&home, Arc::clone(&told) as _, Some(BOOT), &clock);
+        watched.started(&again, None, minute(1));
+        watched.ends_unnamed(&[session], minute(ended_at));
+        drop(closed);
+        watched.look(|_| false);
+        watched.watch(&[session], 41, minute(3));
+        assert_eq!(watched.knows(session), knows, "an end at {ended_at}");
+    }
+}
+
+/// A start of the spool in a session that Hive launched may be of the harness that Hive started, or of another one,
+/// and leaves the session as it is: unknown after a hook of a harness that names none, also with a daemon that starts
+/// again, and known where no such hook came.
+#[test]
+fn a_start_of_the_spool_takes_no_act_back() {
+    for acts in [true, false] {
+        let (home, told) = (home(), Arc::new(Told::default()));
+        told.runs(41, 7);
+        let session = draw_session(1);
+        let again = [Start {
+            session,
+            resumed: true,
+        }];
+        write_record(home.folder(), session, &record_of(41, Some(7)));
+        let mut watched = start(&home, &told);
+        watched.watch(&[session], 41, minute(-9));
+        if acts {
+            watched.acts_unnamed(&[session], minute(-8));
+        }
+        watched.started(&again, None, minute(-7));
+        for mut watched in [watched, start(&home, &told)] {
+            watched.ask_the_keepers(session, home.folder());
+            assert_eq!(watched.knows(session), !acts, "an act before it: {acts}");
+        }
+    }
+}
+
+/// A session that Hive launched, with a start of the spool that says of no harness. An act of another harness that
+/// was fired before the last start that named one says nothing, and one that was fired after both does.
+#[test]
+fn an_act_of_before_the_last_named_start_says_nothing() {
+    let (home, told) = (home(), Arc::new(Told::default()));
+    told.runs(41, 7);
+    let session = draw_session(1);
+    let again = [Start {
+        session,
+        resumed: true,
+    }];
+    let mut watched = start(&home, &told);
+    write_record(home.folder(), session, &record_of(41, Some(7)));
+    watched.started(&again, Some(41), minute(3));
+    watched.watch(&[session], 41, minute(3));
+    watched.started(&again, None, minute(5));
+    watched.ask_the_keepers(session, home.folder());
+    for (at, knows) in [(2, true), (3, true), (6, false)] {
+        watched.acts_unnamed(&[session], minute(at));
+        assert_eq!(watched.knows(session), knows, "an act at {at}");
+    }
 }
 
 /// The harness that the file names may be gone before the file reads, and after a later word of it. Its first hook
@@ -1072,7 +1290,8 @@ fn a_process_that_the_file_says_was_named_in_a_time_to_come_counts_as_one_of_bef
 }
 
 /// A start that names a harness, and the end of the session, take the kept start out of the file as well: the
-/// first at once, and the second at the look of the same tick.
+/// first at once, and the second within the tick, so that a daemon that starts again right after it knows no more of
+/// that start either.
 #[test]
 fn the_file_drops_such_a_start_as_the_watch_does() {
     let session = draw_session(1);
@@ -1094,7 +1313,6 @@ fn the_file_drops_such_a_start_as_the_watch_does() {
             watched.started(&again, Some(41), minute(2));
         } else {
             watched.forget_starts(|_| Some(Some(&end)));
-            watched.look(|_| false);
         }
         assert!(
             kept(&home).unnamed.is_empty(),
@@ -1632,6 +1850,25 @@ fn harnesses(started: &Started) -> Vec<(SessionId, Held)> {
     followed
 }
 
+/// Hands the hook `input` to the daemon `started` as its drain hands one of the spool whose frame says nothing
+/// beside it, and gives the status of its answer.
+fn spooled(started: &Started, input: &str) -> u16 {
+    let host = format!("127.0.0.1:{}", started.port);
+    let bearer = format!("Bearer {}", started.token.as_str());
+    let request = Request {
+        method: "POST",
+        path: "/hooks/claude-code",
+        query: "",
+        headers: &[("Host", &host), ("Authorization", &bearer)],
+        body: input.as_bytes(),
+    };
+    let mut hub = started.hub.lock().unwrap_or_else(PoisonError::into_inner);
+    let Served::Waits(waiting) = hub.serve_spooled(&request, &Note::default(), None) else {
+        panic!("a hook of the spool is a job of the hub");
+    };
+    hub.answer_kept(waiting.kept_now()).status
+}
+
 /// The kinds of the events in the log of the daemon `started` that say that a session started or
 /// ended.
 fn spans(started: &Started) -> Vec<String> {
@@ -1690,6 +1927,7 @@ fn an_entry_that_names_no_harness_leaves_the_file_at_the_start() {
     let naming = Naming {
         since: minute(0),
         shown: Shown::Unsaid,
+        by_a_hook: false,
     };
     late.named.insert((two, 77, 3), naming);
     assert_eq!(late.look(|_| false), Looked::default());
@@ -1780,7 +2018,7 @@ fn a_daemon_that_ends_in_a_write_leaves_the_session_live_and_held_right_or_not_a
             Step::Beside => assert_eq!(after, [], "not held"),
             Step::Moved => assert_eq!(after, holds, "held under its new process"),
         }
-        assert_eq!(posted(&started, &on, None), 200, "the hook of the spool");
+        assert_eq!(spooled(&started, &on), 200, "the hook of the spool");
         assert_eq!(harnesses(&started), after, "it names no process");
         assert_eq!(spans(&started), ["session.started"], "the session is live");
         assert_eq!(posted(&started, &on, Some(harness)), 200);

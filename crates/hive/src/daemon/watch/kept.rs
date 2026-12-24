@@ -25,22 +25,27 @@
 //! - every process that was named as the harness of a session and runs, with the time of the first hook or
 //!   record that named it, by which the watch orders a start that named no harness and comes late from the
 //!   spool. Without it a program below an earlier harness that still runs would be the person's until the
-//!   next hook or record of that harness (`watch.rs`, Every process that was named);
+//!   next hook or record of that harness (`watch.rs`, Every process that was named). With it stands whether a hook
+//!   named it and not only a record, since a hook that names none then says that another harness acts (`watch.rs`,
+//!   An act that names no harness);
 //! - each session whose last start named no harness, for as long as the watch keeps that start, with its time
-//!   and the processes that were named for the session before it (`watch.rs`, A start that names no harness).
+//!   and the processes that were named for the session before it (`watch.rs`, A start that names no harness), and
+//!   whether a hook said that its harness names none.
 //!   Without it the next hook or record of one of those would hold the session;
 //! - the time of the last end of a session whose hook named its harness, while a process that was named for the
 //!   session runs or such a start stands. Without it the end of one earlier harness would take that start away
 //!   while another one runs.
 //!
-//! A file of an earlier build says none of these. The file is as long as the lists of the sessions that the
+//! A file of an earlier build says none of these, or not of a process whether a hook named it, which the next hook
+//! of that process says. The file is as long as the lists of the sessions that the
 //! harnesses on the node run, and ran in the processes that they still run in.
 //!
 //! # When it is written
 //!
 //! The file is written whole beside its place and moved onto it, so that a reader finds the old one
 //! or the new one. It is written where the process of a session changed, or another process was named
-//! for one, or one reported its end: at a hook by the call that changed it, before the lock of the watch is
+//! for one, or one reported its end, or a hook said first that a harness beside it names none, or that such a one
+//! ended: at a hook by the call that changed it, before the lock of the watch is
 //! let go, and at a tick of the ends, which may watch the processes of many records, once for all of them,
 //! before the lock of the hub is let go. So whoever asks the watch finds no session held that the file does
 //! not hold, but where the write failed, or where the file that is there could not be read yet (The start).
@@ -225,6 +230,9 @@ struct KeptNaming {
     made: u64,
     /// When the first hook that named it was fired, or the record that did was written.
     since: Timestamp,
+    /// Whether a hook named it. A file of an earlier build does not say so, and the next hook does.
+    #[serde(default)]
+    by_a_hook: bool,
 }
 
 /// One session of [`KeptWatch`].
@@ -392,6 +400,9 @@ impl Watched {
         for (fired, start) in unjudged.into_values() {
             self.started(&[start], None, fired);
         }
+        for (session, fired) in std::mem::take(&mut self.unjudged_acts) {
+            self.acts_unnamed(&[session], fired);
+        }
     }
 
     /// Holds what `kept`, the file of the daemon before, says, beside what the hooks and the records said
@@ -403,16 +414,19 @@ impl Watched {
             process: hold.process,
             made: hold.made,
             since: hold.fired,
+            by_a_hook: false,
         });
         for kept in holding.chain(kept.named) {
             let since = kept.since.min(started);
             let naming = Naming {
                 since,
                 shown: Shown::Unsaid,
+                by_a_hook: kept.by_a_hook,
             };
             let key = (kept.session, kept.process, kept.made);
             let naming = self.named.entry(key).or_insert(naming);
             naming.since = naming.since.min(since);
+            naming.by_a_hook |= kept.by_a_hook;
         }
         for (session, at) in kept.reported {
             self.last_end(session, at);
@@ -540,9 +554,14 @@ impl Watched {
                     process,
                     made,
                     since: naming.since,
+                    by_a_hook: naming.by_a_hook,
                 })
                 .collect(),
-            unnamed: self.unnamed.clone(),
+            // One whose harness ended since says nothing more, though no tick forgot it yet.
+            unnamed: (self.unnamed.iter())
+                .filter(|(_, start)| start.over.is_none())
+                .map(|(&session, start)| (session, start.clone()))
+                .collect(),
             reported: self.reported.clone(),
         };
         match write(&keeping.path, &kept) {

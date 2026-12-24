@@ -16,7 +16,8 @@
 //!   that session, where its hooks name none that can be a harness, or where the process that they
 //!   named ended: no climb would find that session, so nothing tells its processes from the person's.
 //!   Of a session that Hive launched, its keeper wrote which process that is, and the watch asks that
-//!   record first (`watch/keepers.rs`), so that a restart refuses no prompt of the person;
+//!   record first (`watch/keepers.rs`), so that a restart refuses no prompt of the person, but where a hook
+//!   said that another harness, which names no process, acts in the session;
 //! - the climb from the sender broke off, the system does not give its environment, and a session
 //!   runs whose own process the system does not show the daemon either (`Watched::closed`), as one
 //!   that the person started in the terminal of an administrator. What such a session starts has more
@@ -173,7 +174,7 @@ impl NotThePersons {
             Self::AskerUnheld(session) => (
                 ErrorCode::CommandRefused,
                 format!(
-                    "The daemon does not know which process runs the session {session}, which asked, so the answer may be its own: answer it in the web UI, which hive open opens."
+                    "The daemon does not know which process runs the session {session}, which asked, so the answer may be its own: answer it in the web UI, which hive open opens. Where you start that session again, the daemon takes your answers to what it asks from then on here, where the harness names its process."
                 ),
             ),
             Self::MayBeOfASession(session, process) => (
@@ -201,7 +202,7 @@ impl NotThePersons {
             Self::PromptedUnheld(session) => (
                 ErrorCode::CommandRefused,
                 format!(
-                    "The daemon does not know which process runs the session {session}, to which the prompt goes, so the prompt may be its own: send it in the web UI, which hive open opens."
+                    "The daemon does not know which process runs the session {session}, to which the prompt goes, so the prompt may be its own: send it in the web UI, which hive open opens, or start that session again, after which the daemon takes your prompt here where the harness names its process."
                 ),
             ),
             Self::PromptMayBeOfASession(session, process) => (
@@ -397,7 +398,19 @@ mod tests {
                 NotThePersons::AskerUnheld(session(1)),
                 ErrorCode::CommandRefused,
                 &[
+                    "answer it in the web UI, which hive open opens.",
+                    "Where you start that session again",
+                    "to what it asks from then on",
+                    session(1).to_string().as_str(),
+                ],
+                Some("a terminal"),
+            ),
+            (
+                NotThePersons::PromptedUnheld(session(1)),
+                ErrorCode::CommandRefused,
+                &[
                     "in the web UI, which hive open opens",
+                    "or start that session again",
                     session(1).to_string().as_str(),
                 ],
                 Some("a terminal"),

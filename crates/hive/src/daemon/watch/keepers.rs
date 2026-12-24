@@ -22,6 +22,10 @@
 //! environment (`watch.rs`, Every process that was named, and A session with more rights than the
 //! daemon).
 //!
+//! It names the harness that Hive started and none that runs the session beside it. So where a hook said that such
+//! a one acts and names no process, the record makes the session known no more (`watch.rs`, An act that names no
+//! harness).
+//!
 //! The record is a file of the home, which any process of the person's user can write. One that
 //! names another process than the harness makes the session known while its own process is not, so
 //! a session that rewrote it could prompt itself. That is one of the ways past a check that is a
@@ -78,7 +82,7 @@ impl Watched {
                 Role::Harness => {
                     // Hive started it, before any harness could take the session up, and the record says no
                     // time by which the hooks are ordered.
-                    if self.name(&[session], Seen::Runs(process), Timestamp::MIN) {
+                    if self.name(&[session], Seen::Runs(process), Timestamp::MIN, false) {
                         self.changed();
                     }
                     self.by_a_keeper.insert(session);
