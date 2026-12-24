@@ -121,6 +121,29 @@ test("nothing is confirmed where any part of the answer holds a member that the 
   assert.equal((await shownOf(less)).why, UNSENT.unknown);
 });
 
+test("an empty list of the folders that fall to another project says nothing, and any other form of it takes no yes", async () => {
+  for (const name of ["the first time", "as confirmed", "changed"]) {
+    const [without, item] = [itemOf(name), itemOf(name)];
+    Object.assign(item, { falls: [] });
+    const shown = await shownOf(item);
+    assert.deepEqual(shown, await shownOf(without), name);
+    assert.deepEqual(shown.command, { rules: item.declared, seen: item.confirmed?.event ?? null }, name);
+    Object.assign(item, { since: "a later revision" });
+    assert.equal((await shownOf(item)).why, UNSENT.unknown, `${name}, with another member`);
+  }
+  const falls = { folder: "/srv/till", from: { project: "019af463-8f9b-700a-8203-040506070809", path: "clients/acme" }, to: null };
+  for (const other of [[falls], [null], [[]], null, {}, { length: 0 }, falls, "", 0, false]) {
+    const item = itemOf("as confirmed");
+    Object.assign(item, { falls: other });
+    const shown = await shownOf(item);
+    assert.equal(shown.why, UNSENT.unknown, JSON.stringify(other));
+    assert.equal(shown.command, null, JSON.stringify(other));
+  }
+  const deeper = itemOf("as confirmed");
+  Object.assign(deeper.projects[0]!, { falls: [] });
+  assert.equal((await shownOf(deeper)).why, UNSENT.unknown);
+});
+
 test("a sign that a screen does not show is written as its escape", () => {
   for (const [given, seen] of [
     ["cargo test*", "cargo test*"],
