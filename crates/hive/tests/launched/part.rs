@@ -3076,10 +3076,6 @@ fn a_launch_that_fails_once_its_keeper_wrote_its_reach_or_its_tree_keeps_its_ses
                 .diagnosed()
                 .contains(&format!("the launch of the session {session} failed"))
         });
-        assert!(
-            launched.held().is_empty(),
-            "a session whose launch failed is held"
-        );
         let folder = kept_folders(home.folder())
             .remove(&session)
             .unwrap_or_else(|| {
@@ -3094,7 +3090,119 @@ fn a_launch_that_fails_once_its_keeper_wrote_its_reach_or_its_tree_keeps_its_ses
         daemon.within("the part says why it keeps the session", || {
             daemon.diagnosed().contains("whose launch failed is kept")
         });
+        assert_eq!(launched.held(), [session], "it is not held: {left}");
     }
+}
+
+/// The variable that makes [`misled_keeper`] play its part.
+const MISLED_ROLE: &str = "HIVE_LAUNCHED_MISLED";
+
+/// The name of [`misled_keeper`] among the tests of the executable.
+const MISLED: &str = "part::misled_keeper";
+
+/// A program of the test below: it starts the keeper of the session, and tells its reach with a port on which
+/// nothing answers, as where the word of a keeper that runs does not come through. Without its variable it
+/// passes at once.
+#[test]
+#[ignore = "a helper program that the tests of this file start; it does nothing without its variable"]
+fn misled_keeper() {
+    use std::process::{Command, Stdio};
+
+    if std::env::var_os(MISLED_ROLE).is_none() {
+        return;
+    }
+    let mut spec = Vec::new();
+    io::Read::read_to_end(&mut io::stdin().lock(), &mut spec).expect("the spec of the session");
+    let mut command =
+        Command::new(std::env::current_exe().expect("the path of the test executable"));
+    command
+        .args([HELPER, "--exact", "--ignored", ONE_THREAD])
+        .env_remove(MISLED_ROLE)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(windows_sys::Win32::System::Threading::DETACHED_PROCESS);
+    }
+    let mut keeper = command.spawn().expect("the keeper starts");
+    let mut input = keeper.stdin.take().expect("the input of the keeper");
+    io::Write::write_all(&mut input, &spec).expect("the spec is handed");
+    drop(input);
+    let output = BufReader::new(keeper.stdout.take().expect("the output of the keeper"));
+    let mut reach = output
+        .lines()
+        .map_while(Result::ok)
+        .find_map(|line| serde_json::from_str::<Reach>(&line).ok())
+        .expect("the keeper tells its reach");
+    // A port of the loopback address that was free a moment ago.
+    let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+    reach.port = free.local_addr().expect("its address").port();
+    drop(free);
+    let told = serde_json::to_string(&reach).expect("JSON");
+    let mut said = io::stdout().lock();
+    io::Write::write_all(&mut said, format!("\n{told}\n").as_bytes()).expect("the reach is told");
+    io::Write::flush(&mut said).expect("the reach is told");
+    std::process::exit(0);
+}
+
+/// A launch fails while its keeper and its harness run on, and the end that is asked of the keeper then does not
+/// reach it. The part holds the session on, so that its hooks are those of a session that Hive launched, and a
+/// stop ends it.
+#[test]
+fn a_session_whose_launch_failed_while_its_harness_runs_is_held_until_a_stop_ends_it() {
+    let home = Home::new("launched-part-misled").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let daemon = Daemon::new(home.folder()).with_kit(&kit, turns(1));
+    let taken = Arc::new(Taken::default());
+    let mut keeper = helper(&kit, AGAIN_MOST);
+    keeper.words[0] = MISLED.into();
+    keeper.vars.push((MISLED_ROLE.into(), "yes".into()));
+    let mut launched = part_kept_by(every_seam(home.folder()), &taken, keeper);
+    daemon.start(&mut launched);
+    let body = launch_body("Pick the apples.");
+    let session = daemon
+        .ask(&launched, "sessions.launch", None, &body)
+        .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status))
+        .expect("a launch names its session");
+    daemon.within("the part says why it keeps the session", || {
+        daemon.diagnosed().contains("whose launch failed is kept")
+    });
+    assert_eq!(
+        launched.held(),
+        [session],
+        "a session that runs is let go: look at launch in crates/hive/src/daemon/launched/part.rs"
+    );
+    let folder = kept_folders(home.folder()).remove(&session).expect("kept");
+    let named = folder.file_name().expect("a name").to_string_lossy();
+    assert!(
+        launched.versions().of(HARNESS, &named).is_some(),
+        "its hooks are asked of no rule"
+    );
+    // The keeper tells its reach before it starts the harness, and records the tree once that runs.
+    let mut record = None::<Record>;
+    daemon.within("its keeper records the tree of the harness", || {
+        let bytes = std::fs::read(folder.join(TREE)).ok();
+        record = bytes.and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        record.is_some()
+    });
+    let record = record.expect("the record of its tree");
+    let runs = || hive_testkit::fake::orphan::runs(record.harness).expect("the system tells it");
+    assert!(runs(), "the harness of the test ended with the launch");
+    daemon
+        .ask(
+            &launched,
+            "sessions.stop",
+            Some(session),
+            &serde_json::json!({}),
+        )
+        .unwrap_or_else(|answer| panic!("the stop is refused: {}", answer.status));
+    daemon.within("the stop ends the session and lets it go", || {
+        launched.held().is_empty() && !runs()
+    });
+    assert!(!folder.join(KEPT).exists(), "a stopped session is kept");
 }
 
 #[test]

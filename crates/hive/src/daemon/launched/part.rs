@@ -38,7 +38,8 @@
 //! the run and the agent that its launch was placed in from its first line. A launch
 //! whose folder is there already is refused, so that an id of the harness drawn again never takes
 //! the folder of another session. A launch that fails removes what it kept, where the folder
-//! holds no reach of a keeper and no record of a tree; where it holds one, the next start takes the
+//! holds no reach of a keeper and no record of a tree. Where it holds one, a harness may run, so the part holds
+//! the session on: its hooks stay those of a launched session, and a stop ends it. The next start takes the
 //! session up or ends what is left of it.
 //!
 //! A launch is kept in the folder [`LAUNCHING`] of the home from before its record is written until
@@ -2926,9 +2927,14 @@ impl Worker {
             }
             Ok(_) => true,
             Err(error) => {
-                self.hold(session, None);
                 failed(error.to_string());
-                !self.unkeep(session, &holding.folder)
+                // Held on where a keeper or a tree of it may be left: its hooks are still those of a session
+                // that Hive launched, and a stop has to reach it.
+                let let_go = self.unkeep(session, &holding.folder);
+                if let_go {
+                    self.hold(session, None);
+                }
+                !let_go
             }
         }
     }
@@ -2959,7 +2965,7 @@ impl Worker {
             true
         } else {
             self.diagnostics.say(format!(
-                "launched: the session {session} whose launch failed is kept for the next start of the daemon, since a keeper or a tree of it may be left in {}",
+                "launched: the session {session} whose launch failed is kept, since a keeper or a tree of it may be left in {}; a stop ends it, and the next start of the daemon takes it up or ends it",
                 folder.display()
             ));
             false
