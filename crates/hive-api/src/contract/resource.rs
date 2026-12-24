@@ -79,6 +79,10 @@ pub enum Resource {
     /// The titles of the sessions, read from the same transcripts (phase 2): built, and served by a
     /// server that reads them.
     Titles,
+    /// The projects that moved or are gone, until the person says that it is right (phase 2): built, and
+    /// served by a server that keeps the places of the projects.
+    #[serde(rename = "project-moves")]
+    ProjectMoves,
     /// A resource that this build does not know, from a later revision. It has no path, and a
     /// server never names it.
     #[serde(other)]
@@ -88,7 +92,7 @@ pub enum Resource {
 impl Resource {
     /// Every resource that this build knows, served and reserved. [`Resource::Other`] is none of
     /// them.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::Installation,
         Self::Actor,
         Self::Projects,
@@ -113,6 +117,7 @@ impl Resource {
         Self::Transcripts,
         Self::Budgets,
         Self::Titles,
+        Self::ProjectMoves,
     ];
 
     /// The name of the resource in the path, which is also its name on the wire.
@@ -142,6 +147,7 @@ impl Resource {
             Self::Transcripts => "transcripts",
             Self::Budgets => "budgets",
             Self::Titles => "titles",
+            Self::ProjectMoves => "project-moves",
             Self::Other => "other",
         }
     }
@@ -154,7 +160,8 @@ impl Resource {
             | Self::Secrets
             | Self::Transcripts
             | Self::Budgets
-            | Self::Titles => Some(2),
+            | Self::Titles
+            | Self::ProjectMoves => Some(2),
             Self::Schedules => Some(3),
             Self::Search => Some(5),
             Self::Other => None,
@@ -163,12 +170,18 @@ impl Resource {
     }
 
     /// Whether this build holds the routes of the resource: every resource of phase 1, and those of
-    /// later phases that are built, `inbox`, `secrets`, `transcripts`, `budgets` and `titles` of phase 2.
+    /// later phases that are built, `inbox`, `secrets`, `transcripts`, `budgets`,
+    /// `titles` and `project-moves` of phase 2.
     pub fn built(self) -> bool {
         self.phase() == Some(1)
             || matches!(
                 self,
-                Self::Inbox | Self::Secrets | Self::Transcripts | Self::Budgets | Self::Titles
+                Self::Inbox
+                    | Self::Secrets
+                    | Self::Transcripts
+                    | Self::Budgets
+                    | Self::Titles
+                    | Self::ProjectMoves
             )
     }
 
@@ -218,7 +231,8 @@ mod tests {
             | Resource::Search
             | Resource::Transcripts
             | Resource::Budgets
-            | Resource::Titles => true,
+            | Resource::Titles
+            | Resource::ProjectMoves => true,
             Resource::Other => false,
         }
     }
@@ -284,7 +298,14 @@ mod tests {
             .collect();
         assert_eq!(
             later_and_built,
-            ["inbox", "secrets", "transcripts", "budgets", "titles"]
+            [
+                "inbox",
+                "secrets",
+                "transcripts",
+                "budgets",
+                "titles",
+                "project-moves"
+            ]
         );
         assert!(
             !Resource::Other.built(),
