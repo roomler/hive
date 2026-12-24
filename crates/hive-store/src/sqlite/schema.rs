@@ -79,6 +79,12 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../../migrations/0006-rows-of-an-id.sql"),
         then: None,
     },
+    Migration {
+        version: 7,
+        name: "bodies-owed",
+        sql: include_str!("../../migrations/0007-bodies-owed.sql"),
+        then: None,
+    },
 ];
 
 /// The version of the last migration of this build.

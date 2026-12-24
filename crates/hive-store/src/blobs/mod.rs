@@ -27,7 +27,15 @@
 //! (`crate::sqlite::moving`), tried again with the pause that the store was opened with where
 //! another program holds the file. A body that is there already is the same body, so a second
 //! put of it writes nothing and gives the same reference, and a move that is refused while the
-//! name holds a file is a put of the body that is there: what the put wrote beside it goes. The store records the reference in its
+//! name holds a file is a put of the body that is there: what the put wrote beside it goes.
+//!
+//! In a job that asks only that what it wrote be written, neither the file nor the folder is synced
+//! before the put returns. The put owes the sync (`crate::sqlite::owed`), which comes before the sync
+//! of the journal that names the body. A loss of power before it may leave the name without the file, or
+//! with a part of it. So a put does not trust the name alone where the row of the body does not say
+//! that it was synced: it holds the file to its hash, and one that does not hold is replaced.
+//!
+//! The store records the reference in its
 //! table `bodies` after the file is in place (`sqlite/bodies.rs`), so a reference that the store
 //! gave always has its file, until the body is removed after its time, which the table records.
 //! A file that a put which died left beside its place, and a file whose reference has no row, are
@@ -45,6 +53,7 @@ pub mod clean;
 use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hive_core::body::BodyRef;
@@ -52,6 +61,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::contract::{BlobError, Passed, StoreError};
 use crate::sqlite::moving::{self, Moved, Onto, Pause};
+use crate::sqlite::owed::{self, Owed};
 
 /// The folder of the blob store in the home.
 pub const FOLDER: &str = "blobs";
@@ -83,10 +93,43 @@ pub(crate) struct Files {
     /// Whether a put syncs its file and the names of its folders. Only a store that a test opens
     /// to hold what the store keeps, and not the disk, syncs none.
     synced: bool,
+    /// Whether the puts of the group that is open may owe their sync ([`Files::later`]).
+    later: bool,
+    /// The bodies whose sync is owed, shared with the syncer of the store.
+    unsynced: Arc<Owed>,
     /// The files of bodies that the puts wrote and synced, which a test build counts so that a
     /// test holds the sync of a body.
     #[cfg(test)]
     bodies_synced: u64,
+}
+
+/// Whether the store holds the body of a reference, with its sync ([`Files::put`]).
+pub(crate) type Kept<'a> = &'a dyn Fn(&BodyRef) -> Result<bool, BlobError>;
+
+/// What a put gives.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct Put {
+    /// The reference of the body.
+    pub(crate) reference: BodyRef,
+    /// Whether the sync of its file is owed.
+    pub(crate) owed: bool,
+}
+
+/// What the opening found of a body whose sync was owed at a stop ([`Files::held`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Held {
+    /// Its file holds it and is synced.
+    Synced,
+    /// Its file is gone or is not the body.
+    Lost,
+    /// Another program holds its file, or it does not read: its sync is owed still.
+    Waits,
+}
+
+impl Put {
+    fn of(reference: BodyRef, owed: bool) -> Self {
+        Self { reference, owed }
+    }
 }
 
 impl Files {
@@ -99,8 +142,10 @@ impl Files {
             parts: Vec::new(),
             left: BTreeSet::new(),
             owed: false,
+            unsynced: Arc::new(Owed::new(pause.clone())),
             pause,
             synced,
+            later: false,
             #[cfg(test)]
             bodies_synced: 0,
         }
@@ -117,26 +162,65 @@ impl Files {
         &self.root
     }
 
-    /// Writes a body that passed, and gives its reference. This is the one write of a body. A part
-    /// that it wrote and cannot remove waits on the list of parts ([`Files::remove_parts`]). Where
-    /// a sync of a folder fails after the move, the file is on its name and its caller writes no
-    /// row: the reference waits on the list of the bodies before the error is given, as the body
+    /// The bodies whose sync is owed, for the syncer of the store.
+    pub(crate) fn unsynced(&self) -> &Arc<Owed> {
+        &self.unsynced
+    }
+
+    /// Whether the puts from now on may owe the sync of what they write: those of a group whose commit
+    /// syncs nothing.
+    pub(crate) fn later(&mut self, later: bool) {
+        self.later = later;
+    }
+
+    /// Writes a body that passed, and gives its reference, and whether its sync is owed. This is the
+    /// one write of a body. A part that it wrote and cannot remove waits on the list of parts
+    /// ([`Files::remove_parts`]). Where a sync fails after the move, the file is on its name and its caller
+    /// writes no row: the reference waits on the list of the bodies before the error is given, as the body
     /// of a put does, so that the end of the group removes the file where no row holds the body.
-    pub(crate) fn put(&mut self, body: &Passed) -> Result<BodyRef, BlobError> {
+    ///
+    /// The file that it writes and whose sync is owed stays open until then ([`crate::sqlite::owed`]).
+    ///
+    /// `is_kept` says whether the store holds the body with its sync. The file of such a body is
+    /// trusted by its name. Any other one that is there is held to its hash, and synced as if this put
+    /// had written it. One that does not hold is replaced, and so is every one after a sync of a body
+    /// failed, since the system may hold the bytes of a file and not write them any more.
+    pub(crate) fn put(&mut self, body: &Passed, is_kept: Kept<'_>) -> Result<Put, BlobError> {
         let bytes = body.body();
         let digest = hex(&Sha256::digest(bytes));
         let reference = BodyRef::try_from(format!("{SCHEME}:{digest}"))
             .map_err(|_| BlobError::Store(StoreError::new("a SHA-256 makes no reference")))?;
         let path = self.path_of(&digest);
+        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let later = self.later && self.synced && self.unsynced.has_room(size);
+        let body = |open, folders| owed::Body {
+            reference: reference.clone(),
+            file: path.clone(),
+            open,
+            unread: false,
+            bytes: size,
+            folders,
+        };
+        // A sync that failed before this put is the store's to say. One that fails beside it is this put's as
+        // well ([`Files::done`]).
+        let failed = self.unsynced.failed();
+        let mut onto = Onto::Same;
         if path.exists() {
-            return Ok(reference);
+            if is_kept(&reference)? {
+                return Ok(Put::of(reference, false));
+            }
+            if !failed && holds(&path, &reference).is_ok_and(|held| held == Some(true)) {
+                let open = self.unsynced.open_of(&reference);
+                return self.kept(body(open, self.names(&path, true)), later, failed);
+            }
+            onto = Onto::Replaced;
         }
+        // The file of an earlier put of the body is none of this one, and Windows may refuse to replace one
+        // that is open.
+        self.unsynced.lets_go(&reference);
+        // While a put owes its sync, a folder that it made is there and its name may not be on the disk.
+        let names = self.names(&path, !self.unsynced.settled());
         let folder = path.parent().unwrap_or(&self.root);
-        let made: Vec<&Path> = folder
-            .ancestors()
-            .take_while(|above| *above != self.root.parent().unwrap_or(&self.root))
-            .filter(|above| !above.exists())
-            .collect();
         std::fs::create_dir_all(folder).map_err(stored)?;
         static TEMPORARY: AtomicU64 = AtomicU64::new(0);
         let beside = folder.join(format!(
@@ -144,32 +228,43 @@ impl Files {
             std::process::id(),
             TEMPORARY.fetch_add(1, Ordering::Relaxed)
         ));
-        // Whether the file was synced, where it was written.
+        // The file, where its sync is owed.
+        let mut open = None;
         let written = std::fs::File::create_new(&beside).and_then(|mut file| {
             file.write_all(bytes)?;
-            match self.synced {
-                true => file.sync_all().map(|()| true),
-                false => Ok(false),
+            if later {
+                open = Some(Arc::new(file));
+            } else if self.synced {
+                file.sync_all()?;
             }
+            Ok(())
         });
         #[cfg(test)]
-        if let Ok(synced) = written {
+        if written.is_ok() {
             crate::sqlite::points::reached(crate::sqlite::points::Point::BodyWritten);
-            self.bodies_synced += u64::from(synced);
+            crate::sqlite::unsynced::of_a_body(crate::sqlite::unsynced::OfABody::Written, &beside)
+                .map_err(stored)?;
+            self.bodies_synced += u64::from(self.synced && !later);
         }
-        let moved = written.and_then(|_| moving::moved(&beside, &path, Onto::Same, &self.pause));
+        let moved = written.and_then(|()| moving::moved(&beside, &path, onto, &self.pause));
         match moved {
             Ok(Moved::Moved) => {}
             Ok(Moved::There) => {
                 // The name holds the same body: what this put wrote beside it goes.
+                drop(open);
                 if std::fs::remove_file(&beside).is_err() {
                     self.parts.push(beside);
                 }
-                return Ok(reference);
+                if holds(&path, &reference).map_err(stored)? != Some(true) {
+                    let why = format!("{} holds another body", path.display());
+                    return Err(BlobError::Store(StoreError::new(why)));
+                }
+                return self.kept(body(None, self.names(&path, true)), later, failed);
             }
             Err(error) => {
                 // What this put left beside the place goes with it, or waits; the next opening
                 // after an unclean stop removes what a put that died left.
+                drop(open);
                 if beside.exists() && std::fs::remove_file(&beside).is_err() {
                     self.parts.push(beside);
                 }
@@ -177,21 +272,110 @@ impl Files {
             }
         }
         #[cfg(test)]
-        crate::sqlite::points::reached(crate::sqlite::points::Point::BodyMoved);
-        // The name of the file, and of each folder that this put made, is on the disk.
-        if self.synced {
-            let names = synced(folder).and_then(|()| {
-                made.into_iter()
-                    .try_for_each(|above| synced(above.parent().unwrap_or(above)))
-            });
-            if let Err(error) = names {
-                // The file is on its name, and the put writes no row: the body waits, as the
-                // body of a put that did not last does.
-                self.pending.push(reference);
-                return Err(stored(error));
+        {
+            crate::sqlite::points::reached(crate::sqlite::points::Point::BodyMoved);
+            let synced = self.synced && !later;
+            crate::sqlite::unsynced::of_a_body(
+                crate::sqlite::unsynced::OfABody::Moved { synced },
+                &path,
+            )
+            .map_err(stored)?;
+        }
+        if later {
+            return self.kept(body(open, names), later, failed);
+        }
+        // The file was synced under the name beside it, and its name comes on the disk with this.
+        let named = match self.synced {
+            true => self.unsynced.names_synced(&names),
+            false => Ok(()),
+        };
+        self.done(reference, named, failed)
+    }
+
+    /// The folders whose names the put of a file syncs: its own, and the one above each folder on the way
+    /// to it that the put makes, or above `every` one.
+    fn names(&self, file: &Path, every: bool) -> Vec<PathBuf> {
+        let home = self.root.parent().unwrap_or(&self.root);
+        let on_the_way = file.ancestors().skip(1).take_while(|above| *above != home);
+        let made = on_the_way.filter(|folder| every || !folder.exists());
+        let above = made.filter_map(Path::parent);
+        let own = file.parent().into_iter();
+        own.chain(above).map(Path::to_owned).collect()
+    }
+
+    /// Owes the sync of a body whose file is on its name, or syncs it, and gives its reference and
+    /// whether the sync is owed. `failed` as [`Files::done`] takes it.
+    fn kept(&mut self, body: owed::Body, later: bool, failed: bool) -> Result<Put, BlobError> {
+        if later {
+            let reference = body.reference.clone();
+            self.unsynced.owes(body);
+            return Ok(Put::of(reference, true));
+        }
+        let done = match self.synced {
+            true => self.unsynced.sync_of(&body),
+            false => Ok(()),
+        };
+        self.done(body.reference, done, failed)
+    }
+
+    /// The end of a put that synced its body itself. Where the sync failed, the file is on its name and
+    /// the put writes no row: the body waits, as the body of a put that did not last does. The job has the
+    /// error, and the store takes the failure for its own at the next commit that syncs, or the next pass of
+    /// its syncer. So it is where another sync of a body failed since the put began, unless one had `failed`
+    /// before it: the system may have said the loss of this body to that one alone.
+    fn done(
+        &mut self,
+        body: BodyRef,
+        synced: std::io::Result<()>,
+        failed: bool,
+    ) -> Result<Put, BlobError> {
+        let synced = synced.and_then(|()| match failed {
+            true => Ok(()),
+            false => self.unsynced.passes(),
+        });
+        match synced {
+            Ok(()) => Ok(Put::of(body, false)),
+            Err(error) => {
+                self.pending.push(body);
+                Err(stored(error))
             }
         }
-        Ok(reference)
+    }
+
+    /// Holds a body whose sync was owed at a stop to its hash, and syncs it where it holds. One whose file does
+    /// not read, or cannot be opened for its sync, owes its sync from now on, as that of a put does. An error
+    /// where a sync fails, or one failed before: no further body is synced then, since one that passes says
+    /// nothing.
+    pub(crate) fn held(&self, body: &BodyRef) -> Result<Held, BlobError> {
+        let Some(digest) = digest_of(body) else {
+            return Ok(Held::Lost);
+        };
+        let file = self.path_of(digest);
+        let read = holds(&file, body);
+        if matches!(read, Ok(None | Some(false))) {
+            return Ok(Held::Lost);
+        }
+        if !self.synced {
+            return read.map(|_| Held::Synced).map_err(stored);
+        }
+        self.unsynced.passes().map_err(stored)?;
+        let body = owed::Body {
+            reference: body.clone(),
+            folders: self.names(&file, true),
+            bytes: file.metadata().map_or(0, |file| file.len()),
+            unread: read.is_err(),
+            file,
+            open: None,
+        };
+        if !body.unread {
+            match self.unsynced.sync_of(&body) {
+                Ok(()) => return Ok(Held::Synced),
+                Err(error) if self.unsynced.failed() => return Err(stored(error)),
+                Err(_) => {}
+            }
+        }
+        self.unsynced.owes(body);
+        Ok(Held::Waits)
     }
 
     /// The body of a reference that this store made, read and held to its hash: a reference of
@@ -216,11 +400,13 @@ impl Files {
         Ok(bytes)
     }
 
-    /// Removes the file of a body, and gives whether there was one. It writes nothing.
+    /// Removes the file of a body, and gives whether there was one. It writes nothing. A file whose sync is
+    /// owed is closed first, so that its name is free once it is removed.
     pub(crate) fn remove(&self, body: &BodyRef) -> Result<bool, BlobError> {
         let Some(digest) = digest_of(body) else {
             return Ok(false);
         };
+        self.unsynced.lets_go(body);
         match std::fs::remove_file(self.path_of(digest)) {
             Ok(()) => Ok(true),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -403,17 +589,17 @@ fn digest_of(body: &BodyRef) -> Option<&str> {
         .and_then(|rest| rest.strip_prefix(':'))
 }
 
-/// Puts the names in a folder on the disk: on Linux and macOS a sync of the folder, which a
-/// rename needs to last through a lost power supply. Windows gives the standard library no handle
-/// of a folder to sync, and its file system logs the rename. A test build asks the test layer of
-/// files first, which fails the sync where a test asks it to.
-fn synced(folder: &Path) -> std::io::Result<()> {
-    if cfg!(unix) {
-        #[cfg(test)]
-        crate::sqlite::unsynced::folder_synced()?;
-        std::fs::File::open(folder)?.sync_all()?;
+/// Whether a file holds the body of a reference, and none where there is no file.
+pub(crate) fn holds(file: &Path, body: &BodyRef) -> std::io::Result<Option<bool>> {
+    #[cfg(test)]
+    crate::sqlite::unsynced::of_a_body(crate::sqlite::unsynced::OfABody::Held, file)?;
+    match std::fs::read(file) {
+        Ok(bytes) => Ok(Some(
+            digest_of(body) == Some(hex(&Sha256::digest(&bytes)).as_str()),
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
-    Ok(())
 }
 
 /// An error of the system as an error of the store.
@@ -438,6 +624,7 @@ mod tests {
     use super::{FOLDER, Files, PART, SCHEME, clean};
     use crate::contract::BlobError;
     use crate::sqlite::moving::Pause;
+    use hive_core::body::BodyRef;
 
     /// The calls that write a file, or move or copy one onto a name.
     const WRITES: &[&str] = &[
@@ -458,7 +645,7 @@ mod tests {
     /// The functions that may remove a file: the put, of what it left beside the place, and the
     /// removals and the sweep, which take no body.
     const REMOVERS: &[&str] = &[
-        "put(&mut self, body: &Passed)",
+        "put(&mut self, body: &Passed, is_kept: Kept<'_>)",
         "remove(&self, body: &BodyRef)",
         "sweep(",
         "remove_parts(&mut self)",
@@ -537,7 +724,7 @@ mod tests {
             let writes = WRITES.iter().any(|write| line.contains(write));
             let removes = REMOVES.iter().any(|remove| line.contains(remove));
             let allowed = if writes {
-                function.starts_with("put(&mut self, body: &Passed)")
+                function.starts_with("put(&mut self, body: &Passed, is_kept: Kept<'_>)")
             } else {
                 !removes || REMOVERS.iter().any(|remover| function.starts_with(remover))
             };
@@ -581,7 +768,7 @@ mod tests {
     fn the_scan_of_the_gate_finds_a_write_outside_put() {
         let source = "\
 impl Files {
-    pub fn put(&mut self, body: &Passed) -> Result<BodyRef, BlobError> {
+    pub fn put(&mut self, body: &Passed, is_kept: Kept<'_>) -> Result<Put, BlobError> {
         std::fs::rename(&beside, &path)?;
     }
     pub(crate) fn leak(&self, bytes: &[u8]) {
@@ -603,14 +790,22 @@ mod tests {
         assert!(found[1].starts_with("prune(&self"), "{found:?}");
     }
 
+    /// Puts a body whose row the store has where `is_kept`.
+    fn put(files: &mut Files, body: &[u8], is_kept: bool) -> BodyRef {
+        let put = files.put(&clean::passed(body), &|_| Ok(is_kept)).unwrap();
+        assert!(!put.owed, "no put outside a group owes its sync");
+        put.reference
+    }
+
     /// A body put twice is one file with one reference, read back as it passed, and a
     /// reference of another body is unknown.
     #[test]
     fn a_body_put_twice_is_one_file_read_back_as_it_passed() {
         let home = hive_testkit::runner::home::Home::new("blob-files").unwrap();
         let mut files = Files::new(home.folder().join(FOLDER), Pause::none(), true);
-        let once = files.put(&clean::passed(b"a body")).unwrap();
-        let twice = files.put(&clean::passed(b"a body")).unwrap();
+        let once = put(&mut files, b"a body", false);
+        let twice = put(&mut files, b"a body", true);
+        assert_eq!(put(&mut files, b"a body", false), once);
         assert_eq!(once, twice);
         assert_eq!(files.get(&once).unwrap(), b"a body");
         let other =
@@ -647,7 +842,7 @@ mod tests {
             0,
             "a store with no body has nothing to sweep"
         );
-        let kept = files.put(&clean::passed(b"a body")).unwrap();
+        let kept = put(&mut files, b"a body", false);
         let digest = kept.as_str().strip_prefix("sha256:").unwrap();
         let left = home
             .folder()
@@ -670,7 +865,7 @@ mod tests {
     fn a_removed_file_is_gone() {
         let home = hive_testkit::runner::home::Home::new("blob-remove").unwrap();
         let mut files = Files::new(home.folder().join(FOLDER), Pause::none(), true);
-        let body = files.put(&clean::passed(b"a body")).unwrap();
+        let body = put(&mut files, b"a body", false);
         assert!(files.remove(&body).unwrap());
         assert!(matches!(files.get(&body), Err(BlobError::Unknown)));
         assert!(!files.remove(&body).unwrap());

@@ -13,6 +13,9 @@
 //!   failed, its job was dropped, or SQLite or the writer rolled its group back before the
 //!   commit, its file goes then ([`settle`]). A body that was held before keeps its file, since
 //!   its row is there.
+//! - **A put whose sync is owed**, of a job that asks only that what it wrote be written, writes a
+//!   mark beside the row, in `bodies_owed`. The mark goes with a later group that changes a row, once
+//!   the file is synced ([`unmark`]), or at the close.
 //! - **A removal** marks the row first and removes the file once the mark is committed
 //!   ([`remove`]): at the end of its group, and only where the mark is still there then, since a
 //!   job that was dropped took its mark back. A removal whose mark is committed is done, whatever
@@ -29,10 +32,14 @@
 //!   commit failed among them, and at its close. A commit that fails leaves to the sweep only the
 //!   bodies of its own group. Where something is left at the close, the close leaves the store
 //!   marked as not stopped cleanly, so that the next opening sweeps.
-//! - **The opening after an unclean stop** sweeps the folder of the bodies once ([`sweep`]): it
+//! - **The opening after an unclean stop** holds each body with such a mark to its hash first
+//!   ([`hold`]), since a loss of power may have taken its file or a part of it. One that holds is
+//!   synced. One that does not is unknown: its row goes, and so its file. One that it cannot open waits
+//!   for the syncer. It reads no other body.
+//!   Then it sweeps the folder of the bodies once ([`sweep`]): it
 //!   removes what a put that died left beside its place, and every file whose reference has no
 //!   row or a row marked removed, such as the file of a process that died between its move and
-//!   its commit. It reads no body, and it passes over every link below the folder of the bodies,
+//!   its commit. The sweep reads no body, and it passes over every link below the folder of the bodies,
 //!   which may itself stand behind one. What it cannot remove waits on the list. Where it cannot
 //!   see everything, a folder of the bodies that it cannot list, an entry or a row that it cannot
 //!   read, or where it fails, the sweep is owed: the close leaves the store marked as not stopped
@@ -41,7 +48,7 @@
 use hive_core::body::BodyRef;
 use rusqlite::{Connection, OptionalExtension as _, params};
 
-use crate::blobs::Files;
+use crate::blobs::{Files, Held};
 use crate::contract::{BlobError, Passed, StoreError};
 
 /// The row of a reference that a put gave: made at the first put of the body, and marked present
@@ -54,18 +61,95 @@ pub const REMOVED: &str = "SELECT removed FROM bodies WHERE reference = ?1";
 /// The mark of a removal.
 pub const REMOVE: &str = "UPDATE bodies SET removed = 1 WHERE reference = ?1";
 
-/// Writes a body that passed, and then its row, and gives its reference. It runs inside the
-/// transaction of a group, and the body waits for the end of the group ([`settle`]).
+/// Whether the store holds the body of a reference and its file was synced: the row is there, not
+/// marked removed, and no mark says that its sync is owed.
+pub const KEPT: &str = "SELECT EXISTS (SELECT 1 FROM bodies WHERE reference = ?1 AND removed = 0) AND NOT EXISTS (SELECT 1 FROM bodies_owed WHERE reference = ?1)";
+
+/// The mark of a body whose sync is owed.
+pub const OWE: &str = "INSERT OR IGNORE INTO bodies_owed (reference) VALUES (?1)";
+
+/// The end of the mark of a body whose sync was owed.
+pub const UNMARK: &str = "DELETE FROM bodies_owed WHERE reference = ?1";
+
+/// Writes a body that passed, and then its row, with a mark where its sync is owed, and gives its
+/// reference. It runs inside the transaction of a group, and the body waits for the end of the group
+/// ([`settle`]).
 pub(super) fn put(
     connection: &Connection,
     files: &mut Files,
     body: &Passed,
 ) -> Result<BodyRef, BlobError> {
-    let reference = files.put(body)?;
+    let put = files.put(body, &|body| {
+        connection
+            .query_row(KEPT, [body.as_str()], |row| row.get(0))
+            .map_err(stored)
+    })?;
+    let reference = put.reference;
     let size = i64::try_from(body.body().len()).unwrap_or(i64::MAX);
-    let row = connection.execute(PUT, params![reference.as_str(), size]);
     files.defer(reference.clone());
-    row.map(|_| reference).map_err(stored)
+    connection
+        .execute(PUT, params![reference.as_str(), size])
+        .map_err(stored)?;
+    if put.owed {
+        connection
+            .execute(OWE, [reference.as_str()])
+            .map_err(stored)?;
+    }
+    Ok(reference)
+}
+
+/// Takes the marks of the bodies that were synced since. It runs inside the transaction of a group
+/// that changes a row anyway. A mark that stays is no damage: the next opening after an unclean stop
+/// reads one body more.
+pub(super) fn unmark(connection: &Connection, files: &Files) {
+    for body in files.unsynced().synced() {
+        let _ = connection.execute(UNMARK, [body.as_str()]);
+    }
+}
+
+/// Holds each body whose sync was owed at an unclean stop to its hash. One that holds is synced and
+/// loses its mark. One that does not hold loses its row as well, so that its reference is unknown and
+/// a put writes the body again, and the sweep after this removes its file. It runs inside a transaction of
+/// the opening.
+///
+/// One whose file cannot be opened, since another program holds it, or does not read, keeps its mark and
+/// waits for its sync as the body of a put does: the opening says no failure, and the store is synced through
+/// nothing, not through what stood before the opening either, before a pass of the syncer synced that body
+/// (`Syncer::opens_behind`). Where a sync fails, no further body is synced, each keeps its mark, the sweep is
+/// owed, so that the next opening asks again, and the store has a sync that failed from its opening on
+/// (`owed`, # A sync that fails).
+///
+/// It reads what the system says, which may be its memory and not the disk. So where the disk lost a write
+/// and the daemon starts again without a start of the machine, a body holds here that a later loss of power
+/// takes. And a folder that is there counts as one whose name is on the disk where no body waits, also one
+/// that a put made whose job was dropped before the stop: a later put in it syncs its own name alone.
+pub(super) fn hold(connection: &Connection, files: &mut Files) -> rusqlite::Result<()> {
+    let owed: Vec<String> = connection
+        .prepare("SELECT reference FROM bodies_owed")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for text in owed {
+        let held = match BodyRef::try_from(text.clone()) {
+            Ok(body) => files.held(&body),
+            Err(_) => Ok(Held::Lost),
+        };
+        match held {
+            Ok(Held::Synced) => {}
+            Ok(Held::Waits) => continue,
+            Ok(Held::Lost) => {
+                connection.execute(
+                    "DELETE FROM bodies WHERE reference = ?1 AND removed = 0",
+                    [&text],
+                )?;
+            }
+            Err(_) => {
+                files.owe_sweep();
+                continue;
+            }
+        }
+        connection.execute(UNMARK, [&text])?;
+    }
+    Ok(())
 }
 
 /// The body of a reference: unknown where the store gave no such reference, removed where its row

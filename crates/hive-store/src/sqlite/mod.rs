@@ -94,6 +94,7 @@ mod checkpoint;
 mod folded;
 #[cfg(test)]
 mod kill;
+pub(crate) mod owed;
 #[cfg(test)]
 pub(crate) mod points;
 mod read;
@@ -540,6 +541,11 @@ impl SqliteStore {
         let (id, _) = store_row(&connection, &file)?;
         let mut blobs = Files::new(home.join(crate::blobs::FOLDER), pause, care.synced);
         if checked.is_some() {
+            // The bodies that nobody synced before the stop are held to their hash, before the sweep,
+            // which removes the file of each that did not hold.
+            immediate(&connection, &file, |connection| {
+                bodies::hold(connection, &mut blobs).map_err(failed)
+            })?;
             // What a put or a removal that the stop cut left among the bodies goes, as far as the
             // system lets it go now: a file that it holds waits, and goes later. A sweep that
             // fails is owed, so that the close leaves the store marked as not stopped cleanly and
@@ -552,16 +558,24 @@ impl SqliteStore {
         // The work of the opening is done, with the default ([`Temporary`]).
         Temporary::Memory.set(&connection).map_err(failed)?;
         let flushes = Arc::default();
+        let mut syncer = syncer::Syncer::new(
+            &file,
+            care.synced,
+            Arc::clone(&flushes),
+            Arc::clone(blobs.unsynced()),
+        );
+        // A body that the opening could not sync may not be on the disk, and the store says so.
+        if let Some(why) = blobs.unsynced().failure() {
+            syncer.fail(format!("at the opening, {why}"));
+        } else if !blobs.unsynced().nothing_waits() {
+            syncer.opens_behind();
+        }
         Ok(Opened {
             store: Self {
                 id,
                 blobs,
-                checkpoints: checkpoint::Checkpoints::new(
-                    file.clone(),
-                    care.synced,
-                    Arc::clone(&flushes),
-                ),
-                syncer: syncer::Syncer::new(&file, care.synced, flushes),
+                checkpoints: checkpoint::Checkpoints::new(file.clone(), care.synced, flushes),
+                syncer,
                 level: match care.synced {
                     true => Level::Full,
                     false => Level::Off,
@@ -703,9 +717,10 @@ impl SqliteStore {
         // commit, or a sync failed, and closes its handle of the journal, which SQLite removes as
         // the writer's connection closes.
         drop(checkpoints);
+        let syncs = syncer.syncs();
         drop(syncer);
         drop(idle);
-        let closed = closed(connection, &mut blobs);
+        let closed = closed(connection, &mut blobs, syncs.failure().is_some());
         // The lock of the writer ends once its connection is closed, and not before.
         drop(lock);
         closed
@@ -765,6 +780,7 @@ impl SqliteStore {
         self.connection
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(StoreError::new)?;
+        self.blobs.later(!syncs);
         self.group = Some(Group {
             jobs: 0,
             waiting: self.blobs.waiting(),
@@ -778,8 +794,12 @@ impl SqliteStore {
 
     /// Sets `synchronous` for a group of jobs that ask `durability`, where it differs, and gives
     /// whether the commit of the group syncs the journal. A store that syncs nothing, which only a
-    /// test opens, stays so, and its group counts as synced where its jobs ask for a sync.
+    /// test opens, stays so, and its group counts as synced where its jobs ask for a sync. Once a sync
+    /// failed no body is owed any more, and the files of those that wait for theirs are closed.
     fn set_level(&mut self, durability: Durability) -> Result<bool, StoreError> {
+        if self.syncer.failed() {
+            self.blobs.unsynced().closes();
+        }
         let wanted = match (self.level, durability, self.syncer.failed()) {
             (Level::Off, ..) => return Ok(durability == Durability::Synced),
             (_, Durability::Written, false) => Level::Normal,
@@ -861,6 +881,7 @@ impl SqliteStore {
             self.rollback_group();
             return Err(error);
         }
+        self.settle_what_is_owed();
         point!(Committing);
         #[cfg(test)]
         let met = bench::recording().then(|| {
@@ -918,11 +939,32 @@ impl SqliteStore {
         }
     }
 
+    /// What a group that changed a row does with the bodies whose sync is owed, before it commits. A
+    /// commit that syncs the journal puts every commit before it on the disk, so it syncs the bodies of
+    /// them all first. A sync that fails is a sync of the store that failed ([`syncer`]): the commit
+    /// goes on, and the store is synced through it no more. The marks of the bodies that were synced
+    /// since the last such group go with it.
+    fn settle_what_is_owed(&mut self) {
+        let Some(group) = self.group else {
+            return;
+        };
+        if self.connection.total_changes() == group.changes {
+            return;
+        }
+        if group.syncs
+            && !self.syncer.failed()
+            && let Err(error) = self.blobs.unsynced().sync(&|sync| sync())
+        {
+            self.syncer.fail(format!("before a commit, {error}"));
+        }
+        bodies::unmark(&self.connection, &self.blobs);
+    }
+
     /// What the writer does after a group, once its callers are answered: it reads the journal,
     /// wakes the checkpointer each time that the journal grew by its bound, and waits for it, for
     /// a bounded time, where a stream of groups never let it copy the journal whole
-    /// (`checkpoint`). It wakes the syncer before it waits. It does nothing while a group or a transaction is open, and nothing of it
-    /// fails the group, which is done.
+    /// (`checkpoint`). It wakes the syncer before it waits. It does nothing while a group or a
+    /// transaction is open, and nothing of it fails the group, which is done.
     pub(crate) fn after_group(&mut self) {
         if self.group.is_none() && self.connection.is_autocommit() {
             let syncer = &mut self.syncer;
@@ -1306,17 +1348,26 @@ fn named(file: &Path) -> io::Result<()> {
 }
 
 /// Closes the connection of the writer cleanly: a group that is open is rolled back, the bodies
-/// that wait are tried once more, the mark that the next opening needs no check is written where
-/// nothing waits any longer, and a checkpoint empties the journal. Where a file still waits, or
+/// whose sync is owed are synced, those that wait are tried once more, the mark that the next opening
+/// needs no check is written where nothing waits any longer, and a checkpoint empties the journal. Where a file still waits, or
 /// the sweep of the opening is owed, the store stays marked as not stopped cleanly, so that the
-/// next opening sweeps the bodies.
-fn closed(connection: Connection, blobs: &mut Files) -> Result<(), StoreError> {
+/// next opening sweeps the bodies. So it does where a body is not synced, since its sync fails or one
+/// `failed` before, and the next opening holds that body to its hash.
+fn closed(connection: Connection, blobs: &mut Files, failed: bool) -> Result<(), StoreError> {
     if !connection.is_autocommit() {
         connection
             .execute_batch("ROLLBACK")
             .map_err(StoreError::new)?;
     }
-    if bodies::settle(&connection, blobs) {
+    let settled = bodies::settle(&connection, blobs);
+    let owed = blobs.unsynced();
+    let synced = owed.nothing_waits() || (!failed && owed.sync(&|sync| sync()).is_ok());
+    if settled && synced {
+        if owed.held_any() {
+            connection
+                .execute("DELETE FROM bodies_owed", [])
+                .map_err(StoreError::new)?;
+        }
         connection
             .execute("UPDATE store SET clean = 1 WHERE one = 1", [])
             .map_err(StoreError::new)?;
@@ -2055,6 +2106,7 @@ mod tests {
             tables(&file),
             [
                 "bodies",
+                "bodies_owed",
                 "changes",
                 "differences",
                 "events",

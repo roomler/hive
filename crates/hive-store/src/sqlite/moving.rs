@@ -35,6 +35,11 @@ impl Pause {
         Self(Arc::new(pause))
     }
 
+    /// Runs the pause after a try that `refusal` ended.
+    pub(crate) fn runs(&self, refusal: &io::Error) {
+        (self.0)(refusal);
+    }
+
     /// A pause that waits for nothing, so that every try follows the one before at once: for a
     /// test, and for a caller that would rather fail soon than wait.
     pub fn none() -> Self {
@@ -93,7 +98,7 @@ pub fn moved(part: &Path, name: &Path, onto: Onto, pause: &Pause) -> io::Result<
             Ok(()) => return Ok(Moved::Moved),
             Err(_) if onto == Onto::Same && taken(name) => return Ok(Moved::There),
             Err(error) if tries < MOVE_TRIES && held_open(&error) => {
-                (pause.0)(&error);
+                pause.runs(&error);
                 tries += 1;
             }
             Err(error) => {
