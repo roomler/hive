@@ -324,12 +324,11 @@ pub enum OfAccount {
 /// Whether every budget of a run that may hold a piece of work was weighed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OfRuns {
-    /// Each was: every run above the work is known, or no budget stands on another run than those
-    /// that are.
+    /// Each was: every run above the work is known.
     Weighed,
-    /// Nobody knows: a run above the work is not known, and a budget stands on a run that is none of
-    /// those that are, so it may be the budget of a run above. It does not hold the work, and the
-    /// caller says so.
+    /// Nobody knows: a run above the work is not known. It may have a budget that the person set, or the
+    /// cap of a run by a file of its project, which nobody can look for. None of these holds the work,
+    /// and the caller says so.
     Unknown,
 }
 
@@ -383,14 +382,10 @@ pub fn holding(
             spending.account(*account, today)
         });
     }
-    let other_run = |budget: &Budget| match budget.place {
-        Place::Run(run) => !work.runs.contains(&run),
-        Place::Project(_) | Place::Account(_) => false,
-    };
-    let runs = if !work.runs_whole && budgets.iter().any(other_run) {
-        OfRuns::Unknown
-    } else {
+    let runs = if work.runs_whole {
         OfRuns::Weighed
+    } else {
+        OfRuns::Unknown
     };
     let stands = budgets
         .iter()
@@ -891,12 +886,22 @@ mod tests {
         let above = Place::Run(run(1));
         assert_eq!(of(above, false), (0, OfRuns::Unknown));
         assert_eq!(of(above, true), (0, OfRuns::Weighed), "another run's");
-        assert_eq!(of(Place::Run(run(2)), false), (1, OfRuns::Weighed));
+        assert_eq!(of(Place::Run(run(2)), false), (1, OfRuns::Unknown));
         assert_eq!(
             of(Place::Project(project(1)), false),
-            (0, OfRuns::Weighed),
-            "no budget stands on a run"
+            (0, OfRuns::Unknown),
+            "its cap may stand in a file of its project"
         );
+        // The run that nobody knows may have a budget where nobody knows of any.
+        let work = Work {
+            runs: &runs,
+            runs_whole,
+            projects: &[],
+            accounts: &[],
+            at: at(LATE),
+        };
+        let none = holding(&[], &work, &Zone::utc(), &Book::default());
+        assert_eq!(none.runs, OfRuns::Unknown);
     }
 
     #[test]

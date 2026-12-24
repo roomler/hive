@@ -59,15 +59,19 @@
 //!   starts as it was asked for, and the coordinator reads why. The log has no kind for that: the
 //!   record says it to the caller ([`Record::NotPlaced`]). A reached budget refuses such a worker all
 //!   the same.
-//! - **Where the routes of the project do not read** nobody can say which tier the work gets, and the
-//!   worker starts as it was asked for in the same way ([`Record::NoRoutes`]). Each budget holds it all
-//!   the same, and so do the lists and the seals of the accounts, which stand in another file: no file
-//!   of routes that does not read is a way past a cap or a list. The log records no refusal of such a
-//!   worker, since a refusal names the tier of the work.
+//! - **Where nobody knows the routes of the project**, since a file of them does not read or its project
+//!   files disagree, nobody can say which tier the work gets, and the worker starts as it was asked for in
+//!   the same way ([`Record::NoRoutes`]). Each budget holds it all the same, and so do the lists and the
+//!   seals of the accounts, which stand in another file: no file of routes that does not read is a way past
+//!   a cap or a list. The log records no refusal of such a worker, since a refusal names the tier of the
+//!   work.
 //! - **What nobody could ask is said.** A worker starts also where a project file that holds it does not
 //!   read, or where nobody knows the account of its session or a run above it. The decision records it,
 //!   and the coordinator reads what the worker was not held to: in the words of an advice, and beside a
-//!   call that is rewritten, which has no room for words, by a rule of its own ([`Outcome::unasked`]).
+//!   call that is rewritten, which has no room for words, by a rule of its own ([`Outcome::unasked`]). A
+//!   project file that reads and disagrees with another one is named with what it says, and never as one
+//!   that does not read. Where a worker is refused for want of a tier, since nobody knows its model then,
+//!   the refusal names that file as well.
 //! - **A call that runs a script** starts workers that make no call of their own, so nothing places them
 //!   and nothing is held for them. A reached budget refuses the call at both levels, with the tier that a
 //!   worker of no type gets here. An account that the project may not use refuses it at `enforce` and is
@@ -94,6 +98,7 @@ use hive_core::event::budget::BudgetWork;
 use hive_core::event::placement::{Chosen, Decided, Level};
 use hive_core::placement::{AccountRef, DialSetting, Tier, TierSource};
 use hive_core::time::Timestamp;
+use hive_registry::problem::{Code, Problem};
 use hive_router::budget::{Holding, OfAccount, OfRuns, Place, Standing, Unpriced, Work};
 use hive_router::contract::{For, NoPlacement, Request, Router, State};
 use hive_router::enforce::accounts::Line;
@@ -370,7 +375,7 @@ impl Asks<'_> {
         let standing = self.in_the_cloud()?;
         let text = format!(
             "Hive starts no worker here: {CLOUDED}, and {} holds this work. {HERE}",
-            of(standing)
+            of(self.known, standing)
         );
         (self.known.level == Level::Enforce).then(|| self.stops(text, None))
     }
@@ -381,6 +386,40 @@ impl Asks<'_> {
         self.holding.standing.first().filter(|_| self.known.cloud)
     }
 
+    /// The problems of the project files where the limits are not known, each once: of the files that the
+    /// tree of the projects leaves out, since they disagree with another one or name a parent that none
+    /// declares, and of those that do not read.
+    fn problems(&self) -> (Vec<&Problem>, Vec<&Problem>) {
+        let problems = match self.known.limits.line {
+            Line::Unread { problems, .. } => problems,
+            Line::Read(_) => &[],
+        };
+        let mut once: Vec<&Problem> = Vec::new();
+        for one in problems {
+            if !once
+                .iter()
+                .any(|known| (&known.file, known.code) == (&one.file, one.code))
+            {
+                once.push(one);
+            }
+        }
+        once.into_iter().partition(|one| {
+            matches!(
+                one.code,
+                Code::DuplicateId | Code::DuplicateName | Code::UnknownParent
+            )
+        })
+    }
+
+    /// Why nobody knows the routes of the project ([`Known::router`]).
+    fn why_no_routes(&self) -> &'static str {
+        if self.problems().0.is_empty() {
+            "nobody knows the routes of its project, since a file of them does not read, or the checkout of its session is of another project now"
+        } else {
+            "nobody knows the routes of its project, since its project files disagree"
+        }
+    }
+
     /// What of the limits nobody could ask for this worker, which starts all the same, in whole
     /// sentences, or `None` where each was asked.
     fn unasked(&self) -> Option<String> {
@@ -389,26 +428,30 @@ impl Asks<'_> {
         match self.lists {
             OfLists::Asked => {}
             OfLists::Unknown => of_account.push("the accounts that its project allows"),
-            // Nobody knows the budgets of that file either, nor whether a list above it holds.
             OfLists::Unread => {
-                let mut files: Vec<&str> = match self.known.limits.line {
-                    Line::Unread { problems, .. } => {
-                        problems.iter().map(|one| &*one.file).collect()
-                    }
-                    Line::Read(_) => Vec::new(),
-                };
+                let (left_out, unread) = self.problems();
+                said.extend(left_out.iter().map(|one| {
+                    format!(
+                        "The project file {} is left out of the tree of the projects: {}. So the worker was held to what each project file says that reads, and nobody knows whether more holds it. Who changed the file corrects it.",
+                        one.file, one.message
+                    )
+                }));
+                let mut files: Vec<&str> = unread.iter().map(|one| &*one.file).collect();
                 files.sort_unstable();
                 files.dedup();
+                // Nobody knows the budgets of that file either, nor whether a list above it holds.
                 let one = files.len() < 2;
                 let (file, reads, says, above, each) = if one {
                     ("file", "does", "it says", "it", "the file")
                 } else {
                     ("files", "do", "they say", "them", "each")
                 };
-                said.push(format!(
-                    "The project {file} {} {reads} not read, so the worker was held to no account and no budget that {says}, and to no list of accounts above {above}. The person corrects {each}.",
-                    files.join(" and ")
-                ));
+                if !files.is_empty() || left_out.is_empty() {
+                    said.push(format!(
+                        "The project {file} {} {reads} not read, so the worker was held to no account and no budget that {says}, to no list of accounts above {above}, and maybe to no budget above {above} either. The person corrects {each}.",
+                        files.join(" and ")
+                    ));
+                }
             }
         }
         if self.holding.account == OfAccount::Unknown {
@@ -422,7 +465,7 @@ impl Asks<'_> {
         }
         if self.holding.runs == OfRuns::Unknown {
             said.push(
-                "A run above this one is not known, so the worker was not held to its budget."
+                "A run above this one is not known, so the worker was not held to a budget that it may have."
                     .to_owned(),
             );
         }
@@ -458,7 +501,16 @@ impl Asks<'_> {
             }
             Some(bound) => match bound.cure {
                 Cure::Wait => self.stops_for_now(&bound),
-                Cure::Price => return self.has_no_price(&bound.standing, tier.zip(refused)),
+                Cure::Price => {
+                    let refusal = self.has_no_price(&bound.standing, tier.zip(refused));
+                    if record != Some(Record::NoRoutes) {
+                        return refusal;
+                    }
+                    // A tier would have given it a model.
+                    let why = format!(" The router has no tier for it: {}.", self.why_no_routes());
+                    let unasked = self.unasked().map(|more| format!(" {more}"));
+                    return refusal.saying(&(why + &unasked.unwrap_or_default()));
+                }
                 Cure::Cap => self.refuses(&bound, tier, &[]),
             },
         };
@@ -478,7 +530,7 @@ impl Asks<'_> {
             let clouded = self.in_the_cloud().map(|standing| {
                 format!(
                     "But {CLOUDED}, and {} holds this work. {HERE}",
-                    of(standing)
+                    of(self.known, standing)
                 )
             });
             for more in [clouded, self.unasked()].into_iter().flatten() {
@@ -677,7 +729,7 @@ impl Asks<'_> {
             (None, Ok(other)) => format!("A {other}."),
             (None, Err(why)) => why,
         };
-        let (of, spent) = (of(standing), spent(self.known, standing));
+        let (of, spent) = (of(self.known, standing), spent(self.known, standing));
         let text = format!(
             "Hive starts no worker here: {leaves}, so {of} does not let it through, {spent}. {cure}"
         );
@@ -786,8 +838,11 @@ impl Asks<'_> {
 
     /// The outcome of a worker of whose project nobody knows the routes, where nothing else holds it.
     fn no_routes(&self) -> Outcome {
-        let text = "The router places this worker nowhere, so it starts as it was asked for: a file of routes that its project is placed by does not read.";
-        self.goes_on(text.to_owned(), Some(Record::NoRoutes), None, None)
+        let text = format!(
+            "The router places this worker nowhere, so it starts as it was asked for: {}.",
+            self.why_no_routes()
+        );
+        self.goes_on(text, Some(Record::NoRoutes), None, None)
     }
 
     /// The outcome of a worker that the router has no tier for.
@@ -831,7 +886,7 @@ fn why_it_waits(known: &Known<'_>, bound: &Bound) -> String {
     let standing = &bound.standing;
     format!(
         "{} holds {} for work that has started and has not spent yet, and leaves too little for it, {}.",
-        of(standing),
+        of(known, standing),
         said(held(standing)),
         amounts(known, standing),
     )
@@ -890,7 +945,7 @@ fn advice(known: &Known<'_>, chosen: &Chosen, lowered: &[Bound]) -> String {
 /// How a budget lowers a tier.
 fn lowers(known: &Known<'_>, bound: &Bound) -> String {
     let standing = &bound.standing;
-    let of = of(standing);
+    let of = of(known, standing);
     let why = match bound.cure {
         Cure::Cap => format!("{of} leaves too little for it"),
         Cure::Price => format!("its model has no price, and {of} lets no such model through"),
@@ -910,13 +965,21 @@ fn held(standing: &Standing) -> Money {
     standing.held.map_or(Money::ZERO, |held| held.money)
 }
 
-/// The budget that a sentence is about.
-fn of(standing: &Standing) -> &'static str {
-    match standing.budget.place {
-        Place::Run(_) => "the budget of the run",
-        Place::Project(_) => "the budget of the project's day",
-        Place::Account(_) => "the budget of the account's day",
-    }
+/// The budget that a sentence is about. That of another project than the one of the work, as of one above
+/// it, is named by a file of that project, or by its id where none is loaded.
+fn of(known: &Known<'_>, standing: &Standing) -> String {
+    let project = match standing.budget.place {
+        Place::Run(_) => return "the budget of the run".to_owned(),
+        Place::Account(_) => return "the budget of the account's day".to_owned(),
+        Place::Project(project) if project == known.request.project => {
+            return "the budget of the project's day".to_owned();
+        }
+        Place::Project(project) => project,
+    };
+    let mut files = known.files.iter().filter(|one| one.project == project);
+    let file = files.find_map(|one| one.files.first());
+    let named = file.map_or_else(|| project.to_string(), |one| format!("of {}", one.file));
+    format!("the budget of the day of the project {named}")
 }
 
 /// A cent, in micro-dollars.
@@ -1037,7 +1100,7 @@ fn why(known: &Known<'_>, bound: &Bound, tier: Option<Tier>) -> String {
         ),
         _ => format!("The person {changes}."),
     };
-    let (of, spent) = (of(standing), spent(known, standing));
+    let (of, spent) = (of(known, standing), spent(known, standing));
     let file = stands(
         "The budget stands in",
         &of_cap(known.files, &standing.budget),

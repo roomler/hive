@@ -34,6 +34,11 @@ fn project() -> ProjectId {
     ProjectId::new(at(), [1; RANDOM_BYTES])
 }
 
+/// The project above it.
+fn over() -> ProjectId {
+    ProjectId::new(at(), [2; RANDOM_BYTES])
+}
+
 /// The run of the worker, and the run that started it.
 fn runs() -> [RunId; 2] {
     [5, 6].map(|seed| RunId::new(at(), [seed; RANDOM_BYTES]))
@@ -128,6 +133,8 @@ struct Desk {
     runs_whole: bool,
     /// The project files above that of the worker's project that do not read.
     unread: &'static [&'static str],
+    /// Those that the tree of the projects leaves out, each with why.
+    left_out: &'static [(&'static str, Code, &'static str)],
     /// The model that the call names.
     asked: Option<&'static str>,
     /// Whether the routes of the project read.
@@ -223,6 +230,7 @@ impl Desk {
             known: false,
             runs_whole: true,
             unread: &[],
+            left_out: &[],
             asked: None,
             routes: true,
             gives: GIVES,
@@ -325,7 +333,7 @@ impl Desk {
             lists: true,
         }];
         let above = self.above.map(|tag| Limited {
-            project: ProjectId::new(at(), [2; RANDOM_BYTES]),
+            project: over(),
             files: vec![OfFile {
                 file: "group/.hive/project.toml".to_owned(),
                 sealed: false,
@@ -345,12 +353,12 @@ impl Desk {
             takes.then(|| setting(&format!("claude-{of}-4-1")))
         };
         let steps = steps(&files);
-        let problems: Vec<_> = self
-            .unread
-            .iter()
-            .map(|file| Problem::error(file, 1, 1, Code::Unreadable, "a file that reads"))
-            .collect();
-        let line = if !self.unread.is_empty() {
+        let unread = (self.unread.iter())
+            .map(|file| Problem::error(file, 1, 1, Code::Unreadable, "a file that reads"));
+        let left_out =
+            (self.left_out.iter()).map(|(file, code, why)| Problem::error(file, 1, 1, *code, *why));
+        let problems: Vec<_> = left_out.chain(unread).collect();
+        let line = if !problems.is_empty() {
             Line::Unread {
                 steps: &steps,
                 problems: &problems,
@@ -372,7 +380,7 @@ impl Desk {
             work: &Work {
                 runs: &runs(),
                 runs_whole: self.runs_whole,
-                projects: &[project()],
+                projects: &[project(), over()],
                 accounts: &[],
                 at: at(),
             },
@@ -781,8 +789,8 @@ fn the_coordinator_reads_what_nobody_could_hold_the_worker_to() {
     // One file may have more than one problem.
     let files = |desk: &mut Desk| desk.unread = &[UNREAD, ".hive/project.toml", UNREAD];
     let session = "The account of this session is not known, so the worker was not held to";
-    let above = "A run above this one is not known, so the worker was not held to its budget.";
-    let unread = "The project file group/.hive/project.toml does not read, so the worker was held to no account and no budget that it says, and to no list of accounts above it. The person corrects the file.";
+    let above = "A run above this one is not known, so the worker was not held to a budget that it may have.";
+    let unread = "The project file group/.hive/project.toml does not read, so the worker was held to no account and no budget that it says, to no list of accounts above it, and maybe to no budget above it either. The person corrects the file.";
     let changes: [(Changes<'_>, Option<String>); 8] = [
         (&[], None),
         (
@@ -803,7 +811,7 @@ fn the_coordinator_reads_what_nobody_could_hold_the_worker_to() {
         (&[&file], Some(unread.to_owned())),
         (
             &[&files],
-            Some("The project files .hive/project.toml and group/.hive/project.toml do not read, so the worker was held to no account and no budget that they say, and to no list of accounts above them. The person corrects each.".to_owned()),
+            Some("The project files .hive/project.toml and group/.hive/project.toml do not read, so the worker was held to no account and no budget that they say, to no list of accounts above them, and maybe to no budget above them either. The person corrects each.".to_owned()),
         ),
         (
             &[&file, &account, &run],
@@ -1614,6 +1622,21 @@ fn the_day_of_a_refusal_is_one_of_the_persons_zone() {
     assert!(east.from <= at() && at() < east.until, "{east:?}");
 }
 
+/// A command may have set it, and then no file says whose it is.
+#[test]
+fn a_budget_of_another_project_is_named_by_its_file_and_else_by_its_id() {
+    let by_file = "of group/.hive/project.toml".to_owned();
+    for (above, named) in [(None, over().to_string()), (Some("client"), by_file)] {
+        let mut desk = Desk::new(Level::Enforce).budget(Place::Project(over()), 100);
+        desk.above = above;
+        let got = desk.some();
+        let says = format!(
+            "Hive starts no worker here: the budget of the day of the project {named} leaves too little for it, $100.00 of $100.00 spent."
+        );
+        assert!(words(&got).starts_with(&says), "{got:?}");
+    }
+}
+
 #[test]
 fn a_reached_budget_refuses_a_worker_at_each_level_whatever_account_it_runs_on() {
     let [run, above] = runs();
@@ -1673,7 +1696,7 @@ fn routes_that_do_not_read_are_said_and_are_no_way_past_a_budget() {
         desk.asked = Some("opus");
         desk.some()
     };
-    let says = "The router places this worker nowhere, so it starts as it was asked for: a file of routes that its project is placed by does not read.";
+    let says = "The router places this worker nowhere, so it starts as it was asked for: nobody knows the routes of its project, since a file of them does not read, or the checkout of its session is of another project now.";
     for level in [Level::Advise, Level::Enforce] {
         let fits = desk(level, 91, 0);
         assert_eq!(fits.becomes, Becomes::Advised(says.to_owned()), "{level:?}");
@@ -1713,6 +1736,57 @@ fn routes_that_do_not_read_are_said_and_are_no_way_past_a_budget() {
     let waits = desk(Level::Enforce, 60, 35);
     assert!(waits.since.is_some(), "{waits:?}");
     assert_eq!(desk(Level::Advise, 92, 0).record, Some(Record::NoRoutes));
+}
+
+/// A session gave the file of its worktree another name: the file reads, and says another thing than the
+/// one of the main checkout.
+#[test]
+fn a_project_file_that_disagrees_is_named_with_what_it_says_and_never_as_one_that_does_not_read() {
+    const TREE: &str = "tree/.hive/project.toml";
+    const WHY: &str = "the project file main/.hive/project.toml declares this id with another name";
+    let desk = |asked: Option<&'static str>, spent: u64| {
+        let mut desk = Desk::new(Level::Enforce).budget(Place::Project(project()), spent);
+        (desk.routes, desk.asked) = (false, asked);
+        desk.left_out = &[
+            (TREE, Code::DuplicateId, WHY),
+            (TREE, Code::DuplicateId, WHY),
+        ];
+        desk
+    };
+    let named = format!(
+        "The project file {TREE} is left out of the tree of the projects: {WHY}. So the worker was held to what each project file says that reads, and nobody knows whether more holds it. Who changed the file corrects it."
+    );
+    let routes = "nobody knows the routes of its project, since its project files disagree.";
+    let starts = desk(Some("opus"), 0).some();
+    let says = format!(
+        "The router places this worker nowhere, so it starts as it was asked for: {routes} {named}"
+    );
+    assert_eq!(starts.becomes, Becomes::Advised(says.clone()));
+    // So is one that names a parent which no file declares.
+    let mut alone = desk(Some("opus"), 0);
+    alone.left_out = &[(TREE, Code::UnknownParent, WHY)];
+    assert_eq!(alone.some().becomes, Becomes::Advised(says));
+    // With no tier and no name in its call nobody knows its model, and the refusal says why it has none.
+    let refused = desk(None, 0).some();
+    assert!(
+        matches!(refused.becomes, Becomes::Refused(_)),
+        "{refused:?}"
+    );
+    let says = format!(" The router has no tier for it: {routes} {named}");
+    assert!(words(&refused).ends_with(&says), "{refused:?}");
+    // One that does not read beside it is named as such.
+    let mut both = desk(Some("opus"), 0);
+    both.unread = &[UNREAD];
+    let both = both.some();
+    let unread = format!("The project file {UNREAD} does not read, so the worker was held to no");
+    assert!(words(&both).contains(&named), "{both:?}");
+    assert!(words(&both).contains(&unread), "{both:?}");
+    // A reached budget holds it as any other.
+    let reached = desk(Some("opus"), 100).some();
+    assert!(
+        matches!(reached.becomes, Becomes::Refused(_)),
+        "{reached:?}"
+    );
 }
 
 #[test]
@@ -1840,6 +1914,8 @@ fn a_refusal_for_a_missing_price_says_whose_price_it_is_and_what_lets_a_worker_t
     );
     let new = format!("the model other-new that it would start on has no price, {through}");
     let (a, of) = ("$97.00 of $100.00 spent", "The person gives");
+    // Without routes the refusal says why the router has no tier, which would have given a model.
+    let no_tier = " The router has no tier for it: nobody knows the routes of its project, since a file of them does not read, or the checkout of its session is of another project now.";
     for (asked, spent, held, of, says) in [
         (
             None,
@@ -1915,9 +1991,10 @@ fn a_refusal_for_a_missing_price_says_whose_price_it_is_and_what_lets_a_worker_t
         let mut desk = desk(asked, spent, held);
         (desk.of, desk.routes) = (of, held == 0);
         let got = desk.some();
+        let more = if held == 0 { "" } else { no_tier };
         assert_eq!(
             got.becomes,
-            Becomes::Refused(format!("Hive starts no worker here: {says}"))
+            Becomes::Refused(format!("Hive starts no worker here: {says}{more}"))
         );
         assert_eq!((got.record, got.hold), (None, None), "{says}");
     }
@@ -1937,7 +2014,7 @@ fn a_refusal_for_a_missing_price_says_whose_price_it_is_and_what_lets_a_worker_t
     half.spent.money = micros(99_500_000);
     let half = half.some();
     assert!(
-        words(&half).ends_with(" No model that its call can name fits either: the budget of the project's day leaves too little for it, $99.50 of $100.00 spent. The person changes the budget, or the work waits for the next day. The budget stands in acme/.hive/project.toml."),
+        words(&half).ends_with(&format!(" No model that its call can name fits either: the budget of the project's day leaves too little for it, $99.50 of $100.00 spent. The person changes the budget, or the work waits for the next day. The budget stands in acme/.hive/project.toml.{no_tier}")),
         "{half:?}"
     );
 }
