@@ -196,7 +196,8 @@ pub enum VaultError {
     Io(String),
     /// The system gave no randomness.
     NoEntropy,
-    /// A folder of the vault is another user's, or another user may change it.
+    /// A folder of the vault is another user's, another user may change it, or it is no folder of
+    /// the vault's own, as where a link stands in its place.
     Folder(&'static str),
     /// The vault makes no matcher, or takes no prints, as the words say: the key of the matcher is
     /// missing, the prints were taken under another key, or a guarded value has none. `hive
@@ -819,10 +820,26 @@ impl Vault {
     }
 
     /// Ends every grant and removes its file: at the start of the daemon, since no session of an
-    /// earlier daemon is launched by this one.
+    /// earlier daemon is launched by this one. A write of a grant that was cut off left a file
+    /// beside it, which goes as well. Any other file of the folder stays, whoever put it there.
+    /// Where a link stands in the place of the folder, nothing is listed or removed behind it, on
+    /// any system, and the call fails ([`VaultError::Folder`]), as a grant behind it may still
+    /// admit.
     pub fn revoke_all(&self) -> Result<(), VaultError> {
-        for path in self.files.list(&self.folder.grants())? {
-            self.files.remove(&path)?;
+        let grants = self.folder.grants();
+        let stands = match std::fs::symlink_metadata(&grants) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            metadata => metadata?.is_dir(),
+        };
+        if !stands {
+            return Err(VaultError::Folder(
+                "a link or a file stands in the place of the folder of the grants",
+            ));
+        }
+        for path in self.files.list(&grants)? {
+            if is_of_a_grant(&path) {
+                self.files.remove(&path)?;
+            }
         }
         Ok(())
     }
@@ -1198,6 +1215,26 @@ impl Vault {
     fn grant_file(&self, id: &GrantId) -> PathBuf {
         self.folder.grants().join(format!("{}.json", id.as_str()))
     }
+}
+
+/// Whether the file at `path` bears the name of the file of a grant, `<id>.json`, or the one that a
+/// write of it takes beside it, `<id>.json.<process>-<count>.new`.
+fn is_of_a_grant(path: &std::path::Path) -> bool {
+    let number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let Some((id, rest)) = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.split_once(".json"))
+    else {
+        return false;
+    };
+    let written = rest
+        .strip_prefix('.')
+        .and_then(|rest| rest.strip_suffix(".new"))
+        .and_then(|write| write.split_once('-'));
+    GrantId::try_from(id.to_owned()).is_ok()
+        && (rest.is_empty()
+            || written.is_some_and(|(process, count)| number(process) && number(count)))
 }
 
 /// Whether the folder at `path` is held by the user alone: on Unix, one that the user owns and

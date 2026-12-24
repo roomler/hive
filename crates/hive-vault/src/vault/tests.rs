@@ -698,6 +698,135 @@ fn a_revoked_grant_or_one_without_the_handle_gives_nothing_and_is_noted_as_denie
     assert_eq!(kit.kept.reads(), 0);
 }
 
+/// A grant of the vault of `kit` for `handle`, with the file that it stands in.
+fn granted(kit: &Kit, handle: &Handle) -> (GrantToken, std::path::PathBuf) {
+    let (_, grant) = written(
+        kit.vault
+            .grant(&session("coder"), core::slice::from_ref(handle))
+            .unwrap(),
+    );
+    let (id, token) = grant.unwrap();
+    let file = format!("{}.json", id.as_str());
+    (token, kit.scratch.folder().grants().join(file))
+}
+
+/// The pass at the start of the daemon removes what the vault wrote into the folder of the grants,
+/// by its name, and what a cut-off write of a grant left there. A file that another put there
+/// stays, however near its name comes to one of a grant.
+#[test]
+fn the_end_of_every_grant_leaves_a_file_that_is_no_grant() {
+    let kit = kit("grants-alone");
+    let helped = kit.add("acme/helped", Delivery::Helper, everything(), 0);
+    let (_, first) = granted(&kit, &helped);
+    let (_, second) = granted(&kit, &helped);
+    let grants = kit.scratch.folder().grants();
+    let id = first.file_stem().unwrap().to_str().unwrap().to_owned();
+    let cut_off = grants.join(format!("{id}.json.41-7.new"));
+    PlainFiles.write(&cut_off, b"{").unwrap();
+    let mut others = vec![
+        "notes.txt".to_owned(),
+        "grant.json".to_owned(),
+        format!("{}.json", &id[1..]),
+        format!("{}g.json", &id[1..]),
+        id.clone(),
+        format!("{id}.jsonl"),
+        format!("{id}.json.bak"),
+        format!("{id}.json.new"),
+        format!("{id}.json.41.new"),
+        format!("{id}.json.-7.new"),
+        format!("{id}.json.41-.new"),
+        format!("{id}.json.41-7"),
+        format!("{id}.json41-7.new"),
+        format!("{id}.json.a-7.new"),
+        format!("{id}.json.41-b.new"),
+    ];
+    for name in &others {
+        PlainFiles.write(&grants.join(name), b"of another").unwrap();
+    }
+    kit.vault.revoke_all().unwrap();
+    for gone in [&first, &second, &cut_off] {
+        assert!(
+            !gone.exists(),
+            "{} stays: Vault::revoke_all",
+            gone.display()
+        );
+    }
+    let mut left: Vec<String> = PlainFiles
+        .list(&grants)
+        .unwrap()
+        .iter()
+        .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
+        .collect();
+    left.sort();
+    others.sort();
+    assert_eq!(
+        left, others,
+        "a file that is no grant goes: Vault::revoke_all"
+    );
+}
+
+/// A link in the place of the folder of the grants leads out of the vault: the pass at the start of
+/// the daemon removes nothing behind it, not even a grant, and fails, so that the daemon opens no
+/// vault of which a grant of an earlier daemon may still admit. On Unix the opening refuses such a
+/// vault already, so the link is made once the vault is open.
+#[test]
+fn no_grant_is_removed_behind_a_link() {
+    let kit = kit("grants-link");
+    let helped = kit.add("acme/helped", Delivery::Helper, everything(), 0);
+    let (token, file) = granted(&kit, &helped);
+    let grants = kit.scratch.folder().grants();
+    let away = kit.scratch.path().join("away");
+    std::fs::rename(&grants, &away).unwrap();
+    assert_eq!(
+        kit.vault.revoke_all(),
+        Ok(()),
+        "a folder of the grants that is missing holds none"
+    );
+    link_to_folder(&away, &grants);
+    assert!(matches!(kit.vault.revoke_all(), Err(VaultError::Folder(_))));
+    assert!(
+        away.join(file.file_name().unwrap()).exists(),
+        "a grant behind a link is removed: Vault::revoke_all"
+    );
+    unlink(&grants);
+    std::fs::rename(&away, &grants).unwrap();
+    kit.vault.revoke_all().unwrap();
+    assert_eq!(
+        kit.vault.admit(&token, &helped).err(),
+        Some(VaultError::Grant)
+    );
+    PlainFiles.write(&away, b"a file").unwrap();
+    std::fs::remove_dir(&grants).unwrap();
+    std::fs::rename(&away, &grants).unwrap();
+    assert!(matches!(kit.vault.revoke_all(), Err(VaultError::Folder(_))));
+}
+
+/// A link at `link` to the folder `target`: a junction on Windows, which each user may make.
+fn link_to_folder(target: &std::path::Path, link: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        // `mklink` reads a `/` as the start of a switch, so each path is written with the separator
+        // of the system alone.
+        let made = std::process::Command::new("cmd")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(link.components().collect::<std::path::PathBuf>())
+            .arg(target.components().collect::<std::path::PathBuf>())
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "a junction is made: {made:?}");
+    }
+}
+
+/// Removes the link at `link` and leaves what it leads to.
+fn unlink(link: &std::path::Path) {
+    #[cfg(unix)]
+    std::fs::remove_file(link).unwrap();
+    #[cfg(windows)]
+    std::fs::remove_dir(link).unwrap();
+}
+
 #[test]
 fn a_helper_use_is_admitted_with_its_event_before_the_value_is_read() {
     let kit = kit("helper");
