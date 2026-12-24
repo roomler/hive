@@ -43,12 +43,15 @@
 //! | drop it, or take up a dropped one | yes | yes, while no line of the person is open | no | no |
 //! | add a line | yes | yes | yes | no |
 //! | take a line out | yes | yes, but one of the person | no | no |
+//! | give it another title | yes | yes, but over one of the person | no | no |
+//! | take a tick back | yes, while the task is not closed | no | no | no |
 //! | tick a line | its own | as any agent | the lines of the owner | as a verifier |
 //!
 //! The head of a run is an agent that no other agent started and no template did: its coordinator,
 //! or the agent of a step of its workflow.
 
 mod change;
+mod correct;
 mod refusal;
 mod tick;
 mod waits;
@@ -59,6 +62,7 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 
 use hive_core::actor::Actor;
+use hive_core::event::EventId;
 use hive_core::id::{AgentId, PersonId, RunId};
 use hive_core::spine::Agent;
 use hive_core::task::{Checker, ChecklistItem, ChecklistItemId, Evidence, Task};
@@ -66,6 +70,7 @@ use hive_core::time::{Duration, Timestamp};
 use hive_store::projections::tasks::Kept;
 
 pub use change::{Change, Give, LINES_MOST, Line, New, change, create};
+pub use correct::{retitle, untick};
 pub use refusal::Refusal;
 pub use tick::{Ran, ScriptEnd, Tick, script_ended, tick};
 pub use waits::{Waits, waits};
@@ -81,6 +86,12 @@ pub struct Held {
     /// it, or `None` where Hive did. The command of a line is judged as a call of the agent that
     /// wrote it, before a node runs it.
     pub lines: BTreeMap<ChecklistItemId, Option<Actor>>,
+    /// Who gave the title that stands, or `None` where Hive did.
+    pub titled_by: Option<Actor>,
+    /// The event that ticked each line that holds a check.
+    pub ticks: BTreeMap<ChecklistItemId, EventId>,
+    /// When a tick of each line was last taken back, of the lines that are gone as well.
+    pub taken: BTreeMap<ChecklistItemId, Timestamp>,
     /// The time of its latest event of any kind.
     pub written_at: Timestamp,
     /// When it was last taken back from `done`, or `None` where it never was.
@@ -95,6 +106,9 @@ impl Held {
             task: kept.state.record.clone()?,
             owners: kept.owners.clone(),
             lines: kept.lines.clone(),
+            titled_by: kept.titled_by.clone(),
+            ticks: kept.ticks.clone(),
+            taken: kept.taken.clone(),
             written_at: kept.written_at,
             reopened_at: kept.reopened_at,
         })
@@ -126,9 +140,12 @@ impl Held {
         later(clock, self.written_at)
     }
 
-    /// What was judged is the work as it stands since the task was last taken back from `done`.
-    fn judges_this_round(&self, judged: Timestamp) -> Result<(), Refusal> {
-        if self.reopened_at.is_some_and(|reopened| judged < reopened) {
+    /// What was judged of a line is the work as it stands since the task was last taken back from `done`, and
+    /// since a tick of the line was last taken back: the person who took it back did not accept the work of
+    /// before, whoever judged it.
+    fn judges_this_round(&self, line: ChecklistItemId, judged: Timestamp) -> Result<(), Refusal> {
+        let since = self.reopened_at.max(self.taken.get(&line).copied());
+        if since.is_some_and(|since| judged < since) {
             return Err(Refusal::JudgedBefore);
         }
         Ok(())

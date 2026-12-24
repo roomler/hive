@@ -220,15 +220,11 @@ impl World {
         create(&coordinator, self.run, self.task_id(), new).unwrap()
     }
 
-    /// The task as the projection of tasks holds it after these events, each with an id that comes
-    /// before that of the one written before it: only their times say their order.
+    /// The task as the projection of tasks holds it after these events, each under its [`event_id`].
     pub fn projected(&self, wrote: Vec<Wrote>) -> Option<Held> {
-        let text = |(number, (at, actor, data)): (usize, Wrote)| {
-            let mut random = random(7, 0);
-            random[1..5]
-                .copy_from_slice(&(u32::MAX - u32::try_from(number).unwrap()).to_be_bytes());
+        let text = |(at, actor, data): Wrote| {
             let event = Event::new(EventFields {
-                id: EventId::new(at, random),
+                id: event_id(at),
                 at,
                 node: NodeId::new(now(), self::random(6, 1)),
                 source: Source::Hive,
@@ -244,12 +240,21 @@ impl World {
         let mut store = MemoryStore::new(StoreId::new(
             draw(&SimulatedClock::new(now()), &SeededEntropy::new(1)).unwrap(),
         ));
-        let texts = wrote.into_iter().enumerate().map(text).collect();
+        let texts = wrote.into_iter().map(text).collect();
         store.append(texts).unwrap();
         let mut tasks = Tasks::default();
         rebuild(&mut tasks, &store.reader()).unwrap();
         Held::of(&tasks.kept(self.task_id())?)
     }
+}
+
+/// The id of the event of a task that is written at a time: no two are written at one, and of two
+/// events the later one has the lesser random part, so that only their times say their order.
+pub fn event_id(at: Timestamp) -> EventId {
+    let after = u32::try_from(at.unix_millis() - now().unix_millis()).unwrap();
+    let mut random = random(7, 0);
+    random[1..5].copy_from_slice(&(u32::MAX - after).to_be_bytes());
+    EventId::new(at, random)
 }
 
 /// The task as its creation leaves it.
@@ -262,6 +267,9 @@ pub fn held(run: RunId, by: &Asker<'_>, made: Created) -> Held {
     Held {
         owners: made.owner.into_iter().collect::<BTreeSet<_>>(),
         lines,
+        titled_by: Some(by.actor()),
+        ticks: BTreeMap::new(),
+        taken: BTreeMap::new(),
         written_at: now(),
         reopened_at: None,
         task: Task::new(TaskFields {
@@ -328,6 +336,7 @@ pub fn changed_at(
                 line.check = None;
             }
             held.reopened_at = Some(at);
+            held.ticks.clear();
         }
         if let Some(checklist) = checklist {
             for line in &checklist {
@@ -346,6 +355,8 @@ pub fn changed_at(
                 .collect();
         }
         held.owners.extend(owner);
+        let stays = |id: &ChecklistItemId| fields.checklist.iter().any(|line| line.id == *id);
+        held.ticks.retain(|id, _| stays(id));
         held.task = Task::new(TaskFields {
             status,
             owner,
@@ -366,6 +377,7 @@ fn fill(held: &mut Held, at: Timestamp, checked: ItemChecked, asker: Option<&Ask
     .unwrap();
     let mut lines = fields.checklist.iter_mut();
     lines.find(|line| line.id == checked.item).unwrap().check = Some(check);
+    held.ticks.insert(checked.item, event_id(at));
     held.task = Task::new(fields).unwrap();
 }
 
@@ -440,4 +452,47 @@ pub fn ended_at(
         ScriptEnd::Failed(failed) => failed.into(),
     };
     Ok(Some((at, None, data)))
+}
+
+/// Gives the task another title by what the rules give, where they give one.
+pub fn retitled(
+    held: &mut Held,
+    asker: &Asker<'_>,
+    title: BodyRef,
+    clock: Timestamp,
+) -> Result<Option<Wrote>, Refusal> {
+    let Some((at, retitled)) = retitle(held, asker, title.clone(), clock)? else {
+        return Ok(None);
+    };
+    assert!(
+        at > held.written_at,
+        "a title comes after what the task has"
+    );
+    held.written_at = at;
+    held.titled_by = Some(asker.actor());
+    held.task = Task::new(TaskFields {
+        title: Some(title),
+        ..held.task.clone().into_fields()
+    })
+    .unwrap();
+    Ok(Some((at, Some(asker.actor()), retitled.into())))
+}
+
+/// Takes the tick of a line back by what the rules give.
+pub fn unticked(
+    held: &mut Held,
+    asker: &Asker<'_>,
+    number: u8,
+    clock: Timestamp,
+) -> Result<Option<Wrote>, Refusal> {
+    let (at, unchecked) = untick(held, asker, line_id(number), clock)?;
+    assert!(at > held.written_at, "it comes after what the task has");
+    held.written_at = at;
+    assert_eq!(held.ticks.remove(&unchecked.item), Some(unchecked.tick));
+    held.taken.insert(unchecked.item, at);
+    let mut fields = held.task.clone().into_fields();
+    let mut lines = fields.checklist.iter_mut();
+    lines.find(|line| line.id == unchecked.item).unwrap().check = None;
+    held.task = Task::new(fields).unwrap();
+    Ok(Some((at, Some(asker.actor()), unchecked.into())))
 }
