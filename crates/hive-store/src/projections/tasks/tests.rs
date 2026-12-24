@@ -504,14 +504,10 @@ fn the_sketch_of_the_page_stands_in_the_record() {
             None
         ]
     );
-    let failed = &state.failed[&item(1).id];
+    let kept = tasks.kept(task).expect("the task");
+    let failed = &kept.failed[&item(1).id];
     assert_eq!(
-        (
-            state.failed.len(),
-            failed.times,
-            failed.at,
-            failed.last.exit
-        ),
+        (kept.failed.len(), failed.times, failed.at, failed.last.exit),
         (1, 2, time(3), ExitStatus::Code { code: 1 }),
         "the script failed twice, and the latest failure stands"
     );
@@ -550,6 +546,49 @@ fn the_first_tick_that_fits_its_line_stands() {
     assert_eq!((check.at, check.by.clone()), (time(5), by_person()));
 }
 
+/// A task that is taken back from `done` begins anew: the ticks from before count no more and stay
+/// to be read, whatever the order in which the events came. A way back from review keeps them.
+#[test]
+fn a_task_taken_back_from_done_is_ticked_anew() {
+    let mut log = Log::default();
+    let task = hive_task(1);
+    log.hive_task(1, of_run(1), task, Some(agent(1)));
+    let to = |status| task::Updated {
+        task,
+        status,
+        owner: Some(agent(1)),
+        checklist: None,
+    };
+    let state = |log: &Log| log.tasks().kept(task).expect("the task");
+    // The second tick of the person is written first.
+    log.ticked(8, (task, 1), by_person(), Evidence::Person {});
+    log.write(5, of_run(1), to(TaskStatus::Done).into());
+    log.ticked(2, (task, 1), by_person(), Evidence::Person {});
+    log.write(3, of_run(1), to(TaskStatus::InReview).into());
+    log.write(4, of_run(1), to(TaskStatus::Doing).into());
+    let done = state(&log);
+    let check = |kept: &Kept| {
+        let line = &kept.state.record.as_ref().expect("its record").checklist[0];
+        line.check.as_ref().map(|check| check.at)
+    };
+    assert_eq!(check(&done), Some(time(2)));
+    assert_eq!((done.earlier.len(), done.written_at), (0, time(8)));
+
+    log.write(6, of_run(1), to(TaskStatus::Dropped).into());
+    log.write(7, of_run(1), to(TaskStatus::Doing).into());
+    let again = state(&log);
+    assert_eq!(check(&again), Some(time(8)), "the tick after the way back");
+    assert_eq!(again.earlier[&item(1).id].at, time(2));
+
+    log.write(9, of_run(1), to(TaskStatus::Done).into());
+    assert_eq!(check(&state(&log)), Some(time(8)));
+    log.write(10, of_run(1), to(TaskStatus::Doing).into());
+    let third = state(&log);
+    assert_eq!(check(&third), None);
+    assert_eq!(third.earlier[&item(1).id].at, time(8));
+    assert_eq!(third.state.changed_at, time(10));
+}
+
 /// What a decision needs beside the record: every agent that owned the task, also one that gave it
 /// away, and every line that it had with the one who wrote it, also a line that is gone. A change
 /// that names a line again does not make its sender the one who wrote it. One that gives it other
@@ -574,8 +613,8 @@ fn a_task_keeps_its_owners_and_who_wrote_each_line() {
     );
     let three = vec![item(2), item(3)];
     log.write_by(3, of_run(1), by_agent(3), changed(three, None).into());
-    let state = log.tasks().task(task).expect("the task");
-    assert_eq!(state.owner, None);
+    let state = log.tasks().kept(task).expect("the task");
+    assert_eq!(state.state.owner, None);
     assert_eq!(state.owners, [agent(1), agent(2)].into());
     assert_eq!(
         state.lines,
@@ -591,12 +630,28 @@ fn a_task_keeps_its_owners_and_who_wrote_each_line() {
         command: title('b'),
     };
     log.write_by(4, of_run(1), by_agent(4), changed(vec![other], None).into());
-    let state = log.tasks().task(task).expect("the task");
+    let state = log.tasks().kept(task).expect("the task");
     assert_eq!(
         state.lines[&item(2).id],
         by_agent(4),
         "who wrote the words that stand"
     );
+
+    // The latest words stand also where they are those of a creation that came after a change.
+    let mut log = Log::default();
+    let mut other = item(1);
+    other.text = title('b');
+    log.write_by(1, of_run(1), by_agent(2), changed(vec![other], None).into());
+    log.hive_task(2, of_run(1), task, None);
+    let kept = log.tasks().kept(task).expect("the task");
+    assert_eq!(kept.lines, [(item(1).id, None)].into());
+}
+
+/// A change in what the projection computes raises its version, so that a state kept under another
+/// one is made again. The third counts the ticks since a task was taken back from `done`.
+#[test]
+fn the_projection_of_tasks_has_its_third_version() {
+    assert_eq!(Tasks::default().version(), 3);
 }
 
 #[test]
