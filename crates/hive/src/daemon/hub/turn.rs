@@ -15,7 +15,7 @@
 //! 4. the projections.
 //! 5. the rows that wait for the writer and the screen of the keys (`fold.rs`), and the records of the
 //!    takes, the twins and the answers and the watch of the harnesses, each of which a job takes for
-//!    a moment and waits for nothing under it.
+//!    a moment and waits for nothing under it. The scheduler too, which only who has the turn takes.
 //!
 //! - **A job of the writer** takes the turn and then the projections, and never the hub ([`Apart`]).
 //! - **A call on the hub** that needs the projections looks, under the lock of the hub, whether the
@@ -25,13 +25,19 @@
 //! - **A call that needs no projections**, such as one that hands a hook to the writer, takes the hub
 //!   alone and passes the calls that wait. That it asks for no projections is held in the debug
 //!   build (`Hub::projections`).
+//! - **A step of the fold** has the turn from its begin to its end, and the hub for its first and its
+//!   last part alone ([`with_the_turn_kept`]). The rows of a group and what it frees grow with the
+//!   longest session of the group, so the part between makes and frees them with the hub free: a
+//!   session of 80,256 events held the hub for 0.3 s, and every hook with it. Nobody who needs the
+//!   projections comes between the parts, as the turn is not theirs, so what does come, a hook handed
+//!   to the writer among it, is as though it had come before the step.
 //! - **The turn goes in the order in which it was asked for.** Calls that follow one another without
 //!   a pause would otherwise take it again and again before a job that waits for it, and with the job
 //!   waits every hook behind it.
 //! - **While the hub writes its store itself**, as at the start of the daemon, a job runs inside the
 //!   call that handed it, which has the turn already, so it takes none.
 
-use core::ops::{Deref, DerefMut};
+use core::ops::{ControlFlow, Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 
@@ -75,9 +81,14 @@ impl Turn {
         self.apart.store(true, Ordering::SeqCst);
     }
 
+    /// Whether the jobs of the writer run on a thread of their own.
+    pub(super) fn has_jobs_apart(&self) -> bool {
+        self.apart.load(Ordering::SeqCst)
+    }
+
     /// The turn of a job, once it is free, or none where the job runs inside a call on the hub.
     fn of_a_job(&self) -> Option<Has<'_>> {
-        (self.apart.load(Ordering::SeqCst)).then(|| self.wait())
+        self.has_jobs_apart().then(|| self.wait())
     }
 
     /// The turn, where it is free and nobody waits for it.
@@ -120,7 +131,7 @@ impl Apart {
 
     /// The projections under their lock, where the turn at them and their lock are free.
     pub(super) fn try_lock(&self) -> Option<Held<'_>> {
-        let apart = self.turn.apart.load(Ordering::SeqCst);
+        let apart = self.turn.has_jobs_apart();
         let turn = if apart { Some(self.turn.free()?) } else { None };
         let projections = match self.projections.try_lock() {
             Ok(projections) => projections,
@@ -170,27 +181,66 @@ pub fn with_the_turn<S: Store, T>(
     needs: impl FnOnce(&Hub<S>) -> bool,
     call: impl FnOnce(&mut Hub<S>) -> T,
 ) -> T {
-    let take = || hub.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut held = take();
-    if !needs(&held) && held.turn.apart.load(Ordering::SeqCst) {
+    let mut held = lock(hub);
+    if !needs(&held) && held.turn.has_jobs_apart() {
         held.alone = true;
         let gave = call(&mut held);
         held.alone = false;
         return gave;
     }
     let turn = Arc::clone(&held.turn);
-    let taken = match turn.free() {
-        Some(taken) => taken,
+    let (mut held, taken) = with_its_turn(hub, held, &turn);
+    let gave = call(&mut held);
+    // The turn goes before the hub, so that the next call on the hub finds it free.
+    drop(taken);
+    gave
+}
+
+/// The hub under its lock, `held`, with `turn`, the turn at its projections: where somebody has the
+/// turn, it lets the hub go, waits for the turn, and takes the hub again.
+fn with_its_turn<'h, 't, S: Store>(
+    hub: &'h Mutex<Hub<S>>,
+    held: MutexGuard<'h, Hub<S>>,
+    turn: &'t Turn,
+) -> (MutexGuard<'h, Hub<S>>, Has<'t>) {
+    let (mut held, taken) = match turn.free() {
+        Some(taken) => (held, taken),
         None => {
             drop(held);
             let taken = turn.wait();
-            held = take();
-            taken
+            (lock(hub), taken)
         }
     };
     held.alone = false;
-    let gave = call(&mut held);
-    // The turn goes before the hub, so that the next call on the hub finds it free.
+    (held, taken)
+}
+
+/// Runs a call that needs the projections in three parts, with the turn at them from the first to
+/// the last: `begin` on the hub under its lock, `apart` with what it gave and no lock of the hub, and
+/// `end` on the hub again. Where `begin` breaks, the call ends with what it gave. Until the end no
+/// other call and no job of the writer takes the projections, so `end` finds them as `apart` left
+/// them, and what `begin` took of the hub for them still holds. The calls that need none take the
+/// hub between the parts (the module doc).
+pub(super) fn with_the_turn_kept<S: Store, A, B, T>(
+    hub: &Mutex<Hub<S>>,
+    begin: impl FnOnce(&mut Hub<S>) -> ControlFlow<T, A>,
+    apart: impl FnOnce(A) -> B,
+    end: impl FnOnce(&mut Hub<S>, B) -> T,
+) -> T {
+    let held = lock(hub);
+    let turn = Arc::clone(&held.turn);
+    let (mut held, taken) = with_its_turn(hub, held, &turn);
+    let gave = match begin(&mut held) {
+        ControlFlow::Break(gave) => gave,
+        ControlFlow::Continue(begun) => {
+            drop(held);
+            let made = apart(begun);
+            held = lock(hub);
+            held.alone = false;
+            end(&mut held, made)
+        }
+    };
+    // The turn goes before the hub, as in [`with_the_turn`].
     drop(taken);
     gave
 }

@@ -151,7 +151,7 @@ fn more_of(text: &str, count: usize) -> Vec<String> {
 }
 
 /// The hooks of a step of the week at scale 1, as a shim posts them, each with its stamp.
-fn of_the_step(step: u32) -> Vec<(Stamp, String)> {
+pub(super) fn of_the_step(step: u32) -> Vec<(Stamp, String)> {
     (Week::at(1).step(step).into_iter())
         .map(|hook| {
             let stamp = Stamp {
@@ -164,7 +164,7 @@ fn of_the_step(step: u32) -> Vec<(Stamp, String)> {
 }
 
 /// The first text of the log of `hub` of the kind `kind`.
-fn first_of(hub: &Hub<SqliteStore>, kind: &str) -> String {
+pub(super) fn first_of(hub: &Hub<SqliteStore>, kind: &str) -> String {
     let kind = format!("\"kind\":\"{kind}\"");
     (texts(hub).into_iter())
         .find(|text| text.contains(&kind))

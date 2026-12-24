@@ -794,7 +794,7 @@ fn a_project_narrows_the_items_and_the_rules_to_it_and_those_below_it() {
         named(beside, "media", None),
         named(shop, "shop", Some(above)),
     ];
-    let mut world = hubbed.hub.world.clone();
+    let mut world = (*hubbed.hub.world).clone();
     world.projects = vec![(None, tree.to_vec())];
     hubbed.hub.define(world, None);
     let rules = in_force(

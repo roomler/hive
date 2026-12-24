@@ -859,7 +859,7 @@ fn rows_kept_while_they_wait_are_read_once() {
         let followers = hub.projections();
         let world = (
             hub.projects.as_slice(),
-            &hub.world,
+            hub.world.as_ref(),
             hub.installation.node,
             at,
         );
@@ -4667,7 +4667,7 @@ fn the_start_reads_the_keys_in_one_pass() {
     let followers = hub.projections();
     let world = (
         hub.projects.as_slice(),
-        &hub.world,
+        hub.world.as_ref(),
         hub.installation.node,
         at,
     );
@@ -4721,6 +4721,7 @@ fn the_start_reads_the_keys_in_one_pass() {
 }
 
 mod ahead;
+mod apart;
 mod before;
 mod costs;
 mod soak;
