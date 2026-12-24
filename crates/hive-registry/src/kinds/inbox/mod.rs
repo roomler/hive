@@ -841,9 +841,11 @@ fn under(own: ProjectId, projects: &[ProjectAt]) -> Vec<ProjectId> {
     held
 }
 
-/// The projects of the tree of a snapshot, in the order of their paths. A project that the tree
-/// leaves out, as one of two whose files claim one path or one id, is none of them, so no rule is
-/// confirmed for it.
+/// The projects of a snapshot about which every file that loads says the same ([`project::Tree::agreed`]),
+/// each once, in the order of their paths. One of which another file says another path or another id is none
+/// of them, nor is one below it, also where the tree holds it by the file that goes before the other: a
+/// session can write either file, and the person confirms a rule for one place of a project. So no rule is
+/// confirmed for it until the files agree.
 pub fn projects(snapshot: &Snapshot) -> Vec<ProjectAt> {
     let placed = placed(snapshot);
     let mut projects: Vec<ProjectAt> = (placed.iter())
@@ -873,7 +875,7 @@ pub struct Claim {
 }
 
 /// Every project file of a snapshot, with what it claims. Two files that claim one id with two paths,
-/// or one path with two ids, leave both projects out of the tree, and two that name one folder leave
+/// or one path with two ids, leave both projects out of [`projects`], and two that name one folder leave
 /// open whose it is. A session can write such a file in a folder of its own.
 ///
 /// A folder of this node that lies on another machine ([`hive_core::place::reach`]) is none of a claim, so that
@@ -917,10 +919,11 @@ fn checkout_of(origin: &Origin) -> Option<PathBuf> {
     }
 }
 
-/// The id of each project of the tree of a snapshot, by its path.
+/// The id of each project about which the files of a snapshot agree, by its path: they all give it the
+/// same one.
 fn placed(snapshot: &Snapshot) -> BTreeMap<ProjectPath, ProjectId> {
-    let tree = project::tree(snapshot).projects;
-    let ids: BTreeSet<ProjectId> = tree.iter().map(|project| project.id).collect();
+    let tree = project::tree(snapshot);
+    let ids: BTreeSet<ProjectId> = tree.agreed().map(|project| project.id).collect();
     (snapshot.all::<ProjectKind>().iter())
         .map(|one| (one.definition.path.clone(), one.definition.id))
         .filter(|(_, id)| ids.contains(id))
