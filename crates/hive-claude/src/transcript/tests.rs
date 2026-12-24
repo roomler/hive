@@ -326,6 +326,41 @@ fn a_start_that_hive_holds_is_not_written_again() {
     assert!(resume.as_str().contains(",s=1"), "{}", resume.as_str());
 }
 
+/// Hive launched the session of the tests, in the tree that the session has by hand.
+struct Launched;
+
+impl Known for Launched {
+    fn session(&self, harness_id: &ExternalId) -> Option<Tree> {
+        (harness_id.as_str() == SESSION).then(tree)
+    }
+
+    fn ended(&self, _: SessionId) -> Option<EndCause> {
+        None
+    }
+
+    fn started(&self, _: SessionId) -> bool {
+        false
+    }
+}
+
+/// Hive hands a session that it launched its prompts, for the person, a rule or an agent, and says itself who
+/// asked. So the import of such a session names no prompter, whatever origin the harness gives.
+#[test]
+fn a_prompt_of_a_launched_session_names_no_person() {
+    let lines = text(&[prompt(PROMPT, 1)]);
+    let of = |known: &dyn Known| observed_with(&lines, None, Some(person()), known);
+    let (launched, by_hand) = (of(&Launched), of(&Holds { started: false }));
+    let start = ["session.started", "permission.mode_set", "turn.started"];
+    assert_eq!(kinds(&launched), start);
+    assert_eq!(kinds(&by_hand)[..3], start);
+    assert_eq!(kinds(&by_hand)[3..], ["turn.reported"]);
+    assert_eq!(
+        launched.events[..],
+        by_hand.events[..3],
+        "the rest stays as it is"
+    );
+}
+
 #[test]
 fn a_prompt_starts_its_turn_once_and_names_the_person_where_the_person_prompted() {
     let mut meta = prompt(PROMPT, 1);
