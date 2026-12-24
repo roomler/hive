@@ -45,7 +45,8 @@ pub struct Withheld {
     /// What the person is told of it: the words that say why it was withheld, or those that were put in
     /// it. They hold no value, and nothing else of the string.
     pub words: String,
-    /// The secrets that were found in it, each once.
+    /// The secrets that these words stand for, each once. The handle of a value beside them stands in the
+    /// text itself.
     pub secrets: Vec<SecretRef>,
     /// Whether an empty string can take its place: it is not the name of a member.
     leaves: bool,
@@ -68,10 +69,11 @@ impl Input {
     }
 
     /// The line with an empty string in the place of each one that was withheld, for whoever knows
-    /// something by it. No id, no folder and no name of Hive is empty, and no count is a string, so a
-    /// reader refuses the field and says so. A field that is not there would say something else: a hook
+    /// something by it. No id and no folder of Hive is empty, and no count is a string, so a reader
+    /// refuses the field and says so. A field that is not there would say something else: a hook
     /// without the id of a sub-agent is one of the session's own agent, and a count that is missing is
-    /// zero. The name of a member keeps its words, by which no reader asks for one. Of a line that was
+    /// zero. Where a harness itself says something by an empty string, or its reader does without the
+    /// field, that is what it reads, so whoever gives it the line says what was withheld. The name of a member keeps its words, by which no reader asks for one. Of a line that was
     /// withheld as a whole nothing but an empty string is left.
     pub fn emptied(&self) -> Vec<u8> {
         let mut text = Vec::with_capacity(self.text.len());
@@ -378,6 +380,35 @@ mod tests {
         assert_eq!(withheld.secrets, [handle(HANDLE), handle("vault:b/c")]);
     }
 
+    /// Two patterns that find texts which overlap have one place and the words of the one that found more,
+    /// and both are told. A value inside what a pattern finds has its handle beside the words.
+    #[test]
+    fn each_secret_of_one_place_is_told() {
+        let looks = "[masked: looks like api-key]";
+        for beside in ["a word".to_owned(), deep()] {
+            let finder = Planted::one(VALUE)
+                .and_pattern("a key-one", "api-key")
+                .and_pattern("one-two", "token")
+                .and_pattern("key=planted-value-01", "api-key");
+            let came = json!({ "a": "a key-one-two", "d": beside }).to_string();
+            let now = given(&came, &finder);
+            let first = &now.withheld()[0];
+            assert_eq!(first.words, looks);
+            assert_eq!(first.secrets, [pattern("api-key"), pattern("token")]);
+            let came = json!({ "a": format!("key={VALUE}"), "d": beside }).to_string();
+            let now = given(&came, &finder);
+            let first = &now.withheld()[0];
+            assert_eq!(
+                now.text()[first.at.clone()],
+                *format!("\"{looks}[{HANDLE}]\"").as_bytes()
+            );
+            assert_eq!(
+                (first.words.as_str(), &first.secrets[..]),
+                (looks, &[pattern("api-key")][..])
+            );
+        }
+    }
+
     /// A line that no reading takes apart gives way whole: one that is no JSON, and one whose value
     /// stands in the marks of JSON.
     #[test]
@@ -481,6 +512,8 @@ mod tests {
         // The name of a member keeps the words.
         let named = json!({ "key-one": 1 }).to_string();
         assert_eq!(emptied(&named, &finder), json!({ looks: 1 }));
+        let named = json!({ "key-one": 1, "d": deep() }).to_string();
+        assert_eq!(emptied(&named, &finder), json!({ looks: 1, "d": "" }));
         // Of a line that a value goes through from string to string, each string is told.
         let finder = Planted::one(VALUE).and_pattern("7,8,9,10", "numbers");
         for beside in ["a word".to_owned(), deep()] {
