@@ -577,6 +577,23 @@ mod tests {
         assert_eq!(mask(now.text(), &finder), Masked::Clean);
     }
 
+    /// What stands right beside a string, as in a line that was written wrongly, is none of it.
+    #[test]
+    fn what_stands_right_beside_a_string_is_told_by_itself() {
+        let finder = Planted::one(VALUE).and_pattern("123456789012", "number");
+        let now = given(r#"["a word"123456789012]"#, &finder);
+        assert_eq!(now.withheld().len(), 1, "{:?}", now.withheld());
+        assert_eq!(now.emptied(), br#"["a word"""]"#);
+        // The number gives way once the line is searched as a whole.
+        let finder = Planted::one("quiet\",1234");
+        let now = given(&format!("[\"quiet\",1234{}]", json!(deep())), &finder);
+        let withheld = now.withheld().iter().map(|one| &now.text()[one.at.clone()]);
+        assert_eq!(
+            withheld.collect::<Vec<_>>(),
+            [format!("\"{DEEP}\"").as_bytes()]
+        );
+    }
+
     /// Many strings, each with more work in it than its share, take together no more than one text of
     /// the length of the line. Those that are left give way. The shortest are read first, so that an id
     /// or a folder is read wherever it stands.

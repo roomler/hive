@@ -1,5 +1,6 @@
 //! The tests of the text of an event. Every value is invented.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::LazyLock;
@@ -10,10 +11,11 @@ use hive_core::strategy::{event_of, generators, runner_of};
 use proptest::strategy::{Strategy as _, ValueTree as _};
 use serde_json::{Value, json};
 
-use super::super::mask::{Masked, Place, WORK, WORK_LEAST, mask};
-use super::super::tests::{Planted, handle};
-use super::layout::ORDERED;
-use super::{EventText, MaskedEvent, Stay, WORD, by_fields, event, stays};
+use super::super::mask::{Finder, Masked, Place, Rewritten, WORK, WORK_LEAST, mask};
+use super::super::tests::{Planted, handle, pattern};
+use super::layout::{Layout, ORDERED};
+use super::{Beginnings, Chosen, EventText, MaskedEvent, Masking, Stay, WORD};
+use super::{by_fields, event, name_of, stays};
 
 const HANDLE: &str = "vault:acme/reports-db";
 
@@ -841,6 +843,131 @@ fn what_stays_across_two_strings_is_told_also_where_the_event_has_too_many_layer
     assert_eq!(says, [format!("more than one field, of {HANDLE}")]);
 }
 
+/// The strings of an event share as much work as a text of 64 KB has, however short the event is. So each
+/// of many names with some layers is read to its end: the value in it takes its handle, and none is said
+/// to be one that could not be searched.
+#[test]
+fn the_names_of_a_short_event_are_all_read_to_their_end() {
+    let names = (0..24).map(|n| {
+        let words = "a.word.".repeat(24);
+        let layers = format!("\\{}.%{}", "x5c".repeat(3), "25".repeat(3));
+        format!("{n}.{words}{PLANTED}.{layers}")
+    });
+    let names: Vec<String> = names.chain(few_and_few()).collect();
+    let came = with_tools(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let (now, stays) = given(&came, &Planted::one(PLANTED));
+    assert_eq!(stays, []);
+    for (name, came) in tools(&now.text).iter().zip(&names) {
+        assert_eq!(*name, came.replace(PLANTED, HANDLE));
+    }
+}
+
+/// A string that is written in one way, as [`Masking`] tries it.
+fn part(text: &str) -> Rewritten {
+    Rewritten {
+        text: text.into(),
+        places: Vec::new(),
+    }
+}
+
+/// Of strings that are tried together each takes the next of its forms until its last, which it keeps for
+/// as long as another has more. No try is made twice, and once as much is written as may be, none is made
+/// with a half of them.
+#[test]
+fn the_forms_of_strings_are_tried_in_their_order_and_each_once() {
+    let text = br#"{"a":"one","b":"two"}"#;
+    let layout = Layout::of(text).expect("a JSON text");
+    // The names of the members have the numbers 0 and 2.
+    let forms = BTreeMap::from([
+        (1, vec![part("\"A\"")]),
+        (3, vec![part("\"B\""), part("\"C\""), part("\"D\"")]),
+    ]);
+    let first = br#"{"a":"A","b":"B"}"#;
+    for (last, chosen) in [("D", 2), ("none", 0)] {
+        let tried = RefCell::new(Vec::new());
+        let reads = |text: &[u8]| {
+            let text = String::from_utf8_lossy(text).into_owned();
+            let reads = text.contains(last);
+            tried.borrow_mut().push(text);
+            reads
+        };
+        let mut masking = Masking {
+            text,
+            layout: &layout,
+            forms: &forms,
+            reads: &reads,
+            chosen: BTreeMap::new(),
+            mended: BTreeSet::new(),
+            of_lists: layout.of_lists(),
+            wrote: 0,
+            most: first.len(),
+        };
+        masking.settle(&[1, 3], 0);
+        assert_eq!(masking.chosen.len(), chosen);
+        let all = ["B", "C", "D"].map(|form| format!("{{\"a\":\"A\",\"b\":\"{form}\"}}"));
+        assert_eq!(*tried.borrow(), all);
+    }
+}
+
+/// Each name that is tried with a number counts as work, so that the tries of a list are bounded.
+#[test]
+fn a_name_with_a_number_counts_as_work() {
+    let text = br#"["one","two"]"#;
+    let layout = Layout::of(text).expect("a JSON text");
+    let word = || Chosen {
+        part: part("\"masked\""),
+        counts: true,
+    };
+    let masking = Masking {
+        text,
+        layout: &layout,
+        forms: &BTreeMap::new(),
+        reads: &|_| true,
+        chosen: BTreeMap::new(),
+        mended: BTreeSet::new(),
+        of_lists: layout.of_lists(),
+        wrote: 0,
+        most: 0,
+    };
+    let chosen = BTreeMap::from([(0, word()), (1, word())]);
+    let (parts, wrote) = masking.numbered(&chosen, &BTreeSet::from([0]));
+    let now: Vec<&[u8]> = parts.values().map(|part| &part.text[..]).collect();
+    assert_eq!(now, [&b"\"masked\""[..], b"\"masked_2\""]);
+    assert_eq!(wrote, "\"masked\"\"masked_2\"".len());
+}
+
+/// A secret as a name holds small letters, digits and single underscores, and begins with none.
+#[test]
+fn a_secret_as_a_name_is_one_that_every_name_takes() {
+    assert_eq!(name_of(&handle(HANDLE)), "vault_acme_reports_db");
+    assert_eq!(name_of(&pattern("api-key")), "masked_looks_like_api_key");
+}
+
+/// Each beginning of a handle is a hit of its own bytes, as every finder gives them.
+#[test]
+fn the_beginnings_of_handles_are_hits_of_their_own_bytes() {
+    let text = b"a vault:b, vault:c";
+    let hits = Beginnings(handle(HANDLE)).find(text);
+    let hits: Vec<_> = hits.iter().map(|hit| hit.start..hit.end).collect();
+    assert_eq!(hits, [2..8, 11..17]);
+}
+
+/// Where a name takes the words of a secret, the place that is told is that of these words, also of the
+/// second one in a string.
+#[test]
+fn the_places_of_a_name_are_those_of_the_words_in_it() {
+    let called = drawn("tool.called", &json!({}));
+    let mut came: Value = serde_json::from_str(&called).expect("JSON");
+    came["source"] = format!("a_{PLANTED}_b_{PLANTED}_c").into();
+    let (now, stays) = masked(&came.to_string(), &Planted::one(PLANTED));
+    assert_eq!(stays, []);
+    let name = "vault_acme_reports_db";
+    let read: Value = serde_json::from_str(&now.text).expect("JSON");
+    assert_eq!(read["source"], format!("a_{name}_b_{name}_c"));
+    let words = now.places.iter().map(|place| &now.text[place.at.clone()]);
+    assert_eq!(words.collect::<Vec<_>>(), [name; 2]);
+}
+
 /// Of one name in four spellings three can give way and still differ. The fourth stays, and what is
 /// told of it does not say it.
 #[test]
@@ -862,6 +989,14 @@ fn a_name_that_holds_a_value_is_not_said() {
 /// also where the name of the secret holds one.
 #[test]
 fn what_is_printed_of_an_event_holds_no_value() {
+    let now = EventText {
+        text: "abc".to_owned(),
+        places: Vec::new(),
+    };
+    assert_eq!(
+        format!("{now:?}"),
+        "an event of 3 bytes, masked in 0 places"
+    );
     let name = format!("vault:acme/{PLANTED}");
     let finder = Planted::new(&[(PLANTED, &name)]);
     for handle in ["vault:acme/other", &name] {
