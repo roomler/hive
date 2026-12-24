@@ -19,7 +19,8 @@ const props = defineProps<{ of: Conversation; zone: string; today: string; over:
 const emit = defineEmits<{ older: []; below: [count: number] }>();
 
 /** How long a jump holds against a glide of the browser that began before it. No glide lasts as long, and a drag of
- * the bar, of which a browser may tell the page nothing, waits no longer. */
+ * the bar, of which a browser may tell the page nothing, waits no longer. So long as well may a move of the page be
+ * that of a key, the wheel or a finger. */
 const HOLD_MS = 1_000;
 
 /** How many rows are drawn before the list was measured once. */
@@ -160,7 +161,7 @@ async function settle(): Promise<void> {
 /** The page was scrolled. */
 function scrolled(): void {
   if (list.value === null) return;
-  reading.scrolled(port);
+  reading.scrolled(port, byHand());
   const before = drawn.value;
   chosen();
   if (drawn.value !== before) void settle();
@@ -174,7 +175,7 @@ watch(
   () => props.of.changes.value,
   () => {
     // A move of the person whose event has not come yet is theirs as well: it is taken before the rows change.
-    if (list.value !== null && epoch === held.epoch) reading.scrolled(port);
+    if (list.value !== null && epoch === held.epoch) reading.scrolled(port, byHand());
     takes();
     if (list.value !== null) reading.look(port);
     chosen();
@@ -200,12 +201,21 @@ function rowOfTarget(target: EventTarget | null): number | null {
 }
 
 let cancelHold: (() => void) | null = null;
+/** When the person last used what a page is moved with. */
+let used = Number.NEGATIVE_INFINITY;
+const byHand = (): boolean => clock.now() - used < HOLD_MS;
 
 /** The person moves the page by themselves, or no glide runs any more. */
 function freed(): void {
   cancelHold?.();
   cancelHold = null;
   reading.freed();
+}
+
+/** The person used a key, the wheel, a finger or a pointer, which may move the page. */
+function uses(): void {
+  used = clock.now();
+  freed();
 }
 
 /** Goes to the start of the page, or to its end and follows it. */
@@ -219,11 +229,11 @@ function jumps(place: "start" | "end"): void {
 defineExpose({ toEnd: () => jumps("end") });
 /** What the person moves the page with, beside the keys. A click may come without a pointer, as from a reader of
  * the screen. Each is heard before the button that it is on, which may begin a jump of its own. */
-const MOVES = ["wheel", "touchstart", "pointerdown", "click"] as const;
+const MOVES = ["wheel", "touchstart", "touchmove", "pointerdown", "click"] as const;
 
 /** Goes to the start of the page or to its end, where the key says so. */
 function pressed(event: KeyboardEvent): void {
-  freed();
+  uses();
   const place = goesTo(event, event.target instanceof Element && event.target.closest(TAKES) !== null);
   if (place === null || list.value === null) return;
   event.preventDefault();
@@ -244,7 +254,7 @@ onMounted(() => {
   window.addEventListener("scroll", scrolled, { passive: true });
   window.addEventListener("resize", resized);
   window.addEventListener("keydown", pressed);
-  for (const move of MOVES) window.addEventListener(move, freed, { capture: true, passive: true });
+  for (const move of MOVES) window.addEventListener(move, uses, { capture: true, passive: true });
   void settle();
 });
 onBeforeUnmount(() => {
@@ -252,7 +262,7 @@ onBeforeUnmount(() => {
   window.removeEventListener("scroll", scrolled);
   window.removeEventListener("resize", resized);
   window.removeEventListener("keydown", pressed);
-  for (const move of MOVES) window.removeEventListener(move, freed, { capture: true });
+  for (const move of MOVES) window.removeEventListener(move, uses, { capture: true });
   freed();
   observer?.disconnect();
 });
