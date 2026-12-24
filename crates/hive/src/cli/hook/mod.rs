@@ -26,7 +26,8 @@
 //!    harness waits for, `Stop`, `StopFailure`, `Interrupt` and `SessionEnd` of Claude Code
 //!    (`HookPoint::waits`), it gives it [`WAITED_ANSWER_WAIT`], cut so that [`KEEP_ROOM`] of the
 //!    budget of the hook is left for a keep in the spool, counted from the moment the system made
-//!    the shim's process ([`Around::wait_for`]).
+//!    the shim's process ([`Around::wait_for`]). So it does in a session that Hive launched at a call
+//!    that starts workers ([`starts_workers`]), below.
 //! 5. An answer `200` that carries the proof of its nonce under the proof key of `api.json` goes to
 //!    the harness, its body on the shim's standard output: [`Delivered::Answered`].
 //! 6. Every other outcome keeps the input in the spool of the home under its stamp
@@ -52,6 +53,12 @@
 //! `HIVE_HARNESS_VERSION` ([`stated`]). A hook of setup states none, also in a session that inherited
 //! the variable. The header is a word of the hook and proves nothing: whether the daemon goes by it is
 //! the daemon's to decide.
+//!
+//! **A call that starts workers.** Before one the daemon reads the files that say what holds the worker, and
+//! asks the router and the budgets by them. That takes milliseconds, and longer on a busy machine. An answer
+//! that came too late would let the worker start with no budget asked, and it may then spend for hours. So the
+//! hook of the launch waits up to [`WAITED_ANSWER_WAIT`] there. A worker takes seconds to start, and no other
+//! call of a tool waits longer.
 //!
 //! # Where the daemon does not answer in time
 //!
@@ -121,6 +128,7 @@ use crate::daemon::sources::{SystemClock, created, nonce_bytes, seed_bytes};
 use crate::daemon::spool::{self, BOUND, Bound, Kept, Note, SPOOL};
 use crate::daemon::stamp::{STAMP, Stamp};
 use crate::daemon::watch::HARNESS_PROCESS;
+use crate::enforce::{SCRIPT, SPAWNS};
 use crate::rules::fallback::{CLOSED_WAIT, Fallback, fallback};
 
 pub mod launched;
@@ -139,7 +147,8 @@ pub const ANSWER_WAIT: Duration = Duration::from_millis(30);
 /// waits there in any case, and the spool costs more than the wait: under a disk that other
 /// programs kept busy with synced writes, the daemon answered such a point within half a second,
 /// its slowest commit among it, while a keep took 62 ms at the median and up to 1.7 s. The wait is
-/// cut so that it stays within the budget of the hook ([`Around::wait_for`]).
+/// cut so that it stays within the budget of the hook ([`Around::wait_for`]). The hook of a launch
+/// waits as long at a call that starts workers (the module doc, A session that Hive launched).
 pub const WAITED_ANSWER_WAIT: Duration = Duration::from_secs(1);
 
 /// What the shim leaves of the budget of a hook that the harness waits for, after its wait, for a
@@ -241,7 +250,8 @@ pub struct Around {
     /// [`ANSWER_WAIT`].
     pub wait: Duration,
     /// The most that it waits for the daemon's answer, the connect included, at a point that the
-    /// harness waits for: [`WAITED_ANSWER_WAIT`].
+    /// harness waits for, and in a session that Hive launched at a call that starts workers:
+    /// [`WAITED_ANSWER_WAIT`].
     pub waited: Duration,
     /// The time at which the system made the shim's process, from which the budget of a hook that
     /// the harness waits for counts, or `None` where the system does not say it: the wait at such a
@@ -281,7 +291,7 @@ impl Around {
     /// `harness`, with the time on `clock`: [`Around::wait`] at an `async` point, and at a point
     /// that the harness waits for [`Around::waited`], cut so that [`KEEP_ROOM`] of the budget of
     /// the hook is left after it, counted from [`Around::made`], and never shorter than
-    /// [`Around::wait`].
+    /// [`Around::wait`]. A call that starts workers is such a point for the hook of a launch.
     pub fn wait_for(&self, harness: &str, body: &[u8], clock: &dyn Clock) -> Duration {
         self.waits_for(harness, body, clock).0
     }
@@ -289,7 +299,11 @@ impl Around {
     /// The wait of [`Around::wait_for`], and the most that the shim waits in all at a point that a
     /// rule closes: [`Around::closed`], cut at a point that the harness waits for as the first is.
     pub fn waits_for(&self, harness: &str, body: &[u8], clock: &dyn Clock) -> (Duration, Duration) {
-        let Some(point) = waited(harness, body) else {
+        let of_workers = || {
+            let is_one = self.stated.is_some() && calls_workers(harness, body);
+            is_one.then_some(HookPoint::PreToolUse)
+        };
+        let Some(point) = waited(harness, body).or_else(of_workers) else {
             return (self.wait, self.closed);
         };
         let left = self.left(point, clock);
@@ -326,6 +340,30 @@ fn waited(harness: &str, body: &[u8]) -> Option<HookPoint> {
     }
     let named: Named = serde_json::from_slice(body).ok()?;
     HookPoint::named(&named.hook_event_name).filter(|point| point.waits())
+}
+
+/// Whether a call of the tool `tool` of Claude Code starts workers: it spawns one, or it runs a script that
+/// does.
+pub fn starts_workers(tool: &str) -> bool {
+    tool == SCRIPT || SPAWNS.contains(&tool)
+}
+
+/// Whether `body` is the input of the harness `harness` before a call that starts workers
+/// ([`starts_workers`]). An input that does not read is none.
+fn calls_workers(harness: &str, body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Called {
+        hook_event_name: String,
+        tool_name: String,
+    }
+    let point = HookPoint::PreToolUse.name();
+    // Most inputs are before no call of a tool, and are not read as one.
+    let holds = (body.windows(point.len())).any(|part| part == point.as_bytes());
+    if harness != CLAUDE_CODE || !holds {
+        return false;
+    }
+    let called = serde_json::from_slice::<Called>(body);
+    called.is_ok_and(|called| called.hook_event_name == point && starts_workers(&called.tool_name))
 }
 
 /// The keys of an input that say which end it is and of which session. Every other key is passed
