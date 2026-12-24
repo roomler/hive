@@ -28,6 +28,7 @@ use crate::cli::out::text::printable;
 use crate::cli::words::{Command, Kind, Run, Streams, Value, Word};
 use crate::doctor::checks::on_path;
 
+use super::alone::{Alone, Another, alone};
 use super::binary;
 use super::harness::{self, Again, Call};
 use super::joins::{claude_options, setup_claude};
@@ -536,7 +537,17 @@ fn setup(
             return ExitCode::FAILURE;
         }
     };
-    let found = match found(&options, layout, user.as_deref(), &env) {
+    // Before the look, so that what this run finds is not changed by another one. It is held to the end.
+    let alone = if options.dry_run {
+        None
+    } else {
+        match only(&options, &layout, user.as_deref(), &env, errors) {
+            Ok(alone) => Some(alone),
+            Err(Another) => return ExitCode::FAILURE,
+        }
+    };
+    let made = alone.as_ref().map_or(&[][..], Alone::made);
+    let found = match found(&options, layout, user.as_deref(), &env, made) {
         Ok(found) => found,
         Err(error) => {
             tell(errors, "hive setup", &error.to_string());
@@ -579,6 +590,48 @@ fn setup(
     }
 }
 
+/// The lock of this run over the home ([`super::alone`]). Where another setup or undo holds it, this
+/// one says so. Where the system gives none, it says that too, and goes on.
+fn only(
+    options: &Options,
+    layout: &Layout,
+    user: Option<&Path>,
+    env: &dyn Fn(&str) -> Option<OsString>,
+    errors: &mut dyn Write,
+) -> Result<Alone, Another> {
+    let home = &layout.home;
+    let mut profiles = harness::profiles(&options.profiles, env, user.unwrap_or(Path::new("")));
+    profiles.extend(harness::kept_profiles(home));
+    if let Ok(Some(record)) = record::read(home) {
+        profiles.extend_from_slice(record.profiles());
+    }
+    let settings: Vec<PathBuf> = profiles
+        .iter()
+        .map(|profile| super::claude::settings(profile))
+        .collect();
+    let alone = alone(layout, !options.undo, &settings);
+    match &alone {
+        Err(Another) => tell(
+            errors,
+            "hive setup",
+            &format!(
+                "another setup or undo of {} is at work, and this one changed nothing: run it again once that one has ended",
+                home.display()
+            ),
+        ),
+        Ok(Alone::Without(why)) => tell(
+            errors,
+            "hive setup",
+            &format!(
+                "no lock is taken over {}: {why}. So nothing keeps a second setup or undo of it away: run one at a time",
+                home.display()
+            ),
+        ),
+        Ok(Alone::Held(_)) => {}
+    }
+    alone
+}
+
 /// The folder of the entry of the start at logon, where setup installs one: on a system that
 /// starts the daemon at logon, without `--no-logon` and `--undo`. The record names what of it
 /// setup made, and undo removes that where it is empty (`steps::missing`).
@@ -600,6 +653,7 @@ fn found(
     layout: Layout,
     user: Option<&Path>,
     env: &dyn Fn(&str) -> Option<OsString>,
+    made: &[PathBuf],
 ) -> io::Result<Found> {
     let this = plain(std::env::current_exe().map_err(|error| {
         io::Error::new(
@@ -784,7 +838,7 @@ fn found(
         this_is_installed: installed && binary::same_file(&this, &program),
         logon,
         elevated: session::elevated(),
-        home_exists: layout.home.is_dir(),
+        home_exists: layout.home.is_dir() && !made.contains(&layout.home),
         database: super::made::holds_hive(&layout.home),
         unproven: if options.undo {
             super::made::Unproven::default()
@@ -793,7 +847,7 @@ fn found(
         },
         gone,
         wrong,
-        missing: steps::missing(&layout, entries.as_deref()),
+        missing: steps::missing(&layout, entries.as_deref(), made),
         this,
         installed,
         record,
@@ -1110,7 +1164,7 @@ mod tests {
                 .expect("a folder of the start at logon");
             let named = logon_entries(system, true, &Options::default(), &none, Some(&user));
             assert_eq!(named.as_deref(), Some(folder.as_path()), "{system:?}");
-            let missing = steps::missing(&layout, named.as_deref());
+            let missing = steps::missing(&layout, named.as_deref(), &[]);
             assert!(
                 missing.contains(&folder) && missing.contains(&user),
                 "{system:?}: setup makes the folder of the entry and each above it: {missing:?}"
@@ -1221,8 +1275,14 @@ mod tests {
                     no_logon: true,
                     ..Options::default()
                 };
-                let found = found(&options, layout.clone(), Some(home.folder()), &|_| None)
-                    .expect("the machine is found");
+                let found = found(
+                    &options,
+                    layout.clone(),
+                    Some(home.folder()),
+                    &|_| None,
+                    &[],
+                )
+                .expect("the machine is found");
                 let wanted = if no_path {
                     record::PathDone::NotAsked
                 } else {

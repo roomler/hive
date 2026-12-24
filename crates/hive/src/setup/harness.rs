@@ -1209,6 +1209,13 @@ pub fn kept_profiles(home: &Path) -> Vec<PathBuf> {
 /// The links that [`stood`] follows, so that a ring of them ends.
 const LINKS: u8 = 32;
 
+/// A folder as the file system resolves it, with each link followed, whether it is there or not: the
+/// same before setup makes it and after.
+#[cfg(windows)]
+pub(super) fn resolved(folder: &Path) -> PathBuf {
+    stood(folder, LINKS)
+}
+
 /// A folder as the file system resolved it while it stood: for what is not there, a link is followed to
 /// where it leads, and the name stands below the folder above it.
 fn stood(folder: &Path, links: u8) -> PathBuf {

@@ -7,16 +7,20 @@
 //! and B12, whose commands setup starts as children.
 
 use std::fs;
+use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use hive::daemon::ids;
 use hive::daemon::install::{Entry, Installed as Entered, installed};
+use hive::setup::alone::{Alone, alone};
 use hive::setup::binary::same_file;
+use hive::setup::layout::Layout;
 use hive::setup::record::{self, LogonDone};
 use hive::setup::serving::{Serving, serving};
 use hive::setup::steps::{Outcome, State};
 use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
+use hive_core::place::System;
 use hive_core::time::Timestamp;
 use hive_store::sqlite::local::Roots;
 use hive_store::sqlite::moving::Pause;
@@ -462,6 +466,57 @@ fn setup_twice_changes_nothing_the_second_time() {
     outcome(&folders.setup(&folders.program(), &words), 0);
 }
 
+/// Setup looks for another `hive` before its own on the path of the terminal, and says it at its end.
+/// It says too that a page which was open needs a new code.
+#[cfg(target_os = "linux")]
+#[test]
+fn setup_ends_with_the_hive_that_a_terminal_finds_first_and_the_new_code_of_a_page() {
+    let folders = Folders::new("setup-prefix-first");
+    let older = older_build(&folders);
+    let user = user_of(&folders);
+    let (old, bin) = (
+        older.parent().expect("a folder"),
+        folders.prefix.join("bin"),
+    );
+    let setup = |path: &[&Path]| {
+        let starts = starts();
+        let child = Command::new(this_build())
+            .args(["setup", "--prefix"])
+            .arg(&folders.prefix)
+            .args(["--no-logon", "--no-harness"])
+            .env("HIVE_HOME", &folders.home)
+            .env("HOME", &user)
+            .env("SHELL", "/bin/bash")
+            .env("PATH", std::env::join_paths(path).expect("a path"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("setup starts");
+        drop(starts);
+        let ran = child.wait_with_output().expect("setup ends");
+        assert!(ran.status.success(), "{}", said(&ran));
+        String::from_utf8_lossy(&ran.stdout).into_owned()
+    };
+    // The first setup makes the home, and each one after it puts a new daemon in the place of one.
+    for (path, first, page) in [
+        ([Path::new("/usr/bin"), old], false, false),
+        ([old, &bin], true, true),
+        ([&bin, old], false, true),
+    ] {
+        let says = setup(&path);
+        let names = format!("another hive stands first on the path, {}", older.display());
+        assert_eq!(says.contains(&names), first, "{path:?}: {says}");
+        assert_eq!(
+            says.contains("asks for a new code"),
+            page,
+            "{path:?}: {says}"
+        );
+    }
+    let undo = ["--no-logon", "--no-harness", "--undo", "--remove-home"];
+    outcome(&folders.setup(this_build(), &undo), 0);
+}
+
 /// The invented user's folder of a test, with a start file of bash whose last line has no end.
 #[cfg(unix)]
 fn user_of(folders: &Folders) -> PathBuf {
@@ -788,6 +843,75 @@ fn setup_stops_a_daemon_of_another_program_and_starts_its_own() {
     outcome(&folders.setup(this_build(), &undo), 0);
 }
 
+/// Setup and undo keep each other out by one lock over the home. The one that finds it held says so
+/// and changes nothing, also from a terminal with other folders of temporary files and of local data.
+/// A setup that was killed holds it no more.
+#[test]
+fn one_setup_or_undo_at_a_time_works_on_a_home() {
+    let folders = Folders::new("setup-prefix-alone");
+    let home = folders.prefix_home();
+    let layout = Layout::under(System::here(), &folders.prefix, None).expect("a full path");
+    let words = ["--no-logon", "--no-harness"];
+    let undo = ["--no-logon", "--no-harness", "--undo", "--remove-home"];
+    // A terminal whose variables name other folders than those of this test.
+    let elsewhere = folders.test.folder().join("elsewhere");
+    fs::create_dir(&elsewhere).expect("a folder of the other terminal");
+    let other_terminal = |words: &[&str]| {
+        let mut command = Command::new(this_build());
+        command
+            .args(["setup", "--prefix"])
+            .arg(&folders.prefix)
+            .arg("--no-path")
+            .args(words)
+            .env("HIVE_HOME", &folders.home)
+            .env("CLAUDE_CONFIG_DIR", &folders.profile)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for name in ["HOME", "USERPROFILE"] {
+            command.env(name, folders.test.folder());
+        }
+        for name in ["TEMP", "TMP", "TMPDIR", "LOCALAPPDATA"] {
+            command.env(name, &elsewhere);
+        }
+        let starts = starts();
+        let child = command.spawn().expect("setup starts");
+        drop(starts);
+        child
+    };
+    let refused = |words: &[&str]| {
+        let held = alone(&layout, true, &[]).expect("nobody holds it");
+        assert!(matches!(held, Alone::Held(_)));
+        let before = listed(folders.test.folder());
+        let ran = other_terminal(words).wait_with_output().expect("it ends");
+        assert_eq!(ran.status.code(), Some(1), "{}", said(&ran));
+        assert!(ran.stdout.is_empty(), "{}", said(&ran));
+        let errors = String::from_utf8_lossy(&ran.stderr).into_owned();
+        assert_eq!(errors.lines().count(), 1, "{errors}");
+        assert!(errors.contains("another setup or undo of "), "{errors}");
+        assert_eq!(listed(folders.test.folder()), before, "{words:?}");
+    };
+    refused(&words);
+    // One that is killed at its first line, before it places the program.
+    let mut child = other_terminal(&words);
+    let mut line = String::new();
+    let mut output = BufReader::new(child.stdout.take().expect("its output"));
+    output.read_line(&mut line).expect("its first line");
+    assert!(line.starts_with("hive setup: "), "{line}");
+    child.kill().expect("it is killed");
+    child.wait().expect("it is gone");
+    let next = folders.setup(this_build(), &words);
+    outcome(&next, 0);
+    let errors = String::from_utf8_lossy(&next.stderr);
+    assert!(!errors.contains("no lock is taken"), "{errors}");
+    // A daemon that runs writes files of its own, and Windows lets nobody read those that it locks.
+    let stopped = run(this_build(), ["daemon", "stop"], &home, &folders.profile);
+    assert!(stopped.status.success(), "{}", said(&stopped));
+    refused(&undo);
+    refused(&words);
+    outcome(&folders.setup(this_build(), &undo), 0);
+}
+
 /// Where the new daemon does not come up, and neither does the one before, the last line of setup says
 /// how to start one, once: that command starts it as soon as what was in the way is gone.
 #[test]
@@ -816,6 +940,12 @@ fn a_setup_whose_daemon_does_not_come_up_ends_with_how_to_start_one() {
         }
         let all = states(&failed);
         assert_eq!(all[all.len() - ends.len()..], ends, "{failed:?}");
+        let mut again = failed.steps.iter().filter(|ran| ran.step == "start_again");
+        let through = [&program, &older].map(|program| program.display().to_string());
+        assert!(
+            again.all(|ran| through.iter().any(|program| ran.says.contains(program))),
+            "from setup's place, and not from the download: {failed:?}"
+        );
         let last = errors.lines().last().expect("setup says how it ended");
         assert!(last.contains(&home.display().to_string()), "{errors}");
         let start = hive::setup::harness::typed(&program, "daemon start");
