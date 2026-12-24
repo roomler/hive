@@ -86,6 +86,17 @@ fn joined(path: &ProjectPath) -> String {
     printable(&names.join("/"))
 }
 
+impl Why {
+    /// The file to mend, as the problems of the registry name it, or `None` where no single file is at
+    /// fault.
+    pub fn file(&self) -> Option<&str> {
+        match self {
+            Self::NeverLoaded { file } | Self::Unknown { file } => Some(file),
+            Self::Undeclared { .. } | Self::Disagree | Self::Moved { .. } => None,
+        }
+    }
+}
+
 impl fmt::Display for Why {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

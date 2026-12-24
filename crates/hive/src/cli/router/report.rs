@@ -33,7 +33,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 
-use hive_api::contract::router::{RouterDecision, RouterSessionView};
+use hive_api::contract::router::{RouterDecision, RouterRefusal, RouterSessionView};
 use hive_api::contract::views::ProjectView;
 use hive_core::id::{ProjectId, SessionId};
 use hive_core::placement::TierSource;
@@ -221,6 +221,8 @@ pub struct Sums {
     pub undecided: u64,
     /// Sessions that the router refused.
     pub refused: u64,
+    /// Sessions whose launch would wait, since nobody knows which rules hold for them.
+    pub waiting: u64,
     /// Sessions whose decision is of a kind that a later revision of the API adds: neither decided
     /// nor undecided.
     pub later: u64,
@@ -265,6 +267,9 @@ impl Sums {
         match &view.decision {
             RouterDecision::Decided { .. } => self.decided = self.decided.saturating_add(1),
             RouterDecision::Undecided => self.undecided = self.undecided.saturating_add(1),
+            RouterDecision::Refused {
+                why: RouterRefusal::Waits { .. },
+            } => self.waiting = self.waiting.saturating_add(1),
             RouterDecision::Refused { .. } => self.refused = self.refused.saturating_add(1),
             RouterDecision::Other => self.later = self.later.saturating_add(1),
         }
@@ -384,6 +389,8 @@ pub struct Report {
     /// The rules of a project off the run's line of the tree, in their order, each with its
     /// sessions.
     pub off_line: Vec<(RuleKey, u64)>,
+    /// Why launches would wait, in words, each with its sessions.
+    pub waits: BTreeMap<String, u64>,
 }
 
 /// The rows of a report and its total.
@@ -391,7 +398,15 @@ pub fn group(views: &[RouterSessionView], by: By, tree: &Tree) -> Report {
     let mut rows: BTreeMap<Key, Sums> = BTreeMap::new();
     let mut total = Sums::default();
     let mut off: BTreeMap<RuleKey, u64> = BTreeMap::new();
+    let mut waits: BTreeMap<String, u64> = BTreeMap::new();
     for view in views {
+        if let RouterDecision::Refused {
+            why: RouterRefusal::Waits { said, .. },
+        } = &view.decision
+        {
+            let sessions = waits.entry(said.clone()).or_default();
+            *sessions = sessions.saturating_add(1);
+        }
         let rule = off_line(view, tree);
         let is_off = rule.is_some();
         if let Some(rule) = rule {
@@ -410,6 +425,7 @@ pub fn group(views: &[RouterSessionView], by: By, tree: &Tree) -> Report {
         rows,
         total,
         off_line,
+        waits,
     }
 }
 
@@ -563,7 +579,7 @@ pub fn render(report: &Report, tree: &Tree, output: &mut dyn Write) -> io::Resul
 fn counts(report: &Report, tree: &Tree) -> Vec<String> {
     let total = &report.total;
     let mut sentences = Vec::new();
-    if total.undecided > 0 || total.refused > 0 || total.later > 0 {
+    if total.undecided > 0 || total.refused > 0 || total.waiting > 0 || total.later > 0 {
         let mut kinds = vec![
             format!("{} undecided", thousands(u128::from(total.undecided))),
             format!(
@@ -571,6 +587,12 @@ fn counts(report: &Report, tree: &Tree) -> Vec<String> {
                 thousands(u128::from(total.refused))
             ),
         ];
+        if total.waiting > 0 {
+            kinds.push(format!(
+                "{} that would wait",
+                thousands(u128::from(total.waiting))
+            ));
+        }
         if total.later > 0 {
             kinds.push(format!(
                 "{} of a kind that this build does not know",
@@ -580,6 +602,12 @@ fn counts(report: &Report, tree: &Tree) -> Vec<String> {
         sentences.push(format!(
             "Sessions without a decision: {}. They count in the measured cost alone.",
             kinds.join(", ")
+        ));
+    }
+    for (said, sessions) in &report.waits {
+        sentences.push(format!(
+            "Once the router enforces, a launch waits there until this is mended: {said}. Sessions: {}.",
+            thousands(u128::from(*sessions))
         ));
     }
     if total.unpredicted > 0 {
@@ -1066,29 +1094,38 @@ mod tests {
         undecided.drift = Value::Null;
         let mut refused = Made::new(13).requests(4);
         refused.decision = json!({ "kind": "refused", "why": { "kind": "no_dial", "tier": "deep", "harness": "codex" } });
+        let mut waits = Made::new(16).requests(2);
+        waits.decision = json!({ "kind": "refused", "why": { "kind": "waits", "file": "router.toml", "said": "the router file router.toml never loaded" } });
         let mut later = Made::new(14).requests(1);
         later.decision = json!({ "kind": "held", "until": "2030-01-08T00:00:00.000Z" });
         let mut unpredicted = Made::new(15).requests(5);
         unpredicted.decision = decided(rule("texts", None));
         unpredicted.drift = Value::Null;
-        let views: Vec<RouterSessionView> =
-            [priced_in_part, undecided, refused, later, unpredicted]
-                .iter()
-                .map(Made::view)
-                .collect();
+        let views: Vec<RouterSessionView> = [
+            priced_in_part,
+            undecided,
+            refused,
+            waits,
+            later,
+            unpredicted,
+        ]
+        .iter()
+        .map(Made::view)
+        .collect();
         let report = group(&views, By::Rule, &tree);
         assert_eq!(
             report.total,
             Sums {
-                sessions: 5,
+                sessions: 6,
                 decided: 2,
                 undecided: 1,
                 refused: 1,
+                waiting: 1,
                 later: 1,
                 predictions: 1,
                 unpredicted: 1,
-                requests: 23,
-                measured: 6_000_000,
+                requests: 25,
+                measured: 7_000_000,
                 measured_unpriced: 1,
                 predicted: 500_000,
                 predicted_unpriced: 2,
@@ -1105,10 +1142,11 @@ mod tests {
         let (_, counts, _) = parts(&text(&report, &tree));
         assert_eq!(
             counts,
-            "Sessions without a decision: 1 undecided, 1 refused by the router, 1 of a kind that this build does not know. They count in the measured cost alone. \
+            "Sessions without a decision: 1 undecided, 1 refused by the router, 1 that would wait, 1 of a kind that this build does not know. They count in the measured cost alone. \
+             Once the router enforces, a launch waits there until this is mended: the router file router.toml never loaded. Sessions: 1. \
              Decided sessions without a prediction, since the daemon does not hold their requests one by one: 1. \
              One decision per session, and one per worker hosted in a session, whose requests count in that session at the worker's own decision. Workers decided: 0. \
-             Requests: 23. Not priced as they ran: 1. Not priced at the model decided: 2. Left out of the saving: 16. \
+             Requests: 25. Not priced as they ran: 1. Not priced at the model decided: 2. Left out of the saving: 18. \
              A saving marked * is over the requests of its row priced on both sides alone, which its measured and predicted cost are not. \
              Requests answered by another model than they asked for: 1. Not judged: 10."
         );
