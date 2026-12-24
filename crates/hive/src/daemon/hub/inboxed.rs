@@ -32,6 +32,7 @@ use super::testing::{Hubbed, PORT, hub_with};
 use super::{Given, Hub, Request, Served};
 use crate::cli::hook::{ANSWER_WAIT, HARNESS_VERSION};
 use crate::daemon::harness::Role;
+use crate::daemon::holder::Whose;
 use crate::daemon::inbox::held::Holds;
 use crate::daemon::inbox::refused::Settled;
 use crate::daemon::inbox::{InForce, WITHHELD, asked, reports};
@@ -1367,6 +1368,117 @@ fn a_request_in_an_input_that_a_part_hands_raises_its_item_in_the_same_job() {
     }
 }
 
+/// The words by which the daemon refuses the person's answer from a terminal to the item that the session asked,
+/// or `None` where it takes the answer.
+fn refused_in_a_terminal(hubbed: &mut Hubbed) -> Option<String> {
+    let raised = of_kind(hubbed, "needs_you.raised");
+    let item = raised[0]["data"]["id"].as_str().expect("an id");
+    let host = format!("127.0.0.1:{PORT}");
+    let asked = hive_api::contract::door::Asked {
+        method: "POST",
+        path: &format!("/v1/inbox/{item}/answer"),
+        headers: &[
+            ("Host", &host),
+            ("Authorization", &hubbed.token),
+            ("Hive-Command", "019af463-8f9b-7000-8000-0000000000a1"),
+        ],
+    };
+    hubbed
+        .hub
+        .asks_whose(&asked, b"")
+        .expect("it is the person's");
+    let refused = hubbed.hub.not_the_persons(&asked, Whose::NoSession);
+    refused.map(|answer| String::from_utf8_lossy(&answer.body).into_owned())
+}
+
+/// The status line of an ordinary session, and a hook that its harness posts itself in the form `http`, name no
+/// process, whichever harness it is. After them the person still answers in a terminal, and the ticks still find
+/// that the harness was killed, with the setting steer and without it.
+#[test]
+fn what_names_no_process_in_any_session_takes_no_terminal_and_hides_no_end() {
+    let status =
+        r#"{"profile":null,"status":{"session_id":"s1","cwd":"/work/shop","version":"2.1.300"}}"#;
+    let call = r#"{"hook_event_name":"PostToolUse","session_id":"s1","prompt_id":"p1","cwd":"/work/shop","tool_name":"Bash","tool_use_id":"toolu_01","tool_input":{},"tool_response":{}}"#;
+    for on in [true, false] {
+        for (path, input) in [
+            ("/statusline/claude-code", status),
+            ("/hooks/claude-code", call),
+        ] {
+            let case = format!("steer {on}, {path}");
+            let (mut hubbed, clock) = hubbed_of(Arc::new(ClaudeCode::observing()), on, None);
+            let harness = Arc::new(Harness(AtomicBool::new(false)));
+            (hubbed.hub).watch_with(Arc::clone(&harness) as Arc<dyn Processes>);
+            asks_by(&mut hubbed, Some("41"));
+            clock.advance(ms(1_000));
+            let token = hubbed.token.clone();
+            let bearer = if input == status {
+                token
+            } else {
+                let given = hubbed.ask("POST", "/daemon/hook-key", &token, &[], b"{}");
+                let given: Value = serde_json::from_slice(&given.body).expect("a key");
+                format!("Bearer {}", given["key"].as_str().expect("a key"))
+            };
+            let answer = hubbed.ask("POST", path, &bearer, &[], input.as_bytes());
+            assert_eq!(answer.status, 200, "{case}");
+            if on {
+                assert_eq!(refused_in_a_terminal(&mut hubbed), None, "{case}");
+            }
+            harness.0.store(true, Ordering::SeqCst);
+            for _ in 0..2 {
+                if let Some(waiting) = hubbed.hub.lose_gone() {
+                    hubbed.hub.lost(waiting.kept_now());
+                }
+            }
+            let ended = of_kind(&hubbed, "session.ended");
+            assert_eq!(ended.len(), 1, "{case}: {ended:?}");
+        }
+    }
+}
+
+/// A second harness runs a session that Hive launched beside the one that Hive started, and names no process. Its
+/// answer to what the session asks climbs to no harness that is named, so it is refused from its first hook on,
+/// though the record of the keeper names the first one all the while. A start of the spool that names no process
+/// may be of the first one, as after a restart, and refuses nothing.
+#[test]
+fn a_second_harness_that_names_no_process_answers_nothing_in_a_launched_session() {
+    let (mut hubbed, _) = hubbed_of(Arc::new(ClaudeCode::observing()), true, None);
+    let harness = Arc::new(Harness(AtomicBool::new(false)));
+    (hubbed.hub).watch_with(harness as Arc<dyn Processes>);
+    let home = Home::new("beside").expect("a home of the test");
+    hubbed.hub.home = Some(home.folder().to_path_buf());
+    asks_by(&mut hubbed, Some("41"));
+    let session = of_kind(&hubbed, "session.started")[0]["session"].clone();
+    let session = serde_json::from_value(session).expect("the session");
+    let record = crate::daemon::watch::record_of(41, Some(1));
+    crate::daemon::watch::write_record(home.folder(), session, &record);
+    let start = r#","source":"resume""#;
+    spool(&mut hubbed, 30, 4, "SessionStart", start, &Note::default());
+    assert_eq!(
+        refused_in_a_terminal(&mut hubbed),
+        None,
+        "a start of the spool"
+    );
+    post_by(&mut hubbed, 40, 5, "SessionStart", start, None);
+    let refused = refused_in_a_terminal(&mut hubbed);
+    let says = "Where you start that session again";
+    assert!(
+        refused.as_ref().is_some_and(|words| words.contains(says)),
+        "{refused:?}"
+    );
+    let call = r#","tool_name":"Bash","tool_use_id":"toolu_02","tool_input":{}"#;
+    post_by(&mut hubbed, 50, 6, "PreToolUse", call, Some("41"));
+    assert!(
+        refused_in_a_terminal(&mut hubbed).is_some(),
+        "the first one acts"
+    );
+    post_by(&mut hubbed, 60, 7, "SessionStart", start, Some("43"));
+    assert_eq!(
+        refused_in_a_terminal(&mut hubbed),
+        None,
+        "a start names its harness"
+    );
+}
+
 /// The processes of a case: the harness of the process runs until the case says it is gone.
 struct Harness(AtomicBool);
 
@@ -1506,7 +1618,6 @@ impl Processes for TakenUpAgain {
 /// as Claude Code leaves it where the process was killed.
 #[test]
 fn a_session_taken_up_again_by_a_process_that_no_hook_knows_answers_nothing_as_the_person() {
-    use crate::daemon::holder::Whose;
     use hive_api::contract::door::Asked;
 
     let post = |hubbed: &mut Hubbed,
@@ -1553,14 +1664,6 @@ fn a_session_taken_up_again_by_a_process_that_no_hook_knows_answers_nothing_as_t
             "p1",
             ("SessionStart", &start("startup")),
             Some("41"),
-        );
-        // A hook that starts nothing says nothing of where the session runs, whatever it names.
-        post(
-            &mut hubbed,
-            5,
-            "p1",
-            ("UserPromptSubmit", r#","prompt":"Go on.""#),
-            second,
         );
         let (first, _) = hubbed.hub.watched().harnesses()[0];
         assert!(hubbed.hub.watched().knows(first), "{case}: the premise");
