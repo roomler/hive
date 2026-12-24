@@ -888,6 +888,7 @@ fn rows_kept_while_they_wait_are_read_once() {
                 ..Held::default()
             }),
             known: Mutex::default(),
+            read: Arc::default(),
         };
         for family in [RUNS, TREES, AGENTS, USES, SESSIONS, PLACEMENTS, COSTS] {
             for order in [Order::NewestFirst, Order::OldestFirst] {
@@ -4697,6 +4698,7 @@ fn the_start_reads_the_keys_in_one_pass() {
         }),
         held: Mutex::new(Held { ..Held::default() }),
         known: Mutex::default(),
+        read: Arc::default(),
     };
     joined.know().expect("the keys read");
     assert_eq!(
@@ -4723,5 +4725,5 @@ fn the_start_reads_the_keys_in_one_pass() {
 mod ahead;
 mod apart;
 mod before;
-mod costs;
+mod ready;
 mod soak;

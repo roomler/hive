@@ -507,8 +507,9 @@ use super::home::{
 };
 use super::hook_key::{self, Keys};
 use super::hub::{
-    DoorOfHooks, Given, HOOK_MOST, Hub, Kept as JobKept, Looking, NotWritten, Parts, Rebuild,
-    Request, Served, StopDoor, Telemetering, Waiting, not_written, step_apart, with_the_turn,
+    DoorOfHooks, Given, HOOK_MOST, Hub, Kept as JobKept, Looking, NotWritten, Parts, Ready,
+    Rebuild, Request, Served, StopDoor, Telemetering, Waiting, Wanted, lend, not_written,
+    step_apart, with_the_turn,
 };
 use super::ids;
 use super::keep::QUEUE_OF_JOBS;
@@ -3429,14 +3430,17 @@ where
     S::Reader: Reader + Send + Sync + 'static,
 {
     let hub = Arc::clone(hub);
-    tokio::task::spawn_blocking(move || {
-        let reader = with_the_turn(&hub, |_| false, |hub| hub.reader_apart());
-        listing.answer(reader.as_ref(), &|judge| {
-            with_the_turn(&hub, |_| true, |hub| hub.with_views(|views| judge(views)));
-        })
-    })
-    .await
-    .ok()
+    (tokio::task::spawn_blocking(move || listed_now(&hub, &listing)).await).ok()
+}
+
+/// The answer of a list of the events, on this thread ([`listed`]).
+pub(super) fn listed_now<S>(hub: &Mutex<Hub<S>>, listing: &Listing) -> Answer
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync + 'static,
+{
+    let reader = with_the_turn(hub, |_| false, |hub| hub.reader_apart());
+    listing.answer(reader.as_ref(), &|judge| lend(hub, judge))
 }
 
 /// What the call on the hub gives a request: what the hub served, or, for a job of a hook or of
@@ -3641,21 +3645,13 @@ where
     answer
 }
 
-/// Where `owned`, which the door let in, asks for a page of the costs, reads the rows of that page
-/// before its call takes the hub (`Hub::costs_apart`), so that the call does not wait for the disk
-/// with every hook behind it.
-async fn costs_read_before<S>(hub: &Arc<Mutex<Hub<S>>>, owned: &Arc<Owned>)
-where
-    S: Store + Send + 'static,
-    S::Reader: Reader + Send + Sync,
-{
-    if owned.method != "GET" || owned.path != "/v1/cost" {
-        return;
-    }
-    if let Some(Some(costs)) = on_the_hub_alone(hub, |hub| hub.costs_apart()).await {
-        let owned = Arc::clone(owned);
-        let _ = tokio::task::spawn_blocking(move || costs.read(&owned.query)).await;
-    }
+/// Why a request goes to the hub again.
+enum Again {
+    /// Its answer reads rows that are to be read before the call.
+    Rows(Box<Wanted>),
+    /// The hooks handed ahead of it hold the room of the queue: they, its budget, and the refusal
+    /// that it is answered with where that runs out.
+    Room(Box<(Option<Ahead>, Option<Deadline>, Answer)>),
 }
 
 /// Serves the request `owned` with its body `body` on the hub: what the hub served, or the task
@@ -3696,8 +3692,9 @@ where
     // request and not the task, so the views catch up and the live streams wake after every kept
     // job (the module doc).
     let body = Arc::new(body);
-    costs_read_before(&hub, &owned).await;
+    let mut ready = Ready::default();
     loop {
+        let read = core::mem::take(&mut ready);
         let (owned, body, spawning, after) = (
             Arc::clone(&owned),
             Arc::clone(&body),
@@ -3723,7 +3720,11 @@ where
                 headers: &headers,
                 body: &body,
             };
-            match hub.serve_since(&request, since) {
+            let served = match hub.serve_ready(&request, since, read) {
+                Ok(served) => served,
+                Err(wanted) => return Err(Again::Rows(wanted)),
+            };
+            match served {
                 Served::Waits(waiting) => Ok(Handed::Answering(
                     spawning.spawn(answered_after(after, waiting, handing, budget, ruled)),
                 )),
@@ -3741,7 +3742,7 @@ where
                 }
                 // The jobs of the hooks handed ahead of this one may hold the room of the queue.
                 Served::Whole(answer) if answer.status == 503 && handing.is_some() => {
-                    Err(Box::new((handing, budget, answer)))
+                    Err(Again::Room(Box::new((handing, budget, answer))))
                 }
                 served => {
                     if let Some(handing) = handing {
@@ -3754,7 +3755,15 @@ where
         .await;
         match served {
             Some(Ok(handed)) => return Some(handed),
-            Some(Err(held)) => {
+            // The rows of the folded groups are read with the hub free (`hub/fold/ready.rs`). Only a
+            // request that reads asks for them, which hands no hooks ahead and has no budget.
+            Some(Err(Again::Rows(wanted))) => {
+                match tokio::task::spawn_blocking(move || wanted.read()).await {
+                    Ok(read) => ready = read,
+                    Err(_) => return None,
+                }
+            }
+            Some(Err(Again::Room(held))) => {
                 let (handing, budget, answer) = *held;
                 // It waits for room within its budget, and is answered `503` once that ran out,
                 // which leaves it to a pass after the hooks handed ahead of it.
@@ -6139,52 +6148,54 @@ mod tests {
         }
     }
 
-    /// While the lines of the costs wait for the disk, the daemon answers another request, and the
-    /// page of the costs is answered once they were read: the socket reads them with no lock of the
-    /// hub held, before the call (`Hub::costs_apart`). For a request that the door refuses it reads
-    /// none.
+    /// While the rows of the folded groups that a page reads wait for the disk, the daemon answers
+    /// a request that reads none, and the page is answered once they were read: the socket reads
+    /// them with no lock of the hub held (`hub/fold/ready.rs`).
     #[test]
-    fn costs_that_wait_for_the_disk_hold_no_other_request() {
-        let on = OverHttp::started("costs-wait");
+    fn rows_that_wait_for_the_disk_hold_no_other_request() {
+        let on = OverHttp::started("rows-wait");
         let (began, beginning) = mpsc::channel();
         let (go, going) = mpsc::channel();
         {
             let mut hub = on.hub.lock().unwrap_or_else(PoisonError::into_inner);
             hub.grow(texts_of_cache())
                 .unwrap_or_else(|_| panic!("the store of the hub takes the log"));
-            let rows = hub.costs_rows().expect("the daemon reads the costs apart");
-            hub.read_rows_apart_on(Arc::new(BusyRows {
+            let rows = hub
+                .rows_read_before()
+                .expect("the daemon reads the rows before its calls");
+            hub.read_rows_before_on(Arc::new(BusyRows {
                 rows,
                 began: Mutex::new(began),
                 go: Mutex::new(going),
             }));
         }
-        let costs = ("GET", "/v1/cost", "");
-        let page = asking_with(on.port, &on.token, costs, "");
-        (beginning.recv_timeout(WAIT)).expect("the rows are read before the call");
-        assert!(
-            on.hub.try_lock().is_ok(),
-            "the hub is free while the rows are read"
-        );
-        let other = asking_with(on.port, &on.token, ("GET", "/v1/actor", ""), "");
-        let rest = rest_of(&other);
-        assert!(
-            matches!(&rest, Ok(rest) if rest.starts_with(b"HTTP/1.1 200")),
-            "another request is answered while the page of the costs waits: {rest:?}"
-        );
-        go.send(()).expect("the rows wait");
-        let rest = rest_of(&page);
-        assert!(
-            matches!(&rest, Ok(rest) if rest.starts_with(b"HTTP/1.1 200")),
-            "the page of the costs is answered: {rest:?}"
-        );
-        let stranger = Token::from_bytes([9; 32]);
-        let refused = rest_of(&asking_with(on.port, &stranger, costs, ""));
-        assert!(
-            matches!(&refused, Ok(rest) if rest.starts_with(b"HTTP/1.1 401")),
-            "a wrong token is refused: {refused:?}"
-        );
-        assert!(beginning.try_recv().is_err(), "nothing is read for it");
+        for path in ["/v1/cost", "/v1/accounts", "/v1/sessions"] {
+            let page = asking_with(on.port, &on.token, ("GET", path, ""), "");
+            (beginning.recv_timeout(WAIT))
+                .unwrap_or_else(|why| panic!("{path} reads its rows before the call: {why}"));
+            // A tick of the daemon may hold the hub for a moment.
+            assert!(
+                comes(|| on.hub.try_lock().is_ok()),
+                "{path}: the hub is free while the rows are read"
+            );
+            let other = asking_with(on.port, &on.token, ("GET", "/v1/actor", ""), "");
+            let rest = rest_of(&other);
+            assert!(
+                matches!(&rest, Ok(rest) if rest.starts_with(b"HTTP/1.1 200")),
+                "a request that reads no rows is answered while {path} waits: {rest:?}"
+            );
+            page.set_nonblocking(true).expect("the socket takes it");
+            let early = page.peek(&mut [0]);
+            assert!(
+                early.is_err_and(|why| why.kind() == io::ErrorKind::WouldBlock),
+                "{path} is answered while its rows wait"
+            );
+            page.set_nonblocking(false).expect("the socket takes it");
+            go.send(()).expect("the rows wait");
+            let rest = rest_of(&page);
+            let rest = rest.unwrap_or_else(|why| panic!("{path} is answered: {why}"));
+            assert!(rest.starts_with(b"HTTP/1.1 200"), "{path}: {rest:?}");
+        }
         stop_serving(on.stop, &on.served);
     }
 

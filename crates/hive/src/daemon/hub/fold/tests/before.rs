@@ -377,7 +377,7 @@ enum Comes {
 
 /// Has `hub` take the hook `input` with the stamp `stamp`, with the lock of the hub free while the
 /// writer runs its job.
-fn post_beside(hub: &Mutex<Hub<SqliteStore>>, stamp: &Stamp, input: &str) {
+pub(super) fn post_beside(hub: &Mutex<Hub<SqliteStore>>, stamp: &Stamp, input: &str) {
     let host = format!("127.0.0.1:{PORT}");
     let bearer = format!("Bearer {}", Token::from_bytes([7; 32]).as_str());
     let text = stamp.text();

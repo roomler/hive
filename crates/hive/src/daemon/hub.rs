@@ -254,7 +254,8 @@ use hive_store::sqlite::SqliteReader;
 use tokio::sync::{Notify, oneshot};
 
 pub use self::fold::step_apart;
-use self::fold::{Fold, RowsOf};
+use self::fold::{Call, Fold, RowsOf, RowsOfCall};
+pub use self::fold::{Ready, Wanted, lend};
 pub use self::turn::with_the_turn;
 use self::turn::{Apart, Turn};
 use super::ahead::{Ahead, Pages};
@@ -2282,9 +2283,18 @@ where
     /// Answers one request whole, as a test without a socket reads it. It waits for the job of a
     /// hook or of telemetry under the lock of the hub, which the socket and the drain of the spool
     /// do not, and reads the page of a list and does the work of a served resource under it, which
-    /// the socket does not. Of a stream it gives the frames up to its first wait.
+    /// the socket does not. The rows of the folded groups it reads between two calls, as the socket
+    /// does (`fold/ready.rs`). Of a stream it gives the frames up to its first wait.
     pub fn handle(&mut self, request: &Request<'_>) -> Answer {
-        match self.serve(request) {
+        let since = self.since_now();
+        let mut ready = Ready::default();
+        let served = loop {
+            match self.serve_ready(request, since, ready) {
+                Ok(served) => break served,
+                Err(wanted) => ready = wanted.read(),
+            }
+        };
+        match served {
             Served::Whole(answer) | Served::Stop(answer) => answer,
             Served::Asset(asset) => Answer {
                 status: 200,
@@ -2293,7 +2303,10 @@ where
             },
             Served::Stream(stream) => self.caught_up(stream),
             Served::List(listing) => listing.answer(self.apart.as_ref(), &|judge| {
-                self.with_views(|views| judge(views))
+                let mut ready = Ready::default();
+                while let Err(wanted) = self.with_views_ready(ready, |views| judge(views)) {
+                    ready = wanted.read();
+                }
             }),
             Served::Aside(aside, _) => match aside.work() {
                 served::Beside::Whole(answer) => answer,
@@ -2608,18 +2621,32 @@ where
     /// time of its clock, with the node of the home as the node that answers, or the views that
     /// stand in for them. The projections are held under their lock for the time of `judge` alone.
     pub fn with_views<T>(&self, judge: impl FnOnce(&dyn Views) -> T) -> T {
+        self.views_by(None, judge)
+    }
+
+    /// Gives `judge` the views as [`Hub::with_views`] does, with the rows of the folded groups that
+    /// were read before the call (`fold/ready.rs`), or gives what is to be read before the next, and
+    /// what `judge` gave is thrown away, where it asked for others.
+    pub fn with_views_ready<T>(
+        &self,
+        ready: Ready,
+        judge: impl FnOnce(&dyn Views) -> T,
+    ) -> Result<T, Box<Wanted>> {
+        let mut call = Call::with(ready);
+        let gave = self.views_by(Some(&mut call), judge);
+        (call.wanted()).map_or(Ok(gave), |wanted| Err(Box::new(wanted)))
+    }
+
+    fn views_by<T>(&self, call: Option<&mut Call>, judge: impl FnOnce(&dyn Views) -> T) -> T {
         if let Some(stand_in) = &self.stand_in {
             return judge(stand_in.as_ref());
         }
         let followers = self.projections();
-        let beside = Beside::of(
-            &followers,
-            &self.routing,
-            self.home.as_deref(),
-            self.rows.as_ref(),
-        );
-        judge(&Projected {
-            rows: rows_over(self.rows.as_ref(), &self.reader),
+        let looking = looking_by(call.as_deref(), self.fold.as_ref());
+        let rows = rows_by(self.rows.as_ref(), &self.reader, looking.as_ref());
+        let beside = Beside::of(&followers, &self.routing, self.home.as_deref(), rows);
+        let gave = judge(&Projected {
+            rows,
             ..projected(
                 &followers,
                 &self.projects,
@@ -2628,7 +2655,12 @@ where
                 self.clock.now(),
                 &beside,
             )
-        })
+        });
+        let asks = looking.map(RowsOfCall::missed).unwrap_or_default();
+        if let Some(call) = call {
+            call.wants(self.fold.as_ref(), asks);
+        }
+        gave
     }
 
     /// The opening of a reader of its own for one live stream (`live.rs`, The reader): opened at
@@ -2759,17 +2791,37 @@ where
 
     /// Answers one request: every request passes the door first, whatever its path.
     pub fn serve(&mut self, request: &Request<'_>) -> Served {
-        let since = Since {
+        let since = self.since_now();
+        self.serve_since(request, since)
+    }
+
+    /// A request that comes now.
+    fn since_now(&self) -> Since {
+        Since {
             at: self.clock.now(),
             most: self.asks_within,
-        };
-        self.serve_since(request, since)
+        }
     }
 
     /// Serves `request`, which came at `since`, as [`Hub::serve`] serves one that comes now: the time
     /// of an answer of the rules counts from then (`ruled.rs`, The time of an answer).
     pub fn serve_since(&mut self, request: &Request<'_>, since: Since) -> Served {
-        self.serve_from(request, Origin::Posted(since))
+        self.serve_from(request, Origin::Posted(since), None)
+    }
+
+    /// Serves `request` as [`Hub::serve_since`] does, with the rows of the folded groups that were read
+    /// before the call (`fold/ready.rs`), or gives what is to be read before the next where the
+    /// answer to a request that only reads asked for others. The first call has read none.
+    pub fn serve_ready(
+        &mut self,
+        request: &Request<'_>,
+        since: Since,
+        ready: Ready,
+    ) -> Result<Served, Box<Wanted>> {
+        let mut call = Call::with(ready);
+        let served = self.serve_from(request, Origin::Posted(since), Some(&mut call));
+        call.wanted()
+            .map_or(Ok(served), |wanted| Err(Box::new(wanted)))
     }
 
     /// Whether serving `asked` needs the projections (`turn.rs`): not what a harness posts, a hook, a
@@ -2797,11 +2849,17 @@ where
     /// [`Hub::serve`] serves the hook that the shim posts: but no rule is asked, since the shim
     /// answered the harness and the harness has gone on (the module doc, The rules).
     pub fn serve_spooled(&mut self, request: &Request<'_>, note: &Note) -> Served {
-        self.serve_from(request, Origin::Spooled(note))
+        self.serve_from(request, Origin::Spooled(note), None)
     }
 
-    /// Serves `request`, a hook of the spool where `spooled` is what its frame says.
-    fn serve_from(&mut self, request: &Request<'_>, origin: Origin<'_>) -> Served {
+    /// Serves `request`, a hook of the spool where `spooled` is what its frame says. What it gives is
+    /// no answer where `call` wants rows of the folded groups that were not read before it.
+    fn serve_from(
+        &mut self,
+        request: &Request<'_>,
+        origin: Origin<'_>,
+        call: Option<&mut Call>,
+    ) -> Served {
         let asked = Asked {
             method: request.method,
             path: request.path,
@@ -2864,14 +2922,12 @@ where
         let followers = Arc::clone(&self.followers);
         let followers = lock(&followers);
         let cursor = self.cursor_at(followers.at());
-        let beside = Beside::of(
-            &followers,
-            &self.routing,
-            self.home.as_deref(),
-            self.rows.as_ref(),
-        );
+        let mut call = call.filter(|_| request.method == "GET");
+        let looking = looking_by(call.as_deref(), self.fold.as_ref());
+        let rows = rows_by(self.rows.as_ref(), &self.reader, looking.as_ref());
+        let beside = Beside::of(&followers, &self.routing, self.home.as_deref(), rows);
         let projected = Projected {
-            rows: rows_over(self.rows.as_ref(), &self.reader),
+            rows,
             ..projected(
                 &followers,
                 &self.projects,
@@ -2931,7 +2987,11 @@ where
                     },
                 },
             );
+            let asks = looking.map(RowsOfCall::missed).unwrap_or_default();
             drop(followers);
+            if call.is_some_and(|call| call.wants(self.fold.as_ref(), asks)) {
+                return Served::Whole(server::refuse(ErrorCode::Internal));
+            }
             return match reply {
                 Reply::Whole(answer) => Served::Whole(answer),
                 Reply::Command(command) => self.command(request, command),
@@ -2939,7 +2999,12 @@ where
                 Reply::Reading(reading) => Served::Reading(reading, self.room.of(route.id)),
             };
         }
-        match server::answer(asking, &state, &mut self.door, &mut draw) {
+        let answered = server::answer(asking, &state, &mut self.door, &mut draw);
+        let asks = looking.map(RowsOfCall::missed).unwrap_or_default();
+        if (call.as_mut()).is_some_and(|call| call.wants(self.fold.as_ref(), asks)) {
+            return Served::Whole(server::refuse(ErrorCode::Internal));
+        }
+        match answered {
             Answered::Whole(answer) => {
                 // The one route that takes a code gave a credential for it.
                 if matches!(reached, Reached::Code { .. }) && answer.status == 200 {
@@ -5350,6 +5415,28 @@ fn rows_over<'h>(rows: Option<&'h Folds>, log: &'h dyn Reader) -> Option<Rows<'h
     })
 }
 
+/// The rows as `call` reads them where `fold` reads rows before its calls (`fold/ready.rs`), or
+/// `None` where the call reads the store itself.
+fn looking_by<'h, S>(call: Option<&'h Call>, fold: Option<&'h Fold<S>>) -> Option<RowsOfCall<'h>> {
+    call?.looking(fold?)
+}
+
+/// The answer rows of [`rows_over`], read by `looking` where the call has it.
+fn rows_by<'h>(
+    rows: Option<&'h Folds>,
+    log: &'h dyn Reader,
+    looking: Option<&'h RowsOfCall<'h>>,
+) -> Option<Rows<'h>> {
+    let rows = rows_over(rows, log)?;
+    Some(match looking {
+        Some(looking) => Rows {
+            folds: looking,
+            ..rows
+        },
+        None => rows,
+    })
+}
+
 /// The answer rows that the hub reads: a reader of its store, the mark of the rows that the
 /// answers read, and what the folded groups name of the world.
 struct Folds {
@@ -5377,7 +5464,7 @@ impl<'a> Beside<'a> {
         followers: &'a Followers,
         routing: &'a Routing,
         home: Option<&'a Path>,
-        rows: Option<&'a Folds>,
+        rows: Option<Rows<'a>>,
     ) -> Self {
         Self {
             routed: Routed {
@@ -5388,7 +5475,7 @@ impl<'a> Beside<'a> {
             found: Findings {
                 recorded: one_of(followers),
                 tree: tree_of(followers),
-                rows: rows.map(|rows| (rows.folds.as_ref() as &dyn FoldedRead, rows.mark)),
+                rows: rows.map(|rows| (rows.folds, rows.mark)),
                 home,
             },
         }

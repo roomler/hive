@@ -120,10 +120,11 @@ use core::num::NonZeroUsize;
 use core::ops::ControlFlow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use hive_api::server::read::World;
-use hive_api::server::rows::{FORMAT, Making, Named, SESSIONS, of_group, read_costs};
+use hive_api::server::rows::{FORMAT, Making, Named, SESSIONS, of_group};
 use hive_core::clock::Clock;
 use hive_core::event::Event;
 use hive_core::id::{AgentId, NodeId, RunId, SessionId};
@@ -142,6 +143,8 @@ use hive_store::sqlite::SqliteStore;
 use sha2::{Digest as _, Sha256};
 
 use self::before::Before;
+pub(super) use self::ready::{Call, RowsOfCall};
+pub use self::ready::{Ready, Wanted, lend};
 use super::turn::{Apart, with_the_turn_kept};
 use super::{Beside, Given, Hub, Parts, Seed, Took, Viewed, Viewing, Waiting, lock, projected};
 use crate::daemon::listen::CLOSE_EVERY;
@@ -151,6 +154,7 @@ use crate::daemon::taken::HOLD_MS;
 use crate::scheduler::Scheduler;
 
 mod before;
+mod ready;
 
 /// The most groups whose rows one job of the writer removes, so that a rebuild that brings back
 /// many holds the writer for a bounded time at each.
@@ -220,8 +224,10 @@ pub(super) struct Fold<S> {
     pub(super) rows_of: RowsOf<S>,
     /// The rows of the store with those that wait for the writer.
     pub(super) joined: Arc<Joined>,
-    /// The rows of the store on a connection of their own ([`Hub::costs_apart`]).
-    apart: Option<Arc<dyn FoldedRead + Send + Sync>>,
+    /// The rows of the store on a connection of their own, from which what an answer reads is read
+    /// before its call takes the hub (`fold/ready.rs`). `None` where each call reads the store
+    /// itself.
+    before: Option<Arc<dyn FoldedRead + Send + Sync>>,
     /// Whether the last step left groups that ended past the hold to the next step.
     pub(super) more: bool,
     /// The groups whose rows failed in a step of this round of steps, which its later steps leave
@@ -297,8 +303,9 @@ impl<S> Fold<S> {
                 store,
                 held: Mutex::default(),
                 known: Mutex::default(),
+                read: Arc::default(),
             }),
-            apart: None,
+            before: None,
             more: false,
             failed: BTreeSet::new(),
             search: Arc::default(),
@@ -308,20 +315,6 @@ impl<S> Fold<S> {
             #[cfg(test)]
             between: None,
         }
-    }
-}
-
-/// The rows of the store on a connection of their own, for the page of the costs ([`Hub::costs_apart`]).
-pub struct CostsApart {
-    rows: Arc<dyn FoldedRead + Send + Sync>,
-    mark: Mark,
-}
-
-impl CostsApart {
-    /// Reads what the call reads for the query `query`, and keeps none of it ([`read_costs`]). A read
-    /// that fails ends it: the call that comes says why.
-    pub fn read(&self, query: &str) {
-        let _ = read_costs(self.rows.as_ref(), &self.mark, query);
     }
 }
 
@@ -366,6 +359,9 @@ pub(super) struct Joined {
     /// never folded. The rows that wait for the writer are read whatever it holds. `None` until the
     /// start read the keys, and where it could not, and every key reads the store.
     known: Mutex<Option<Hashes>>,
+    /// The bytes of the rows that were read for the requests that no call has answered yet, of all of
+    /// them together (`fold/ready.rs`).
+    read: Arc<AtomicUsize>,
 }
 
 /// The hashes of the keys that the rows of the store hold, 8 bytes each: the first 8 bytes of the
@@ -633,6 +629,9 @@ type Unit = Vec<Folded>;
 #[derive(Default)]
 struct Held {
     rows: MemoryFolds,
+    /// How often a fold added rows here or the writer took some of them to the store: rows read of
+    /// the store before a change are not used after it (`fold/ready.rs`).
+    changes: u64,
     /// The writes that the store refused or did not keep, in their units: what is left of a unit
     /// waits whole.
     again: Vec<Unit>,
@@ -641,9 +640,15 @@ struct Held {
 }
 
 impl Joined {
-    /// The rows that wait, under their lock, which no other lock is taken under.
+    /// The rows that wait, under their lock, under which that of the screen alone is taken
+    /// ([`Joined::known`]).
     fn held(&self) -> MutexGuard<'_, Held> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How often the rows that wait changed ([`Held`]).
+    fn changes(&self) -> u64 {
+        self.held().changes
     }
 
     /// The writes that were not kept, in their units, to hand again.
@@ -672,6 +677,7 @@ impl Joined {
         handed: &[(Unit, bool)],
     ) {
         let mut held = self.held();
+        held.changes += 1;
         let written_runs: Vec<RunId> = written.iter().copied().collect();
         let _ = held.rows.unfold_under(mark, &written_runs);
         for (unit, _) in handed {
@@ -785,6 +791,86 @@ fn each_once(mut found: Vec<FoldedAt>) -> Vec<FoldedAt> {
     found
 }
 
+/// The reads of the rows that wait and of `store` as one, a row that waits in place of a row of the
+/// store under its key: of the store of the hub ([`Joined`]), or of what was read of it before a call
+/// (`fold/ready.rs`).
+impl Held {
+    fn page(
+        &self,
+        store: &dyn FoldedRead,
+        (mark, family): (&Mark, &str),
+        order: Order,
+        after: Option<hive_store::log::fold::Place>,
+        narrow: &Narrow,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<Row>, StoreError> {
+        let mut rows = self.rows.page(mark, family, order, after, narrow, limit)?;
+        let more = limit.saturating_add(rows.len());
+        for row in store.page(mark, family, order, after, narrow, more)? {
+            if self.rows.row(mark, family, &row.key)?.is_none() {
+                rows.push(row);
+            }
+        }
+        rows.sort_by(|one, other| ordered(order, one, other));
+        rows.truncate(limit.get());
+        Ok(rows)
+    }
+
+    fn row(
+        &self,
+        store: &dyn FoldedRead,
+        mark: &Mark,
+        family: &str,
+        key: &str,
+    ) -> Result<Option<Row>, StoreError> {
+        match self.rows.row(mark, family, key)? {
+            Some(row) => Ok(Some(row)),
+            None => store.row(mark, family, key),
+        }
+    }
+
+    /// Where a key is folded, which the store is asked only where one of its rows `may` hold it. The
+    /// screen is asked after the look at the rows that wait: the settle of a write counts the keys
+    /// there before those rows go, so a key that neither look finds is folded nowhere.
+    fn found(
+        &self,
+        store: &dyn FoldedRead,
+        key: &Key,
+        may: impl FnOnce() -> bool,
+    ) -> Result<Vec<FoldedAt>, StoreError> {
+        let mut found = self.rows.found(key)?;
+        if may() {
+            found.extend(store.found(key)?);
+        }
+        Ok(each_once(found))
+    }
+
+    fn group(&self, store: &dyn FoldedRead, run: RunId) -> Result<Option<Group>, StoreError> {
+        match self.rows.group(run)? {
+            Some(group) => Ok(Some(group)),
+            None => store.group(run),
+        }
+    }
+
+    fn group_under(
+        &self,
+        store: &dyn FoldedRead,
+        mark: &Mark,
+        run: RunId,
+    ) -> Result<Option<Group>, StoreError> {
+        match self.rows.group_under(mark, run)? {
+            Some(group) => Ok(Some(group)),
+            None => store.group_under(mark, run),
+        }
+    }
+
+    fn folded(&self, store: &dyn FoldedRead) -> Result<Vec<FoldedAt>, StoreError> {
+        let mut found = self.rows.folded()?;
+        found.extend(store.folded()?);
+        Ok(each_once(found))
+    }
+}
+
 impl FoldedRead for Joined {
     fn page(
         &self,
@@ -795,52 +881,29 @@ impl FoldedRead for Joined {
         narrow: &Narrow,
         limit: NonZeroUsize,
     ) -> Result<Vec<Row>, StoreError> {
-        let held = self.held();
-        let mut rows = held.rows.page(mark, family, order, after, narrow, limit)?;
-        let more = limit.saturating_add(rows.len());
-        for row in self.store.page(mark, family, order, after, narrow, more)? {
-            if held.rows.row(mark, family, &row.key)?.is_none() {
-                rows.push(row);
-            }
-        }
-        rows.sort_by(|one, other| ordered(order, one, other));
-        rows.truncate(limit.get());
-        Ok(rows)
+        let store = self.store.as_ref();
+        (self.held()).page(store, (mark, family), order, after, narrow, limit)
     }
 
     fn row(&self, mark: &Mark, family: &str, key: &str) -> Result<Option<Row>, StoreError> {
-        match self.held().rows.row(mark, family, key)? {
-            Some(row) => Ok(Some(row)),
-            None => self.store.row(mark, family, key),
-        }
+        self.held().row(self.store.as_ref(), mark, family, key)
     }
 
     fn found(&self, key: &Key) -> Result<Vec<FoldedAt>, StoreError> {
-        let mut found = self.held().rows.found(key)?;
-        if self.may_hold(key) {
-            found.extend(self.store.found(key)?);
-        }
-        Ok(each_once(found))
+        let may = || self.may_hold(key);
+        self.held().found(self.store.as_ref(), key, may)
     }
 
     fn group(&self, run: RunId) -> Result<Option<Group>, StoreError> {
-        match self.held().rows.group(run)? {
-            Some(group) => Ok(Some(group)),
-            None => self.store.group(run),
-        }
+        self.held().group(self.store.as_ref(), run)
     }
 
     fn group_under(&self, mark: &Mark, run: RunId) -> Result<Option<Group>, StoreError> {
-        match self.held().rows.group_under(mark, run)? {
-            Some(group) => Ok(Some(group)),
-            None => self.store.group_under(mark, run),
-        }
+        self.held().group_under(self.store.as_ref(), mark, run)
     }
 
     fn folded(&self) -> Result<Vec<FoldedAt>, StoreError> {
-        let mut found = self.held().rows.folded()?;
-        found.extend(self.store.folded()?);
-        Ok(each_once(found))
+        self.held().folded(self.store.as_ref())
     }
 
     fn keys(&self, each: &mut dyn FnMut(Key)) -> Result<(), StoreError> {
@@ -909,7 +972,11 @@ fn removes_none() -> StoreError {
 
 impl FoldedWrite for Handed<'_> {
     fn fold(&mut self, folded: &[Folded]) -> Result<(), StoreError> {
-        self.joined.held().rows.fold(folded)?;
+        {
+            let mut held = self.joined.held();
+            held.changes += 1;
+            held.rows.fold(folded)?;
+        }
         self.folded.extend_from_slice(folded);
         Ok(())
     }
@@ -1272,9 +1339,9 @@ impl Hub<SqliteStore> {
     pub fn folding(parts: Parts<SqliteStore>, mut given: Given) -> Self {
         given.log = (given.log).or_else(|| Some(Arc::new(parts.store.log_ahead())));
         let read = Box::new(parts.store.reader());
-        let apart = Arc::new(parts.store.reader());
+        let before = Arc::new(parts.store.reader());
         let mut hub = Self::folding_by(parts, given, rows_of::<SqliteStore>, read);
-        hub.read_rows_apart_on(apart);
+        hub.read_rows_before_on(before);
         hub
     }
 }
@@ -1283,31 +1350,19 @@ impl<S: Store + 'static> Hub<S>
 where
     S::Reader: Reader + Send + Sync,
 {
-    /// Reads the rows of the folded groups apart on `rows` from now on ([`Hub::costs_apart`]).
-    pub(crate) fn read_rows_apart_on(&mut self, rows: Arc<dyn FoldedRead + Send + Sync>) {
+    /// Reads the rows that an answer reads on `rows` from now on, before its call takes the hub
+    /// ([`Hub::serve_ready`]).
+    pub(crate) fn read_rows_before_on(&mut self, rows: Arc<dyn FoldedRead + Send + Sync>) {
         if let Some(fold) = &mut self.fold {
-            fold.apart = Some(rows);
+            fold.before = Some(rows);
         }
     }
 
-    /// The rows that are read apart: a test holds the reads of them so.
+    /// The rows that an answer reads before its call takes the hub: a test holds or watches the reads
+    /// of them so.
     #[cfg(test)]
-    pub(crate) fn costs_rows(&self) -> Option<Arc<dyn FoldedRead + Send + Sync>> {
-        self.fold.as_ref()?.apart.clone()
-    }
-
-    /// The rows of the folded groups on a connection of their own, for a page of the costs. The call
-    /// of that page reads the lines of cost of the folded sessions under the lock of the hub, all of
-    /// them where it names no day, and held it for 4 s where the system no longer kept them in memory
-    /// and the disk was busy. So the socket reads them first with no lock held
-    /// ([`CostsApart::read`]), and the call then finds them in the memory of the system. No answer
-    /// comes from this read.
-    pub fn costs_apart(&self) -> Option<CostsApart> {
-        let fold = self.fold.as_ref()?;
-        Some(CostsApart {
-            rows: Arc::clone(fold.apart.as_ref()?),
-            mark: fold.mark,
-        })
+    pub(crate) fn rows_read_before(&self) -> Option<Arc<dyn FoldedRead + Send + Sync>> {
+        self.fold.as_ref()?.before.clone()
     }
 
     /// Folds a step of the groups that ended past the hold, as the tick of the ends asks, and a kept
