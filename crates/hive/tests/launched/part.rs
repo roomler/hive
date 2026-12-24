@@ -1785,9 +1785,10 @@ fn a_launch_that_fails_before_its_keeper_starts_keeps_nothing() {
                 .contains("the definition of the test does not read")
         },
     );
-    assert!(
-        launched.held().is_empty() && kept_folders(home.folder()).is_empty(),
-        "a launch that failed is kept for the next start: look at unkeep in crates/hive/src/daemon/launched/part.rs"
+    // The part says why before it removes what the launch kept.
+    daemon.within(
+        "a launch that failed is not kept for the next start: look at unkeep in crates/hive/src/daemon/launched/part.rs",
+        || launched.held().is_empty() && kept_folders(home.folder()).is_empty(),
     );
     daemon.within("the launch is recorded as one that never began", || {
         ends(&daemon) == ["lost"] && left_launching(home.folder()) == 0
