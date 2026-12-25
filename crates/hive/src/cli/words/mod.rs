@@ -14,7 +14,9 @@
 //!   Where it has [`Command::subcommands`], a word after its name that names one of them leads to
 //!   that command, as under a group, and every other word is its own.
 //! - A [`Run::Parsed`] command gets a [`Parsed`]: the engine has read every word against the
-//!   table, and refused what the table does not hold with [`Wrong`] and the code 2.
+//!   table, and refused what the table does not hold with [`Wrong`] and the code 2. Where it has
+//!   [`Command::subcommands`], the word right after its name leads to one of them in the same way.
+//!   One that stands behind its own words is refused.
 //!
 //! A [`Kind::Look`] command reads through the API, and takes the words of [`LOOK`] beside its
 //! own: `--project` and `--json`. A [`Kind::Hidden`] command runs and is listed nowhere (D14).
@@ -548,8 +550,8 @@ pub fn find(table: &'static [Command], name: &str) -> Option<&'static Command> {
 }
 
 /// The commands that the first of `words` name: a command of `table`, then for each group, and
-/// for each command that reads its own words and has commands under it, the command under it that
-/// the next word names. Empty where the first word names no command.
+/// for each other command that has commands under it, the command under it that the next word
+/// names. Empty where the first word names no command.
 pub fn path_of(table: &'static [Command], words: &[&str]) -> Vec<&'static Command> {
     let mut path: Vec<&'static Command> = Vec::new();
     let mut under = table;
@@ -558,7 +560,7 @@ pub fn path_of(table: &'static [Command], words: &[&str]) -> Vec<&'static Comman
             break;
         };
         path.push(command);
-        if !matches!(command.run, Run::Group | Run::Passed(_)) {
+        if matches!(command.run, Run::Shim(_)) {
             break;
         }
         under = command.subcommands;

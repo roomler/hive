@@ -154,7 +154,10 @@ fn command_of(command: &'static Command) -> clap::Command {
     if matches!(command.run, Run::Group) {
         built = built.subcommand_required(true);
     }
-    if matches!(command.run, Run::Group | Run::Passed(_)) {
+    if matches!(command.run, Run::Parsed(_)) && !command.subcommands.is_empty() {
+        built = built.args_conflicts_with_subcommands(true);
+    }
+    if matches!(command.run, Run::Group | Run::Parsed(_) | Run::Passed(_)) {
         built = built.subcommands(command.subcommands.iter().map(command_of));
     }
     built
