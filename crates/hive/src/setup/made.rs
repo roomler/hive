@@ -59,6 +59,7 @@ use std::path::{Path, PathBuf};
 use hive_api::contract::door::API_FILE;
 use hive_claude::launch::env::ANTHROPIC_FOLDER;
 use hive_claude::render::{connectors_file, connectors_folder};
+use hive_core::name::JobName;
 use hive_store::{blobs, sqlite};
 use hive_vault::folder::Folder;
 
@@ -203,6 +204,14 @@ static HOME: &[Made] = &[
     file("checkouts.json.broken"),
     // The commands of the sessions that Hive launched, as the daemon keeps them over a restart.
     written("commands.jsonl"),
+    // The marks of the jobs that the person starts by hand, each empty and named as its job.
+    folder(
+        "jobs-started",
+        &[all_told(
+            |name| name.parse::<JobName>().is_ok(),
+            |_, _| false,
+        )],
+    ),
     files(counts),
     // `<name of the task>.<part>.xml`, for as long as Windows registers the start at logon.
     files(|name| name.starts_with(install::NAME) && name.ends_with(".xml")),
