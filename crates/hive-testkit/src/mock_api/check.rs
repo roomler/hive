@@ -98,11 +98,19 @@
 //! server names and holds the routes of `secrets` to `501 not_built` on it. The same holds for
 //! `transcripts` and `budgets`, unless the mock was started with them (`Options::transcripts`,
 //! `Options::budgets`): the seed log holds no conversation, and a command that sets a budget would
-//! write. The mock leaves `project-moves`, `templates`, `account-order`, `kept-tasks` and `messages`
-//! out as well: its log holds no project that moved and no task, it reads no file that declares a
-//! template, and the commands on the order, on a task and of a message would write. So the check asks
-//! their door, their paths and their refusals on a server that names them, and the tests of each server
-//! hold their answers.
+//! write. Nor does the mock take the two commands of `account-order` unless it was started with them
+//! (`Options::account_order`), since they would write as well. The mock leaves `project-moves`,
+//! `templates`, `kept-tasks` and `messages` out: its log holds no project that moved and no task, it reads
+//! no file that declares a template, and the commands on a task and of a message would write. So the check
+//! asks their door, their paths and their refusals on a server that names them, and the tests of each server
+//! hold their answers. It asks those of
+//! `account-order` with the credential of a page that it opens: a server may refuse them to a terminal
+//! while it does not know the process of a live session, whatever else is wrong with the request.
+//!
+//! A server that keeps the order of the accounts says in `accounts.list` how the order uses each and which
+//! decision chose it last. The example says neither, as the mock does not from the start. The check takes
+//! the first from the server, whose rules of the order no golden log holds, and holds the second to the
+//! placements of the seed log ([`ordered`]).
 //!
 //! A server built further than the mock names a resource of a later phase that the mock leaves
 //! out, as `secrets` once the daemon serves the vault, and `budgets` once it sets one. The example
@@ -289,8 +297,8 @@ use hive_api::contract::tasks::{TaskPage, TaskView};
 use hive_api::contract::templates::DeclaredTemplates;
 use hive_api::contract::transcripts::{TitlePage, TranscriptFrame, TranscriptPage};
 use hive_api::contract::views::{
-    AccountPage, ActorView, AgentView, Installation, NodePage, One, PlacementPage, ProjectPage,
-    RunTree, RunView, SessionView, SiftedAgents, SiftedRuns, SiftedSessions, Uses,
+    AccountPage, AccountState, ActorView, AgentView, Installation, NodePage, One, PlacementPage,
+    ProjectPage, RunTree, RunView, SessionView, SiftedAgents, SiftedRuns, SiftedSessions, Uses,
 };
 use hive_core::event::Stated;
 
@@ -650,6 +658,9 @@ struct Check {
     unserved: BTreeSet<&'static str>,
     /// Those resources, by their names ([`Asked::unserved`]).
     left_out: BTreeSet<&'static str>,
+    /// The credential of a page, with which it asks what the commands on the order of the accounts are
+    /// refused with, where the server serves them.
+    page: Option<Token>,
 }
 
 impl Check {
@@ -674,6 +685,7 @@ impl Check {
             proof_failed: false,
             unserved: BTreeSet::new(),
             left_out: BTreeSet::new(),
+            page: None,
         }
     }
 
@@ -1615,7 +1627,7 @@ impl Check {
     /// The credential of a page that the check opens on the server: a code from `POST /v1/codes`
     /// with the token, handed to `POST /v1/open`.
     fn open_page(&mut self) -> Option<Token> {
-        let place = "a page opened for the door";
+        let place = "a page that the check opens";
         let code = match self.draw_code() {
             Ok(code) => code,
             Err(why) => {
@@ -2062,6 +2074,7 @@ impl Check {
                     let want = match example.route.as_str() {
                         "installation.get" => serving(&example.answer.body, &body),
                         "router.sessions" => router::made(&example.answer.body, &body),
+                        "accounts.list" => ordered(&example.answer.body, &body, whole),
                         "inbox.rules.declared" => hashed(&example.answer.body, &body),
                         _ => example.answer.body.clone(),
                     };
@@ -2764,6 +2777,46 @@ fn serving(example: &Value, got: &Value) -> Value {
             })
             .map(|resource| Value::from(resource.name()))
             .collect();
+    }
+    want
+}
+
+/// The answer of the example of `accounts.list` as a server gives it that keeps the order of the
+/// accounts: the example's, with the state of each account that `got` says in the same place, where this
+/// build knows it, and with the newest decision of the seed log on the account where `got` says one. One
+/// account at the most takes the new sessions, so a second that says so is held to say none.
+fn ordered(example: &Value, got: &Value, whole: &Whole) -> Value {
+    let mut want = example.clone();
+    let views = whole.seed.views.checkpoints.last().map(|last| &last.views);
+    let said = got["items"].as_array();
+    let (Some(items), Some(said), Some(views)) = (
+        want.get_mut("items").and_then(Value::as_array_mut),
+        said,
+        views,
+    ) else {
+        return want;
+    };
+    let mut taken = false;
+    for (item, said) in items.iter_mut().zip(said) {
+        let state = said.get("state").cloned();
+        let read = state.clone().map(serde_json::from_value::<AccountState>);
+        if let (Some(state), Some(Ok(read))) = (state, read) {
+            let takes = read == (AccountState::InUse {});
+            if read != AccountState::Other && !(takes && taken) {
+                item["state"] = state;
+            }
+            taken |= takes;
+        }
+        let account = item["account"]["id"].as_str().map(str::parse);
+        let Some(Ok(account)) = account else {
+            continue;
+        };
+        let last = super::serve::account_order::last(views, account);
+        if let (Some(last), true) = (last, said.get("last").is_some())
+            && let Ok(last) = serde_json::to_value(last)
+        {
+            item["last"] = last;
+        }
     }
     want
 }
@@ -3952,6 +4005,234 @@ mod tests {
         assert_eq!(set(&body), (202, first));
         body["cap"] = Value::Null;
         assert_eq!(set(&body).0, 409);
+    }
+
+    /// A server that takes the commands on the order of the accounts, and says of each account how the order
+    /// uses it. The mock takes both and writes nothing, and answers the same id alike.
+    #[test]
+    fn the_check_passes_a_server_that_keeps_the_order_of_the_accounts() {
+        let api = super::super::serve::tests::start_with(|options| options.account_order = true);
+        let (failures, asked) = run_asking(
+            &api.address().to_string(),
+            api.token().as_str(),
+            &api.proof().text(),
+        );
+        assert!(
+            failures.is_empty(),
+            "the check fails the mock that keeps the order:\n{}",
+            listed(&failures)
+        );
+        assert!(
+            !asked.unserved.contains("account-order"),
+            "the mock that keeps the order serves its commands"
+        );
+        assert!(
+            asked.sent <= RUN_CONNECTIONS_MOST + asked.again,
+            "a run sends {} requests against a server that keeps the order",
+            asked.sent
+        );
+
+        let mut check = Check::new(&api.address().to_string(), api.token().as_str());
+        let passing = check.passing();
+        let answer = check.ask("the list", "GET", "/v1/accounts", &passing, b"");
+        let answer = answer.expect("the mock answers its list");
+        let page: AccountPage = serde_json::from_slice(&answer.body).expect("a list of accounts");
+        let views = seed::views().checkpoints.pop().expect("a checkpoint").views;
+        let said: Vec<_> = page
+            .items
+            .iter()
+            .map(|view| {
+                let chose = view
+                    .last
+                    .as_ref()
+                    .and_then(|last| last.decided.placement.account.clone());
+                (view.state.clone(), chose)
+            })
+            .collect();
+        let accounts = super::super::serve::account_order::listed(&views);
+        let of = |at: usize| {
+            Some(hive_core::placement::AccountRef::Listed {
+                account: accounts[at],
+            })
+        };
+        assert_eq!(
+            said,
+            [
+                (Some(AccountState::InUse {}), of(0)),
+                (Some(AccountState::Fallback {}), of(1))
+            ],
+            "the seed log holds a decision on each of its accounts"
+        );
+
+        let [first, second] = accounts[..] else {
+            panic!("the seed log lists two accounts");
+        };
+        let mut id = 0;
+        let mut send = |path: &str, body: Value, again: bool| {
+            id += u32::from(!again);
+            let mut headers = passing.clone();
+            headers.push((COMMAND, format!("019af463-8f9b-7c20-8abc-{id:012}")));
+            let body = body.to_string();
+            let answer = check.ask("a command", "POST", path, &headers, body.as_bytes());
+            let answer = answer.expect("the mock answers the command");
+            let problem = serde_json::from_slice::<Problem>(&answer.body);
+            let text = String::from_utf8(answer.body).expect("the answer is text");
+            (answer.status, problem.ok().map(|why| why.error), text)
+        };
+        let (order, skips) = ("/v1/account-order", "/v1/account-order/skips");
+        let conflict = (409, Some(ErrorCode::CommandConflict));
+        let refused = (422, Some(ErrorCode::CommandRefused));
+        let missing = (404, Some(ErrorCode::NotFound));
+        let unlisted = "019af463-8f9b-7abc-8abc-0123456789ab";
+        let set = |order: Value, seen: Value| serde_json::json!({ "order": order, "seen": seen });
+        let skip = |account: Value, skipped: bool, until: Value| serde_json::json!({ "account": account, "skipped": skipped, "until": until });
+        let (old, now) = (
+            serde_json::json!([second, first]),
+            serde_json::json!([first, second]),
+        );
+        for (path, body, want) in [
+            (order, set(old.clone(), now.clone()), (202, None)),
+            // The order that was seen is judged first, whatever the new one holds.
+            (order, set(now.clone(), old.clone()), conflict),
+            (order, set(old.clone(), old.clone()), conflict),
+            (
+                order,
+                set(serde_json::json!([]), serde_json::json!([first])),
+                conflict,
+            ),
+            (order, set(now.clone(), now.clone()), refused),
+            (order, set(serde_json::json!([first]), now.clone()), refused),
+            (
+                order,
+                set(serde_json::json!([first, first]), now.clone()),
+                refused,
+            ),
+            (
+                order,
+                set(serde_json::json!([first, unlisted]), now.clone()),
+                refused,
+            ),
+            (
+                skips,
+                skip(first.to_string().into(), true, Value::Null),
+                (202, None),
+            ),
+            (
+                skips,
+                skip(
+                    first.to_string().into(),
+                    true,
+                    "2100-01-01T00:00:00.000Z".into(),
+                ),
+                (202, None),
+            ),
+            (
+                skips,
+                skip(first.to_string().into(), false, Value::Null),
+                (202, None),
+            ),
+            (skips, skip(unlisted.into(), true, Value::Null), missing),
+            (
+                skips,
+                skip(
+                    first.to_string().into(),
+                    true,
+                    "2020-01-01T00:00:00.000Z".into(),
+                ),
+                refused,
+            ),
+            (
+                skips,
+                skip(
+                    first.to_string().into(),
+                    false,
+                    "2100-01-01T00:00:00.000Z".into(),
+                ),
+                refused,
+            ),
+        ] {
+            let (status, why, text) = send(path, body.clone(), false);
+            assert_eq!((status, why), want, "{path} {body}: {text}");
+            assert_eq!(send(path, body, true), (status, why, text));
+        }
+    }
+
+    /// The states and the last decisions of a server are held where a golden log can hold them.
+    #[test]
+    fn the_check_holds_what_a_list_says_of_the_order() {
+        let api = super::super::serve::tests::start_with(|_| {});
+        let mut check = Check::new(&api.address().to_string(), api.token().as_str());
+        let whole = check
+            .whole()
+            .unwrap_or_else(|| panic!("the mock gives its whole log: {:?}", check.failures));
+        let views = seed::views().checkpoints.pop().expect("a checkpoint").views;
+        let example = serde_json::json!({ "items": views.accounts });
+        let last = |at: usize| {
+            let account = super::super::serve::account_order::listed(&views)[at];
+            let last = super::super::serve::account_order::last(&views, account);
+            serde_json::to_value(last.expect("a decision")).expect("a decision writes as JSON")
+        };
+        let says = |states: [&str; 2], lasts: [Value; 2]| {
+            let mut got = example.clone();
+            for (at, (state, last)) in states.into_iter().zip(lasts).enumerate() {
+                got["items"][at]["state"] = serde_json::json!({ "kind": state });
+                got["items"][at]["last"] = last;
+            }
+            ordered(&example, &got, &whole) == got
+        };
+        assert_eq!(ordered(&example, &example, &whole), example);
+        assert!(
+            says(["in_use", "held"], [last(0), last(1)]),
+            "a state of the contract and the newest decision on each account pass"
+        );
+        assert!(
+            !says(["in_use", "in_use"], [last(0), last(1)]),
+            "one account at the most takes the new sessions"
+        );
+        assert!(
+            !says(["in_use", "resting"], [last(0), last(1)]),
+            "a state that the contract does not know does not pass"
+        );
+        assert!(
+            !says(["in_use", "held"], [last(0), last(0)]),
+            "the decision on another account does not pass"
+        );
+    }
+
+    /// Each refusal of a command on the order that a request alone provokes, whatever the accounts of the
+    /// server are.
+    #[test]
+    fn the_check_asks_each_refusal_of_the_order_of_the_accounts() {
+        let api = super::super::serve::tests::start_with(|_| {});
+        let mut check = Check::new(&api.address().to_string(), api.token().as_str());
+        let whole = check
+            .whole()
+            .unwrap_or_else(|| panic!("the mock gives its whole log: {:?}", check.failures));
+        assert!(check.failures.is_empty(), "{}", listed(&check.failures));
+        check.order_commands(&whole);
+        let mut asked: Vec<&str> = check
+            .failures
+            .iter()
+            .filter_map(|failure| failure.place.split_once(", on account-order."))
+            .map(|(name, _)| name)
+            .collect();
+        asked.dedup();
+        assert_eq!(
+            asked,
+            [
+                "a new order that does not say what was seen",
+                "a new order over one that does not stand",
+                "the order that was seen, where another one stands",
+                "a new order of a list with an account that is gone",
+                "a new order of a list that an account joined",
+                "a skip that does not say its end",
+                "a skip of an account that is not listed",
+                "a skip that has ended",
+                "a skip that is taken back and has an end",
+            ],
+            "{}",
+            listed(&check.failures)
+        );
     }
 
     /// A server that passes says nothing of a refusal that the check does not ask. One that does not

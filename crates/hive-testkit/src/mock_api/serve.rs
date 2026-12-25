@@ -88,6 +88,7 @@ use std::time::Duration as Wait;
 use serde::Serialize;
 use serde_json::value::RawValue;
 
+use hive_api::contract::account_order::{OrderBody, SkipBody};
 use hive_api::contract::budgets::BudgetBody;
 use hive_api::contract::command::{self, COMMAND, command_id};
 use hive_api::contract::cost::{self, CostBy, CostKey, CostTable};
@@ -129,6 +130,7 @@ use hive_core::task::{ChecklistItem, ChecklistItemSpec, Task, TaskFields, TaskId
 
 use super::golden::{Checkpoint, GoldenLog, LogError};
 
+pub(super) mod account_order;
 mod budgets;
 pub(crate) mod empty;
 pub mod inbox;
@@ -198,6 +200,10 @@ pub struct Options {
     /// Whether it takes the command that sets a budget ([`budgets`]). It does not from the start, and
     /// then answers the route of `budgets` `501 not_built`, as those of `secrets`.
     pub budgets: bool,
+    /// Whether it takes the two commands on the order of the person's accounts, and says of each account
+    /// how the order uses it ([`account_order`]). It does not from the start: it then answers the routes
+    /// of `account-order` `501 not_built`, and its list leaves both fields out.
+    pub account_order: bool,
     /// How many lines the transcript of each session holds, where the mock serves the
     /// conversations of its sessions ([`transcripts`]). None from the start, and it then answers the
     /// routes of `transcripts` `501 not_built`, as those of `secrets`: no golden log holds a
@@ -209,8 +215,9 @@ pub struct Options {
 /// The resources of a later phase that the mock serves, as a server whose switch of phase 2 is on
 /// and that is built as far as the inbox and not the vault: the inbox, whose commands it answers
 /// from its log ([`inbox`]). The vault (`secrets`) it serves not, and answers its routes
-/// `501 not_built`. The conversations (`transcripts`) and the budgets it serves only where it is
-/// started with them ([`Options::transcripts`], [`Options::budgets`]).
+/// `501 not_built`. The conversations (`transcripts`), the budgets and the order of the accounts it serves
+/// only where it is started with them ([`Options::transcripts`], [`Options::budgets`],
+/// [`Options::account_order`]).
 pub const LATER: &[Resource] = &[Resource::Inbox];
 
 /// How the mock writes what the contract leaves to each server. Each way is right, and a client
@@ -256,6 +263,7 @@ impl Options {
             without: Vec::new(),
             transcripts: None,
             budgets: false,
+            account_order: false,
         }
     }
 }
@@ -277,6 +285,7 @@ impl fmt::Debug for Options {
             .field("without", &self.without)
             .field("transcripts", &self.transcripts)
             .field("budgets", &self.budgets)
+            .field("account_order", &self.account_order)
             .finish()
     }
 }
@@ -640,6 +649,8 @@ struct Shared {
     without: Vec<Resource>,
     /// Whether it takes the command that sets a budget ([`Options::budgets`]).
     budgets: bool,
+    /// Whether it takes the commands on the order of the accounts ([`Options::account_order`]).
+    account_order: bool,
 }
 
 /// What changes while a server runs.
@@ -853,6 +864,7 @@ impl Shared {
             wire: options.wire,
             without: options.without.clone(),
             budgets: options.budgets,
+            account_order: options.account_order,
         }
     }
 
@@ -1344,6 +1356,9 @@ impl Shared {
                 ask.no_body()?;
                 let set = expand(query.project.as_ref(), views)?;
                 let mut items = views.accounts.clone();
+                if self.account_order {
+                    account_order::say(&mut items, views);
+                }
                 if let Some(set) = &set {
                     let today = CostQuery {
                         by: vec![CostBy::Account],
@@ -1556,6 +1571,28 @@ impl Shared {
                 let asked = [ask.route.id.as_bytes(), b"\n", &bytes].concat();
                 self.command(commanded, asked, &cursor, refusal, budgets::accepted)
             }
+            "account-order.set" => {
+                ask.query::<NoQuery>()?;
+                let bytes = ask.body.bytes();
+                let body: OrderBody = read_body(&bytes)?;
+                let commanded = commanded(ask.headers)?;
+                let listed = account_order::listed(views);
+                let refusal = account_order::not_ordered(&body, actor.as_ref(), &listed);
+                let asked = [ask.route.id.as_bytes(), b"\n", &bytes].concat();
+                self.command(commanded, asked, &cursor, refusal, |accepted| accepted)
+            }
+            "account-order.skip" => {
+                ask.query::<NoQuery>()?;
+                let bytes = ask.body.bytes();
+                let body: SkipBody = read_body(&bytes)?;
+                let commanded = commanded(ask.headers)?;
+                if !account_order::listed(views).contains(&body.account) {
+                    return Err(not_found("account of the list"));
+                }
+                let refusal = account_order::not_skipped(&body, actor.as_ref(), now);
+                let asked = [ask.route.id.as_bytes(), b"\n", &bytes].concat();
+                self.command(commanded, asked, &cursor, refusal, |accepted| accepted)
+            }
             "events.list" => {
                 let query: EventsQuery = ask.query()?;
                 ask.no_body()?;
@@ -1693,13 +1730,14 @@ impl Shared {
     }
 
     /// Whether it serves `resource`: every resource of phase 1, those of [`LATER`], and the
-    /// conversations with the titles and the budgets where it was started with them, less those of
-    /// [`Options::without`].
+    /// conversations with the titles, the budgets and the order of the accounts where it was started with
+    /// them, less those of [`Options::without`].
     fn serves(&self, resource: Resource) -> bool {
         let of_a_file = matches!(resource, Resource::Transcripts | Resource::Titles);
         let transcripts = of_a_file && self.lock().talk.is_some();
-        let budgets = resource == Resource::Budgets && self.budgets;
-        (resource.phase() == Some(1) || LATER.contains(&resource) || transcripts || budgets)
+        let commands = (resource == Resource::Budgets && self.budgets)
+            || (resource == Resource::AccountOrder && self.account_order);
+        (resource.phase() == Some(1) || LATER.contains(&resource) || transcripts || commands)
             && !self.without.contains(&resource)
     }
 
