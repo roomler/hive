@@ -33,12 +33,30 @@ use std::time::Duration;
 const RUN: Duration = Duration::from_secs(10);
 
 /// The commands that Hive runs, and no other.
-const COMMANDS: &[&str] = &["cat-file", "check-ignore", "ls-files", "rev-list"];
+const COMMANDS: &[&str] = &[
+    "cat-file",
+    "check-attr",
+    "check-ignore",
+    "commit-tree",
+    "config",
+    "hash-object",
+    "ls-files",
+    "ls-tree",
+    "mktree",
+    "rev-list",
+    "rev-parse",
+    "symbolic-ref",
+    "update-index",
+    "update-ref",
+    "var",
+];
 
 /// The settings that hold over those of the repository.
 const SETTINGS: &[&str] = &[
     "core.fsmonitor=false",
     "core.quotePath=false",
+    // Hive writes its messages so, whatever the repository says of those of others.
+    "i18n.commitEncoding=UTF-8",
     "submodule.recurse=false",
 ];
 
