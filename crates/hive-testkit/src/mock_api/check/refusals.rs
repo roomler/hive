@@ -684,6 +684,9 @@ impl Check {
     /// door and of the cursors, which their own parts ask.
     pub(super) fn refusals(&mut self, whole: &Whole) {
         let ahead = ahead_of(&whole.newest);
+        if self.serves("account-order.set") {
+            self.page = self.open_page();
+        }
         for case in cases(ROUTES, ahead.as_deref()) {
             // A route of a resource that the server does not serve keeps the cases of finding
             // the route, and has its own in place of every other.
@@ -714,6 +717,9 @@ impl Check {
         if self.serves("budgets.set") {
             self.budget_commands(whole);
         }
+        if self.serves("account-order.set") {
+            self.order_commands(whole);
+        }
         self.streams_most();
     }
 
@@ -727,6 +733,11 @@ impl Check {
             Expect::Refused { code, parameter } => {
                 self.asked.insert(code.name());
                 let mut headers = self.passing();
+                // The commands on the order are a page's (the module doc of check.rs).
+                if let (Some(page), true) = (&self.page, case.on.starts_with("account-order.")) {
+                    headers.retain(|(name, _)| *name != "Authorization");
+                    headers.push(("Authorization", format!("Bearer {}", page.as_str())));
+                }
                 headers.extend(case.more.iter().cloned());
                 let Some(answer) =
                     self.ask(&place, &case.method, &case.target, &headers, &case.body)
@@ -1002,6 +1013,105 @@ impl Check {
             )
             .with_body(body.to_string().into_bytes());
             case.more.push((COMMAND, WITH_ID_COMMAND.to_owned()));
+            self.refuse(&case, whole);
+        }
+    }
+
+    /// What the commands on the order of the accounts are refused with, on a server that takes them. The
+    /// order that was seen is judged first, so a new order over one that is not that of the list is
+    /// `409 command_conflict` whatever it holds. What an order of the list itself is refused with hangs on
+    /// the accounts file of the server, so the tests of each server hold that. None of them writes, so the
+    /// log stands after them as before.
+    pub(super) fn order_commands(&mut self, whole: &Whole) {
+        let listed = whole.seed.views.checkpoints.last().map(|last| {
+            super::super::serve::account_order::listed(&last.views)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        });
+        let now = listed.unwrap_or_default();
+        let [first, .., _] = &now[..] else {
+            self.fail(
+                "account-order.set",
+                "the seed log lists no two accounts, whose order the check asks to change",
+            );
+            return;
+        };
+        let turned: Vec<_> = now.iter().rev().cloned().collect();
+        let gone: Vec<_> = now.iter().cloned().chain([UNKNOWN_ID.to_owned()]).collect();
+        let (set, skip) = ("account-order.set", "account-order.skip");
+        let cases = [
+            (
+                set,
+                "a new order that does not say what was seen",
+                serde_json::json!({ "order": turned }),
+                ErrorCode::BadBody,
+            ),
+            (
+                set,
+                "a new order over one that does not stand",
+                serde_json::json!({ "order": now, "seen": turned }),
+                ErrorCode::CommandConflict,
+            ),
+            (
+                set,
+                "the order that was seen, where another one stands",
+                serde_json::json!({ "order": turned, "seen": turned }),
+                ErrorCode::CommandConflict,
+            ),
+            (
+                set,
+                "a new order of a list with an account that is gone",
+                serde_json::json!({ "order": turned, "seen": gone }),
+                ErrorCode::CommandConflict,
+            ),
+            (
+                set,
+                "a new order of a list that an account joined",
+                serde_json::json!({ "order": turned, "seen": [first] }),
+                ErrorCode::CommandConflict,
+            ),
+            (
+                skip,
+                "a skip that does not say its end",
+                serde_json::json!({ "account": first, "skipped": true }),
+                ErrorCode::BadBody,
+            ),
+            (
+                skip,
+                "a skip of an account that is not listed",
+                serde_json::json!({ "account": UNKNOWN_ID, "skipped": true, "until": null }),
+                ErrorCode::NotFound,
+            ),
+            (
+                skip,
+                "a skip that has ended",
+                serde_json::json!({ "account": first, "skipped": true, "until": "2020-01-01T00:00:00.000Z" }),
+                ErrorCode::CommandRefused,
+            ),
+            (
+                skip,
+                "a skip that is taken back and has an end",
+                serde_json::json!({ "account": first, "skipped": false, "until": "2100-01-01T00:00:00.000Z" }),
+                ErrorCode::CommandRefused,
+            ),
+        ];
+        for (at, (id, name, body, code)) in cases.into_iter().enumerate() {
+            let Some(route) = ROUTES.iter().find(|known| known.id == id) else {
+                self.fail(id, format!("the table of routes has no route {id}"));
+                return;
+            };
+            let mut case = Refusal::on(
+                Class::Command,
+                route,
+                format!("{name}, on {id}"),
+                route.path.to_owned(),
+                Expect::refused(code),
+            )
+            .with_body(body.to_string().into_bytes());
+            // An id of its own for each, since the same id with another body is a conflict by itself.
+            let command = format!("019af463-8f9b-7c1{at:x}-8abc-0123456789ab");
+            case.more.push((COMMAND, command));
             self.refuse(&case, whole);
         }
     }
