@@ -282,13 +282,19 @@ fn state(look: &Look<'_>, whose: Whose, running: &mut Running) -> Result<State, 
             break;
         }
     }
-    let session = match whose.agent {
+    let (session, by_hand) = match whose.agent {
         // The state of the session is not that of its worker.
-        Some(_) => None,
+        Some(_) => (None, None),
         None => {
             let path = format!("/v1/sessions/{}", whose.session);
             let view: One<SessionView> = look.get("sessions.get", &path, &[])?.typed;
-            Some((view.item.state, view.item.since))
+            // A launch names the placement that was chosen. One that was observed later does not say that
+            // the person started the session.
+            let observed = view.item.session.placement.reason().is_none();
+            (
+                Some((view.item.state, view.item.since)),
+                Some(observed && !running.is_launched()),
+            )
         }
     };
     // A call of a session that is in no turn does not run, though its end was not seen, and one of a
@@ -297,6 +303,7 @@ fn state(look: &Look<'_>, whose: Whose, running: &mut Running) -> Result<State, 
     Ok(State {
         session,
         tool: running.last().filter(|_| runs),
+        by_hand,
     })
 }
 
@@ -547,5 +554,51 @@ mod tests {
         let path = format!("/v1/sessions/{}", whose.session);
         let view: One<SessionView> = look.get("sessions.get", &path, &[]).expect("a view").typed;
         assert_eq!(state.session, Some((view.item.state, view.item.since)));
+    }
+
+    #[test]
+    fn whether_the_person_started_a_session_is_read_from_the_log_and_from_the_session() {
+        let launched = (examples().into_iter())
+            .find(|event| matches!(event.data, Data::SessionLaunched(_)))
+            .expect("an example of a launch");
+        let observed = fake::session(1, (2, 3), "idle", None, None);
+        let place = |name: &str| observed["session"]["placement"][name].clone();
+        let chosen = json!({
+            "kind": "chosen", "harness": place("harness"), "tier": "standard",
+            "model": "claude-opus-4-5", "effort": "medium", "account": null,
+            "node": place("node"), "workspace": place("workspace"),
+            "reason": {
+                "harness": { "kind": "default" }, "tier": { "kind": "default" },
+                "downgraded_from": null, "account": null, "node": { "kind": "fit" },
+                "workspace": { "kind": "project" },
+            },
+        });
+        let launch = json!([{
+            "state": "read", "cursor": "store.1", "again": false, "event": launched,
+            "stored_version": 1,
+        }]);
+        let session = fake::id::<hive_core::id::SessionId>(1);
+        let whose = Whose {
+            session,
+            agent: None,
+        };
+        for (events, placed, by_hand) in [
+            (json!([]), None, true),
+            (json!([]), Some(&chosen), false),
+            // A session that Hive launched and that a hook reported since stays Hive's.
+            (launch, None, false),
+        ] {
+            // The session of the fake is an observed one.
+            let mut view = fake::session(1, (2, 3), "idle", None, None);
+            if let Some(placed) = placed {
+                view["session"]["placement"] = placed.clone();
+            }
+            let fake = Fake::new()
+                .with("/v1/events", fake::page(events))
+                .with(&format!("/v1/sessions/{session}"), fake::one(view));
+            let look = Look::open(&fake, None).expect("the installation reads");
+            let state = state(&look, whose, &mut Running::default()).expect("a state");
+            assert_eq!(state.by_hand, Some(by_hand), "{placed:?}");
+        }
     }
 }

@@ -15,6 +15,8 @@
 //! - **While nothing is written**, the row above the lower border says what the event log knows of the
 //!   session: that it is in a turn, and which tool runs since when. It stands apart from the
 //!   conversation and never scrolls with it.
+//! - **A field of another block** stands under the text where the cockpit gave the view one
+//!   ([`super::field`]). It takes half of the rows at most, so that the conversation stays in sight.
 //! - **An item that comes again** takes the place of the one of its id, where that one stands.
 //!
 //! The text of a conversation is an agent's. It stands behind the mark of the inbox, a character
@@ -30,11 +32,14 @@ use hive_api::contract::transcripts::{SaidBy, TranscriptItem, TranscriptResetRea
 use hive_api::contract::views::SessionState;
 use hive_core::time::Timestamp;
 
+use super::field::{Does, Field};
 use super::pages::{Piece as Read, Whose};
 use super::words::{self, Calls, Said};
 use crate::draw::colour::Ink;
 use crate::draw::layout::{Area, cut_name, width_of, wrap};
 use crate::draw::paint::{Pen, Piece};
+use crate::extend::{Ask, Panel};
+use crate::page::Page;
 use crate::page::needs::{MARK, plain, set_in};
 use crate::page::zone::Zone;
 use crate::view::keys::{self, Command, Key};
@@ -92,6 +97,9 @@ pub struct State {
     /// The tool that runs, by the name that the harness gives it, and since when: the last one
     /// called of those that did not finish.
     pub tool: Option<(String, Timestamp)>,
+    /// Whether the person started the session, and not Hive: nothing that Hive gives reaches it. `None` for
+    /// a worker inside the session.
+    pub by_hand: Option<bool>,
 }
 
 /// What a key asks of the cockpit.
@@ -107,6 +115,18 @@ pub enum Turn {
     Close,
     /// The cockpit is left.
     Quit,
+}
+
+/// What a key does in the view and in its field ([`Conversation::press`]).
+pub enum Pressed {
+    /// What the view asks.
+    Turn(Turn),
+    /// The field asks for this call.
+    Send(Ask),
+    /// The field opens this panel over the conversation.
+    Open(Box<dyn Panel>),
+    /// The field does nothing, and says why.
+    Say(String),
 }
 
 /// An item, and its rows as they were laid out last.
@@ -241,6 +261,8 @@ pub struct Conversation {
     below: usize,
     /// The columns and the rows that the text had on the last frame.
     room: Cell<(u16, u16)>,
+    /// The field of another block under the text.
+    field: Option<Box<dyn Field>>,
 }
 
 /// The rows of the view at a width: each block with the item that it is of and its rows.
@@ -330,6 +352,71 @@ impl Conversation {
             at: None,
             below: 0,
             room: Cell::new((76, 10)),
+            field: None,
+        }
+    }
+
+    /// The view with this field under its text.
+    pub fn with_field(mut self, field: Option<Box<dyn Field>>) -> Self {
+        self.field = field;
+        self
+    }
+
+    /// Its field, for what the cockpit tells it.
+    pub fn field(&mut self) -> Option<&mut Box<dyn Field>> {
+        self.field.as_mut()
+    }
+
+    /// Whether the person types into its field, so that every key is a letter there.
+    pub fn is_typing(&self) -> bool {
+        self.field.as_ref().is_some_and(|field| field.typing())
+    }
+
+    /// Its field, which outlives it.
+    pub fn into_field(self) -> Option<Box<dyn Field>> {
+        self.field
+    }
+
+    /// What a key that was read at `read` does in the view and in its field.
+    pub fn press(&mut self, key: Key, read: Timestamp) -> Pressed {
+        // While the person reads, the keys of the view go before those of the field.
+        let does = match &mut self.field {
+            Some(field) if field.typing() || keys::command(key, false).is_none() => {
+                field.on_key(key, read)
+            }
+            _ => Does::Reads(key),
+        };
+        self.does(does)
+    }
+
+    /// What a paste does: the field takes it, and the view has nothing to do with it.
+    pub fn paste(&mut self, text: &str) -> Pressed {
+        let does = self.field.as_mut().map(|field| field.on_paste(text));
+        self.does(does.unwrap_or(Does::Nothing))
+    }
+
+    /// What the field gave, for the cockpit.
+    fn does(&mut self, does: Does) -> Pressed {
+        match does {
+            Does::Nothing => Pressed::Turn(Turn::Nothing),
+            Does::Redraw => Pressed::Turn(Turn::Redraw),
+            Does::Reads(key) => Pressed::Turn(self.on_key(key)),
+            Does::Send(ask) => Pressed::Send(ask),
+            Does::Open(panel) => Pressed::Open(panel),
+            Does::Say(said) => Pressed::Say(said),
+            Does::Quit => Pressed::Turn(Turn::Quit),
+        }
+    }
+
+    /// Tells the field of the page under the view. Whether the field changed.
+    pub fn hears(&mut self, page: &Page) -> bool {
+        self.field.as_mut().is_some_and(|field| field.hears(page))
+    }
+
+    /// Tells the field of items.
+    fn tells(&mut self, items: &[TranscriptItem], page: bool) {
+        if let Some(field) = &mut self.field {
+            field.items(items, page);
         }
     }
 
@@ -372,6 +459,9 @@ impl Conversation {
                 if self.state.as_ref() == Some(&state) {
                     return false;
                 }
+                if let Some(field) = &mut self.field {
+                    field.state(&state);
+                }
                 self.state = Some(state);
             }
         }
@@ -406,6 +496,7 @@ impl Conversation {
             passed: end.passed,
             entries: Vec::new(),
         });
+        self.tells(&end.items, true);
         self.push(end.items);
     }
 
@@ -509,6 +600,7 @@ impl Conversation {
 
     /// Lines that the harness wrote.
     fn more(&mut self, items: Vec<TranscriptItem>, passed: u32, newer: Option<TranscriptCursor>) {
+        self.tells(&items, false);
         let full = self
             .chunks
             .back()
@@ -823,9 +915,17 @@ impl Conversation {
         let inner = area.width.saturating_sub(4);
         let last = area.y + area.height.saturating_sub(1);
         let foot = self.foot(inner);
-        // A border above and below, and the rows of the state.
-        let rows_of_state = u16::try_from(foot.len()).unwrap_or(u16::MAX);
-        let rows_of_text = area.height.saturating_sub(2).saturating_sub(rows_of_state);
+        // A border above and below, the rows of the state, and those of the field.
+        let within = area.height.saturating_sub(2);
+        let typing = self.is_typing();
+        let most = within / 2;
+        let field = self.field.as_ref();
+        let mut field = field.map_or_else(Vec::new, |field| field.rows(inner, most));
+        field.truncate(usize::from(most));
+        let rows_of = |rows: &Vec<Vec<Piece>>| u16::try_from(rows.len()).unwrap_or(u16::MAX);
+        let rows_of_text = within
+            .saturating_sub(rows_of(&foot))
+            .saturating_sub(rows_of(&field));
         // The mark of a row takes two columns.
         let width = inner.saturating_sub(2);
         self.room.set((width, rows_of_text));
@@ -857,7 +957,8 @@ impl Conversation {
             .skip(top)
             .take(usize::from(rows_of_text));
         for (y, (at, row)) in (area.y + 1..).zip(shown) {
-            let chosen = at == mark;
+            // While the person types no key acts on a row, so none is marked.
+            let chosen = at == mark && !typing;
             let lead = if chosen { "> " } else { "  " };
             let mut pieces = vec![(lead.to_owned(), Ink::Strong)];
             pieces.extend(row.iter().cloned());
@@ -866,7 +967,7 @@ impl Conversation {
                 pen.ink(area.x + 2, y, inner, Ink::Selected);
             }
         }
-        for (y, row) in (area.y + 1 + rows_of_text..last).zip(&foot) {
+        for (y, row) in (area.y + 1 + rows_of_text..last).zip(foot.iter().chain(&field)) {
             pen.line(area.x + 2, y, inner, row);
         }
     }
