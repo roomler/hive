@@ -287,6 +287,7 @@ impl KeptHold {
             fired: self.fired.min(now),
             found_gone: false,
             record: self.by_record.then_some(self.made),
+            by_a_hook: false,
             untold: true,
             by_the_file: true,
         }
@@ -366,6 +367,21 @@ impl Watched {
             clock.now().unix_millis() < until
         });
         watched
+    }
+
+    /// Goes on as a watch that started at `started` and whose file in `home` the system did not let it read
+    /// yet.
+    #[cfg(test)]
+    pub(in crate::daemon) fn could_not_read(&mut self, home: &Path, started: Timestamp) {
+        self.keeping = Some(Keeping {
+            path: home.join(WATCH_FILE),
+            boot: None,
+            said: Diagnostics::new().0,
+            started,
+            read: Reading::Refused,
+            behind: false,
+            failed: false,
+        });
     }
 
     /// Reads the file that the daemon before left, where no read has passed yet, and holds each

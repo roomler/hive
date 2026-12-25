@@ -87,11 +87,67 @@
 //! the daemon, where the process that sent it ended or does not say what started it, and nowhere else. The person who types the command in the
 //! shell of a session sends it from a process of that session, so the refusal says where to type it.
 //!
+//! # Who sent it
+//!
+//! Some routes are for the person and for an agent, each in its own name: an agent changes a task as
+//! itself. A `Serve` names such a route (`parts::Serve::asks_sender`), nobody is refused by it here,
+//! and the `Serve` is told who sent the request ([`Sender`]). It is judged by the rule of a launch
+//! ([`sender_of`]), so no process is the person on one route and an agent on another: the agent of a
+//! session, or the person, or nobody that the daemon can name, as while a live session is not known, but
+//! for the two kinds that hold up no launch (above). It is narrower than a launch in one thing: a process
+//! that was not placed and whose environment names a harness, which runs no session that Hive knows, is
+//! nobody, since a harness started it.
+//!
+//! A refusal may lay a request to any session that a process was ever named for. A name has to be the
+//! right one, since something is written under it. So a process of a session is an agent only where
+//! its harness runs exactly one live session now, by a hook since the start of the daemon.
+//! A harness goes on in another session within one process, as after `/clear`: from the start of the
+//! next one on the agent is that of the next. It is nobody's between the two, where the end of the one
+//! before was not told, and while the file of the home or a record of the harness alone names the process:
+//! a record is read a while after the harness went on elsewhere.
+//!
+//! A request with the credential of a page is asked about as well, since a session can have made itself
+//! a page. No agent needs one to act as itself, and the person may use a browser that a session opened,
+//! so such a request from a process of a session is nobody's. From a process of no session it is the
+//! person's, by the rule above. Where the system names no process for it, as for a browser on another
+//! machine, the credential alone decides, and it is the person's too.
+//!
+//! Such a request comes after every hook that the spool holds, a read as well (`listen.rs`, The serving), so a
+//! session whose start waits there counts as one that is not known.
+//!
+//! A name rests on what a refusal rests on, and these limits hold for it:
+//!
+//! - a process of a session that holds the credential of a page is taken for the browser on another machine,
+//!   so for the person, where the system names no process for its connection: it closed that at once, or the
+//!   system refused the question or did not answer it
+//! - a harness of which no hook reached Hive is not known. So it is with a start whose hook is on its way,
+//!   as the harness waits for none, or was ended by the harness, with one that stands in a frame of the spool
+//!   that was left half written or that does not read, and in a profile without Hive's hooks. What it starts is
+//!   the person's, and below a harness that Hive knows it acts as the agent of the outer one
+//! - what a session leaves running after its harness ended is the person's where it is placed. Where the
+//!   system gives the id of that harness to the harness of another session, a program that the leftover
+//!   starts afterwards is the agent of that session, as the environment names the id alone
+//! - a program that the session before `/clear` left running is of the same harness, so it is told as the
+//!   agent of the next one
+//! - what the person types in a session after `!`, or in a terminal that a session opened, comes from a
+//!   process of that session, so it is its agent's
+//! - a program that left the tree of its session on purpose is the person where its environment names no
+//!   harness, and the agent of another session where it names the harness of that one
+//! - a connection that processes of two sessions hold is that of the process with the lower id
+//! - a hook that a program sends for a session can name the harness of another one. The start of a second
+//!   session that names the harness of the first, and then the end of the first, make the programs of the
+//!   first the agent of the second, and those of the second nobody's until its next hook. A refusal is not
+//!   open to that, since the process that was named first still counts for it.
+//!
+//! The last three are tricks, and this check is no wall (What it is, below). The first three have to be mended
+//! before a route may ask who sent a request (`parts::Serve::asks_sender`).
+//!
 //! # How the socket knows
 //!
 //! The door tells by the route of a request whether it is for what only the person does or reads
-//! (`Hub::for_the_person`), and the socket keeps no list of paths beside it. So a route that the hub
-//! names is asked about over the socket, and no other is.
+//! (`Hub::for_the_person`), or is answered by who sent it (`Hub::asks_sender`), and the socket keeps
+//! no list of paths beside it. So a route that the hub names is asked about over the socket, and no
+//! other is.
 //!
 //! # The person is not locked out
 //!
@@ -505,6 +561,19 @@ pub enum Learns {
 /// harness runs as a program that is none to Hive, and there the end of the session does. One whose harness is
 /// gone has nobody to use it or to end it, and goes as a quiet one, or once it is taken up again.
 pub fn start_unheld(command: Commanded, sessions: &[SessionId], learns: Learns) -> Problem {
+    let what = format!("the {}", command.name());
+    let more =
+        " Where you sent it before, look at the sessions first: what it starts may run already.";
+    unheld_in_the_way(sessions, learns, (&what, command.again(), more))
+}
+
+/// The words of [`start_unheld`] for a request that is called `what`, and that whoever sent it sends once
+/// more as `again` says, with `more` at their end.
+fn unheld_in_the_way(
+    sessions: &[SessionId],
+    learns: Learns,
+    (what, again, more): (&str, &str, &str),
+) -> Problem {
     let named: Vec<String> = sessions.iter().map(ToString::to_string).collect();
     let (which, shown) = if let [one] = named.as_slice() {
         (format!("the session {one}"), "it")
@@ -514,7 +583,6 @@ pub fn start_unheld(command: Commanded, sessions: &[SessionId], learns: Learns) 
             "each",
         )
     };
-    let again = command.again();
     let helps = match learns {
         Learns::Soon => format!(
             "It started a short time ago and still learns which sessions run: as a rule it knows within two minutes, so {again} then."
@@ -526,8 +594,7 @@ pub fn start_unheld(command: Commanded, sessions: &[SessionId], learns: Learns) 
     Problem::new(
         ErrorCode::CommandRefused,
         format!(
-            "The daemon does not know which process runs {which}, so the {} may come from there. hive sessions shows {shown} by the last characters of its id. {helps} Where you sent it before, look at the sessions first: what it starts may run already.",
-            command.name()
+            "The daemon does not know which process runs {which}, so {what} may come from there. hive sessions shows {shown} by the last characters of its id. {helps}{more}"
         ),
     )
 }
@@ -625,6 +692,156 @@ pub fn not_the_persons_by_a_page(
         }
         (_, Whose::Untold(Untold::Gone | Untold::Refused | Untold::Unanswered)) => None,
         _ => not_the_persons(whose, asked, unheld, closed),
+    }
+}
+
+/// Who sent a request to a route whose answer depends on it (the module doc, Who sent it).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Sender {
+    /// The person.
+    Person,
+    /// The agent of this session, the one live session that the harness runs whose process, or one below
+    /// it, sent the request.
+    Agent {
+        /// The session.
+        session: SessionId,
+    },
+    /// Nobody that the daemon can name, for this reason, whose refusal says what helps
+    /// ([`Unsure::refuses`]).
+    Unknown(Unsure),
+}
+
+/// What a request has to a route that does not ask who sent it, so that nothing is the person's by
+/// accident.
+pub static UNASKED: Sender = Sender::Unknown(Unsure::Unasked);
+
+/// Why the daemon names nobody as the sender of a request.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Unsure {
+    /// Its route does not ask, or it did not come over the socket.
+    Unasked,
+    /// It carries the credential of a page and comes from the processes of this session, whose harness
+    /// runs as the process of this id.
+    PageOfASession(SessionId, u32),
+    /// It comes from the processes of a harness that does not run exactly one live session now.
+    OfAProcess {
+        /// The id of the process of the harness.
+        process: u32,
+        /// A session that the process was named for.
+        named_for: SessionId,
+        /// The live sessions that it runs, as far as the daemon was told: none, or more than one.
+        runs: Vec<SessionId>,
+    },
+    /// The system names no process that sent it, or one that ended.
+    Untold,
+    /// It was sent by a program that does not say what started it, and neither does the system
+    /// (`Untold::Bare`).
+    Bare,
+    /// The system does not place the process that sent it, and an environment on its climb names the process
+    /// of this id as the harness below which it was started, which runs no session that is known.
+    BelowAHarness(u32),
+    /// The watch knows no process of these live sessions, any of which may have sent it, and which come to
+    /// be known so.
+    Unheld(Vec<SessionId>, Learns),
+    /// It may come from the processes of this session, whose harness runs as the process of this id with
+    /// more rights than the daemon.
+    MayBeOfASession(SessionId, u32),
+}
+
+impl Unsure {
+    /// The refusal of what is done in the name of its sender: it names the session in the way, where one
+    /// is, and what the person or the agent does instead.
+    pub fn refuses(&self) -> Problem {
+        let says = match self {
+            Self::Unasked => "The daemon did not ask who sent this, so nothing is done.".to_owned(),
+            Self::PageOfASession(session, process) => format!(
+                "This comes from a page that a process of a session holds, so the daemon cannot tell whether the person or the agent sent it: it belongs to the process {process}, which runs the session {session}. If you are the person, run hive open in a terminal that no session started, with a browser that no session started, to which you can give the address that hive open --print prints, or end that session. An agent sends it with the hive command."
+            ),
+            Self::OfAProcess { process, named_for, runs } if runs.is_empty() => format!(
+                "This comes from the process {process}, which was named for the session {named_for}, and the daemon does not know that it runs a live session now. The next hook of the session that runs there tells it: use that session once, and then send this again. If you are the person, send it then in a terminal that no session started, or in the web UI, which hive open opens there."
+            ),
+            Self::OfAProcess { process, runs, .. } => {
+                let named: Vec<String> = runs.iter().map(ToString::to_string).collect();
+                format!(
+                    "This comes from the process {process}, which runs {} live sessions as far as the daemon was told, {}, so it cannot tell which of them sent it. End the harness that runs there, take up the session in which you go on, and then send this again. If you are the person, send it in a terminal that no session started, or in the web UI, which hive open opens there.",
+                    named.len(),
+                    named.join(", ")
+                )
+            }
+            Self::Untold => "The system names no process that sent this, so it may be a session's: send it in the web UI, which hive open opens.".to_owned(),
+            Self::Bare => "Neither Windows nor the program that sent this says what started it, as with every script of Git Bash and every program of Cygwin, so the daemon cannot tell whether the person or an agent sent it. Send it with the command hive, and if you are the person, in a terminal that no session started, or send it in the web UI, which hive open opens there.".to_owned(),
+            Self::BelowAHarness(process) => format!(
+                "This comes from a program that a harness started, the process {process}, and the daemon knows no session that runs there, so it cannot tell whether the person or an agent sent it. If you are the person, send it in a terminal that no session started, or in the web UI, which hive open opens there, with a browser that no session started. A session makes itself known by its next hook, and its agent sends this again then."
+            ),
+            Self::Unheld(sessions, learns) => {
+                return unheld_in_the_way(sessions, *learns, ("this", "send it again", ""));
+            }
+            Self::MayBeOfASession(session, process) => format!(
+                "The system does not say what started the program that sent this. It may be the session {session}, which runs as the process {process} with more rights than the daemon. Type the same command by itself in a terminal that no session started and that was not opened as administrator, with no other program around it, or send it in the web UI, which hive open opens there, or end that session."
+            ),
+        };
+        Problem::new(ErrorCode::CommandRefused, says)
+    }
+}
+
+/// What the hub knows of the sessions, for the judgement of who sent a request ([`sender_of`]).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Sessions {
+    /// The live sessions that the process of the harness that the climb met runs now, since the start of the
+    /// daemon: one alone only where a hook named the process for it.
+    pub runs: Vec<SessionId>,
+    /// The live sessions of which the watch knows no process.
+    pub unheld: Vec<SessionId>,
+    /// How those come to be known.
+    pub learns: Learns,
+    /// A session whose harness runs with more rights than the daemon, with the id of its process.
+    pub closed: Option<(SessionId, u32)>,
+}
+
+/// Who sent a request: `whose` its connection is, whether it carries the credential of a page,
+/// `by_a_page`, and what the hub knows of the sessions, `known`.
+///
+/// A process of a session is the agent of the one live session that its harness runs, and never by a
+/// page. A sender that no session holds is the person exactly where a launch would be taken as theirs.
+/// One that the system does not name is the person with the credential of a page alone, as a browser on
+/// another machine. One that is not placed, and that an environment says a harness started, is nobody.
+pub fn sender_of(whose: Whose, by_a_page: bool, known: Sessions) -> Sender {
+    match whose {
+        Whose::Session(session, process) if by_a_page => {
+            Sender::Unknown(Unsure::PageOfASession(session, process))
+        }
+        Whose::Session(named_for, process) => match *known.runs.as_slice() {
+            [session] => Sender::Agent { session },
+            _ => Sender::Unknown(Unsure::OfAProcess {
+                process,
+                named_for,
+                runs: known.runs,
+            }),
+        },
+        Whose::Untold(Untold::Gone | Untold::Refused | Untold::Unanswered) if by_a_page => {
+            Sender::Person
+        }
+        _ => {
+            let launch = Persons::Command(Commanded::Launch);
+            let unheld = known.unheld.first().copied();
+            match not_the_persons(whose, launch, unheld, known.closed) {
+                None => match whose {
+                    Whose::Unplaced(_, Around::Names(process)) => {
+                        Sender::Unknown(Unsure::BelowAHarness(process))
+                    }
+                    _ => Sender::Person,
+                },
+                Some(NotThePersons::Bare(_)) => Sender::Unknown(Unsure::Bare),
+                Some(NotThePersons::StartUnheld(..)) => {
+                    Sender::Unknown(Unsure::Unheld(known.unheld, known.learns))
+                }
+                Some(NotThePersons::CommandMayBeOfASession(_, session, process)) => {
+                    Sender::Unknown(Unsure::MayBeOfASession(session, process))
+                }
+                // The system names no process, or one that ended: nothing else is left of a launch.
+                Some(_) => Sender::Unknown(Unsure::Untold),
+            }
+        }
     }
 }
 
@@ -1359,6 +1576,201 @@ mod tests {
                     assert_eq!(judged(unplaced), None, "{step:?}, {unplaced:?}");
                 }
                 assert_eq!(judged(Whose::Untold(why)), None, "{step:?}, {why:?}");
+            }
+        }
+    }
+
+    /// Who sent a request, for everything that the system may say: the agent of the session whose
+    /// process holds it, whatever else is known, and the person exactly where a launch is theirs, but
+    /// for a browser that the system does not name and a program that a harness started which runs no session
+    /// that is known. Where any live session is not known, or one with
+    /// more rights may have sent it, it is nobody's.
+    #[test]
+    fn a_sender_is_the_person_where_a_launch_is_theirs_and_an_agent_by_its_process_alone() {
+        let arounds = [
+            Around::Silent,
+            Around::Bare,
+            Around::Names(7),
+            Around::Unread,
+        ];
+        let on_this_node = [Untold::Ended, Untold::Bare];
+        let unplaced = WHYS
+            .into_iter()
+            .flat_map(|why| arounds.map(|around| Whose::Unplaced(why, around)));
+        let all: Vec<Whose> = [Whose::Session(session(1), 41), Whose::NoSession]
+            .into_iter()
+            .chain(WHYS.map(Whose::Untold))
+            .chain(on_this_node.map(Whose::Untold))
+            .chain(unplaced)
+            .collect();
+        let launch = Persons::Command(Commanded::Launch);
+        for unheld in [None, Some(session(2))] {
+            for closed in [None, Some((session(3), 43))] {
+                let known = |runs: &[SessionId]| Sessions {
+                    runs: runs.to_vec(),
+                    unheld: unheld.into_iter().collect(),
+                    learns: Learns::ByUse,
+                    closed,
+                };
+                for whose in &all {
+                    let of = |by_a_page| sender_of(*whose, by_a_page, known(&[session(4)]));
+                    let (sender, of_a_page) = (of(false), of(true));
+                    let case = format!("{whose:?}, {unheld:?}, {closed:?}");
+                    let theirs = not_the_persons(*whose, launch, unheld, closed).is_none();
+                    let of_a_harness = matches!(whose, Whose::Unplaced(_, Around::Names(_)));
+                    assert_eq!(sender == Sender::Person, theirs && !of_a_harness, "{case}");
+                    match whose {
+                        Whose::Session(..) => {
+                            // Of the sessions that the process was named for it is the one that runs now.
+                            let agent = Sender::Agent {
+                                session: session(4),
+                            };
+                            assert_eq!(sender, agent, "{case}");
+                            let page = Unsure::PageOfASession(session(1), 41);
+                            assert_eq!(of_a_page, Sender::Unknown(page), "{case}");
+                            for runs in [&[][..], &[session(1), session(4)]] {
+                                let unsure = Unsure::OfAProcess {
+                                    process: 41,
+                                    named_for: session(1),
+                                    runs: runs.to_vec(),
+                                };
+                                let sender = sender_of(*whose, false, known(runs));
+                                assert_eq!(sender, Sender::Unknown(unsure), "{case}");
+                            }
+                        }
+                        // A program of this node sent it, so no browser of another machine did.
+                        Whose::Untold(Untold::Ended) => {
+                            let nobody = Sender::Unknown(Unsure::Untold);
+                            assert_eq!((&sender, &of_a_page), (&nobody, &nobody), "{case}");
+                        }
+                        Whose::Untold(Untold::Bare) => {
+                            let nobody = Sender::Unknown(Unsure::Bare);
+                            assert_eq!((&sender, &of_a_page), (&nobody, &nobody), "{case}");
+                        }
+                        Whose::Untold(_) => {
+                            let expected = (Sender::Unknown(Unsure::Untold), Sender::Person);
+                            assert_eq!((sender, of_a_page), expected, "{case}");
+                        }
+                        Whose::NoSession | Whose::Unplaced(..) => {
+                            assert_eq!(sender, of_a_page, "{case}: a page alone makes nobody");
+                            let may_be = closed
+                                .filter(|_| matches!(whose, Whose::Unplaced(_, Around::Unread)));
+                            let expected = match (unheld, may_be) {
+                                (Some(unheld), _) => {
+                                    Sender::Unknown(Unsure::Unheld(vec![unheld], Learns::ByUse))
+                                }
+                                (None, Some((session, process))) => {
+                                    Sender::Unknown(Unsure::MayBeOfASession(session, process))
+                                }
+                                (None, None) if of_a_harness => {
+                                    Sender::Unknown(Unsure::BelowAHarness(7))
+                                }
+                                (None, None) => Sender::Person,
+                            };
+                            assert_eq!(sender, expected, "{case}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The refusal where nobody is named says which session is in the way, every one of them, and a way that
+    /// works from where the sender stands: no page is sent to a terminal alone, nor a terminal of a session
+    /// that is not known.
+    #[test]
+    fn a_refusal_of_a_sender_names_the_session_and_a_way_that_works() {
+        let (one, two) = (session(1).to_string(), session(2).to_string());
+        let of_a_process = |runs: &[SessionId]| Unsure::OfAProcess {
+            process: 41,
+            named_for: session(1),
+            runs: runs.to_vec(),
+        };
+        let both = vec![session(1), session(2)];
+        for (unsure, names) in [
+            (
+                Unsure::Unasked,
+                &["did not ask who sent this, so nothing is done"][..],
+            ),
+            (
+                Unsure::PageOfASession(session(1), 41),
+                &[
+                    "the process 41, which runs the session ",
+                    &one,
+                    "a browser that no session started",
+                    "hive open --print",
+                    "or end that session",
+                ],
+            ),
+            (
+                of_a_process(&[]),
+                &[
+                    "the process 41",
+                    &one,
+                    "use that session once, and then send this again",
+                    "a terminal that no session started",
+                    "the web UI",
+                ],
+            ),
+            (
+                of_a_process(&both),
+                &[
+                    "the process 41, which runs 2 live sessions",
+                    &one,
+                    &two,
+                    "End the harness that runs there",
+                    "a terminal that no session started",
+                    "the web UI",
+                ],
+            ),
+            (Unsure::Untold, &["in the web UI, which hive open opens"]),
+            (
+                Unsure::Bare,
+                &[
+                    "every script of Git Bash",
+                    "Send it with the command hive",
+                    "a terminal that no session started",
+                    "the web UI",
+                ],
+            ),
+            (
+                Unsure::BelowAHarness(41),
+                &[
+                    "a harness started, the process 41",
+                    "a terminal that no session started",
+                    "a browser that no session started",
+                    "by its next hook, and its agent sends this again then",
+                ],
+            ),
+            (
+                Unsure::Unheld(both, Learns::ByUse),
+                &[
+                    "which process runs 2 sessions",
+                    &one,
+                    &two,
+                    "so this may come from there",
+                    "use it once, and then send it again",
+                ],
+            ),
+            (
+                Unsure::Unheld(vec![session(1)], Learns::Soon),
+                &[&one, "within two minutes, so send it again then"],
+            ),
+            (
+                Unsure::MayBeOfASession(session(1), 41),
+                &[
+                    "the process 41 with more rights than the daemon",
+                    &one,
+                    "was not opened as administrator",
+                    "the web UI",
+                    "or end that session",
+                ],
+            ),
+        ] {
+            let Problem { error, message, .. } = unsure.refuses();
+            assert_eq!(error, ErrorCode::CommandRefused, "{unsure:?}");
+            for name in names {
+                assert!(message.contains(name), "{unsure:?}: {name}: {message}");
             }
         }
     }

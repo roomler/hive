@@ -137,6 +137,32 @@ pub trait Serve: Send + Sync {
         let _ = route;
         false
     }
+
+    /// Whether the answer of the route of the id `route`, one of its resources, depends on who sent
+    /// the request, the person or the agent of a session. The system is asked for it then, and
+    /// [`Serving::sender`] says it. A route that does not ask is told nothing.
+    ///
+    /// No route says yes yet, and none may before two gaps are closed (`inbox/sender.rs`, Who sent it), which a
+    /// test holds (`no_route_asks_who_sent_a_request_while_a_session_can_be_told_as_the_person`):
+    ///
+    /// - a process of a session that holds the credential of a page is told as the person where the system names
+    ///   no process for its connection: it closed that at once, or the system refused the question or did not
+    ///   answer it
+    /// - what a harness starts of which no hook reached Hive is told as the person, or below a harness that Hive
+    ///   knows as the agent of that one, and so is, as the person, what a session left running on Linux and macOS
+    ///
+    /// It has a price at each request. On Linux, under the lock of the hub, with 200 live sessions that are all
+    /// known, the question was measured at 2.3 ms and the judgement after it at 2.5 ms, and at 7.4 ms for a
+    /// harness that went through all of them. Where a session is not known and the home keeps the records of 200
+    /// launches, which are read then, the question takes 5 ms on Linux, and took 25 ms on a busy Windows. The
+    /// look at the processes holds no lock, one after the other for all that wait: on Linux up to 14 ms beside
+    /// 500 processes and 86 ms beside 2000. And the request comes after every hook that the spool holds, a read
+    /// as well, and is answered `503 busy` where the hub does not hold them all in time. So no route asks that a
+    /// page reads again and again.
+    fn asks_sender(&self, route: &str) -> bool {
+        let _ = route;
+        false
+    }
 }
 
 /// The parts of the daemon, in the order of their starts.

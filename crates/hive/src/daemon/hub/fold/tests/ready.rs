@@ -25,6 +25,7 @@ use hive_testkit::mock_api::golden::GoldenLog;
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::daemon::inbox::sender::UNASKED;
 use crate::daemon::keep::QUEUE_OF_JOBS;
 use crate::daemon::listen::listed_now;
 use crate::daemon::live::{Feed as _, Feeding};
@@ -417,7 +418,7 @@ fn served(
         },
         since,
         None,
-        ready,
+        (ready, &UNASKED),
     )
 }
 
