@@ -1502,16 +1502,18 @@ struct Switched {
 
 /// Adds to the events of an observation the reports of what its requests for a permission would do,
 /// where the setting of the inbox is on (`inbox.rs`, A call that is not shown). With it off, no
-/// words of a call reach the store.
+/// words of a call reach the store. The words pass by the door of the job and by `input`, the input as
+/// it came and as the adapter read it ([`JobDoor::calls`]).
 fn reported<S: Store>(
     switched: Option<&Switched>,
     events: &mut Vec<Event>,
     asked: Vec<hive_adapter::Asked>,
+    (through, input): (&JobDoor, (&[u8], &[u8])),
     writer: &mut S,
 ) -> Result<(), StoreError> {
     if let Some(Switched { sanitizer, .. }) = switched {
-        let reports =
-            items::reports(events, asked, writer, sanitizer.as_ref()).map_err(StoreError::new)?;
+        let calls = through.calls(input, sanitizer.as_ref());
+        let reports = items::reports(events, asked, writer, &calls).map_err(StoreError::new)?;
         events.extend(reports);
     }
     Ok(())
@@ -3973,9 +3975,16 @@ where
                     launches.as_deref(),
                 );
             }
-            let (clock, entropy) = taking.sources();
             let mut events = observed.events.clone();
-            reported(inbox.as_ref(), &mut events, observed.asked.clone(), writer)?;
+            let searched = (&taking.through, (&bytes[..], read));
+            reported(
+                inbox.as_ref(),
+                &mut events,
+                observed.asked.clone(),
+                searched,
+                writer,
+            )?;
+            let (clock, entropy) = taking.sources();
             for data in adding(&observed)? {
                 let id = draw(clock, entropy)
                     .map_err(StoreError::new)?
@@ -4096,7 +4105,15 @@ where
             // What the session asks to do in a request goes with it, for the person to read before they
             // answer, as for a hook.
             let asked = std::mem::take(&mut observed.asked);
-            reported(inbox.as_ref(), &mut observed.events, asked, writer)?;
+            // The line does not come with what was made of it, so its words are searched here, on the writer.
+            let searched = (&taking.through, (&[][..], &[][..]));
+            reported(
+                inbox.as_ref(),
+                &mut observed.events,
+                asked,
+                searched,
+                writer,
+            )?;
             let seen: Vec<SeenSession> = observed.seen.iter().cloned().map(seen_of).collect();
             let declarations = {
                 let viewed = &mut *viewed;
@@ -5101,7 +5118,8 @@ where
             let around = taking.around(declarations.as_ref());
             let ended =
                 stamp.map(|stamp| ends_of(&events, stamp, &harness, (&taking.through, read)));
-            reported(inbox.as_ref(), &mut events, calls, writer)?;
+            let searched = (&taking.through, (&body[..], read));
+            reported(inbox.as_ref(), &mut events, calls, searched, writer)?;
             // The harness of the adapter that read the input, which a session that the batch opens
             // and does not start is met under (`session.met`).
             let named = &adapter.declaration().harness;

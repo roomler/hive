@@ -2,19 +2,21 @@
 //! the log or in what the hub keeps of an input, whole or cut, while the rules and the filing of a
 //! run read the input as it came. The values are invented.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use hive_adapter::{Input, Tree};
 use hive_claude::adapter::ClaudeCode;
 use hive_claude::hooks::payload::TASK_NOTIFICATION;
 use hive_claude::launch::stream;
+use hive_core::event::secret::Door;
 use hive_core::event::{Data, Source};
 use hive_core::id::{AgentId, ExternalId, NodeId, ProjectId, RunId, SessionId};
 use hive_core::place::{Folder, Spelling};
 use hive_orch::timers::write::Batch;
 use hive_rules::contract::Point;
 use hive_rules::list::defined::Act;
-use hive_store::contract::{MemoryStore, Passed, Writer as _};
+use hive_store::contract::{Blobs as _, Checked, MemoryStore, Passed, Sanitizer, Writer as _};
 use hive_store::ingest::attribute::Declarations;
 use hive_store::ingest::door::Door as _;
 use hive_testkit::runner::home::Home;
@@ -22,7 +24,10 @@ use serde_json::{Value, json};
 
 use super::asked::{Launched, one_rule};
 use super::testing::{Hubbed, PORT, hub_with};
-use super::{COMMAND, Checkouts, ErrorCode, Given, Hub, Pending, Request, Served, Since, Waiting};
+use super::{
+    COMMAND, Checkouts, ErrorCode, Given, Hub, NoSanitizer, Pending, Request, Served, Since,
+    Waiting,
+};
 use crate::cli::hook::HARNESS_VERSION;
 use crate::daemon::ends::Ends;
 use crate::daemon::keep::testing::Holding;
@@ -30,10 +35,10 @@ use crate::daemon::router::{NoPolicies, Policies};
 use crate::daemon::served::{Command, Decided, Handing, Through, Write as _, Writing};
 use crate::daemon::spool::Note;
 use crate::daemon::stamp::STAMP;
-use crate::daemon::through::AsRead;
 use crate::daemon::through::tests::event;
+use crate::daemon::through::{AsRead, JobDoor};
 use crate::sanitizer::HomeSanitizer;
-use crate::sanitizer::tests::{HANDLE, VALUE, guarding};
+use crate::sanitizer::tests::{Counted, HANDLE, Told, VALUE, guarding};
 
 /// A second value, which reads as the name of a tool.
 const TOOL: &str = "planted_tool_02";
@@ -948,6 +953,210 @@ fn a_run_is_filed_by_its_real_folder_where_the_vault_changed_since() {
     sanitizer.ready();
     serve(&mut hubbed, 1, &input, &reading, false);
     assert_eq!(filed(&hubbed), [project]);
+}
+
+/// Brings about what the sanitizer knows, over a vault that `told` changes: nothing, the value, another one,
+/// or the value in a vault whose matcher is closed or that nobody read since.
+fn knows(state: &str, sanitizer: &HomeSanitizer, told: &Told) {
+    told.closes((state == "closed").then_some("the key is out of reach"));
+    match state {
+        "nothing" => told.guards(&[]),
+        "another" => told.guards(&[("vault:acme/other", "another planted one")]),
+        _ => told.guards(&[(HANDLE, VALUE)]),
+    }
+    if state != "not read yet" {
+        sanitizer.ready();
+    }
+}
+
+/// Hands a request for a permission whose call is `call` and whose input holds `beside`, as a hook or as a
+/// `part`, with the setting steer on and with `between` after its reading. Gives how
+/// many requests the log holds, the words of their reports as the store holds them, and the bytes that its
+/// job searched for them and for its item.
+fn reported(
+    sanitizer: &HomeSanitizer,
+    (call, beside): (&str, &Value),
+    part: bool,
+    between: impl FnOnce(),
+) -> (usize, Vec<String>, usize) {
+    let mut hubbed = hubbed(Vec::new(), Some(sanitizer.clone()));
+    let counted = Arc::new(Counted::over(sanitizer));
+    hubbed.hub.sanitizer = Arc::clone(&counted) as Arc<dyn Sanitizer>;
+    hubbed.hub.door.steer = true;
+    let input = json!({
+        "hook_event_name": "PermissionRequest",
+        "session_id": "s1",
+        "prompt_id": "p1",
+        "cwd": "/srv/shop",
+        "beside": beside,
+        "tool_name": "Bash",
+        "tool_input": "the call",
+    })
+    .to_string()
+    .replace("\"the call\"", call);
+    let read = hubbed.hub.doors().read(input.as_bytes());
+    between();
+    if part {
+        let handing = handing(Source::Hook, input);
+        let (waiting, _) = hubbed.hub.hand(handing, read).expect("it is taken");
+        hubbed.hub.written(waiting.kept_now()).expect("it is kept");
+    } else {
+        serve(&mut hubbed, 1, &input, &read, false);
+    }
+    let texts = hubbed.texts();
+    let of = |kind: &str| -> Vec<Value> {
+        let events = texts.iter().map(|text| serde_json::from_str(text));
+        let events = events.map(|event| event.expect("an event is JSON"));
+        events
+            .filter(|event: &Value| event["kind"] == kind)
+            .collect()
+    };
+    let requested = of("permission.requested").len();
+    let store = hubbed.hub.into_store().expect("the store");
+    let words = of("permission.reported").into_iter().map(|event| {
+        let asked = event["data"]["on"]["asked"].clone();
+        let asked = serde_json::from_value(asked).expect("a reference");
+        let body = store.get(&asked).expect("the store holds it");
+        String::from_utf8(body).expect("text")
+    });
+    (requested, words.collect(), counted.bytes())
+}
+
+/// The words of a request for a permission are as long as its call. They were searched with the input
+/// that they stand in, so its job reports a call without a value and leaves one with a value out, and
+/// searches neither, also where a value was masked beside the call. Where another value is known by then,
+/// and where the sanitizer was closed at the reading or is at the job, the job searches them itself.
+#[test]
+fn the_words_of_a_request_are_searched_with_their_input_and_not_on_the_writer() {
+    const LONG: usize = 1024 * 1024;
+    // What is known at the reading and at the job, whether a call without the value is reported, and
+    // whether the job searches it. One with the value never is reported. A vault that nobody read since may
+    // have been read by the time at which the words are searched, or not.
+    let cases = [
+        ("the value", "the value", Some(true), false),
+        ("nothing", "the value", Some(true), true),
+        ("nothing", "not read yet", None, true),
+        ("another", "closed", Some(false), true),
+        ("another", "the value", Some(true), true),
+        ("nothing", "closed", Some(false), true),
+        ("the value", "closed", Some(false), true),
+        ("closed", "the value", Some(true), true),
+        ("closed", "closed", Some(false), true),
+    ];
+    for (before, then, passes, searched) in cases {
+        for holds in ["nowhere", "at its start", "at its end"] {
+            for part in [false, true] {
+                let case = format!("{before}, then {then}, the value {holds}, part {part}");
+                let (sanitizer, told, _) = guarding();
+                // Open once before, so a sanitizer that closes keeps the values that it had.
+                sanitizer.ready();
+                if before != "the value" {
+                    knows(before, &sanitizer, &told);
+                }
+                let at = |place| if holds == place { VALUE } else { "word" };
+                let long = "x ".repeat(LONG / 2);
+                let words = format!("{} {long}{}", at("at its start"), at("at its end"));
+                let call = json!({ "command": words }).to_string();
+                let beside = VALUE.into();
+                let (requested, stored, bytes) =
+                    reported(&sanitizer, (&call, &beside), part, || {
+                        if then != before {
+                            knows(then, &sanitizer, &told);
+                        }
+                    });
+                assert_eq!(requested, 1, "{case}");
+                match passes {
+                    Some(passes) => {
+                        assert_eq!(!stored.is_empty(), passes && holds == "nowhere", "{case}")
+                    }
+                    None => assert!(stored.is_empty() || holds == "nowhere", "{case}"),
+                }
+                assert!(stored.iter().all(|stored| *stored == call), "{case}");
+                // The question of the item shows the start of so long a call and is searched on the writer.
+                assert_eq!(bytes >= LONG, searched, "{case}: {bytes}");
+            }
+        }
+    }
+}
+
+/// A value that takes the marks of JSON between two strings of a call is found where the input is searched
+/// as a whole. Where the adapter reads another text than the one that was searched so, the reading does not
+/// say that the words of the call hold no value, and the job searches them: where the escapes of all strings
+/// together are too many, and where an empty string stands for one that was withheld.
+#[test]
+fn words_of_an_input_that_was_not_searched_as_a_whole_are_searched() {
+    const OVER_TWO: &str = "planted-one\",\"b\":\"planted-two";
+    const OBJECT: &str = "{\"type\":\"planted\",\"key\":\"planted/value\"}";
+    const EMPTY: &str = "a\":\"\",\"b\":\"planted-three";
+    let (sanitizer, told, _) = guarding();
+    told.guards(&[
+        ("vault:acme/two", OVER_TWO),
+        ("vault:acme/object", OBJECT),
+        ("vault:acme/empty", EMPTY),
+    ]);
+    sanitizer.ready();
+    let calls = [
+        (r#"{"a":"planted-on\u0065","b":"planted-two"}"#, true),
+        (r#"{"type":"planted","key":"planted\/value"}"#, true),
+        (r#"{"a":"","b":"planted-three"}"#, true),
+        (r#"{"a":"","b":"a word"}"#, false),
+    ];
+    let layers = |many| {
+        json!([
+            format!("\\{}", "x5c".repeat(many)),
+            format!("%{}", "25".repeat(many))
+        ])
+    };
+    // What stands beside the call, and whether what the adapter reads was searched as a whole then.
+    let besides = [
+        (layers(2), true),
+        (layers(12), false),
+        (
+            json!({ "a": format!("\\{}", "x5c".repeat(40)), "b": "planted-three" }),
+            false,
+        ),
+    ];
+    let mut item = BTreeSet::new();
+    for (call, holds) in calls {
+        for (beside, whole) in &besides {
+            for part in [false, true] {
+                let case = format!("{call} beside {beside}, part {part}");
+                let (requested, stored, bytes) = reported(&sanitizer, (call, beside), part, || {});
+                let words: &[&str] = if holds { &[] } else { &[call] };
+                assert_eq!(stored, words, "{case}");
+                // An input in which a value goes over the marks of the whole call can hold no request.
+                assert!(holds || requested == 1, "{case}");
+                if !holds {
+                    // The words of the item are searched in each case, and are as long in each.
+                    item.insert(bytes - if *whole { 0 } else { call.len() });
+                }
+            }
+        }
+    }
+    assert_eq!(
+        item.len(),
+        1,
+        "a call that is searched where it need not be: {item:?}"
+    );
+}
+
+/// Words that do not stand in the input, as an adapter may give them, are searched by the job.
+#[test]
+fn words_that_do_not_stand_in_the_input_are_searched() {
+    let sanitizer = guard();
+    let door = JobDoor::of(Some(&sanitizer));
+    let calls = door.calls((b"{\"a\":1}", b"{\"a\":1}"), &sanitizer);
+    let check = |words: &str| calls.check(Door::Stored {}, words.as_bytes());
+    assert_eq!(check("{\"a\":1}"), Checked::Clean);
+    assert_eq!(check("other words"), Checked::Clean);
+    assert_eq!(check(VALUE), Checked::Rewritten(HANDLE.into()));
+    let none = JobDoor::of(None);
+    let calls = none.calls((VALUE.as_bytes(), VALUE.as_bytes()), &NoSanitizer);
+    let without = calls.check(Door::Stored {}, VALUE.as_bytes());
+    assert_eq!(
+        without,
+        NoSanitizer.check(Door::Stored {}, VALUE.as_bytes())
+    );
 }
 
 #[test]
