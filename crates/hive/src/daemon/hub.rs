@@ -225,6 +225,7 @@ use hive_core::cost::{PriceTable, PriceTableFields};
 use hive_core::event::{Data, Event, EventFields, EventId, Source};
 use hive_core::id::{ExternalId, NodeId, PersonId, ProjectId, SessionId, TurnId, WorkspaceId};
 use hive_core::name::HarnessName;
+use hive_core::needs::NeedsYouId;
 use hive_core::spine::{EndCause, Project, ProjectFields, SessionEnd};
 use hive_core::time::{Duration, Timestamp};
 use hive_orch::inbox::facts::StoreFacts;
@@ -268,6 +269,7 @@ use super::ends::{Ends, Gone, KeptEnd, needed};
 use super::findings::{Found as Findings, Recorded};
 use super::holder::Whose;
 use super::hook_key::{self, Ask as KeyAsk, Judged, Keys, NotGiven, gone_on};
+use super::inbox::called::{Called, CalledIn};
 use super::inbox::confirmed::{self, Confirming, Declares};
 use super::inbox::held::Holds;
 use super::inbox::refused::{self, Settled};
@@ -831,6 +833,8 @@ struct Viewed {
     settled: Settled,
     /// The calls that a rule holds of late, with its reason (`inbox/held.rs`).
     holds: Holds,
+    /// The calls of late, each with the folder that its hook named (`inbox/called.rs`).
+    called: Called,
     /// The position of the five.
     at: Option<Position>,
     /// The position at which the five were built from the whole log though the hub folds, so that
@@ -878,6 +882,7 @@ impl Viewed {
             told: one_of::<budgets::Told>(followers).clone(),
             settled: Settled::default(),
             holds: Holds::default(),
+            called: Called::default(),
             at: followers.at().copied(),
             whole: None,
             asked: BTreeSet::new(),
@@ -1580,7 +1585,10 @@ fn inboxed<S: Store>(
                 Data::NeedsYouRaised(item) => Some(items::Raised {
                     item: item.id,
                     at: now,
-                    folder: event.session.and_then(|of| folder_asked_in(seen, of, node)),
+                    folder: event
+                        .session
+                        .and_then(|of| folder_asked_in(seen, of, node))
+                        .or_else(|| folder_of_the_launch(viewed, event, item.id)),
                 }),
                 _ => None,
             })
@@ -1637,18 +1645,45 @@ type SeenBy<'a> = (&'a JobDoor, &'a [SeenSession]);
 /// The folder of the node `node` in which `session` worked at an input, as the sessions `seen` that
 /// the input names say it. The disk is asked about it later, so it is the one that came and not the one that
 /// the log holds, and one that a file names is asked for beside that file alone ([`JobDoor::asked`]).
-fn folder_asked_in(
-    (through, seen): SeenBy<'_>,
-    session: SessionId,
-    node: NodeId,
-) -> Option<PathBuf> {
+fn folder_asked_in(seen: SeenBy<'_>, session: SessionId, node: NodeId) -> Option<PathBuf> {
+    folder_named(seen, session, node).map(|(_, folder)| folder)
+}
+
+/// The same with the workspace by which the log knows that folder.
+fn folder_named((through, seen): SeenBy<'_>, session: SessionId, node: NodeId) -> Option<CalledIn> {
     let seen = seen.iter().find(|seen| seen.session == session)?;
     let (folder, workspace) = seen.folder.as_ref()?;
     if *workspace != folder.workspace(node) {
         return None;
     }
     let came = through.asked(folder)?;
-    Some(PathBuf::from(came.as_str()))
+    Some((*workspace, PathBuf::from(came.as_str())))
+}
+
+/// The folder of the launch of the session in which `raised` raises `item`, where that is certainly the one
+/// in which the session asks. A line of the stream names its session and no folder. The hook of the call that it
+/// asks about came before it, and named the folder in which the session worked as it made the call.
+///
+/// That one is given where the session's own agent made the call, and where it is the folder in which a session
+/// that Hive launched started. In every other case the person is asked: where the session changed its folder
+/// since, where the hook of the call did not come, and where the log does not hold the launch or the start. So
+/// they are about a call of a worker in the session, which may work in a worktree of its own: nothing shows that
+/// the hook of its call names that one.
+///
+/// Who made the call is the word of its hook, also in `raised`, wherever Hive held the call: a worker that the
+/// line alone names is read only for a call that Hive did not hold (`observe_unheld` of `hive-claude`).
+fn folder_of_the_launch(viewed: &Viewed, raised: &Event, item: NeedsYouId) -> Option<PathBuf> {
+    let session = raised.session?;
+    let (_, own) = viewed.tree.run_and_agent(session)?;
+    if raised.agent != Some(own) || !viewed.tree.launched(session) {
+        return None;
+    }
+    let (called_in, folder) = viewed.called.by(own, item)?;
+    let (_, start) = viewed.tree.placements(session).into_iter().next()?;
+    // The tree shows the workspaces of one folder as one.
+    let place = viewed.tree.place(called_in);
+    let shown = place.map_or(called_in, |place| place.workspace);
+    (start.workspace() == shown).then(|| folder.to_owned())
 }
 
 /// Why the ingest refused a batch in a way that the same input always gives: the events of a hook
@@ -5026,6 +5061,10 @@ where
             if ask.as_ref().is_some_and(|ask| ask.can.hold) {
                 viewed.holds.take(&events, &ruled.answer.go);
             }
+            // Also of an input that came again, which may be another hook of the same call.
+            let seen: Vec<SeenSession> = seen.into_iter().map(seen_of).collect();
+            let named_in = |session| folder_named((&taking.through, &seen), session, node);
+            viewed.called.take(&events, named_in);
             let answered = stamp.filter(|_| asked).map(|stamp| (stamp, ruled.clone()));
             // What the shim did of a hook of the spool, with ids apart from those of a daemon that
             // decided on the same input too late.
@@ -5160,7 +5199,6 @@ where
             viewed.settled.take(&events, is_refused);
             events.extend(decisions);
             events.extend(by_the_shim);
-            let seen: Vec<SeenSession> = seen.into_iter().map(seen_of).collect();
             // A session that starts below a checkout has the registry add the checkout before
             // its run is filed (`Checkouts`).
             let declarations = {
