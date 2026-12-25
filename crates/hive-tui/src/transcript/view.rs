@@ -98,7 +98,7 @@ pub struct State {
     /// called of those that did not finish.
     pub tool: Option<(String, Timestamp)>,
     /// Whether the person started the session, and not Hive: nothing that Hive gives reaches it. `None` for
-    /// a worker inside the session.
+    /// a worker inside the session, and where the log does not say.
     pub by_hand: Option<bool>,
 }
 
@@ -384,7 +384,16 @@ impl Conversation {
             Some(field) if field.typing() || keys::command(key, false).is_none() => {
                 field.on_key(key, read)
             }
-            _ => Does::Reads(key),
+            // The letters of a paste are no commands. Ctrl+C is no letter, and leaves whatever it came with.
+            Some(field) => {
+                let pasted = key != Key::Ctrl('c') && field.is_pasted(key, read);
+                if pasted {
+                    Does::Redraw
+                } else {
+                    Does::Reads(key)
+                }
+            }
+            None => Does::Reads(key),
         };
         self.does(does)
     }

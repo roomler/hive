@@ -54,6 +54,15 @@ pub trait Field: Send {
     /// What a key does, with the time at which it was read from the terminal.
     fn on_key(&mut self, key: Key, read: Timestamp) -> Does;
 
+    /// Hears of a key that is a command of the view, while the person reads and before the view acts on it, with
+    /// the time at which it was read. Gives whether it is one of a paste that a console gives as keys: the view
+    /// then does nothing with it, and is drawn again. A field hears of each key once, here or in
+    /// [`Field::on_key`].
+    fn is_pasted(&mut self, key: Key, read: Timestamp) -> bool {
+        let _ = (key, read);
+        false
+    }
+
     /// Takes a pasted text. It is no key, so it sends nothing.
     fn on_paste(&mut self, text: &str) -> Does {
         let _ = text;
