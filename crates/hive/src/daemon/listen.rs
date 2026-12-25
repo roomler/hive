@@ -5766,6 +5766,7 @@ mod tests {
     use crate::daemon::holder::Holders;
     use crate::daemon::home::testing::let_others_write;
     use crate::daemon::hub::testing::{PORT, ReadsFail};
+    use crate::daemon::hub::while_a_job_has_them;
     use crate::daemon::keep::Keeper;
     use crate::daemon::keep::testing::Holding;
     use crate::daemon::live::Feed;
@@ -6961,6 +6962,137 @@ mod tests {
             assert!(rest.starts_with(b"HTTP/1.1 200"), "{path}: {rest:?}");
         }
         stop_serving(on.stop, &on.served);
+    }
+
+    /// A daemon started as [`started`] starts one, that took the start of a session: the first job
+    /// over a fresh home waits for the turn at the projections itself, and no later one does.
+    fn started_with_a_session(home: &TestHome) -> Started {
+        let started = started(home);
+        let start = session_start("first");
+        let (status, said) = asked(&started, "POST", "/hooks/claude-code", start.as_bytes());
+        assert_eq!(status, 200, "{said:?}");
+        started
+    }
+
+    /// While a job of the writer has the projections, a hook at the socket is handed to the writer:
+    /// neither its door nor its serving asks for the turn at them. Its answer needs them, and waits
+    /// with the hub free (`hub/turn.rs`).
+    #[test]
+    fn a_hook_at_the_socket_is_handed_while_a_job_has_the_projections() {
+        let home = TestHome::new("hook-no-turn").expect("a home of the test");
+        let started = started_with_a_session(&home);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        let flight = started
+            .hub
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .flight();
+        let answers = while_a_job_has_them(&started.hub, |waiting| {
+            let mut aloft = flight.watch();
+            aloft.borrow_and_update();
+            let hook = hook_of(&started, &stamp_at(1), session_start("s"));
+            let answers = ruled_answer(&runtime, &started, &None, ruling(), hook);
+            assert!(
+                comes(|| aloft.has_changed().unwrap_or(false)),
+                "the hook is handed to the writer"
+            );
+            assert!(
+                comes(|| waiting.count() == 1),
+                "the answer waits for the projections"
+            );
+            assert!(started.hub.try_lock().is_ok(), "the hub is free meanwhile");
+            assert!(answers.try_recv().is_err(), "the hook is not answered yet");
+            answers
+        });
+        let (status, said) = answers.recv_timeout(WAIT).expect("the hook is answered");
+        assert_eq!(status, StatusCode::OK, "{said}");
+    }
+
+    /// A call of the daemon that needs the projections: whether it gave what it is made for.
+    type Needs = Box<dyn FnOnce() -> bool + Send>;
+
+    /// A call that needs the projections waits for the job that has them with the hub free: a
+    /// request that reads, the views that a list and a stream borrow for each judgement, the write
+    /// of a part, what its control observed, and a hook of the spool that a pass took (`hub/turn.rs`).
+    #[test]
+    fn whoever_waits_for_the_projections_leaves_the_hub_free() {
+        let home = TestHome::new("turn-hub-free").expect("a home of the test");
+        let started = started_with_a_session(&home);
+        spooled_at(&home, &stamp_at(1), &session_start("s"));
+        let drain = drain_of(&home, &started);
+        let (hub, proof, reads) = (
+            Arc::clone(&started.hub),
+            started.proof.clone(),
+            axum::extract::Request::builder()
+                .method("GET")
+                .uri("/v1/runs")
+                .header("Host", format!("127.0.0.1:{}", started.port))
+                .header(
+                    "Authorization",
+                    format!("Bearer {}", started.token.as_str()),
+                )
+                .body(Body::empty())
+                .expect("a request of the test"),
+        );
+        let lending = Arc::clone(&started.hub);
+        let (writes, takes) = (
+            Through(Arc::clone(&started.hub)),
+            Through(Arc::clone(&started.hub)),
+        );
+        let calls: [(&str, Needs); 5] = [
+            (
+                "a request that reads",
+                Box::new(move || {
+                    let runtime = tokio::runtime::Runtime::new().expect("a runtime of the test");
+                    let stop = Stop::default();
+                    let answered = answer(&hub, &proof, &stop, &None, ruling(), reads);
+                    runtime.block_on(answered).status() == StatusCode::OK
+                }),
+            ),
+            (
+                "the views of a list and of a stream",
+                Box::new(move || {
+                    let mut lent = false;
+                    lend(&lending, &mut |_| lent = true);
+                    lent
+                }),
+            ),
+            (
+                "the write of a part",
+                Box::new(move || {
+                    let job = |_: &mut dyn crate::daemon::served::Writing| Ok(());
+                    writes.write(Box::new(job)).is_ok()
+                }),
+            ),
+            (
+                "what the control of a part observed",
+                Box::new(move || {
+                    let harness = "claude-code".parse().expect("the name of a harness");
+                    let observed = hive_adapter::observe::Observed::default();
+                    takes.take(&harness, observed, None).is_ok()
+                }),
+            ),
+            (
+                "a hook of the spool",
+                Box::new(move || drain.pass().is_ok_and(|passed| passed.taken == 1)),
+            ),
+        ];
+        for (who, call) in calls {
+            let (ended, ends) = mpsc::channel();
+            while_a_job_has_them(&started.hub, |waiting| {
+                thread::spawn(move || {
+                    let _ = ended.send(call());
+                });
+                assert!(comes(|| waiting.count() == 1), "{who} waits for the turn");
+                assert!(started.hub.try_lock().is_ok(), "{who} leaves the hub free");
+                assert!(ends.try_recv().is_err(), "{who} waits");
+            });
+            let served = ends.recv_timeout(WAIT);
+            assert_eq!(served, Ok(true), "{who} goes on once the job ended");
+        }
     }
 
     /// No job of a daemon has the projections catch up under the lock of the hub, or read the log

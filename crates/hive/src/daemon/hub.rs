@@ -267,6 +267,8 @@ pub use self::follow::{Keeps, with_the_log_followed};
 use self::spawned::{Placing, Spawned, Sums};
 #[cfg(test)]
 pub(crate) use self::turn::has_the_turn;
+#[cfg(test)]
+pub use self::turn::while_a_job_has_them;
 pub use self::turn::with_the_turn;
 use self::turn::{Apart, Turn};
 use super::ahead::{Ahead, Pages};
