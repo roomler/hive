@@ -74,7 +74,7 @@ const DEFINITIONS: &str = "/components/schemas";
 /// `token_needed` where it takes the token of `api.json` only; a method that no route takes, a
 /// path that names no route and a method that the path does not take; a body that does not read
 /// or is too long; a resource that the server does not serve yet, which any route may belong to;
-/// and a fault of the server.
+/// a server that still starts or takes no more work now; and a fault of the server.
 pub fn refusals(route: &Route) -> Vec<ErrorCode> {
     let credential = route.takes != Takes::Code;
     ErrorCode::ALL
@@ -87,6 +87,7 @@ pub fn refusals(route: &Route) -> Vec<ErrorCode> {
             | ErrorCode::BadBody
             | ErrorCode::BodyTooLarge
             | ErrorCode::NotBuilt
+            | ErrorCode::Busy
             | ErrorCode::Internal => true,
             ErrorCode::TokenMissing | ErrorCode::TokenRefused => credential,
             ErrorCode::TokenNeeded => route.takes == Takes::Installation,
@@ -878,12 +879,14 @@ pub(crate) mod tests {
                 .filter_map(|case| case.expect.err())
                 .map(name)
                 .collect();
-            // Any route may belong to a resource that a server does not serve yet.
+            // Any route may belong to a resource that a server does not serve yet, and be asked of one
+            // that still starts.
             needed.extend(
                 [
                     ErrorCode::NotFound,
                     ErrorCode::MethodNotAllowed,
                     ErrorCode::NotBuilt,
+                    ErrorCode::Busy,
                 ]
                 .map(name),
             );
@@ -891,7 +894,7 @@ pub(crate) mod tests {
             let missing: Vec<&String> = needed.difference(&documented).collect();
             assert!(
                 missing.is_empty(),
-                "the route {} does not document {missing:?}, which the door, find, a server that does not serve its resource yet, or the route answers it with: refusals() in document.rs lists every code of the door, of find, of a resource not served yet and of the route",
+                "the route {} does not document {missing:?}, which the door, find, a server that does not serve its resource yet or still starts, or the route answers it with: refusals() in document.rs lists every code of the door, of find, of a resource not served yet, of a server that starts and of the route",
                 route.id
             );
             for (status, answer) in responses
