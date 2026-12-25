@@ -7,6 +7,7 @@
 
 mod alike;
 mod hub;
+mod launching;
 mod rules;
 mod second;
 

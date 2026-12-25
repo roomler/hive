@@ -26,7 +26,7 @@
 use std::io::{self, Read};
 
 use hive_api::contract::command::Accepted;
-use hive_api::contract::error::Problem;
+use hive_api::contract::error::{ErrorCode, Problem};
 use hive_core::id::SessionId;
 
 use crate::cli::client::{
@@ -134,31 +134,62 @@ pub fn act(call: &mut Call<'_, '_>, daemon: &dyn Daemon, action: Action) -> Code
         Ok(session) => session,
         Err(not) => return not.said(call),
     };
-    if action.asks() && !call.parsed.flag("--yes") && !confirmed(call, session) {
+    if action.asks() && !call.parsed.flag("--yes") && !confirmed(call, &question(session)) {
         let command = call.command();
         let _ = writeln!(call.errors, "{command}: {KEPT}");
         return Code::Failed;
     }
-    let commanded = match daemon.command(&action.target(session), b"") {
-        Ok(commanded) => commanded,
-        Err(error) => return call.fault(&unanswered(&error)),
-    };
-    match commanded {
-        Commanded::Accepted(accepted) => {
-            let raw = serde_json::to_value(&accepted).unwrap_or_default();
-            call.show(&raw, |_| action.done(session, &accepted))
-        }
-        Commanded::Conflict(problem) => call.fault(&refused(409, problem)),
-        Commanded::Refused(problem) => call.fault(&refused(422, problem)),
-        Commanded::Other(answered) => {
-            call.fault(&other_of(action.route(), &answered, newer.is_some()))
-        }
-    }
+    let commanded = daemon.command(&action.target(session), b"");
+    let newer = newer.is_some();
+    // A second stop or pause does nothing more, so nothing is said of one that may stand.
+    sent(call, action.route(), commanded, newer, None, |accepted| {
+        action.done(session, accepted)
+    })
 }
 
-/// Asks once more, and reads the answer: `true` for `y` or `yes`.
-fn confirmed(call: &mut Call<'_, '_>, session: SessionId) -> bool {
-    let _ = write!(call.errors, "{}", question(session));
+/// Says what became of a command to `route`: where the daemon took it, what `done` makes of its answer, or
+/// that answer with `--json`, and else the fault. `newer` says whether the daemon is of a later revision.
+///
+/// Where no answer came, or one that does not say what became of the command, the daemon may have taken it.
+/// `may_stand` is said then beside the fault, for a command that does its work twice where it is sent twice.
+pub(super) fn sent(
+    call: &mut Call<'_, '_>,
+    route: &'static str,
+    commanded: io::Result<Commanded>,
+    newer: bool,
+    may_stand: Option<&str>,
+    done: impl FnOnce(&Accepted) -> String,
+) -> Code {
+    let fault = match commanded {
+        Ok(Commanded::Accepted(accepted)) => {
+            let raw = serde_json::to_value(&accepted).unwrap_or_default();
+            return call.show(&raw, |_| done(&accepted));
+        }
+        Ok(Commanded::Conflict(problem)) => return call.fault(&refused(409, problem)),
+        Ok(Commanded::Refused(problem)) => return call.fault(&refused(422, problem)),
+        Ok(Commanded::Other(answered)) => {
+            let fault = other_of(route, &answered, newer);
+            // A problem of the request or of what the daemon serves is said before anything is kept.
+            if matches!(&fault, Fault::Refused { problem, .. }
+                if !matches!(problem.error, ErrorCode::Internal | ErrorCode::Other))
+            {
+                return call.fault(&fault);
+            }
+            fault
+        }
+        Err(error) => unanswered(&error),
+    };
+    let code = call.fault(&fault);
+    if let Some(may_stand) = may_stand {
+        let command = call.command();
+        let _ = writeln!(call.errors, "{command}: {may_stand}");
+    }
+    code
+}
+
+/// Asks `question` on the standard error, and reads the answer: `true` for `y` or `yes`.
+pub(super) fn confirmed(call: &mut Call<'_, '_>, question: &str) -> bool {
+    let _ = write!(call.errors, "{question}");
     let _ = call.errors.flush();
     let line = first_line(call.input);
     let _ = writeln!(call.errors);

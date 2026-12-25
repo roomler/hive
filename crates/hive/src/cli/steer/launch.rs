@@ -1,0 +1,574 @@
+//! `hive steer launch [<folder>]`: a new session of Claude Code that Hive starts, in a folder of a project,
+//! on the person's word.
+//!
+//! It goes in this order, and each step that fails ends the command before the next, with nothing started:
+//!
+//! 1. The daemon of the home is found and its installation read, as for every action (`session.rs`).
+//! 2. The brief is read, from `--brief` or from the file of `--brief-file`.
+//! 3. The folder, that of the words or the one that the shell stands in, is resolved, and the definition
+//!    files say which project works in it (`daemon/defined.rs`, `OfFiles`): those of the home and of the
+//!    checkout that holds the folder, read by the same code as the daemon's. A folder that no project file
+//!    names launches nothing, and the command says which ones are named. The daemon goes by the files of a
+//!    checkout once a session started there. So where the checkout alone names the folder and the daemon does
+//!    not list the project, the command ends here and says so ([`unseen`]). Where it lists the project, it may
+//!    know it from another checkout, which nothing tells the command: then a refusal of the launch has the same
+//!    words beside it.
+//! 4. The person is asked once more, on the standard error, with what the session would be: its project, its
+//!    folder, the tier with its model and its effort as the files give them now, the profile on whose login
+//!    it runs, the sessions that work in the same folder already, and the brief. `--yes` gives the answer
+//!    for a script. It does not go round the daemon's own question whose the launch is
+//!    (`daemon/inbox/sender.rs`): a launch that comes from a process of a session is refused, whatever its
+//!    words.
+//! 5. The launch goes to the daemon as `sessions.launch`, with the ids of the project and of the workspace
+//!    and with the tier where the person named one. The daemon places it, holds it to the budgets and
+//!    searches the brief for secrets, and a refusal of any of them ends the command with 1 and its words.
+//!    Where no answer comes, the daemon may have taken the launch, and a second one would be a second session
+//!    on the same files. So the command says that nobody knows it and where to look ([`MAY_STAND`]), as it
+//!    does of a prompt.
+//!
+//! What the question says of the tier is what the files say, and no promise: a budget can lower it or refuse
+//! the session, and `hive why` shows what was decided. The words of the API name a workspace by an id that
+//! is made of the node and the folder, and no path.
+
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use hive_api::contract::command::Accepted;
+use hive_api::contract::door::BODY_MOST;
+use hive_api::contract::launch::{LaunchBody, PromptBody};
+use hive_api::contract::views::{ProjectPage, SessionPage, SessionState};
+use hive_core::id::{ProjectId, SessionId, WorkspaceId};
+use hive_core::placement::Tier;
+use hive_registry::file::{Disk as FilesOnDisk, Files};
+use hive_registry::registry::Snapshot;
+use hive_router::contract::{For, Policy, Request};
+use hive_router::rules::matcher::matched;
+use hive_router::shadow::writer::OfRoutes;
+
+use super::session::{Daemon, confirmed, sent};
+use crate::cli::client::{Client, Commanded};
+use crate::cli::code::Code;
+use crate::cli::look::{self, Look, named};
+use crate::cli::out::text::printable;
+use crate::cli::words::Call;
+use crate::daemon::defined::{OfFiles, ProjectFolder, folder_there, path_of};
+use crate::daemon::ids::read_ids;
+
+/// The words of the tiers, as the files write them.
+pub const TIERS: &[&str] = &["deep", "standard", "fast", "bulk", "max"];
+
+/// The most bytes of a brief and of a prompt, as the text of JSON in which it travels: what the daemon takes in
+/// one request ([`BODY_MOST`]), less 1 KiB for the other members of the body.
+pub const TEXT_MOST: usize = BODY_MOST - 1024;
+
+/// What the command says where it sent a launch and does not know whether the daemon took it.
+pub const MAY_STAND: &str = "Nobody knows whether the daemon took the launch. Look for a new session at the top of hive sessions, and again after some seconds, before you launch once more: a second launch would be a second session on the same files.";
+
+/// The characters of the brief that the question shows.
+const BRIEF_SHOWN: usize = 160;
+
+/// The folders that a refusal lists at the most.
+const FOLDERS_SHOWN: usize = 8;
+
+/// The variable that names the profile of the harness in a shell.
+const CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
+
+/// What the command says where the person did not answer yes.
+pub const NOT_LAUNCHED: &str =
+    "Nothing was launched: no line said yes. --yes launches without asking.";
+
+/// Where the command runs.
+pub struct Here<'a> {
+    /// The folder that the shell stands in.
+    pub folder: PathBuf,
+    /// The person's folder.
+    pub person: Option<PathBuf>,
+    /// A variable of the environment.
+    pub env: &'a dyn Fn(&str) -> Option<OsString>,
+    /// The files.
+    pub files: &'a dyn Files,
+}
+
+/// Runs the command with the words of `call`, against the daemon of its home.
+pub fn run(call: &mut Call<'_, '_>) -> Code {
+    let folder = match std::env::current_dir() {
+        Ok(folder) => folder,
+        Err(error) => {
+            let words = format!("the folder of the shell is not known: {error}");
+            return said(call, &words, Code::Failed);
+        }
+    };
+    let here = Here {
+        folder,
+        person: std::env::home_dir(),
+        env: &|name| std::env::var_os(name),
+        files: &FilesOnDisk,
+    };
+    match Client::find(call.home) {
+        Ok(client) => launch(call, &client, &here),
+        Err(error) => call.fault(&look::found(call.home, &error)),
+    }
+}
+
+/// Says `words` on the standard error, and gives `code`.
+fn said(call: &mut Call<'_, '_>, words: &str, code: Code) -> Code {
+    let command = call.command();
+    let _ = writeln!(call.errors, "{command}: {words}");
+    code
+}
+
+/// Where a session would run, as the files say.
+struct Where {
+    place: ProjectFolder,
+    /// The path of the project in the tree.
+    project: String,
+    files: OfFiles,
+    snapshot: Arc<Snapshot>,
+    /// Whether the files of the checkout alone name the folder, and none of the home does.
+    of_the_checkout: bool,
+}
+
+/// Runs the command against `daemon`.
+pub fn launch(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> Code {
+    let look = match Look::open(daemon, None) {
+        Ok(look) => look,
+        Err(fault) => return call.fault(&fault),
+    };
+    if let Some(newer) = look.newer() {
+        said(call, &newer, Code::Done);
+    }
+    let brief = match brief(call, here) {
+        Ok(brief) => brief,
+        Err((words, code)) => return said(call, &words, code),
+    };
+    let at = match at(call, here, &look) {
+        Ok(at) => at,
+        Err((words, code)) => return said(call, &words, code),
+    };
+    // The words are held to the names of the tiers by the table of the commands.
+    let tier = call.parsed.one("--tier").and_then(tier_of);
+    if !call.parsed.flag("--yes") {
+        let beside = match beside(&look, at.place.workspace) {
+            Ok(beside) => beside,
+            Err(fault) => return call.fault(&fault),
+        };
+        let question = question(&at, tier, &brief, &beside, here);
+        if !confirmed(call, &question) {
+            return said(call, NOT_LAUNCHED, Code::Failed);
+        }
+    }
+    let body = LaunchBody {
+        project: at.place.project,
+        run: None,
+        role: None,
+        brief,
+        workspace: Some(at.place.workspace),
+        tier,
+    };
+    let body = serde_json::to_vec(&body).unwrap_or_default();
+    let commanded = daemon.command("/v1/sessions", &body);
+    let may_be_unseen = at.of_the_checkout && matches!(commanded, Ok(Commanded::Refused(_)));
+    let (newer, may_stand) = (look.is_newer(), Some(MAY_STAND));
+    let done = |accepted: &Accepted| {
+        // The event names the session. Where it does not read, the launch stands all the same.
+        let path = format!("/v1/events/{}", accepted.event);
+        let event = look.ask("events.get", &path).ok();
+        let session = event.and_then(|raw| raw["item"]["event"]["session"].as_str()?.parse().ok());
+        launched(session, &accepted.event.to_string())
+    };
+    let code = sent(call, "sessions.launch", commanded, newer, may_stand, done);
+    if may_be_unseen {
+        let words = format!(
+            "Where it does not know the folder: {}",
+            unseen(at.place.folder.as_str())
+        );
+        return said(call, &words, code);
+    }
+    code
+}
+
+/// What the command says of a launch that the daemon recorded.
+fn launched(session: Option<SessionId>, event: &str) -> String {
+    let Some(session) = session else {
+        return format!(
+            "The launch is recorded as the event {event}, and the daemon now starts the session. hive sessions lists it once it has started, and where the start fails, the daemon's log says so.\n"
+        );
+    };
+    let id = named::shown(session);
+    let mut words = format!(
+        "The launch is recorded as the event {event}, and the daemon now starts the session {session}. Where the start fails, the daemon's log says so.\n"
+    );
+    for (command, does) in [
+        ("hive sessions".to_owned(), "lists it once it has started"),
+        (
+            format!("hive why {id}"),
+            "says on which model it runs, and why",
+        ),
+        (
+            format!("hive steer prompt {id}"),
+            "gives it its next prompt",
+        ),
+        (format!("hive steer stop {id}"), "ends it"),
+    ] {
+        let _ = writeln!(words, "  {command:<26}  {does}");
+    }
+    words
+}
+
+/// Why a step ends the command: its words and its code.
+type Not = (String, Code);
+
+/// The brief of the words: the text of `--brief`, or what the file of `--brief-file` holds.
+fn brief(call: &Call<'_, '_>, here: &Here<'_>) -> Result<String, Not> {
+    let text = match (call.parsed.one("--brief"), call.parsed.one("--brief-file")) {
+        (Some(text), None) => text.to_owned(),
+        (None, Some(file)) => {
+            let not = |why: &str| {
+                (
+                    format!("The file {} of the brief {why}.", printable(file)),
+                    Code::Failed,
+                )
+            };
+            let opened = std::fs::File::open(here.folder.join(file));
+            let opened = opened.map_err(|error| not(&format!("does not open: {error}")))?;
+            let mut bytes = Vec::new();
+            (opened.take(BODY_MOST as u64).read_to_end(&mut bytes))
+                .map_err(|error| not(&format!("does not read: {error}")))?;
+            // The reading stopped there, maybe in the middle of a character.
+            if bytes.len() > TEXT_MOST {
+                return Err(too_long());
+            }
+            String::from_utf8(bytes).map_err(|_| not("is no text in UTF-8"))?
+        }
+        _ => {
+            return Err((
+                "A session starts with a brief: give it with --brief, or with --brief-file."
+                    .to_owned(),
+                Code::Words,
+            ));
+        }
+    };
+    if text.trim().is_empty() {
+        return Err(("The brief is empty.".to_owned(), Code::Words));
+    }
+    if is_too_long(&text) {
+        return Err(too_long());
+    }
+    Ok(text)
+}
+
+/// A brief that is too long.
+fn too_long() -> Not {
+    let words = format!(
+        "The brief is longer than {} KiB, the most that is sent at once. Put it into a file of the folder, and name that file in the brief.",
+        TEXT_MOST / 1024
+    );
+    (words, Code::Words)
+}
+
+/// Whether a text is longer than what goes to the daemon at once.
+fn is_too_long(text: &str) -> bool {
+    serde_json::to_string(text).map_or(true, |sent| sent.len() > TEXT_MOST)
+}
+
+/// The place in the folder of the words, or in that of the shell.
+fn at(call: &Call<'_, '_>, here: &Here<'_>, look: &Look<'_>) -> Result<Where, Not> {
+    let named = call.parsed.one("<folder>").map(Path::new);
+    let path = named.map_or_else(|| here.folder.clone(), |folder| here.folder.join(folder));
+    let shown = printable(&path.display().to_string()).into_owned();
+    let Some(folder) = folder_there(&path) else {
+        let words = format!("There is no folder {shown} on this node.");
+        return Err((words, Code::NotThere));
+    };
+    let ids = match read_ids(call.home) {
+        Ok(Some(ids)) if ids.node == look.installation.typed.node => ids,
+        Ok(_) => {
+            return Err((
+                "The daemon that answers is not the one of this home, so nothing says what the files of this home declare for it.".to_owned(),
+                Code::Failed,
+            ));
+        }
+        Err(error) => return Err((error.to_string(), Code::Failed)),
+    };
+    let workspace = folder.workspace(ids.node);
+    let is_named = |places: &[ProjectFolder]| places.iter().any(|one| one.workspace == workspace);
+    let of_the_home = OfFiles::read(call.home, ids, here.files, here.person.clone());
+    let of_the_checkout = !is_named(&of_the_home.folders(&of_the_home.snapshot()));
+    let files = of_the_home.with_the_checkout_of(&folder, here.files);
+    let snapshot = files.snapshot();
+    let places = files.folders(&snapshot);
+    let Some(place) = places.iter().find(|place| place.workspace == workspace) else {
+        return Err((nowhere(&snapshot, &shown, &places), Code::NotThere));
+    };
+    if of_the_checkout {
+        let listed = look.get::<ProjectPage>("projects.list", "/v1/projects", &[]);
+        let listed = listed.map_err(|fault| (fault.sentence(), fault.code()))?;
+        let mut listed = listed.typed.items.iter();
+        if !listed.any(|one| one.project.id == place.project) {
+            return Err((unseen(&shown), Code::NotThere));
+        }
+    }
+    Ok(Where {
+        project: project_named(&snapshot, place.project),
+        place: place.clone(),
+        files,
+        snapshot,
+        of_the_checkout,
+    })
+}
+
+/// What the command says where the file of a repository alone names the folder and the daemon may not have read
+/// that file.
+fn unseen(folder: &str) -> String {
+    format!(
+        "Only the project file of its repository names the folder {folder}, and the daemon goes by that file once a session that Hive follows started there. Start claude in that folder once yourself, and launch again after its first answer. Or name the folder in a project file of the home."
+    )
+}
+
+/// The project as the person names it: its path in the tree, or its id where no file declares it.
+fn project_named(snapshot: &Snapshot, id: ProjectId) -> String {
+    path_of(snapshot, id).unwrap_or_else(|| id.to_string())
+}
+
+/// What the command says of a folder that no project file names, with the folders that are named.
+fn nowhere(snapshot: &Snapshot, folder: &str, places: &[ProjectFolder]) -> String {
+    let mut words = format!(
+        "No project file names the folder {folder}, neither in this home nor in the repository that holds it, and a session is launched in a folder of a project alone."
+    );
+    if places.is_empty() {
+        words.push_str(" No folder is named yet: the file projects/<name>/project.toml in the home names one as a [[workspace]]. hive check says where a file is wrong.");
+        return words;
+    }
+    words.push_str(" These are named:");
+    for place in places.iter().take(FOLDERS_SHOWN) {
+        let project = project_named(snapshot, place.project);
+        let _ = write!(
+            words,
+            "\n  {}  {}",
+            printable(&project),
+            printable(place.folder.as_str())
+        );
+    }
+    if let Some(more) = places.len().checked_sub(FOLDERS_SHOWN).filter(|n| *n > 0) {
+        let _ = write!(words, "\n  and {more} more");
+    }
+    words.push_str(
+        "\nName one of them, or add the folder to its project file as a [[workspace]]. hive check says where a file is wrong.",
+    );
+    words
+}
+
+/// The live sessions that work in the workspace.
+fn beside(look: &Look<'_>, workspace: WorkspaceId) -> Result<Vec<SessionId>, look::Fault> {
+    let mut found = Vec::new();
+    let mut next: Option<String> = None;
+    loop {
+        let mut params = vec![("limit", "200".to_owned())];
+        params.extend(next.take().map(|next| ("next", next)));
+        let page = look.get::<SessionPage>("sessions.list", "/v1/sessions", &params)?;
+        let live = page.typed.items.iter().filter(|view| {
+            view.session.placement.workspace() == workspace
+                && !matches!(view.state, SessionState::Ended | SessionState::Lost)
+        });
+        found.extend(live.map(|view| view.session.id));
+        match page.typed.next {
+            Some(token) => next = Some(token.as_str().to_owned()),
+            None => return Ok(found),
+        }
+    }
+}
+
+/// The question that a launch asks once more, on the standard error.
+fn question(
+    at: &Where,
+    tier: Option<Tier>,
+    brief: &str,
+    beside: &[SessionId],
+    here: &Here<'_>,
+) -> String {
+    let mut words = String::from("A new session of Claude Code, which Hive starts:\n");
+    let mut row = |name: &str, says: &str| {
+        let _ = writeln!(words, "  {name:<8} {says}");
+    };
+    row("project", &printable(&at.project));
+    row("folder", &printable(at.place.folder.as_str()));
+    row("runs on", &runs_on(at, tier));
+    row("profile", &profile(here));
+    if !beside.is_empty() {
+        let first: Vec<String> = beside
+            .iter()
+            .take(3)
+            .map(|one| named::shown(*one))
+            .collect();
+        let more = if beside.len() > 3 { ", ..." } else { "" };
+        row(
+            "beside",
+            &format!(
+                "{} in this folder already, on the same files: {}{more}",
+                if beside.len() == 1 {
+                    "1 session that works".to_owned()
+                } else {
+                    format!("{} sessions that work", beside.len())
+                },
+                first.join(", ")
+            ),
+        );
+    }
+    let mut lines = brief.trim().lines();
+    let first_line = lines.next().unwrap_or_default();
+    let shown: String = first_line.chars().take(BRIEF_SHOWN).collect();
+    let is_whole = shown.len() == brief.trim().len();
+    let more = match lines.count() {
+        0 => String::new(),
+        1 => ", and 1 more line that is not shown".to_owned(),
+        more => format!(", and {more} more lines that are not shown"),
+    };
+    let rest = format!(" ... ({} characters in all{more})", brief.chars().count());
+    row(
+        "brief",
+        &format!("{}{}", printable(&shown), if is_whole { "" } else { &rest }),
+    );
+    words.push_str(
+        "It works there by itself, and asks you in the inbox where it needs a permission. A budget can lower its tier or refuse it. Where none holds it, only you stop what it spends, and the daemon's log says so.\nType yes to launch it: ",
+    );
+    words
+}
+
+/// The tier with its model and its effort, as the files give them now.
+fn runs_on(at: &Where, tier: Option<Tier>) -> String {
+    let mut request = Request::new(For::Launch, at.place.project);
+    request.workspaces = vec![at.place.workspace];
+    let policy = match at.files.policy(&at.snapshot, &request, &at.place.folder) {
+        OfRoutes::By(policy) => policy,
+        OfRoutes::NoRoutes => return "nothing: no file gives a tier".to_owned(),
+        OfRoutes::Waits(why) => {
+            return format!(
+                "nothing until a file is mended: {}",
+                printable(&why.to_string())
+            );
+        }
+    };
+    let (tier, by) = match tier {
+        Some(tier) => (tier, "by your word"),
+        None => (matched(&policy, &request).tier, "by your router file"),
+    };
+    format!("{}, {by}{}", tier_name(tier), dial(&policy, tier))
+}
+
+/// The model and the effort of a tier on the harness.
+fn dial(policy: &Policy, tier: Tier) -> String {
+    match policy.dial(&hive_claude::adapter::harness(), tier) {
+        None => ", which has no model on Claude Code there".to_owned(),
+        Some(dial) => {
+            let model = dial.model.reported();
+            match &dial.effort {
+                Some(effort) => format!(
+                    ": the model {} at the effort {}",
+                    printable(&model),
+                    printable(&effort.reported())
+                ),
+                None => format!(": the model {}", printable(&model)),
+            }
+        }
+    }
+}
+
+/// The profile on whose login the session runs: the default one, as the daemon chooses it
+/// (`daemon/launching/first.rs`), whatever the shell names.
+fn profile(here: &Here<'_>) -> String {
+    let default = here.person.as_ref().map(|person| person.join(".claude"));
+    let named = (here.env)(CONFIG_DIR).map(PathBuf::from);
+    let other = named.is_some_and(|named| !named.as_os_str().is_empty() && Some(named) != default);
+    let mut words =
+        "the default one of Claude Code, and it uses the account that is signed in there"
+            .to_owned();
+    if other {
+        let _ = write!(
+            words,
+            ", and not the one that {CONFIG_DIR} names in this shell"
+        );
+    }
+    words
+}
+
+/// The tier of a word of [`TIERS`].
+fn tier_of(word: &str) -> Option<Tier> {
+    hive_registry::kinds::router::tier_of(word)
+}
+
+/// The word of a tier.
+fn tier_name(tier: Tier) -> &'static str {
+    match tier {
+        Tier::Deep => "deep",
+        Tier::Standard => "standard",
+        Tier::Fast => "fast",
+        Tier::Bulk => "bulk",
+        Tier::Max => "max",
+    }
+}
+
+/// `hive steer prompt <session> <text>`: the next prompt of a session that Hive launched, against the
+/// daemon of the home.
+pub fn run_prompt(call: &mut Call<'_, '_>) -> Code {
+    match Client::find(call.home) {
+        Ok(client) => prompt(call, &client),
+        Err(error) => call.fault(&look::found(call.home, &error)),
+    }
+}
+
+/// Sends the prompt of the words to `daemon`. It asks nothing once more: the session gets a prompt as it
+/// would in its own terminal.
+pub fn prompt(call: &mut Call<'_, '_>, daemon: &dyn Daemon) -> Code {
+    let look = match Look::open(daemon, None) {
+        Ok(look) => look,
+        Err(fault) => return call.fault(&fault),
+    };
+    if let Some(newer) = look.newer() {
+        said(call, &newer, Code::Done);
+    }
+    let session = match named::session(&look, call.parsed.one("<session>").unwrap_or_default()) {
+        Ok(session) => session,
+        Err(not) => return not.said(call),
+    };
+    let text = call.parsed.one("<text>").unwrap_or_default().to_owned();
+    if text.trim().is_empty() {
+        return said(call, "The prompt is empty.", Code::Words);
+    }
+    if is_too_long(&text) {
+        let words = format!(
+            "The prompt is longer than {} KiB, the most that is sent at once. Put it into a file of the folder of the session, and name that file in the prompt.",
+            TEXT_MOST / 1024
+        );
+        return said(call, &words, Code::Words);
+    }
+    let body = serde_json::to_vec(&PromptBody { text }).unwrap_or_default();
+    let target = format!("/v1/sessions/{session}/prompt");
+    let commanded = daemon.command(&target, &body);
+    let newer = look.is_newer();
+    let may_stand = prompt_may_stand(session);
+    let done = |accepted: &Accepted| {
+        format!(
+            "The prompt into the session {session} is recorded as the event {}, and the daemon now sends it. hive sessions shows its state, and where it was not sent, the daemon's log says so.\n",
+            accepted.event
+        )
+    };
+    sent(
+        call,
+        "sessions.prompt",
+        commanded,
+        newer,
+        Some(&may_stand),
+        done,
+    )
+}
+
+/// What the command says where it sent a prompt and does not know whether the daemon took it.
+pub fn prompt_may_stand(session: SessionId) -> String {
+    format!(
+        "Nobody knows whether the daemon took the prompt. Look first with hive transcript {}: sent again, it may go in twice.",
+        named::shown(session)
+    )
+}
