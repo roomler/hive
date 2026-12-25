@@ -19,7 +19,7 @@ Row `kind`. The current version of each kind of the ledger of kinds, by its gold
 | `agent.started` | agent, version 1 | [crates/hive-core/golden/agent.started/v1.jsonl](../../crates/hive-core/golden/agent.started/v1.jsonl) | tested |
 | `analysis.finding_recorded` | analysis, version 2 | [crates/hive-core/golden/analysis.finding_recorded/v2.jsonl](../../crates/hive-core/golden/analysis.finding_recorded/v2.jsonl) | tested |
 | `analysis.proposal_decided` | analysis, version 1 | [crates/hive-core/golden/analysis.proposal_decided/v1.jsonl](../../crates/hive-core/golden/analysis.proposal_decided/v1.jsonl) | tested |
-| `analysis.proposal_made` | analysis, version 1 | [crates/hive-core/golden/analysis.proposal_made/v1.jsonl](../../crates/hive-core/golden/analysis.proposal_made/v1.jsonl) | tested |
+| `analysis.proposal_made` | analysis, version 2 | [crates/hive-core/golden/analysis.proposal_made/v2.jsonl](../../crates/hive-core/golden/analysis.proposal_made/v2.jsonl) | tested |
 | `artifact.produced` | artifact, version 1 | [crates/hive-core/golden/artifact.produced/v1.jsonl](../../crates/hive-core/golden/artifact.produced/v1.jsonl) | tested |
 | `budget.reached` | budget, version 1 | [crates/hive-core/golden/budget.reached/v1.jsonl](../../crates/hive-core/golden/budget.reached/v1.jsonl) | tested |
 | `budget.refused` | budget, version 2 | [crates/hive-core/golden/budget.refused/v2.jsonl](../../crates/hive-core/golden/budget.refused/v2.jsonl) | tested |
@@ -178,17 +178,17 @@ Row `command`. Each command of the table of commands that is in the binary, by i
 | `hook` | phase 1, B12 | none | [crates/hive/src/cli/hook/tests.rs](../../crates/hive/src/cli/hook/tests.rs) | tested |
 | `import` | phase 1, B13 | none | [crates/hive/src/import/command.rs](../../crates/hive/src/import/command.rs) | tested |
 | `inbox` | phase 1, B15 | [crates/hive/fixtures/cli/cache.txt](../../crates/hive/fixtures/cli/cache.txt) | [crates/hive/src/cli/inbox/mod.rs](../../crates/hive/src/cli/inbox/mod.rs) | tested |
-| `jobs` | phase 2, B34 | [crates/hive/fixtures/cli/cache.txt](../../crates/hive/fixtures/cli/cache.txt) | [crates/hive/src/cli/jobs/tests.rs](../../crates/hive/src/cli/jobs/tests.rs) | tested |
+| `jobs` | phase 2, B34 | [crates/hive/fixtures/cli/cache.txt](../../crates/hive/fixtures/cli/cache.txt) | [crates/hive/src/cli/jobs/start.rs](../../crates/hive/src/cli/jobs/start.rs) | tested |
 | `node` | phase 4, B53 | none | [crates/hive/src/cli/steer/tests/second.rs](../../crates/hive/src/cli/steer/tests/second.rs) | waits for B53 |
 | `nodes` | phase 4, B54 | none | [crates/hive/src/cli/status/mod.rs](../../crates/hive/src/cli/status/mod.rs) | waits for B54 |
 | `open` | phase 1, B17 | none | [crates/hive/src/cli/open/mod.rs](../../crates/hive/src/cli/open/mod.rs) | tested |
 | `plan` | phase 3, B45 | none | none | waits for B45 |
 | `preflight` | phase 3, B45 | none | none | waits for B45 |
 | `project` | phase 2, B27 | none | [crates/hive/src/cli/cost/mod.rs](../../crates/hive/src/cli/cost/mod.rs) | tested |
-| `proposals` | phase 2, B37 | none | none | waits for B37 |
+| `proposals` | phase 2, B37 | none | [crates/hive/src/cli/jobs/start.rs](../../crates/hive/src/cli/jobs/start.rs) | waits for B37 |
 | `related` | phase 5, B64 | none | none | waits for B64 |
 | `rotate` | phase 2, B35 | none | [crates/hive/tests/canary.rs](../../crates/hive/tests/canary.rs) | waits for B35 |
-| `router` | phase 1, B19 | none | [crates/hive/src/cli/mod.rs](../../crates/hive/src/cli/mod.rs) | tested |
+| `router` | phase 1, B19 | none | [crates/hive/src/cli/hook/tests.rs](../../crates/hive/src/cli/hook/tests.rs) | tested |
 | `rules` | phase 1, B28 | none | [crates/hive/src/cli/rules/tests.rs](../../crates/hive/src/cli/rules/tests.rs) | tested |
 | `run` | phase 3, B43 | none | [crates/hive/src/cli/status/mod.rs](../../crates/hive/src/cli/status/mod.rs) | waits for B43 |
 | `runs` | phase 1, B15 | [crates/hive/fixtures/cli/cache.txt](../../crates/hive/fixtures/cli/cache.txt) | [crates/hive/src/cli/mod.rs](../../crates/hive/src/cli/mod.rs) | tested |
@@ -248,7 +248,7 @@ Row `definition`. Each kind of the registry, by a sketch of the docs that loads 
 | `sanitizer` | none | none | waits for B30 |
 | `schedule` | none | none | waits for B47 |
 | `swarm` | none | none | waits for B43 |
-| `template` | none | none | waits for B46 |
+| `template` | [crates/hive-registry/tests/sketches.txt](../../crates/hive-registry/tests/sketches.txt) | none | tested |
 | `workflow` | none | none | waits for B44 |
 
 ## Capabilities
@@ -355,6 +355,7 @@ Row `skipped`. Each test that a cfg of a system leaves out on some system, by it
 | `hive a_killed_daemon_of_a_starter_comes_again_and_a_stopped_one_does_not` | windows | [crates/hive/tests/daemon/restart.rs](../../crates/hive/tests/daemon/restart.rs) | The starter of the task of Windows starts a daemon that was killed again, and one that was stopped not: it ends with the stop, before the command does. |
 | `hive a_link_and_the_folder_behind_it_that_are_gone_are_said_in_one_line` | unix | [crates/hive/tests/setup/look.rs](../../crates/hive/tests/setup/look.rs) | The record of setup names a link, and the home's own record is of the folder behind it: where both are deleted, one line says so of both. |
 | `hive a_link_in_the_place_of_a_folder_leaves_the_main_checkout_of_the_worktree` | unix | [crates/hive/src/daemon/placing/files.rs](../../crates/hive/src/daemon/placing/files.rs) | A link that leads out of the worktree makes no other work of it. |
+| `hive a_link_in_the_place_of_a_mark_or_of_the_folder_is_left_alone` | unix | [crates/hive/src/scheduler/tests.rs](../../crates/hive/src/scheduler/tests.rs) | What a link leads to is not Hive's: it is not read as a mark, made or taken away. |
 | `hive a_link_is_passed_over_and_a_file_that_others_may_write_is_kept_out` | unix | [crates/hive/src/import/archive/tests.rs](../../crates/hive/src/import/archive/tests.rs) | no reason given |
 | `hive a_link_of_a_repository_is_not_followed_and_one_of_the_person_is` | unix | [crates/hive/src/daemon/placing/types.rs](../../crates/hive/src/daemon/placing/types.rs) | On Windows a link is made only by a person whom the system allows it. |
 | `hive a_link_on_the_way_to_a_listed_folder_is_judged_as_itself` | unix | [crates/hive/src/import/folders.rs](../../crates/hive/src/import/folders.rs) | D48, finding N1 of the narrow check of the seventh round of B13, on the systems with file modes. A link on the way to a listed folder is judged as itself: one that another account than the user or root owns is refused, through the seam of the user, as any entry of another account is. The folder of a link that the way passes through, which lies on neither the path as listed nor the canonical path, is held to the rule of a folder above: one that every user may write refuses the listed folder, and the refusal names it, and with the sticky bit it is taken. |
@@ -370,6 +371,8 @@ Row `skipped`. Each test that a cfg of a system leaves out on some system, by it
 | `hive a_mark_on_a_file_that_its_group_may_write_goes_by_the_accounts_as_well` | unix | [crates/hive/src/import/importer.rs](../../crates/hive/src/import/importer.rs) | The judgement of a transcript whose group may write it rests on the accounts, and a change of them changes nothing on the file: a mark of an older build on such a file goes only where the accounts did not change since before the first folder was listed, and where the system tells that. Where the group may not write the file, the accounts say nothing of it. |
 | `hive a_mark_on_a_folder_that_is_held_between_the_walk_and_the_reads_stays` | windows | [crates/hive/src/import/importer.rs](../../crates/hive/src/import/importer.rs) | A mark that stands on a folder as a program comes to hold it between the walk and the reads is not lost: the walk handed it to each transcript under the folder, and each keeps it while it waits, so what was written while the folder was refused is passed over after the hold. |
 | `hive a_mark_that_an_account_of_the_group_set_stays_when_the_account_leaves_it` | target_os = "linux" | [crates/hive/src/import/importer.rs](../../crates/hive/src/import/importer.rs) | Another account that shares the group of the user may write a transcript at the first look, which refuses and marks it, and leaves the group then, which leaves no trace on the file. The mark is right, and it stays in the home of an older build, which says nothing of why it was set. |
+| `hive a_mark_that_does_not_go_is_told_and_starts_its_job_once` | unix | [crates/hive/src/scheduler/tests.rs](../../crates/hive/src/scheduler/tests.rs) | A mark that does not go starts its job once for each start of the daemon, and the person is told. Once it goes, the next one counts. |
+| `hive a_mark_that_nobody_can_look_at_while_its_job_begins_starts_it_once` | unix | [crates/hive/src/scheduler/tests.rs](../../crates/hive/src/scheduler/tests.rs) | The folder cannot be searched at the one look at which the timer fires. |
 | `hive a_marked_folder_keeps_its_mark_while_a_transcript_under_it_is_not_looked_at` | unix | [crates/hive/src/import/importer.rs](../../crates/hive/src/import/importer.rs) | D104 (a), the probe of the re-check of #415. A transcript under a marked folder whose owner took away its search right neither opens nor is looked at, so it is refused with no identity, and the folder keeps its mark: once the folder may be searched again, the transcript takes the mark, so the line written while the folder was refused is passed over, and a later line is read. |
 | `hive a_missing_path_value_is_made_to_expand_and_undo_removes_it` | windows | [crates/hive/src/setup/path/mod.rs](../../crates/hive/src/setup/path/mod.rs) | no reason given |
 | `hive a_name_beyond_ascii_shows_on_a_console_of_any_code_page` | windows, by mod windows | [crates/hive/tests/cli/console.rs](../../crates/hive/tests/cli/console.rs) | no reason given |

@@ -1927,13 +1927,31 @@
     {
       "properties": {
         "data": {
-          "$ref": "#/$defs/analysis.proposal_made"
+          "$ref": "#/$defs/analysis.proposal_made.v1"
         },
         "kind": {
           "const": "analysis.proposal_made"
         },
         "version": {
           "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data"
+      ]
+    },
+    {
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/analysis.proposal_made"
+        },
+        "kind": {
+          "const": "analysis.proposal_made"
+        },
+        "version": {
+          "const": 2
         }
       },
       "required": [
@@ -9654,7 +9672,7 @@
       ]
     },
     "analysis.proposal_made": {
-      "description": "A change to a definition as it was proposed, without its decision. A leaf type: the facts\nof the event proposal made.\n\nIt names at least one finding, each once and in order, and it reverts another proposal than\nitself. A proposal for the person's own instruction file belongs to no project, and is seen\nby nobody else, so only a detector of the installation's own makes one\n([`ProposedChangeFields::made_by`]). Serialised as its fields,\n`{\"id\":\"<id>\",\"project\":\"<id>\",\"target\":{\"kind\":\"beyond\"},\"findings\":[\"<id>\"],\"diff\":\"sha256:...\",\"effect\":\"sha256:...\",\"saving_per_day\":null,\"reverts\":null}`.",
+      "description": "A change to a definition as it was proposed, without its decision. A leaf type: the facts\nof the event proposal made.\n\nIt names at least one finding, each once and in order, and it reverts another proposal than\nitself. A proposal for the person's own instruction file belongs to no project, and is seen\nby nobody else, so only a detector of the installation's own makes one\n([`ProposedChangeFields::made_by`]). Serialised as its fields,\n`{\"id\":\"<id>\",\"project\":\"<id>\",\"target\":{\"kind\":\"beyond\"},\"findings\":[\"<id>\"],\"diff\":\"sha256:...\",\"effect\":\"sha256:...\",\"saving_per_day\":null,\"reverts\":null}`,\nand with `\"repository\":\"...\"` at its end where it names one.",
       "type": "object",
       "properties": {
         "diff": {
@@ -9689,6 +9707,10 @@
             }
           ]
         },
+        "repository": {
+          "description": "The repository in which the file of the diff lies, by the full id of its first commit: the one\nat which the first parents of the commit that is checked out end. Every clone and every worktree\nthat has the same history checked out gives the same one, and a history that was merged in does\nnot change it. It is left out, and never `null`, where nobody can say: for a file in no\nrepository, and in a shallow clone, whose oldest commit only looks like a first one.",
+          "$ref": "#/$defs/ExternalId"
+        },
         "reverts": {
           "description": "The accepted proposal it undoes, for a revert proposed after no effect appeared.",
           "anyOf": [
@@ -9702,6 +9724,79 @@
         },
         "saving_per_day": {
           "description": "The saving it expects per day, by which proposals are ranked, or `None` where it names\nnone.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Money"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "target": {
+          "description": "What it changes.",
+          "$ref": "#/$defs/Target"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "target",
+        "findings",
+        "diff",
+        "effect",
+        "repository"
+      ]
+    },
+    "analysis.proposal_made.v1": {
+      "description": "The first version of `analysis.proposal_made`, which this build writes for a proposal that names no\nrepository and reads through the upcast of the second. Serialised as the second is, without its\nrepository.",
+      "type": "object",
+      "properties": {
+        "diff": {
+          "description": "The change, as a diff, as a body.",
+          "$ref": "#/$defs/BodyRef"
+        },
+        "effect": {
+          "description": "The effect expected and the number that will show whether it worked, as a body.",
+          "$ref": "#/$defs/BodyRef"
+        },
+        "findings": {
+          "description": "The findings behind it, by id, in ascending order.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FindingId"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "id": {
+          "description": "The proposal's id.",
+          "$ref": "#/$defs/ProposalId"
+        },
+        "project": {
+          "description": "The project it is listed in, or `None` for a proposal for the person's own instruction file.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reverts": {
+          "description": "The accepted proposal it undoes.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProposalId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "saving_per_day": {
+          "description": "The saving it expects per day, or `None` where it names none.",
           "anyOf": [
             {
               "$ref": "#/$defs/Money"

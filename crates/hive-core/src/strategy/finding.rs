@@ -187,13 +187,15 @@ pub fn any_proposed_change_fields() -> impl Strategy<Value = ProposedChangeField
         findings,
     );
     let rest = (body_ref(), body_ref(), of(money()), of(id(ProposalId::new)));
+    let rest = (rest, of(external_id()));
     (head, rest)
         .prop_flat_map(|((id, project, target, findings), rest)| {
-            let reverts = prop_oneof![3 => Just(rest.3), 1 => Just(Some(id))];
+            let reverts = prop_oneof![3 => Just(rest.0.3), 1 => Just(Some(id))];
             (Just((id, project, target, findings, rest)), reverts)
         })
         .prop_map(
-            |((id, project, target, findings, (diff, effect, saving_per_day, _)), reverts)| {
+            |((id, project, target, findings, (rest, repository)), reverts)| {
+                let (diff, effect, saving_per_day, _) = rest;
                 ProposedChangeFields {
                     id,
                     project,
@@ -203,6 +205,7 @@ pub fn any_proposed_change_fields() -> impl Strategy<Value = ProposedChangeField
                     effect,
                     saving_per_day,
                     reverts,
+                    repository,
                 }
             },
         )

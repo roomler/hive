@@ -11,7 +11,7 @@
 //! on record, and that a revert names an accepted proposal span two events, and are the findings
 //! of a projection. Only Hive writes these kinds, and none of them has a key.
 
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -19,13 +19,13 @@ use super::kind::{read_kind, sealed};
 use super::{Depth, EventError, EventFields, Keying, Kind, Version, Who};
 use crate::actor::Actor;
 use crate::body::BodyRef;
-use crate::cost::Count;
+use crate::cost::{Count, Money};
 use crate::decider::PersonDecider;
 use crate::finding::{
     FailureClass, Finder, Finding, FindingId, ProposalDecision, ProposalDecisionFields, ProposalId,
-    ProposalVerdict, ProposedChange, StepRef, Topic,
+    ProposalVerdict, ProposedChange, ProposedChangeFields, StepRef, Target, Topic,
 };
-use crate::id::{AgentId, ExternalId, RunId, WorkspaceId};
+use crate::id::{AgentId, ExternalId, ProjectId, RunId, WorkspaceId};
 use crate::spine::AgentRole;
 
 /// Who may record a finding or make a proposal: a detector, which is a rule, in an envelope that
@@ -140,10 +140,16 @@ impl Kind for FindingV1 {
 /// detector made it, and the proposal's project says where it is listed. They can differ, since a
 /// detector is inherited down the tree and a proposal can move a fact to a parent. A proposal that
 /// names no project, for the person's own file, is made by a detector of the installation's own
-/// ([`made_by`](crate::finding::ProposedChangeFields::made_by)). Serialised as its fields.
+/// ([`made_by`](crate::finding::ProposedChangeFields::made_by)).
+///
+/// The second version adds the repository of the file, since a project can span several and the diff
+/// names the path below the root of one. A proposal is written in the lowest version that holds it: one
+/// that names no repository in the first, byte for byte as before the second, and one that names it in
+/// the second. Serialised as its fields.
 impl Kind for ProposedChange {
     const NAME: &'static str = "analysis.proposal_made";
-    const VERSION: Version = Version::FIRST;
+    const VERSION: Version = SECOND;
+    const OLDEST: Version = Version::FIRST;
     const DEPTH: (Depth, Depth) = (Depth::Installation, Depth::Turn);
     const WHO: Who = Who::Either;
     const KEYING: Keying = Keying::Unkeyed;
@@ -154,6 +160,93 @@ impl Kind for ProposedChange {
         let by = by_rule_or_agent(event)?;
         self.made_by(by).map_err(EventError::Finding)
     }
+
+    /// The first version for a proposal that names no repository, and the second for one that does.
+    fn version(&self) -> Version {
+        if self.repository.is_none() {
+            Version::FIRST
+        } else {
+            SECOND
+        }
+    }
+
+    /// The second version has the repository, as this build writes it for a proposal that names one
+    /// alone.
+    fn schema(generator: &mut SchemaGenerator) -> Schema {
+        let mut schema = Self::json_schema(generator);
+        let required = schema.get_mut("required");
+        if let Some(required) = required.and_then(serde_json::Value::as_array_mut) {
+            required.push("repository".into());
+        }
+        schema
+    }
+
+    /// The first version, which this build writes for every proposal that names no repository.
+    fn older_schemas(generator: &mut SchemaGenerator) -> Vec<(Version, Schema)> {
+        vec![(Version::FIRST, ProposedChangeV1::json_schema(generator))]
+    }
+
+    /// The first version: nobody said in which repository the file lies.
+    fn upcast(version: Version, data: &RawValue) -> Result<Self, EventError> {
+        let old: ProposedChangeV1 = read_kind(version, data)?;
+        let fields = ProposedChangeFields {
+            id: old.id,
+            project: old.project,
+            target: old.target,
+            findings: old.findings,
+            diff: old.diff,
+            effect: old.effect,
+            saving_per_day: old.saving_per_day,
+            reverts: old.reverts,
+            repository: None,
+        };
+        Self::new(fields).map_err(|error| EventError::Data {
+            kind: Self::NAME,
+            reason: error.to_string(),
+        })
+    }
+}
+
+/// The second version of `analysis.proposal_made`, which names the repository of the file.
+const SECOND: Version = match Version::new(2) {
+    Some(version) => version,
+    None => Version::FIRST,
+};
+
+/// The first version of `analysis.proposal_made`, which this build writes for a proposal that names no
+/// repository and reads through the upcast of the second. Serialised as the second is, without its
+/// repository.
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ProposedChangeV1 {
+    /// The proposal's id.
+    id: ProposalId,
+    /// The project it is listed in, or `None` for a proposal for the person's own instruction file.
+    project: Option<ProjectId>,
+    /// What it changes.
+    target: Target,
+    /// The findings behind it, by id, in ascending order.
+    #[schemars(length(min = 1), extend("uniqueItems" = true))]
+    findings: Vec<FindingId>,
+    /// The change, as a diff, as a body.
+    diff: BodyRef,
+    /// The effect expected and the number that will show whether it worked, as a body.
+    effect: BodyRef,
+    /// The saving it expects per day, or `None` where it names none.
+    saving_per_day: Option<Money>,
+    /// The accepted proposal it undoes.
+    reverts: Option<ProposalId>,
+}
+
+// The list names the second version alone, so the first says by hand that it is of the list.
+impl sealed::Listed for ProposedChangeV1 {}
+
+impl Kind for ProposedChangeV1 {
+    const NAME: &'static str = ProposedChange::NAME;
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = ProposedChange::DEPTH;
+    const WHO: Who = ProposedChange::WHO;
+    const KEYING: Keying = ProposedChange::KEYING;
 }
 
 /// `analysis.proposal_decided`: a person accepted, edited and accepted, or rejected a proposal.
@@ -354,6 +447,50 @@ mod tests {
                 read(&text(EVENT, "analysis.proposal_made", &own, "null", depth)).err(),
                 Some(EventError::Finding(FindingError::OwnFile)),
                 "a proposal for the person's own file by the diagnosis ({depth:?}) is read. Such proposals never come from a project's agents, and every agent sits in a run of a project: hold that in ProposedChangeFields::made_by in src/finding/mod.rs and refuse a breach with FindingError::OwnFile"
+            );
+        }
+    }
+
+    /// A proposal has one stored form: with a repository the second version, and without one the first,
+    /// byte for byte as it always was.
+    #[test]
+    fn a_proposal_names_its_repository_in_the_second_version_alone() {
+        const COMMIT: &str = "3f9a0c1d5e7b2a4860c1d3e5f7092b4d6f8a0c1e";
+        let change = |repository: &str| {
+            format!(
+                r#"{{"id":"{EVENT}","project":"{OTHER}","target":{{"kind":"carried"}},"findings":["{OTHER}"],"diff":"{BODY}","effect":"{BODY}","saving_per_day":null,"reverts":null{repository}}}"#
+            )
+        };
+        let first = |data: &str| {
+            let depth = Depth::Installation;
+            text(EVENT, "analysis.proposal_made", data, RULE, depth)
+        };
+        let second = |data: &str| first(data).replace(r#""version":1,"#, r#""version":2,"#);
+        let named = change(&format!(r#","repository":"{COMMIT}""#));
+        for (event, version, repository) in [
+            (first(&change("")), Version::FIRST, None),
+            (second(&named), SECOND, Some(COMMIT)),
+        ] {
+            let read = round_trip(&event);
+            assert_eq!(read.data.version(), version, "{event}");
+            let Data::AnalysisProposalMade(made) = &read.data else {
+                panic!("{read:?} is no proposal");
+            };
+            let said = made.repository.as_ref().map(ExternalId::as_str);
+            assert_eq!(said, repository);
+        }
+        for refused in [
+            first(&named),
+            second(&change("")),
+            second(&change(r#","repository":null"#)),
+            first(&change(r#","repository":null"#)),
+            second(&change(r#","repository":"""#)),
+            second(&named.replace(&format!(r#""findings":["{OTHER}"]"#), r#""findings":[]"#)),
+            first(&change("").replace(&format!(r#""findings":["{OTHER}"]"#), r#""findings":[]"#)),
+        ] {
+            assert!(
+                read(&refused).is_err(),
+                "{refused} is read. A proposal is written in the lowest version that holds it, and read only there: ProposedChange::version and read_kind in src/event/kind.rs"
             );
         }
     }
