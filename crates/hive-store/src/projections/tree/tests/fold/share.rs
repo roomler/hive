@@ -316,8 +316,7 @@ fn reported(log: &mut Log, second: u64, (run, parent, session): Ids, id: &str, s
         }
         .into()
     } else {
-        let outcome = AgentOutcome::Done;
-        agent::Finished { outcome, worker }.into()
+        agent::Finished::of(AgentOutcome::Done, worker).into()
     };
     log.push(second, (run, Some(agent), None), None, data);
     let text = log.texts.last().expect("the event of the worker");

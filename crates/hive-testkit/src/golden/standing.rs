@@ -3471,10 +3471,7 @@ mod tests {
             3,
             false,
             None,
-            hive_core::event::agent::Finished {
-                outcome: AgentOutcome::Done,
-                worker: None,
-            },
+            hive_core::event::agent::Finished::of(AgentOutcome::Done, None),
         ));
         texts.push(like(
             &session,

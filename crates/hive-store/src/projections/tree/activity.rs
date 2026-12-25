@@ -1228,10 +1228,7 @@ mod tests {
             ended(EndCause::Lost {}),
         );
         log.push(8, (Some(three), Source::Hook, node(2)), None, called());
-        let finished = agent::Finished {
-            outcome: hive_core::spine::AgentOutcome::Done,
-            worker: None,
-        };
+        let finished = agent::Finished::of(hive_core::spine::AgentOutcome::Done, None);
         let fields = EventFields {
             id: EventId::new(time(9), random(7, 99)),
             at: time(9),

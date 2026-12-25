@@ -97,7 +97,7 @@ fn spine_kinds() -> Vec<Generator> {
         kind(agent_started()),
         kind(
             (every(), proptest::option::of(worker()))
-                .prop_map(|(outcome, worker)| agent::Finished { outcome, worker }),
+                .prop_map(|(outcome, worker)| agent::Finished::of(outcome, worker)),
         ),
         kind(session_started()),
         kind(session_launched()),

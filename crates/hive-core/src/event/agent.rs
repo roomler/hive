@@ -182,6 +182,17 @@ pub struct Finished {
     pub worker: Option<Worker>,
 }
 
+impl Finished {
+    /// An end with this outcome, of the worker that a harness reported, or of an agent that Hive started
+    /// where there is none.
+    ///
+    /// Who makes an end makes it here and not by its fields, so that a later version of the kind adds a
+    /// field without a change to them.
+    pub const fn of(outcome: AgentOutcome, worker: Option<Worker>) -> Self {
+        Self { outcome, worker }
+    }
+}
+
 impl Kind for Finished {
     const NAME: &'static str = "agent.finished";
     const VERSION: Version = Version::FIRST;

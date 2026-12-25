@@ -1385,11 +1385,7 @@ fn what_comes_again_of_a_worker_reads_nothing_else_anew() {
     let Data::AgentStarted(start) = &started.data else {
         panic!("a worker starts");
     };
-    let worker = start.worker.clone();
-    let end = agent::Finished {
-        outcome: AgentOutcome::Done,
-        worker,
-    };
+    let end = agent::Finished::of(AgentOutcome::Done, start.worker.clone());
     let mut ended = started.clone();
     ended.id = EventId::derived(&EventKey {
         session: session_of(0),
