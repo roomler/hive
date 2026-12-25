@@ -4430,10 +4430,12 @@ where
         } else {
             sender::not_the_persons(whose, persons, first, closed)
         };
-        if not.is_none()
-            && !by_a_page
-            && let Some(line) = sender::not_placed(whose, persons)
-        {
+        let line = if by_a_page {
+            sender::not_named(whose, persons)
+        } else {
+            sender::not_placed(whose, persons)
+        };
+        if let Some(line) = line.filter(|_| not.is_none()) {
             self.diagnostics.say(line);
         }
         not.map(|not| {

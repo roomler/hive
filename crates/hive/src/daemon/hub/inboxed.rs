@@ -1604,6 +1604,9 @@ fn a_sender_that_does_not_read_is_refused_while_a_session_with_more_rights_runs(
             (stops.as_str(), 422, &token),
             (stops.as_str(), 422, &page),
             ("/v1/inbox/rules/confirm", 422, &token),
+            (answers.as_str(), 422, &page),
+            ("/v1/inbox/rules/confirm", 422, &page),
+            (prompts.as_str(), 422, &page),
             ("/v1/codes", 403, &token),
             ("/v1/open", 403, &token),
         ] {
@@ -1640,8 +1643,9 @@ fn a_sender_that_does_not_read_is_refused_while_a_session_with_more_rights_runs(
 /// every session, and to a sender that the system does not name. A launch waits until each session that
 /// runs is known, since any of them may have sent it, and an interrupt and a stop do not. The credential
 /// of a page changes nothing of it for the processes of a session, which can have made itself a page while
-/// it was not known; an interrupt and a stop of a browser that the system does not name are taken. While
-/// the setting steer is off nothing is asked, as the door refuses all of them.
+/// it was not known. With it an interrupt and a stop of a sender that is gone are refused with the word to
+/// send them again, and those that come through a program of another user are taken. While the setting
+/// steer is off nothing is asked, as the door refuses all of them.
 #[test]
 fn a_launch_an_interrupt_and_a_stop_of_a_process_of_a_session_are_refused() {
     use crate::daemon::holder::{Untold, Whose};
@@ -1735,6 +1739,10 @@ fn a_launch_an_interrupt_and_a_stop_of_a_process_of_a_session_are_refused() {
                     Some("with the command hive in a terminal that no session started"),
                 ),
                 (
+                    Whose::Untold(Untold::AnotherUsers),
+                    Some("The system names no process that sent the "),
+                ),
+                (
                     Whose::Session(known, 41),
                     Some("comes from a process of a session, and only the person "),
                 ),
@@ -1746,9 +1754,15 @@ fn a_launch_an_interrupt_and_a_stop_of_a_process_of_a_session_are_refused() {
                         judged(&hubbed, credential, path, whose).expect("it is asked");
                     assert_eq!(harnesses, 1, "{case}");
                     // A browser on another machine, which stops a session and launches none.
-                    let away =
-                        by_a_page && whose == Whose::Untold(Untold::Gone) && *command != "launch";
-                    match (says.filter(|_| !away), refused) {
+                    let says = match whose {
+                        Whose::Untold(why) if by_a_page && *command != "launch" => match why {
+                            Untold::Gone | Untold::Ended => Some("Send it again."),
+                            Untold::Bare => says,
+                            _ => None,
+                        },
+                        _ => says,
+                    };
+                    match (says, refused) {
                         (None, None) => {}
                         (Some(says), Some(words)) => {
                             assert!(words.contains(says), "{case}: {words}");
@@ -2181,6 +2195,11 @@ fn a_session_that_a_hook_named_since_the_start_of_the_system_holds_up_a_launch()
                 post_by(&mut hubbed, fired, 4, point, more, None);
             }
             assert_eq!(refused_to_nobody(&hubbed), (counts, true), "{case}");
+            // A tick forgets the hooks of the sessions that ended, and of no other.
+            if let Some(waiting) = hubbed.hub.lose_gone() {
+                hubbed.hub.lost(waiting.kept_now());
+            }
+            assert_eq!(refused_to_nobody(&hubbed), (counts, true), "{case}: a tick");
         }
     }
 }
@@ -2377,7 +2396,8 @@ fn a_confirmation_waits_for_the_sessions_that_hold_up_no_launch_too() {
 /// A session with more rights than the daemon, which the file of the home holds, launches nothing: what
 /// it sends reads as nobody's, and is refused as the session's as long as the watch says that one with
 /// more rights runs. The watch learns that from the answer of the system after a start. Where the
-/// system did not answer then, the session holds up the launch itself, until the next tick asked.
+/// system did not answer then, or did not say whether it shows the environment, the session holds up the
+/// launch itself, until the next tick asked.
 #[test]
 fn a_session_with_more_rights_launches_nothing_while_the_system_did_not_answer_of_it() {
     use crate::daemon::harness::Around;
@@ -2425,6 +2445,67 @@ fn a_session_with_more_rights_launches_nothing_while_the_system_did_not_answer_o
     assert!(
         refused(&hubbed).is_some_and(|words| !not_known(&words)),
         "a tick asked"
+    );
+    // It answers of the process, and the question of its environment fails.
+    let unsaid = Arc::new(SystemSays(std::sync::Mutex::new(runs), Shown::Unsaid));
+    starts_again(&hubbed, &home, &unsaid, &clock);
+    let words = refused(&hubbed);
+    assert!(words.as_deref().is_some_and(not_known), "{words:?}");
+}
+
+/// A session can write the file that declares the standing rules, and can have made itself a page while
+/// it was not known. So its own confirmation of them is refused with the credential of that page too,
+/// and one of a sender that is gone is to be sent again. The person's page confirms them, also while
+/// the process of a live session is not known, as the refusal of the command line sends them there.
+#[test]
+fn a_session_confirms_no_rules_of_its_own_with_the_credential_of_a_page() {
+    use crate::daemon::holder::{Untold, Whose};
+    use hive_api::contract::door::Asked;
+
+    let (mut hubbed, _) = hubbed(true, None);
+    let harness = Arc::new(Harness(AtomicBool::new(false)));
+    hubbed.hub.watch_with(harness as Arc<dyn Processes>);
+    asks_by(&mut hubbed, Some("41"));
+    let (known, _) = hubbed.hub.watched().harnesses()[0];
+    let start = r#","source":"startup""#;
+    post_of("s2", &mut hubbed, 30, 4, "SessionStart", start, None);
+    let host = format!("127.0.0.1:{PORT}");
+    let judged = |credential: &str, whose| {
+        let headers = [
+            ("Host", host.as_str()),
+            ("Authorization", credential),
+            ("Hive-Command", "019af463-8f9b-7000-8000-0000000000a1"),
+        ];
+        let asked = Asked {
+            method: "POST",
+            path: "/v1/inbox/rules/confirm",
+            headers: &headers,
+        };
+        let against = hubbed.hub.asks_whose(&asked, b"").expect("it is asked");
+        assert_eq!(against.len(), 1, "the one harness that is known");
+        let refused = hubbed.hub.not_the_persons(&asked, whose)?;
+        assert_eq!(refused.status, 422);
+        Some(String::from_utf8_lossy(&refused.body).into_owned())
+    };
+    let own = judged(&hubbed.page, Whose::Session(known, 41)).expect("a refusal");
+    assert!(
+        own.contains("a process of a session, and only the person confirms"),
+        "{own}"
+    );
+    let gone = judged(&hubbed.page, Whose::Untold(Untold::Gone)).expect("a refusal");
+    assert!(
+        gone.contains("confirmation") && gone.contains("Send it again."),
+        "{gone}"
+    );
+    let typed = judged(&hubbed.token, Whose::NoSession).expect("a refusal");
+    assert!(
+        typed.contains("in the web UI, which hive open opens"),
+        "{typed}"
+    );
+    assert_eq!(
+        judged(&hubbed.page, Whose::NoSession),
+        None,
+        "the way that it names"
     );
 }
 
@@ -2624,8 +2705,8 @@ fn a_session_taken_up_again_by_a_process_that_no_hook_knows_answers_nothing_as_t
     }
 }
 
-/// A command from a process that the climb did not place is taken, and the diagnostics say so. A
-/// refused one and one that was placed are not said.
+/// A command from a process that the climb did not place is taken, and the diagnostics say so, and so is
+/// one of a page whose sender the system does not name. A refused one and one that was placed are not said.
 #[test]
 fn a_command_of_a_sender_that_was_not_placed_is_taken_and_said() {
     use crate::daemon::diagnostics::Diagnostics;
@@ -2679,8 +2760,42 @@ fn a_command_of_a_sender_that_was_not_placed_is_taken_and_said() {
         assert!(said.contains(line), "{whose:?}: {said}");
         assert_eq!(said.is_empty(), line.is_empty(), "{whose:?}: {said}");
     }
-    // A command that is refused for another reason was not taken, and the line would say that it was.
+    let headers = [
+        ("Host", host.as_str()),
+        ("Authorization", hubbed.page.as_str()),
+        ("Hive-Command", "019af463-8f9b-7000-8000-0000000000a1"),
+    ];
+    let by_a_page = Asked {
+        headers: &headers,
+        ..asked
+    };
+    for (whose, status, line) in [
+        (Whose::Untold(Untold::AnotherUsers), None, item.as_str()),
+        (Whose::Untold(Untold::Hidden), None, item.as_str()),
+        (Whose::Unplaced(Untold::Gone, Around::Unread), None, ""),
+        (Whose::NoSession, None, ""),
+        (Whose::Untold(Untold::Gone), Some(422), ""),
+    ] {
+        let refused = hubbed.hub.not_the_persons(&by_a_page, whose);
+        assert_eq!(refused.map(|answer| answer.status), status, "{whose:?}");
+        let said = said.taken();
+        assert!(said.contains(line), "by a page, {whose:?}: {said}");
+        assert_eq!(
+            said.is_empty(),
+            line.is_empty(),
+            "by a page, {whose:?}: {said}"
+        );
+    }
+    // A program of another user is taken with a page and said, but while a session runs with more rights than
+    // the daemon: it is refused then, and the line would say that it was taken.
     let (asker, _) = hubbed.hub.watched().harnesses()[0];
+    let more = Arc::new(WithMoreRights(Harness(AtomicBool::new(false))));
+    *hubbed.hub.watched() = crate::daemon::watch::Watched::new(more);
+    (hubbed.hub.watched()).watch(&[asker], 41, Timestamp::MIN);
+    let refused = (hubbed.hub).not_the_persons(&by_a_page, Whose::Untold(Untold::AnotherUsers));
+    assert_eq!(refused.map(|answer| answer.status), Some(422));
+    assert_eq!(said.taken(), "", "a refused one of a page");
+    // A command that is refused for another reason was not taken, and the line would say that it was.
     hubbed.hub.watched().let_go(asker);
     let refused =
         (hubbed.hub).not_the_persons(&asked, Whose::Unplaced(Untold::Gone, Around::Silent));

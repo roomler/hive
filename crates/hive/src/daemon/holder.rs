@@ -36,11 +36,25 @@
 //! (The climb).
 //!
 //! Linux and macOS show the descriptors of a process of another user to no one but an
-//! administrator. Where no process that shows them holds the client's end, the system refused
-//! ([`Holders::Refused`]): on Linux where the table names another user as the owner of the socket,
-//! or where a process did not show its descriptors; on macOS where the daemon's own end of the
-//! connection, which the daemon reads of itself, still stands and a process did not show its
-//! descriptors. An end that no process holds any more is gone ([`Holders::Gone`]): on Windows where
+//! administrator, and Linux shows those of a process that asked to hide them to nobody else either,
+//! as the `sshd` that carries a tunnel does. Of a process that holds a capability which the daemon does not,
+//! Linux lists the descriptors and refuses what each of them is, so that process hides as well. systemd gives
+//! one (`cap_wake_alarm`, since its version 254) to a login at the machine, and so to every program of a
+//! desktop that is started from that login and not by the manager of the user, whose services hold none. Where no process that shows them holds the client's end,
+//! Linux still says one thing: the user of the socket, in the table. One of another user is held by a
+//! program of that user ([`Holders::AnotherUsers`]). One of the daemon's own user is taken to be held by a
+//! process of that user that hides, and the daemon names each of these ([`Holders::Hidden`]). It is so for the
+//! person's, and not for every one that a program means to conceal (The limits). The manager that systemd
+//! keeps for each user who is logged in and the `(sd-pam)` beside it hide too, on nearly every machine, and hold
+//! no connection to the daemon. So neither is a reason to think that one that hides holds this one: where no
+//! other process of the user hides, the system refused. Beside others they are named with them, since any
+//! program can take their names. One that ended and
+//! that the program which started it did not collect shows its descriptors to nobody either, and holds none, so
+//! it is passed over, and so is one that was collected before its lines were read: the row is read after that,
+//! and a child to which it left the connection is in the next look. A process whose first thread ended while others run looks the same but for the number of
+//! its threads, and it may hold the connection. On macOS the
+//! system refused ([`Holders::Refused`]) where the daemon's own end of the connection, which the daemon
+//! reads of itself, still stands and a process did not show its descriptors. An end that no process holds any more is gone ([`Holders::Gone`]): on Windows where
 //! no row that a process holds is the client's, on Linux where its row is gone or has no inode,
 //! and on macOS where the daemon's own end stands no more. Where the system says neither, the
 //! answer is none ([`Holders::Unanswered`]), as where a question fails, such as a read of `/proc`
@@ -94,21 +108,31 @@
 //!   terminal whose starter ended, which many a person's are. Linux and macOS hand an orphan to
 //!   another parent, the first process or the nearest above it that takes up orphans, and the climb
 //!   goes on from that one. A parent that the system refuses to name breaks the climb off
-//!   ([`Untold::Refused`]), and so does one whose question fails ([`Untold::Unanswered`]).
+//!   ([`Untold::Refused`]).
 //! - macOS names the parent of a process of another user but not its time of making, and the climb
 //!   goes on from it: it is no harness, since the daemon answered of each harness that it holds. But
 //!   where its id is that of a harness, a climb that meets no session is not placed, refused.
 //! - A process whose id the watch holds as the harness of a session whose question failed
 //!   (`Held::Unanswered`) is taken for that harness where it runs the program of one
 //!   (`harness.rs`) and the climb meets no other.
-//! - A climb that meets a process twice, or passes [`CLIMB_MOST`] processes, is not placed,
-//!   unanswered: the answers of the system do not form a tree.
+//! - A climb at which a question fails, that meets a process twice, or that passes [`CLIMB_MOST`] processes
+//!   says nothing of what stands further up, and nothing in the system makes a person's program such a one: the
+//!   connection is untold ([`Untold::Unanswered`]), so the question is asked once more.
 //!
 //! A connection is a session's where the climb from any of its holders meets that session's
 //! harness, or an environment on that climb leads to one (The environment). Otherwise the first
 //! holder, by its id, that is untold makes it untold, and where none is, the first that is not
 //! placed makes it so. A connection whose holders the system did not tell is untold for that
 //! reason.
+//!
+//! Of the processes that hide, one holds the connection and nobody says which, so it is untold as
+//! well, and the climb from each of them says more: where one stands below a session, the connection
+//! may be that session's ([`Untold::HiddenBelow`]); where each climb ended with no session, it is held
+//! by a program that no session started, as far as the tree tells ([`Untold::Hidden`]); and where one
+//! broke off, nobody can tell, for the reason of the climb: the system refused ([`Untold::Refused`]), or a
+//! process went away or was not read, and the same question may get another answer
+//! ([`Untold::Unanswered`]). What each counts for is decided where the request is judged
+//! (`inbox/sender.rs`).
 //!
 //! # The environment
 //!
@@ -120,7 +144,10 @@
 //! which a harness names itself to what it starts (`harness.rs`, `sources::variable`). The process
 //! that it names, made no later than the one that names it, is climbed from as a holder is: where
 //! that climb meets the harness of a session, the connection is that session's. The processes that
-//! it passes are asked in turn, for a harness that was started below another. A number says nothing
+//! it passes are asked in turn, for a harness that was started below another. The environment of a holder
+//! that is empty is that of a process whose program Linux still puts in place, so it says nothing yet: a
+//! connection that no session is found for is then not placed, and the question is asked once more
+//! ([`Whose::asks_again`]). A number says nothing
 //! of itself: the system gives the id of a harness that ended to any later process, which may stand
 //! below another session. So the process of the number has to be one that the watch holds, or one
 //! that runs the program of a harness.
@@ -131,13 +158,15 @@
 //! its holder was ([`Whose::Unplaced`]), which holds what everything above it handed down. So a
 //! failed read makes nothing a session's.
 //!
-//! Two answers are none of these, and leave the connection untold:
+//! Two answers are none of these and leave the connection untold:
 //!
 //! - The holder ended before its environment was asked for ([`Untold::Ended`]). A program can send a
 //!   request, leave the connection to a child and end, and the child reads the answer. Windows goes on
 //!   naming the program as the holder. Where it ends after the snapshot of the processes was taken, the
 //!   climb begins there, and below a program such as `timeout` it ends there too: nothing is left
-//!   that says what started it.
+//!   that says what started it. Linux shows an environment to all to whom it shows the descriptors of the
+//!   process, and it refuses both once the process ends. So there a holder that was found by its descriptors
+//!   and does not give its environment is one that ended.
 //! - The climb broke off, and neither the holder nor any process that it passed shows all that it goes by
 //!   ([`Untold::Bare`], Windows). So it is with a program of Git Bash's own, a script of `bash` or `perl`
 //!   among them, and with every program of Cygwin and MSYS2: their runtime ends the process that starts
@@ -169,6 +198,14 @@
 //! the one that wrote the request: on Linux and macOS a process that hands its end on to another
 //! and closes its own is no longer named, and the other is. The look at the daemon's own end tells
 //! a later connection on the same two ends from this one, and no more.
+//!
+//! A program can hold a connection where no process shows it and none hides: while the socket is under way from
+//! one process to another or to itself (`SCM_RIGHTS`), or in the descriptors of a thread that keeps its own
+//! (`unshare` with `CLONE_FILES`). Linux says of such a one what it says of one that hides, so where a process
+//! of the user hides below no session, as the `sshd` of a login, the connection of a session's program that does
+//! this is told as that one's ([`Untold::Hidden`]). A program that leaves its connection to a child while the
+//! daemon looks is named by nobody either, as it ended before it was read and the child came after the list. The
+//! next look names the child ([`Whose::asks_again`]). One that goes on leaving it to another outruns every look.
 //!
 //! The questions are asked one after the other, so a process that ends between two of them, and
 //! whose id the system gives to another within that time, can be taken for the later one. Windows
@@ -208,8 +245,8 @@ use super::harness::{self, Around, Role};
 use super::sources::{self, Process};
 use super::watch::Held;
 
-/// The most processes that a climb passes before it breaks off and places nothing: more than the
-/// depth of any tree of processes that a system holds.
+/// The most processes that a climb passes before it breaks off and says nothing: more than the depth of any
+/// tree that the programs of a person make. A program can make a deeper one, and is refused for it.
 pub const CLIMB_MOST: usize = 1024;
 
 /// A connection to the daemon, by its two ends as its socket names them.
@@ -285,7 +322,13 @@ pub enum Holders {
     Held(Vec<Holder>),
     /// No process holds it: the client closed its end, or the connection is there no more.
     Gone,
-    /// The system refused to show a process that may hold it, as one of another user.
+    /// A program of another user holds it, by the user that the system names for the socket (Linux).
+    AnotherUsers,
+    /// One of these processes holds it, all that are of the user of the daemon and hide their
+    /// descriptors (Linux), in ascending order of their ids and each once.
+    Hidden(Vec<Holder>),
+    /// The system refused to show a process that may hold it, as one of another user, or on Linux the
+    /// manager of this one and its `(sd-pam)` where nothing else of this user hides.
     Refused,
     /// The question failed, and the system said neither.
     Unanswered,
@@ -304,8 +347,16 @@ pub enum Untold {
     Bare,
     /// The system refused a question.
     Refused,
-    /// A question failed, or what the system said is no tree.
+    /// A question failed, or what the system said is no tree, or one deeper than a climb goes.
     Unanswered,
+    /// A program of another user holds the connection.
+    AnotherUsers,
+    /// A process of the user of the daemon that hides its descriptors holds the connection, and no
+    /// such process stands below a session.
+    Hidden,
+    /// Such a process holds it, and one of them stands below this session, whose harness runs as the
+    /// process of this id.
+    HiddenBelow(SessionId, u32),
 }
 
 /// Whose a connection is (the module doc, The climb).
@@ -327,16 +378,24 @@ pub enum Whose {
 }
 
 impl Whose {
-    /// Whether the same question may get another answer: the connection or its holder went away under the
-    /// question, or the question failed. A process that went may have left the connection to another, which
-    /// the system names from then on.
+    /// Whether the same question may get another answer: the connection or a process went away under the
+    /// question, which may have left the connection to another that the system names from then on, or the
+    /// question failed. So may one that is laid to a process that hides, or that the system refused: a program
+    /// that left its connection to a child under the look ended before it was read, and the child came after
+    /// the list, so no process was seen to hold it. The next look lists that child. And a holder whose
+    /// environment was empty may name a harness once its program is in place.
     pub fn asks_again(self) -> bool {
         match self {
-            Self::Untold(Untold::Gone | Untold::Ended | Untold::Unanswered) => true,
-            Self::Untold(Untold::Bare | Untold::Refused)
-            | Self::Session(..)
-            | Self::NoSession
-            | Self::Unplaced(..) => false,
+            Self::Untold(why) => match why {
+                Untold::Gone
+                | Untold::Ended
+                | Untold::Unanswered
+                | Untold::Hidden
+                | Untold::Refused => true,
+                Untold::Bare | Untold::AnotherUsers | Untold::HiddenBelow(..) => false,
+            },
+            Self::Unplaced(_, around) => around == Around::Empty,
+            Self::Session(..) | Self::NoSession => false,
         }
     }
 }
@@ -370,6 +429,13 @@ pub trait Tree {
 
     /// Whether `process` can be the harness of a session.
     fn role(&mut self, process: Process) -> Role;
+
+    /// Whether the system shows the environment of a process to all to whom it shows its connections, so that
+    /// a holder that does not give its own runs no more (the module doc, The environment). A tree that does not
+    /// say so counts as one that does not show it, which refuses more.
+    fn shows_both(&self) -> bool {
+        false
+    }
 }
 
 /// The system's own tree of processes. On Windows it holds the snapshot of the processes that its
@@ -388,6 +454,10 @@ impl Tree for OfTheSystem {
 
     fn role(&mut self, process: Process) -> Role {
         harness::of_the_system(process)
+    }
+
+    fn shows_both(&self) -> bool {
+        cfg!(target_os = "linux")
     }
 }
 
@@ -425,6 +495,10 @@ impl<T: Tree> Tree for Once<T> {
     fn role(&mut self, process: Process) -> Role {
         let tree = &mut self.tree;
         *(self.roles.entry(process)).or_insert_with(|| tree.role(process))
+    }
+
+    fn shows_both(&self) -> bool {
+        self.tree.shows_both()
     }
 }
 
@@ -579,15 +653,18 @@ pub fn climbed(holders: &Holders, harnesses: &[(SessionId, Held)], tree: &mut dy
     let held = match holders {
         Holders::Held(held) => held,
         Holders::Gone => return Whose::Untold(Untold::Gone),
+        Holders::AnotherUsers => return Whose::Untold(Untold::AnotherUsers),
+        Holders::Hidden(hidden) => return Whose::Untold(one_of(hidden, harnesses, tree)),
         Holders::Refused => return Whose::Untold(Untold::Refused),
         Holders::Unanswered => return Whose::Untold(Untold::Unanswered),
     };
     if held.is_empty() {
         return Whose::Untold(Untold::Gone);
     }
+    let shown = tree.shows_both();
     let (mut untold, mut unplaced) = (None, None);
     for holder in held {
-        match placed(*holder, harnesses, tree) {
+        match placed(*holder, shown, harnesses, tree) {
             told @ Whose::Session(..) => return told,
             told @ Whose::Untold(_) => untold = untold.or(Some(told)),
             told @ Whose::Unplaced(..) => unplaced = unplaced.or(Some(told)),
@@ -597,9 +674,36 @@ pub fn climbed(holders: &Holders, harnesses: &[(SessionId, Held)], tree: &mut dy
     untold.or(unplaced).unwrap_or(Whose::NoSession)
 }
 
+/// What the climbs from the processes `hidden` say of a connection that one of them holds: that it may
+/// be a session's, that it is none's, or neither (the module doc, The climb).
+fn one_of(hidden: &[Holder], harnesses: &[(SessionId, Held)], tree: &mut dyn Tree) -> Untold {
+    let mut why = Untold::Hidden;
+    for holder in hidden {
+        // The system does not show what one that hides holds, nor its environment.
+        match placed(*holder, false, harnesses, tree) {
+            Whose::Session(session, process) => return Untold::HiddenBelow(session, process),
+            Whose::NoSession => {}
+            Whose::Untold(Untold::Gone | Untold::Ended | Untold::Unanswered)
+            | Whose::Unplaced(Untold::Gone | Untold::Unanswered, _)
+                if why != Untold::Refused =>
+            {
+                why = Untold::Unanswered;
+            }
+            Whose::Untold(_) | Whose::Unplaced(..) => why = Untold::Refused,
+        }
+    }
+    why
+}
+
 /// Whose the process `holder` is: by the climb from it, and where that met no harness, by the
-/// environments of the processes that it passed (the module doc, The environment).
-fn placed(holder: Holder, harnesses: &[(SessionId, Held)], tree: &mut dyn Tree) -> Whose {
+/// environments of the processes that it passed (the module doc, The environment). `shown` is whether the
+/// system shows the environment of the holder as long as it runs.
+fn placed(
+    holder: Holder,
+    shown: bool,
+    harnesses: &[(SessionId, Held)],
+    tree: &mut dyn Tree,
+) -> Whose {
     let mut passed = Vec::new();
     let end = climb(holder, harnesses, tree, &mut passed);
     if matches!(end, Whose::Session(..) | Whose::Untold(_)) {
@@ -613,7 +717,11 @@ fn placed(holder: Holder, harnesses: &[(SessionId, Held)], tree: &mut dyn Tree) 
         next += 1;
         let around = tree.around(process);
         if process.id == holder.id {
-            said = around;
+            said = if shown && around == Around::Unread {
+                Around::Ended
+            } else {
+                around
+            };
         }
         // One that shows its environment above one that shows a part of it says what was handed down.
         if said == Around::Bare && around == Around::Silent {
@@ -637,8 +745,12 @@ fn placed(holder: Holder, harnesses: &[(SessionId, Held)], tree: &mut dyn Tree) 
     }
     match (end, said) {
         (_, Around::Ended) => Whose::Untold(Untold::Ended),
+        // What a question that failed left out may be a session, so the climb says nothing.
+        (Whose::Unplaced(Untold::Unanswered, _), _) => Whose::Untold(Untold::Unanswered),
         (Whose::Unplaced(..), Around::Bare) => Whose::Untold(Untold::Bare),
         (Whose::Unplaced(why, _), said) => Whose::Unplaced(why, said),
+        // It does not say yet below what it was started.
+        (Whose::NoSession, Around::Empty) => Whose::Unplaced(Untold::Unanswered, said),
         (end, _) => end,
     }
 }
@@ -1223,11 +1335,13 @@ mod system {
     reason = "the call of the system that names the user of this process, which the standard library does not give"
 )]
 mod system {
+    use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet};
     use std::io;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::path::PathBuf;
 
-    use super::{Connection, Holders, Named, held, parent_of};
+    use super::{Connection, Holder, Holders, Named, held, parent_of};
 
     /// The tables of the sockets of TCP, of IPv4 and of IPv6.
     const TABLES: [&str; 2] = ["/proc/net/tcp", "/proc/net/tcp6"];
@@ -1333,6 +1447,15 @@ mod system {
         // SAFETY: the call takes nothing, reads the effective user of this process, and cannot
         // fail.
         let own = unsafe { libc::geteuid() };
+        // Each process that hides is asked once for all the connections that wait.
+        let asked = RefCell::new(BTreeMap::new());
+        let hides = |id: u32| {
+            let mut asked = asked.borrow_mut();
+            *(asked.entry(id)).or_insert_with(|| {
+                // Linux still shows the lines of a process that hides.
+                hides(std::fs::read_to_string(format!("/proc/{id}/status")), own)
+            })
+        };
         connections
             .iter()
             .zip(rows)
@@ -1341,7 +1464,7 @@ mod system {
                     return Holders::Gone;
                 };
                 match walked.as_ref().map(|walked| walked.get(&inode)) {
-                    Ok(Some(walked)) => decided(user, own, walked, || row(*connection)),
+                    Ok(Some(walked)) => decided((user, own), walked, || row(*connection), hides),
                     Ok(None) | Err(_) => Holders::Unanswered,
                 }
             })
@@ -1353,8 +1476,8 @@ mod system {
     pub(super) struct Walked {
         /// The processes that hold it.
         pub(super) held: BTreeSet<u32>,
-        /// Whether a process refused to show its descriptors.
-        pub(super) refused: bool,
+        /// The processes that did not show their descriptors.
+        pub(super) refused: BTreeSet<u32>,
         /// Whether a read failed.
         pub(super) failed: bool,
     }
@@ -1362,12 +1485,10 @@ mod system {
     /// The walk of the descriptors of every process for the sockets of `inodes`, each with what the
     /// walk found of it, an error where `/proc` does not list its processes.
     fn walked(inodes: &BTreeSet<u64>) -> io::Result<BTreeMap<u64, Walked>> {
-        let mut held: BTreeMap<u64, BTreeSet<u32>> = BTreeMap::new();
-        // What the walk found of every socket alike.
-        let mut walked = Walked::default();
+        let mut walk = Walk::default();
         for process in std::fs::read_dir("/proc")? {
             let Ok(process) = process else {
-                walked.failed = true;
+                walk.alike.failed = true;
                 continue;
             };
             let Some(id) = process
@@ -1377,46 +1498,101 @@ mod system {
             else {
                 continue;
             };
-            let descriptors = match std::fs::read_dir(process.path().join("fd")) {
-                Ok(descriptors) => descriptors,
-                Err(error) => {
-                    match error.kind() {
-                        io::ErrorKind::PermissionDenied => walked.refused = true,
-                        // A process that ended since the list.
-                        io::ErrorKind::NotFound => {}
-                        _ if error.raw_os_error() == Some(libc::ESRCH) => {}
-                        _ => walked.failed = true,
-                    }
-                    continue;
-                }
-            };
-            for descriptor in descriptors {
-                let Ok(descriptor) = descriptor else {
-                    walked.failed = true;
-                    break;
-                };
-                // A descriptor closed since the list names nothing.
-                let inode = std::fs::read_link(descriptor.path())
-                    .ok()
-                    .and_then(|target| socket(target.to_str()?));
-                if let Some(inode) = inode.filter(|inode| inodes.contains(inode)) {
-                    held.entry(inode).or_default().insert(id);
-                }
-            }
+            let shown = std::fs::read_dir(process.path().join("fd")).map(|shown| {
+                shown.map(|one| one.map(|one| descriptor(std::fs::read_link(one.path()))))
+            });
+            walk.takes(id, shown, inodes);
         }
         Ok(inodes
             .iter()
-            .map(|inode| {
-                let held = held.remove(inode).unwrap_or_default();
-                (
-                    *inode,
-                    Walked {
-                        held,
-                        ..walked.clone()
-                    },
-                )
-            })
+            .map(|inode| (*inode, walk.of(*inode)))
             .collect())
+    }
+
+    /// A walk under way.
+    #[derive(Default)]
+    pub(super) struct Walk {
+        /// The processes that hold each socket.
+        held: BTreeMap<u64, BTreeSet<u32>>,
+        /// What it found of every socket alike.
+        alike: Walked,
+    }
+
+    impl Walk {
+        /// Takes what the process `id` shows: each of its descriptors, or why Linux does not list them. The
+        /// holders of the sockets of `inodes` are kept.
+        pub(super) fn takes(
+            &mut self,
+            id: u32,
+            shown: io::Result<impl Iterator<Item = io::Result<Descriptor>>>,
+            inodes: &BTreeSet<u64>,
+        ) {
+            let shown = match shown {
+                Ok(shown) => shown,
+                Err(error) => {
+                    match error.kind() {
+                        io::ErrorKind::PermissionDenied => {
+                            self.alike.refused.insert(id);
+                        }
+                        // A process that ended since the list.
+                        _ if is_gone(&error) => {}
+                        _ => self.alike.failed = true,
+                    }
+                    return;
+                }
+            };
+            for descriptor in shown {
+                match descriptor {
+                    Ok(Descriptor::Socket(inode)) if inodes.contains(&inode) => {
+                        self.held.entry(inode).or_default().insert(id);
+                    }
+                    Ok(Descriptor::Socket(_) | Descriptor::Other) => {}
+                    Ok(Descriptor::Refused) => {
+                        self.alike.refused.insert(id);
+                        return;
+                    }
+                    Err(_) => {
+                        self.alike.failed = true;
+                        return;
+                    }
+                }
+            }
+        }
+
+        /// What it found of the socket `inode`.
+        pub(super) fn of(&self, inode: u64) -> Walked {
+            Walked {
+                held: self.held.get(&inode).cloned().unwrap_or_default(),
+                ..self.alike.clone()
+            }
+        }
+    }
+
+    /// Whether `error` says that the process that was read ended.
+    fn is_gone(error: &io::Error) -> bool {
+        error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+    }
+
+    /// What a descriptor of a process is.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum Descriptor {
+        /// The socket of this inode.
+        Socket(u64),
+        /// Something else, or one that was closed since the list.
+        Other,
+        /// Linux refuses to say it, as of a process that holds a capability which this one does not.
+        Refused,
+    }
+
+    /// What the descriptor is whose link gave `link`.
+    pub(super) fn descriptor(link: io::Result<PathBuf>) -> Descriptor {
+        match link {
+            Ok(target) => {
+                (target.to_str().and_then(socket)).map_or(Descriptor::Other, Descriptor::Socket)
+            }
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Descriptor::Refused,
+            Err(_) => Descriptor::Other,
+        }
     }
 
     /// The inode of the socket that a descriptor names, where its link `link` names one.
@@ -1425,30 +1601,119 @@ mod system {
         inode.parse().ok()
     }
 
+    /// What a process is that did not show its descriptors.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum Hides {
+        /// One of the user of the daemon, by any of the four that Linux keeps of it: the real, the
+        /// effective, the saved and that of its files.
+        Ours,
+        /// One of the user of the daemon that goes by the name of one that systemd keeps for a login, which
+        /// holds no connection.
+        OfTheLogin,
+        /// One of another user.
+        AnotherUsers,
+        /// It ended, whether the program that started it collected it or not. It holds nothing.
+        Ended,
+    }
+
+    /// What a process is, which did not show its descriptors to the user `own`, by the read `lines` of its
+    /// lines, or `None` where they do not read. One that is gone by then ended: a program that ends refuses its
+    /// descriptors until it is collected, and any may be, at any moment. The row is read after this, so where
+    /// that still names a socket this was not its last holder, and a child to which it left the socket is in the
+    /// next look.
+    pub(super) fn hides(lines: io::Result<String>, own: u32) -> Option<Hides> {
+        match lines {
+            Ok(lines) => told_by(&lines, own),
+            Err(error) => is_gone(&error).then_some(Hides::Ended),
+        }
+    }
+
+    /// What the lines `status` of a process say of it. Linux closes the descriptors of a thread before it
+    /// shows the thread as ended. Where the first thread ended and others run, the process is shown as
+    /// ended as well, and those hold its descriptors on, so the threads are counted.
+    pub(super) fn told_by(status: &str, own: u32) -> Option<Hides> {
+        let line = |name: &str| status.lines().find_map(|line| line.strip_prefix(name));
+        let ended = line("State:")?.trim_start().starts_with(['Z', 'X', 'x']);
+        let threads: u32 = line("Threads:")?.trim().parse().ok()?;
+        let mut users = line("Uid:")?.split_ascii_whitespace();
+        Some(if ended && threads <= 1 {
+            Hides::Ended
+        } else if !users.any(|user| user.parse() == Ok(own)) {
+            Hides::AnotherUsers
+        } else if OF_THE_LOGIN.contains(&line("Name:")?.trim()) {
+            Hides::OfTheLogin
+        } else {
+            Hides::Ours
+        })
+    }
+
+    /// The names of the two processes that systemd keeps for a user for as long as that one is logged in: its
+    /// manager, which holds a capability that its services do not, and the one beside it that waits for the end
+    /// of the login (`man 5 systemd.exec`, `PAMName=`). Both hide what they hold.
+    const OF_THE_LOGIN: [&str; 2] = ["systemd", "(sd-pam)"];
+
+    /// What the processes are that did not show their descriptors.
+    #[derive(Default)]
+    struct Hiding {
+        /// Those of the user of the daemon.
+        ours: Vec<Holder>,
+        /// Whether one of these may hold a connection: another than those of the login.
+        may_hold: bool,
+        /// Whether one of another user is among them.
+        another_users: bool,
+    }
+
+    /// What the processes `refused` are. `None` where one did not read, as where Linux keeps the processes of
+    /// other users from this one.
+    fn hiding(refused: &BTreeSet<u32>, hides: impl Fn(u32) -> Option<Hides>) -> Option<Hiding> {
+        let mut hiding = Hiding::default();
+        for id in refused {
+            let told = hides(*id)?;
+            if matches!(told, Hides::Ours | Hides::OfTheLogin) {
+                hiding.ours.push(Holder {
+                    id: *id,
+                    end_made: None,
+                });
+            }
+            hiding.may_hold |= told == Hides::Ours;
+            hiding.another_users |= told == Hides::AnotherUsers;
+        }
+        Some(hiding)
+    }
+
     /// The holders of the client's end of a connection, from the user that the table names as the
-    /// owner of its socket, `user`, the user of this process, `own`, the walk, and the row of the
-    /// end read again after the walk (`again`), which is read only where no process holds it,
-    /// none refused, and no read failed.
+    /// owner of its socket and the user of this process, `(user, own)`, the walk, the row of the end
+    /// read again (`again`), and what a process is that did not show its descriptors (`hides`). The
+    /// last two are asked only where the socket is of this user and no process that shows its
+    /// descriptors holds it. The row is read after the processes: where it still names a socket, one that
+    /// ended by then was not its last holder.
     pub(super) fn decided(
-        user: u32,
-        own: u32,
+        (user, own): (u32, u32),
         walked: &Walked,
         again: impl FnOnce() -> io::Result<Option<(u32, u64)>>,
+        hides: impl Fn(u32) -> Option<Hides>,
     ) -> Holders {
         if !walked.held.is_empty() {
             return held(walked.held.clone());
         }
-        if user != own || walked.refused {
-            return Holders::Refused;
+        if user != own {
+            return Holders::AnotherUsers;
         }
-        if walked.failed {
-            return Holders::Unanswered;
-        }
-        // No process holds the inode: the end is gone where its row is gone now, or no process
-        // holds it now.
-        match again() {
-            Ok(None | Some((_, 0))) => Holders::Gone,
-            Ok(Some(_)) | Err(_) => Holders::Unanswered,
+        let hiding = if walked.failed {
+            None
+        } else {
+            hiding(&walked.refused, hides)
+        };
+        match (again(), hiding) {
+            // The end is gone where its row is gone now, or no process holds it now.
+            (Ok(None | Some((_, 0))), _) => Holders::Gone,
+            (Ok(Some(_)), Some(hiding)) if hiding.may_hold => Holders::Hidden(hiding.ours),
+            // A process of another user may hold what this user made, and one that took the name of that of
+            // the login what a session made.
+            (Ok(Some(_)), Some(hiding)) if hiding.another_users || !hiding.ours.is_empty() => {
+                Holders::Refused
+            }
+            (Ok(Some(_)) | Err(_), _) => Holders::Unanswered,
         }
     }
 

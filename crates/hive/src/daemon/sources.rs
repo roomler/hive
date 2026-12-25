@@ -63,7 +63,9 @@
 //! variable, and wipes what it read: nothing else of it is kept, logged or said. One that is longer
 //! than 4 MiB does not read, so that no process makes the daemon read more. Neither does an empty
 //! one: every process is started with an environment, and one that is empty is that of a process
-//! whose program the system still puts in place, or one that the system does not give. A process that
+//! whose program the system still puts in place, or one that the system does not give. Linux gives none but
+//! the first of the two, or one that was started with nothing in it, so there it is said to be empty
+//! ([`Variable::Empty`]). A process that
 //! ended since it was named, whose id the system gave to another, is not asked for it: each answer
 //! counts only where the process still runs after it, made at its time. Where it does not, the answer
 //! is that it ended ([`Variable::Ended`]) and not that its environment does not read, as that of a
@@ -358,6 +360,8 @@ pub enum Variable {
     Bare,
     /// The process runs no more.
     Ended,
+    /// The environment is empty, as that of a process whose program the system still puts in place (Linux).
+    Empty,
     /// The environment does not read, and the system does not say that the process ended: it refuses
     /// it, or the question failed.
     Unread,
@@ -372,6 +376,7 @@ pub fn variable(process: Process, name: &str) -> Variable {
         (Ok((Some(value), _)), Seen::Runs(now)) if now == process => Variable::Set(value),
         (Ok((None, true)), Seen::Runs(now)) if now == process => Variable::Unset,
         (Ok((None, false)), Seen::Runs(now)) if now == process => Variable::Bare,
+        (Err(NotRead::Empty), Seen::Runs(now)) if now == process => Variable::Empty,
         (Err(_), Seen::Runs(now)) if now == process => Variable::Unread,
         (_, Seen::Runs(_) | Seen::Gone) => Variable::Ended,
         (_, Seen::Refused | Seen::Unanswered) => Variable::Unread,
@@ -404,7 +409,16 @@ pub fn shown(process: Process) -> Shown {
 enum NotRead {
     /// The system refuses it to this user.
     Refused,
-    /// No process of the id runs, the environment is empty or too long, or the question failed.
+    /// It is empty.
+    #[cfg_attr(
+        not(any(target_os = "linux", test)),
+        expect(
+            dead_code,
+            reason = "Linux alone tells an empty one from one that it does not give"
+        )
+    )]
+    Empty,
+    /// No process of the id runs, the environment is too long, or the question failed.
     Failed,
 }
 
@@ -424,7 +438,7 @@ fn to_the_end(from: &mut impl std::io::Read, most: usize) -> Result<Vec<u8>, Not
         match block.get_mut(length..) {
             Some(room) if !room.is_empty() => match from.read(room) {
                 Ok(0) if length > 0 => break Ok(()),
-                Ok(0) => break Err(NotRead::Failed),
+                Ok(0) => break Err(NotRead::Empty),
                 Ok(more) => length += more,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(error) => break Err(refused_or_failed(&error)),
@@ -1326,6 +1340,20 @@ mod tests {
         assert_eq!(variable(process, "HIVE_TEST_PROCESS"), Variable::Ended);
     }
 
+    /// A program that was started with nothing in its environment gives an empty one on Linux, which says
+    /// neither that it is not there nor that it does not read, until the program ends.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_with_nothing_in_its_environment_says_that_it_is_empty() {
+        let own = std::env::current_exe().expect("this program");
+        let mut child = waiting(std::process::Command::new(own).env_clear());
+        let process = process(child.id()).expect("the child runs");
+        assert_eq!(variable(process, "HIVE_TEST_PROCESS"), Variable::Empty);
+        drop(child.stdin.take());
+        child.wait().expect("the child ends");
+        assert_eq!(variable(process, "HIVE_TEST_PROCESS"), Variable::Ended);
+    }
+
     /// The program of this test as a child that waits for the end of its input, with `given` in its
     /// environment ([`child_of`]).
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -1390,7 +1418,7 @@ mod tests {
         let fails = std::io::ErrorKind::OutOfMemory;
         let goes_on = std::io::ErrorKind::Interrupted;
         for (left, end, read) in [
-            (0, None, Err(NotRead::Failed)),
+            (0, None, Err(NotRead::Empty)),
             (1, None, Ok(1)),
             (MOST, None, Ok(MOST)),
             (MOST, Some(goes_on), Ok(MOST)),

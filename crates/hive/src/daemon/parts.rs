@@ -142,14 +142,10 @@ pub trait Serve: Send + Sync {
     /// the request, the person or the agent of a session. The system is asked for it then, and
     /// [`Serving::sender`] says it. A route that does not ask is told nothing.
     ///
-    /// No route says yes yet, and none may before two gaps are closed (`inbox/sender.rs`, Who sent it), which a
-    /// test holds (`no_route_asks_who_sent_a_request_while_a_session_can_be_told_as_the_person`):
-    ///
-    /// - a process of a session that holds the credential of a page is told as the person where the system names
-    ///   no process for its connection: it closed that at once, or the system refused the question or did not
-    ///   answer it
-    /// - what a harness starts of which no hook reached Hive is told as the person, or below a harness that Hive
-    ///   knows as the agent of that one, and so is, as the person, what a session left running on Linux and macOS
+    /// No route says yes yet, and none may before a gap is closed (`inbox/sender.rs`, Who sent it), which a
+    /// test holds (`no_route_asks_who_sent_a_request_while_a_session_can_be_told_as_the_person`): what a harness
+    /// starts of which no hook reached Hive is told as the person, or below a harness that Hive knows as the
+    /// agent of that one, and so is, as the person, what a session left running on Linux and macOS.
     ///
     /// It has a price at each request. On Linux, under the lock of the hub, with 200 live sessions that are all
     /// known, the question was measured at 2.3 ms and the judgement after it at 2.5 ms, and at 7.4 ms for a

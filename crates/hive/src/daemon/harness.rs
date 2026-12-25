@@ -127,6 +127,9 @@ pub enum Around {
     Bare,
     /// The process runs no more.
     Ended,
+    /// It is empty, as that of a process whose program the system still puts in place (Linux,
+    /// `sources::Variable::Empty`): once the program is there, the same question may name one.
+    Empty,
     /// It does not read.
     Unread,
 }
@@ -141,6 +144,7 @@ pub fn named_in(variable: impl Fn(&str) -> Variable) -> Around {
             Variable::Unset => return None,
             Variable::Bare => Around::Bare,
             Variable::Ended => Around::Ended,
+            Variable::Empty => Around::Empty,
             Variable::Unread => Around::Unread,
         });
         None
@@ -545,5 +549,6 @@ mod tests {
         assert_eq!(says(Variable::Unread), Around::Unread);
         assert_eq!(says(Variable::Bare), Around::Bare);
         assert_eq!(says(Variable::Ended), Around::Ended);
+        assert_eq!(says(Variable::Empty), Around::Empty);
     }
 }

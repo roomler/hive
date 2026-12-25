@@ -46,13 +46,35 @@
 //! A refusal names the process of the harness and the session that the sender is laid to, so that a
 //! person who is refused sees what to blame and what to end.
 //!
-//! A request with the credential of a page is the person's, as only the person's browser holds it,
-//! and is not asked of the system, but for the commands on a session beside its prompt
-//! ([`Persons::asked_of_a_page`]). A session can make itself a page while the watch knows no process
-//! of it (A session that is not known, below), and it is known later: so the command itself is asked
-//! about, and refused to the processes of a session. A browser on another machine is held by no
-//! process that the system names, so an interrupt and a stop of such a page are taken. A command
-//! that starts a session is not: no page of the web UI sends one.
+//! # With the credential of a page
+//!
+//! Only the person's browser holds the credential of a page. But a session can make itself a page while
+//! the watch knows no process of it (A session that is not known, below), and it is known later: so an
+//! answer, a confirmation of the standing rules, a prompt and the other commands are asked about with
+//! that credential too
+//! ([`Persons::asked_of_a_page`]), and one function judges them ([`not_the_persons_by_a_page`]). The person
+//! is behind such a request where the system names a process that is no session's, also where the watch
+//! does not know the session that it is about, since the page is the way that the refusals name. No page
+//! of the web UI starts a session, so a command that starts one is judged as with the token.
+//!
+//! Where the system names no process, or one that ended, a program of a session may have sent the request
+//! and ended at once. So the socket asks a second time where that may help (`Whose::asks_again`), and the request is
+//! then refused with the word to send it again. A program of Git Bash's own that does not say what started
+//! it is refused as with the token. Two answers are no such case
+//! ([`may_come_from_elsewhere`]). The daemon listens on the loopback alone, so a browser on another
+//! machine comes through a program here, the `sshd` of a tunnel or a proxy, and that program is what the
+//! system tells of. Windows names it. Linux names no process, but the user of a program of another user;
+//! and of one of the person's own user that hides, as `sshd` does, every one that hides is climbed from
+//! (`holder.rs`). macOS says neither, and there the request is refused with what helps. So is one that
+//! comes through such an `sshd` where Linux keeps the processes of other users from the daemon (`/proc` mounted
+//! with `hidepid`): no look names it, and a terminal that `ssh` opens is the place to answer from. That is the
+//! place as well where a login holds a capability that the daemon does not (`holder.rs`, The holders): each of
+//! its programs hides, the person's browser with them, so while a session of that login runs all of them are
+//! refused as ones that may be its own. A session with more rights than
+//! the daemon runs on Linux as another user, so while one runs a program of another user is refused as well.
+//! What is taken though no process was named leaves a line in the diagnostics ([`not_named`]).
+//!
+//! # The way to a page
 //!
 //! So no session may come to such a credential. The same question stands before both steps of the
 //! way to one, with the setting steer and without it, since a page reads the conversations then as
@@ -109,8 +131,10 @@
 //! A request with the credential of a page is asked about as well, since a session can have made itself
 //! a page. No agent needs one to act as itself, and the person may use a browser that a session opened,
 //! so such a request from a process of a session is nobody's. From a process of no session it is the
-//! person's, by the rule above. Where the system names no process for it, as for a browser on another
-//! machine, the credential alone decides, and it is the person's too.
+//! person's, by the rule above. Where the system names no process for it, it is the person's only where it
+//! may come from a browser on another machine ([`may_come_from_elsewhere`]), and nobody's elsewhere, as
+//! that of a program that closed its connection at once. While a session runs with more rights than the
+//! daemon, a page of a program of another user is nobody's too.
 //!
 //! Such a request comes after every hook that the spool holds, a read as well (`listen.rs`, The serving), so a
 //! session whose start waits there counts as one that is not known.
@@ -118,8 +142,8 @@
 //! A name rests on what a refusal rests on, and these limits hold for it:
 //!
 //! - a process of a session that holds the credential of a page is taken for the browser on another machine,
-//!   so for the person, where the system names no process for its connection: it closed that at once, or the
-//!   system refused the question or did not answer it
+//!   so for the person, where the system says of it what it says of the program that such a browser comes
+//!   through: it sends as another user, or conceals its connection without hiding itself
 //! - a harness of which no hook reached Hive is not known. So it is with a start whose hook is on its way,
 //!   as the harness waits for none, or was ended by the harness, with one that stands in a frame of the spool
 //!   that was left half written or that does not read, and in a profile without Hive's hooks. What it starts is
@@ -139,8 +163,8 @@
 //!   first the agent of the second, and those of the second nobody's until its next hook. A refusal is not
 //!   open to that, since the process that was named first still counts for it.
 //!
-//! The last three are tricks, and this check is no wall (What it is, below). The first three have to be mended
-//! before a route may ask who sent a request (`parts::Serve::asks_sender`).
+//! The first and the last three are tricks, and this check is no wall (What it is, below). The second and the
+//! third have to be mended before a route may ask who sent a request (`parts::Serve::asks_sender`).
 //!
 //! # How the socket knows
 //!
@@ -205,8 +229,13 @@ impl Persons {
     pub fn asked_of_a_page(self) -> bool {
         match self {
             // The two steps come before there is a credential.
-            Self::Command(_) | Self::Code | Self::Page => true,
-            Self::Item(_) | Self::Rules | Self::Prompt(_) | Self::Conversation => false,
+            Self::Item(_)
+            | Self::Rules
+            | Self::Prompt(_)
+            | Self::Command(_)
+            | Self::Code
+            | Self::Page => true,
+            Self::Conversation => false,
         }
     }
 
@@ -345,6 +374,48 @@ pub enum NotThePersons {
     /// It is this command on a session, and may come from the processes of a session whose harness
     /// runs as the process of this id with more rights than the daemon.
     CommandMayBeOfASession(Commanded, SessionId, u32),
+    /// It is this and carries the credential of a page, and the system names no process that sent it, for this
+    /// reason.
+    UntoldByAPage(Persons, Untold),
+}
+
+/// What `asked` is, as a thing that is sent.
+fn sent(asked: Persons) -> &'static str {
+    match asked {
+        Persons::Item(_) => "answer",
+        Persons::Rules => "confirmation",
+        Persons::Prompt(_) => "prompt",
+        Persons::Command(command) => command.name(),
+        Persons::Code | Persons::Page | Persons::Conversation => "request",
+    }
+}
+
+/// What helps where the terminal is refused as well, which sends the person to the web UI while the watch knows
+/// no process of a session ([`NotThePersons::AskerUnheld`] and its like), or nothing where no command is
+/// refused for that.
+fn where_the_terminal_is_refused(asked: Persons) -> &'static str {
+    match asked {
+        Persons::Item(_) | Persons::Rules | Persons::Prompt(_) => {
+            " Where the terminal is refused too, since Hive does not know the process of a session yet, use that session once and send it again."
+        }
+        Persons::Command(_) | Persons::Code | Persons::Page | Persons::Conversation => "",
+    }
+}
+
+/// Whether the person may stand behind a request with the credential of a page though the system names no
+/// process that sent it, for the reason `why`: a program of another user holds the connection, or one that
+/// hides and of whose kind none stands below a session, as a browser on another machine comes through a
+/// proxy or the `sshd` of a tunnel (the module doc, With the credential of a page).
+pub fn may_come_from_elsewhere(why: Untold) -> bool {
+    match why {
+        Untold::AnotherUsers | Untold::Hidden => true,
+        Untold::Gone
+        | Untold::Ended
+        | Untold::Bare
+        | Untold::Refused
+        | Untold::Unanswered
+        | Untold::HiddenBelow(..) => false,
+    }
 }
 
 /// The refusal of `asked` from a program of Git Bash's own ([`NotThePersons::Bare`]). The command `hive` is
@@ -517,7 +588,7 @@ impl NotThePersons {
             Self::CommandUntold(command) if command.starts() => (
                 ErrorCode::CommandRefused,
                 format!(
-                    "The system names no process that sent the {}, so it may be a session's: send it in a terminal that no session started, on the node of the daemon.",
+                    "The system names no process that sent the {}, so it may be a session's: send it in a terminal that no session started, on the node of the daemon, and where that is refused too, in one that ssh opens there.",
                     command.name()
                 ),
             ),
@@ -530,6 +601,24 @@ impl NotThePersons {
             ),
             Self::StartUnheld(command, session) => {
                 return start_unheld(command, &[session], Learns::ByUse);
+            }
+            Self::UntoldByAPage(asked, why) => {
+                let (sent, too) = (sent(asked), where_the_terminal_is_refused(asked));
+                let says = match why {
+                    Untold::HiddenBelow(session, process) => format!(
+                        "The program that sent the {sent} does not show its connections, and a program of that kind runs below the process {process}, which runs the session {session}. So the {sent} may be that session's: send it from a terminal that ssh opens on the machine of the daemon and that no session started, as with hive tui, or end that session."
+                    ),
+                    Untold::Refused => format!(
+                        "The system does not say which program sent the {sent}, so it may be a session's. Send it from a browser on the machine of the daemon, or from a terminal there that no session started, which ssh opens from another machine too.{too}"
+                    ),
+                    Untold::Ended => format!(
+                        "The program that sent the {sent} ended before Hive saw what started it, so it was not taken. Send it again. Where that is refused again, send it from a terminal on the machine of the daemon that no session started.{too}"
+                    ),
+                    _ => format!(
+                        "The connection of the {sent} was closed before Hive saw which program sent it, or the system did not say, so it was not taken. Send it again. Where that is refused again, send it from a terminal on the machine of the daemon that no session started, which ssh opens from another machine too.{too}"
+                    ),
+                };
+                (ErrorCode::CommandRefused, says)
             }
             Self::CommandMayBeOfASession(command, session, process) => (
                 ErrorCode::CommandRefused,
@@ -611,7 +700,8 @@ pub fn not_the_persons(
     closed: Option<(SessionId, u32)>,
 ) -> Option<NotThePersons> {
     // What the system places nowhere and gives no environment of may be that session's.
-    let closed = closed.filter(|_| matches!(whose, Whose::Unplaced(_, Around::Unread)));
+    let closed =
+        closed.filter(|_| matches!(whose, Whose::Unplaced(_, Around::Empty | Around::Unread)));
     match (asked, whose) {
         (_, Whose::Untold(Untold::Bare)) => Some(NotThePersons::Bare(asked)),
         (Persons::Code | Persons::Page, Whose::Untold(Untold::Ended)) => {
@@ -676,10 +766,9 @@ pub fn not_the_persons(
     }
 }
 
-/// Why a request for `asked` that carries the credential of a page is not taken as the person's, as
-/// [`not_the_persons`] says it, where it is asked about at all ([`Persons::asked_of_a_page`]). A sender
-/// that the system does not name is a browser on another machine, but where it starts a session. One that
-/// ended, or that does not say what started it, ran on this machine.
+/// Why a request for `asked` that carries the credential of a page is not taken as the person's, or `None`
+/// where it is (the module doc, With the credential of a page): the one place that judges what comes with
+/// that credential, for every request that asks whose it is.
 pub fn not_the_persons_by_a_page(
     whose: Whose,
     asked: Persons,
@@ -687,11 +776,26 @@ pub fn not_the_persons_by_a_page(
     closed: Option<(SessionId, u32)>,
 ) -> Option<NotThePersons> {
     match (asked, whose) {
+        // No page starts a session, and the two steps are judged alike whatever they carry.
         (Persons::Command(command), _) if command.starts() => {
             not_the_persons(whose, asked, unheld, closed)
         }
-        (_, Whose::Untold(Untold::Gone | Untold::Refused | Untold::Unanswered)) => None,
-        _ => not_the_persons(whose, asked, unheld, closed),
+        // A program that does not say what started it ran here, and is no browser on another machine.
+        (Persons::Code | Persons::Page, _) | (_, Whose::Untold(Untold::Bare)) => {
+            not_the_persons(whose, asked, unheld, closed)
+        }
+        (_, Whose::Untold(why)) if !may_come_from_elsewhere(why) => {
+            Some(NotThePersons::UntoldByAPage(asked, why))
+        }
+        // A session with more rights than the daemon runs as another user on Linux, and so does all that it
+        // starts: such a program is one that the system does not place and does not let be read.
+        (_, Whose::Untold(Untold::AnotherUsers)) => {
+            let unread = Whose::Unplaced(Untold::Refused, Around::Unread);
+            not_the_persons(unread, asked, None, closed)
+        }
+        (_, Whose::Untold(_)) => None,
+        // The page is the way that is left for a session of which the watch knows no process.
+        _ => not_the_persons(whose, asked, None, closed),
     }
 }
 
@@ -803,8 +907,9 @@ pub struct Sessions {
 ///
 /// A process of a session is the agent of the one live session that its harness runs, and never by a
 /// page. A sender that no session holds is the person exactly where a launch would be taken as theirs.
-/// One that the system does not name is the person with the credential of a page alone, as a browser on
-/// another machine. One that is not placed, and that an environment says a harness started, is nobody.
+/// One that the system does not name is the person with the credential of a page alone, and only where it may
+/// be a browser on another machine ([`may_come_from_elsewhere`]). One that is not placed, and that an
+/// environment says a harness started, is nobody.
 pub fn sender_of(whose: Whose, by_a_page: bool, known: Sessions) -> Sender {
     match whose {
         Whose::Session(session, process) if by_a_page => {
@@ -818,8 +923,15 @@ pub fn sender_of(whose: Whose, by_a_page: bool, known: Sessions) -> Sender {
                 runs: known.runs,
             }),
         },
-        Whose::Untold(Untold::Gone | Untold::Refused | Untold::Unanswered) if by_a_page => {
-            Sender::Person
+        // Where the look says anything of a program that holds the connection, that is no other machine. A
+        // session with more rights than the daemon runs as another user on Linux.
+        Whose::Untold(why) if by_a_page && may_come_from_elsewhere(why) => {
+            match known.closed.filter(|_| why == Untold::AnotherUsers) {
+                Some((session, process)) => {
+                    Sender::Unknown(Unsure::MayBeOfASession(session, process))
+                }
+                None => Sender::Person,
+            }
         }
         _ => {
             let launch = Persons::Command(Commanded::Launch);
@@ -845,14 +957,10 @@ pub fn sender_of(whose: Whose, by_a_page: bool, known: Sessions) -> Sender {
     }
 }
 
-/// What the diagnostics say of a command of the inbox, or of a prompt, that is taken as the person's
-/// and whose sender was not placed (the module doc, The person is not locked out), or `None` where it
-/// was placed.
-pub fn not_placed(whose: Whose, asked: Persons) -> Option<String> {
-    let Whose::Unplaced(why, around) = whose else {
-        return None;
-    };
-    let what = match asked {
+/// `asked` as the diagnostics name it, or `None` for the way to a page and a reading, of which they say
+/// nothing.
+fn named(asked: Persons) -> Option<String> {
+    Some(match asked {
         Persons::Item(item) => format!("a command on the item {item}"),
         Persons::Rules => "a confirmation of the standing rules".to_owned(),
         Persons::Prompt(session) => format!("a prompt into the session {session}"),
@@ -866,17 +974,51 @@ pub fn not_placed(whose: Whose, asked: Persons) -> Option<String> {
             format!("the return to the session {session}")
         }
         Persons::Code | Persons::Page | Persons::Conversation => return None,
+    })
+}
+
+/// What the diagnostics say of a command that is taken as the person's by the credential of a page though the
+/// system names no process that sent it (the module doc, With the credential of a page), or `None` where it
+/// names one: of all that is taken this has the weakest sign of the person.
+pub fn not_named(whose: Whose, asked: Persons) -> Option<String> {
+    let by = match whose {
+        Whose::Untold(Untold::AnotherUsers) => {
+            "a program of another user holds its connection, as a proxy does for a browser on another machine"
+        }
+        Whose::Untold(Untold::Hidden) => {
+            "no process shows its connection, and those of this user that hide stand below no session, as the sshd of a tunnel"
+        }
+        _ => return None,
     };
+    let what = named(asked)?;
+    Some(format!(
+        "hive daemon: {what} is taken as the person's from a page of the web UI whose sender the system does not name: {by}"
+    ))
+}
+
+/// What the diagnostics say of a command of the inbox, or of a prompt, that is taken as the person's
+/// and whose sender was not placed (the module doc, The person is not locked out), or `None` where it
+/// was placed.
+pub fn not_placed(whose: Whose, asked: Persons) -> Option<String> {
+    let Whose::Unplaced(why, around) = whose else {
+        return None;
+    };
+    let what = named(asked)?;
     let why = match why {
         Untold::Gone | Untold::Ended => "a process above it ended",
         Untold::Refused | Untold::Bare => "the system does not say what stands above it",
         Untold::Unanswered => "the question of what stands above it failed",
+        // These are said of a connection and never of a climb.
+        Untold::AnotherUsers | Untold::Hidden | Untold::HiddenBelow(..) => {
+            "the system does not name it"
+        }
     };
     let around = match around {
         Around::Silent => "its environment names no harness".to_owned(),
         Around::Names(process) => {
             format!("its environment names the process {process}, which runs no session")
         }
+        Around::Empty => "its environment is empty".to_owned(),
         Around::Bare | Around::Ended | Around::Unread => "its environment does not read".to_owned(),
     };
     Some(format!(
@@ -1214,7 +1356,11 @@ mod tests {
             (
                 NotThePersons::CommandUntold(Commanded::Launch),
                 ErrorCode::CommandRefused,
-                &["the launch", "a terminal that no session started"],
+                &[
+                    "the launch",
+                    "a terminal that no session started",
+                    "where that is refused too, in one that ssh opens there",
+                ],
                 Some("the web UI"),
             ),
             (
@@ -1391,10 +1537,14 @@ mod tests {
                 .chain(WHYS.map(|why| Whose::Unplaced(why, Around::Unread)));
             let by_a_page = |whose, unheld| not_the_persons_by_a_page(whose, asked, unheld, None);
             for why in WHYS {
-                let refused = starts.then_some(NotThePersons::CommandUntold(command));
+                let refused = if starts {
+                    NotThePersons::CommandUntold(command)
+                } else {
+                    NotThePersons::UntoldByAPage(asked, why)
+                };
                 assert_eq!(
                     by_a_page(Whose::Untold(why), None),
-                    refused,
+                    Some(refused),
                     "{command:?}, {why:?}"
                 );
             }
@@ -1438,6 +1588,107 @@ mod tests {
         }
     }
 
+    /// With the credential of a page an answer, a confirmation and a prompt are judged as an interrupt and
+    /// a stop are. The person
+    /// is behind it where the system names a process of no session, also for a session that is not known, and
+    /// where a program of another user or a hidden one of no session holds the connection. A session is
+    /// refused, and so is a sender that nobody names, in words that say what to do.
+    #[test]
+    fn what_comes_with_the_credential_of_a_page_is_the_persons_only_where_no_session_can_have_sent_it()
+     {
+        let below = Untold::HiddenBelow(session(1), 41);
+        for (asked, what) in [
+            (item(), "answer"),
+            (Persons::Rules, "confirmation"),
+            (Persons::Prompt(session(2)), "prompt"),
+            (
+                Persons::Command(Commanded::Interrupt(session(2))),
+                "interrupt",
+            ),
+            (Persons::Command(Commanded::Stop(session(2))), "stop"),
+        ] {
+            assert!(asked.asked_of_a_page(), "{asked:?}");
+            let judged = |whose| not_the_persons_by_a_page(whose, asked, Some(session(2)), None);
+            let placed = [
+                Whose::NoSession,
+                Whose::Unplaced(Untold::Gone, Around::Unread),
+            ];
+            let elsewhere = [Untold::AnotherUsers, Untold::Hidden].map(Whose::Untold);
+            for whose in placed.into_iter().chain(elsewhere) {
+                assert_eq!(judged(whose), None, "{asked:?}, {whose:?}");
+            }
+            let words = |whose| {
+                let refusal = judged(whose).expect("it is refused").refuses();
+                assert_eq!(
+                    refusal.error,
+                    ErrorCode::CommandRefused,
+                    "{asked:?}, {whose:?}"
+                );
+                refusal.message
+            };
+            let of_a_session = words(Whose::Session(session(1), 41));
+            assert!(
+                of_a_session.contains("a process of a session"),
+                "{of_a_session}"
+            );
+            let named = session(1).to_string();
+            for (why, says) in [
+                (Untold::Gone, &["Send it again."][..]),
+                (Untold::Unanswered, &["Send it again."]),
+                (
+                    Untold::Refused,
+                    &["a browser on the machine of the daemon", "ssh"],
+                ),
+                (
+                    below,
+                    &["the process 41", named.as_str(), "end that session"],
+                ),
+            ] {
+                let words = words(Whose::Untold(why));
+                // It works on every system, whatever the system keeps from the daemon. A browser at the machine
+                // may be one of the login whose programs all hide, and is not named where one hides.
+                let terminal = if why == below {
+                    "from a terminal that ssh opens on the machine of the daemon and that no session started"
+                } else {
+                    "that no session started, which ssh opens from another machine too"
+                };
+                for says in says.iter().chain([&what, &terminal]) {
+                    assert!(words.contains(says), "{says:?}, {why:?}: {words}");
+                }
+                assert!(why != below || !words.contains("browser"), "{words}");
+                // A terminal sends the person here where a session is not known, but for an interrupt and a stop.
+                let circle = why != below && !matches!(asked, Persons::Command(_));
+                let once = words.contains("use that session once");
+                assert_eq!(once, circle, "{asked:?}, {why:?}: {words}");
+            }
+            // The token gains nothing by it: nobody that the system does not name is the person with that.
+            for why in [Untold::AnotherUsers, Untold::Hidden, below] {
+                let judged = not_the_persons(Whose::Untold(why), asked, None, None);
+                assert!(judged.is_some(), "{asked:?}, {why:?}");
+            }
+        }
+    }
+
+    /// A session with more rights than the daemon runs as another user on Linux, and so does all that it
+    /// starts. So while one runs, a program of another user may be its own, and the credential of a page does
+    /// not make it the person's.
+    #[test]
+    fn a_program_of_another_user_with_a_page_is_refused_while_a_session_with_more_rights_runs() {
+        let more = Some((session(1), 41));
+        let stop = Persons::Command(Commanded::Stop(session(2)));
+        for asked in [item(), Persons::Rules, Persons::Prompt(session(2)), stop] {
+            let judged =
+                |why, more| not_the_persons_by_a_page(Whose::Untold(why), asked, None, more);
+            let refused = judged(Untold::AnotherUsers, more).expect("a refusal");
+            let words = refused.refuses().message;
+            assert!(words.contains("the process 41 with more rights"), "{words}");
+            assert_eq!(judged(Untold::AnotherUsers, None), None, "{asked:?}");
+            // Where such a session is one of this user, its harness hides as well, so no program of its login is
+            // told as one that hides below no session.
+            assert_eq!(judged(Untold::Hidden, more), None, "{asked:?}");
+        }
+    }
+
     /// While a session runs with more rights than the daemon, a sender that was not placed and whose
     /// environment does not read may be its own, and is refused what only the person does. One of
     /// which the environment reads is taken, and so is one whose climb came to its end. Where no
@@ -1445,7 +1696,12 @@ mod tests {
     #[test]
     fn a_sender_that_may_be_a_session_with_more_rights_is_refused_while_that_one_runs() {
         let (closed, unheld) = (Some((session(1), 41)), Some(session(2)));
-        let arounds = [Around::Silent, Around::Names(7), Around::Unread];
+        let arounds = [
+            Around::Silent,
+            Around::Names(7),
+            Around::Empty,
+            Around::Unread,
+        ];
         for (asked, may_be) in [
             (item(), NotThePersons::MayBeOfASession(session(1), 41)),
             (
@@ -1480,7 +1736,8 @@ mod tests {
             for why in WHYS {
                 for around in arounds {
                     let whose = Whose::Unplaced(why, around);
-                    let refused = (around == Around::Unread).then_some(may_be);
+                    let unread = matches!(around, Around::Empty | Around::Unread);
+                    let refused = unread.then_some(may_be);
                     assert_eq!(
                         not_the_persons(whose, asked, None, closed),
                         refused,
@@ -1516,7 +1773,8 @@ mod tests {
 
     /// A sender that ended, and one that does not say what started it where the system does not either, ran on
     /// this machine and may be a session's. So nothing that only the person does is taken from it, with the
-    /// token and with the credential of a page, and whatever else is known of the sessions.
+    /// token and with the credential of a page, and whatever else is known of the sessions. What a page sends
+    /// of one that ended is refused with the word to send it again.
     #[test]
     fn a_sender_that_ended_or_does_not_say_what_started_it_is_refused_all_that_only_the_person_does()
      {
@@ -1538,14 +1796,24 @@ mod tests {
                 (Untold::Ended, ended),
                 (Untold::Bare, NotThePersons::Bare(asked)),
             ] {
+                let sent_by_a_page = match asked {
+                    Persons::Code | Persons::Page | Persons::Conversation => false,
+                    Persons::Command(command) => !command.starts(),
+                    Persons::Item(_) | Persons::Rules | Persons::Prompt(_) => true,
+                };
+                let by_a_page = if sent_by_a_page && why == Untold::Ended {
+                    NotThePersons::UntoldByAPage(asked, why)
+                } else {
+                    refused
+                };
                 for unheld in [None, Some(session(2))] {
                     for closed in [None, Some((session(3), 43))] {
                         let whose = Whose::Untold(why);
-                        for judged in [
-                            not_the_persons(whose, asked, unheld, closed),
-                            not_the_persons_by_a_page(whose, asked, unheld, closed),
-                        ] {
-                            assert_eq!(judged, Some(refused), "{asked:?}, {why:?}");
+                        let judged = not_the_persons(whose, asked, unheld, closed);
+                        assert_eq!(judged, Some(refused), "{asked:?}, {why:?}");
+                        if asked.asked_of_a_page() {
+                            let judged = not_the_persons_by_a_page(whose, asked, unheld, closed);
+                            assert_eq!(judged, Some(by_a_page), "{asked:?} of a page, {why:?}");
                         }
                     }
                 }
@@ -1591,9 +1859,16 @@ mod tests {
             Around::Silent,
             Around::Bare,
             Around::Names(7),
+            Around::Empty,
             Around::Unread,
         ];
-        let on_this_node = [Untold::Ended, Untold::Bare];
+        let on_this_node = [
+            Untold::Ended,
+            Untold::Bare,
+            Untold::AnotherUsers,
+            Untold::Hidden,
+            Untold::HiddenBelow(session(5), 45),
+        ];
         let unplaced = WHYS
             .into_iter()
             .flat_map(|why| arounds.map(|around| Whose::Unplaced(why, around)));
@@ -1638,23 +1913,28 @@ mod tests {
                                 assert_eq!(sender, Sender::Unknown(unsure), "{case}");
                             }
                         }
-                        // A program of this node sent it, so no browser of another machine did.
-                        Whose::Untold(Untold::Ended) => {
-                            let nobody = Sender::Unknown(Unsure::Untold);
-                            assert_eq!((&sender, &of_a_page), (&nobody, &nobody), "{case}");
-                        }
                         Whose::Untold(Untold::Bare) => {
                             let nobody = Sender::Unknown(Unsure::Bare);
                             assert_eq!((&sender, &of_a_page), (&nobody, &nobody), "{case}");
                         }
-                        Whose::Untold(_) => {
-                            let expected = (Sender::Unknown(Unsure::Untold), Sender::Person);
-                            assert_eq!((sender, of_a_page), expected, "{case}");
+                        // With the credential of a page alone a browser of another machine may have sent it.
+                        Whose::Untold(why) => {
+                            let nobody = Sender::Unknown(Unsure::Untold);
+                            assert_eq!(sender, nobody, "{case}");
+                            let page = match (why, closed) {
+                                (Untold::AnotherUsers, Some((session, process))) => {
+                                    Sender::Unknown(Unsure::MayBeOfASession(session, process))
+                                }
+                                (Untold::AnotherUsers | Untold::Hidden, _) => Sender::Person,
+                                _ => nobody,
+                            };
+                            assert_eq!(of_a_page, page, "{case}");
                         }
                         Whose::NoSession | Whose::Unplaced(..) => {
                             assert_eq!(sender, of_a_page, "{case}: a page alone makes nobody");
-                            let may_be = closed
-                                .filter(|_| matches!(whose, Whose::Unplaced(_, Around::Unread)));
+                            let may_be = closed.filter(|_| {
+                                matches!(whose, Whose::Unplaced(_, Around::Empty | Around::Unread))
+                            });
                             let expected = match (unheld, may_be) {
                                 (Some(unheld), _) => {
                                     Sender::Unknown(Unsure::Unheld(vec![unheld], Learns::ByUse))
@@ -1775,6 +2055,37 @@ mod tests {
         }
     }
 
+    /// What a page sends is taken where a program of another user or one that hides holds its connection, and
+    /// that is said of each command, and of nothing that is refused or whose sender the system names.
+    #[test]
+    fn what_a_page_sends_by_a_program_that_the_system_does_not_name_is_said() {
+        let stop = Persons::Command(Commanded::Stop(session(3)));
+        for (asked, what) in [
+            (item(), "a command on the item"),
+            (Persons::Rules, "a confirmation of the standing rules"),
+            (Persons::Prompt(session(3)), "a prompt into the session"),
+            (stop, "a stop of the session"),
+        ] {
+            for (why, by) in [
+                (Untold::AnotherUsers, "a program of another user"),
+                (Untold::Hidden, "no process shows its connection"),
+            ] {
+                let said = not_named(Whose::Untold(why), asked).expect("a line");
+                assert!(said.contains(what) && said.contains(by), "{said}");
+            }
+            for whose in [
+                Whose::NoSession,
+                Whose::Unplaced(Untold::Gone, Around::Unread),
+                Whose::Untold(Untold::Gone),
+                Whose::Untold(Untold::HiddenBelow(session(1), 41)),
+            ] {
+                assert_eq!(not_named(whose, asked), None, "{asked:?}, {whose:?}");
+            }
+        }
+        let hidden = Whose::Untold(Untold::Hidden);
+        assert_eq!(not_named(hidden, Persons::Page), None, "no command");
+    }
+
     #[test]
     fn a_sender_that_was_not_placed_is_said_of_a_command_and_of_nothing_else() {
         for (around, says) in [
@@ -1783,6 +2094,7 @@ mod tests {
                 Around::Names(41),
                 "its environment names the process 41, which runs no session",
             ),
+            (Around::Empty, "its environment is empty"),
             (Around::Unread, "its environment does not read"),
         ] {
             let unplaced = Whose::Unplaced(Untold::Gone, around);
