@@ -728,8 +728,9 @@ mod tests {
             "its keeper may run"
         );
         std::fs::remove_file(folder.join(REACH)).expect("the keeper ends");
-        let started = told_of(&home, true).expect("the hub is told of the launches of the part");
+        // Looked at before the part starts, which takes the record of a session that ended away.
         let before: Arc<dyn Launches> = Arc::new(OfThisHome::kept_in(home.folder()));
+        let started = told_of(&home, true).expect("the hub is told of the launches of the part");
         for (launches, when) in [(before, "no part runs"), (started, "the part runs")] {
             assert_eq!(launches.version(HARNESS, SESSION), None, "{when}");
             assert!(!launches.any(), "{when}");
@@ -1168,8 +1169,9 @@ mod tests {
         let cut = "0b2d7e90-61c4-4f3a-b8e2-0c9a1d4f7e36";
         let home = Home::new("launching-only-unread").expect("a folder");
         std::fs::write(kept(&home, cut, "2.1.4").join(KEPT), "{").expect("a record that was cut");
-        let started = told_of(&home, true).expect("the hub is told of the launches of the part");
+        // Looked at before the part starts, which takes the record of a session that ended away.
         let before: Arc<dyn Launches> = Arc::new(OfThisHome::kept_in(home.folder()));
+        let started = told_of(&home, true).expect("the hub is told of the launches of the part");
         let hook = serde_json::json!({"session_id": cut}).to_string();
         for (launches, when) in [(before, "no part runs"), (started, "the part runs")] {
             assert!(launches.any(), "{when}");
