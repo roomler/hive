@@ -306,6 +306,14 @@ pub const LINES: &[(Capability, Line)] = &[
             "a_carry_over_runs_its_session_under_the_id_hive_gave",
         ]),
     ),
+    (
+        Capability::StartsAlone,
+        Line::Waits {
+            tests: &["a_session_that_is_to_start_alone_starts_so_or_not_at_all"],
+            block: "B07",
+            rest: "B32 renders the mode for Claude Code first, and until then no adapter declares it: the adapter of the kit refuses such a launch",
+        },
+    ),
 ];
 
 /// Runs the conformance suite of the kit for one adapter. `fixture` is a function that gives a

@@ -34,7 +34,7 @@ mod page;
 #[cfg(any(test, feature = "suite"))]
 pub mod suite;
 
-pub use control::{CarryOver, Control, ControlError, Launch, Launched, Reach, Sink, Steer};
+pub use control::{Alone, CarryOver, Control, ControlError, Launch, Launched, Reach, Sink, Steer};
 pub use conversation::{By, Line, Raw, RawInput, Said, What, Whose};
 pub use declare::{
     AdapterLevel, Capability, Declaration, HarnessVersion, IdScope, NotVersion, Tested, Untested,

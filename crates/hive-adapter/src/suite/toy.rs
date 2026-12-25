@@ -711,15 +711,16 @@ mod tests {
     use proptest::strategy::{Strategy, ValueTree};
 
     use super::{make, recording};
-    use crate::control::{CarryOver, Control, ControlError, Launch};
+    use crate::control::{Alone, CarryOver, Control, ControlError, Launch};
     use crate::declare::HarnessVersion;
     use crate::observe::{Adapter, Cx, Input};
     use crate::suite::{Collected, Facts, StandIn, Take, dialled};
 
-    /// The toy holds a session to no cap, so it refuses a launch and a carry-over that name one, and
-    /// nothing reaches its harness. The same launch without a cap starts.
+    /// The toy holds a session to no cap and has no mode in which one starts alone, so it refuses a launch
+    /// and a carry-over that ask for either, and nothing reaches its harness. The same launch without them
+    /// starts.
     #[test]
-    fn the_toy_starts_no_session_that_has_a_cap() {
+    fn the_toy_starts_no_session_that_has_a_cap_or_starts_alone() {
         let toy = make();
         let version =
             HarnessVersion::from_reported("1.0").unwrap_or_else(|error| panic!("{error}"));
@@ -729,10 +730,12 @@ mod tests {
             .installed()
             .unwrap_or_else(|error| panic!("{error}"));
         let placement = generate::placement()
-            .new_tree(&mut generate::runner_of("a launch with a cap"))
+            .new_tree(&mut generate::runner_of(
+                "a launch that the toy cannot start",
+            ))
             .unwrap_or_else(|error| panic!("{error}"))
             .current();
-        let launch = |cap: Option<Money>| {
+        let launch = |cap: Option<Money>, alone: Option<Alone>| {
             let mut launch = Launch::new(
                 SessionId::new(Timestamp::MIN, [1; 10]),
                 dialled(&placement, &*toy.harness),
@@ -741,24 +744,33 @@ mod tests {
                 "the brief".into(),
             );
             launch.cap = cap;
+            launch.alone = alone;
             launch
         };
         let sink = || Arc::new(Collected::default());
         let before = toy.harness.reached();
         let cap = Some(Money::from_micros(2_000_000).unwrap_or_else(|error| panic!("{error}")));
-        let launched = toy.control.launch(launch(cap), &tested, sink());
-        assert!(
-            matches!(launched, Err(ControlError::Cannot)),
-            "{launched:?}"
-        );
-        let fresh = CarryOver::Fresh {
-            launch: launch(cap),
-            how: CarryHow::Handoff,
-        };
-        let carried = toy.control.carry(fresh, &tested, sink());
-        assert!(matches!(carried, Err(ControlError::Cannot)), "{carried:?}");
+        for (cap, alone) in [
+            (cap, None),
+            (None, Some(Alone::with_no_tool())),
+            (None, Some(Alone::reading("work".into()))),
+        ] {
+            let launched = toy
+                .control
+                .launch(launch(cap, alone.clone()), &tested, sink());
+            assert!(
+                matches!(launched, Err(ControlError::Cannot)),
+                "{launched:?}"
+            );
+            let fresh = CarryOver::Fresh {
+                launch: launch(cap, alone),
+                how: CarryHow::Handoff,
+            };
+            let carried = toy.control.carry(fresh, &tested, sink());
+            assert!(matches!(carried, Err(ControlError::Cannot)), "{carried:?}");
+        }
         assert_eq!(toy.harness.reached(), before, "nothing was started");
-        let launched = toy.control.launch(launch(None), &tested, sink());
+        let launched = toy.control.launch(launch(None, None), &tested, sink());
         assert!(launched.is_ok(), "{launched:?}");
     }
 

@@ -157,6 +157,9 @@ pub enum Capability {
     Fork,
     /// It takes a session id that Hive gives at launch.
     TakesSessionId,
+    /// It has a mode in which a session loads nothing by itself ([`crate::Launch::alone`]), in the
+    /// releases that the adapter names.
+    StartsAlone,
 }
 
 impl Capability {
@@ -181,6 +184,7 @@ impl Capability {
         Self::Resume,
         Self::Fork,
         Self::TakesSessionId,
+        Self::StartsAlone,
     ];
 }
 
@@ -709,6 +713,7 @@ mod tests {
             Capability::Resume => "resume a session",
             Capability::Fork => "fork a session",
             Capability::TakesSessionId => "takes a session id from Hive",
+            Capability::StartsAlone => "starts with nothing loaded by itself",
         }
     }
 

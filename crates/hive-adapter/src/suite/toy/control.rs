@@ -226,10 +226,11 @@ impl ToyControl {
         }
     }
 
-    /// Refuses a model, an effort or the id of an earlier session that is not in the form of the toy, and
-    /// a cap, since the toy holds a session to none.
+    /// Refuses a model, an effort or the id of an earlier session that is not in the form of the toy, a
+    /// cap, since the toy holds a session to none, and a session that is to start alone, since the toy
+    /// has no such mode.
     fn takes(launch: &Launch, resumed: Option<&ExternalId>) -> Result<(), ControlError> {
-        if launch.cap.is_some() {
+        if launch.cap.is_some() || launch.alone.is_some() {
             return Err(ControlError::Cannot);
         }
         let dials = match &*launch.placement {

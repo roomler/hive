@@ -31,6 +31,9 @@ use super::observe::Observed;
 /// 4. A launch or a carry-over whose launch names a cap ([`Launch::cap`]) is refused with
 ///    [`ControlError::Cannot`] by an adapter whose harness holds a session to none. A session that
 ///    a budget holds never starts without its cap.
+/// 5. A launch or a carry-over whose launch starts alone ([`Launch::alone`]) is refused with
+///    [`ControlError::Cannot`] by an adapter whose declaration does not name
+///    [`Capability::StartsAlone`]. A session that is to start alone never starts otherwise.
 ///
 /// A refused call sends nothing. A launch and a carry-over compare the token with the version that
 /// the harness reports as it starts, and where the two differ they refuse with
@@ -141,10 +144,19 @@ pub struct Launch {
     /// session may spend a little more. A cap of nothing starts nothing. An adapter whose harness holds a
     /// session to no cap refuses the launch ([`ControlError::Cannot`]).
     pub cap: Option<Money>,
+    /// Where the session starts alone, how: the harness then loads nothing by itself that a session could
+    /// have written ([`Alone`]). An agent that judges the work of a session starts so. `None` for every
+    /// other session, which reads the files of its workspace and its profile as the harness does.
+    ///
+    /// An adapter whose harness has no such mode refuses the launch ([`ControlError::Cannot`]) and never
+    /// starts the session without it, and one whose harness has it from a release on refuses an earlier
+    /// release before anything of the session starts.
+    pub alone: Option<Alone>,
 }
 
 impl Launch {
-    /// A launch of a session with no harness id given, no role, no id of its first prompt and no cap.
+    /// A launch of a session with no harness id given, no role, no id of its first prompt and no cap, which
+    /// does not start alone.
     pub fn new(
         session: SessionId,
         placement: Placement,
@@ -162,6 +174,40 @@ impl Launch {
             brief,
             prompt: None,
             cap: None,
+            alone: None,
+        }
+    }
+}
+
+/// How a session starts that loads nothing by itself ([`Launch::alone`]).
+///
+/// The harness loads no file of instructions, no memory, and no skill, role, hook or connector of a file,
+/// wherever it stands: in the workspace, in a folder above it, in the folder that the session reads, or in
+/// the profile. What tells the session what to do is its brief and its role, which Hive gives it, and
+/// nothing else. The session is given the tools for reading alone, and none where it reads no folder.
+///
+/// It is the harness that keeps this, so whoever launches such a session starts it in an empty folder that
+/// Hive made, and does not count on the mode alone. What an administrator of the machine sets for the
+/// harness may still act in the session.
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+#[non_exhaustive]
+pub struct Alone {
+    /// The folder beside the workspace that the session may read, such as the work that it judges. It is
+    /// read and never written, and what it holds is loaded by nothing but a call of a tool. It goes into no
+    /// event.
+    pub reads: Option<PathBuf>,
+}
+
+impl Alone {
+    /// A session that has no tool: all that it knows stands in its brief.
+    pub fn with_no_tool() -> Self {
+        Self::default()
+    }
+
+    /// A session that has the tools for reading alone, and may read this folder beside its workspace.
+    pub fn reading(folder: PathBuf) -> Self {
+        Self {
+            reads: Some(folder),
         }
     }
 }
@@ -355,8 +401,8 @@ mod tests {
     use super::*;
     use crate::declare::{AdapterLevel, Declaration, HarnessVersion, IdScope};
 
-    /// A launch made by its constructor gives the harness no id of its own and names no role and no cap, and
-    /// what was launched keeps the harness's id and the reach as given. A reach is the text the
+    /// A launch made by its constructor gives the harness no id of its own, names no role and no cap and does
+    /// not start alone, and what was launched keeps the harness's id and the reach as given. A reach is the text the
     /// adapter gave it.
     #[test]
     fn a_launch_names_what_it_was_given() {
@@ -379,10 +425,19 @@ mod tests {
         assert_eq!(launch.brief, "the brief");
         assert_eq!(launch.prompt, None);
         assert_eq!(launch.cap, None);
+        assert_eq!(launch.alone, None);
         let id = ExternalId::from_reported("s-1").unwrap_or_else(|error| panic!("{error:?}"));
         let launched = Launched::new(id.clone(), Reach::new(String::from("pid:7")));
         assert_eq!(launched.harness_id, id);
         assert_eq!(launched.reach.as_str(), "pid:7");
+    }
+
+    /// A session that starts alone reads the one folder that it was given, or has none and so no tool.
+    #[test]
+    fn a_session_that_starts_alone_reads_the_folder_given_and_no_other() {
+        let work = PathBuf::from("work");
+        assert_eq!(Alone::reading(work.clone()).reads, Some(work));
+        assert_eq!(Alone::with_no_tool().reads, None);
     }
 
     /// Every error of control, with its text and the text of its cause, where it has one.

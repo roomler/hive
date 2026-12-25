@@ -1377,9 +1377,10 @@ fn id_of(launch: &Launch) -> String {
     )
 }
 
-/// Refuses a launch that names a cap: the native harness holds a session to none.
-fn without_a_cap(launch: &Launch) -> Result<(), ControlError> {
-    if launch.cap.is_some() {
+/// Refuses a launch that names a cap, since the native harness holds a session to none, and one that is to
+/// start alone, since it has no such mode.
+fn as_it_can(launch: &Launch) -> Result<(), ControlError> {
+    if launch.cap.is_some() || launch.alone.is_some() {
         return Err(ControlError::Cannot);
     }
     Ok(())
@@ -1414,7 +1415,7 @@ impl Control for NativeControl {
         _sink: Arc<dyn Sink>,
     ) -> Result<Launched, ControlError> {
         self.given(tested)?;
-        without_a_cap(&launch)?;
+        as_it_can(&launch)?;
         self.installed_as(tested)?;
         let started = Started {
             session: Some(id_of(&launch)),
@@ -1462,7 +1463,7 @@ impl Control for NativeControl {
         self.given(tested)?;
         self.able(carry.needs())?;
         if let CarryOver::Resume { launch, .. } | CarryOver::Fresh { launch, .. } = &carry {
-            without_a_cap(launch)?;
+            as_it_can(launch)?;
         }
         self.installed_as(tested)?;
         let started = match carry {
@@ -1730,6 +1731,7 @@ pub fn suite_script(take: &Take) -> Script {
 mod tests {
     use std::path::PathBuf;
 
+    use hive_adapter::Alone;
     use hive_adapter::suite::StandIn;
     use hive_core::clock::{SeededEntropy, SimulatedClock};
     use hive_core::cost::Money;
@@ -2571,10 +2573,11 @@ mod tests {
         );
     }
 
-    /// The native harness holds a session to no cap, so a launch and a carry-over that name one are refused
-    /// and start nothing: a session that a budget holds never starts as one that nothing holds.
+    /// The native harness holds a session to no cap and has no mode in which one starts alone, so a launch and
+    /// a carry-over that ask for either are refused and start nothing: a session that a budget holds never
+    /// starts as one that nothing holds, and one that judges never starts with what a session wrote loaded.
     #[test]
-    fn no_session_that_has_a_cap_starts() {
+    fn no_session_that_has_a_cap_or_starts_alone_starts() {
         let memory = Arc::new(Memory::waiting());
         memory.install(Some(version_of("1.0.0")));
         memory.script(waits_three_times());
@@ -2585,31 +2588,39 @@ mod tests {
         let token = control
             .installed()
             .unwrap_or_else(|error| panic!("the harness gave no token: {error}"));
-        let capped = || {
-            let mut launch = launch_as("coordinator-capped", 4);
+        let capped = |launch: &mut Launch| {
             launch.cap = Some(Money::from_micros(2_000_000).unwrap_or(Money::ZERO));
-            launch
         };
+        let with_no_tool = |launch: &mut Launch| launch.alone = Some(Alone::with_no_tool());
+        let reading = |launch: &mut Launch| launch.alone = Some(Alone::reading("work".into()));
+        let asks: [&dyn Fn(&mut Launch); 3] = [&capped, &with_no_tool, &reading];
         let from = ExternalId::from_reported("coordinator")
             .unwrap_or_else(|error| panic!("the id of a session: {error:?}"));
-        let resumes = |fork| CarryOver::Resume {
-            launch: capped(),
-            from: from.clone(),
-            fork,
-        };
-        let fresh = CarryOver::Fresh {
-            launch: capped(),
-            how: session::CarryHow::Handoff,
-        };
-        let mut started = vec![control.launch(capped(), &token, Arc::new(Nowhere))];
-        for carry in [resumes(false), resumes(true), fresh] {
-            started.push(control.carry(carry, &token, Arc::new(Nowhere)));
-        }
-        for start in started {
-            assert!(
-                matches!(start, Err(ControlError::Cannot)),
-                "a cap was passed over: look at without_a_cap in crates/hive-testkit/src/fake/adapter.rs"
-            );
+        for (at, ask) in asks.into_iter().enumerate() {
+            let asking = || {
+                let mut launch = launch_as("coordinator-that-asks", 4);
+                ask(&mut launch);
+                launch
+            };
+            let resumes = |fork| CarryOver::Resume {
+                launch: asking(),
+                from: from.clone(),
+                fork,
+            };
+            let fresh = CarryOver::Fresh {
+                launch: asking(),
+                how: session::CarryHow::Handoff,
+            };
+            let mut started = vec![control.launch(asking(), &token, Arc::new(Nowhere))];
+            for carry in [resumes(false), resumes(true), fresh] {
+                started.push(control.carry(carry, &token, Arc::new(Nowhere)));
+            }
+            for start in started {
+                assert!(
+                    matches!(start, Err(ControlError::Cannot)),
+                    "what the launch {at} asks for was passed over: look at as_it_can in crates/hive-testkit/src/fake/adapter.rs"
+                );
+            }
         }
         assert_eq!(memory.running(), Vec::<String>::new(), "nothing started");
     }
