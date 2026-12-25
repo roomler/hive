@@ -212,10 +212,9 @@ fn an_item_of_the_stream_keeps_the_folder_of_the_launch() {
 #[test]
 fn an_item_of_the_stream_has_no_folder_where_the_one_of_the_launch_is_not_certain() {
     type Calls<'a> = &'a [(&'a str, &'a str)];
-    let cases: [(&str, &[&str], Calls<'_>); 8] = [
+    let cases: [(&str, &[&str], Calls<'_>); 7] = [
         ("it changed its folder", &WHOLE, &[("/work/other", "")]),
-        ("a worker made the call", &WHOLE, &[(SHOP, "w1")]),
-        ("one in a worktree", &WHOLE, &[("/work/tree", "w1")]),
+        ("a worker elsewhere", &WHOLE, &[("/work/other", "w1")]),
         (
             "two hooks of one call",
             &WHOLE,
@@ -235,7 +234,7 @@ fn an_item_of_the_stream_has_no_folder_where_the_one_of_the_launch_is_not_certai
         for (folder, worker) in calls {
             let more = match *worker {
                 "" => json!({}),
-                worker => json!({"agent_id": worker, "agent_type": "Explore"}),
+                worker => a_worker(worker),
             };
             case.calls("toolu_01", folder, more);
         }
@@ -267,22 +266,63 @@ fn an_item_of_the_stream_keeps_the_folder_of_the_start_whatever_placement_was_ch
     );
 }
 
+/// What the hooks of the worker `worker` name beside those of the session's own agent.
+fn a_worker(worker: &str) -> Value {
+    json!({"agent_id": worker, "agent_type": "Explore"})
+}
+
+/// A worker starts in `folder` and makes a call there, as each of its hooks names it. Gives whether the item of
+/// that call is the worker's, and the folder that the daemon keeps with it.
+fn a_worker_asks_in(folder: &str) -> (bool, Option<String>) {
+    let mut case = Streaming::new();
+    case.hook(folder, "SubagentStart", a_worker("w1"));
+    case.calls("toolu_01", folder, a_worker("w1"));
+    let line = case.line();
+    let (raised, kept) = case.asks(line);
+    let id = ExternalId::from_reported("w1").expect("an id");
+    let worker = AgentId::worker(case.tree.session, &id);
+    (raised["agent"] == json!(worker), kept)
+}
+
+/// A worker that has no worktree of its own works in the folder of the session, and each of its hooks names that one.
+#[test]
+fn a_call_of_a_worker_in_the_folder_of_the_launch_keeps_it() {
+    let asked = a_worker_asks_in(SHOP);
+    assert_eq!(
+        asked,
+        (true, Some(SHOP.to_owned())),
+        "look at folder_of_the_launch in crates/hive/src/daemon/hub.rs"
+    );
+}
+
+/// The harness makes the worktree of a worker below the folder of the session, and each hook of the worker names it.
+/// The rules of that folder answer below it as well, and this item stays the person's.
+#[test]
+fn a_call_of_a_worker_in_a_worktree_of_its_own_has_no_folder() {
+    let asked = a_worker_asks_in("/work/shop/.claude/worktrees/agent-w1");
+    assert_eq!(
+        asked,
+        (true, None),
+        "look at folder_of_the_launch in crates/hive/src/daemon/hub.rs"
+    );
+}
+
 /// The line and the hook of a call do not say the same of who made it. That is the case of a call that Hive did
 /// not hold as its line came: the agent of such an item is the one that the line names. The item of a call that
 /// Hive held has the agent of its hook, whatever the line names, so there the two are not told apart.
 #[test]
 fn an_item_of_the_stream_has_no_folder_where_its_hook_names_another_agent() {
-    let by = |worker: Value| {
+    let by = |more: &Value| {
         let mut case = Streaming::new();
-        case.calls("toolu_01", SHOP, worker);
+        case.calls("toolu_01", SHOP, more.clone());
         case
     };
-    let of_a_worker = json!({"agent_id": "w1", "agent_type": "Explore"});
-    let (own, worker) = (by(json!({})), by(of_a_worker.clone()));
-    let (of_own, of_worker) = (own.line(), worker.line());
-    assert_ne!(of_own.events[0].agent, of_worker.events[0].agent);
-    assert_eq!(by(json!({})).asks(of_worker).1, None, "the line names one");
-    assert_eq!(by(of_a_worker).asks(of_own).1, None, "the hook names one");
+    let (own, one, other) = (json!({}), a_worker("w1"), a_worker("w2"));
+    for (hook, line) in [(&own, &one), (&one, &own), (&one, &other)] {
+        let (mut case, asks) = (by(hook), by(line).line());
+        assert_ne!(case.line().events[0].agent, asks.events[0].agent);
+        assert_eq!(case.asks(asks).1, None, "the hook {hook}, the line {line}");
+    }
 }
 
 /// The folder of a call stands in memory alone, so it is not known where its hook did not come, or came before
