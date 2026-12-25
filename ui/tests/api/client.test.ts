@@ -3,10 +3,12 @@
 // sent.
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { browserId, commandId } from "../../src/api/command.ts";
 import { Api, type Holder, Refused, type Send, target, Unreached } from "../../src/api/client.ts";
+import type { LaunchBody, PromptBody } from "../../src/api/generated.ts";
 import { Press } from "../../src/api/press.ts";
 
 interface Sent {
@@ -153,6 +155,25 @@ test("a command is a POST with the credential and an id of its own, and a 202 re
   assert.match(idOf(stop) ?? "", ID);
   assert.match(idOf(defer) ?? "", ID);
   assert.notEqual(idOf(stop), idOf(defer), "two commands share an id");
+});
+
+/** The request of the example of a route, as the contract is held to it. */
+function example(route: string): { method: string; target: string; body: unknown } {
+  return JSON.parse(readFileSync(new URL(`../../../crates/hive-testkit/src/mock_api/examples/${route}.json`, import.meta.url), "utf8")).request;
+}
+
+test("a launch, a prompt and the event that a launch became are asked as the examples of the contract ask them", async () => {
+  const { api, sent } = client(() => answer(202, TAKEN));
+  const [launch, prompt, event] = [example("sessions.launch"), example("sessions.prompt"), example("events.get")];
+  const id = (target: string, after: string): string => target.slice(target.indexOf(after) + after.length).split("/")[0]!;
+  await api.command(new Press("a control of a test"), "sessions.launch", {}, launch.body as LaunchBody);
+  await api.command(new Press("a control of a test"), "sessions.prompt", { session: id(prompt.target, "/v1/sessions/") }, prompt.body as PromptBody);
+  await api.get("events.get", { values: { event: id(event.target, "/v1/events/") } });
+  assert.deepEqual(
+    sent.map(({ target, init }) => ({ method: init.method, target, body: init.body === undefined ? null : JSON.parse(String(init.body)) })),
+    [launch, prompt, event].map(({ method, target, body }) => ({ method, target, body: body ?? null })),
+  );
+  assert.ok(idOf(sent[0]!) !== idOf(sent[1]!) && ID.test(idOf(sent[0]!) ?? "") && idOf(sent[2]!) === null, "each command has an id of its own, and a read has none");
 });
 
 test("one press sends one command: a second one is thrown before anything is sent", async () => {

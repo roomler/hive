@@ -88,8 +88,16 @@ function allowed(modifiers: string, attributes: string): boolean {
 const JUMPS = "transcript/list/List.vue";
 const JUMP_KEYS = "transcript/list/keys.ts";
 
+/** The field of a prompt in a conversation, and the file beside it that names the keys that it takes. */
+const PROMPT = "tabs/cockpit/actions/talk/Field.vue";
+const PROMPT_KEYS = "tabs/cockpit/actions/talk/keys.ts";
+/** The one handler of a key that names none: it stands on the field itself, so it hears a key only while the
+ * person writes there. */
+const PROMPT_HEARS = /(^|\s)@keydown="pressed"/;
+
 test("the page has no shortcut of a single key: Esc acts anywhere, and the keys that move act on a tree alone", () => {
-  const keyed = tags().filter((tag) => /(^|\s)(@key|v-on:key)/.test(tag.attributes));
+  const ofPrompt = (tag: { path: string; tag: string; attributes: string }): boolean => tag.path === PROMPT && tag.tag === "textarea" && PROMPT_HEARS.test(tag.attributes);
+  const keyed = tags().filter((tag) => /(^|\s)(@key|v-on:key)/.test(tag.attributes) && !ofPrompt(tag));
   const shortcuts = keyed.filter((tag) => [...tag.attributes.matchAll(/(?:@|v-on:)(key\w+)((?:\.[\w-]+)*)/g)].some((m) => !allowed(m[2]!, tag.attributes)));
   assert.deepEqual(shortcuts.map((tag) => `${tag.path}: <${tag.tag}>`), []);
   // The guard of the control that sends a command reads when a key went down, and takes none: its
@@ -113,6 +121,21 @@ test("the list of a conversation takes the keys that go to the start and the end
   assert.deepEqual(keys.match(/\["[^"]*", "[^"]*"\]/g), ['["Home", "start"]', '["End", "end"]', '["Meta+ArrowUp", "start"]', '["Meta+ArrowDown", "end"]']);
   assert.deepEqual(keys.match(/.*\.(key|code|which|keyCode)\b.*/g)?.map((line) => line.trim()), ['return PLACES.get(press.metaKey ? `Meta+${press.key}` : press.key) ?? null;']);
   assert.match(keys, /if \(taken \|\| press\.defaultPrevented \|\| press\.altKey \|\| press\.ctrlKey \|\| press\.shiftKey\) return null;/);
+});
+
+test("the field of a prompt takes Enter to send, and no other key", () => {
+  const field = files.find((file) => file.path === PROMPT)?.text;
+  const keys = files.find((file) => file.path === PROMPT_KEYS)?.text;
+  assert.equal(field === undefined, keys === undefined, "the field and its table come together");
+  if (field === undefined || keys === undefined) return;
+  // One handler, on the field alone, which reads no key itself.
+  assert.deepEqual(field.match(/@key\w+|v-on:key\w+|["']key(down|up|press)["']|\bonkey(down|up|press)\b/g), ["@keydown"]);
+  assert.doesNotMatch(field, /\bevent\.(key|code|which|keyCode)\b/);
+  // The whole table, and the one place that reads a key looks it up there.
+  assert.deepEqual(keys.match(/\["[^"]*", "[^"]*"\]/g), ['["Enter", "send"]']);
+  assert.deepEqual(keys.match(/.*\.(key|code|which)\b.*/g)?.map((line) => line.trim()), ["return DOES.get(press.key) ?? null;"]);
+  // A key of a word that is still being composed, as in Japanese, is the word's, and one with another key held the browser's.
+  assert.match(keys, /if \(press\.isComposing \|\| press\.keyCode === COMPOSING \|\| press\.shiftKey \|\| press\.altKey \|\| press\.ctrlKey \|\| press\.metaKey\) return null;/);
 });
 
 test("only the control that sends a command makes a press, and every command takes one", () => {
