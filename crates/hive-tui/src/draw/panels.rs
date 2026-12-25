@@ -1236,11 +1236,19 @@ fn bottom(
     }
 }
 
+/// The key line while the person types into the field of a conversation.
+const TYPING: &str = "You are writing, so each key is a letter.  ctrl+c quits";
+
 /// The key line: the keys of the view, then those of the extensions, each with its words. Where
 /// the line does not fit, the words give way in the order of [`GIVE_WAY`], and those of the
 /// extensions, the last first, before the ones of [`LAST`]. The keys stand.
 fn keys_line(pen: &mut Pen<'_>, area: Area, shown: &Shown<'_>) {
     let room = area.width.saturating_sub(1);
+    if shown.view.is_typing() {
+        // Each key of the page is a letter now, and the field says its own.
+        pen.text(1, area.y, room, TYPING, Ink::Dim);
+        return;
+    }
     // The keys of the view stand in one list with those of the extensions, but for one that does
     // nothing here.
     let own = named(BINDINGS, shown);

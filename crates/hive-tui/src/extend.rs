@@ -20,6 +20,9 @@
 //! with `GET` alone, and it is handed the answer ([`Panel::read`]). A panel that has to hear how its call
 //! ended stays open while the call is under way ([`PanelStep::Send`]).
 //!
+//! An extension may give a conversation a field, in which the person writes to its session
+//! ([`Extension::field`]). A panel that the field opens closes to the conversation.
+//!
 //! What a question says is on the screen whole before the panel takes a key. A panel that moves its
 //! lines ([`Panel::moves`]) gives that up, and has to hold back its answers itself until each line
 //! was in sight ([`Panel::drawn`]): one that forgets it takes an answer to words that were on no
@@ -27,6 +30,8 @@
 
 use crate::load::Asked;
 use crate::page::Page;
+use crate::transcript::field::Field;
+use crate::transcript::pages::Whose;
 use crate::view::Selected;
 use crate::view::keys::{Binding, Key};
 
@@ -37,6 +42,13 @@ pub trait Extension: Sync {
 
     /// What a key does on the selected row, or `None` where it does not take the key.
     fn on_key(&self, key: Key, selected: Option<&Selected>, page: &Page) -> Option<Reply>;
+
+    /// The field that it gives a conversation that opens, or `None` for none. The first extension that gives
+    /// one has the place under that conversation ([`crate::transcript::field`]).
+    fn field(&self, whose: Whose) -> Option<Box<dyn Field>> {
+        let _ = whose;
+        None
+    }
 }
 
 /// What an extension does with a key.
