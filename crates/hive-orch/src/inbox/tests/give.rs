@@ -2,6 +2,7 @@
 //! request.
 
 use hive_core::event::permission::PermissionVerdict::{self, Allow, Deny};
+use hive_store::log::fold::{Group, Parted as _};
 use serde_json::{Value, json};
 
 use super::super::give::{Give, gives};
@@ -15,12 +16,17 @@ const CALL: &str = "toolu-1";
 /// The raise of item 1 for the request `request` at `place`, with `options` options, whose words are
 /// the bodies from 10 on, and with the body 9 as its question.
 fn asks(request: EventId, place: At, options: u8) -> String {
+    asks_at(2, request, place, options)
+}
+
+/// The same raise in the minute `minute`.
+fn asks_at(minute: i64, request: EventId, place: At, options: u8) -> String {
     let options: Vec<Value> = (0..options)
         .map(|n| json!({"text": body(10 + n), "then": body(20 + n)}))
         .collect();
     text(
-        event_id(2, 1),
-        2,
+        event_id(minute, 1),
+        minute,
         place,
         Value::Null,
         "needs_you.raised",
@@ -179,6 +185,13 @@ fn an_answer_goes_by_the_id_of_its_call_into_a_launched_session_alone() {
     assert_eq!(verdicts(&by_hand), []);
 
     let request = request_id(1, 1, 1, Some(CALL));
+    let by_hook = [
+        launched(0, 1),
+        requested(1, 1, (1, 1), Some(CALL), "Bash"),
+        asks(request, At::Turn(1, 1), 2),
+        yes.clone(),
+    ];
+    assert_eq!(verdicts(&by_hook), [], "a hook alone asked it");
     let elsewhere = [
         launched(0, 1),
         launched(0, 2),
@@ -189,7 +202,8 @@ fn an_answer_goes_by_the_id_of_its_call_into_a_launched_session_alone() {
     assert_eq!(verdicts(&elsewhere), []);
 }
 
-/// The answer in force is the one that goes in: a rule's until the person gives another.
+/// The answer in force is the one that goes in: a rule's until the person gives another, and never a later
+/// one of a rule.
 #[test]
 fn the_answer_in_force_goes_in_and_no_other() {
     let by_rule = with(&asked(2), &[answered(3, 1, rule(), 0)]);
@@ -206,6 +220,41 @@ fn the_answer_in_force_goes_in_and_no_other() {
         (newest[0].verdict, newest[0].record),
         (Deny, event_id(4, 101))
     );
+    let again = with(&overturned, &[answered(5, 1, rule(), 0)]);
+    assert_eq!(gives(&inbox_of(&again)), newest);
+}
+
+/// The daemon alone writes an answer. What a hook, an import or telemetry says is none, whoever it names.
+#[test]
+fn an_answer_that_the_daemon_did_not_write_is_none() {
+    let yes = answered(3, 1, person(), 0);
+    let source = "\"source\":\"hive\"";
+    assert!(yes.contains(source), "{yes}");
+    for other in ["hook", "transcript_import", "telemetry", "launch_stream"] {
+        let said = yes.replace(source, &format!("\"source\":\"{other}\""));
+        let log = with(&asked(2), &[said]);
+        assert_eq!(verdicts(&log), [], "{other}");
+        let entry = inbox_of(&log).entry(item(1)).expect("the item");
+        assert!(entry.state().waits() && entry.answer().is_none(), "{other}");
+    }
+}
+
+/// A session that the fold forgets takes its requests with it, so an answer to one of them is held no
+/// more, also where its item was raised at another session, which stays.
+#[test]
+fn what_was_answered_goes_with_the_session_that_asked() {
+    let request = request_id(1, 1, 1, Some(CALL));
+    let mut inbox = inbox_of(&[
+        launched(0, 1),
+        by_stream(&requested(1, 1, (1, 1), Some(CALL), "Bash")),
+        asks(request, At::Turn(2, 1), 2),
+        answered(3, 1, person(), 1),
+    ]);
+    assert_eq!(inbox.answered_held(), 1);
+    let mut group = Group::of(RunId::new(at(0), random(9, 1)));
+    group.sessions.insert(session(1));
+    inbox.forget(&group);
+    assert_eq!(inbox.answered_held(), 0);
 }
 
 /// The index of what was answered depends only on the set of events, also where the request comes after
@@ -235,4 +284,10 @@ fn what_was_answered_keeps_the_order_of_arrival_rule() {
     assert_eq!(verdicts(&ended), []);
     assert_eq!(inbox_of(&ended).answered_held(), 0);
     check_order_of_arrival(store, Inbox::new, Clone::clone, &ended);
+    // An earlier raise of the item that comes late takes it to another place.
+    let request = request_id(1, 1, 1, Some(CALL));
+    let late = with(&log, &[asks_at(1, request, At::Turn(1, 1), 2)]);
+    assert_eq!(verdicts(&late), [Deny], "it is listed once");
+    assert_eq!(inbox_of(&late).answered_held(), 1);
+    check_order_of_arrival(store, Inbox::new, Clone::clone, &late);
 }

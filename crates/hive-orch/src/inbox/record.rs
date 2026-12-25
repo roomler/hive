@@ -327,7 +327,7 @@ impl Inbox {
     pub const NAME: &'static str = "inbox";
 
     /// The version of what it computes.
-    pub const VERSION: u32 = 8;
+    pub const VERSION: u32 = 9;
 
     /// An empty inbox.
     pub fn new() -> Self {
@@ -567,7 +567,10 @@ impl Inbox {
         match &event.data {
             Data::NeedsYouRaised(item) => self.raise(key, event, item),
             Data::NeedsYouAnswered(answered) => {
-                if let Ok(answer) = answered.answer(event) {
+                // The daemon alone writes an answer: what a hook, an import or telemetry says is none.
+                if event.source == Source::Hive
+                    && let Ok(answer) = answered.answer(event)
+                {
                     let parts = self.parts(answered.item);
                     parts.answers.insert(key, answer);
                     parts.closed_at.insert(key, (event.run, event.session));
@@ -726,7 +729,7 @@ impl Inbox {
         for one in ended {
             self.open.remove(&one);
         }
-        self.reanswered();
+        self.reanswered(of);
     }
 
     /// Puts the requests of which `of` that have not ended among those that stand open, where no item is
@@ -1001,9 +1004,21 @@ impl Inbox {
             && (self.requests.get(request)).is_some_and(|asked| self.ended(asked).is_none())
     }
 
-    /// Takes the items out of the index of what was answered whose request ended.
-    fn reanswered(&mut self) {
-        for (_, item) in self.answered.clone() {
+    /// Takes the items about the requests of which `of` out of the index of what was answered, where the
+    /// request ended, and those whose request is forgotten. The others are not looked at any closer, since each
+    /// end of a turn comes by here.
+    fn reanswered(&mut self, of: impl Fn(&Request) -> bool) {
+        let about = |item: &NeedsYouId| {
+            let raised = self.items.get(item)?.raises.first_key_value()?.1;
+            match &raised.item.kind {
+                NeedsYouKind::Permission { request } => self.requests.get(request),
+                _ => None,
+            }
+        };
+        let ended: Vec<_> = (self.answered.iter().map(|(_, item)| *item))
+            .filter(|item| about(item).is_none_or(&of))
+            .collect();
+        for item in ended {
             self.rewait(item);
         }
     }
@@ -1128,7 +1143,8 @@ impl Inbox {
         sessions_resumed.remove(&session);
         sessions_ended.remove(&session);
         launched.remove(&session);
-        self.reanswered();
+        // The requests of the session are gone, so no other item is looked at.
+        self.reanswered(|_| false);
     }
 
     /// The fold of a session of a folded group: forgotten whole where none of its items waits and
