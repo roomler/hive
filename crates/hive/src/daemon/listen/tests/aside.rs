@@ -788,7 +788,8 @@ fn read<'a>(path: &'a str, headers: &'a [(&'a str, &'a str)]) -> Asked<'a> {
 
 /// Whose a read of what the person alone reads is, for everything that the system may say, with the
 /// setting steer and without it: it is refused to a session, and to a sender that shows no
-/// environment while a session with more rights than the daemon runs, and to nobody else. The
+/// environment while a session with more rights than the daemon runs, to one that ended or does not say
+/// what started it, and to nobody else. The
 /// credential of a page is asked about never, and so is every other read.
 #[test]
 fn a_conversation_is_refused_to_a_session_whatever_the_setting_says() {
@@ -843,6 +844,16 @@ fn a_conversation_is_refused_to_a_session_whatever_the_setting_says() {
             assert!(words.contains(says), "{says:?}, {case}: {words}");
         }
         assert_eq!(refused(Whose::NoSession), None, "{case}");
+        for (why, says) in [
+            (
+                Untold::Ended,
+                "ended before the system said what started it",
+            ),
+            (Untold::Bare, "with the command hive in a terminal"),
+        ] {
+            let words = refused(Whose::Untold(why)).expect("it is refused");
+            assert!(words.contains(says), "{why:?}, {case}: {words}");
+        }
         for why in whys {
             assert_eq!(refused(Whose::Untold(why)), None, "{why:?}, {case}");
             for around in [Around::Silent, Around::Names(7), Around::Unread] {

@@ -31,7 +31,8 @@
 //! the hooks reads (`cli::hook::harness_process`), and what is started below hands it on. So a
 //! process whose parents the system no longer tells still says below which harness it was started
 //! ([`named_in`]). It may say so of its own accord, and a process that takes the variable out of its
-//! environment says nothing. Hive believes it only to refuse: a process that it names has to count as
+//! environment says nothing. Neither does a program of Git Bash's own on Windows, which holds the variable
+//! and does not show it (`sources::Variable::Bare`), and that is told apart. Hive believes it only to refuse: a process that it names has to count as
 //! a session's by what the watch holds.
 
 use std::cell::Cell;
@@ -121,6 +122,11 @@ pub enum Around {
     Names(u32),
     /// It names none.
     Silent,
+    /// It names none that Windows shows, and its program goes by more than that
+    /// (`sources::Variable::Bare`).
+    Bare,
+    /// The process runs no more.
+    Ended,
     /// It does not read.
     Unread,
 }
@@ -128,23 +134,21 @@ pub enum Around {
 /// What an environment says of the harness below which its process was started, where `variable`
 /// says what it holds of a variable (the module doc, The variable).
 pub fn named_in(variable: impl Fn(&str) -> Variable) -> Around {
-    let unread = Cell::new(false);
-    let value = |name: &str| match variable(name) {
-        Variable::Set(value) => Some(OsString::from(value)),
-        Variable::Unset => None,
-        Variable::Unread => {
-            unread.set(true);
-            None
-        }
+    let untold = Cell::new(Around::Silent);
+    let value = |name: &str| {
+        untold.set(match variable(name) {
+            Variable::Set(value) => return Some(OsString::from(value)),
+            Variable::Unset => return None,
+            Variable::Bare => Around::Bare,
+            Variable::Ended => Around::Ended,
+            Variable::Unread => Around::Unread,
+        });
+        None
     };
     let named = HARNESSES
         .iter()
         .find_map(|harness| harness_process(harness.name, &value));
-    match named {
-        Some(id) => Around::Names(id),
-        None if unread.get() => Around::Unread,
-        None => Around::Silent,
-    }
+    named.map_or(untold.get(), Around::Names)
 }
 
 /// A process that a test starts as the harness of a session.
@@ -504,7 +508,8 @@ mod tests {
     }
 
     /// The environment names the harness in the variable that the shim of its hooks reads, by the
-    /// same rule, and one that does not read is told from one that names none.
+    /// same rule, and one that does not read, one that shows a part and that of a process that ended are
+    /// told from one that names none.
     #[test]
     fn an_environment_names_the_harness_as_the_shim_reads_it() {
         let says = |value: Variable| {
@@ -526,5 +531,7 @@ mod tests {
         }
         assert_eq!(says(Variable::Unset), Around::Silent);
         assert_eq!(says(Variable::Unread), Around::Unread);
+        assert_eq!(says(Variable::Bare), Around::Bare);
+        assert_eq!(says(Variable::Ended), Around::Ended);
     }
 }

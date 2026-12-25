@@ -1727,6 +1727,14 @@ fn a_launch_an_interrupt_and_a_stop_of_a_process_of_a_session_are_refused() {
                     Some("The system names no process that sent the "),
                 ),
                 (
+                    Whose::Untold(Untold::Ended),
+                    Some("The system names no process that sent the "),
+                ),
+                (
+                    Whose::Untold(Untold::Bare),
+                    Some("with the command hive in a terminal that no session started"),
+                ),
+                (
                     Whose::Session(known, 41),
                     Some("comes from a process of a session, and only the person "),
                 ),
@@ -1739,7 +1747,7 @@ fn a_launch_an_interrupt_and_a_stop_of_a_process_of_a_session_are_refused() {
                     assert_eq!(harnesses, 1, "{case}");
                     // A browser on another machine, which stops a session and launches none.
                     let away =
-                        by_a_page && matches!(whose, Whose::Untold(_)) && *command != "launch";
+                        by_a_page && whose == Whose::Untold(Untold::Gone) && *command != "launch";
                     match (says.filter(|_| !away), refused) {
                         (None, None) => {}
                         (Some(says), Some(words)) => {
