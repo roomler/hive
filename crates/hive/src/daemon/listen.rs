@@ -262,8 +262,8 @@
 //! nothing costs a read the listing of its folders. A page of the web UI, a hook and the other
 //! paths of the daemon's own are no such read.
 //!
-//! A command that starts a session, a confirmation of the standing rules, the turn of the setting steer on, and a
-//! request to a route that asks who sent it, come after every hook that the spool holds in the same way
+//! A command that starts a session or sets a budget, a confirmation of the standing rules, the turn of the setting
+//! steer on, and a request to a route that asks who sent it, come after every hook that the spool holds in the same way
 //! (`Hub::comes_after_the_spool`), before the question whose they are. That one looks at the live sessions, and
 //! one whose start waits in the spool is none of them, so what it sends would be taken for the person's. None of
 //! them is served with less: where its budget runs out, where a hook
@@ -2280,7 +2280,7 @@ impl Drain {
     /// drain knows to be of another session is not read, and no file is read once `within`, the
     /// deadline of the budget of `end`, has passed, which cuts the handing: the rest waits for a
     /// pass. A file that the passes marked is passed over, and so is such a segment, ahead of a command that
-    /// starts a session, a confirmation of the standing rules and the turn of steer on too. A hook for which the queue of the keeper
+    /// starts a session or sets a budget, a confirmation of the standing rules and the turn of steer on too. A hook for which the queue of the keeper
     /// has no room waits for room, and a read that
     /// the system refuses now is tried again, until `within`. A spool that holds nothing of the
     /// session from before the hook is `None`, and so is one that does not read, but for what comes
@@ -2764,7 +2764,7 @@ enum Whose {
     Every,
 }
 
-/// The most that a read of the API, a command that starts a session, a confirmation of the standing rules or the
+/// The most that a read of the API, a command that starts a session or sets a budget, a confirmation of the standing rules or the
 /// turn of steer on waits for the hooks of the spool that the drain hands ahead of it (the module doc, The serving): half the
 /// wait of a command of the command line for a whole request (`cli/client`, `WAIT`), so that the read is
 /// answered within that wait whatever the spool holds. Under a disk that other programs kept busy with
@@ -4190,7 +4190,7 @@ where
 }
 
 /// Hands every hook that the spool holds to the hub ahead of a read of the API, or of a command that
-/// starts a session, through `before`, on a thread that may block, and waits for their jobs and for the
+/// starts a session or sets a budget, through `before`, on a thread that may block, and waits for their jobs and for the
 /// hooks that another hands now, so that the views that answer it hold them (the module doc, The
 /// serving). All of it has one deadline, `READ_BUDGET` from the start, past which the read is
 /// answered with what the hub holds. What was not handed by then is left to a pass. The jobs handed
@@ -4756,7 +4756,7 @@ where
         };
         let against = harnesses.clone();
         let told = asks(harnesses, for_a_name).await;
-        let judging = Arc::clone(owned);
+        let (judging, given) = (Arc::clone(owned), body.to_vec());
         let judged = on_the_hub(hub, move |hub| {
             let headers = judging.headers();
             let asked = Asked {
@@ -4766,7 +4766,7 @@ where
             };
             // A harness was named that the system was not asked about: what it said is old.
             (!hub.named_since(&asked, &against)).then(|| {
-                match hub.not_the_persons(&asked, told.whose) {
+                match hub.not_the_persons(&asked, &given, told.whose) {
                     Some(refused) => Err(refused),
                     None => Ok(hub.sender(&asked, told)),
                 }
@@ -5038,7 +5038,7 @@ where
     let body = read_body(&head.headers, body, most).await;
     let answering = pace.begin(Phase::Answer);
     // A read of the API comes after every hook that the spool holds, and so do a command that starts a
-    // session, a confirmation of the standing rules, the turn of steer on and a request to a route that asks who
+    // session or sets a budget, a confirmation of the standing rules, the turn of steer on and a request to a route that asks who
     // sent it, which are served by no less. The drain hands the hooks to the hub ahead of them within the budget
     // of a read (the module doc, The serving). The handing runs as a task of its own, which the request awaits,
     // as the handing ahead of a hook does.
@@ -10742,10 +10742,14 @@ mod tests {
             .collect()
     }
 
-    /// The path of each command that comes after the spool: those that start a session, the confirmation of the
-    /// standing rules, and the turn of the setting steer on.
+    /// The path of the command that sets a budget.
+    const BUDGETS: &str = "/v1/budgets";
+
+    /// The path of each command that comes after the spool: those that start a session, the one that sets a
+    /// budget, the confirmation of the standing rules, and the turn of the setting steer on.
     fn that_come_after_the_spool() -> Vec<String> {
         let mut paths = that_start_one();
+        paths.push(BUDGETS.to_owned());
         paths.push("/v1/inbox/rules/confirm".to_owned());
         paths.push(crate::daemon::paths::STEER_ON.to_owned());
         paths
@@ -10756,7 +10760,8 @@ mod tests {
         body.contains("does not know which process runs the session")
     }
 
-    /// A command that starts a session, a confirmation of the standing rules, and the turn of steer on come after
+    /// A command that starts a session or sets a budget, here that of the project of the session, a confirmation of
+    /// the standing rules, and the turn of steer on come after
     /// every hook that the spool holds, before the question whose they are (the module doc, The serving): a
     /// session whose start waits in the spool counts as one that may have sent it, over a real port and though no
     /// pass of the drain came. Without it, that session could launch another in the time before the pass, confirm
@@ -10783,10 +10788,23 @@ mod tests {
             assert!(comes(empty), "the first pass did not drain the spool");
             let client = Client::find(home.folder())
                 .unwrap_or_else(|why| panic!("the daemon is not found: {why}"));
+            let ask = |method: &str, path: &str, body: &[u8]| {
+                client
+                    .ask(method, path, body, WAIT)
+                    .unwrap_or_else(|why| panic!("the daemon does not answer: {why}"))
+            };
+            let sent = if path == BUDGETS {
+                let runs = ask("GET", "/v1/runs", b"").body;
+                let runs: serde_json::Value = serde_json::from_slice(&runs).expect("JSON");
+                let project = &runs["items"][0]["run"]["project"];
+                assert!(project.is_string(), "the log names a project: {runs}");
+                let place = serde_json::json!({ "kind": "project", "project": project });
+                serde_json::json!({ "place": place, "cap": 1, "unit": "money" }).to_string()
+            } else {
+                "{}".to_owned()
+            };
             let command = || {
-                let answer = client
-                    .ask("POST", path, b"{}", WAIT)
-                    .unwrap_or_else(|why| panic!("the daemon does not answer: {why}"));
+                let answer = ask("POST", path, sent.as_bytes());
                 (
                     answer.status,
                     String::from_utf8_lossy(&answer.body).into_owned(),
@@ -17131,14 +17149,16 @@ mod tests {
                 assert_eq!(status, 401, "a used code, {case}: {words}");
             }
             // While steering is off, a session gets no page either: it makes no code, it hands in none
-            // that the person made, and the code still opens the person's page after that.
-            let token = off.token.clone();
+            // that the person made, and the code still opens the person's page after that. It sets no budget
+            // then, with the token or with the credential of a page.
+            let (token, page) = (off.token.clone(), off.page.clone());
             let hub = Arc::new(Mutex::new(off.hub));
             let ask = |path: &str, bearer: &str, body: Vec<u8>, known: bool| {
                 let mut request = axum::http::Request::builder()
                     .method("POST")
                     .uri(path)
                     .header("Host", format!("127.0.0.1:{PORT}"))
+                    .header("Hive-Command", "019af463-8f9b-7000-8000-0000000000b1")
                     .body(Body::from(body))
                     .expect("a request");
                 if !bearer.is_empty() {
@@ -17183,6 +17203,28 @@ mod tests {
                 status, 200,
                 "the page of the person, steering is off: {words}"
             );
+            let project = hive_core::id::ProjectId::new(until, [7; RANDOM_BYTES]);
+            let budget = serde_json::json!({
+                "place": { "kind": "project", "project": project },
+                "cap": 1,
+                "unit": "money",
+            });
+            for (by, bearer) in [("the token", &token), ("a page", &page)] {
+                let body = budget.to_string().into_bytes();
+                let (status, words) = ask("/v1/budgets", bearer, body, true).await;
+                assert_eq!(status, 422, "a budget of a session by {by}: {words}");
+                assert!(words.contains("a process of a session"), "{by}: {words}");
+            }
+            // One whose sender the system does not name may be a session's, with a page as with the token.
+            for (by, bearer) in [("the token", &token), ("a page", &page)] {
+                let body = budget.to_string().into_bytes();
+                let (status, words) = ask("/v1/budgets", bearer, body, false).await;
+                assert_eq!(status, 422, "a budget of nobody by {by}: {words}");
+                assert!(
+                    words.contains("names no process that sent"),
+                    "{by}: {words}"
+                );
+            }
             drop(client);
             drop(taken);
         });

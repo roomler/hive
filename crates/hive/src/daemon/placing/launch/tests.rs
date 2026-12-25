@@ -7,7 +7,9 @@ use hive_core::place::System;
 use hive_registry::kinds::project::ProjectPath;
 use hive_router::budget::{Budget, Spending};
 use hive_router::enforce::account_of;
+use hive_store::projections::tree::Tree;
 
+use super::super::budgets::Told;
 use super::super::desk::{Back, Desk, Went};
 use super::super::world::{World, agent_id, at, node, project_id, run_id, session_id, spawn};
 use super::*;
@@ -629,7 +631,9 @@ fn what_became_of_a_launch_is_written_in_its_envelope_and_a_reached_budget_once(
     let written = |world: &World, asked: &ToPlace, told: &Told| {
         let became = outcome_of(world, asked, Level::Enforce);
         let made: (&dyn Clock, &dyn Entropy) = (&StampClock(at(10)), &Counts::default());
-        let around = (told, &Zone::utc(), &World::accounts()[..]);
+        let tree = Tree::default();
+        let runs = Runs { tree: &tree, told };
+        let around = (runs, &Zone::utc(), &World::accounts()[..]);
         let written = events(asked, at(10), became.as_ref(), around, made);
         written.expect("the events of a test hold together")
     };
@@ -676,7 +680,12 @@ fn a_reached_budget_that_a_launch_was_placed_beside_is_written_before_its_decisi
     let record = no.record.expect("a refusal of a budget");
     launch_of.reached = vec![record.reached.clone().expect("the budget is reached")];
     let made: (&dyn Clock, &dyn Entropy) = (&StampClock(at(10)), &Counts::default());
-    let around = (&Told::default(), &Zone::utc(), &World::accounts()[..]);
+    let (tree, told) = (Tree::default(), Told::default());
+    let runs = Runs {
+        tree: &tree,
+        told: &told,
+    };
+    let around = (runs, &Zone::utc(), &World::accounts()[..]);
     let written = events(&launch(1), at(10), Ok(&launch_of), around, made);
     let written = written.expect("the events of a test hold together");
     let [reached, decided] = &written[..] else {

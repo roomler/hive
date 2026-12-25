@@ -42,7 +42,7 @@ fn refused(hubbed: &Hubbed, path: &str, whose: Whose) -> Option<(u16, String)> {
         path,
         headers: &headers,
     };
-    let answer = hubbed.hub.not_the_persons(&asked, whose)?;
+    let answer = hubbed.hub.not_the_persons(&asked, b"", whose)?;
     let words = String::from_utf8_lossy(&answer.body).into_owned();
     Some((answer.status, words))
 }

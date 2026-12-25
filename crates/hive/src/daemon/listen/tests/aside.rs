@@ -1395,7 +1395,7 @@ fn a_route_of_the_person_that_asks_is_told_of_a_page() {
         let headers = [("Host", host.as_str()), ("Authorization", &**credential)];
         let asked = read(ROUTE, &headers);
         assert!(hubbed.hub.asks_whose(&asked, b"").is_some(), "{whose:?}");
-        let not = hubbed.hub.not_the_persons(&asked, whose);
+        let not = hubbed.hub.not_the_persons(&asked, b"", whose);
         assert_eq!(not.is_some(), refused, "{whose:?}");
         if let Some(sender) = sender {
             assert_eq!(hubbed.hub.sender(&asked, whose), sender, "{whose:?}");
@@ -1427,6 +1427,62 @@ fn a_served_resource_is_given_the_tasks() {
     let grown = lock(&daemon.hub).grow(vec![text.to_owned()]);
     assert!(grown.is_ok(), "the log takes the task");
     assert_eq!(asks(), (200, "1".to_owned()));
+    daemon.stops();
+}
+
+/// A session of which the watch knows no process sets no budget that holds its work, over the socket, with the token
+/// or with a page that it made itself: nobody can tell it from the person. Nothing of it stands in the log.
+#[test]
+fn a_session_of_no_known_process_sets_no_budget_over_the_socket() {
+    let daemon = Daemon::start(Bounds::DAEMON, true);
+    let host = format!("Host: 127.0.0.1:{}\r\n", daemon.port);
+    let json = "Content-Type: application/json\r\n";
+    let begins = session_start("mine");
+    let (status, body) = daemon.ask("POST", "/hooks/claude-code", json, &begins);
+    assert_eq!(status, 200, "{body}");
+    let read = |text: &str| serde_json::from_str::<serde_json::Value>(text).expect("JSON");
+    let (_, runs) = daemon.ask("GET", "/v1/runs", "", "");
+    let run = read(&runs)["items"][0]["run"]["id"].clone();
+    assert!(run.is_string(), "a run stands: {runs}");
+    let (status, made) = daemon.ask("POST", "/v1/codes", "", "");
+    assert_eq!(status, 201, "a code for a page");
+    let with = |head: &str, path: &str, more: &str, body: &str| {
+        let long = body.len();
+        let request = format!(
+            "POST {path} HTTP/1.1\r\n{head}{json}{more}Connection: close\r\nContent-Length: {long}\r\n\r\n{body}"
+        );
+        let (status, body) = raw(daemon.port, &request);
+        (status, String::from_utf8_lossy(&body).into_owned())
+    };
+    let given = serde_json::json!({ "code": read(&made)["code"] }).to_string();
+    let (status, opened) = with(&host, "/v1/open", "", &given);
+    assert_eq!(status, 200, "the page of the session");
+    let bearer = read(&opened)["token"].as_str().expect("a page").to_owned();
+    let of_the_page = format!("{host}Authorization: Bearer {bearer}\r\n");
+    let mut n = 0;
+    for cap in [
+        serde_json::json!(900_000_000_000_u64),
+        serde_json::Value::Null,
+    ] {
+        for (by, head) in [("the token", &daemon.head), ("a page", &of_the_page)] {
+            n += 1;
+            let place = serde_json::json!({ "kind": "run", "run": run });
+            let body = serde_json::json!({ "place": place, "cap": cap, "unit": "money" });
+            let id = format!("Hive-Command: 019af463-8f9b-7000-8000-0000000000{n:02x}\r\n");
+            let (status, words) = with(head, "/v1/budgets", &id, &body.to_string());
+            assert_eq!(status, 422, "{cap} by {by}: {words}");
+            assert!(
+                words.contains("does not know which process"),
+                "{by}: {words}"
+            );
+        }
+    }
+    let (_, events) = daemon.ask("GET", "/v1/events?limit=100", "", "");
+    assert!(
+        events.contains("session.started"),
+        "the log is read: {events}"
+    );
+    assert!(!events.contains("budget.set"), "none is set: {events}");
     daemon.stops();
 }
 
@@ -1528,7 +1584,7 @@ fn a_conversation_is_refused_to_a_session_whatever_the_setting_says() {
             assert_eq!(asks, route.id == "findings.list", "{}, {case}", route.id);
         }
         let refused = |whose| {
-            let answer = hub.not_the_persons(&token, whose)?;
+            let answer = hub.not_the_persons(&token, b"", whose)?;
             assert_eq!(answer.status, 403, "{whose:?}, {case}");
             assert_eq!(code(&answer), Some(ErrorCode::OriginRefused));
             Some(String::from_utf8_lossy(&answer.body).into_owned())
@@ -1681,7 +1737,7 @@ fn a_route_that_asks_is_told_the_person_from_an_agent_and_from_nobody() {
                     };
                     let harnesses = hub.asks_whose(&asked, b"").expect("it is asked about");
                     assert_eq!(harnesses[0].0, session, "{case}");
-                    assert!(hub.not_the_persons(&asked, whose).is_none(), "{case}");
+                    assert!(hub.not_the_persons(&asked, b"", whose).is_none(), "{case}");
                     assert_eq!(&hub.sender(&asked, whose), expected, "{case}");
                 }
             }
@@ -1737,7 +1793,7 @@ fn a_terminal_reads_and_what_ended_does_not(id: &str) {
             Untold::Unanswered,
             Untold::HiddenBelow(known, 41),
         ] {
-            let refused = hubbed.hub.not_the_persons(&token, Whose::Untold(why));
+            let refused = hubbed.hub.not_the_persons(&token, b"", Whose::Untold(why));
             let refused = refused.unwrap_or_else(|| panic!("{id} is read by a sender: {why:?}"));
             let words = String::from_utf8_lossy(&refused.body).into_owned();
             assert_eq!(refused.status, 403, "{id}, {why:?}: {words}");
@@ -1755,7 +1811,7 @@ fn a_terminal_reads_and_what_ended_does_not(id: &str) {
             Whose::Untold(Untold::AnotherUsers),
         ] {
             assert!(
-                hubbed.hub.not_the_persons(&token, whose).is_none(),
+                hubbed.hub.not_the_persons(&token, b"", whose).is_none(),
                 "{id}, {whose:?}"
             );
         }
@@ -1845,12 +1901,13 @@ where
 }
 
 /// The requests that the socket asks about are those for what only the person does or reads, told by
-/// their route alone: the way to a page and what a resource names as the person's to read whatever the
-/// setting steer says, and an answer, a confirmation and the commands on a session where they do something.
+/// their route alone: the way to a page, the command that sets a budget and what a resource names as the
+/// person's to read whatever the setting steer says, and an answer, a confirmation and the commands on a
+/// session where they do something.
 #[test]
 fn the_door_tells_by_the_route_what_only_the_person_does() {
     let host = format!("127.0.0.1:{PORT}");
-    let always = ["codes.make", "findings.list", "open.redeem"];
+    let always = ["budgets.set", "codes.make", "findings.list", "open.redeem"];
     let steered = [
         "agents.rotate",
         "inbox.answer",
@@ -1895,8 +1952,8 @@ fn the_door_tells_by_the_route_what_only_the_person_does() {
     }
     // The commands that the door asks nobody about. One that joins the contract stands here or in the list above,
     // by a decision and not by its silence, or this test is red: `Hub::persons` lets one that it does not name
-    // through as the person's. The two on the order of the accounts, the one that sets a budget and those that
-    // confirm are the person's, and a request that has a daemon serve one of them moves it to the list above. The
+    // through as the person's. The two on the order of the accounts and those that confirm are the person's, and a
+    // request that has a daemon serve one of them moves it to the list above. The
     // commands of the vault say what `hive secrets` did already, and a use of a secret is judged by its grant. The
     // commands of the tasks that Hive keeps and that of a message are an agent's as well as the person's. No
     // daemon serves them yet, so each is `501 not_built`, that of a message refused while steer is off, and all
@@ -1907,7 +1964,6 @@ fn the_door_tells_by_the_route_what_only_the_person_does() {
     let not_asked_about = [
         "account-order.set",
         "account-order.skip",
-        "budgets.set",
         "kept-tasks.change",
         "kept-tasks.create",
         "kept-tasks.tick",
@@ -1929,7 +1985,7 @@ fn the_door_tells_by_the_route_what_only_the_person_does() {
     posts.sort_unstable();
     let mut named: Vec<_> = (not_asked_about.iter())
         .chain(&steered)
-        .chain(&["codes.make", "open.redeem"])
+        .chain(&["budgets.set", "codes.make", "open.redeem"])
         .copied()
         .filter(in_the_contract)
         .collect();

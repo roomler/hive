@@ -11,7 +11,8 @@
 //! writer's own copy of each projection that it is checked against ([`Own`]). The hub hands the job
 //! to the keeper beside the jobs of the hooks (`keep.rs`), and answers `202` with
 //! [`Accepted`](hive_api::contract::command::Accepted) once what it wrote is kept and the
-//! projections reflect it: the command, its event, and the cursor of that event. A job that
+//! projections reflect it: the command, its event, and the cursor of that event, with what the route
+//! says beside them ([`Command::saying`]). A job that
 //! refuses the command writes nothing of it, and its answer is the route's own (`422
 //! command_refused` of the contract). What refused it may stand in the log all the same: a launch that
 //! a budget refuses writes the events of that budget ([`Deciding::places`]). A job whose write the
@@ -152,6 +153,7 @@ use hive_store::contract::{
 };
 use hive_store::ingest::door::Open;
 use hive_store::projections::tasks::Tasks;
+use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 
@@ -165,6 +167,8 @@ use super::live::OwnReader;
 use super::parts::Serve;
 use super::placing::laid::{Looked, Looks};
 use super::placing::launch::{Became, ToPlace};
+use super::placing::runs::Runs;
+use super::placing::setting;
 use super::quiet::Look;
 use super::ruled::Launches;
 use super::sources::Deadline;
@@ -200,6 +204,8 @@ pub struct Serving<'a> {
     pub tasks: &'a Tasks,
     /// What the routes of the inbox read beside that state (`inbox/serve.rs`).
     pub inbox: Shown<'a>,
+    /// What the command that sets a budget reads beside it (`placing/setting.rs`).
+    pub budgets: setting::Shown<'a>,
 }
 
 /// What a served resource answers a request with.
@@ -334,6 +340,16 @@ pub trait Deciding: Writing {
     /// The error of the store where the copy did not catch up, and `read` is then not called.
     fn inbox(&mut self, read: &mut dyn FnMut(&Inbox)) -> Result<(), StoreError>;
 
+    /// Reads the writer's own copy of the runs and of what the log tells of the budgets, as
+    /// [`Deciding::inbox`] reads that of the inbox. A job of no hub has none.
+    ///
+    /// # Errors
+    ///
+    /// The error of the store where the copy did not catch up, or there is none. `read` is then not called.
+    fn runs(&mut self, _read: &mut dyn FnMut(Runs<'_>)) -> Result<(), StoreError> {
+        Err(StoreError::new("a job of no hub knows no budget"))
+    }
+
     /// The bodies of the store.
     fn blobs(&mut self) -> &mut dyn Blobs;
 
@@ -435,7 +451,12 @@ pub struct Command {
     pub(crate) conflict: Answer,
     /// Whether it was refused before any job, so that its job writes nothing.
     pub(crate) refused: bool,
+    /// What its answer says beside that of every command ([`Self::saying`]).
+    pub(crate) says: Members,
 }
+
+/// The members that stand in the answer to a command beside those of every command.
+pub(crate) type Members = Map<String, Value>;
 
 impl Command {
     /// The command whose job is `job`, and whose id sent again with another path or body is
@@ -457,7 +478,15 @@ impl Command {
             job: Box::new(job),
             conflict,
             refused: false,
+            says: Members::new(),
         }
+    }
+
+    /// The command, in whose answer `says` stands beside what every command is answered with, once it is
+    /// recorded. It is kept with the command, so the same id again is answered as the first was, whatever holds by
+    /// then.
+    pub(crate) fn saying(self, says: Members) -> Self {
+        Self { says, ..self }
     }
 
     /// A command that its route refuses at once with `answer`. What came of it before is asked first
@@ -517,6 +546,7 @@ pub(crate) struct Ledger {
 struct Kept {
     sent: Sent,
     decided: Decided,
+    says: Members,
     at: Timestamp,
 }
 
@@ -546,8 +576,8 @@ impl Sent {
 pub(crate) enum Found {
     /// Nothing: its job runs.
     New,
-    /// The same command came before, and decided this.
-    Again(Decided),
+    /// The same command came before, and decided this, and its answer says this beside that.
+    Again(Decided, Members),
     /// Its id came before with another path or body.
     Conflict,
 }
@@ -575,14 +605,29 @@ impl Ledger {
         }
         match self.kept.get(&id) {
             None => Found::New,
-            Some(kept) if kept.sent == sent => Found::Again(kept.decided.clone()),
+            Some(kept) if kept.sent == sent => {
+                Found::Again(kept.decided.clone(), kept.says.clone())
+            }
             Some(_) => Found::Conflict,
         }
     }
 
-    /// Keeps what the command `id`, which sent `sent` and was handed at `at`, decided.
-    pub(crate) fn keep(&mut self, id: AnyUuid, sent: Sent, decided: Decided, at: Timestamp) {
-        self.kept.insert(id, Kept { sent, decided, at });
+    /// Keeps what the command `id`, which sent `sent` and was handed at `at`, decided, and what its answer says
+    /// beside that.
+    pub(crate) fn keep(
+        &mut self,
+        id: AnyUuid,
+        sent: Sent,
+        (decided, says): (Decided, Members),
+        at: Timestamp,
+    ) {
+        let kept = Kept {
+            sent,
+            decided,
+            says,
+            at,
+        };
+        self.kept.insert(id, kept);
         self.order.push_back((at, id));
     }
 

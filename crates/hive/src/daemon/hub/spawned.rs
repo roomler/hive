@@ -55,6 +55,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
+use std::sync::MutexGuard;
 use std::sync::atomic::AtomicUsize;
 
 use hive_adapter::HarnessVersion;
@@ -76,7 +77,7 @@ use super::turn::Apart;
 use super::{
     Adapter, Arc, Clock, Cost, Data, Diagnostics, Entropy, Event, FoldedRead, Followers, Mark,
     Mutex, Named, NodeId, Project, Projected, Reader, Rows, Tested, Timestamp, Tree, Views, World,
-    lock, one_of, projected,
+    lock, one_of, projected, standing_tree,
 };
 use crate::daemon::inbox::{self as items, Unwritten};
 use crate::daemon::placing::budgets::Told;
@@ -163,6 +164,24 @@ impl Placing {
         let kept = lock(&self.sums).bring_up(moved, reached, state, runs);
         kept.err()
             .and_then(|_| lock(&self.unplaced).of_no_sums(state.at))
+    }
+
+    /// Which projects hold the work of a run by the trees and the files that the daemon holds now, which `stands` gives, as
+    /// the judgement of a worker learns them. `world` holds the trees that it had so far, and `projects` is the hub's own.
+    pub(super) fn lines(
+        &self,
+        world: &World,
+        projects: &[Project],
+        stands: &Stands,
+    ) -> MutexGuard<'_, Lines> {
+        let mut held = lock(&self.held);
+        let trees = world.projects.iter().map(|(_, tree)| tree.as_slice());
+        if trees.len() == 0 {
+            held.learn(core::iter::once(projects), stands);
+        } else {
+            held.learn(trees, stands);
+        }
+        held
     }
 
     /// The runs above `run` by `followers` of whose projects no file was read, whose places the next reading asks
@@ -272,8 +291,7 @@ pub(super) struct Taken {
 impl Taken {
     /// The project tree that stands.
     fn projects(&self) -> &[Project] {
-        let of_the_world = self.world.projects.last().map(|(_, projects)| projects);
-        of_the_world.unwrap_or(&self.projects)
+        standing_tree(&self.world, &self.projects)
     }
 }
 
@@ -669,7 +687,7 @@ impl Spawned {
             launch
         });
         let zone: Zone = one_of::<Cost>(&taken.followers.lock()).zone().clone();
-        let around = (told, &zone, &taken.world.accounts[..]);
+        let around = (Runs { tree, told }, &zone, &taken.world.accounts[..]);
         let of = placed.as_ref().map_err(|(_, no)| no);
         let events = launch::events(asked, now, of, around, made);
         if events.is_err() {
@@ -752,7 +770,7 @@ impl Spawned {
     pub(super) fn close(
         &self,
         (decided, not_reached): (Option<&Decided>, Option<&NotReached>),
-        told: &Told,
+        runs: Runs<'_>,
         made: (&dyn Clock, &dyn Entropy),
     ) -> Result<Vec<Event>, NotRecorded> {
         let (laid, unknown) = (self.laid.take(), self.unknown.take());
@@ -802,7 +820,7 @@ impl Spawned {
         };
         let zone: Zone = one_of::<Cost>(&self.taken.followers.lock()).zone().clone();
         let accounts: &[Account] = &self.taken.world.accounts;
-        let around = (told, &zone, accounts);
+        let around = (runs, &zone, accounts);
         let events = if let Some(Record::Refused(refusal)) = &outcome.record {
             step::of_refusal(refusal, stood, around, made)?
         } else {

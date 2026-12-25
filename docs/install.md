@@ -140,6 +140,8 @@ Where no browser is there or it shows no page, the address is printed, with a co
 hive open --print
 ```
 
+Run it in a terminal of your own. A page shows every conversation, so `hive open` is refused in the shell of a session.
+
 The daemon listens on the machine itself alone. To see the page of a server on your own machine, forward its port, with the same number on both sides, since the daemon refuses a request that names another. `hive daemon status` on the server says the port:
 
 ```sh tunnel

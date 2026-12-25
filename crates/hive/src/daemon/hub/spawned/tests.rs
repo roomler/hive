@@ -10,6 +10,7 @@ use std::sync::mpsc;
 
 use hive_adapter::{HarnessVersion, Tree as SessionTree};
 use hive_claude::adapter::{HARNESS, declaration};
+use hive_core::actor::Actor;
 use hive_core::body::BodyRef;
 use hive_core::clock::SimulatedClock;
 use hive_core::cost::Money;
@@ -57,6 +58,7 @@ use crate::enforce::{Becomes, Spawn, Spawns};
 use crate::rules::making::{Definitions, NoProfiles};
 use crate::rules::order::Settings;
 
+mod capped;
 mod launches;
 
 /// Where the rules are stated.
@@ -509,6 +511,42 @@ impl Played {
         body
     }
 
+    /// Sends the command that gives the budget of `place` the cap `cap` under the id `n`, and gives its
+    /// status and its answer. The daemon asked before it which projects hold the runs, as it does before each scan.
+    fn sets(&mut self, n: u8, place: &Value, cap: Option<u64>) -> (u16, Value) {
+        let reading = self.hubbed.hub.learns_ahead();
+        let _ = reading.map(|reading| reading.learns());
+        self.sets_at_once(n, place, cap)
+    }
+
+    /// [`Self::sets`], whatever the daemon has yet to ask.
+    fn sets_at_once(&mut self, n: u8, place: &Value, cap: Option<u64>) -> (u16, Value) {
+        let body = sets(place, cap);
+        let id = format!("019af463-8f9b-7000-8000-0000000000{n:02x}");
+        let token = self.hubbed.token.clone();
+        let host = format!("127.0.0.1:{PORT}");
+        let headers = [
+            ("Host", host.as_str()),
+            ("Authorization", token.as_str()),
+            ("Hive-Command", id.as_str()),
+        ];
+        let request = Request {
+            method: "POST",
+            path: "/v1/budgets",
+            query: "",
+            headers: &headers,
+            body: body.as_bytes(),
+        };
+        let hub = &mut self.hubbed.hub;
+        let answer = match hub.serve(&request) {
+            Served::Waits(waiting) => hub.answer_kept(waiting.kept_now()),
+            Served::Whole(answer) => answer,
+            _ => panic!("a command is answered whole"),
+        };
+        let body = serde_json::from_slice(&answer.body).expect("an answer is JSON");
+        (answer.status, body)
+    }
+
     /// The session calls a reviewer by the call `call`: what the harness is told to do with it.
     fn spawns(&mut self, call: &str) -> Value {
         self.posts(reviewer(call))["hookSpecificOutput"].take()
@@ -647,6 +685,16 @@ fn the_router_reads_a_call_by_the_model_that_answered_its_agent_last() {
     played.posts(result("toolu_1", "a1", model("opus").as_str()));
     let told = played.spawns("toolu_2");
     assert_eq!(told["updatedInput"], Value::Null, "{RULES}: {told}");
+}
+
+/// The body of the command that gives the budget of `place` the cap `cap`.
+fn sets(place: &Value, cap: Option<u64>) -> String {
+    json!({ "place": place, "cap": cap, "unit": "money" }).to_string()
+}
+
+/// The place of a budget of the project `n`.
+fn of_project(n: u8) -> Value {
+    json!({ "kind": "project", "project": project_id(n) })
 }
 
 /// The hook before the call `call` of a reviewer.
@@ -3472,6 +3520,442 @@ fn no_act_of_a_session_makes_a_run_above_a_worker_unknown() {
         assert!(
             events.iter().filter_map(|event| event.run).all(starts),
             "{case}"
+        );
+    }
+}
+
+/// The person sets a budget by a command, for which the setting steer is not needed, and the next worker is
+/// held by it. A cap that is raised frees nothing that another one still holds, and the answer names that
+/// one.
+#[test]
+fn a_budget_that_the_person_sets_holds_the_next_worker_until_no_cap_does() {
+    let home = Homely::new("hub-set");
+    let price = home.price("opus");
+    let mut played = played(home, Some(Level::Enforce));
+    let (shop, web) = (of_project(1), of_project(2));
+    let (status, answer) = played.sets(1, &shop, Some(1));
+    assert_eq!(status, 202, "{RULES}: {answer}");
+    assert_eq!(answer["binds"], json!([]), "{RULES}");
+    assert_eq!(answer["unweighed"], json!([]), "{RULES}");
+    let told = played.spawns("toolu_1");
+    assert_eq!(told["permissionDecision"], "deny", "{RULES}: {told}");
+    let (status, answer) = played.sets(2, &web, Some(price + 1));
+    assert_eq!(status, 202, "{RULES}: {answer}");
+    let above = json!([{
+        "place": shop,
+        "cap": 1,
+        "unit": "money",
+        "per": "day",
+        "stands": { "kind": "command" },
+    }]);
+    assert_eq!(answer["binds"], above, "{RULES}");
+    let told = played.spawns("toolu_2");
+    assert_eq!(told["permissionDecision"], "deny", "{RULES}: {told}");
+    let taken = played.sets(3, &shop, None);
+    assert_eq!(taken.0, 202, "{RULES}: {}", taken.1);
+    assert_eq!(played.sets(3, &shop, None), taken, "the same id: {RULES}");
+    let told = played.spawns("toolu_3");
+    assert_eq!(told["updatedInput"]["model"], "opus", "{RULES}: {told}");
+    assert_eq!(played.sets(3, &shop, Some(1)).0, 409, "{RULES}");
+    assert_eq!(played.sets(4, &of_project(9), Some(1)).0, 404, "{RULES}");
+    let events = played.events();
+    let set: Vec<_> = (events.iter())
+        .filter_map(|event| match &event.data {
+            Data::BudgetSet(set) => Some((set.cap.map(Money::micros), event.actor.as_ref()?)),
+            _ => None,
+        })
+        .collect();
+    let caps: Vec<_> = set.iter().map(|(cap, _)| *cap).collect();
+    assert_eq!(caps, [Some(1), Some(price + 1), None], "{RULES}");
+    let is_a_person = |actor: &Actor| matches!(actor, Actor::Person { .. });
+    assert!(set.iter().all(|(_, by)| is_a_person(by)), "{RULES}");
+}
+
+/// The budget of a place is the last one by the time of its event. The clock may be set back between two commands, and
+/// two may come within one millisecond.
+#[test]
+fn the_last_command_that_set_a_budget_holds_whatever_the_clock_says() {
+    for back in [0, 2_000] {
+        let given: Arc<Mutex<Option<Arc<SimulatedClock>>>> = Arc::default();
+        let kept = Arc::clone(&given);
+        let asks = move |desk: &Arc<Desk>, clock: &Arc<SimulatedClock>| {
+            *lock(&kept) = Some(Arc::clone(clock));
+            Arc::clone(desk) as Arc<dyn Spawns>
+        };
+        let home = Homely::new("hub-set-back");
+        let mut played = played_asking(
+            VERSION,
+            home,
+            (Some(Level::Enforce), false, Vec::new()),
+            asks,
+        );
+        let clock = lock(&given).clone().expect("the clock of the hub");
+        for (n, cap) in [(1, 900_000_000_000), (2, 800_000_000_000), (3, 0)] {
+            assert_eq!(played.sets(n, &of_project(1), Some(cap)).0, 202, "{RULES}");
+            let before = clock.now().unix_millis() - back;
+            clock.set(Timestamp::from_unix_millis(before).expect("a time"));
+        }
+        let told = played.spawns("toolu_1");
+        assert_eq!(
+            told["permissionDecision"], "deny",
+            "back {back}: {RULES}: {told}"
+        );
+    }
+}
+
+/// Only the person sets a budget, whatever the setting steer says. A session that the budget holds and
+/// whose process nobody knows may be the one that sends the command, with the credential of a page as well.
+#[test]
+fn a_command_that_sets_a_budget_is_taken_from_the_person_alone() {
+    use crate::daemon::holder::{Untold, Whose};
+    use hive_api::contract::door::Asked;
+
+    for steer in [false, true] {
+        let home = Homely::new("hub-set-whose");
+        let mut played = played_in(VERSION, home, Some(Level::Enforce), steer);
+        // The daemon learns by the ask what stands above the project of the session.
+        played.spawns("toolu_1");
+        let events = played.events();
+        let session = events.iter().find_map(|event| match &event.data {
+            Data::SessionStarted(_) => event.session,
+            _ => None,
+        });
+        let session = session.expect("the session of the test started");
+        let host = format!("127.0.0.1:{PORT}");
+        let token = played.hubbed.token.clone();
+        let headers = [
+            ("Host", host.as_str()),
+            ("Authorization", token.as_str()),
+            ("Hive-Command", "019af463-8f9b-7000-8000-0000000000a1"),
+        ];
+        let asked = Asked {
+            method: "POST",
+            path: "/v1/budgets",
+            headers: &headers,
+        };
+        let mut projects = world::tree_of_projects();
+        projects.push(world::project_of_tree(3, "till", None));
+        let with_till = World {
+            projects: vec![(None, projects)],
+            accounts: Homely::accounts(),
+            ..first_world()
+        };
+        let prices = Some(played.home.prices());
+        played.hubbed.hub.define(with_till, prices);
+        let (shop, till) = (sets(&of_project(1), None), sets(&of_project(3), None));
+        let nowhere = sets(&of_project(9), None);
+        let refused = |played: &Played, body: &str, whose| {
+            let hub = &played.hubbed.hub;
+            assert!(hub.asks_whose(&asked, body.as_bytes()).is_some(), "{RULES}");
+            let answer = hub.not_the_persons(&asked, body.as_bytes(), whose)?;
+            let words = String::from_utf8_lossy(&answer.body).into_owned();
+            Some((answer.status, words))
+        };
+        let unheld = format!("does not know which process runs the session {session}, whose work");
+        for (body, whose, says) in [
+            (
+                &shop,
+                Whose::Session(session, 41),
+                "comes from a process of a session",
+            ),
+            (
+                &till,
+                Whose::Session(session, 41),
+                "comes from a process of a session",
+            ),
+            (
+                &nowhere,
+                Whose::Session(session, 41),
+                "comes from a process of a session",
+            ),
+            (
+                &shop,
+                Whose::Untold(Untold::Gone),
+                "names no process that sent",
+            ),
+            (&shop, Whose::NoSession, unheld.as_str()),
+        ] {
+            let answer = refused(&played, body, whose);
+            let (status, words) = answer.unwrap_or_else(|| panic!("{whose:?}: {RULES}"));
+            assert_eq!(status, 422, "{whose:?}: {words}");
+            assert!(words.contains(says), "{whose:?}: {words}");
+        }
+        // The project 3 holds no work of the session, and a body that does not read is refused by its
+        // route.
+        for body in [till.as_str(), "{}"] {
+            assert_eq!(refused(&played, body, Whose::NoSession), None, "{RULES}");
+        }
+        let page = played.hubbed.page.clone();
+        let mut of_the_page = headers;
+        of_the_page[1].1 = page.as_str();
+        let by_page = Asked {
+            headers: &of_the_page,
+            ..asked
+        };
+        let hub = &played.hubbed.hub;
+        assert!(
+            hub.asks_whose(&by_page, shop.as_bytes()).is_some(),
+            "{RULES}"
+        );
+        for body in [shop.as_str(), till.as_str(), nowhere.as_str(), "{}"] {
+            let whose = [
+                Whose::Session(session, 41),
+                Whose::Untold(Untold::Gone),
+                Whose::NoSession,
+            ];
+            for whose in whose {
+                let judged = |by| hub.not_the_persons(by, body.as_bytes(), whose);
+                let judged = |by| judged(by).map(|answer| (answer.status, answer.body));
+                let (with_a_page, as_typed) = (judged(&by_page), judged(&asked));
+                assert_eq!(
+                    with_a_page, as_typed,
+                    "by a page, {whose:?}, {body}: {RULES}"
+                );
+            }
+        }
+        let ends = json!({ "hook_event_name": "SessionEnd", "reason": "other" });
+        played.posts(ends);
+        let after = refused(&played, &shop, Whose::NoSession);
+        assert_eq!(after, None, "no session runs: {RULES}");
+    }
+}
+
+/// A place that nothing names holds no work of any session, so its budget is about none. The look at whose the
+/// command is says itself that there is no such place, and the route says it as well. An id that came before with
+/// another body is the conflict that it is anywhere else. One that is known is refused with every session whose
+/// process nobody knows.
+#[test]
+fn a_budget_is_about_the_sessions_of_its_place_and_about_none_where_there_is_no_such_place() {
+    use crate::daemon::holder::Whose;
+    use hive_api::contract::door::Asked;
+
+    // No worker was judged yet, so the daemon knows of no session which projects hold its work.
+    let home = Homely::new("hub-set-nowhere");
+    let mut played = played(home, Some(Level::Enforce));
+    played.session = "s2";
+    played.posts(json!({
+        "hook_event_name": "SessionStart",
+        "cwd": "/work/shop",
+        "source": "startup",
+        "model": model("opus").as_str(),
+    }));
+    let events = played.events();
+    let started = events.iter().filter_map(|event| match &event.data {
+        Data::SessionStarted(_) => Some(event.session?.to_string()),
+        _ => None,
+    });
+    let sessions: Vec<String> = started.collect();
+    assert_eq!(sessions.len(), 2, "two sessions run");
+    let host = format!("127.0.0.1:{PORT}");
+    let token = played.hubbed.token.clone();
+    let headers = [
+        ("Host", host.as_str()),
+        ("Authorization", token.as_str()),
+        ("Hive-Command", "019af463-8f9b-7000-8000-0000000000a1"),
+    ];
+    let asked = Asked {
+        method: "POST",
+        path: "/v1/budgets",
+        headers: &headers,
+    };
+    let known = [
+        of_project(1),
+        json!({ "kind": "account", "account": world::account_id(1) }),
+    ];
+    let unknown = [
+        of_project(9),
+        json!({ "kind": "run", "run": world::run_id(9) }),
+        json!({ "kind": "account", "account": world::account_id(9) }),
+    ];
+    let of = |place: &Value, played: &Played| {
+        let body = sets(place, Some(1));
+        let hub = &played.hubbed.hub;
+        let answer = hub.not_the_persons(&asked, body.as_bytes(), Whose::NoSession)?;
+        let words = String::from_utf8_lossy(&answer.body).into_owned();
+        Some((answer.status, words))
+    };
+    for place in &known {
+        let (status, words) = of(place, &played).unwrap_or_else(|| panic!("{place}: {RULES}"));
+        assert_eq!(status, 422, "{place}: {words}");
+        for session in &sessions {
+            assert!(words.contains(session), "{place}, {session}: {words}");
+        }
+    }
+    let looked = |place: &Value, played: &Played| of(place, played).map(|(status, _)| status);
+    for (n, place) in (1..).zip(&unknown) {
+        assert_eq!(looked(place, &played), Some(404), "{place}: {RULES}");
+        assert_eq!(played.sets(n, place, Some(1)).0, 404, "{place}: {RULES}");
+    }
+    assert_eq!(played.sets(0xa1, &known[0], Some(5)).0, 202, "{RULES}");
+    for place in &unknown {
+        assert_eq!(looked(place, &played), Some(409), "{place}: {RULES}");
+        assert_eq!(played.sets(0xa1, place, Some(1)).0, 409, "{place}: {RULES}");
+    }
+}
+
+/// A project that the tree leaves out goes on being held to its budget, and so may an account that left the list.
+/// The person changes both all the same, and a session whose process nobody knows changes neither. The project of a
+/// run gets its first budget then as well.
+#[test]
+fn the_person_changes_the_budget_of_a_place_that_the_files_name_no_longer() {
+    use crate::daemon::holder::Whose;
+    use hive_api::contract::door::Asked;
+
+    let mut played = played(Homely::new("hub-set-left-out"), Some(Level::Enforce));
+    let prices = Some(played.home.prices());
+    let with = |projects: Vec<Project>, accounts: Vec<Account>| World {
+        projects: vec![(None, projects)],
+        accounts,
+        ..first_world()
+    };
+    let (shop, web) = (of_project(1), of_project(2));
+    let listed = json!({ "kind": "account", "account": world::account_id(1) });
+    let hub = &mut played.hubbed.hub;
+    hub.define(with(Vec::new(), Vec::new()), prices.clone());
+    // The session works in the project 2, which its run names.
+    for (n, place, status) in [(1, &shop, 404), (2, &listed, 404), (3, &web, 202)] {
+        assert_eq!(played.sets(n, place, Some(1)).0, status, "{place}: {RULES}");
+    }
+    let whole = with(world::tree_of_projects(), Homely::accounts());
+    played.hubbed.hub.define(whole, prices.clone());
+    for (n, place) in [(4, &shop), (5, &listed)] {
+        assert_eq!(played.sets(n, place, Some(1)).0, 202, "{place}: {RULES}");
+    }
+    let told = played.spawns("toolu_1");
+    assert_eq!(told["permissionDecision"], "deny", "{RULES}: {told}");
+    let hub = &mut played.hubbed.hub;
+    hub.define(with(Vec::new(), Vec::new()), prices.clone());
+    let (host, token) = (format!("127.0.0.1:{PORT}"), played.hubbed.token.clone());
+    let headers = [("Host", host.as_str()), ("Authorization", token.as_str())];
+    let asked = Asked {
+        method: "POST",
+        path: "/v1/budgets",
+        headers: &headers,
+    };
+    for place in [&shop, &listed] {
+        let body = sets(place, None);
+        let hub = &played.hubbed.hub;
+        let answer = hub.not_the_persons(&asked, body.as_bytes(), Whose::NoSession);
+        let status = answer.map(|answer| answer.status);
+        assert_eq!(status, Some(422), "{place}: {RULES}");
+    }
+    for (n, place) in [(6, &shop), (7, &web), (8, &listed)] {
+        assert_eq!(played.sets(n, place, None).0, 202, "{place}: {RULES}");
+    }
+    let whole = with(world::tree_of_projects(), Homely::accounts());
+    played.hubbed.hub.define(whole, prices);
+    let told = played.spawns("toolu_2");
+    assert_ne!(told["permissionDecision"], "deny", "{RULES}: {told}");
+}
+
+/// A budget is said to be reached once for each cap that the person gave it, and its item waits then, whatever the
+/// clock did between the commands and the calls.
+#[test]
+fn a_budget_is_said_to_be_reached_once_for_each_cap_whatever_the_clock_says() {
+    // How far the clock goes back once the budget is reached, and once the last command set it.
+    for (after_reached, after_set) in [(0, 0), (5_000, 0), (0, 600_000), (5_000, 600_000)] {
+        let given: Arc<Mutex<Option<Arc<SimulatedClock>>>> = Arc::default();
+        let kept = Arc::clone(&given);
+        let asks = move |desk: &Arc<Desk>, clock: &Arc<SimulatedClock>| {
+            *lock(&kept) = Some(Arc::clone(clock));
+            Arc::clone(desk) as Arc<dyn Spawns>
+        };
+        let list = (Some(Level::Enforce), true, Vec::new());
+        let home = Homely::new("hub-said-once");
+        let mut played = played_asking(VERSION, home, list, asks);
+        let clock = lock(&given).clone().expect("the clock of the hub");
+        let goes = |by: i64| {
+            let at = clock.now().unix_millis() + by;
+            clock.set(Timestamp::from_unix_millis(at).expect("a time"));
+        };
+        // Each hook is stamped with the time of the clock.
+        let posts = |played: &mut Played, input: Value| {
+            goes(1_000);
+            played.stamped = clock.now().unix_millis() - i64::from(played.next + 1) * 1_000;
+            played.posts(input)
+        };
+        let case = format!("back {after_reached} and {after_set}: {RULES}");
+        // The stamp of the first hook lies an hour after the clock of the rig.
+        goes(7_200_000);
+        let shop = of_project(1);
+        let cap = played.home.price("opus") + 1;
+        assert_eq!(played.sets(1, &shop, Some(cap)).0, 202, "{case}");
+        posts(&mut played, reviewer("toolu_1"));
+        played.requested("a1");
+        posts(&mut played, result("toolu_1", "a1", model("opus").as_str()));
+        posts(&mut played, reviewer("toolu_2"));
+        assert_eq!(played.items().len(), 1, "{case}");
+        goes(1_000 - after_reached);
+        assert_eq!(played.sets(2, &shop, Some(cap * 100)).0, 202, "{case}");
+        goes(1_000);
+        assert_eq!(played.sets(3, &shop, Some(cap)).0, 202, "{case}");
+        goes(-after_set);
+        for call in ["toolu_3", "toolu_4", "toolu_5"] {
+            let told = posts(&mut played, reviewer(call));
+            let told = &told["hookSpecificOutput"];
+            assert_eq!(told["permissionDecision"], "deny", "{case}: {told}");
+        }
+        let items = played.items();
+        assert_eq!(items.len(), 2, "one item of each time: {case}: {items:?}");
+        let of = |is: fn(&Data) -> bool| {
+            let events = played.events();
+            events.iter().filter(|event| is(&event.data)).count()
+        };
+        let reached = of(|data| matches!(data, Data::BudgetReached(_)));
+        let withdrawn = of(|data| matches!(data, Data::NeedsYouWithdrawn(_)));
+        assert_eq!((reached, withdrawn), (2, 1), "{case}");
+    }
+}
+
+/// What the item of a reached budget says is no longer so once the person gives that budget another cap.
+/// A cap of a project file goes on, and so does its item.
+#[test]
+fn the_item_of_a_reached_budget_goes_with_the_command_that_gives_it_another_cap() {
+    for by_command in [true, false] {
+        let home = if by_command {
+            Homely::new("hub-item-goes")
+        } else {
+            for_one("hub-item-stays")
+        };
+        let cap = home.price("opus") + 1;
+        let mut played = played_in(VERSION, home, Some(Level::Enforce), true);
+        let (shop, web) = (of_project(1), of_project(2));
+        if by_command {
+            assert_eq!(played.sets(1, &shop, Some(cap)).0, 202, "{RULES}");
+        }
+        played.spawns("toolu_1");
+        played.requested("a1");
+        played.posts(result("toolu_1", "a1", model("opus").as_str()));
+        played.spawns("toolu_2");
+        let raised = |played: &Played| {
+            let events = played.events();
+            let raised = events.iter().find_map(|event| match &event.data {
+                Data::NeedsYouRaised(item) => Some(item.id),
+                _ => None,
+            });
+            let withdrawn: Vec<_> = (events.iter())
+                .filter_map(|event| match &event.data {
+                    Data::NeedsYouWithdrawn(one) => Some((one.item, json!(one.cause))),
+                    _ => None,
+                })
+                .collect();
+            (raised, withdrawn)
+        };
+        let (item, _) = raised(&played);
+        let item = item.unwrap_or_else(|| panic!("the budget raises an item: {RULES}"));
+        // A cap of another place, and the same cap again, change nothing of it.
+        assert_eq!(played.sets(2, &web, Some(cap * 100)).0, 202, "{RULES}");
+        if by_command {
+            assert_eq!(played.sets(3, &shop, Some(cap)).0, 202, "{RULES}");
+        }
+        assert_eq!(raised(&played).1, Vec::new(), "{RULES}");
+        let (status, answer) = played.sets(4, &shop, Some(cap * 100));
+        assert_eq!(status, 202, "{RULES}: {answer}");
+        let goes = Vec::from_iter(by_command.then(|| (item, answer["event"].clone())));
+        assert_eq!(
+            raised(&played).1,
+            goes,
+            "by a command: {by_command}: {RULES}"
         );
     }
 }

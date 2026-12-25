@@ -6,13 +6,17 @@
 //!   and then by its id, whatever the order in which the events came. One that was set with no cap
 //!   was taken away. These budgets stand beside the caps of the project files
 //!   (`hive_router::enforce::files`) and replace none.
+//! - **The time of an event** of a budget is the one of the clock, or right after the last one of its place where
+//!   the clock was set back since, and where a hook names an earlier time ([`Told::after`]). What a projection
+//!   holds may not hang on the position of an event in the log, so the times say in which order these were written.
 //! - **An account** is the listed one where the person's list carries the fingerprint that the event
 //!   names. A budget of an account that no list names holds no work, since no work is placed there.
 //! - **A budget is reached once** for a run, or for a budget and a day, until its cap changes. So a
 //!   refusal names the event that stands ([`Told::reached`]), and one is written only where none
 //!   does. The event names the cap, by which a budget of a project file and one of a command at the
 //!   same place are two. One of a command that the person gave another cap since has none that
-//!   stands, also where the person set the first cap again.
+//!   stands, also where the person set the first cap again. A run that took another one in has a budget by
+//!   each of the two names, and one that stands stays while either of them is that cap.
 //! - **A run** is known by its start: its project, when it began and the run that started it
 //!   ([`Told::run`]). Of two starts the earlier stands, as in the tree. The tree forgets a run once it folded, a day after its end, while a budget of a
 //!   run above it still counts what it spent.
@@ -26,7 +30,7 @@ use hive_core::account::Account;
 use hive_core::cost::Money;
 use hive_core::event::budget::BudgetPlace;
 use hive_core::event::{Data, EventId, ReadEvent};
-use hive_core::id::{ProjectId, RunId};
+use hive_core::id::{AccountId, ProjectId, RunId};
 use hive_core::placement::AccountRef;
 use hive_core::time::Timestamp;
 use hive_router::budget::{Budget, Place};
@@ -102,6 +106,14 @@ impl One {
     }
 }
 
+/// The place where the work of `place` counts, by the run that each run `counts` as.
+fn counted(place: Place, counts: impl Fn(RunId) -> RunId) -> Place {
+    match place {
+        Place::Run(run) => Place::Run(counts(run)),
+        Place::Project(_) | Place::Account(_) => place,
+    }
+}
+
 impl Told {
     /// The budgets that stand of the places that `holds` takes, with the person's list of `accounts`, in
     /// the order of their places.
@@ -127,44 +139,83 @@ impl Told {
 
     /// The event that says that `budget` was reached on `day`, or in its run where it names none, or
     /// `None` where none stands (the module doc). `zone` is the one of the installation, in which a
-    /// day starts.
+    /// day starts. An event of a run is one of the run that it `counts` as: a run may have been taken into
+    /// another one since.
     pub fn reached(
         &self,
         budget: &Budget,
         day: Option<Day>,
-        zone: &Zone,
-        accounts: &[Account],
+        (zone, accounts): (&Zone, &[Account]),
+        counts: impl Fn(RunId) -> RunId,
     ) -> Option<EventId> {
         let from = day.map(|day| zone.span(day).0);
-        let mut here: Vec<(Timestamp, EventId, &What)> = self
-            .events
-            .iter()
-            .filter(|(_, one)| one.place(accounts) == Some(budget.place))
-            .map(|(id, one)| (one.at, *id, &one.what))
+        let counted = |place| counted(place, &counts);
+        let mut here: Vec<(Timestamp, EventId, Place, &What)> = (self.events.iter())
+            .filter_map(|(id, one)| Some((one.at, *id, one.place(accounts)?, &one.what)))
+            .filter(|(_, _, place, _)| counted(*place) == counted(budget.place))
             .collect();
-        here.sort_by_key(|(at, id, _)| (*at, *id));
+        here.sort_by_key(|(at, id, ..)| (*at, *id));
         let says = What::Reached {
             cap: budget.cap,
             from,
         };
         let mut stands = None;
-        // The cap that the person set last, up to the event at hand.
-        let mut set = None;
-        for (_, id, what) in here {
+        // The cap that the person set last, up to the event at hand, for each place by its own name.
+        let mut set = BTreeMap::new();
+        for (_, id, place, what) in here {
             match what {
                 // Another cap ends what was said of the one before it, where that one was the
                 // person's by a command and not one of a project file.
                 What::Set(cap) => {
-                    if set == Some(Some(budget.cap)) && *cap != Some(budget.cap) {
+                    let before = set.insert(place, *cap);
+                    let holds = set.values().any(|one| *one == Some(budget.cap));
+                    if before == Some(Some(budget.cap)) && !holds {
                         stands = None;
                     }
-                    set = Some(*cap);
                 }
                 said if *said == says => stands = stands.or(Some(id)),
                 What::Reached { .. } => {}
             }
         }
         stands
+    }
+
+    /// The time of the event that is written `now` of the budget of `place`, a run being the one that it `counts`
+    /// as: `now`, or right after the last one that the log holds of it where that is no earlier (the module doc).
+    pub fn after(
+        &self,
+        now: Timestamp,
+        place: Place,
+        accounts: &[Account],
+        counts: impl Fn(RunId) -> RunId,
+    ) -> Timestamp {
+        let place = counted(place, &counts);
+        let here = self.events.values().filter(|one| {
+            let of = one.place(accounts);
+            of.is_some_and(|of| counted(of, &counts) == place)
+        });
+        let last = here.map(|one| one.at).max();
+        let last = last.filter(|last| *last >= now);
+        last.map_or(now, |last| {
+            Timestamp::from_unix_millis(last.unix_millis() + 1).unwrap_or(last)
+        })
+    }
+
+    /// Whether the log holds the start of a run of `project`, or an event of a budget of it.
+    pub fn names_project(&self, project: ProjectId) -> bool {
+        let mut runs = self.runs.values().flatten();
+        runs.any(|(_, run)| run.project == project)
+            || self.is_place(&BudgetPlace::Project { project })
+    }
+
+    /// Whether the log holds an event of a budget of `account`, by its id.
+    pub fn names_account(&self, account: AccountId) -> bool {
+        let account = AccountRef::Listed { account };
+        self.is_place(&BudgetPlace::Account { account })
+    }
+
+    fn is_place(&self, place: &BudgetPlace) -> bool {
+        self.events.values().any(|one| one.place == *place)
     }
 
     /// What the start of `run` says, or `None` where the log holds none.
@@ -471,8 +522,9 @@ mod tests {
             reached(4, 15, &run(), 9, None),
         ];
         let told = told(&texts);
-        let stands =
-            |budget: Budget, day: Option<Day>| told.reached(&budget, day, &Zone::utc(), &[]);
+        let stands = |budget: Budget, day: Option<Day>| {
+            told.reached(&budget, day, (&Zone::utc(), &[]), |run| run)
+        };
         assert_eq!(stands(at(of_project, 80), day(2)), Some(id(0x102)));
         assert_eq!(stands(at(of_project, 50), day(2)), Some(id(0x103)));
         assert_eq!(stands(at(of_project, 60), day(2)), None, "another cap");
@@ -487,7 +539,7 @@ mod tests {
     fn another_cap_ends_what_was_said_of_the_persons_budget_and_not_of_one_of_a_file() {
         let of_project = Place::Project(id::<ProjectId>(0x700));
         let stands = |texts: &[String], cap: u64| {
-            told(texts).reached(&at(of_project, cap), day(2), &Zone::utc(), &[])
+            told(texts).reached(&at(of_project, cap), day(2), (&Zone::utc(), &[]), |run| run)
         };
         let mut texts = vec![
             set(1, 10, &project(), Some(80)),
@@ -507,6 +559,89 @@ mod tests {
         texts.push(set(8, 40, &project(), None));
         texts.push(set(9, 50, &project(), Some(80)));
         assert_eq!(stands(&texts, 80), None, "it was taken away since: {RULES}");
+    }
+
+    /// A run that was taken into another one has a budget by each name. What was said of a cap stands while one of
+    /// them is that cap, so no second event says it.
+    #[test]
+    fn another_cap_ends_nothing_while_the_run_has_the_same_one_by_its_other_name() {
+        let (own, into) = (id::<RunId>(0x200), id::<RunId>(0x201));
+        let of_the_other = |text: String| text.replace(&own.to_string(), &into.to_string());
+        let counts = |run| if run == own { into } else { run };
+        let stands = |texts: &[String]| {
+            let budget = at(Place::Run(into), 9);
+            told(texts).reached(&budget, None, (&Zone::utc(), &[]), counts)
+        };
+        let mut texts = vec![
+            set(1, 10, &run(), Some(9)),
+            of_the_other(set(2, 11, &run(), Some(9))),
+            reached(3, 12, &run(), 9, None),
+            set(4, 13, &run(), Some(20)),
+        ];
+        assert_eq!(stands(&texts), Some(id(0x103)), "{RULES}");
+        texts.push(of_the_other(set(5, 14, &run(), None)));
+        assert_eq!(stands(&texts), None, "neither is that cap: {RULES}");
+    }
+
+    /// The log names a project by a run of it as well as by a budget, and an account by its own id alone.
+    #[test]
+    fn a_project_and_an_account_are_named_by_what_the_log_holds_of_them() {
+        let listed = |n| {
+            format!(
+                r#"{{"kind":"account","account":{{"kind":"listed","account":"{}"}}}}"#,
+                id::<AccountId>(n)
+            )
+        };
+        let told = told(&[
+            set(1, 10, &project(), None),
+            reached(2, 11, &listed(0x800), 9, Some(2)),
+            set(3, 12, &run(), Some(9)),
+        ]);
+        let projects = [0x700, 0x701].map(|n| told.names_project(id(n)));
+        assert_eq!(projects, [true, false], "{RULES}");
+        let named = [0x800, 0x801].map(|n| told.names_account(id(n)));
+        assert_eq!(named, [true, false], "{RULES}");
+        let mut begun = Told::default();
+        let mut store = store();
+        let text = started(4, 13, 0x200, 0x201);
+        store.append(vec![text]).expect("the store takes a start");
+        rebuild(&mut begun, &store.reader()).expect("the store in memory reads");
+        let projects = [0x700, 0x701].map(|n| begun.names_project(id(n)));
+        assert_eq!(projects, [true, false], "{RULES}");
+    }
+
+    /// Each event of a budget stands after all that the log says of it by then, so the order of the times is the
+    /// one in which they were written. What the log says of another place moves no time.
+    #[test]
+    fn the_next_event_of_a_budget_stands_after_all_that_the_log_says_of_its_place() {
+        let minute = |minute: u32, more: i64| {
+            let at: Timestamp =
+                (format!("2030-01-02T08:{minute:02}:00.000Z").parse()).expect("a time");
+            Timestamp::from_unix_millis(at.unix_millis() + more).expect("a time")
+        };
+        let of_project = Place::Project(id::<ProjectId>(0x700));
+        let (own, into) = (id::<RunId>(0x200), id::<RunId>(0x201));
+        let told = told(&[
+            set(1, 10, &project(), Some(80)),
+            reached(2, 12, &project(), 80, Some(2)),
+            set(3, 20, &run(), Some(9)),
+        ]);
+        let itself = |run| run;
+        let after = |now, place| told.after(now, place, &[], itself);
+        for (now, then) in [
+            (minute(11, 0), minute(12, 1)),
+            (minute(12, 0), minute(12, 1)),
+            (minute(13, 0), minute(13, 0)),
+        ] {
+            assert_eq!(after(now, of_project), then, "{RULES}");
+        }
+        let now = minute(13, 0);
+        assert_eq!(after(now, Place::Run(own)), minute(20, 1), "{RULES}");
+        assert_eq!(after(now, Place::Run(into)), now, "another run: {RULES}");
+        // A run that was taken into another one counts as that one.
+        let joined = |run| if run == own { into } else { run };
+        let after = told.after(now, Place::Run(into), &[], joined);
+        assert_eq!(after, minute(20, 1), "{RULES}");
     }
 
     #[test]

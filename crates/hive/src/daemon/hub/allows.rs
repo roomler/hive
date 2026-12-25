@@ -605,10 +605,10 @@ fn a_session_does_not_answer_for_its_own_entry() {
         ],
     };
     let session = SessionId::new(case.clock.now(), [9; RANDOM_BYTES]);
-    let refused = (case.hubbed.hub).not_the_persons(&asked, Whose::Session(session, 41));
+    let refused = (case.hubbed.hub).not_the_persons(&asked, b"", Whose::Session(session, 41));
     let refused = refused.expect("it is not the person's");
     assert!((400..500).contains(&refused.status), "{refused:?}");
-    let persons = (case.hubbed.hub).not_the_persons(&asked, Whose::NoSession);
+    let persons = (case.hubbed.hub).not_the_persons(&asked, b"", Whose::NoSession);
     assert!(persons.is_none(), "{persons:?}");
 }
 
@@ -900,7 +900,10 @@ fn an_answer_waits_while_the_process_of_a_live_session_is_not_known() {
         headers: &headers,
     };
     let judged = |case: &Case| {
-        let refused = case.hubbed.hub.not_the_persons(&asked, Whose::NoSession);
+        let refused = case
+            .hubbed
+            .hub
+            .not_the_persons(&asked, b"", Whose::NoSession);
         refused.map(|refused| refused.status)
     };
     assert_eq!(judged(&case), None, "no session lives");
@@ -922,7 +925,7 @@ fn an_answer_waits_while_the_process_of_a_live_session_is_not_known() {
     assert_eq!(judged(&case), Some(422), "s2 may have written the entry");
     // No session asked it, and the person reads of all that are in the way at once.
     let hub = &case.hubbed.hub;
-    let refused = hub.not_the_persons(&asked, Whose::NoSession);
+    let refused = hub.not_the_persons(&asked, b"", Whose::NoSession);
     let words = String::from_utf8(refused.expect("refused").body).expect("words");
     assert!(
         words.contains("Any session can have written the entry")

@@ -5,7 +5,7 @@
 //! ([`files`]), by its folder as it came and not as the log shows it ([`came`]), the runs and the projects
 //! that hold it ([`runs`], [`line`]), and the types of workers that a session can call ([`types`]). The files
 //! are read before the hub takes a hook ([`laid`]). The words of the item that a reached budget raises stand in
-//! [`item`].
+//! [`item`], and the command that sets a budget in [`setting`].
 //! A worker ([`worker`]) and a launch ([`launch`]) are asked about with all of that.
 //!
 //! Nothing here decides: the router does, and `crate::enforce` says what becomes of each.
@@ -23,6 +23,7 @@ pub mod line;
 pub mod near;
 pub mod prices;
 pub mod runs;
+pub mod setting;
 pub mod spent;
 pub mod step;
 pub mod types;
