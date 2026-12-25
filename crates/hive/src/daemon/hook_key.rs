@@ -16,7 +16,8 @@
 //! alone, synced and moved onto its place. It is drawn at the first ask and kept across starts,
 //! unlike the token of `api.json`, which every start draws anew. The daemon is its one writer. A
 //! file that does not read keeps no key: the start says why, and a hook of the type `http` is
-//! refused until setup asks for a key again.
+//! refused until setup asks for a key again. Where the home went under the daemon, or another stands at
+//! its path, no file is written there and none is removed (`listen/standing.rs`).
 //!
 //! # The path that gives it
 //!
@@ -32,8 +33,8 @@
 //! It answers `200` with `{"key":"..."|null,"port":<port>}`, the port that the daemon listens on.
 //! In the order of a route: a method other than `POST` is `405` with `Allow: POST`, a query
 //! `400 bad_parameter`, a body of another form `400 bad_body`, and a key that the system gave no
-//! randomness for, or a file that it did not write, `500 internal`, and the key that was held
-//! stands.
+//! randomness for, or a file that it did not write or remove, `500 internal`, and the key that was
+//! held stands.
 //!
 //! # The port of the hooks
 //!
@@ -84,10 +85,11 @@
 //! The hub knows the two inputs of one firing by the ids of the harness and keeps the one that comes
 //! first (`twins.rs`). An input of the key without such a twin is kept, whoever started its session.
 
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use hive_api::contract::door::{Token, headers};
 use hive_api::contract::error::{ErrorCode, Problem};
@@ -96,8 +98,9 @@ use hive_core::time::{Duration, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::home::{make_own_folder, read_own, write_own, write_own_file};
+use super::home::{make_own_folder, read_own, went, write_in_its_home};
 use super::kept::Took;
+use super::parts::Stands;
 use crate::cli::hook::{Dropped, dropped, dropped_file};
 
 /// The name of the file of the key in the home.
@@ -180,7 +183,7 @@ pub enum NotGiven {
 
 /// The key of a daemon, its previous key, and the file that keeps them: one for a daemon, which
 /// its hub and its socket share.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Keys {
     /// The home that holds the file, or `None` for a hub that keeps no file, as one of a test.
     home: Option<PathBuf>,
@@ -191,6 +194,9 @@ pub struct Keys {
     asking: Mutex<()>,
     /// The requests that brought the previous key after its grace.
     refused_previous: AtomicU64,
+    /// Whether the home at the path is the daemon's still, which each change of a file there asks. A daemon that
+    /// does not serve yet is asked for no key, and its home counts as standing.
+    stands: OnceLock<Stands>,
 }
 
 impl Keys {
@@ -217,8 +223,20 @@ impl Keys {
             held: Mutex::new(held),
             asking: Mutex::default(),
             refused_previous: AtomicU64::new(0),
+            stands: OnceLock::new(),
         };
         (keys, line)
+    }
+
+    /// Changes a file of the home from now on only while `stands` says that the one at the path is the daemon's
+    /// still. The first call holds.
+    pub fn while_stands(&self, stands: Stands) {
+        let _ = self.stands.set(stands);
+    }
+
+    /// Whether the home at the path is the daemon's still.
+    fn home_stands(&self) -> bool {
+        self.stands.get().is_none_or(|stands| stands())
     }
 
     fn held(&self) -> MutexGuard<'_, Option<Held>> {
@@ -259,6 +277,9 @@ impl Keys {
             },
             (Ask::Forget, _) => {
                 if let Some(home) = &self.home {
+                    if !self.home_stands() {
+                        return Err(NotGiven::File(went(home)));
+                    }
                     forget(home).map_err(NotGiven::File)?;
                 }
                 *self.held() = None;
@@ -280,7 +301,7 @@ impl Keys {
         if let Some(home) = &self.home {
             let text = serde_json::to_vec(&next)
                 .map_err(|error| NotGiven::File(io::Error::other(error)))?;
-            write_own_file(home, FILE, &text).map_err(NotGiven::File)?;
+            write_in_its_home(home, FILE, &text, &|| self.home_stands()).map_err(NotGiven::File)?;
         }
         let key = next.key.clone();
         *self.held() = Some(next);
@@ -358,7 +379,7 @@ impl Keys {
     /// Adds one to the count of `why` in the file of the counts of the inputs of `harness` that
     /// were dropped, as the shim counts them (the module doc of `cli/hook`, What it drops it
     /// counts). A harness whose name is no plain name of a file counts nothing, nor do keys that
-    /// keep no file, nor a home that does not take the file.
+    /// keep no file, nor a home that does not take the file or that is not the daemon's any more.
     pub fn count(&self, harness: &str, why: Dropped) {
         let Some(home) = &self.home else {
             return;
@@ -382,11 +403,13 @@ impl Keys {
             .map(|(why, count)| format!("{} {count}\n", why.word()))
             .collect();
         let file = dropped_file(home, harness);
-        let folder_made = file
-            .parent()
-            .is_some_and(|folder| make_own_folder(home).is_ok() && make_own_folder(folder).is_ok());
-        if folder_made {
-            let _ = write_own(&file, text.as_bytes());
+        let (Some(folder), Some(name)) = (file.parent(), file.file_name().and_then(OsStr::to_str))
+        else {
+            return;
+        };
+        let stands = || self.home_stands();
+        if stands() && make_own_folder(home).is_ok() && make_own_folder(folder).is_ok() {
+            let _ = write_in_its_home(folder, name, text.as_bytes(), &stands);
         }
     }
 }
@@ -464,7 +487,10 @@ fn unread(path: &Path, why: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
 
     use hive_api::contract::error::ErrorCode;
     use hive_api::contract::routes::ROUTES;
@@ -672,6 +698,104 @@ mod tests {
         );
         assert!(keys.refuse_previous().is_none(), "and no later one");
         assert_eq!(keys.refused_previous(), 2);
+    }
+
+    /// What another daemon wrote into its own file.
+    const OF_ANOTHER: &str = "the key of another daemon";
+
+    /// The files of a home by their paths in it, with what each holds.
+    fn files_of(home: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        let mut folders = vec![home.to_owned()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(&folder).expect("the folder lists") {
+                let path = entry.expect("an entry").path();
+                if path.is_dir() {
+                    folders.push(path);
+                    continue;
+                }
+                let held = fs::read(&path).expect("the file reads");
+                let name = path.strip_prefix(home).expect("a path of the home");
+                files.insert(name.to_owned(), held);
+            }
+        }
+        files
+    }
+
+    /// Whether an ask at a later time was answered with a key or with none, and not refused for the file.
+    fn answered(keys: &Keys, ask: Ask, port: u16) -> bool {
+        let given = keys.give(ask, at(1), port, || Some([2; 32]));
+        assert!(matches!(given, Ok(_) | Err(NotGiven::File(_))), "{LOOK}");
+        given.is_ok()
+    }
+
+    /// The home goes at each look that a change of a file takes at it, and at some of them another stands at its
+    /// path: no file is made or removed there, the key that was held stands, and what went keeps its files.
+    #[test]
+    fn no_file_of_a_home_that_went_is_written_or_removed() {
+        type Act = fn(&Keys) -> bool;
+        let acts: [(&str, Act, usize); 4] = [
+            ("a turn", |keys| answered(keys, Ask::Turn, 4317), 2),
+            ("another port", |keys| answered(keys, Ask::Give, 4318), 2),
+            ("a forget", |keys| answered(keys, Ask::Forget, 4317), 1),
+            (
+                "a count",
+                |keys| {
+                    keys.count("claude-code", Dropped::Unread);
+                    true
+                },
+                3,
+            ),
+        ];
+        for (name, act, looks) in acts {
+            for (stood, another) in (0..=looks).flat_map(|stood| [(stood, false), (stood, true)]) {
+                let case =
+                    format!("{name}, at look {stood} of {looks}, another: {another}: {LOOK}");
+                let test = Home::new("hook-went").expect("a home of the test");
+                let (home, away) = (test.folder().join("home"), test.folder().join("away"));
+                fs::create_dir(&home).expect("the home of the daemon");
+                let (keys, _) = Keys::load(&home);
+                let key = (keys.give(Ask::Give, at(0), 4317, || Some([1; 32]))).expect("a key");
+                let key = key.expect("the key is given");
+                keys.count("claude-code", Dropped::Unread);
+                let before = files_of(&home);
+                assert_eq!(before.len(), 2, "the key and the count: {case}");
+                let looked = Arc::new(AtomicUsize::new(0));
+                let (seen, from, to) = (Arc::clone(&looked), home.clone(), away.clone());
+                keys.while_stands(Arc::new(move || {
+                    let look = seen.fetch_add(1, Ordering::SeqCst);
+                    if look == stood {
+                        fs::rename(&from, &to).expect("the home goes");
+                        if another {
+                            fs::create_dir(&from).expect("another home");
+                            fs::write(from.join(FILE), OF_ANOTHER).expect("its file");
+                        }
+                    }
+                    look < stood
+                }));
+                let acted = act(&keys);
+                if stood == looks {
+                    assert_eq!(looked.load(Ordering::SeqCst), looks, "{case}");
+                    assert!(acted && files_of(&home) != before, "{case}");
+                    continue;
+                }
+                assert!(looked.load(Ordering::SeqCst) > stood, "{case}");
+                assert!(!acted || name == "a count", "{case}");
+                let bearer = format!("Bearer {}", key.as_str());
+                let judged = keys.judge(&[("Authorization", &bearer)], at(1), |_| false);
+                assert_eq!(judged, Judged::Key, "the key that was held stands: {case}");
+                assert_eq!(keys.port(), Some(4317), "{case}");
+                if another {
+                    let its_own = BTreeMap::from([(PathBuf::from(FILE), OF_ANOTHER.into())]);
+                    assert_eq!(files_of(&home), its_own, "{case}");
+                } else {
+                    assert!(!home.exists(), "nothing is made at the path: {case}");
+                }
+                let mut left = files_of(&away);
+                left.retain(|path, _| path.extension().is_none_or(|ending| ending != "new"));
+                assert_eq!(left, before, "{case}");
+            }
+        }
     }
 
     #[test]
