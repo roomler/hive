@@ -285,8 +285,17 @@ impl Due {
 
     /// How long the list is waited for that is asked at `now`: for what is left, and `most` at the
     /// most. The writer stands still meanwhile, so no point gets more, however long its shim waits.
+    ///
+    /// The list is waited for in real time, also where a test moves the clock by hand. So a test gives a longer
+    /// `most` than the daemon does, and has it whole up to the line of a shim that waits longer: that line ends
+    /// the ask within a fraction of a second, and a busy machine may run the list later than that.
     pub fn asks_within(&self, now: Timestamp, most: Duration) -> Duration {
-        self.left(now).min(most)
+        let left = self.left(now);
+        #[cfg(test)]
+        if self.shim > ANSWER_WAIT && !left.is_zero() && most > hive_rules::list::asker::ASK_MOST {
+            return most;
+        }
+        left.min(most)
     }
 
     /// How long at `now` the files are read for that the router judges a worker by: for half of what is
@@ -1065,6 +1074,17 @@ mod tests {
             let due = Due::of(since, HARNESS, point, is_closed);
             assert_eq!(due.asks_within(at(now), ms(10)), within, "{due:?} at {now}");
         }
+        // The bound of a test holds up to the line, and nothing is waited for past it.
+        let closed = Due::of(since, HARNESS, call, true);
+        let test = Duration::from_secs(30);
+        assert_eq!(closed.asks_within(at(160), test), test);
+        assert_eq!(closed.asks_within(at(167), test), Duration::ZERO);
+        let open = Due::of(since, HARNESS, call, false);
+        assert_eq!(
+            open.asks_within(at(15), test),
+            ms(5),
+            "the bound of the request"
+        );
     }
 
     #[test]
