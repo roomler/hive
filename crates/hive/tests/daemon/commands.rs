@@ -5,7 +5,7 @@
 //! also where it fails ([`Started`]). Each run of a command is bounded by a channel timeout, so a
 //! command that waits on a pipe that a daemon holds fails its test, and never hangs it.
 
-use std::io::{Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Mutex, PoisonError, mpsc};
@@ -70,16 +70,18 @@ pub(crate) fn run_below(
     let_through: &str,
     harness: Option<u32>,
 ) -> Ran {
-    run_in(home, words, let_through, harness, &[])
+    run_in(home, words, let_through, harness, &[], None)
 }
 
-/// [`run_below`] with the variables `more`.
+/// [`run_below`] with the variables `more`, which gives `says` each line of the standard output as it
+/// comes.
 fn run_in(
     home: &Path,
     words: &[&str],
     let_through: &str,
     harness: Option<u32>,
     more: &[(&str, &std::ffi::OsStr)],
+    says: Option<mpsc::Sender<String>>,
 ) -> Ran {
     let mut command = Command::new(hive());
     if let Some(harness) = harness {
@@ -97,12 +99,18 @@ fn run_in(
         .unwrap_or_else(|why| panic!("hive {} does not start: {why}", words.join(" ")));
     drop(child.stdin.take());
     let (done, ends) = mpsc::channel();
-    let mut out = child.stdout.take().expect("the pipe of the output");
+    let mut out = BufReader::new(child.stdout.take().expect("the pipe of the output"));
     let mut err = child.stderr.take().expect("the pipe of the errors");
     let reading = thread::spawn(move || {
         let mut output = String::new();
         let mut errors = String::new();
-        let _ = out.read_to_string(&mut output);
+        let mut read = 0;
+        while out.read_line(&mut output).is_ok_and(|more| more > 0) {
+            if let Some(says) = &says {
+                let _ = says.send(output[read..].to_owned());
+            }
+            read = output.len();
+        }
         let _ = err.read_to_string(&mut errors);
         let _ = done.send((output, errors));
     });
@@ -408,6 +416,7 @@ esac
             "",
             Some(harness.id()),
             &more,
+            None,
         )
     };
     let kept = || {
@@ -682,7 +691,20 @@ fn start_waits_for_a_daemon_that_says_that_it_starts_and_starts_none_beside_it()
         "status says that the daemon starts: {status:?}"
     );
     let folder = home.folder.clone();
-    let start = thread::spawn(move || run(&folder, &["daemon", "start"]));
+    let (says, said) = mpsc::channel();
+    let start =
+        thread::spawn(move || run_in(&folder, &["daemon", "start"], "1", None, &[], Some(says)));
+    // `start` looks at the lock of the home before it waits, and holds it for that instant. A daemon that
+    // starts just then takes the process of the test, whose word stands there, for the one that holds the
+    // lock, and ends. Once `start` says that it waits it looks at the lock no more.
+    let waits = said
+        .recv_timeout(COMMAND_MOST)
+        .expect("start says that it waits for the daemon");
+    assert!(
+        waits.contains("it has read 120 of its 1800 events")
+            && waits.contains("This command waits for it"),
+        "{waits}"
+    );
     let mut foreground = Foreground::start(&home.folder);
     let started = start.join().expect("the command ran");
     assert_eq!(started.code(), Some(0), "start is done: {started:?}");
