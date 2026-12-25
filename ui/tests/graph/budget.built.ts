@@ -5,7 +5,8 @@
 // The graph's chunks are the chunk of its component, `Graph.vue`, and every chunk that it imports,
 // at once or later, that the first load of the page, the shell and the Cockpit, does not hold
 // already: so a library that the graph alone brings counts here, and the shell's code that the
-// graph shares counts in the shell's budget alone. Together, once compressed, they are at most
+// graph shares counts in the shell's budget alone, and so does what a chunk of the first load imports
+// when it runs, such as a part of the Cockpit that comes later. Together, once compressed, they are at most
 // `GRAPH_GZIP` bytes, the bar of the design for the canvas of the graph's own (D1). The first
 // load holds none of them: the graph loads when the person opens its tab.
 
@@ -60,7 +61,8 @@ test("the graph's own chunks are within their budget, and the first load holds n
   const first = reached(manifest, COCKPIT, false, reached(manifest, entries[0]!, false));
   assert.ok(manifest[GRAPH] !== undefined, `the build holds the graph as ${GRAPH}`);
   assert.ok(!first.has(GRAPH), "the first load holds the graph, which loads when its tab opens");
-  const own = [...reached(manifest, GRAPH, true)].filter((key) => !first.has(key));
+  // The way ends at a chunk of the first load: what that one imports later is not the graph's.
+  const own = [...reached(manifest, GRAPH, true, new Set(first))].filter((key) => !first.has(key));
   const firstFiles = filesOf(manifest, first);
   const files = [...filesOf(manifest, own)].filter((file) => !firstFiles.has(file));
   const gzip = files.reduce((sum, file) => sum + gzipSync(readFileSync(join(DIST, file))).length, 0);
