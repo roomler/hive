@@ -227,7 +227,8 @@ fn roles(snapshot: &Snapshot) -> Vec<(bool, String)> {
 /// folder outside beside it. Each link is made with its target written whole in that spelling,
 /// which the text of the link keeps: `.hive/roles` leads out of the checkout and is refused,
 /// unread, and `.hive/swarms` leads within it and is followed. In the home, a link is followed
-/// wherever it leads.
+/// wherever it leads. The file behind the link within has an ending that no kind reads, so what is
+/// said of it does not depend on which kinds are built.
 fn a_link_out_is_refused_and_a_link_within_is_followed(place: &Path) {
     let checkout = place.join("repo");
     let home = place.join("home");
@@ -236,7 +237,7 @@ fn a_link_out_is_refused_and_a_link_within_is_followed(place: &Path) {
     write(&outside.join("private.md"), ROLE);
     std::fs::create_dir_all(&home).unwrap_or_else(|error| panic!("{error}"));
     link_folder(&outside, &checkout.join(".hive").join("roles"));
-    write(&checkout.join("shared").join("swarms").join("x.yaml"), "");
+    write(&checkout.join("shared").join("swarms").join("x.txt"), "");
     link_folder(
         &checkout.join("shared").join("swarms"),
         &checkout.join(".hive").join("swarms"),
@@ -249,7 +250,7 @@ fn a_link_out_is_refused_and_a_link_within_is_followed(place: &Path) {
         codes(&snapshot),
         [
             ("repo/.hive/roles".to_owned(), Code::LeavesCheckout),
-            ("repo/.hive/swarms/x.yaml".to_owned(), Code::NotBuilt),
+            ("repo/.hive/swarms/x.txt".to_owned(), Code::UnknownFile),
         ],
         "the checkout named {}",
         place.display()
