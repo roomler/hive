@@ -31,7 +31,8 @@
 //! person where the sender cannot be told. A `stop`, a `done` and a `blocked` that are lost go to the
 //! person at once ([`is_the_persons`]): no bound holds a `stop`, so a sender that is told would send it
 //! again for ever, and past the bound a worker cannot say a second time that it is done. An agent that
-//! has no session for [`AWAY_HOURS`] loses nothing, and the person is told that messages wait for it
+//! has no session for [`AWAY_HOURS`] loses nothing, nor does one that stays in one turn for as long. The
+//! person is told that messages wait for the first, and that a `stop` waits for the second
 //! ([`Messages::stuck`]).
 //!
 //! **One word tells all that two agents lost.** Messages from one agent to another arrive in order, so
@@ -44,8 +45,19 @@
 //! An agent that ended can be taken up again, and it is not given what its sender was told did not
 //! arrive. A `stop` that was lost holds back no later one.
 //!
-//! **The daemon gives an idle agent one prompt a look:** the word that messages of its own are lost
-//! where [`Messages::lost`] gives one, and else what is due to it.
+//! **The daemon gives an idle agent one prompt a look:** a `stop` that is due to it ([`Messages::due`]),
+//! or else the word that messages of its own are lost where [`Messages::lost`] gives one, and else what is
+//! due to it. So an agent that is stopped is not given the losses of ten workers first, a turn each.
+//!
+//! **An item for the person is raised for the agent and in no session**, in the job that found what it
+//! says, under the id that [`Messages::lost`], [`Messages::stuck`] or [`Messages::closed`] gives, so that
+//! no second look raises it too. The inbox withdraws the item of a session where that session ends, as at
+//! a rotation, and nobody would be asked again. A daemon withdraws one that has nothing left to decide:
+//! that of a bound with the tick that frees the pair.
+//!
+//! **The state grows with the log.** It keeps every message, prompt, sign and word of the person, also of
+//! runs that ended, and takes no part in the fold (`docs/concepts/storage.md`, what ended is let go). A
+//! look reads the open messages alone: neither those that arrived nor those of which somebody was told.
 //!
 //! The state depends on the set of events and not on the order in which they came, as the rule of a
 //! projection of `hive-store` asks. It keeps the messages, of the prompts of all sessions those whose
@@ -86,7 +98,8 @@ pub const HANDED_MOST: usize = 2;
 /// a prompt takes it in at once, so an agent that waits again this long after was not given it.
 pub const SILENT_MINUTES: u64 = 10;
 
-/// How long an agent may have no session while messages wait for it, in hours, before the person is told.
+/// How long an agent may have no session while messages wait for it, or stay in one turn while a `stop`
+/// does, in hours, before the person is told.
 pub const AWAY_HOURS: u64 = 24;
 
 /// The four bytes in the id of every prompt and of every item that the messages make.
@@ -183,8 +196,9 @@ pub struct Receiver {
     /// due: nothing would say that it arrived, and it would be given again and again. Its sender is
     /// refused ([`super::Refusal::NoSign`]), and what waited for it since an earlier session is lost.
     pub signs: bool,
-    /// Since when this daemon sees it wait for a prompt: the later of the start of the daemon and of when
-    /// it saw the agent begin to wait. A daemon that starts hands over once more what the log says
+    /// Since when this daemon sees it wait for a prompt: the latest of the start of the daemon, of when it
+    /// saw the agent begin to wait, and of when it looked again after a gap of its own that is longer than
+    /// its looks are apart, as where the machine slept. A daemon that starts hands over once more what the log says
     /// was handed over, and a prompt can wait in the harness through a long turn, or while the machine
     /// sleeps. So no silence of before counts ([`SILENT_MINUTES`]).
     pub watched: Timestamp,
@@ -204,7 +218,10 @@ pub enum Stands {
         since: Timestamp,
     },
     /// A turn runs. The agent gets its messages at its next turn.
-    Working,
+    Working {
+        /// When the turn began, as the log says it.
+        since: Timestamp,
+    },
     /// It has no session now, as between two generations.
     Between {
         /// Since when: the end of its last session, or its own start where it had none yet.
@@ -283,15 +300,19 @@ pub enum Tells {
     },
 }
 
-/// An agent that has no session for [`AWAY_HOURS`] while messages wait for it. They still go to its next
-/// session, and the person is told once that they wait ([`super::text::stuck`]).
+/// An agent that has no session for [`AWAY_HOURS`] while messages wait for it, or that stays in one turn for
+/// as long while a `stop` does. They still go to its next session or turn, and the person is told once that
+/// they wait ([`super::text::stuck`]).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Stuck {
     /// The agent.
     pub agent: AgentId,
-    /// Since when it has no session.
+    /// Whether it stays in a turn, and has no session otherwise.
+    pub works: bool,
+    /// Since when.
     pub since: Timestamp,
-    /// The id of the item for the person, one for each time that the agent is without a session.
+    /// The id of the item for the person, one for each time that the agent is without a session, and one for
+    /// each such turn.
     pub item: NeedsYouId,
     /// The messages that wait, in the order in which they were sent.
     pub messages: Vec<Message>,
@@ -350,8 +371,8 @@ pub struct Messages {
     reached: BTreeMap<ExternalId, Places>,
     /// The message of each prompt, by its receiver.
     of: BTreeMap<ExternalId, (AgentId, At)>,
-    /// The messages that did not arrive, by their receiver, made again from the events of a message
-    /// each time they change, so that what is due reads none that arrived.
+    /// The messages that did not arrive and of which nobody was told, by their receiver, made again from the
+    /// events of a message each time they change, so that a look reads no others.
     open: BTreeMap<AgentId, BTreeSet<At>>,
     /// The items for the person that the messages made.
     items: BTreeMap<NeedsYouId, BTreeSet<At>>,
@@ -439,7 +460,7 @@ impl Messages {
             Stands::Idle { session, since } => Some((session, since)),
             // Whether a turn that runs, or the next session, is the one that it was handed over to
             // is not said here: it is judged once the agent is idle again.
-            Stands::Working | Stands::Between { .. } => None,
+            Stands::Working { .. } | Stands::Between { .. } => None,
         };
         let Some((at, session)) = self.handed(prompt, to).next_back() else {
             return State::Waits;
@@ -615,21 +636,28 @@ impl Messages {
         }
     }
 
-    /// The agents that have no session for [`AWAY_HOURS`] while messages wait for them, and of which the
-    /// person was not told yet.
+    /// The agents that have no session for [`AWAY_HOURS`] while messages wait for them, and those that stay in
+    /// one turn for as long while a `stop` waits for them, of which the person was not told yet. No later
+    /// `stop` is sent to such an agent, as the first is not read, so nobody else would hear of it.
     pub fn stuck(&self, stands: impl Fn(AgentId) -> Receiver, clock: Timestamp) -> Vec<Stuck> {
         let stuck = self.open.keys().filter_map(|agent| {
             let receiver = stands(*agent);
-            let Stands::Between { since } = receiver.stands else {
-                return None;
+            let (of, since) = match receiver.stands {
+                Stands::Between { since } => ("away", since),
+                Stands::Working { since } => ("turn", since),
+                Stands::Idle { .. } | Stands::Ended => return None,
             };
-            let item = item_from(&format!("away\0{agent}\0{since}"), since);
-            if !is_away(&receiver, clock) || self.items.contains_key(&item) {
+            let works = of == "turn";
+            let item = item_from(&format!("{of}\0{agent}\0{since}"), since);
+            if !is_a_day(since, clock) || self.items.contains_key(&item) {
                 return None;
             }
             let messages: Vec<_> = self.waiting(&receiver, clock).cloned().collect();
-            (!messages.is_empty()).then_some(Stuck {
+            let mut types = messages.iter().map(|message| message.message);
+            let tells = types.any(|message| !works || message == MessageType::Stop);
+            tells.then_some(Stuck {
                 agent: *agent,
+                works,
                 since,
                 item,
                 messages,
@@ -641,7 +669,10 @@ impl Messages {
     /// The id of the item that asks the person about two agents whose pair a refusal says is closed
     /// ([`Refusal::TooMany`], [`Refusal::Ceiling`]), or `None` where the refusal closes no pair or the
     /// person was asked since the pair was last freed. The daemon raises it for the agent that was
-    /// refused ([`super::text::closed`]), so the answer of the person is a word to it and frees the pair.
+    /// refused ([`super::text::closed`]), so the answer of the person is a word to it and frees the pair,
+    /// and in no session, in the job that refuses. The item of [`Refusal::TooMany`] is withdrawn by the
+    /// tick that frees the pair, as nothing is left to decide. That of [`Refusal::Ceiling`] stands until a
+    /// word of the person, which alone opens the pair again.
     pub fn closed(
         &self,
         pair: [AgentId; 2],
@@ -724,17 +755,55 @@ impl Messages {
         }
     }
 
+    /// How many messages to an agent a look reads.
+    #[cfg(test)]
+    pub(super) fn open_to(&self, agent: AgentId) -> usize {
+        self.open.get(&agent).map_or(0, BTreeSet::len)
+    }
+
     /// Files the message of a prompt among the open ones, or takes it from there, by whether it
-    /// arrived.
+    /// arrived or somebody was told that it will not.
     fn file(&mut self, prompt: &ExternalId) {
         let Some(&(agent, at)) = self.of.get(prompt) else {
             return;
         };
-        if self.arrival(prompt, agent).is_none() {
-            self.open.entry(agent).or_default().insert(at);
-        } else {
+        let message = self.to.get(&agent).and_then(|messages| messages.get(&at));
+        let is_done = self.arrival(prompt, agent).is_some()
+            || message.is_some_and(|message| self.is_settled(message, at));
+        if is_done {
             self.unfile(agent, at);
+        } else {
+            self.open.entry(agent).or_default().insert(at);
         }
+    }
+
+    /// Files the messages again that a word can tell of which names the one at `at`: that one, and those of
+    /// its sort before it.
+    fn file_until(&mut self, sort: &Sort, at: At) {
+        let to = self.to.get(&sort.1).into_iter();
+        let prompts: Vec<_> = (to.flat_map(|messages| messages.range(..=at)))
+            .filter(|(_, message)| sort_of(message) == *sort)
+            .map(|(_, message)| message.prompt.clone())
+            .collect();
+        for prompt in prompts {
+            self.file(&prompt);
+        }
+    }
+
+    /// Whether the telling of a loss is over: the person has the item, or the sender, where it is the one to
+    /// tell, took in the word that went first. No event of its receiver makes the message open again.
+    fn is_settled(&self, message: &Message, at: At) -> bool {
+        if self.told_of(message, at).any(|(_, told)| told.item) {
+            return true;
+        }
+        if is_the_persons(message.message) {
+            return false;
+        }
+        let mut words = self.told_of(message, at).filter(|(_, told)| told.notice);
+        let named = words.next().map(|(names, _)| names);
+        let to = self.to.get(&message.to);
+        let named = named.and_then(|names| to?.get(names));
+        named.is_some_and(|named| self.arrival(&notice_of(named.id), message.from).is_some())
     }
 
     /// Writes down whether a word names a message, where the message, the word or the item changed.
@@ -752,10 +821,27 @@ impl Messages {
             item: self.items.contains_key(&item_of(message)),
         };
         let sort = sort_of(message);
+        let before = self.told.get(&sort).and_then(|told| told.get(&at));
+        if before.copied().unwrap_or_default() == told {
+            return;
+        }
         if told == Told::default() {
             take_out(&mut self.told, &sort, at);
         } else {
             self.told.entry(sort).or_default().insert(at, told);
+        }
+        self.file_until(&sort, at);
+    }
+
+    /// Files the messages again of which a word to a sender tells, where the sender took it in or did not
+    /// after all.
+    fn word_moved(&mut self, notice: &ExternalId) {
+        let Some(&(to, at)) = self.notices.get(notice) else {
+            return;
+        };
+        let message = self.to.get(&to).and_then(|messages| messages.get(&at));
+        if let Some(sort) = message.map(sort_of) {
+            self.file_until(&sort, at);
         }
     }
 
@@ -769,23 +855,28 @@ impl Messages {
         match self.held.remove(&id) {
             Some(Held::To(agent, at)) => {
                 let message = self.to.get(&agent).and_then(|messages| messages.get(&at));
-                if let Some(message) = message.cloned() {
+                let message = message.cloned();
+                self.unfile(agent, at);
+                take_out(&mut self.to, &agent, at);
+                if let Some(message) = message {
                     self.of.remove(&message.prompt);
                     self.notices.remove(&notice_of(message.id));
                     self.names.remove(&item_of(&message));
-                    take_out(&mut self.told, &sort_of(&message), at);
+                    let sort = sort_of(&message);
+                    take_out(&mut self.told, &sort, at);
+                    self.file_until(&sort, at);
                 }
-                self.unfile(agent, at);
-                take_out(&mut self.to, &agent, at);
             }
             Some(Held::Sent(prompt, at)) => {
                 take_out(&mut self.sent, &prompt, at);
                 self.file(&prompt);
                 self.mark(self.notices.get(&prompt).copied());
+                self.word_moved(&prompt);
             }
             Some(Held::Reached(prompt, at)) => {
                 take_out(&mut self.reached, &prompt, at);
                 self.file(&prompt);
+                self.word_moved(&prompt);
             }
             Some(Held::Item(item, at)) => {
                 take_one(&mut self.items, &item, at);
@@ -827,9 +918,14 @@ fn one_a_sender(all: &mut [Lost]) {
 /// Whether an agent has no session for as long as it may while something waits for it.
 fn is_away(receiver: &Receiver, clock: Timestamp) -> bool {
     match receiver.stands {
-        Stands::Between { since } => is_past(since, AWAY_HOURS * 3_600_000, clock),
+        Stands::Between { since } => is_a_day(since, clock),
         _ => false,
     }
+}
+
+/// Whether [`AWAY_HOURS`] went by since a time.
+fn is_a_day(since: Timestamp, clock: Timestamp) -> bool {
+    is_past(since, AWAY_HOURS * 3_600_000, clock)
 }
 
 /// Takes what an event gave out of what is held under a key, and the key with the last of it.
@@ -910,6 +1006,7 @@ impl Projection for Messages {
                     places.insert(at, (agent, session));
                     self.held.insert(at.1, Held::Reached(prompt.clone(), at));
                     self.file(prompt);
+                    self.word_moved(prompt);
                 }
             }
             (Data::SessionPrompted(prompted), Some(agent), Some(session))
@@ -921,6 +1018,7 @@ impl Projection for Messages {
                     self.held.insert(at.1, Held::Sent(prompt.clone(), at));
                     self.file(prompt);
                     self.mark(self.notices.get(prompt).copied());
+                    self.word_moved(prompt);
                 }
             }
             (Data::NeedsYouRaised(raised), _, _) => {

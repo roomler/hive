@@ -454,7 +454,8 @@ fn a_closed_pair_is_told_to_the_person_once() {
     let [item, same] = asks(&log, refusal);
     let first = item.expect("the person is asked");
     assert_eq!(same, item, "the pair is one, whoever is refused");
-    let [other, _] = asks(&log, Refusal::Ceiling(CEILING));
+    let ceiling = |log: &Log| asks(log, Refusal::Ceiling(CEILING))[0];
+    let other = ceiling(&log);
     assert!(other.is_some_and(|other| other != first));
     let waits = Refusal::Waits(MessageType::Stop);
     for refusal in [waits, Refusal::Full(20), Refusal::NoSign] {
@@ -467,10 +468,12 @@ fn a_closed_pair_is_told_to_the_person_once() {
     let [again, _] = asks(&log, refusal);
     let again = again.expect("once more, as a line freed the pair since");
     assert_ne!(again, first);
+    assert_eq!(ceiling(&log), other, "a tick opens no ceiling");
     log.write(WORKER, None, raised(again));
     assert_eq!(log.talk().0, 0);
     let answered = needs::Answered::new(again, Some(0), None);
     log.write(WORKER, person(), answered.into());
+    assert_ne!(ceiling(&log), other, "a word of the person does");
     assert_eq!(log.talk().0, EXCHANGED, "the answer frees the pair");
 }
 

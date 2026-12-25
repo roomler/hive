@@ -88,13 +88,13 @@ impl fmt::Display for Refusal {
             Self::Ceiling(most) => {
                 return write!(
                     f,
-                    "You and that agent sent each other {most} messages since the person last said something to either of you, which is the most, whatever was checked in between. This one was not sent, and the person is asked: go on with your work. One done and one blocked still go through."
+                    "You and that agent sent each other {most} messages since the person last said something to either of you, which is the most, whatever was checked in between. This one was not sent, and the person is asked: go on with your work. One done and one blocked go through past it, and no second one."
                 );
             }
             Self::TooMany(most) => {
                 return write!(
                     f,
-                    "You and that agent sent each other {most} messages, which is the most until the person says a word to either of you or ticks a line of your tasks, or until a script, or a verifier that the owner of the task did not start, checks for the first time a line that no owner of the task wrote. This one was not sent, and the person is asked: go on with your work. One done and one blocked still go through."
+                    "You and that agent sent each other {most} messages, which is the most until the person says a word to either of you or ticks a line of your tasks, or until a script, or a verifier that the owner of the task did not start, checks for the first time a line that no owner of the task wrote. This one was not sent, and the person is asked: go on with your work. One done and one blocked go through past it, and no second one."
                 );
             }
         };
