@@ -125,6 +125,7 @@ pub mod quiet;
 pub mod readings;
 pub mod router;
 pub mod ruled;
+pub mod runs;
 pub mod served;
 #[cfg(windows)]
 pub mod session;
