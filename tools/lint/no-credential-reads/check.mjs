@@ -10,7 +10,8 @@
 // beside each other, so that `"auth" + ".json"` is found as well. A file that has to name a place, as
 // a rule that refuses it does, stands in ALLOWED with the places that it names and the reason. A line
 // of it that names one beside a call that opens a file fails all the same, and so does an entry that
-// nothing needs any more.
+// nothing needs any more. An entry can stand there before its file does, since the file is another
+// block's and comes with a change of that block: `awaits` says so, and is taken out once it is there.
 //
 // What it does not see: a name that is put together in another way, or that a file outside the
 // repository gives, a copy of the whole folder of a harness, and, in a file of
@@ -50,7 +51,7 @@ export const PLACES = [
 /** A call that opens a file, in Rust or in JavaScript, the languages of the files of ALLOWED. */
 const OPENS = /\b(read|read_to_string|open|openSync|readFile|readFileSync|createReadStream|copy|copyFile|copyFileSync|include_str!|include_bytes!)\s*\(/;
 
-/** @typedef {{ file: string, names: string[], why: string }} Allowed */
+/** @typedef {{ file: string, names: string[], why: string, awaits?: true }} Allowed */
 
 const [CLAUDE_FILE, CLAUDE_ENTRY, CLAUDE_ACCOUNT, TOKEN, GEMINI, COPILOT, STORE] = PLACES.map((place) => place.what);
 
@@ -58,6 +59,7 @@ const [CLAUDE_FILE, CLAUDE_ENTRY, CLAUDE_ACCOUNT, TOKEN, GEMINI, COPILOT, STORE]
 export const ALLOWED = [
   { file: "crates/hive-orch/src/inbox/rules.rs", names: [CLAUDE_ACCOUNT, STORE], why: "a rule gives no answer to a call that touches one" },
   { file: "crates/hive-orch/src/inbox/rules/tests.rs", names: [CLAUDE_FILE, CLAUDE_ACCOUNT, TOKEN, STORE], why: "the calls that such a rule is held to" },
+  { file: "crates/hive-rules/src/sanitizer/denied/mod.rs", names: [CLAUDE_FILE, TOKEN], why: "the files that a call may not show", awaits: true },
   { file: "crates/hive-vault/src/backends/scan.rs", names: [CLAUDE_FILE, CLAUDE_ENTRY, TOKEN, GEMINI, COPILOT], why: "the scan that refuses them in the vault" },
   { file: "crates/hive/src/setup/claude/mod.rs", names: [CLAUDE_FILE, CLAUDE_ACCOUNT], why: "its doc says that setup opens neither" },
   { file: "crates/hive/src/setup/claude/tests.rs", names: [CLAUDE_FILE, CLAUDE_ACCOUNT], why: "the test plants them and sees that setup leaves them" },
@@ -149,12 +151,12 @@ export function check(root, allowed = ALLOWED) {
         ].join("\n"),
       );
     }
-    for (const what of entry?.names ?? []) {
+    for (const what of entry?.awaits ? [] : (entry?.names ?? [])) {
       if (!found.some((one) => one.what === what)) problems.push(`${file} names ${what} no more. Take that out of ALLOWED of ${ITSELF}check.mjs`);
     }
   }
-  for (const { file } of allowed) {
-    if (!read.includes(file)) problems.push(`${file} stands in ALLOWED of ${ITSELF}check.mjs and is not there. Take the entry out`);
+  for (const { file, awaits } of allowed) {
+    if (!awaits && !read.includes(file)) problems.push(`${file} stands in ALLOWED of ${ITSELF}check.mjs and is not there. Take the entry out`);
   }
   return { problems, read: read.length };
 }

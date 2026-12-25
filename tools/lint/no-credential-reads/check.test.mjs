@@ -93,6 +93,16 @@ test("a_file_that_may_name_a_place_may_not_open_it", () => {
   assert.match(check(checkout({ "b.rs": "" }), allowed).problems[0], /a\.rs stands in ALLOWED .* and is not there/);
 });
 
+test("an_entry_can_stand_before_its_file_and_allows_no_more_for_it", () => {
+  const allowed = [{ file: "a.rs", names: [PLACES[0].what], why: "a test", awaits: /** @type {const} */ (true) }];
+  const problems = (/** @type {Record<string, string>} */ held) => check(checkout(held), allowed).problems;
+  assert.deepEqual(problems({ "b.rs": "" }), []);
+  assert.deepEqual(problems({ "a.rs": "nothing" }), []);
+  assert.deepEqual(problems({ "a.rs": 'const REFUSED: &str = ".credentials.json";' }), []);
+  assert.equal(problems({ "a.rs": 'fs::read(home.join(".credentials.json"))' }).length, 1);
+  assert.equal(problems({ "a.rs": 'const REFUSED: &str = "oauth_creds.json";' }).length, 1, "another place");
+});
+
 test("the_guard_reads_what_git_would_add_and_opens_nothing_else", () => {
   const root = checkout({ ".gitignore": "target/\n", "target/a.rs": SEEDS[0][1], "b.rs": "", "c.md": SEEDS[0][1] });
   assert.deepEqual(files(root), [".gitignore", "b.rs"]);
