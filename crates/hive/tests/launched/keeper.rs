@@ -532,6 +532,29 @@ fn a_secret_of_the_environment_reaches_the_harness_and_stays_in_no_memory_of_the
     assert!(keeper.ended().is_some(), "the keeper runs on after the end");
 }
 
+/// The keeper says of the program that a harness left behind that it runs, and says it of nothing else.
+#[test]
+fn the_keeper_says_how_many_programs_were_left_behind() {
+    for (name, steps, programs) in [
+        ("launched-keeper-left", waiting(true), 1),
+        ("launched-keeper-none", super::part::turns(1), 0),
+    ] {
+        let home = Home::new(name).expect("a folder");
+        let installed = installed(&home, steps);
+        let orphans = Orphans::of(&installed);
+        let started = Started::start(&spec(&installed, &home));
+        let reach = started.reach();
+        let _following = asked(&reach, &Ask::Follow { from: 0 });
+        if programs > 0 {
+            super::tree::the_orphan(&orphans);
+        }
+        let mut left = asked(&reach, &Ask::LeftBehind);
+        assert_eq!(told(&mut left).0, Tell::LeftBehind { programs });
+        let mut end = asked(&reach, &Ask::End);
+        assert!(matches!(told(&mut end).0, Tell::Ended { .. }));
+    }
+}
+
 #[test]
 fn an_end_ends_the_tree_and_tells_each_follower() {
     let home = Home::new("launched-keeper-end").expect("a folder");

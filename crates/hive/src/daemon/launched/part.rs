@@ -620,7 +620,7 @@ pub(super) struct Holding {
     /// What the part keeps of it.
     pub(super) kept: Kept,
     /// The session's own folder.
-    folder: PathBuf,
+    pub(super) folder: PathBuf,
     /// The account of its limits ([`Limits`]).
     account: Option<AccountRef>,
     /// The token of the version that the session started with, where the declaration gives one.

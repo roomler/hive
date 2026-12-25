@@ -458,7 +458,7 @@ fn follow(
                         }
                         paused(&*clock, AGAIN_PACE);
                     }
-                    other @ (Tell::Sent | Tell::Before { .. } | Tell::Proof { .. }) => {
+                    other @ (Tell::Sent | Tell::LeftBehind { .. } | Tell::Before { .. } | Tell::Proof { .. }) => {
                         return gave_up(format!(
                             "its keeper told {other:?} in place of a line of the stream"
                         ));
@@ -723,6 +723,22 @@ fn answered(reach: &Reach, ask: &Ask) -> io::Result<Tell> {
         .set_read_timeout(Some(ANSWER_WAIT))
         .map_err(Untold::of)?;
     told(&mut connection)
+}
+
+/// How many programs run in the tree of the session in the folder `process` that its harness does not hold
+/// ([`Ask::LeftBehind`]).
+///
+/// # Errors
+///
+/// Where the keeper does not say it, as one that is gone or one of a build before the ask.
+pub(super) fn left_behind(process: &Path) -> io::Result<usize> {
+    let process = process.to_string_lossy();
+    match answered(&reach_of(&process)?, &Ask::LeftBehind)? {
+        Tell::LeftBehind { programs } => Ok(programs),
+        other => Err(io::Error::other(format!(
+            "the keeper answered with {other:?}"
+        ))),
+    }
 }
 
 /// What the keeper tells first on `connection`, on which an ask went out ([`answered`]).

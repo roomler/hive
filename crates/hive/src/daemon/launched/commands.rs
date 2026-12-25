@@ -68,6 +68,7 @@ use super::keeper::{REACH, Reach};
 use super::part::{
     Act, Kept, Launching, Pending, Shared, What, each_stored, keep_launching, keep_pending,
 };
+use super::spawn::left_behind;
 use crate::daemon::parts::Serve;
 use crate::daemon::served::{Command, Decided, Reply, Serving, Writing};
 
@@ -418,6 +419,25 @@ impl Commands {
     /// The commands over what the part shares with them.
     pub(super) fn over(shared: Arc<Shared>) -> Self {
         Self { shared }
+    }
+
+    /// How many programs run in `session` that a command left behind, as its keeper says, so that whoever ends a
+    /// session unasked can leave one alone that has any. The keeper is asked without the lock of the part.
+    ///
+    /// # Errors
+    ///
+    /// Why nobody can say it, in words: the part does not hold the session, or its keeper does not answer.
+    pub fn left_behind(&self, session: SessionId) -> Result<usize, String> {
+        let folder = {
+            let running = self.shared.running.lock();
+            let running = running.unwrap_or_else(PoisonError::into_inner);
+            let held = running
+                .as_ref()
+                .and_then(|running| running.held.get(&session));
+            held.map(|holding| holding.folder.clone())
+        };
+        let folder = folder.ok_or("Hive does not hold the session")?;
+        left_behind(&folder).map_err(|error| error.to_string())
     }
 
     /// Checks `asked`, and gives the command that records it, or the answer that refuses it.

@@ -22,7 +22,9 @@
 //!   after its restart reaches the harness once, and a call takes no second verdict from a daemon
 //!   that does not know the first ([`once`]): it names the record of the first, so that the daemon
 //!   tells the same answer sent again from another one. The id is what makes a prompt one: the same
-//!   words under another id are another prompt, and reach the harness as well; [`Ask::End`] ends the tree,
+//!   words under another id are another prompt, and reach the harness as well; [`Ask::LeftBehind`] says how
+//!   many programs run in the tree that the harness does not hold, as one that a shell left running, so that
+//!   nobody ends them unasked with a session that only rests; [`Ask::End`] ends the tree,
 //!   politely and then hard ([`Tree::end`]), and answers once none of it runs. It never waits for a
 //!   line that the harness does not read: the hard end of the tree ends the write of that line;
 //! - ends the tree once the harness's output ends, as where the harness ended by itself, tells each
@@ -596,6 +598,9 @@ pub enum Ask {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,
     },
+    /// How many programs run in the tree that the harness does not hold ([`Tree::left_behind`]). A keeper
+    /// of a build before this ask refuses it, as one that does not read.
+    LeftBehind,
     /// The end of the session: the harness and every process below it.
     End,
 }
@@ -638,6 +643,11 @@ pub enum Tell {
     Held {
         /// How long the keeper waited for one more line at the least, in milliseconds.
         waited: u64,
+    },
+    /// So many programs run in the tree that the harness does not hold.
+    LeftBehind {
+        /// How many.
+        programs: usize,
     },
     /// The session ended, and no process of its tree runs: the harness's exit code, where it gave
     /// one.
@@ -1213,6 +1223,18 @@ impl Keep {
         Ok(())
     }
 
+    /// What the keeper tells of the programs that a command left behind in the tree.
+    fn left_behind(&self) -> Tell {
+        let left = match lock(&self.tree).as_mut() {
+            Some(tree) => tree.left_behind().map_err(|error| error.to_string()),
+            None => Err("the tree of the session has ended".to_owned()),
+        };
+        match left {
+            Ok(programs) => Tell::LeftBehind { programs },
+            Err(why) => Tell::Refused { why },
+        }
+    }
+
     /// Ends the tree where it still runs, and gives how its end went: the harness's exit code, or
     /// what still ran once the end's hard bound had passed.
     /// A tree taken with no ending kept, as where a panic within its end let the lock go, is told
@@ -1576,7 +1598,7 @@ fn answer(live: &Live, before: &Before<'_>, counted: &mut Option<Busy>) {
     }
     let _place = match &ask {
         Ask::End => None,
-        Ask::Follow { .. } | Ask::Send { .. } => {
+        Ask::Follow { .. } | Ask::Send { .. } | Ask::LeftBehind => {
             let Some(place) = Asking::enter(keep) else {
                 let why = "the keeper answers as many follows and lines as it can";
                 return not_yet(&mut to, why);
@@ -1599,6 +1621,9 @@ fn answer(live: &Live, before: &Before<'_>, counted: &mut Option<Busy>) {
             }
         }
         Ask::Send { line, by } => send(&mut to, keep, stream, &line, by),
+        Ask::LeftBehind => {
+            let _ = write_tell(&mut to, &keep.left_behind(), &[]);
+        }
         Ask::End => {
             let _ = write_tell(&mut to, &told_end(&keep.end_tree()), &[]);
         }

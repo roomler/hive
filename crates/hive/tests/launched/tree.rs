@@ -53,6 +53,9 @@ pub(crate) const SESSION: &str = "orchard-session";
 /// What the keeper says before the id of the harness's process.
 const HARNESS: &str = "the harness runs as ";
 
+/// The line by which a test asks the keeper what was left behind in the tree, and what the keeper says before it.
+const LEFT: &str = "left behind in the tree: ";
+
 /// What the keeper says before how the end went: `whole`, how the harness ended and how long the
 /// end took, or the error.
 const ENDED: &str = "the tree ended: ";
@@ -123,7 +126,16 @@ fn keeper() {
     say(&format!("{HARNESS}{}", tree.id()));
     // The test's line, or the end of its input where the test ended, asks for the end.
     let mut line = String::new();
-    let _ = std::io::stdin().read_line(&mut line);
+    loop {
+        line.clear();
+        let _ = std::io::stdin().read_line(&mut line);
+        if line.trim() != LEFT.trim() {
+            break;
+        }
+        let left = tree.left_behind();
+        let left = left.map_or_else(|error| error.to_string(), |left| left.to_string());
+        say(&format!("{LEFT}{left}"));
+    }
     let began = SystemClock.now();
     let ended = tree.end(input, &SystemClock, bounds());
     let took = SystemClock
@@ -174,6 +186,11 @@ fn harness() {
         "breeder" => return breed(),
         "sleeper" => return sleep_a_minute(),
         "breeding" => start_the_breeder(),
+        "serving" => serve(),
+        "serving-and-left" => {
+            serve();
+            leave_by_a_shell();
+        }
         #[cfg(unix)]
         "stayer" => panic!("{}", stay(Path::new(file))),
         #[cfg(unix)]
@@ -377,6 +394,14 @@ impl Keeper {
                 return line[at + what.len()..].trim().to_owned();
             }
         }
+    }
+
+    /// How many programs the keeper says were left behind in the tree.
+    fn left(&mut self) -> String {
+        let input = self.input.as_mut().expect("the input of the keeper");
+        writeln!(input, "{LEFT}").expect("the keeper is asked");
+        input.flush().expect("the keeper is asked");
+        self.after(LEFT)
     }
 
     /// Asks the keeper to end the tree, and gives how the end went. The keeper runs on until it is
@@ -951,10 +976,74 @@ fn breed() {
     }
 }
 
+/// Starts a program that sleeps a minute as the server of a harness, which holds it.
+#[allow(
+    clippy::zombie_processes,
+    reason = "the server is ended by the end of the tree"
+)]
+fn serve() {
+    let mut command =
+        Command::new(std::env::current_exe().expect("the path of the test executable"));
+    command
+        .args([HARNESS_HELPER, "--exact", "--ignored"])
+        .env(HARNESS_ROLE, "sleeper:-")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command.spawn().expect("the server starts");
+}
+
+/// Has a shell start a program that sleeps a minute in the background, and gives back once the shell has ended.
+fn leave_by_a_shell() {
+    let program = std::env::current_exe().expect("the path of the test executable");
+    #[cfg(unix)]
+    let mut command = {
+        let mut command = Command::new("/bin/sh");
+        let line = format!("\"$0\" {HARNESS_HELPER} --exact --ignored &");
+        command.args(["-c", &line]).arg(program);
+        command
+    };
+    #[cfg(windows)]
+    let mut command = {
+        use std::os::windows::process::CommandExt as _;
+        let mut command = Command::new("cmd.exe");
+        command.raw_arg(format!(
+            "/D /S /C \"start \"\" /B \"{}\" {HARNESS_HELPER} --exact --ignored\"",
+            program.display()
+        ));
+        command
+    };
+    let ended = command
+        .env(HARNESS_ROLE, "sleeper:-")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("the shell starts");
+    assert!(ended.success(), "the shell started nothing");
+}
+
 /// The way of [`harness`] that sleeps a minute.
 fn sleep_a_minute() {
     let (_open, pause) = mpsc::channel::<()>();
     let _ = pause.recv_timeout(Duration::from_secs(60));
+}
+
+/// A server that the harness holds is none that a command left behind, and a program that a shell put in the
+/// background and left is one, though its harness never heard of it. Either ends with the tree.
+#[test]
+fn a_program_that_a_shell_left_running_is_left_behind_and_a_server_is_not() {
+    for (way, left) in [("serving", "0"), ("serving-and-left", "1")] {
+        let home = Home::new(&word(way)).expect("a folder");
+        let (mut keeper, harness) = ready(&home, way);
+        assert_eq!(
+            keeper.left(),
+            left,
+            "{way}: look at left_behind in crates/hive/src/daemon/launched/tree.rs"
+        );
+        whole(&keeper.end());
+        assert!(gone(harness), "{way}: the harness ({harness}) runs on");
+    }
 }
 
 /// A harness whose child, outside its group on Linux and macOS, heeds no ask and starts processes
