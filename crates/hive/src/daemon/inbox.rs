@@ -5,17 +5,17 @@
 //!
 //! # The standing rules
 //!
-//! The registry gives the rules in force with each snapshot ([`InForce`]): at the start of the
-//! daemon, and again after each scan that changed a definition file. A rule that takes the
-//! recommendation of an item after a wait answers it in the first job after that wait that reads
-//! the inbox, at the latest on the tick ([`rule_takes`]). The answer is the event
+//! The registry gives what the files declare with each snapshot ([`confirmed::Declares`]): at the
+//! start of the daemon, and again after each scan that changed a definition file. A rule that takes the
+//! recommendation of an item after a wait answers it on the first tick after that wait
+//! ([`rule_takes`]). The answer is the event
 //! `needs_you.answered` by the rule, at the time at which the daemon writes it, and the item stays in
 //! the inbox until the person overturns it or closes it.
 //!
 //! **The wait is the daemon's to measure** ([`Standing`]). A hook states the time at which it was
 //! fired, and any process with the token can send one, so that time dates the events of the hook
-//! and decides nothing here: whether a deadline passed and whether a wait is over is asked of the
-//! clock of the daemon, on the tick and in the job of a hook alike. (An item whose cause went away
+//! and decides nothing here: whether a deadline passed is asked of the clock of the daemon, on the tick
+//! and in the job of a hook alike, and so is whether a wait is over, on the tick. (An item whose cause went away
 //! is withdrawn as soon as the log says so, whatever the time of the event.) The raise of an item
 //! in the job of a hook is dated by the hook too, so the daemon also keeps when its own clock saw
 //! it raised, and the wait passes from the later of the two. A hook that states a time ahead, or
@@ -24,9 +24,15 @@
 //! **The person sees an item before a rule takes it.** After a start of the daemon, and after a scan
 //! gave other rules than those that stood, no rule takes anything before its wait has passed once
 //! more, or [`SEEN_FIRST`] where that is less. What gathered while the daemon was off, and what
-//! waited when a rule came into force, is then in the inbox for that long first. What the daemon saw
-//! of a raise is kept in memory, so after a start this is all that holds for an item that a hook had
-//! dated back.
+//! waited when a rule came into force, is then in the inbox for that long first. The same holds for
+//! what was asked in a folder that a later confirmation adds to those before it, from that
+//! confirmation on, and what was asked in the other folders goes on. What the daemon saw of a raise is
+//! kept in memory, so after a start this is all that holds for an item that a hook had dated back.
+//!
+//! **A job answers by the rules that stand as it runs** ([`Standing`]). It may wait behind others for
+//! the writer, and a rule that the hub took out meanwhile answers nothing in it. **The disk is asked in
+//! the job** of the tick, where a rule would take an item by its time and its words, and never by the tick
+//! itself, which holds the hub ([`Standing::is_due`]), nor in the job of a hook, whose answer waits for it.
 //!
 //! An item of a run that the tree of the projections does not hold is left to the person, as its
 //! project is not known, and a rule of that project may ask about it. That is an item whose run was
@@ -34,8 +40,8 @@
 //!
 //! **No rule of a file answers until the person confirmed it.** A definition file lies where a
 //! session can write it, so a session could write the rule that grants what it asks, or that takes
-//! the recommendation of its own question. No build asks for the confirmation yet, so of the rules
-//! of the files only those that always ask are in force ([`InForce::unconfirmed`]). Beside that, no
+//! the recommendation of its own question. So the rules of the files are held against those that the
+//! person confirmed as a whole, and what is in force is what [`confirmed`] gives. Beside that, no
 //! rule answers a permission: the inbox gives the rules no call, and a rule answers no permission
 //! whose call it is not given (`hive_orch::inbox::due::take_of`).
 //!
@@ -90,8 +96,10 @@
 //! [`Door::steer`]: hive_api::contract::door::Door::steer
 //! [`Given::sanitizer`]: super::hub::Given::sanitizer
 
-use std::collections::BTreeMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hive_adapter::Asked;
@@ -108,20 +116,26 @@ use hive_core::id::{NodeId, ProjectId, RunId};
 use hive_core::needs::{
     NeedsError, NeedsYouId, NeedsYouKind, NeedsYouOption, RaisedItem, RaisedItemFields,
 };
-use hive_core::spine::Project;
 use hive_core::time::{Duration, Timestamp};
-use hive_orch::inbox::due::{Due, Projects, Take, cause, due, take_of, takes};
+use hive_orch::inbox::confirm::given::Confirmation;
+use hive_orch::inbox::confirm::in_force::{InForce as Ruled, Sessions};
+use hive_orch::inbox::confirm::list::{Found, Git, List, ListedFolder, Project};
+use hive_orch::inbox::confirm::place::Where;
+use hive_orch::inbox::due::{Due, Take, cause, due};
 use hive_orch::inbox::item::{Entry, State};
 use hive_orch::inbox::record::Inbox;
-use hive_orch::inbox::rules::{Form, Scope, StandingRule};
+use hive_orch::inbox::rules::Spelled;
 use hive_orch::inbox::source::{Id, PERMISSION_OPTIONS, Question, Raise, permissions};
-use hive_registry::kinds::inbox::DeclaredRule;
 use hive_store::contract::{BlobError, Blobs, Passed, Sanitizer};
+use hive_store::ingest::places::Disk;
 use hive_store::projections::tree::Tree;
 
-use held::{Hold, Holds};
+use self::held::{Hold, Holds};
+use self::place::Folders;
 
+pub mod confirmed;
 pub mod held;
+pub mod place;
 pub mod refused;
 
 /// The scheme of a reference to words that the sanitizer did not pass, which the store never
@@ -204,98 +218,81 @@ pub fn withheld(entropy: &dyn Entropy) -> Result<BodyRef, Unwritten> {
         .unwrap_or_else(|_| unreachable!("a withheld reference is a reference")))
 }
 
-/// The standing rules in force, with the project tree by which their projects hold, as one snapshot
-/// of the registry gives both.
+/// The standing rules in force, with the folders of the projects, as one comparison of the files with
+/// the confirmation gives both ([`confirmed`]).
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct InForce {
-    rules: Vec<StandingRule>,
-    /// The same rules in the same order, each with the file and the line at which it stands.
-    declared: Vec<DeclaredRule>,
-    /// The project above each project that has one.
-    above: BTreeMap<ProjectId, ProjectId>,
+    /// The rules, which answer only where the person confirmed them.
+    rules: Ruled,
+    /// Those of them that a file declares now, each with the line at which it stands.
+    declared: Vec<(Spelled, u32)>,
+    /// Where a folder belongs.
+    folders: Arc<Folders>,
+    /// The confirmation by which the rules answer, with what lapsed from it, as the hub held it. `None`
+    /// where the person confirmed none.
+    by: Option<Confirmation>,
+    /// The list that the person confirmed with it, or an empty one where it is not known.
+    confirmed: Arc<List>,
+    /// The projects over which a case put the rules in force itself, which answer in every folder.
+    #[cfg(test)]
+    given: Option<Vec<ProjectId>>,
 }
 
 impl InForce {
-    /// The rules `rules` over the project tree `projects`.
-    pub fn new(declared: Vec<DeclaredRule>, projects: &[Project]) -> Self {
-        let above = projects
-            .iter()
-            .filter_map(|project| Some((project.id, project.parent?)))
-            .collect();
-        Self {
-            rules: declared.iter().map(|one| one.rule.clone()).collect(),
-            declared,
-            above,
-        }
-    }
-
-    /// What of the rules `declared` of the definition files holds over the project tree `projects`
-    /// while the person confirmed none of them: those that always ask, and none that answers, by a
-    /// yes or by taking a recommendation. It is the one place that holds them back.
-    pub fn unconfirmed(mut declared: Vec<DeclaredRule>, projects: &[Project]) -> Self {
-        declared.retain(|one| !answers(&one.rule));
-        Self::new(declared, projects)
-    }
-
-    /// The rules.
-    pub fn rules(&self) -> &[StandingRule] {
-        &self.rules
-    }
-
-    /// The rules, each with where it stands.
-    pub fn declared(&self) -> &[DeclaredRule] {
+    /// The rules that a file declares now, each with the line at which it stands. A confirmed rule that
+    /// asks stays in force where its file declares it no more, and stands nowhere.
+    pub fn declared(&self) -> &[(Spelled, u32)] {
         &self.declared
     }
 
-    /// Whether `rule` holds in `project`: everywhere, or in it or a project above it. A rule of a scope
-    /// that this does not know holds nowhere. The list of the rules asks this and no answer does: what a rule
-    /// asks or answers, `hive_orch::inbox::rules` decides.
-    pub fn holds(&self, rule: &StandingRule, project: ProjectId) -> bool {
-        if let Scope::Projects(named) = &rule.scope {
-            return (self.upwards(project).iter()).any(|one| named.contains(one));
+    /// Whether `standing`, the last confirmation of the log on this node, is the one by which the rules
+    /// answer, and no other rule lapsed from it.
+    fn answers_by(&self, standing: Option<&Confirmation>) -> bool {
+        #[cfg(test)]
+        if self.given.is_some() {
+            return true;
         }
-        matches!(rule.scope, Scope::Everywhere)
+        self.by.as_ref() == standing
     }
 
-    /// `project` and the projects above it, nearest first.
-    fn upwards(&self, project: ProjectId) -> Vec<ProjectId> {
-        let mut projects = Vec::new();
-        let mut next = Some(project);
-        while let Some(project) = next {
-            // The registry gives a tree with no loop, and one that it gave would end here.
-            if projects.contains(&project) {
-                break;
-            }
-            projects.push(project);
-            next = self.above.get(&project).copied();
-        }
-        projects
+    /// Whether `rule`, one of the declared, holds in `project` as it is in force.
+    pub fn holds(&self, rule: &Spelled, project: ProjectId) -> bool {
+        self.rules.holds(rule, project)
     }
 
-    /// The wait of the rule that takes `take`: the longest, where several have its name.
-    fn wait(&self, take: &Take) -> Option<Duration> {
-        self.rules
-            .iter()
-            .filter(|rule| rule.name == take.rule && rule.project == take.project)
-            .filter_map(|rule| match rule.form {
-                Form::Recommended { after, .. } => Some(after),
-                Form::Yes { .. } | Form::Ask { .. } => None,
-            })
-            .max()
+    /// The folders of this node that the person confirmed, each with its project.
+    fn answers_in(&self) -> impl Iterator<Item = (ProjectId, &ListedFolder)> {
+        let projects = self.confirmed.projects.iter();
+        let folders = projects.flat_map(|one| one.folders.iter().map(|of| (one.at.project, of)));
+        folders.filter(|(_, folder)| folder.node.is_none() && folder.stands)
     }
 
-    /// The projects of the runs of `tree`, as the rules ask them.
-    pub fn over<'a>(&'a self, tree: &'a Tree) -> Filed<'a> {
-        Filed { rules: self, tree }
+    /// Each folder of this node that the confirmed list puts to a project and that the one of `later` does not:
+    /// with that project, with the one beside which it is listed, and its path. No rule of the project around
+    /// such a folder answered there, or of the one beside it.
+    fn names_no_more(&self, later: &Self) -> Vec<(ProjectId, ProjectId, PathBuf)> {
+        let named = |rules: &Self| -> BTreeSet<(ProjectId, ProjectId, PathBuf)> {
+            let of = |one: &Project| {
+                let beside = one.at.project;
+                let own = one.folders.iter().filter(|folder| folder.node.is_none());
+                let own = own.map(|folder| (beside, beside, PathBuf::from(&folder.folder)));
+                let others = one.others.iter();
+                let others = others
+                    .map(|other| (other.project, beside, PathBuf::from(&other.folder.folder)));
+                own.chain(others).collect::<Vec<_>>()
+            };
+            rules.confirmed.projects.iter().flat_map(of).collect()
+        };
+        let later = named(later);
+        let gone = named(self).into_iter().filter(|one| !later.contains(one));
+        gone.collect()
     }
-}
 
-/// Whether `rule` answers for the person, by a yes or by taking a recommendation, and so waits for
-/// the person's confirmation.
-pub fn answers(rule: &StandingRule) -> bool {
-    match rule.form {
-        Form::Yes { .. } | Form::Recommended { .. } => true,
-        Form::Ask { .. } => false,
+    /// The names of the rules, in the order in which they are asked.
+    #[cfg(test)]
+    pub(crate) fn names(&self) -> Vec<&str> {
+        let names = self.rules.names().into_iter();
+        names.map(hive_core::name::RuleName::as_str).collect()
     }
 }
 
@@ -304,92 +301,171 @@ pub fn answers(rule: &StandingRule) -> bool {
 pub const SEEN_FIRST: u64 = 15 * 60_000;
 
 /// The standing rules as the hub holds them: those in force, and what the clock of the daemon says
-/// of when they may take a recommendation (the module doc, The standing rules). A clone holds the
-/// rules that stood when it was made, and shares what is learned of the raises.
+/// of when they may take a recommendation (the module doc, The standing rules). Every clone is of the
+/// same rules, so a job that was handed one answers by those that stand as it runs.
 #[derive(Clone, Debug)]
 pub struct Standing {
+    now: Arc<Mutex<Stands>>,
+    /// Each item whose raise the job of a hook wrote, for as long as it is open.
+    raised: Arc<Mutex<BTreeMap<NeedsYouId, Raised>>>,
+}
+
+/// The rules in force at one moment, with the times from which they are.
+#[derive(Clone, Debug)]
+struct Stands {
     rules: Arc<InForce>,
-    /// When the daemon started, or when a scan gave these rules, by the clock of the daemon.
+    /// Whether none of them answers for now, as something came that they are not compared with yet
+    /// (`inbox/confirmed.rs`).
+    held: bool,
+    /// When the daemon started, or when these rules came into force, by the clock of the daemon.
     since: Timestamp,
-    /// When the clock of the daemon saw each item raised whose raise the job of a hook wrote, for
-    /// as long as the item is open.
-    raised: Arc<Mutex<BTreeMap<NeedsYouId, Timestamp>>>,
+    /// Each folder that a later confirmation added to those in which the same rules answer, and when.
+    added: BTreeMap<(ProjectId, ListedFolder), Timestamp>,
+}
+
+/// What the daemon saw of an item as it was raised.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Raised {
+    /// The item.
+    pub item: NeedsYouId,
+    /// When, by the clock of the daemon.
+    pub at: Timestamp,
+    /// The folder of this node in which its session asked, as the harness named it, where it did.
+    pub folder: Option<PathBuf>,
 }
 
 impl Standing {
     /// The rules `rules` of a daemon that starts at `now`.
     pub fn new(rules: Arc<InForce>, now: Timestamp) -> Self {
-        Self {
+        let stands = Stands {
             rules,
+            held: false,
             since: now,
+            added: BTreeMap::new(),
+        };
+        Self {
+            now: Arc::new(Mutex::new(stands)),
             raised: Arc::default(),
         }
     }
 
-    /// The rules in force from `now` on. Rules that say what those before said, over the same
-    /// project tree, came into force when those did, also where they stand at other lines now.
-    pub fn define(&mut self, rules: Arc<InForce>, now: Timestamp) {
-        if (&rules.rules, &rules.above) != (&self.rules.rules, &self.rules.above) {
-            self.since = now;
+    /// The rules in force from `now` on, for every clone. Rules that say what those before said, over the
+    /// same project tree, came into force when those did, also where they stand at other lines now. A
+    /// folder that a confirmation adds to them counts from `now` on, and so does one in which it names a
+    /// folder of another project no more.
+    pub fn define(&self, rules: Arc<InForce>, now: Timestamp) {
+        let mut stands = self.stands();
+        if !rules.rules.says_the_same(&stands.rules.rules) {
+            stands.since = now;
+            stands.added.clear();
+        } else if !Arc::ptr_eq(&rules.confirmed, &stands.rules.confirmed) {
+            let before: BTreeSet<_> = stands.rules.answers_in().collect();
+            let gone = stands.rules.names_no_more(&rules);
+            let covers_more = |project: ProjectId, folder: &ListedFolder| {
+                gone.iter().any(|(own, beside, at)| {
+                    *own != project && (*beside == project || at.starts_with(&folder.folder))
+                })
+            };
+            let added = |(project, folder): &(ProjectId, &ListedFolder)| {
+                !before.contains(&(*project, *folder)) || covers_more(*project, folder)
+            };
+            let new: Vec<_> = (rules.answers_in().filter(added))
+                .map(|(project, folder)| (project, folder.clone()))
+                .collect();
+            let stay: BTreeSet<_> = rules.answers_in().collect();
+            (stands.added).retain(|(project, folder), _| stay.contains(&(*project, folder)));
+            stands.added.extend(new.into_iter().map(|one| (one, now)));
         }
-        self.rules = rules;
+        stands.rules = rules;
+    }
+
+    /// Has none of the rules answer from now on where `held`, for every clone, and lets them answer again
+    /// where not.
+    pub fn hold(&self, held: bool) {
+        self.stands().held = held;
     }
 
     /// The rules in force.
-    pub fn rules(&self) -> &Arc<InForce> {
-        &self.rules
+    pub fn rules(&self) -> Arc<InForce> {
+        Arc::clone(&self.stands().rules)
+    }
+
+    fn stands(&self) -> MutexGuard<'_, Stands> {
+        self.now.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// What the clock of the daemon saw raised.
-    fn saw(&self) -> MutexGuard<'_, BTreeMap<NeedsYouId, Timestamp>> {
+    fn saw(&self) -> MutexGuard<'_, BTreeMap<NeedsYouId, Raised>> {
         self.raised.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// When the clock of the daemon saw `item` raised, where a job of a hook raised it.
     #[cfg(test)]
     pub(crate) fn saw_raised(&self, item: NeedsYouId) -> Option<Timestamp> {
-        self.saw().get(&item).copied()
+        self.saw().get(&item).map(|raised| raised.at)
     }
 
-    /// Keeps that the clock of the daemon saw each of `items` raised at `now`, and forgets each
-    /// item that is open no more in `inbox`, which holds them.
-    pub fn raised(&self, items: &[NeedsYouId], inbox: &Inbox, now: Timestamp) {
+    /// The folder in which `item` was asked, where the job of a hook raised it and the hook named one.
+    #[cfg(test)]
+    pub(crate) fn saw_asked_in(&self, item: NeedsYouId) -> Option<PathBuf> {
+        self.saw().get(&item)?.folder.clone()
+    }
+
+    /// Keeps what the daemon saw of each of `items` as it was raised, and forgets each item that is open
+    /// no more in `inbox`, which holds them.
+    pub fn raised(&self, items: Vec<Raised>, inbox: &Inbox) {
         let mut raised = self.saw();
-        raised.extend(items.iter().map(|item| (*item, now)));
+        raised.extend(items.into_iter().map(|one| (one.item, one)));
         raised.retain(|item, _| {
             let entry = inbox.entry(*item);
             entry.is_some_and(|entry| entry.state() == State::Open)
         });
     }
 
-    /// What the rules take at `now` by the clock of the daemon, of the items of `inbox`, whose runs
-    /// `tree` files.
-    pub fn takes(&self, inbox: &Inbox, tree: &Tree, now: Timestamp) -> Vec<Take> {
-        let rules = &self.rules.rules;
-        let recommend = |rule: &StandingRule| matches!(rule.form, Form::Recommended { .. });
-        if !rules.iter().any(recommend) {
-            return Vec::new();
+    /// The sessions of the items whose runs `tree` files, over the rules as they stand now. Where only what
+    /// falls at or before `until` is asked for, the disk is asked for nothing else.
+    fn known<'a>(&'a self, tree: &'a Tree, until: Option<Timestamp>) -> Known<'a> {
+        Known {
+            stands: self.stands().clone(),
+            standing: self,
+            tree,
+            until,
+            places: RefCell::default(),
         }
-        let mut taken = takes(inbox, rules, &self.rules.over(tree), now);
-        let raised = self.saw();
-        taken.retain(|take| {
-            self.earliest(take, raised.get(&take.item))
-                .is_some_and(|at| at <= now)
-        });
-        taken
     }
 
-    /// The first time at which the clock of the daemon lets a rule take `take`, whatever the time of
-    /// the raise says: once the person had time to see it, and once the wait of the rule passed from
-    /// `raised`, where that clock saw the item raised. `None` where no rule with a wait takes it.
-    fn earliest(&self, take: &Take, raised: Option<&Timestamp>) -> Option<Timestamp> {
-        let wait = self.rules.wait(take)?;
-        let first = Duration::from_millis(SEEN_FIRST).map_or(wait, |first| wait.min(first));
-        let seen = self.since.checked_add(first)?;
-        match raised {
-            Some(raised) => Some(seen.max(raised.checked_add(wait)?)),
-            None => Some(seen),
+    /// Whether the time came at `now` for a rule to take an item of `inbox`, whose runs `tree` files, by the
+    /// clock of the daemon and the words of the rules. It asks the disk for nothing, so the hub asks it
+    /// under its lock, and [`Standing::takes`] in the job says whether the rule may answer there.
+    pub fn is_due(&self, inbox: &Inbox, tree: &Tree, now: Timestamp) -> bool {
+        let sessions = ByTime {
+            known: self.known(tree, Some(now)),
+            is_due: Cell::new(false),
+        };
+        let stands = &sessions.known.stands;
+        if stands.held {
+            return false;
         }
+        stands.rules.rules.takes(inbox, &sessions, now);
+        sessions.is_due.get()
+    }
+
+    /// What the rules take at `now` by the clock of the daemon, of the items of `inbox`, whose runs
+    /// `tree` files: nothing where `confirmed`, the last confirmation of the log, is not the one by which
+    /// they answer.
+    pub fn takes(
+        &self,
+        inbox: &Inbox,
+        tree: &Tree,
+        confirmed: Option<&Confirmation>,
+        now: Timestamp,
+    ) -> Vec<Take> {
+        let sessions = self.known(tree, Some(now));
+        let rules = &sessions.stands.rules;
+        if sessions.stands.held || !rules.answers_by(confirmed) {
+            return Vec::new();
+        }
+        rules.rules.takes(inbox, &sessions, now)
     }
 
     /// When a rule takes the recommendation of `entry`, an item of `inbox` whose runs `tree` files,
@@ -402,23 +478,296 @@ impl Standing {
         tree: &Tree,
         now: Timestamp,
     ) -> Option<(Timestamp, Take)> {
-        let (at, take) = take_of(inbox, entry, &self.rules.rules, &self.rules.over(tree), now)?;
-        let at = at.max(self.earliest(&take, self.saw().get(&take.item))?);
-        let expires = entry.raised.deadline.is_some_and(|deadline| deadline <= at);
-        (!expires).then_some((at, take))
+        let sessions = self.known(tree, None);
+        let rules = &sessions.stands.rules.rules;
+        rules.take_of(inbox, entry, &sessions, now)
     }
 }
 
-/// The projects of a run: that of its start as the tree files it, and those above it in the
-/// project tree of the registry. A run that the tree does not hold has none that is known.
-pub struct Filed<'a> {
-    rules: &'a InForce,
-    tree: &'a Tree,
+impl Stands {
+    /// When the person confirmed the folder by which a rule answers at `at`, where that was later than
+    /// these rules came into force.
+    ///
+    /// That is the nearest folder of the list at or above the one that the session works in. A worktree that
+    /// the list does not name stands with a folder of its project in the same repository, so the latest of
+    /// these counts for it.
+    fn added_at(&self, at: &Where) -> Option<Timestamp> {
+        let (declares, project) = at.declares.as_ref()?;
+        let is_above = |folder: &ListedFolder| at.folder.starts_with(&folder.folder);
+        let listed = self.rules.answers_in().filter(|(_, one)| is_above(one));
+        let own = listed.max_by_key(|(_, one)| Path::new(&one.folder).components().count());
+        let own = own.filter(|(_, one)| Path::new(&one.folder).starts_with(declares));
+        if let Some((project, folder)) = own {
+            return self.added.get(&(project, folder.clone())).copied();
+        }
+        let of = at.gits.iter().find_map(|git| match git {
+            Git::Both(of) if declares.starts_with(&of.of().checkout) => Some(of.of()),
+            _ => None,
+        })?;
+        let is_beside = |folder: &ListedFolder| match &folder.repository {
+            Some(own) => own.common == of.common,
+            None => Path::new(&folder.folder).join(".git") == Path::new(&of.common),
+        };
+        let added = self.added.iter();
+        let beside = added.filter(|((of, one), _)| of == project && is_beside(one));
+        beside.map(|(_, at)| *at).max()
+    }
 }
 
-impl Projects for Filed<'_> {
-    fn of(&self, run: RunId) -> Option<Vec<ProjectId>> {
-        Some(self.rules.upwards(self.tree.run(run)?.project))
+/// The sessions of the items of an inbox, as the daemon knows them: the project to which the tree files
+/// a run at its start, and the folder that the hook named as its session asked, looked at on the disk at
+/// this moment. A run that the tree does not hold has no project that is known, and an item whose raise
+/// this daemon did not see has no folder.
+struct Known<'a> {
+    stands: Stands,
+    standing: &'a Standing,
+    tree: &'a Tree,
+    /// The time after which nothing is asked for, or `None` where any is.
+    until: Option<Timestamp>,
+    /// Where the sessions work that asked, each folder looked at once.
+    places: RefCell<BTreeMap<PathBuf, Option<Where>>>,
+}
+
+impl Known<'_> {
+    /// Where the session of `item` works, as the disk says it.
+    fn place(&self, item: NeedsYouId) -> Option<Where> {
+        let folder = self.standing.saw().get(&item)?.folder.clone()?;
+        if let Some(known) = self.places.borrow().get(&folder) {
+            return known.clone();
+        }
+        let place = self.stands.rules.folders.place(&Disk, &folder);
+        self.places.borrow_mut().insert(folder, place.clone());
+        place
+    }
+
+    /// The first time at which the clock of the daemon lets a rule take `take`, whatever the time of the
+    /// raise says, and for how long the person has it to see: once they had that time, and once the wait of
+    /// the rule passed from when that clock saw the item raised, where it did. `None` where no rule with a
+    /// wait takes it.
+    fn by_the_clock(&self, take: &Take) -> Option<(Timestamp, Duration)> {
+        let wait = self.stands.rules.rules.wait(take)?;
+        let first = Duration::from_millis(SEEN_FIRST).map_or(wait, |first| wait.min(first));
+        let seen = self.stands.since.checked_add(first)?;
+        let raised = (self.standing.saw().get(&take.item)).map(|raised| raised.at);
+        let at = match raised {
+            Some(raised) => seen.max(raised.checked_add(wait)?),
+            None => seen,
+        };
+        Some((at, first))
+    }
+}
+
+impl Sessions for Known<'_> {
+    fn project_of(&self, run: RunId) -> Option<ProjectId> {
+        #[cfg(test)]
+        if let Some(given) = &self.stands.rules.given {
+            return given::project_of(given, run, self.tree);
+        }
+        Some(self.tree.run(run)?.project)
+    }
+
+    fn asks_at(&self, entry: &Entry) -> Option<Where> {
+        #[cfg(test)]
+        if self.stands.rules.given.is_some() {
+            return Some(given::place(self.project_of(entry.run?)?));
+        }
+        self.place(entry.raised.id)
+    }
+
+    fn found(&self, folder: &Path) -> Option<Found> {
+        place::found(&Disk, folder)
+    }
+
+    fn earliest(&self, take: &Take) -> Option<Timestamp> {
+        let (at, first) = self.by_the_clock(take)?;
+        // Where the item waits by the clock alone, the disk says nothing more of it.
+        if self.stands.added.is_empty() || self.until.is_some_and(|until| at > until) {
+            return Some(at);
+        }
+        let added = (self.place(take.item)).and_then(|at| self.stands.added_at(&at));
+        match added {
+            Some(added) => Some(at.max(added.checked_add(first)?)),
+            None => Some(at),
+        }
+    }
+}
+
+/// The sessions of the items as [`Known`] has them, by time alone: it asks the disk for nothing, lets no rule
+/// answer, and keeps whether one would have to be asked for.
+struct ByTime<'a> {
+    known: Known<'a>,
+    is_due: Cell<bool>,
+}
+
+impl Sessions for ByTime<'_> {
+    fn project_of(&self, run: RunId) -> Option<ProjectId> {
+        self.known.project_of(run)
+    }
+
+    fn asks_at(&self, entry: &Entry) -> Option<Where> {
+        let saw = self.known.standing.saw();
+        let has_a_folder =
+            (saw.get(&entry.raised.id)).is_some_and(|raised| raised.folder.is_some());
+        #[cfg(test)]
+        let has_a_folder = has_a_folder || self.known.stands.rules.given.is_some();
+        if has_a_folder {
+            self.is_due.set(true);
+        }
+        None
+    }
+
+    fn found(&self, _: &Path) -> Option<Found> {
+        None
+    }
+
+    fn earliest(&self, take: &Take) -> Option<Timestamp> {
+        self.known.by_the_clock(take).map(|(at, _)| at)
+    }
+}
+
+/// The rules that a case puts in force itself, as if the person had confirmed them.
+#[cfg(test)]
+pub(crate) mod given {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::PathBuf;
+
+    use hive_core::id::{ProjectId, RANDOM_BYTES, RunId};
+    use hive_core::spine::Project;
+    use hive_core::time::Timestamp;
+    use hive_orch::inbox::confirm::list::{List, ListedFolder, Project as Listed};
+    use hive_orch::inbox::confirm::place::{Given, Where};
+    use hive_orch::inbox::confirm::{Declared, compare};
+    use hive_orch::inbox::rules::{ProjectAt, Reach, Scope, Spelled};
+    use hive_registry::kinds::inbox::DeclaredRule;
+
+    use super::{InForce, Tree};
+
+    /// A run that no log opens, in which a case asks where the run says nothing of it. It is filed to the
+    /// other project.
+    pub(crate) fn run() -> RunId {
+        RunId::new(Timestamp::MIN, [0x77; RANDOM_BYTES])
+    }
+
+    /// The project of each run whose own the case does not give.
+    fn other() -> ProjectId {
+        ProjectId::new(Timestamp::MIN, [0x77; RANDOM_BYTES])
+    }
+
+    /// The project to which `tree` files `run` where it is one of `given`, and the other one where it is
+    /// not: `None` for a run that the tree does not hold.
+    pub(super) fn project_of(given: &[ProjectId], of: RunId, tree: &Tree) -> Option<ProjectId> {
+        if of == run() {
+            return Some(other());
+        }
+        let project = tree.run(of)?.project;
+        Some(if given.contains(&project) {
+            project
+        } else {
+            other()
+        })
+    }
+
+    /// The folder in which the sessions of `project` ask.
+    fn folder(project: ProjectId) -> String {
+        format!("/given/{project}")
+    }
+
+    /// Where a session of `project` asks.
+    pub(super) fn place(project: ProjectId) -> Where {
+        let folder = PathBuf::from(folder(project));
+        Where {
+            declares: Some((folder.clone(), project)),
+            gits: Vec::new(),
+            folder,
+        }
+    }
+
+    /// The projects of the tree `tree`, those that `rules` name beside it, and the other one.
+    fn projects(rules: &[DeclaredRule], tree: &[Project]) -> Vec<ProjectAt> {
+        let mut parents: BTreeMap<ProjectId, Option<ProjectId>> = BTreeMap::new();
+        parents.insert(other(), None);
+        for rule in rules {
+            if let Scope::Projects(named) | Scope::Only(named) = &rule.rule.scope {
+                parents.extend(named.iter().map(|project| (*project, None)));
+            }
+        }
+        parents.extend(tree.iter().map(|one| (one.id, one.parent)));
+        let at = |(project, parent): (ProjectId, Option<ProjectId>)| ProjectAt {
+            path: project.to_string(),
+            project,
+            parent,
+        };
+        parents.into_iter().map(at).collect()
+    }
+
+    /// Whether `project` is one of `named` or stands under one.
+    fn is_under(projects: &[ProjectAt], project: ProjectId, named: &[ProjectId]) -> bool {
+        let mut next = Some(project);
+        while let Some(project) = next {
+            if named.contains(&project) {
+                return true;
+            }
+            let at = projects.iter().find(|at| at.project == project);
+            next = at.and_then(|at| at.parent);
+        }
+        false
+    }
+
+    impl InForce {
+        /// The rules `rules` over the project tree `tree`, whether the person confirmed them or not: a
+        /// test puts them in force so. The daemon asks [`super::confirmed::Confirming`].
+        pub(crate) fn new(rules: Vec<DeclaredRule>, tree: &[Project]) -> Self {
+            let projects = projects(&rules, tree);
+            let spelled = |one: DeclaredRule| {
+                let holds_in = match one.rule.scope {
+                    Scope::Everywhere => Reach::Everywhere,
+                    Scope::Projects(named) => {
+                        let of = projects.iter().map(|at| at.project);
+                        Reach::Projects(of.filter(|of| is_under(&projects, *of, &named)).collect())
+                    }
+                    Scope::Only(named) => Reach::Projects(named),
+                };
+                let spelled = Spelled {
+                    name: one.rule.name,
+                    file: one.file,
+                    project: one.rule.project,
+                    names: Vec::new(),
+                    holds_in,
+                    form: one.rule.form,
+                };
+                (spelled, one.line)
+            };
+            let declared: Vec<(Spelled, u32)> = rules.into_iter().map(spelled).collect();
+            let listed = |at: &ProjectAt| Listed {
+                at: at.clone(),
+                folders: vec![ListedFolder {
+                    node: None,
+                    folder: folder(at.project),
+                    stands: true,
+                    repository: None,
+                }],
+                others: Vec::new(),
+            };
+            let list = List {
+                projects: projects.iter().map(listed).collect(),
+                rules: declared.iter().map(|(rule, _)| rule.clone()).collect(),
+            };
+            let now = Declared {
+                list: &list,
+                projects: &projects,
+                given: &Given::default(),
+                reads: true,
+                stopped: &BTreeMap::new(),
+                moved: &BTreeSet::new(),
+                asked: &[],
+            };
+            Self {
+                rules: compare(&list, &BTreeMap::new(), now).in_force,
+                declared,
+                given: Some(projects.iter().map(|at| at.project).collect()),
+                ..Self::default()
+            }
+        }
     }
 }
 
@@ -713,8 +1062,13 @@ pub fn falls_due(
 
 /// The events of what the standing rules take at `now` by the clock of the daemon: each the answer
 /// of its rule to the item, at `now`, in the run, the agent, the session and the turn of its raise, with
-/// the recommended option and no words, in the order of the numbers of the items. What falls due at `now` ([`falls_due`]) is written before, as an item
-/// whose deadline passed expires and is not taken.
+/// the recommended option and no words, in the order of the numbers of the items. What falls due at `now`
+/// ([`falls_due`]) is written before, as an item whose deadline passed expires and is not taken.
+///
+/// The rules are those that stand as the job runs. None takes anything where `inbox`, the writer's own copy,
+/// holds another confirmation than the one by which they answer, or a further lapse of it: the projections of
+/// the hub may be behind the log for a moment, and it holds the files against a new confirmation beside its
+/// lock, so the person may have confirmed other rules since. The next tick asks again.
 pub fn rule_takes(
     inbox: &Inbox,
     (standing, tree): (&Standing, &Tree),
@@ -722,7 +1076,8 @@ pub fn rule_takes(
     around: &Around<'_>,
 ) -> Result<Vec<Event>, Unwritten> {
     let mut events = Vec::new();
-    for take in standing.takes(inbox, tree, now) {
+    let confirmed = inbox.confirmed(around.node);
+    for take in standing.takes(inbox, tree, confirmed.as_ref(), now) {
         let Some(entry) = inbox.entry(take.item) else {
             continue;
         };
