@@ -432,6 +432,41 @@ pub fn stated(
 /// What the agent reads as the cause where no daemon answered about a call that starts workers.
 const NO_ANSWER: &str = "the daemon gave no answer in time";
 
+/// The same where the daemon refused the input itself.
+const INPUT_REFUSED: &str =
+    "the daemon refused what its hook handed in, as it would again for the same call";
+
+/// Why the daemon said nothing of a call that starts workers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Silent {
+    /// No answer came, or none of the rules.
+    NoAnswer,
+    /// It refused the input, which the same call would hand in again.
+    InputRefused,
+}
+
+impl Silent {
+    /// The cause, for the agent.
+    const fn why(self) -> &'static str {
+        match self {
+            Self::NoAnswer => NO_ANSWER,
+            Self::InputRefused => INPUT_REFUSED,
+        }
+    }
+
+    /// The reason of a refusal in the name of the router. It asks for the same call again only where that may
+    /// get another answer.
+    fn refuses(self) -> String {
+        match self {
+            Self::NoAnswer => stopped(self.why()),
+            Self::InputRefused => format!(
+                "Hive could not ask which budgets and limits hold this work: {}. So it refused the call, and nothing was started. Do not make the same call again. Tell the person.",
+                self.why()
+            ),
+        }
+    }
+}
+
 /// A point that a rule closes while no daemon answers, or a call that the router closes then: the rule, and
 /// what a refusal there needs.
 struct Closed {
@@ -473,8 +508,8 @@ impl Closed {
     }
 
     /// What the harness reads: the refusal of the rule, in its form, or nothing where the end is let
-    /// go.
-    fn reply(&self) -> Vec<u8> {
+    /// go. That of the router says by `silent` why the daemon was not asked.
+    fn reply(&self, silent: Silent) -> Vec<u8> {
         if self.is_let_go {
             return Vec::new();
         }
@@ -483,7 +518,7 @@ impl Closed {
         if let Go::Refused { by, reason } = &mut answer.go
             && by.as_str() == NAME
         {
-            *reason = stopped(NO_ANSWER);
+            *reason = silent.refuses();
         }
         self.adapter.reply(self.point, &answer, Some(&self.tested))
     }
@@ -514,10 +549,10 @@ impl Unheld {
         })
     }
 
-    /// What the harness reads: that the call goes on, with the words for the agent.
-    fn reply(&self) -> Vec<u8> {
+    /// What the harness reads: that the call goes on, with the words for the agent, which say by `silent` why.
+    fn reply(&self, silent: Silent) -> Vec<u8> {
         let answer = Answer {
-            context: vec![unheld(self.script, NO_ANSWER)],
+            context: vec![unheld(self.script, silent.why())],
             ..Answer::go_on()
         };
         self.adapter.reply(self.point, &answer, Some(&self.tested))
@@ -618,8 +653,8 @@ fn handed(
     let stated = around.stated.as_ref();
     let Some(stamp) = around.stamp else {
         let closed = stated.and_then(|version| Closed::of(home, version, body));
-        let reply = closed.map(|closed| closed.reply());
-        let unheld = || Some(Unheld::of(home, stated?, body)?.reply());
+        let reply = closed.map(|closed| closed.reply(Silent::NoAnswer));
+        let unheld = || Some(Unheld::of(home, stated?, body)?.reply(Silent::NoAnswer));
         if let Some(reply) = reply.or_else(unheld) {
             let _ = output.write_all(&reply);
             let _ = output.flush();
@@ -671,8 +706,12 @@ fn handed(
         waited: stated.map(|_| spent()),
         ..Note::default()
     };
+    let silent = match &came {
+        Ok(answered) if matches!(answered.status, 400 | 404 | 405 | 413) => Silent::InputRefused,
+        _ => Silent::NoAnswer,
+    };
     if let Some(closed) = closed {
-        let _ = output.write_all(&closed.reply());
+        let _ = output.write_all(&closed.reply(silent));
         let _ = output.flush();
         let rule = Some(closed.rule.as_str().to_owned());
         if closed.is_let_go {
@@ -681,10 +720,10 @@ fn handed(
             note.closed = rule;
         }
     } else if let Some(unheld) = stated.and_then(|version| Unheld::of(home, version, &body)) {
-        let _ = output.write_all(&unheld.reply());
+        let _ = output.write_all(&unheld.reply(silent));
         let _ = output.flush();
     }
-    if matches!(&came, Ok(answered) if matches!(answered.status, 400 | 404 | 405 | 413)) {
+    if silent == Silent::InputRefused {
         return Delivered::Dropped(Dropped::Refused);
     }
     match spool::keep_noted(home, harness, &stamp, &note, &body, &around.bound) {
