@@ -178,7 +178,10 @@ fn read_by(sanitizer: &HomeSanitizer, many: usize) {
 fn known(sanitizer: &HomeSanitizer) -> (bool, Option<String>) {
     match sanitizer.known() {
         super::Known::Now(_) => (true, None),
-        super::Known::Before { values, why } => (values.is_some(), Some(why.0)),
+        super::Known::Before { values, why } => {
+            let values = values.expect("the patterns at the least");
+            (values.guards(), Some(why.0))
+        }
     }
 }
 
@@ -341,6 +344,52 @@ fn a_part_of_a_text_that_was_searched_is_not_searched_again() {
         sanitizer: &NoSanitizer,
     };
     assert_eq!(passes.check(At::Stored {}, b"a word"), Checked::Unchecked);
+}
+
+/// What stands between two values ends the first one for none of the searches.
+#[test]
+fn two_values_side_by_side_are_both_found() {
+    let (sanitizer, told, _) = guarding();
+    let (one, other) = ("planted0value0one", "planted1value1two");
+    told.guards(&[("vault:acme/one", one), ("vault:acme/two", other)]);
+    sanitizer.ready();
+    for between in ["", "=", "==", "-", ".", "/", "+", "=Bearer ", "==Bearer "] {
+        for text in [
+            format!("Bearer {one}{between}{other} and more"),
+            format!("Bearer {other}{between}{one} and more"),
+        ] {
+            let body = serde_json::json!({ "said": text }).to_string();
+            let now = passes(&sanitizer, &body).expect("an open vault");
+            assert!(!now.contains(one) && !now.contains(other), "{between:?}");
+            for named in ["vault:acme/one", "vault:acme/two"] {
+                assert!(now.contains(named), "{named} with {between:?}: {now}");
+            }
+        }
+    }
+}
+
+/// Whoever looks twice tells by the values themselves whether the vault changed between the two.
+#[test]
+fn the_values_are_the_same_ones_until_the_vault_changes() {
+    let (sanitizer, told, _) = guarding();
+    sanitizer.ready();
+    let look = || sanitizer.values().expect("an open vault");
+    let first = look();
+    assert!(Arc::ptr_eq(&first, &look()));
+    told.guards(&[(HANDLE, VALUE), ("vault:acme/api", "planted-second-value")]);
+    sanitizer.ready();
+    let second = look();
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert!(Arc::ptr_eq(&second, &look()));
+    // So are those of a vault that was never read.
+    let (sanitizer, told, _) = guarding();
+    told.closes(Some("locked"));
+    sanitizer.ready();
+    let look = || match sanitizer.known() {
+        super::Known::Before { values, .. } => values.expect("the patterns at the least"),
+        super::Known::Now(_) => panic!("a locked vault is read"),
+    };
+    assert!(Arc::ptr_eq(&look(), &look()));
 }
 
 /// A job of thousands of events looks at the vault once: a change of it is seen by the next job.
@@ -707,6 +756,31 @@ fn a_first_vault_that_does_not_open_leaves_a_job_without_values() {
     assert_eq!(known(&sanitizer), (false, Some("locked".to_owned())));
 }
 
+/// A secret that no vault holds is found by its form at the doors of the bodies and of the events, and at
+/// that of the events also while the vault is closed.
+#[test]
+fn a_secret_that_no_vault_holds_is_found_by_its_form() {
+    // Put together here, so that no search of this repository takes it for a key.
+    let token = format!("ghp_{}", "aB3dE6".repeat(6));
+    let (sanitizer, told, _) = guarding();
+    assert_eq!(
+        passes(&sanitizer, &format!("a {token} and {VALUE}")),
+        Ok(format!("a [masked: looks like github-token] and {HANDLE}"))
+    );
+    let written = stored(&sanitizer, &token);
+    assert!(!written.contains(&token), "{written}");
+    assert!(written.contains("/srv/"), "{written}");
+    // The first vault of a home that does not open leaves the patterns, and no body.
+    told.guards(&[]);
+    sanitizer.ready();
+    told.closes(Some("locked"));
+    told.guards(&[(HANDLE, VALUE)]);
+    sanitizer.ready();
+    assert_eq!(stored(&sanitizer, &token), written);
+    assert!(stored(&sanitizer, "plain").contains("/srv/plain"));
+    assert_eq!(passes(&sanitizer, "a body"), Err(NotPassed::Unchecked));
+}
+
 /// The person is told once that it closed, once why it stays closed for another reason, and once that it
 /// opened. A vault that is read is news only once somebody waited for it in vain.
 #[test]
@@ -718,7 +792,7 @@ fn the_person_is_told_once_for_each_change() {
     lock(&sanitizer.0.making).late = Some(told.mark());
     let long = news().expect("somebody waited in vain");
     assert!(
-        long.contains(SILENT) && long.ends_with("not checked"),
+        long.contains(SILENT) && long.contains("by the patterns alone"),
         "{long}"
     );
     assert_eq!(news(), None);

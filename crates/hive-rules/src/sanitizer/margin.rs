@@ -52,6 +52,7 @@ pub(super) fn tightened(
     if !known(&hit.secret) {
         return Some(hit);
     }
+    let finder = finder.known().unwrap_or(finder);
     let rest = Cell::new(Some(*left));
     let found = |start: usize, end: usize| {
         let bytes = end.saturating_sub(start);
