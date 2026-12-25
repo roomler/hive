@@ -12,6 +12,7 @@
 //! |---|---|
 //! | [`install`] | `binary`, `marks`, `logon` |
 //! | [`store`] | `home`, `database`, `bodies` |
+//! | [`spool`] | `spool` |
 //! | [`vault`] | `vault` |
 //! | [`daemon`] | `daemon`, `web`, `harness.claude-code.roundtrip` |
 //! | [`harness`] | `harness.claude-code.version`, `harness.claude-code.hooks` |
@@ -21,7 +22,7 @@
 //!
 //! | Check | Needs |
 //! |---|---|
-//! | `database`, `bodies`, `vault`, `import` | `home` |
+//! | `database`, `bodies`, `spool`, `vault`, `import` | `home` |
 //! | `web` | `daemon` |
 //! | `harness.claude-code.roundtrip` | `daemon`, `database` |
 
@@ -29,6 +30,7 @@ pub mod daemon;
 pub mod harness;
 pub mod import;
 pub mod install;
+pub mod spool;
 pub mod store;
 pub mod system;
 pub mod vault;
@@ -91,12 +93,13 @@ impl Given<'_> {
 pub type Run = fn(&Given<'_>, &[Check]) -> Check;
 
 /// The table, in order.
-pub const TABLE: [(Id, Run); 18] = [
+pub const TABLE: [(Id, Run); 19] = [
     (Id::Binary, install::binary),
     (Id::Marks, install::marks),
     (Id::Home, store::home),
     (Id::Database, store::database),
     (Id::Bodies, store::bodies),
+    (Id::Spool, spool::spool),
     (Id::Vault, vault::vault),
     (Id::Daemon, daemon::daemon),
     (Id::Logon, install::logon),
