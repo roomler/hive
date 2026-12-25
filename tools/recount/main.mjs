@@ -35,7 +35,7 @@
 // `nothing_compared`, 2 on a wrong call, 3 where a side could not be read: no daemon of the user's
 // own, a session whose transcript is missing or found twice, a file or a table that does not read,
 // results that could not be written, and 4 where the gate refused the published table, which is
-// then not written.
+// then not written, and the verdict is said all the same.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -340,7 +340,8 @@ export async function main(argv, io) {
   });
   const findings = hold(published, names, prices.models);
   if (findings.length > 0) {
-    io.err(`the gate refused the published table: ${findings.map((f) => `line ${f.line}, a ${f.what}`).join("; ")}. Nothing was published; the results are in ${said(shown, out)}\n`);
+    // The verdict is one of the program's own words, so it is said where the table is not published.
+    io.err(`the verdict: ${comparison.verdict}; the gate refused the published table: ${findings.map((f) => `line ${f.line}, a ${f.what}`).join("; ")}. Nothing was published; the results are in ${said(shown, out)}\n`);
     return EXIT.refused;
   }
   try {

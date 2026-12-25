@@ -4,10 +4,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { compare } from "./compare.mjs";
+import { CAUSES, VERDICTS, compare } from "./compare.mjs";
 import { requestOf } from "./hive.mjs";
 import { readTable } from "./prices.mjs";
-import { UNKNOWN_VERSION, WORDS, hold, namesOf, table } from "./publish.mjs";
+import { UNKNOWN_VERSION, WORDS, hold, namesOf, rest, table } from "./publish.mjs";
 import { recount } from "./recount.mjs";
 
 const KIT = readTable(fs.readFileSync(new URL("./fixtures/kit-prices.toml", import.meta.url), "utf8"), "kit-prices.toml");
@@ -96,6 +96,81 @@ test("the_gate_takes_only_the_shapes_of_its_allow_list_and_refuses_each_kind_of_
   }
   // The words of the program are its own: none of the words of the tries is one.
   for (const word of ["please", "invented", "project", "inventedcorp", "developer-2"]) assert.ok(!WORDS.has(word), word);
+});
+
+/** A comparison with a row of every kind that the table writes, as an invented run gives it. */
+function every() {
+  const one = (micros, requests = 1) => ({ requests, tokens: { input: 1, output: 1, cacheRead: 1, cacheWrite: {} }, uses: {}, micros, byClass: {}, unpriced: 0, unknown: {} });
+  const row = (key, hive = one(2_000_000n)) => ({ key, hive, held: one(2_000_000n), recount: one(1_000_000n, 3), within: false });
+  const cls = (key, hive) => ({ key, hive, held: 7, recount: 0, heldMicros: 1n, recountMicros: 0n, within: false });
+  const causes = Object.fromEntries(CAUSES.map((cause) => [cause, { count: 1, micros: 1_000_000n }]));
+  return {
+    total: row(""),
+    transcripts: one(0n),
+    byAgent: [row("a-root"), row("a-worker", null), row("")],
+    byModel: [row("fake-model"), row("a-model-of-no-price")],
+    byClass: [cls("input", 1), cls("output", null), cls("cache_read", 1), cls("cache_write:300000", 1), cls("another", 1)],
+    differences: [],
+    byCause: causes,
+    live: true,
+    priced: false,
+    roots: { "a-root": null, "a-worker": "a-root" },
+    verdict: "nothing_compared",
+  };
+}
+
+/** The table of [`every`], with versions of each kind. */
+const everyTable = (harness = ["2.1.347", "a", "b"]) => table(every(), { hive: "0.4.0", harness, asOf: "2030-01-01" }, new Set(["fake-model"]));
+
+test("the_words_of_the_template_are_no_names_in_the_template_s_own_places", () => {
+  const models = new Set(["fake-model"]);
+  // A run that read every word of the template as a name, as the first agent of a session is named
+  // `coordinator` and a folder may be named `output`: the user's name is searched for from three letters.
+  for (const verdict of VERDICTS) for (const live of [true, false]) for (const priced of [true, false]) for (const harness of [["2.1.347", "a", "b"], ["a"], []]) {
+    const text = table({ ...every(), verdict, live, priced }, { hive: harness.length ? "0.4.0" : "a", harness, asOf: "2030-01-01" }, models);
+    for (const name of WORDS) assert.deepEqual(hold(text, namesOf({ ...READ, names: [], user: name }), models), [], `${name} in\n${text}`);
+  }
+  // What the gate leaves to the second net of such a table is no word at all.
+  let section = "";
+  for (const line of everyTable().split("\n")) {
+    if (line.startsWith("### ")) section = line;
+    assert.doesNotMatch(rest(line, section).split("fake-model").join(""), /[a-z]/i, line);
+  }
+});
+
+test("a_name_that_is_spelt_like_a_word_of_the_template_is_refused_in_every_other_place", () => {
+  const models = new Set(["fake-model"]);
+  const text = everyTable();
+  assert.deepEqual(hold(text, namesOf({ ...READ, names: ["coordinator"] }), models), []);
+  const lines = text.split("\n");
+  const at = (/** @type {string} */ start) => lines.findIndex((line) => line.startsWith(start));
+  /** The kinds of what the gate finds once one line is another. */
+  const found = (/** @type {number} */ index, /** @type {string} */ line, /** @type {string} */ name) => {
+    const changed = lines.with(index, line).join("\n");
+    return hold(changed, namesOf({ ...READ, names: [name] }), models).filter((f) => f.line === index + 1).map((f) => f.what);
+  };
+  // In each column of the row of an agent but that of its label.
+  const agent = at("| agent 1, coordinator |");
+  const cells = lines[agent].slice(2, -2).split(" | ");
+  for (let column = 1; column < cells.length; column++) {
+    const line = `| ${cells.with(column, "coordinator").join(" | ")} |`;
+    assert.deepEqual(found(agent, line, "coordinator"), ["name"], line);
+  }
+  const others = [
+    // The label alone, a second one behind it, and the word of another section.
+    [agent, lines[agent].replace("agent 1, coordinator", "coordinator"), "coordinator"],
+    [agent, lines[agent].replace("agent 1, coordinator", "agent 1, coordinator coordinator"), "coordinator"],
+    [agent, lines[agent].replace("agent 1, coordinator", "output"), "output"],
+    [at("| fake-model |"), lines[at("| fake-model |")].replace("fake-model", "worker"), "worker"],
+    [at("| input |"), lines[at("| input |")].replace("input", "agent 1, worker"), "worker"],
+    [at("| side_request |"), lines[at("| side_request |")].replace("side_request", "coordinator"), "coordinator"],
+    // A cell more than the table has, a line of its own, and the lines of the versions and the verdict.
+    [agent, `${lines[agent]} coordinator |`, "coordinator"],
+    [at("### By model"), "### coordinator", "coordinator"],
+    [at("Hive "), lines[at("Hive ")].replace("2.1.347", "coordinator"), "coordinator"],
+    [at("The verdict:"), lines[at("The verdict:")].replace("nothing_compared", "coordinator"), "coordinator"],
+  ];
+  for (const [index, line, name] of others) assert.ok(found(/** @type {number} */ (index), /** @type {string} */ (line), /** @type {string} */ (name)).includes("name"), /** @type {string} */ (line));
 });
 
 test("a_version_of_another_form_is_published_as_unknown_version_and_counted", () => {
