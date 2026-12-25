@@ -21,7 +21,7 @@ use hive_vault::vault::Add;
 
 use super::{
     AGAIN_MS, Closed, FAULT, Guarded, HomeSanitizer, LOST, MAKES, Mark, OVERTAKEN, READING,
-    Reading, SILENT, Searched, Values, VaultOf, WITHIN, lock, seen,
+    Reading, SILENT, Searched, SentIn, Values, VaultOf, WITHIN, lock, seen,
 };
 use crate::vault::{self, By};
 
@@ -381,6 +381,8 @@ fn the_values_are_the_same_ones_until_the_vault_changes() {
     let second = look();
     assert!(!Arc::ptr_eq(&first, &second));
     assert!(Arc::ptr_eq(&second, &look()));
+    // Those of the vault before it are kept by nobody else.
+    assert_eq!(Arc::strong_count(&first), 1);
     // So are those of a vault that was never read.
     let (sanitizer, told, _) = guarding();
     told.closes(Some("locked"));
@@ -779,6 +781,40 @@ fn a_secret_that_no_vault_holds_is_found_by_its_form() {
     assert_eq!(stored(&sanitizer, &token), written);
     assert!(stored(&sanitizer, "plain").contains("/srv/plain"));
     assert_eq!(passes(&sanitizer, "a body"), Err(NotPassed::Unchecked));
+}
+
+/// A result that nobody searched keeps the words that are too short to be a value, so the two copies of the
+/// least length are one.
+#[test]
+fn a_word_that_stays_unread_is_shorter_than_any_value() {
+    assert_eq!(
+        hive_rules::sanitizer::VALUE_LEAST,
+        hive_vault::matcher::MIN_LEN
+    );
+}
+
+/// What Hive sends into a session is said to be clean only where the vault was read now and all of the
+/// text was searched.
+#[test]
+fn a_text_that_hive_sends_is_clean_only_where_all_of_it_was_searched() {
+    let (sanitizer, told, _) = guarding();
+    sanitizer.ready();
+    let sent = |text: &str| sanitizer.sent_in(None, text);
+    assert_eq!(sent("a prompt"), SentIn::Clean);
+    assert_eq!(
+        sent(&format!("one\nand {VALUE}")),
+        SentIn::Found(format!(
+            "the value of `{HANDLE}` in line 2 from character 5 on"
+        ))
+    );
+    let deep = format!("{}u0041", "\\".repeat(1 << 18));
+    assert!(matches!(sent(&deep), SentIn::CannotLook(why) if why.contains("too many layers")));
+    told.closes(Some("locked"));
+    told.guards(&[(HANDLE, VALUE), ("vault:shop/api", "planted-second-value")]);
+    sanitizer.ready();
+    assert_eq!(sent("a prompt"), SentIn::CannotLook("locked".to_owned()));
+    // What is known is told all the same.
+    assert!(matches!(sent(VALUE), SentIn::Found(_)));
 }
 
 /// The person is told once that it closed, once why it stays closed for another reason, and once that it

@@ -18,24 +18,76 @@
 //! value in it and one with its hex are one, and so are two ids that differ in nothing but the three
 //! characters beside a value in base64, which its hit takes in.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use hive_core::handle::SecretRef;
 
 use super::mask::{BARE, Finder, Held, Masked, Place, Rewritten, Share, WORK, WORK_LEAST, Why};
-use super::mask::{mask, mask_within, words_of};
+use super::mask::{mask, mask_in, mask_within, words_of};
 use super::places::tokens;
 use super::strings::{by_strings, whole};
 
 /// The most secrets that the words in the place of a held text name.
 const NAMED: usize = 8;
 
+/// The least bytes of a value that a vault guards, as the matcher of the vault has it. What is shorter holds none.
+pub const VALUE_LEAST: usize = 12;
+
+/// The words of a harness that are as long as a value can be, or hold another sign than a small letter, and its
+/// names of members with a digit in them. A reader tells one form of a result from another by them.
+const FORMS: [&[u8]; 13] = [
+    b"application/pdf",
+    b"async_launched",
+    b"ephemeral_1h_input_tokens",
+    b"ephemeral_5m_input_tokens",
+    b"file_unchanged",
+    b"files_with_matches",
+    b"image/gif",
+    b"image/jpeg",
+    b"image/png",
+    b"image/webp",
+    b"remote_launched",
+    b"teammate_spawned",
+    b"tool_reference",
+];
+
+/// The most strings of one text that nobody read which words stand for. An empty one stands for each more, or
+/// a text of many short ones would grow many times.
+const WORDS_MOST: usize = 64;
+
+/// The fewest members of an object that is ended before its end. A tool gives no more in one that a harness reads.
+const MEMBERS: usize = 256;
+
+/// The most letters of a name that stays in a text that nobody read.
+const NAME_MOST: usize = 32;
+
+/// What the reading of a line may take.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Within {
+    /// The most bytes that are read of it.
+    pub(super) bytes: usize,
+    /// The most bytes that its layers of escapes hold together.
+    pub(super) layers: usize,
+}
+
+impl Within {
+    /// As much as the line itself allows ([`WORK`]).
+    pub(super) const ALL: Self = Self {
+        bytes: usize::MAX,
+        layers: usize::MAX,
+    };
+}
+
 /// A line as it is passed on.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Input {
     text: Vec<u8>,
     withheld: Vec<Withheld>,
+    found: Vec<SecretRef>,
     searched: bool,
+    /// Whether each name of a member that was not read to its end stands there, and no words in its place.
+    names_stand: bool,
 }
 
 /// A string that was withheld, or in which words were put that are alike for different values.
@@ -49,7 +101,9 @@ pub struct Withheld {
     /// The secrets that these words stand for, each once. The handle of a value beside them stands in the
     /// text itself.
     pub secrets: Vec<SecretRef>,
-    /// Whether an empty string can take its place: it is not the name of a member.
+    /// Why it was withheld, or `None` where words were put in it alone.
+    why: Option<Why>,
+    /// Whether an empty string can take its place: it is no name of a member and no number.
     leaves: bool,
 }
 
@@ -69,6 +123,11 @@ impl Input {
         &self.withheld
     }
 
+    /// The secrets that were found in the line, each once.
+    pub fn found(&self) -> &[SecretRef] {
+        &self.found
+    }
+
     /// Whether the text was searched to its end as a whole, so that no part of it holds a value.
     ///
     /// Where it was not, each string was searched to its end by itself, and the escapes of all of them
@@ -78,6 +137,16 @@ impl Input {
     /// [`Input::emptied`] where something was withheld, since that is another text.
     pub fn searched(&self) -> bool {
         self.searched
+    }
+
+    /// Whether no name of a member gave way to words. Where one did the line has another shape.
+    pub(super) fn names_stand(&self) -> bool {
+        self.names_stand
+    }
+
+    /// Why the first string that was withheld was not read to its end, or `None` where each was.
+    pub(super) fn unread(&self) -> Option<Why> {
+        self.withheld.iter().find_map(|withheld| withheld.why)
     }
 
     /// The line with an empty string in the place of each one that was withheld, for whoever knows
@@ -103,14 +172,25 @@ impl Input {
 /// The line with each value that `finder` finds masked, or `None` where it is clean and stands as it
 /// came.
 pub fn input(line: &[u8], finder: &dyn Finder) -> Option<Input> {
-    let held = match mask(line, finder) {
+    input_within(line, finder, Within::ALL)
+}
+
+/// The same for whoever has to answer soon. A line that is longer than `within` says is read string by string at
+/// once, and one string after the other gives way to words, the longest first, until the rest can be read.
+pub(super) fn input_within(line: &[u8], finder: &dyn Finder, within: Within) -> Option<Input> {
+    let masked = if line.len() > within.bytes {
+        Masked::Held(Held::unread())
+    } else {
+        mask_in(line, finder, within.layers)
+    };
+    let held = match masked {
         Masked::Clean => return None,
         Masked::Rewritten(rewritten) => {
-            return Some(told(rewritten.text, &rewritten.places, Vec::new()));
+            return Some(told(rewritten, Vec::new(), Vec::new()));
         }
         Masked::Held(held) => held,
     };
-    let read = string_by_string(line, finder);
+    let read = string_by_string(line, finder, within, held.found().to_vec());
     Some(read.unwrap_or_else(|| {
         let words = withheld(&held, finder);
         let mut text = quoted(&words).into_bytes();
@@ -118,29 +198,153 @@ pub fn input(line: &[u8], finder: &dyn Finder) -> Option<Input> {
             at: 0..text.len(),
             words,
             secrets: held.found().to_vec(),
+            why: Some(held.why()),
             leaves: true,
         };
         text.extend(&line[line.trim_ascii_end().len()..]);
         Input {
             text,
             withheld: vec![withheld],
+            found: held.found().to_vec(),
             searched: true,
+            names_stand: false,
         }
     }))
 }
 
+/// `line`, a text of JSON that nobody searched, with words in the place of all that could hold a value. Its shape
+/// stays, or a harness would not take it. These stand as they are: a name of letters, a name with digits or a
+/// word of small letters that is too short to be a value, one of [`FORMS`], and a number that is as short. Of a
+/// longer one a zero is left. `words` hold no character that JSON escapes.
+pub(super) fn unread(line: &[u8], words: &str) -> Vec<u8> {
+    let mut text = Vec::new();
+    let mut copied = 0;
+    let (mut put, mut named) = (0, 0);
+    for token in tokens(line).unwrap_or_default() {
+        let is = &line[token.at.clone()];
+        let was = whole(line, &token);
+        let of_letters = is
+            .iter()
+            .all(|sign| sign.is_ascii_alphabetic() || *sign == b'_');
+        let is_short = is.len() < VALUE_LEAST;
+        let is_a_name = !token.scalar && is_name(&line[was.end..]);
+        let stays = if token.scalar {
+            is_short
+        } else if is_a_name {
+            let has_digits = || {
+                is.iter()
+                    .all(|sign| sign.is_ascii_alphanumeric() || *sign == b'_')
+            };
+            of_letters && is.len() <= NAME_MOST || is_short && has_digits()
+        } else {
+            is_short && of_letters && is.to_ascii_lowercase() == is
+        };
+        if stays || FORMS.contains(&is) {
+            continue;
+        }
+        text.extend(&line[copied..was.start]);
+        copied = was.end;
+        if token.scalar {
+            text.push(b'0');
+            continue;
+        }
+        put += 1;
+        let mut words = Cow::Borrowed(if put > WORDS_MOST { "" } else { words });
+        if is_a_name {
+            named += 1;
+            words = told_apart(&words, named).into();
+        }
+        text.extend(quoted(&words).into_bytes());
+    }
+    text.extend(&line[copied..]);
+    text
+}
+
+/// `text`, one of JSON, of which each list ends once `most` bytes are written, and each object that has
+/// [`MEMBERS`] by then. A harness takes a shorter list as it takes a long one, and an object without a member that
+/// it asks for it does not take. So every other object stays whole, and what is left is seldom much longer.
+pub(super) fn shortened(text: &[u8], most: usize) -> Vec<u8> {
+    let mut short = Vec::with_capacity(most);
+    // For each object and list that is open whether it is a list, and how many members it has.
+    let mut open: Vec<(bool, usize)> = Vec::new();
+    // How many are open in the rest of the one that was ended, which is passed over.
+    let mut over: Option<usize> = None;
+    let mut read = 0;
+    let end = text.len()..text.len();
+    let places = tokens(text).unwrap_or_default();
+    let places = places.iter().map(|token| whole(text, token));
+    for at in places.chain([end]) {
+        for &sign in &text[read..at.start] {
+            match (sign, &mut over) {
+                (b'{' | b'[', Some(within)) => *within += 1,
+                (b'}' | b']', Some(within @ 1..)) => *within -= 1,
+                (b'}' | b']', _) => {
+                    over = None;
+                    open.pop();
+                    short.push(sign);
+                }
+                (_, Some(_)) => {}
+                (b'{' | b'[', None) => {
+                    open.push((sign == b'[', 1));
+                    short.push(sign);
+                }
+                (b',', None) => {
+                    let full = short.len() >= most;
+                    match open.last_mut() {
+                        Some((is_a_list, members))
+                            if full && (*is_a_list || *members >= MEMBERS) =>
+                        {
+                            over = Some(0);
+                        }
+                        within => {
+                            if let Some((_, members)) = within {
+                                *members += 1;
+                            }
+                            short.push(sign);
+                        }
+                    }
+                }
+                (sign, None) => short.push(sign),
+            }
+        }
+        read = at.end;
+        if over.is_none() {
+            short.extend(&text[at]);
+        }
+    }
+    short
+}
+
+/// `words`, which stand in the place of the name `nth` of those that gave way, so that no two are alike: a reader
+/// takes the last of two members of one name for both.
+fn told_apart(words: &str, nth: usize) -> String {
+    match (words, nth) {
+        (words, 1) => words.to_owned(),
+        ("", nth) => format!("[{nth}]"),
+        (words, nth) => format!("{words} {nth}"),
+    }
+}
+
 /// The line with each string and each scalar masked by itself, or `None` where it is no JSON or a
 /// value stays in it. All of them together take half the work of one text of the length of the line,
-/// so that what comes out can be searched as a whole.
-fn string_by_string(line: &[u8], finder: &dyn Finder) -> Option<Input> {
+/// so that what comes out can be searched as a whole. `found` are the secrets that are known to stand in it.
+fn string_by_string(
+    line: &[u8],
+    finder: &dyn Finder,
+    within: Within,
+    found: Vec<SecretRef>,
+) -> Option<Input> {
     let most = (WORK / 2).saturating_mul(line.len().max(WORK_LEAST));
     let mut input = Input {
-        text: Vec::with_capacity(line.len()),
+        text: Vec::with_capacity(line.len().min(within.bytes)),
         withheld: Vec::new(),
+        found,
         searched: true,
+        names_stand: true,
     };
     let mut copied = 0;
-    for (token, masked) in by_strings(line, finder, most)? {
+    let (mut unread, mut named) = (0, 0);
+    for (token, masked) in by_strings(line, finder, within.bytes, most.min(within.layers))? {
         let was = whole(line, &token);
         input.text.extend(&line[copied..was.start]);
         copied = was.end;
@@ -149,6 +353,10 @@ fn string_by_string(line: &[u8], finder: &dyn Finder) -> Option<Input> {
         match masked {
             Masked::Clean => input.text.extend(&line[was]),
             Masked::Rewritten(part) => {
+                adds(
+                    &mut input.found,
+                    part.places.iter().flat_map(|place| &place.secrets),
+                );
                 let at = start..start + part.text.len();
                 let alike = part
                     .places
@@ -158,13 +366,36 @@ fn string_by_string(line: &[u8], finder: &dyn Finder) -> Option<Input> {
                 input.text.extend(part.text);
             }
             Masked::Held(held) => {
-                let words = withheld(&held, finder);
-                input.text.extend(quoted(&words).as_bytes());
+                adds(&mut input.found, held.found());
+                let is_unread = held.why() == Why::Size;
+                unread += usize::from(is_unread && !token.scalar);
+                let mut words = if unread > WORDS_MOST {
+                    String::new()
+                } else {
+                    withheld(&held, finder)
+                };
+                if !leaves {
+                    input.names_stand = false;
+                    named += 1;
+                    words = told_apart(&words, named);
+                }
+                // A number that nobody read stays one, or the line would lose its shape.
+                let is_a_number = is_unread && token.scalar;
+                if is_a_number && was.len() < VALUE_LEAST {
+                    input.text.extend(&line[was]);
+                    continue;
+                }
+                if is_a_number {
+                    input.text.push(b'0');
+                } else {
+                    input.text.extend(quoted(&words).as_bytes());
+                }
                 input.withheld.push(Withheld {
                     at: start..input.text.len(),
                     words,
                     secrets: held.found().to_vec(),
-                    leaves,
+                    why: Some(held.why()),
+                    leaves: leaves && !is_a_number,
                 });
             }
         }
@@ -175,11 +406,17 @@ fn string_by_string(line: &[u8], finder: &dyn Finder) -> Option<Input> {
     let share = Share {
         least: line.len().max(WORK_LEAST),
         layers: usize::MAX,
-        left: &mut usize::MAX.clone(),
+        left: &mut within.layers.clone(),
     };
     match mask_within(&input.text, finder, share) {
         Masked::Clean => Some(input),
-        Masked::Rewritten(rewritten) => moved(input, rewritten),
+        Masked::Rewritten(rewritten) => {
+            let names_stand = input.names_stand;
+            moved(input, rewritten).map(|input| Input {
+                names_stand,
+                ..input
+            })
+        }
         // Each string was read to its end by itself. Only the orders of the escapes of all of them
         // are too many, and what can be left is a value that takes the marks of JSON between two. The
         // answer says so.
@@ -187,6 +424,15 @@ fn string_by_string(line: &[u8], finder: &dyn Finder) -> Option<Input> {
             input.searched = false;
             let read = held.why() == Why::Layers && finder.find(&input.text).is_empty();
             read.then_some(input)
+        }
+    }
+}
+
+/// Adds to `found` each of `secrets` that is not among them yet.
+fn adds<'s>(found: &mut Vec<SecretRef>, secrets: impl IntoIterator<Item = &'s SecretRef>) {
+    for secret in secrets {
+        if !found.contains(secret) {
+            found.push(secret.clone());
         }
     }
 }
@@ -230,13 +476,16 @@ fn put_in<'p>(
         at,
         words: words.join(" and "),
         secrets,
+        why: None,
         leaves,
     })
 }
 
-/// The line `text` of which `withheld` is known, and in which `places` were masked: each string in which
-/// words were put there that are alike for different values is withheld as well.
-fn told(text: Vec<u8>, places: &[Place], mut withheld: Vec<Withheld>) -> Input {
+/// The line `rewritten` of which `withheld` and the secrets `found` are known, and in which places were masked:
+/// each string in which words were put there that are alike for different values is withheld as well.
+fn told(rewritten: Rewritten, mut withheld: Vec<Withheld>, mut found: Vec<SecretRef>) -> Input {
+    let Rewritten { text, places } = rewritten;
+    adds(&mut found, places.iter().flat_map(|place| &place.secrets));
     let alike: Vec<&Place> = places
         .iter()
         .filter(|place| is_alike(&text, place))
@@ -262,7 +511,9 @@ fn told(text: Vec<u8>, places: &[Place], mut withheld: Vec<Withheld>) -> Input {
     Input {
         text,
         withheld,
+        found,
         searched: true,
+        names_stand: true,
     }
 }
 
@@ -284,24 +535,34 @@ fn moved(input: Input, rewritten: Rewritten) -> Option<Input> {
         }
         one.at = start..start + one.at.len();
     }
-    Some(told(rewritten.text, &rewritten.places, withheld))
+    Some(told(rewritten, withheld, input.found))
 }
 
 /// What stands for a text that is held: why, and the secrets that were found in it, unless their
 /// names would hold a value themselves. It holds nothing else of the text, and no character that
 /// JSON escapes.
 fn withheld(held: &Held, finder: &dyn Finder) -> String {
-    let why = match held.why() {
-        Why::Layers => "withheld: too many layers of escapes to search it for secrets",
-        Why::Size => "withheld: too large to search it for secrets",
-        Why::Stays => "withheld: a secret stays in it",
-    };
+    let why = withheld_for(held.why());
     let found: Vec<String> = held.found().iter().take(NAMED).map(words_of).collect();
-    let named = format!("[{why}, and it holds {}]", found.join(" and "));
+    let named = format!(
+        "[{}, and it holds {}]",
+        why.trim_matches(['[', ']']),
+        found.join(" and ")
+    );
     if found.is_empty() || mask(named.as_bytes(), finder) != Masked::Clean {
-        return format!("[{why}]");
+        return why;
     }
     named
+}
+
+/// What stands for a text that is held for this reason, and in which nothing was found.
+fn withheld_for(why: Why) -> String {
+    let why = match why {
+        Why::Layers => "too many layers of escapes to search it for secrets",
+        Why::Size => "too large to search it for secrets",
+        Why::Stays => "a secret stays in it",
+    };
+    format!("[withheld: {why}]")
 }
 
 /// The words as a string of JSON.
@@ -311,11 +572,14 @@ fn quoted(words: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{Value, json};
+    use serde_json::{Map, Value, json};
 
     use super::super::mask::{LAYERS, Masked, WORK, mask};
     use super::super::tests::{Planted, handle, pattern};
-    use super::{Input, input};
+    use super::{
+        Input, MEMBERS, VALUE_LEAST, WORDS_MOST, Why, Within, input, input_within, shortened,
+        unread,
+    };
 
     const HANDLE: &str = "vault:acme/reports-db";
     const VALUE: &str = "planted-value-01";
@@ -475,6 +739,11 @@ mod tests {
             emptied(&clean.to_string(), &finder),
             json!({ "cwd": HANDLE })
         );
+        // Two names that give way are told apart, or a reader would take the last member for both.
+        let other = format!("{}a", deep());
+        let two = json!({ deep(): 1, other: 2 }).to_string();
+        let second = format!("{DEEP} 2");
+        assert_eq!(emptied(&two, &finder), json!({ DEEP: 1, second: 2 }));
         // The name of a member stays with its words, and all beside it is what it is.
         let named = json!({ "cwd": "/srv", "said": { deep(): deep() } }).to_string();
         assert_eq!(
@@ -632,6 +901,246 @@ mod tests {
         assert_eq!(now[1001], folder);
         assert_eq!(now[1002], DEEP);
         assert_eq!(now[1003], format!("{plain}{HANDLE}"));
+    }
+
+    const LARGE: &str = "[withheld: too large to search it for secrets]";
+
+    /// A line that is longer than its door reads is read string by string, the shortest first, and what is over
+    /// the bound gives way to words, though nobody knows whether a value stands in it.
+    #[test]
+    fn a_line_over_the_bound_keeps_its_short_strings() {
+        let finder = Planted::one(VALUE);
+        let long = "a line ".repeat(100);
+        let came = json!({ "err": format!("a {VALUE}"), "file": "a.rs", "lines": 7, "out": long });
+        let came = came.to_string();
+        let within = |came: &str, bytes| {
+            let within = Within {
+                bytes,
+                layers: usize::MAX,
+            };
+            input_within(came.as_bytes(), &finder, within).expect("a value stands in it")
+        };
+        // As long as the line, all of it is searched as one.
+        let whole = within(&came, came.len());
+        assert_eq!(Some(&whole), input(came.as_bytes(), &finder).as_ref());
+        let over = within(&came, long.len());
+        let now: Value = serde_json::from_slice(over.text()).expect("the line stays JSON");
+        let err = format!("a {HANDLE}");
+        assert_eq!(
+            now,
+            json!({ "err": err, "file": "a.rs", "lines": 7, "out": LARGE })
+        );
+        assert_eq!(over.found(), whole.found());
+        // A string that is held for its layers says what was found in it until then.
+        let came = json!({ "held": format!("{VALUE} {}", deep()), "out": long }).to_string();
+        assert_eq!(within(&came, long.len()).found(), whole.found());
+        // With no byte to read nothing stays but what is empty, and a number that is too short to be a value.
+        let none = within(r#"["a.rs","",12345678901,123456789012]"#, 0);
+        let now = String::from_utf8_lossy(none.text());
+        assert_eq!(read(&now), json!([LARGE, "", 12_345_678_901_u64, 0]));
+        assert!(none.found().is_empty());
+        // A number stays one where the line is emptied, too.
+        let emptied = none.emptied();
+        assert_eq!(emptied, br#"["","",12345678901,0]"#);
+        // Of many that nobody read the first say so, and the others are empty.
+        let many = Value::from(vec!["a"; 2 * WORDS_MOST]).to_string();
+        let now = read(&String::from_utf8_lossy(within(&many, 0).text()));
+        let of_each = [vec![LARGE; WORDS_MOST], vec![""; WORDS_MOST]].concat();
+        assert_eq!(now, Value::from(of_each));
+    }
+
+    /// To read a string takes longer than its bytes say, so each counts as 32 bytes at the least, but for one that
+    /// is empty, which is not read.
+    #[test]
+    fn many_short_strings_count_by_their_number() {
+        let finder = Planted::one(VALUE);
+        let within = |strings: Vec<&str>, bytes| {
+            let within = Within {
+                bytes,
+                layers: usize::MAX,
+            };
+            let came = Value::from(strings).to_string();
+            let read = input_within(came.as_bytes(), &finder, within);
+            let read = read.expect("it is longer than is read");
+            let now: Vec<String> = serde_json::from_slice(read.text()).expect("strings");
+            now.iter().filter(|one| *one == "a").count()
+        };
+        assert_eq!(within(vec!["a"; 100], 64), 2);
+        assert_eq!(within([vec![""; 100], vec!["a"; 3]].concat(), 96), 3);
+    }
+
+    /// Why a string was not read is told of the first one, and of none where each was read, whatever was found.
+    #[test]
+    fn a_line_says_why_a_string_of_it_was_not_read() {
+        let finder = Planted::one(VALUE);
+        let within = |came: Value, bytes| {
+            let within = Within {
+                bytes,
+                layers: usize::MAX,
+            };
+            let read = input_within(came.to_string().as_bytes(), &finder, within);
+            read.expect("not clean").unread()
+        };
+        let long = "a ".repeat(100);
+        assert_eq!(within(json!([VALUE, long]), usize::MAX), None);
+        assert_eq!(within(json!([VALUE, long]), 100), Some(Why::Size));
+        assert_eq!(
+            within(json!([deep(), VALUE]), usize::MAX),
+            Some(Why::Layers)
+        );
+        assert_eq!(within(json!([long, deep()]), 100), Some(Why::Size));
+        assert_eq!(within(json!([deep(), long]), 100), Some(Why::Layers));
+    }
+
+    /// The bound of the layers holds for the line as one and for its strings together.
+    #[test]
+    fn a_line_with_more_layers_than_its_door_reads_is_held_string_by_string() {
+        let finder = Planted::one(VALUE);
+        let layers = "\\n%25".repeat(200);
+        let came = json!({ "file": "a.rs", "out": layers, "value": VALUE }).to_string();
+        let within = |layers| {
+            let within = Within {
+                bytes: usize::MAX,
+                layers,
+            };
+            let read =
+                input_within(came.as_bytes(), &finder, within).expect("a value stands in it");
+            serde_json::from_slice::<Value>(read.text()).expect("the line stays JSON")
+        };
+        let masked = json!({ "file": "a.rs", "out": layers, "value": HANDLE });
+        assert_eq!(within(1 << 20), masked);
+        let bounded = json!({ "file": "a.rs", "out": DEEP, "value": HANDLE });
+        assert_eq!(within(1 << 10), bounded);
+    }
+
+    /// Of a text that nobody read the shape stays, and nothing that could be a value.
+    /// A list ends where the text is long enough, wherever it stands, and an object keeps each member that a harness
+    /// can ask for.
+    #[test]
+    fn of_a_text_that_is_made_shorter_the_lists_end_and_the_objects_stay() {
+        let short = |text: &str, most| {
+            let short = String::from_utf8(shortened(text.as_bytes(), most));
+            short.unwrap_or_else(|why| panic!("{why}"))
+        };
+        for (text, most, is) in [
+            ("[1, 2, 3]", 9, "[1, 2, 3]"),
+            ("[1, 2, 3]", 5, "[1, 2]"),
+            ("[1, 2, 3]", 0, "[1]"),
+            ("[]", 0, "[]"),
+            (r#"["a,]", "b"] "#, 0, r#"["a,]"] "#),
+            (r#"[[1, 2], [3], {"a": [4, 5]}]"#, 0, "[[1]]"),
+            (r#"[1, [2, "]", {"a": "]"}], 3]"#, 2, "[1]"),
+            (
+                r#"{"a": [1, [2], 3], "b": {"c": [4, 5], "d": 6}, "e": []}"#,
+                0,
+                r#"{"a": [1], "b": {"c": [4], "d": 6}, "e": []}"#,
+            ),
+            (
+                r#"{"a": [1, {"b": 2, "c": 3}, 4]}"#,
+                9,
+                r#"{"a": [1, {"b": 2, "c": 3}]}"#,
+            ),
+        ] {
+            assert_eq!(short(text, most), is, "{text} in {most}");
+        }
+        let many = |count: usize| {
+            let members: Vec<String> = (0..count).map(|n| format!("\"a{n}\":{n}")).collect();
+            format!("{{{}}}", members.join(","))
+        };
+        assert_eq!(short(&many(MEMBERS), 0), many(MEMBERS));
+        assert_eq!(short(&many(MEMBERS + 9), 0), many(MEMBERS));
+        assert_eq!(short(&many(MEMBERS + 9), 1 << 20), many(MEMBERS + 9));
+    }
+
+    #[test]
+    fn of_an_unread_text_the_shape_stays() {
+        let unread = |came: Value| {
+            let text = String::from_utf8(unread(came.to_string().as_bytes(), LARGE));
+            read(&text.unwrap_or_else(|why| panic!("{why}")))
+        };
+        let shape = json!({
+            "type": "text", "mode": "files_with_matches", "status": "async_launched", "isImage": false,
+            "none": null, "lines": 7, "ratio": -1.5e3, "content": [{ "type": "image" }], "empty": "",
+            "file": { "base64": "", "type": "image/png" },
+        });
+        assert_eq!(unread(shape.clone()), shape);
+        // The result of a worker, as a harness gives it.
+        let of_a_worker = |said: &str| {
+            json!({
+                "status": "completed", "prompt": said, "agentId": said, "agentType": said,
+                "content": [{ "type": "text", "text": said }],
+                "totalDurationMs": 81234, "totalTokens": 23456, "totalToolUseCount": 7,
+                "usage": {
+                    "input_tokens": 4, "cache_creation_input_tokens": 1234,
+                    "cache_read_input_tokens": 21000, "output_tokens": 987,
+                    "server_tool_use": { "web_search_requests": 0, "web_fetch_requests": 0 },
+                    "service_tier": "standard", "inference_geo": null, "speed": "standard",
+                    "cache_creation": {
+                        "ephemeral_1h_input_tokens": 0, "ephemeral_5m_input_tokens": 1234,
+                    },
+                },
+            })
+        };
+        assert_eq!(unread(of_a_worker("It says a1.")), of_a_worker(LARGE));
+        // One that goes on beside the session, a command that does, and an image that was read.
+        let beside = |said: &str| {
+            json!([
+                {
+                    "isAsync": true, "status": "async_launched", "agentId": said,
+                    "description": said, "prompt": said, "outputFile": said,
+                    "canReadOutputFile": true,
+                },
+                {
+                    "stdout": "", "stderr": "", "interrupted": false, "isImage": false,
+                    "noOutputExpected": false, "backgroundTaskId": said,
+                },
+                {
+                    "type": "image",
+                    "file": {
+                        "base64": said, "type": "image/png", "originalSize": 34567,
+                        "dimensions": {
+                            "originalWidth": 800, "originalHeight": 600,
+                            "displayWidth": 800, "displayHeight": 600,
+                        },
+                    },
+                },
+            ])
+        };
+        assert_eq!(unread(beside("iVBORw0KGgo=")), beside(LARGE));
+        let word = "a".repeat(VALUE_LEAST);
+        assert_eq!(
+            unread(json!({
+                "stdout": "ls", "path": "a.rs", "word": word, "short": &word[1..], "Mode": "Text",
+                "number": 123_456_789_012_u64, "n": 12_345_678_901_u64, "e\u{301}": "é",
+            })),
+            json!({
+                "stdout": "ls", "path": LARGE, "word": LARGE, "short": &word[1..], "Mode": LARGE,
+                "number": 0, "n": 12_345_678_901_u64, LARGE: LARGE,
+            })
+        );
+        // A name with digits stays where it is too short to be a value, and no two that give way are alike.
+        let names = unread(json!({ "a_1": 1, "a1234567890": 2, "a-1": 3, "a12345678901": 4 }));
+        let second = format!("{LARGE} 2");
+        assert_eq!(
+            names,
+            json!({ "a_1": 1, "a1234567890": 2, LARGE: 3, second: 4 })
+        );
+        let many: Vec<String> = (0..2 * WORDS_MOST)
+            .map(|n| format!("\"a-{n}\":{n}"))
+            .collect();
+        let many = unread(read(&format!("{{{}}}", many.join(","))));
+        let values: Vec<_> = many.as_object().into_iter().flat_map(Map::values).collect();
+        let mut values: Vec<_> = values.into_iter().filter_map(Value::as_u64).collect();
+        values.sort_unstable();
+        assert_eq!(values, (0..2 * WORDS_MOST as u64).collect::<Vec<_>>());
+        // The words stand for the first strings alone, so that many short ones do not grow.
+        let many = unread(Value::from(vec!["a.rs"; WORDS_MOST + 2]));
+        let words = |is: &str| {
+            (many.as_array().into_iter().flatten())
+                .filter(|one| *one == is)
+                .count()
+        };
+        assert_eq!((words(LARGE), words("")), (WORDS_MOST, 2));
     }
 
     /// One short string with more layers than are read gives way alone, also in a long line in which

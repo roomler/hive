@@ -127,7 +127,7 @@ fn by_fields(
         lists: Vec::new(),
     });
     let mut forms = BTreeMap::new();
-    for (token, masked) in by_strings(text, finder, most).unwrap_or_default() {
+    for (token, masked) in by_strings(text, finder, usize::MAX, most).unwrap_or_default() {
         let spot = layout.spots.iter().position(|spot| spot.token == token);
         if let Some(spot) = spot {
             let came = (!token.scalar).then(|| &text[token.at.clone()]);
@@ -548,7 +548,7 @@ fn stays(text: &[u8], finder: &dyn Finder) -> Vec<Stay> {
     let most = WORK * text.len().max(WORK_LEAST);
     let mut stays: Vec<Stay> = Vec::new();
     // A text that is no JSON has no strings to read by themselves.
-    let Some(strings) = by_strings(text, finder, most) else {
+    let Some(strings) = by_strings(text, finder, usize::MAX, most) else {
         return vec![stay(0..text.len(), held.found())];
     };
     for (token, masked) in strings {
