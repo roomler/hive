@@ -8,7 +8,7 @@ use hive_api::contract::inbox::{
     Words as SaidWords,
 };
 use hive_api::contract::views::One;
-use hive_core::id::AgentId;
+use hive_core::id::{AgentId, TurnId};
 use serde_json::json;
 
 use super::*;
@@ -187,9 +187,12 @@ fn a_request_of_a_session_is_an_item_of_the_list_and_stands_alone_by_its_id() {
 
 #[test]
 fn an_answer_of_the_person_is_written_where_the_item_was_raised_and_closes_it() {
-    let (mut hubbed, _) = hubbed(true, None);
-    asks(&mut hubbed);
-    let item = items(&mut hubbed)[0].item;
+    let (mut hubbed, clock) = hubbed(true, None);
+    let (raised, item) = recommending(&hubbed, &clock, None, None);
+    let mut raised: Value = serde_json::from_str(&raised).expect("an event");
+    raised["turn"] = json!(TurnId::new(Timestamp::MIN, [0x7a; RANDOM_BYTES]));
+    let texts = launched(raised.to_string());
+    hubbed.hub.grow(texts).expect("the log grows");
     let target = format!("/v1/inbox/{item}/answer");
     let (status, accepted) = send(&mut hubbed, 1, &target, &json!({"choice": 0}));
     assert_eq!(status, 202, "{accepted}");
@@ -231,7 +234,7 @@ fn an_answer_of_the_person_is_written_where_the_item_was_raised_and_closes_it() 
 
 #[test]
 fn an_answer_that_did_not_see_the_rule_s_conflicts_and_one_that_did_overturns_it() {
-    let (mut hubbed, clock, item) = with_a_question(None);
+    let (mut hubbed, clock, item) = with_a_question(Some(Arc::new(Clean)));
     let rules = in_force(vec![after_half_an_hour(Scope::Everywhere)], &[]);
     hubbed.hub.put_in_force(Arc::new(rules));
     let waits = one(&mut hubbed, item)
@@ -277,6 +280,30 @@ fn an_answer_that_did_not_see_the_rule_s_conflicts_and_one_that_did_overturns_it
         r#"recommended = { kinds = ["question"], after = "30m" }"#
     );
     assert_eq!(rule.answered, [item], "also once the person overturned it");
+}
+
+/// A pattern of a standing rule may hold a secret. The rule is told with its name, its file and its line
+/// as any other, and its words only where the sanitizer passes them as they are.
+#[test]
+fn a_rule_in_force_is_told_without_the_words_that_the_sanitizer_does_not_pass() {
+    let masks = Says(|body| {
+        let words = String::from_utf8_lossy(body);
+        Checked::Rewritten(words.replace("30m", "[masked]").into_bytes())
+    });
+    let sanitizers: [Option<Arc<dyn Sanitizer>>; 2] = [None, Some(Arc::new(masks))];
+    for sanitizer in sanitizers {
+        let (mut hubbed, _, item) = with_a_question(sanitizer);
+        let rules = in_force(vec![after_half_an_hour(Scope::Everywhere)], &[]);
+        hubbed.hub.put_in_force(Arc::new(rules));
+        let (status, body) = get(&mut hubbed, "/v1/inbox/rules");
+        assert!(!body.to_string().contains("30m"), "{body}");
+        let rules: RulePage = serde_json::from_value(body).expect("the rules");
+        assert_eq!((status, rules.items.len()), (200, 1));
+        let rule = &rules.items[0];
+        assert_eq!((rule.file.as_str(), rule.line), ("inbox.toml", 1));
+        assert_eq!(rule.answered, [item]);
+        assert!(rule.says.contains("its file"), "{}", rule.says);
+    }
 }
 
 #[test]
@@ -560,12 +587,14 @@ fn an_item_gives_its_words_where_the_store_holds_them() {
     assert_eq!(said.options[0].text, text("deny"));
     assert_eq!(said.options[0].then, text(&words[2]));
     assert_eq!(said.answer, None);
-    let item = listed[0].item;
-    assert_eq!(one(&mut passed, item), listed[0], "the same words alone");
+    let same = one(&mut passed, listed[0].item);
+    assert_eq!(same, listed[0], "the same words alone");
+    // An answer in words is one to a question: the harness takes a yes or a no to a permission.
+    let (mut asked, _, item) = with_a_question(Some(Arc::new(Clean)));
     let target = format!("/v1/inbox/{item}/answer");
     let body = json!({"choice": 0, "text": SAID});
-    assert_eq!(send(&mut passed, 1, &target, &body).0, 202);
-    let said = one(&mut passed, item).said.expect("the words of the item");
+    assert_eq!(send(&mut asked, 1, &target, &body).0, 202);
+    let said = one(&mut asked, item).said.expect("the words of the item");
     assert_eq!(said.answer, text(SAID), "the words of the answer in force");
 
     let (mut held, _) = hubbed(true, None);

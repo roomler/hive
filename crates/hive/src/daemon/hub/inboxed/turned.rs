@@ -6,7 +6,9 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicU8;
 
 use hive_api::contract::door::Asked;
-use hive_api::server::Answer;
+use hive_api::contract::error::ErrorCode;
+use hive_api::contract::resource::Resource;
+use hive_api::server::{Answer, Asking};
 use hive_store::contract::{MemoryStore, Reader, Store as _};
 use serde_json::json;
 
@@ -17,7 +19,9 @@ use super::*;
 use crate::daemon::harness::Around;
 use crate::daemon::holder::{Untold, Whose};
 use crate::daemon::keep::{Busy, Keeper};
+use crate::daemon::parts::Serve;
 use crate::daemon::paths::{STEER, STEER_OFF, STEER_ON};
+use crate::daemon::served::{Command, Reply, Serving};
 
 /// The refusal of `POST path` from a sender that is `whose`.
 fn refused(hubbed: &Hubbed, path: &str, whose: Whose) -> Option<(u16, String)> {
@@ -232,7 +236,7 @@ type Jobs = Vec<Box<dyn FnOnce(&mut MemoryStore) + Send>>;
 
 /// A keeper of a test that holds its jobs until the test runs them, and that takes none while it is full.
 #[derive(Clone)]
-struct Queue {
+pub(super) struct Queue {
     store: Arc<Mutex<MemoryStore>>,
     waits: Arc<Mutex<Jobs>>,
     full: Arc<AtomicBool>,
@@ -245,7 +249,7 @@ thread_local! {
 
 impl Queue {
     /// The queue as the keeper of the store of `hubbed`.
-    fn under(hubbed: &mut Hubbed) -> Self {
+    pub(super) fn under(hubbed: &mut Hubbed) -> Self {
         let taken = hubbed.hub.hand_over(|store| {
             let queue = Self {
                 store: Arc::new(Mutex::new(store)),
@@ -258,7 +262,7 @@ impl Queue {
     }
 
     /// Runs what waits, in its order.
-    fn run(&self) {
+    pub(super) fn run(&self) {
         let jobs = std::mem::take(&mut *self.waits.lock().expect("the queue"));
         let mut store = self.store.lock().expect("the store");
         for job in jobs {
@@ -293,7 +297,7 @@ impl Keeper for Queue {
 }
 
 /// A `POST` of the person to `path`, as the command `n` where it is one: its wait, or the answer at once.
-fn posts(hubbed: &mut Hubbed, path: &str, n: u8) -> Result<Waiting, Answer> {
+pub(super) fn posts(hubbed: &mut Hubbed, path: &str, n: u8) -> Result<Waiting, Answer> {
     let host = format!("127.0.0.1:{PORT}");
     let id = format!("019af463-8f9b-7000-8000-0000000000{n:02}");
     let token = hubbed.token.clone();
@@ -489,5 +493,75 @@ fn a_turn_off_that_the_log_does_not_take_holds_and_says_so() {
             (200, &json!(false), &json!("off"))
         );
         assert!(!hubbed.hub.door().steer);
+    }
+}
+
+/// What stands in for the commands of the sessions that Hive launched, and says whether the job of one ran.
+struct Prompts(Arc<AtomicBool>);
+
+impl Serve for Prompts {
+    fn resources(&self) -> &'static [Resource] {
+        &[]
+    }
+
+    fn answer(&self, _: Asking<'_>, _: &Serving<'_>) -> Reply {
+        let ran = Arc::clone(&self.0);
+        let conflict = hive_api::server::refuse(ErrorCode::CommandConflict);
+        Reply::Command(Command::new(
+            move |_| {
+                ran.store(true, Ordering::SeqCst);
+                Err(StoreError::new("the command of the test writes nothing"))
+            },
+            conflict,
+        ))
+    }
+}
+
+/// A prompt whose job waits for the writer as the person turns steer off goes into no session.
+#[test]
+fn after_a_turn_off_no_prompt_that_waits_goes_into_a_session() {
+    for off in [false, true] {
+        let (mut hubbed, _) = hubbed(true, None);
+        let ran = Arc::new(AtomicBool::new(false));
+        (hubbed.hub).steered_by(Box::new(Prompts(Arc::clone(&ran))));
+        let queue = hubbed
+            .hub
+            .hand_over(|store| {
+                let queue = Queue {
+                    store: Arc::new(Mutex::new(store)),
+                    waits: Arc::default(),
+                    full: Arc::default(),
+                };
+                Ok((queue.clone(), queue))
+            })
+            .expect("the keeper of the test takes the store");
+        let session = SessionId::new(Timestamp::MIN, [0x79; RANDOM_BYTES]);
+        let served = hubbed.hub.serve(&Request {
+            method: "POST",
+            path: &format!("/v1/sessions/{session}/prompt"),
+            query: "",
+            headers: &[
+                ("Host", &format!("127.0.0.1:{PORT}")),
+                ("Authorization", &hubbed.token),
+                ("Hive-Command", "019af463-8f9b-7000-8000-000000000001"),
+            ],
+            body: br#"{"text":"Go on."}"#,
+        });
+        let Served::Waits(waiting) = served else {
+            panic!("a prompt is a job of the writer");
+        };
+        if off {
+            queue.full.store(true, Ordering::SeqCst);
+            let token = hubbed.token.clone();
+            let answer = hubbed.ask("POST", STEER_OFF, &token, &[], b"");
+            assert!(
+                [500, 503].contains(&answer.status),
+                "it is off all the same"
+            );
+        }
+        queue.run();
+        assert_eq!(ran.load(Ordering::SeqCst), !off, "off: {off}");
+        let answer = hubbed.hub.answer_kept(waiting.kept_now());
+        assert_eq!(answer.status, if off { 422 } else { 500 }, "off: {off}");
     }
 }

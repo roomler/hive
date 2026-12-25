@@ -86,7 +86,7 @@ use hive_core::cost::Money;
 use hive_core::decider::Decider;
 use hive_core::event::needs::{Answered, Deferred, RulesConfirmed};
 use hive_core::event::{Data, Event};
-use hive_core::id::SessionId;
+use hive_core::id::{SessionId, is_hidden};
 use hive_core::needs::NeedsYouId;
 use hive_core::time::{Duration, Timestamp};
 use hive_orch::inbox::answer::{Asked, Refusal, answer, defer};
@@ -95,6 +95,7 @@ use hive_orch::inbox::facts::StoreFacts;
 use hive_orch::inbox::item::{Entry, Number, State};
 use hive_orch::inbox::rank::{Facts as _, Pressure, Ranked, Tier, pressure, rank};
 use hive_orch::inbox::record::Inbox;
+use hive_orch::inbox::source::is_question;
 use hive_orch::inbox::way::{Way, way};
 use hive_store::contract::{Appended, Sanitizer, StoreError};
 use hive_store::ingest::places::Disk;
@@ -109,6 +110,9 @@ use crate::daemon::served::{Aside, Beside, Command, Decided, Deciding, Reading, 
 /// Why a request of the inbox is refused where its path names an item that the inbox does not hold,
 /// in the words of both servers.
 const NO_ITEM: &str = "No item has this id.";
+
+/// What stands for the words of a standing rule that the sanitizer does not pass.
+const RULE_WITHHELD: &str = "Its words are not shown, since the sanitizer does not pass them: they stand at this line of its file.";
 
 /// The answer to a command whose id came before with another path or body.
 const CONFLICT: &str = "This id of a command came before with another path or body.";
@@ -611,7 +615,7 @@ fn rules(
             RuleView {
                 file: declared.file.clone(),
                 line: *line,
-                says: declared.form.says(),
+                says: said_of_rule(shown.sanitizer.as_ref(), declared.form.says()),
                 answered: of_rule
                     .iter()
                     .filter(|(of, _)| *of == rule)
@@ -632,6 +636,16 @@ fn rules(
             next: None,
         },
     )))
+}
+
+/// What a rule in force says, in the words of its file, where the sanitizer passes them as they are: a
+/// pattern may hold a secret, and an answer of the API is read by more than the person.
+fn said_of_rule(sanitizer: &dyn Sanitizer, says: String) -> String {
+    if Words::of(sanitizer, &says).shows(&says) {
+        says
+    } else {
+        RULE_WITHHELD.to_owned()
+    }
 }
 
 /// What a command of the inbox asks.
@@ -837,9 +851,11 @@ fn judge(inbox: &Inbox, item: NeedsYouId, asks: &Asks, at: Timestamp) -> Result<
     }
 }
 
-/// The words of an answer, where it gives any.
+/// The words of an answer, where it gives any. A text of which a screen shows nothing, as of blanks and of
+/// characters without width, is none ([`is_hidden`]).
 fn words_of(body: &AnswerRequest) -> Option<&str> {
-    body.text.as_deref().filter(|text| !text.trim().is_empty())
+    let shows = |text: &&str| text.chars().any(|sign| sign != ' ' && !is_hidden(sign));
+    body.text.as_deref().filter(shows)
 }
 
 /// The problem of a command that the inbox does not take.
@@ -871,9 +887,17 @@ fn recorded(
                 Some(text) => {
                     let words = Words::of(around.sanitizer, text);
                     if !words.shows(text) {
+                        // The one option of a question of a session that takes no words refuses it.
+                        let instead = if is_question(&entry.raised.options) {
+                            "refuse the question"
+                        } else {
+                            "choose an option alone"
+                        };
                         return Ok(Err(Problem::new(
                             ErrorCode::CommandRefused,
-                            "The words of the answer were not taken, as a part of them looks like a secret: nothing is recorded. Answer without that part, or choose an option alone.",
+                            format!(
+                                "The words of the answer were not taken, as a part of them looks like a secret: nothing is recorded. Answer without that part, or {instead}."
+                            ),
                         )));
                     }
                     let kept = words.body(deciding.blobs(), around.entropy);

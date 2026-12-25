@@ -217,8 +217,8 @@ where
     }
 
     /// Takes what a catch up did into the hub: keeps what became of it, removes the rows of the groups
-    /// that came back, has a confirmation of the standing rules hold, and wakes the live streams to what
-    /// the log holds now.
+    /// that came back, has a confirmation of the standing rules hold, wakes the live streams to what the
+    /// log holds now, and hands the answers that it says are to be given to their sessions.
     pub(super) fn followed(&mut self, followed: Followed) {
         let Followed { back, reached } = followed;
         self.ahead.stands(reached.as_ref());
@@ -236,5 +236,6 @@ where
             self.unseen.took(self.clock.now(), reached.change());
             self.growth.grew(reached);
         }
+        self.give_answers(false);
     }
 }

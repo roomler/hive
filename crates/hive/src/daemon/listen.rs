@@ -257,9 +257,9 @@
 //! nothing costs a read the listing of its folders. A page of the web UI, a hook and the other
 //! paths of the daemon's own are no such read.
 //!
-//! A command that starts a session, and a request to a route that asks who sent it, comes after every hook
-//! that the spool holds in the same way (`Hub::comes_after_the_spool`), before the question whose it is.
-//! That one looks at the live sessions,
+//! A command that starts a session, the turn of the setting steer on, and a request to a route that asks
+//! who sent it, come after every hook that the spool holds in the same way (`Hub::comes_after_the_spool`),
+//! before the question whose it is. That one looks at the live sessions,
 //! and one whose start waits in the spool is none of them, so what it sends would be taken for the
 //! person's. Such a request is not served with less: where its budget runs out, where a hook
 //! stays for a pass, and where the spool does not read, it is answered `503 busy`, and nothing is done.
@@ -4657,18 +4657,16 @@ where
         let whose = asks(harnesses).await;
         let judging = Arc::clone(owned);
         let judged = on_the_hub(hub, move |hub| {
-            // A hook named a harness that the system was not asked about: what it said is old.
-            (!hub.named_since(&against)).then(|| {
-                let headers = judging.headers();
-                let asked = Asked {
-                    method: &judging.method,
-                    path: &judging.path,
-                    headers: &headers,
-                };
-                match hub.not_the_persons(&asked, whose) {
-                    Some(refused) => Err(refused),
-                    None => Ok(hub.sender(&asked, whose)),
-                }
+            let headers = judging.headers();
+            let asked = Asked {
+                method: &judging.method,
+                path: &judging.path,
+                headers: &headers,
+            };
+            // A harness was named that the system was not asked about: what it said is old.
+            (!hub.named_since(&asked, &against)).then(|| match hub.not_the_persons(&asked, whose) {
+                Some(refused) => Err(refused),
+                None => Ok(hub.sender(&asked, whose)),
             })
         });
         match judged.await {
@@ -4929,8 +4927,8 @@ where
     let body = read_body(&head.headers, body, most).await;
     let answering = pace.begin(Phase::Answer);
     // A read of the API comes after every hook that the spool holds, and so do a command that starts a
-    // session and a request to a route that asks who sent it, which are served by no less. The drain
-    // hands the hooks to the hub ahead of them within the budget of a read (the module doc, The
+    // session, the turn of steer on and a request to a route that asks who sent it, which are served by no
+    // less. The drain hands the hooks to the hub ahead of them within the budget of a read (the module doc, The
     // serving). The handing runs as a task of its own, which the request awaits, as the handing ahead
     // of a hook does.
     if let Some(before) = before
@@ -10457,18 +10455,26 @@ mod tests {
             .collect()
     }
 
+    /// The path of each command that comes after the spool: those that start a session, and the turn of the
+    /// setting steer on.
+    fn that_come_after_the_spool() -> Vec<String> {
+        let mut paths = that_start_one();
+        paths.push(crate::daemon::paths::STEER_ON.to_owned());
+        paths
+    }
+
     /// Whether `body` refuses a command since the daemon does not know a session that runs.
     fn is_held_up(body: &str) -> bool {
         body.contains("does not know which process runs the session")
     }
 
-    /// A command that starts a session comes after every hook that the spool holds, before the
-    /// question whose it is (the module doc, The serving): a session whose start waits in the spool
-    /// counts as one that may have sent it, over a real port and though no pass of the drain came.
-    /// Without it, that session could launch another in the time before the pass.
+    /// A command that starts a session, and the turn of steer on, come after every hook that the spool holds,
+    /// before the question whose they are (the module doc, The serving): a session whose start waits in the
+    /// spool counts as one that may have sent it, over a real port and though no pass of the drain came.
+    /// Without it, that session could launch another in the time before the pass, or turn steer on by itself.
     #[test]
-    fn a_command_that_starts_a_session_comes_after_the_hooks_that_the_spool_holds() {
-        for path in &that_start_one() {
+    fn a_command_that_any_session_may_have_sent_comes_after_the_hooks_that_the_spool_holds() {
+        for path in &that_come_after_the_spool() {
             let home = TestHome::new("launch-after-spool").expect("a home of the test");
             let empty = || spool::waiting(home.folder()).is_ok_and(|hooks| hooks.is_empty());
             // A hook spooled before the start shows when the first pass ran, and no tick follows it.
@@ -10514,14 +10520,14 @@ mod tests {
         }
     }
 
-    /// A command that starts a session is answered `503 busy` and goes no further where the hub does not
+    /// Such a command is answered `503 busy` and goes no further where the hub does not
     /// hold every hook of the spool: where its budget ran out while a job of one goes on, where the
     /// handing ended before the last hook, where a hook stays for a pass, also one that another hands, and
     /// where the spool does not read. A read of the API is answered all the same, and an interrupt and a stop,
     /// the brake of the person, wait for none. Once the hub holds them all, the command goes on to the
     /// question whose it is.
     #[test]
-    fn a_command_that_starts_a_session_waits_for_no_less_than_every_hook_of_the_spool() {
+    fn a_command_that_any_session_may_have_sent_waits_for_no_less_than_every_hook_of_the_spool() {
         let home = TestHome::new("launch-past-budget").expect("a home of the test");
         let (held, release, beginning) = HeldFor::of("long");
         let started = started_reading(&home, Arc::new(held));
@@ -10570,7 +10576,7 @@ mod tests {
         };
         let busy = || server::refuse(ErrorCode::Busy);
         let taken = || server::refuse(ErrorCode::BadBody);
-        for path in &that_start_one() {
+        for path in &that_come_after_the_spool() {
             for (case, before, goes_on) in [
                 ("nothing waits", nothing.clone(), true),
                 (
@@ -10643,6 +10649,13 @@ mod tests {
             .recv_timeout(WAIT)
             .expect("the next command is answered");
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        // The turn of steer off takes a right away, and waits for no hook.
+        let off = crate::daemon::paths::STEER_OFF;
+        let (status, body) = ask("POST", off, &given(true, vec![busy()]))
+            .recv_timeout(WAIT)
+            .expect("the turn off is answered");
+        assert!(!body.contains("did not take every hook"), "{body}");
+        assert_ne!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
         drop(runtime);
         closed(started.running).expect("the store of the test closes");
     }

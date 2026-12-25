@@ -230,6 +230,7 @@ use hive_core::needs::NeedsYouId;
 use hive_core::spine::{EndCause, Project, ProjectFields, SessionEnd};
 use hive_core::time::{Duration, Timestamp};
 use hive_orch::inbox::facts::StoreFacts;
+use hive_orch::inbox::give::gives;
 use hive_orch::inbox::record::Inbox;
 use hive_orch::timers::book::Book;
 use hive_orch::timers::drive::{Answer as JobAnswer, Outside, Pending, Stopped};
@@ -281,6 +282,7 @@ use super::inbox::called::{Called, CalledIn};
 use super::inbox::confirmed::{self, Confirming, Declares};
 use super::inbox::held::Holds;
 use super::inbox::refused::{self, Settled};
+use super::inbox::send::{HeldSessions, Now, Sends};
 use super::inbox::sender::{
     self, Commanded, Learns, NotThePersons, Persons, Sender, Sessions, UNASKED,
 };
@@ -549,6 +551,9 @@ pub struct Hub<S: Store> {
     rules: Option<Arc<Rules>>,
     /// The sessions that this home launched ([`Given::launches`]).
     launches: Option<Arc<dyn Launches>>,
+    /// The answers on their way into the sessions that asked (`inbox/send.rs`), or `None` until the part
+    /// that holds the launched sessions said what takes them ([`Hub::answers_into`]).
+    sends: Option<Sends>,
     /// The most that the job of a hook waits for the answer of the list in force: [`ASK_MOST`],
     /// but in a test, whose asker answers in its own time on a loaded machine.
     asks_within: core::time::Duration,
@@ -1260,6 +1265,9 @@ pub struct Waiting {
 /// Where the job of an input that a part handed leaves what the adapter gave ([`Hub::hand`]).
 pub type Gave = Arc<Mutex<Option<Observed>>>;
 
+/// What the job of [`Hub::gives_still`] found of an answer.
+pub type GivesStill = Arc<Mutex<Option<bool>>>;
+
 /// What became of the job of a request: what it gave, once what it wrote is kept, or why it was
 /// not, with what goes with it.
 pub struct Kept(Result<Took, NotWritten>, Option<Along>);
@@ -1279,6 +1287,11 @@ struct Along {
 }
 
 impl Kept {
+    /// Whether the job is kept.
+    pub fn is_kept(&self) -> bool {
+        self.0.is_ok()
+    }
+
     /// What the rules answered to the hook whose job this is, where the job kept it.
     pub fn ruled(&self) -> Option<&Ruled> {
         match &self.0 {
@@ -2186,6 +2199,7 @@ where
             says,
             rules: given.rules,
             launches: given.launches,
+            sends: None,
             asks_within: ASK_MOST,
             #[cfg(test)]
             pauses: None,
@@ -3800,7 +3814,7 @@ where
             body: request.body,
         };
         if let Some((serve, route)) = self.served_by(&reached) {
-            let by_steer = !serve.stands(false);
+            let by_steer = !serve.stands(false) || launch::needs_setting(route);
             let actor = match &reached {
                 Reached::Credential { actor, .. } => Some(actor),
                 _ => None,
@@ -4476,6 +4490,16 @@ where
         self.steered = Some(commands);
     }
 
+    /// Takes what gives an answer to a permission to the session that asked, in place of what did before,
+    /// and hands it those that the log says are to be given (`inbox/send.rs`).
+    pub fn answers_into(&mut self, sessions: Arc<dyn HeldSessions>) {
+        match &mut self.sends {
+            Some(sends) => sends.now_into(sessions),
+            None => self.sends = Some(Sends::new(sessions)),
+        }
+        self.give_answers(true);
+    }
+
     /// The jobs of the hub that the keeper holds, to which an input of a part gives way.
     pub fn flight(&self) -> Arc<Flight> {
         Arc::clone(&self.flight)
@@ -4547,10 +4571,15 @@ where
             let mut waiting = self.door.codes.clone();
             waiting.redeem(&given.code, self.clock.now()).ok()?;
         }
-        // Any live session may have sent it, whatever it is about and whether its route asks who sent it, and
-        // the record of a keeper may name the process of each that Hive launched. So they are asked of every
-        // live session, also of one that counts as ended with the system: what comes from there is then found
-        // by the climb all the same.
+        Some(self.harnesses())
+    }
+
+    /// The processes that count as those of the sessions. Where nothing told of the process of a live session,
+    /// the records of the keepers are read first.
+    fn harnesses(&self) -> Vec<(SessionId, Held)> {
+        // Any live session may have sent a request, whatever it is about, and the record of a keeper may name
+        // the process of each that Hive launched. So they are asked of every live session, also of one that
+        // counts as ended with the system: what comes from there is then found by the climb all the same.
         let live = self.live();
         let mut watch = lock(&self.watch);
         // One look at the records of the keepers tells of every session that Hive launched.
@@ -4558,7 +4587,7 @@ where
         if let (Some(session), Some(home)) = (untold, &self.home) {
             watch.ask_the_keepers(session, home);
         }
-        Some(watch.harnesses())
+        watch.harnesses()
     }
 
     /// The refusal of a request for what only the person does that is not the person's, given
@@ -4614,11 +4643,14 @@ where
     }
 
     /// Whether a process counts as a session's now that was not among `against`, those that the system
-    /// was asked about ([`Hub::asks_whose`]): a hook that named it came since. What the system said of a
-    /// request of that session is then that no session sent it, while the watch knows the session by now.
-    pub fn named_since(&self, against: &[(SessionId, Held)]) -> bool {
-        let now = lock(&self.watch).harnesses();
-        now.iter().any(|named| !against.contains(named))
+    /// was asked about for `asked` ([`Hub::asks_whose`]): a hook that named it came since, or Hive launched
+    /// the session since and its keeper named it. What the system said of a request of that session is then
+    /// that no session sent it, while the watch knows the session by now. The records of the keepers are read
+    /// again for it, so a session that began in between is not taken for one whose process nobody knows.
+    pub fn named_since(&self, asked: &Asked<'_>, against: &[(SessionId, Held)]) -> bool {
+        let is_asked = admit(&self.door, asked)
+            .is_ok_and(|passed| self.for_the_person(&passed) || self.asks_sender(&passed.reach()));
+        is_asked && (self.harnesses().iter()).any(|named| !against.contains(named))
     }
 
     /// The live sessions that `persons` is about and of which the watch knows no process. For a command
@@ -4736,12 +4768,14 @@ where
             .collect()
     }
 
-    /// Whether `passed` is a command that starts a session, or a route that asks who sent it, which come
-    /// after every hook that the spool holds (`listen.rs`, The serving): the question whose it is looks at
-    /// the live sessions, and one whose start waits there is none of them.
+    /// Whether `passed` is a command that starts a session, the turn of the setting steer on, or a route that
+    /// asks who sent it, which come after every hook that the spool holds (`listen.rs`, The serving): the
+    /// question whose it is looks at the live sessions, and one whose start waits there is none of them.
     pub fn comes_after_the_spool(&self, passed: &Passed<'_>) -> bool {
         self.asks_sender(&passed.clone().reach())
-            || (self.persons(passed)).is_some_and(Persons::starts_a_session)
+            || self.persons(passed).is_some_and(|persons| {
+                persons == Persons::Steer { on: true } || persons.starts_a_session()
+            })
     }
 
     /// Whether the socket asks the system whose a request is that the door passed as `passed`: it is for what
@@ -6639,7 +6673,8 @@ where
     /// Writes what falls due in the inbox at the time of the clock of the daemon, where its setting
     /// is on (`inbox.rs`): the expiry of an item whose deadline passed with no answer, at its
     /// deadline, the withdrawal of an item whose cause went away, at the time of that cause, and
-    /// the answer of a standing rule that takes the recommendation of an item after its wait. The
+    /// the answer of a standing rule that takes the recommendation of an item after its wait. Each
+    /// answer that did not arrive in its session is given again first ([`Hub::give_answers`]). The
     /// socket asks for it on the tick of the ends (`listen.rs`), so the tick bounds only how late
     /// it is written; the job of each hook writes the expiries and the withdrawals after its events, and
     /// leaves the rules to the tick. It is
@@ -6649,6 +6684,7 @@ where
     /// Whether a rule may answer where an item was asked is asked of the disk, so the job asks it and not
     /// the hub.
     pub fn fall_due(&mut self) -> Option<Waiting> {
+        self.give_answers(true);
         let inbox = self.inbox()?;
         let now = self.clock.now();
         {
@@ -6863,6 +6899,93 @@ where
             Took::Folded => refused(ErrorCode::Internal, "A fold answers no request."),
             Took::Steer(took) => self.answer_steer(took),
         }
+    }
+
+    /// Hands the answers that the log says are to be given to their sessions, where the setting of the
+    /// inbox is on and a part takes them (`inbox/send.rs`): each that was not handed yet, and with
+    /// `again` those that did not arrive. A job of the writer hands them, as it alone reads the words
+    /// that their items showed; it writes nothing, and nobody waits for it. Where the person turned steer
+    /// off before that job it hands none, and they stay with those that did not arrive.
+    fn give_answers(&mut self, again: bool) {
+        let Some(sends) = self.sends.clone().filter(|_| self.door.steer) else {
+            return;
+        };
+        let due = {
+            let followers = self.projections();
+            sends.due(gives(one_of::<Inbox>(&followers)), again)
+        };
+        if due.is_empty() {
+            return;
+        }
+        let (back, records) = (
+            sends.clone(),
+            due.iter().map(|give| give.record).collect::<Vec<_>>(),
+        );
+        let diagnostics = self.diagnostics.clone();
+        let (viewed, withdrawn) = (Arc::clone(&self.viewed), Arc::clone(&self.withdrawn));
+        let (standing, node) = (self.standing.clone(), self.installation.node);
+        let given = Arc::new(AtomicBool::new(false));
+        let gave = Arc::clone(&given);
+        let job = move |writer: &mut S, view: Viewing<S>| {
+            let mut viewed = lock(&viewed);
+            viewed.catch_up(writer, view)?;
+            let now = Now {
+                inbox: &viewed.inbox,
+                standing: &standing,
+                node,
+            };
+            // Held to the end, so that a turn off waits for what is handed now and nothing is after it.
+            let withdrawn = lock(&withdrawn);
+            if !*withdrawn {
+                gave.store(true, Ordering::Release);
+                sends.hand(due, &now, writer, &diagnostics);
+            }
+            Ok(Took::Written)
+        };
+        let settle = move |kept: bool| {
+            if !kept || !given.load(Ordering::Acquire) {
+                back.put_back(&records);
+            }
+        };
+        let _ = self.hand_off_counted(job, settle, Durability::Written, false);
+    }
+
+    /// Asks the writer whether the answer that `record` records may go into its session still: the log says so
+    /// ([`Now::still`]), steer is on, and the rule stands that gave a yes. The part that
+    /// holds the session asks before each try, since an answer may wait there for a keeper that does not
+    /// answer (`launched/part.rs`). The job writes nothing. What it leaves is `None` where it cannot tell.
+    ///
+    /// # Errors
+    ///
+    /// Where the writer takes no job.
+    pub fn gives_still(&mut self, record: EventId) -> Result<(Waiting, GivesStill), NotWritten> {
+        let says: GivesStill = Arc::default();
+        let (is_on, told) = (self.door.steer, Arc::clone(&says));
+        let (viewed, withdrawn) = (Arc::clone(&self.viewed), Arc::clone(&self.withdrawn));
+        let (standing, node) = (self.standing.clone(), self.installation.node);
+        let job = move |writer: &mut S, view: Viewing<S>| {
+            let mut viewed = lock(&viewed);
+            viewed.catch_up(writer, view)?;
+            let now = Now {
+                inbox: &viewed.inbox,
+                standing: &standing,
+                node,
+            };
+            let is_on = is_on && !*lock(&withdrawn);
+            *lock(&told) = if is_on {
+                now.still(record)
+            } else {
+                Some(false)
+            };
+            Ok(Took::Written)
+        };
+        let waiting = self.hand_off_counted(job, |_| {}, Durability::Written, false)?;
+        Ok((waiting, says))
+    }
+
+    /// Whether steer is on in this daemon, and the person did not turn it off.
+    pub fn steer_is_on(&self) -> bool {
+        self.door.steer && !*lock(&self.withdrawn)
     }
 
     /// Brings the projections up to the log, and settles what they took of the sessions with no end

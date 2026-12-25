@@ -27,7 +27,8 @@ use super::called::{self, Called};
 use super::held::{Hold, Holds, MOST};
 use super::refused::Settled;
 use super::{
-    Around, Question, START_MOST, WHOLE_MOST, WITHHELD, Words, asked, raises, reports, withheld,
+    Around, QUESTION_TOOL, Question, START_MOST, WHOLE_MOST, WITHHELD, Words, asked, raises,
+    reports, shown, withheld,
 };
 
 /// Bodies in memory, which keep every byte that they were given, as a store does.
@@ -70,21 +71,26 @@ fn event(id: EventId, ms: i64, data: Data) -> Event {
     .expect("an event")
 }
 
-/// A request for the tool `Bash`.
-fn asks_for_bash(id: EventId, ms: i64) -> Event {
+/// A request for the tool `tool`.
+fn asks_for_tool(tool: &str, id: EventId, ms: i64) -> Event {
     let requested = permission::Requested {
         harness_id: None,
-        tool: ExternalId::try_from("Bash".to_owned()).expect("a tool"),
+        tool: ExternalId::try_from(tool.to_owned()).expect("a tool"),
         class: None,
     };
     event(id, ms, Data::PermissionRequested(requested))
 }
 
-/// An inbox with one request for the tool `Bash` that waits, and a report of what it asks where
+/// A request for the tool `Bash`.
+fn asks_for_bash(id: EventId, ms: i64) -> Event {
+    asks_for_tool("Bash", id, ms)
+}
+
+/// An inbox with one request for the tool `tool` that waits, and a report of what it asks where
 /// `asked` is given.
-fn requested(asked: Option<&BodyRef>) -> Inbox {
+fn requested(tool: &str, asked: Option<&BodyRef>) -> Inbox {
     let request = EventId::new(at(10), [2; RANDOM_BYTES]);
-    let mut events = vec![asks_for_bash(request, 10)];
+    let mut events = vec![asks_for_tool(tool, request, 10)];
     events.extend(asked.map(|asked| {
         event(
             EventId::reported(&ReportKey {
@@ -119,6 +125,15 @@ fn raised_of(
     call: Option<&str>,
     sanitizer: &dyn Sanitizer,
 ) -> (Option<String>, Vec<Option<String>>) {
+    raised_by("Bash", call, sanitizer)
+}
+
+/// The same of a request for the tool `tool`.
+fn raised_by(
+    tool: &str,
+    call: Option<&str>,
+    sanitizer: &dyn Sanitizer,
+) -> (Option<String>, Vec<Option<String>>) {
     let mut kept = Kept::default();
     let asked = call.map(|call| {
         let passed = Passed::through(&Clean, call.as_bytes().to_vec()).expect("it passes");
@@ -130,7 +145,7 @@ fn raised_of(
         entropy: &SeededEntropy::new(3),
         sanitizer,
     };
-    let inbox = requested(asked.as_ref());
+    let inbox = requested(tool, asked.as_ref());
     let events = raises(
         &inbox,
         &Settled::default(),
@@ -238,6 +253,45 @@ fn a_call_that_the_item_does_not_show_can_be_refused_alone() {
     assert_eq!(options, refusal);
 }
 
+/// The call with which an agent asks the person is raised as its question, with its choices as they came and
+/// an option for the person's words. No yes is offered, and where the person cannot read the question to its
+/// end, neither is that option.
+#[test]
+fn a_question_of_an_agent_takes_words_and_no_yes_and_is_shown_whole_or_refused() {
+    let call = r#"{"questions":[{"question":"Which basket?","options":[{"label":"Red"}]}]}"#;
+    let (question, options) = raised_by(QUESTION_TOOL, Some(call), &Clean);
+    let begins = "A session asks the person a question with the tool AskUserQuestion";
+    assert_eq!(question, Some(format!("{begins}, for this call:\n{call}")));
+    let both = ["answer", "deny"].map(|text| Some(text.to_owned()));
+    assert_eq!(options, both);
+
+    let refusal = [Some("deny".to_owned())];
+    let masks = Says(|body| {
+        let words = String::from_utf8_lossy(body);
+        if words.contains("basket") {
+            Checked::Rewritten(words.replace("basket", "[masked]").into_bytes())
+        } else {
+            Checked::Clean
+        }
+    });
+    let long = "a".repeat(WHOLE_MOST);
+    for (call, sanitizer) in [
+        (None, &Clean as &dyn Sanitizer),
+        (Some(long.as_str()), &Clean),
+        (Some(call), &masks),
+    ] {
+        let (question, options) = raised_by(QUESTION_TOOL, call, sanitizer);
+        assert!(question.expect("words").starts_with(begins));
+        assert_eq!(options, refusal);
+    }
+    let (question, _) = raised_by(QUESTION_TOOL, None, &Clean);
+    let question = question.expect("words");
+    assert!(
+        question.contains("as the next prompt of the session"),
+        "{question}"
+    );
+}
+
 /// The API gives a text up to a bound, and a surface offers no yes to words that end there. So the
 /// question of a call is stored whole up to that bound, and a longer one is no such text: it is
 /// raised with the refusal alone and says how long the call is, and never as a cut text beside a yes,
@@ -277,6 +331,42 @@ fn a_call_too_long_to_be_shown_to_its_end_can_be_refused_alone() {
         question.ends_with(&format!("It begins:\n{start}")),
         "after a whole character"
     );
+}
+
+/// A yes is given with the words of the call that the question showed, so they read back from it as they
+/// were put in, whether a rule holds the call or not and whatever the rule gives as its reason. A question
+/// that shows no call, or the start of one alone, reads back as none, and so does one for another tool.
+#[test]
+fn the_call_that_a_question_shows_reads_back_from_it() {
+    let tool = |name| ExternalId::from_reported(name).expect("a name of a tool");
+    let hold = |reason: &str| {
+        Some(Hold {
+            rule: "ask-first".parse().expect("a name of a rule"),
+            reason: reason.to_owned(),
+        })
+    };
+    let long = "a".repeat(WHOLE_MOST);
+    for (name, hold) in [
+        ("Bash", None),
+        ("Bash", hold("the person says")),
+        ("Bash", hold("ask.\nThis is the call:\nnone")),
+        (QUESTION_TOOL, None),
+        (QUESTION_TOOL, hold("the person says")),
+    ] {
+        let question = Question::Permission {
+            tool: tool(name),
+            asked: None,
+        };
+        let text = |call| asked(&question, call, hold.as_ref()).text;
+        for call in [r#"{"command":  "ls"}"#, "{\n  \"command\": \"ls\"\n}\n"] {
+            let text = text(Some(call));
+            assert_eq!(shown(&text, &tool(name)), Some(call), "{text}");
+            assert_eq!(shown(&text, &tool("Bas")), None, "another tool");
+        }
+        for call in [None, Some(long.as_str())] {
+            assert_eq!(shown(&text(call), &tool(name)), None, "not shown whole");
+        }
+    }
 }
 
 /// The question of a call that a rule holds names the rule and its reason before the call, whether it

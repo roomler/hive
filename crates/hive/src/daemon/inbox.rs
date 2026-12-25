@@ -96,6 +96,13 @@
 //! gives its reason, before the words of the call ([`held`]). The reason is a part of the question,
 //! so it passes the sanitizer with it, and a question that it makes too long offers no yes.
 //!
+//! # A question of a session
+//!
+//! A call of the tool with which an agent asks the person ([`QUESTION_TOOL`]) is raised as the question
+//! that it is, with an option that takes the person's words in the place of the yes
+//! (`hive_orch::inbox::source`). What stands above of the yes holds for that option: it is offered only
+//! where the item shows the whole call. The words go into the session as the send says (`inbox/send.rs`).
+//!
 //! [`Door::steer`]: hive_api::contract::door::Door::steer
 //! [`Given::sanitizer`]: super::hub::Given::sanitizer
 
@@ -107,6 +114,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hive_adapter::Asked;
 use hive_api::contract::inbox::WHOLE_MOST;
+use hive_claude::steer::QUESTION_TOOL;
 use hive_core::actor::Actor;
 use hive_core::body::BodyRef;
 use hive_core::clock::{Clock, Entropy, NoEntropy, draw};
@@ -115,7 +123,8 @@ use hive_core::event::permission::{ReportOn, Reported};
 use hive_core::event::{
     Data, Event, EventError, EventFields, EventId, KindName, ReportKey, Source,
 };
-use hive_core::id::{NodeId, ProjectId, RunId};
+use hive_core::id::{ExternalId, NodeId, ProjectId, RunId};
+use hive_core::name::RuleName;
 use hive_core::needs::{
     NeedsError, NeedsYouId, NeedsYouKind, NeedsYouOption, RaisedItem, RaisedItemFields,
 };
@@ -128,7 +137,9 @@ use hive_orch::inbox::due::{Due, Take, cause, due};
 use hive_orch::inbox::item::{Entry, State};
 use hive_orch::inbox::record::Inbox;
 use hive_orch::inbox::rules::Spelled;
-use hive_orch::inbox::source::{Id, PERMISSION_OPTIONS, Question, Raise, permissions};
+use hive_orch::inbox::source::{
+    Id, PERMISSION_OPTIONS, QUESTION_OPTIONS, Question, Raise, permissions,
+};
 use hive_store::contract::{BlobError, Blobs, Passed, Sanitizer};
 use hive_store::ingest::places::Disk;
 use hive_store::projections::tree::Tree;
@@ -237,6 +248,9 @@ pub struct InForce {
     by: Option<Confirmation>,
     /// The list that the person confirmed with it, or an empty one where it is not known.
     confirmed: Arc<List>,
+    /// Whether that list is known, or nothing was confirmed, and the installation's own file reads, which alone
+    /// declares a rule that answers. Where one is not so, nobody knows what became of a rule.
+    is_read: bool,
     /// The projects over which a case put the rules in force itself, which answer in every folder.
     #[cfg(test)]
     given: Option<Vec<ProjectId>>,
@@ -296,7 +310,7 @@ impl InForce {
     #[cfg(test)]
     pub(crate) fn names(&self) -> Vec<&str> {
         let names = self.rules.names().into_iter();
-        names.map(hive_core::name::RuleName::as_str).collect()
+        names.map(RuleName::as_str).collect()
     }
 }
 
@@ -312,6 +326,18 @@ pub struct Standing {
     now: Arc<Mutex<Stands>>,
     /// Each item whose raise the job of a hook wrote, for as long as it is open.
     raised: Arc<Mutex<BTreeMap<NeedsYouId, Raised>>>,
+}
+
+/// Whether a standing rule stands behind what it answered before ([`Standing::behind`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Behind {
+    /// It stands as the person had confirmed it before it answered.
+    Stands,
+    /// It was taken out or changed since, or the person confirmed the rules anew.
+    Over,
+    /// Nobody knows it now: the rules are not compared with what the person confirmed yet, as for a moment after a
+    /// start, or the file that declares them does not read.
+    NotCompared,
 }
 
 /// The rules in force at one moment, with the times from which they are.
@@ -470,6 +496,36 @@ impl Standing {
             return Vec::new();
         }
         rules.rules.takes(inbox, &sessions, now)
+    }
+
+    /// Whether `rule`, which `project` declares, or the installation where that is `None`, stands behind what
+    /// it answered at `at` still: a file declares it as the person had confirmed it before, by `confirmed`, the
+    /// last confirmation of the log. A new confirmation of the same rule does not stand behind an answer before
+    /// it.
+    pub fn behind(
+        &self,
+        (rule, project): (&RuleName, Option<ProjectId>),
+        at: Timestamp,
+        confirmed: Option<&Confirmation>,
+    ) -> Behind {
+        let Some(confirmed) = confirmed.filter(|confirmed| confirmed.at < at) else {
+            return Behind::Over;
+        };
+        if confirmed.lapsed.contains_key(rule) {
+            return Behind::Over;
+        }
+        let stands = self.stands();
+        if stands.held || !stands.rules.is_read || !stands.rules.answers_by(Some(confirmed)) {
+            return Behind::NotCompared;
+        }
+        let is_it = |(one, _): &(Spelled, u32)| {
+            one.name == *rule && one.project == project && one.form.answers()
+        };
+        if stands.rules.declared.iter().any(is_it) {
+            Behind::Stands
+        } else {
+            Behind::Over
+        }
     }
 
     /// When a rule takes the recommendation of `entry`, an item of `inbox` whose runs `tree` files,
@@ -768,6 +824,7 @@ pub(crate) mod given {
             Self {
                 rules: compare(&list, &BTreeMap::new(), now).in_force,
                 declared,
+                is_read: true,
                 given: Some(projects.iter().map(|at| at.project).collect()),
                 ..Self::default()
             }
@@ -792,8 +849,44 @@ pub struct Around<'a> {
 /// The most bytes that the question shows of the start of a call that is too long to be shown whole.
 const START_MOST: usize = 16_384;
 
-/// What a session asks to do with a tool, where the question is one for a permission, a report of the
-/// request gave it as a body, and `blobs` holds that body.
+/// Whether a request for the permission of `tool` is a question of the agent to the person: the tool asks and
+/// does nothing else.
+fn asks_the_person(tool: &ExternalId) -> bool {
+    tool.as_str() == QUESTION_TOOL
+}
+
+/// How the question of a permission to use `tool` begins, and that of an agent that asks the person with it.
+fn asks_for(tool: &ExternalId) -> String {
+    if asks_the_person(tool) {
+        format!("A session asks the person a question with the tool {tool}")
+    } else {
+        format!("A session asks for the permission to use the tool {tool}")
+    }
+}
+
+/// What follows [`asks_for`] before a call that is shown whole and that no rule holds.
+const FOR_THIS_CALL: &str = ", for this call:\n";
+
+/// What stands before a call that is shown whole, after the rule that holds it and its reason.
+const THE_CALL: &str = "\nThis is the call:\n";
+
+/// The words of the call that `question`, that of a permission to use `tool` or of an agent that asks with
+/// it, shows whole as the person read it, or `None` where it shows none ([`asked`]).
+///
+/// Of a call that a rule holds they stand after the last line that announces a call, since the reason is
+/// the rule's own text and may hold such a line too. The input of a call is JSON, which holds none. Where the
+/// words that this gives are not those of the call all the same, they are not the input of the call that waits
+/// either, and the yes is given to nobody (`inbox/send.rs`).
+pub fn shown<'q>(question: &'q str, tool: &ExternalId) -> Option<&'q str> {
+    let rest = question.strip_prefix(&asks_for(tool))?;
+    rest.strip_prefix(FOR_THIS_CALL).or_else(|| {
+        let held = rest.strip_prefix(".\nThe rule ")?;
+        held.rsplit_once(THE_CALL).map(|(_, call)| call)
+    })
+}
+
+/// What a session asks to do with a tool, or asks the person with it, where a report of the request gave it
+/// as a body and `blobs` holds that body.
 fn call_of(question: &Question, blobs: &dyn Blobs) -> Option<String> {
     let Question::Permission {
         asked: Some(body), ..
@@ -818,7 +911,8 @@ pub struct Asks {
 /// lines after the first and as it was asked, since the person grants the call and not its tool.
 /// Where a rule holds the call, `hold`, the question says which one and why before the call.
 /// Where Hive does not hold the call, and where it is too long to be shown to its end, the question
-/// says so in full words.
+/// says so in full words. That of an agent which asks the person shows its call in the same way: the
+/// questions, each with its choices.
 pub fn asked(question: &Question, call: Option<&str>, hold: Option<&Hold>) -> Asks {
     let tool = match question {
         Question::Permission { tool, .. } => tool,
@@ -829,24 +923,31 @@ pub fn asked(question: &Question, call: Option<&str>, hold: Option<&Hold>) -> As
             };
         }
     };
-    let asks = format!("A session asks for the permission to use the tool {tool}");
+    let asks = asks_for(tool);
+    let (what, elsewhere) = if asks_the_person(tool) {
+        (
+            "what it asks",
+            "so it takes no answer here: answer it in the terminal of the session, where it has one, or refuse it and write the answer as the next prompt of the session",
+        )
+    } else {
+        (
+            "what it would do with the tool",
+            "so it can be refused here and not allowed: read it, and allow it, in the session itself",
+        )
+    };
     let held = hold.map_or_else(String::new, |Hold { rule, reason }| {
         let rule = rule.as_str();
         format!("\nThe rule {rule} leaves the call to you, for this reason: {reason}")
     });
-    let elsewhere =
-        "so it can be refused here and not allowed: read it, and allow it, in the session itself";
     let Some(call) = call else {
         return Asks {
-            text: format!(
-                "{asks}. Hive does not hold what it would do with the tool, {elsewhere}.{held}"
-            ),
+            text: format!("{asks}. Hive does not hold {what}, {elsewhere}.{held}"),
             shown: false,
         };
     };
     let whole = match hold {
-        Some(_) => format!("{asks}.{held}\nThis is the call:\n{call}"),
-        None => format!("{asks}, for this call:\n{call}"),
+        Some(_) => format!("{asks}.{held}{THE_CALL}{call}"),
+        None => format!("{asks}{FOR_THIS_CALL}{call}"),
     };
     if whole.len() <= WHOLE_MOST {
         return Asks {
@@ -931,6 +1032,10 @@ pub fn raises(
         })
         .map(|raise| {
             let hold = holds.of(&raise);
+            let raise = match &raise.question {
+                Question::Permission { tool, .. } if asks_the_person(tool) => raise.as_question(),
+                _ => raise,
+            };
             raised(raise, hold, blobs, around)
         })
         .collect()
@@ -951,13 +1056,15 @@ fn raised(
     let call = call_of(&raise.question, blobs);
     let asks = asked(&raise.question, call.as_deref(), hold);
     let question = Words::of(around.sanitizer, &asks.text);
-    // Nobody grants a call that the item does not show (the module doc, A call that is not shown).
-    let grants = !matches!(raise.question, Question::Permission { .. })
-        || (asks.shown && question.shows(&asks.text));
+    // Nobody grants a call that the item does not show (the module doc, A call that is not shown), and
+    // nobody answers a question that they could not read.
+    let grants =
+        matches!(raise.question, Question::Done) || (asks.shown && question.shows(&asks.text));
     let question = question.body(blobs, entropy)?;
     let mut options = Vec::with_capacity(raise.options.len());
-    let [(allow, _), _] = PERMISSION_OPTIONS;
-    for (text, then) in (raise.options.iter()).filter(|(text, _)| grants || text != allow) {
+    let ([(allow, _), _], [(answer, _), _]) = (PERMISSION_OPTIONS, QUESTION_OPTIONS);
+    let lets_run = |text: &str| [allow, answer].contains(&text);
+    for (text, then) in (raise.options.iter()).filter(|(text, _)| grants || !lets_run(text)) {
         options.push(NeedsYouOption {
             text: Words::of(around.sanitizer, text).body(blobs, entropy)?,
             then: Words::of(around.sanitizer, then).body(blobs, entropy)?,
@@ -1160,6 +1267,7 @@ fn event(
     .map_err(Unwritten::Event)
 }
 
+pub mod send;
 pub mod sender;
 pub mod serve;
 

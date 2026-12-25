@@ -7,6 +7,7 @@ use hive_store::blobs::clean::Clean;
 use hive_store::contract::NoSanitizer;
 
 use super::*;
+use crate::daemon::inbox::{Behind, Standing};
 
 /// A rule that says yes, one that takes a recommendation and one that asks.
 const RULES: &str = r#"
@@ -157,6 +158,14 @@ fn what_the_person_was_shown_is_in_force_with_its_confirmation_and_nothing_has_t
     );
 }
 
+/// Whether the rule `tests` stands behind a yes that it gave after `given`, the confirmation of the log.
+fn behind(confirming: &Confirming, given: &Confirmation) -> Behind {
+    let at = Timestamp::from_unix_millis(60_000).expect("a time");
+    let standing = Standing::new(Arc::clone(confirming.in_force()), at);
+    let rule: RuleName = "tests".parse().expect("a name");
+    standing.behind((&rule, None), at, Some(given))
+}
+
 /// The confirmation of other rules than those that the files declare now, as after a restart.
 #[test]
 fn no_rule_answers_until_the_confirmed_rules_are_read_and_a_body_that_is_gone_confirms_nothing() {
@@ -175,8 +184,14 @@ fn no_rule_answers_until_the_confirmed_rules_are_read_and_a_body_that_is_gone_co
     );
     assert_eq!(confirming.asks(), Some(Asks::Body(given.rules.clone())));
     assert_eq!(confirming.shown().confirmed, None);
+    assert_eq!(behind(&confirming, &given), Behind::NotCompared);
     confirming.read(given.rules.clone(), Some(&text));
     assert_eq!(in_force(&confirming), ["tests", "never-quietly"]);
+    assert_eq!(behind(&confirming, &given), Behind::Stands);
+    confirming.declare(declares("[[rule"));
+    assert_eq!(behind(&confirming, &given), Behind::NotCompared);
+    confirming.declare(declares(&without("half-an-hour")));
+    assert_eq!(behind(&confirming, &given), Behind::Stands);
     assert_eq!(
         confirming.asks(),
         lapse(&given, LapseCause::TakenOut {}, &["half-an-hour"])
@@ -190,6 +205,7 @@ fn no_rule_answers_until_the_confirmed_rules_are_read_and_a_body_that_is_gone_co
         let mut confirming = fresh();
         confirming.read(given.rules.clone(), body);
         assert_eq!(in_force(&confirming), ["never-quietly"], "{body:?}");
+        assert_eq!(behind(&confirming, &given), Behind::Over, "{body:?}");
         assert_eq!(
             confirming.asks(),
             None,

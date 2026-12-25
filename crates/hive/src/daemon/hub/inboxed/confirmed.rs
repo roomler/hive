@@ -38,7 +38,7 @@ ask = { consequences = ["deletes"] }
 "#;
 
 /// What the inbox file `own` declares in a home with no project.
-fn files(own: &str) -> Arc<Declares> {
+pub(super) fn files(own: &str) -> Arc<Declares> {
     Arc::new(Declares::of_files(Some(own), &[]))
 }
 

@@ -739,6 +739,7 @@ impl Confirming {
             folders: Arc::clone(&self.declares.folders),
             by: self.given.clone(),
             confirmed: self.confirmed().unwrap_or_default(),
+            is_read: self.declares.reads && (self.given.is_none() || self.confirmed().is_some()),
             #[cfg(test)]
             given: None,
         }
