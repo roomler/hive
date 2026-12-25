@@ -1816,6 +1816,8 @@ fn accounts(ids: &Ids, stage: Stage) -> Vec<AccountView> {
             live_sessions: if read { 2 } else { 0 },
             today: if read { priced(510_000) } else { priced(0) },
             narrowed_today: None,
+            state: None,
+            last: None,
         },
         AccountView {
             reference: AccountRef::Listed {
@@ -1831,6 +1833,8 @@ fn accounts(ids: &Ids, stage: Stage) -> Vec<AccountView> {
                 priced(0)
             },
             narrowed_today: None,
+            state: None,
+            last: None,
         },
     ]
 }

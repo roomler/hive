@@ -547,7 +547,7 @@ pub fn accounts(
     let of_prints = named
         .into_iter()
         .map(|fingerprint| (AccountRef::Fingerprint { fingerprint }, None, None));
-    of_list
+    let mut views: Vec<AccountView> = of_list
         .chain(of_prints)
         .map(|(reference, account, order)| {
             let live = records
@@ -593,9 +593,23 @@ pub fn accounts(
                 live_sessions: u32::try_from(live).unwrap_or(u32::MAX),
                 today: cost_sum(spent.money, spent.unpriced),
                 narrowed_today: None,
+                state: None,
+                last: None,
             }
         })
-        .collect()
+        .collect();
+    let listed_as = |view: &AccountView| view.account.as_ref().map(|account| account.id);
+    let live = |account| {
+        (views.iter()).any(|view| view.live_sessions > 0 && listed_as(view) == Some(account))
+    };
+    let ordered = state.made.ordered(mapped, &live, state.at);
+    for said in ordered {
+        if let Some(view) = (views.iter_mut()).find(|view| listed_as(view) == Some(said.account)) {
+            view.state = said.state;
+            view.last = said.last;
+        }
+    }
+    views
 }
 
 /// What a session says of its node: the list of the nodes reads it.
@@ -1154,13 +1168,18 @@ fn limit_view(state: LimitState) -> LimitView {
 mod tests {
     use hive_core::account::{Account, AccountFields, AccountKind};
     use hive_core::cost::CacheLifetime;
+    use hive_core::id::AccountId;
     use hive_store::projections::cost::Cost;
     use hive_store::projections::cost::day::Zone;
     use hive_store::projections::tree::Tree;
 
     use super::*;
+    use crate::contract::error::Problem;
+    use crate::contract::findings::FindingView;
+    use crate::contract::router::RouterSessionView;
+    use crate::contract::views::{AccountState, LastPlacement};
     use crate::server::read::fixture::id;
-    use crate::server::read::{Unfollowed, Unmade, Views, World};
+    use crate::server::read::{Made, Ordered, Unfollowed, Unmade, Views, World};
 
     /// A time of the tests.
     fn time(text: &str) -> Timestamp {
@@ -1343,6 +1362,129 @@ mod tests {
                 ("second".to_owned(), Some(3))
             ]
         );
+    }
+
+    /// A daemon that keeps the order says of each account what the order makes of it, and is told on which
+    /// of them a session runs. An account that it does not name says nothing, and one that is not in the
+    /// list is left out.
+    #[test]
+    fn the_accounts_say_what_the_daemon_makes_of_the_order() {
+        use hive_store::contract::{MemoryStore, Writer as _};
+
+        /// The account of the log on which its sessions run.
+        const RUNS: &str = "01b8ee4e-5040-71a9-8227-0e3f00326cf8";
+        /// The person's list: that one, and two on which no session runs yet.
+        const ACCOUNTS: [&str; 3] = [
+            RUNS,
+            "01b8ee4e-5040-73d4-aa99-01d463149a5b",
+            "01b8ee4e-5040-763a-901d-bac34f9b5037",
+        ];
+        const UNLISTED: &str = "01b8ee4e-5040-7999-8203-040506070809";
+
+        struct Says {
+            last: LastPlacement,
+        }
+
+        impl Made for Says {
+            fn router_sessions(&self) -> Result<Vec<RouterSessionView>, Problem> {
+                Ok(Vec::new())
+            }
+
+            fn router_session(&self, _: SessionId) -> Result<Option<RouterSessionView>, Problem> {
+                Ok(None)
+            }
+
+            fn findings(&self) -> Result<Vec<FindingView>, Problem> {
+                Ok(Vec::new())
+            }
+
+            fn ordered(
+                &self,
+                _: Known<'_>,
+                live: &dyn Fn(AccountId) -> bool,
+                at: Timestamp,
+            ) -> Vec<Ordered> {
+                [RUNS, ACCOUNTS[2], UNLISTED]
+                    .map(|account| {
+                        let account = account.parse().expect("an id");
+                        Ordered {
+                            account,
+                            state: Some(if live(account) {
+                                AccountState::InUse {}
+                            } else {
+                                AccountState::Skipped { until: Some(at) }
+                            }),
+                            last: live(account).then(|| self.last.clone()),
+                        }
+                    })
+                    .to_vec()
+            }
+        }
+
+        // The golden log up to its second checkpoint: two sessions run on the first account.
+        let log = hive_testkit::golden::logs()
+            .join("export-214")
+            .join(hive_testkit::golden::format::EVENTS);
+        let text = std::fs::read_to_string(log).expect("the golden log reads");
+        let mut store = MemoryStore::new(crate::server::read::fixture::store_id());
+        for line in text.lines().take(731) {
+            store
+                .append(vec![line.to_owned()])
+                .expect("the store takes a line");
+        }
+        let (tree, unfollowed) = rebuilt(&store);
+        let account = |(id, name): (&str, &str)| {
+            Account::new(AccountFields {
+                id: id.parse().expect("an id"),
+                name: name.parse().expect("a name"),
+                provider: "provider".parse().expect("a name"),
+                kind: AccountKind::Subscription,
+                fingerprint: None,
+                tags: Vec::new(),
+            })
+            .expect("an account")
+        };
+        let listed = ACCOUNTS.into_iter().zip(["first", "second", "third"]);
+        let world = World {
+            accounts: listed.map(account).collect(),
+            ..World::default()
+        };
+        let at = time("2030-01-07T08:00:00.000Z");
+        let views = || views(&tree, &unfollowed, &world, None, at);
+        let decided = every_placement(&views()).remove(0);
+        let last = LastPlacement {
+            event: decided.event,
+            at: decided.at,
+            session: decided.session,
+            decided: decided.decided,
+        };
+        let shown = |made: &dyn Made| -> Vec<(u32, Option<AccountState>, Option<LastPlacement>)> {
+            let all = accounts(&Projected { made, ..views() }, &[], &[]);
+            all.into_iter()
+                .map(|view| (view.live_sessions, view.state, view.last))
+                .collect()
+        };
+        let skipped = Some(AccountState::Skipped { until: Some(at) });
+        let says = Says { last: last.clone() };
+        assert_eq!(
+            shown(&says),
+            [
+                (2, Some(AccountState::InUse {}), Some(last)),
+                (0, None, None),
+                (0, skipped, None)
+            ]
+        );
+        assert_eq!(
+            shown(&Unmade),
+            [(2, None, None), (0, None, None), (0, None, None)]
+        );
+        for view in accounts(&views(), &[], &[]) {
+            let written = serde_json::to_value(view).expect("a view writes as JSON");
+            assert!(
+                written.get("state").is_none() && written.get("last").is_none(),
+                "an answer leaves out what the server does not say: {written}"
+            );
+        }
     }
 
     /// The day of the answer is its day in the zone in which the projection of cost counts its

@@ -86,6 +86,10 @@ pub enum Resource {
     /// The templates that the definition files declare and those that Hive ships, with the
     /// confirmation of the person (phase 3): built, and served by a server that carries them out.
     Templates,
+    /// The person's word on the order of their accounts: a skip and a new order (phase 2). Built, and
+    /// served by a server that writes the order into the accounts file.
+    #[serde(rename = "account-order")]
+    AccountOrder,
     /// A resource that this build does not know, from a later revision. It has no path, and a
     /// server never names it.
     #[serde(other)]
@@ -95,7 +99,7 @@ pub enum Resource {
 impl Resource {
     /// Every resource that this build knows, served and reserved. [`Resource::Other`] is none of
     /// them.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::Installation,
         Self::Actor,
         Self::Projects,
@@ -122,6 +126,7 @@ impl Resource {
         Self::Titles,
         Self::ProjectMoves,
         Self::Templates,
+        Self::AccountOrder,
     ];
 
     /// The name of the resource in the path, which is also its name on the wire.
@@ -153,6 +158,7 @@ impl Resource {
             Self::Titles => "titles",
             Self::ProjectMoves => "project-moves",
             Self::Templates => "templates",
+            Self::AccountOrder => "account-order",
             Self::Other => "other",
         }
     }
@@ -166,7 +172,8 @@ impl Resource {
             | Self::Transcripts
             | Self::Budgets
             | Self::Titles
-            | Self::ProjectMoves => Some(2),
+            | Self::ProjectMoves
+            | Self::AccountOrder => Some(2),
             Self::Schedules | Self::Templates => Some(3),
             Self::Search => Some(5),
             Self::Other => None,
@@ -176,7 +183,7 @@ impl Resource {
 
     /// Whether this build holds the routes of the resource: every resource of phase 1, and those of
     /// later phases that are built, `inbox`, `secrets`, `transcripts`, `budgets`,
-    /// `titles` and `project-moves` of phase 2, and `templates` of phase 3.
+    /// `titles`, `project-moves` and `account-order` of phase 2, and `templates` of phase 3.
     pub fn built(self) -> bool {
         self.phase() == Some(1)
             || matches!(
@@ -188,6 +195,7 @@ impl Resource {
                     | Self::Titles
                     | Self::ProjectMoves
                     | Self::Templates
+                    | Self::AccountOrder
             )
     }
 
@@ -239,7 +247,8 @@ mod tests {
             | Resource::Budgets
             | Resource::Titles
             | Resource::ProjectMoves
-            | Resource::Templates => true,
+            | Resource::Templates
+            | Resource::AccountOrder => true,
             Resource::Other => false,
         }
     }
@@ -312,9 +321,17 @@ mod tests {
                 "budgets",
                 "titles",
                 "project-moves",
-                "templates"
+                "templates",
+                "account-order"
             ]
         );
+        for resource in Resource::ALL.into_iter().filter(|r| r.built()) {
+            // The templates have their routes ahead of their phase.
+            assert!(
+                resource.phase() <= Some(2) || resource == Resource::Templates,
+                "{resource:?} has routes in this build, which is of phase 2"
+            );
+        }
         assert!(
             !Resource::Other.built(),
             "the name other is built by no build"

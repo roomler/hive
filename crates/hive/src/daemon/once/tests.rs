@@ -77,7 +77,7 @@ fn home(word: &str) -> Home {
 /// is added to the contract is judged here.
 #[test]
 fn each_command_of_the_contract_is_known_as_one_that_acts_or_one_that_does_not() {
-    const SAFE: [&str; 13] = [
+    const SAFE: [&str; 15] = [
         "secrets.store",
         "secrets.rotated",
         "secrets.scope",
@@ -89,6 +89,8 @@ fn each_command_of_the_contract_is_known_as_one_that_acts_or_one_that_does_not()
         "budgets.set",
         "project-moves.confirm",
         "templates.confirm",
+        "account-order.set",
+        "account-order.skip",
         "codes.make",
         "open.redeem",
     ];
