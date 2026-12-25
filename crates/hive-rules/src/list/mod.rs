@@ -29,6 +29,7 @@ use std::sync::Arc;
 
 use hive_core::name::RuleName;
 
+use self::defined::Defined;
 use crate::contract::{
     Action, Answer, Answered, Ask, Done, Go, ListError, Matched, Point, Rule, RuleList,
     SanitizerRules, Unreachable, Verdict,
@@ -55,8 +56,8 @@ pub struct Ordered {
     on: BTreeMap<Point, Vec<usize>>,
     /// What each point does when the list cannot be asked.
     unreachables: Unreachables,
-    /// The names of the rules of the file that read what a worker starts on.
-    read_starts_on: BTreeSet<RuleName>,
+    /// The rules of the file that read what a worker starts on, by their names.
+    read_starts_on: BTreeMap<RuleName, Arc<Defined>>,
 }
 
 impl Ordered {
@@ -106,15 +107,16 @@ impl Ordered {
             from,
             on,
             unreachables,
-            read_starts_on: BTreeSet::new(),
+            read_starts_on: BTreeMap::new(),
         })
     }
 
     /// This list, of which these rules read what a worker starts on
-    /// ([`defined::Defined::reads_starts_on`]).
+    /// ([`Defined::reads_starts_on`]).
     #[must_use]
-    pub fn reading_starts_on(mut self, rules: impl IntoIterator<Item = RuleName>) -> Self {
-        self.read_starts_on.extend(rules);
+    pub fn reading_starts_on(mut self, rules: impl IntoIterator<Item = Arc<Defined>>) -> Self {
+        let named = rules.into_iter().map(|rule| (rule.name().clone(), rule));
+        self.read_starts_on.extend(named);
         self
     }
 
@@ -123,9 +125,30 @@ impl Ordered {
     /// stand in files, and names these rules where nobody knows it: none of them matched by it, and
     /// nothing else tells.
     pub fn read_starts_on(&self, point: Point) -> impl Iterator<Item = &RuleName> {
+        self.reading(point).map(|rule| rule.name())
+    }
+
+    /// The names of [`Ordered::read_starts_on`] whose rules can match `ask`: every part of their conditions
+    /// but the texts of the input holds for it. A rule for the calls of another tool reads nothing of a
+    /// worker, so nobody looks for the model for it, and it is not named where nobody knows the model.
+    pub fn read_starts_on_of(&self, ask: &Ask) -> impl Iterator<Item = &RuleName> {
+        let rules = self.reading(ask.point);
+        let rules = rules.filter(|rule| rule.holds_but_for_the_input(ask));
+        rules.map(|rule| rule.name())
+    }
+
+    /// Whether [`Ordered::read_starts_on_of`] may name a rule for a call of `tool` in `harness` at `point`:
+    /// for whoever reads files ahead, before there is an ask. It never says no where that names one.
+    pub fn may_read_starts_on(&self, point: Point, harness: &str, tool: &str) -> bool {
+        let mut rules = self.reading(point);
+        rules.any(|rule| rule.may_hold_for_a_call(harness, tool))
+    }
+
+    /// The rules on `point` that read what a worker starts on, in the order in which they are asked.
+    fn reading(&self, point: Point) -> impl Iterator<Item = &Defined> {
         let places = self.on.get(&point).map_or(&[][..], Vec::as_slice);
         let names = places.iter().map(|&at| self.rules[at].name());
-        names.filter(|name| self.read_starts_on.contains(name))
+        names.filter_map(|name| self.read_starts_on.get(name).map(Arc::as_ref))
     }
 
     /// Every rule with where it comes from, in the order in which it is asked.

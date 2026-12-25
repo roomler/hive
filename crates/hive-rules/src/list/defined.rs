@@ -165,6 +165,28 @@ impl Defined {
     /// Whether the condition holds for the ask.
     pub fn holds(&self, ask: &Ask) -> bool {
         let when = &self.definition.when;
+        if !self.holds_but_for_the_input(ask) {
+            return false;
+        }
+        if when.input.is_empty() {
+            return true;
+        }
+        match &ask.subject {
+            Subject::Prompt { text, .. } => when.input.iter().any(|needle| text.contains(needle)),
+            Subject::ToolCall { input: raw, .. }
+            | Subject::ToolResult { output: raw, .. }
+            | Subject::Spawn { input: raw, .. } => {
+                let raw = raw.get();
+                self.escaped.iter().any(|needle| raw.contains(needle)) || self.names_the_model(ask)
+            }
+            Subject::Lifecycle => false,
+        }
+    }
+
+    /// Whether every part of the condition but `input` holds for the ask. A rewrite changes the input of a
+    /// call alone, so what this says of a call holds for it as each rule of the list reads it.
+    pub fn holds_but_for_the_input(&self, ask: &Ask) -> bool {
+        let when = &self.definition.when;
         if when
             .harness
             .as_ref()
@@ -183,30 +205,28 @@ impl Defined {
             }
             Subject::Prompt { .. } | Subject::Spawn { .. } | Subject::Lifecycle => (None, None),
         };
-        if !when.tool.is_empty()
-            && !tool.is_some_and(|tool| {
-                let name = tool.reported();
-                when.tool.iter().any(|pattern| fits(pattern, &name))
-            })
-        {
+        if !tool.map_or(when.tool.is_empty(), |tool| {
+            self.names_the_tool(&tool.reported())
+        }) {
             return false;
         }
-        if !when.class.is_empty() && !class.is_some_and(|class| when.class.contains(class)) {
-            return false;
-        }
-        if when.input.is_empty() {
-            return true;
-        }
-        match &ask.subject {
-            Subject::Prompt { text, .. } => when.input.iter().any(|needle| text.contains(needle)),
-            Subject::ToolCall { input: raw, .. }
-            | Subject::ToolResult { output: raw, .. }
-            | Subject::Spawn { input: raw, .. } => {
-                let raw = raw.get();
-                self.escaped.iter().any(|needle| raw.contains(needle)) || self.names_the_model(ask)
-            }
-            Subject::Lifecycle => false,
-        }
+        when.class.is_empty() || class.is_some_and(|class| when.class.contains(class))
+    }
+
+    /// Whether the condition can hold for a call of `tool` in `harness`, whatever its class and its input
+    /// are: for whoever knows no more of a call yet.
+    pub fn may_hold_for_a_call(&self, harness: &str, tool: &str) -> bool {
+        let when = &self.definition.when;
+        let of = when.harness.as_ref();
+        of.is_none_or(|of| of.as_str() == harness)
+            && when.typed.is_none()
+            && self.names_the_tool(tool)
+    }
+
+    /// Whether the name of a tool fits a pattern of the condition, or it has none.
+    fn names_the_tool(&self, name: &str) -> bool {
+        let patterns = &self.definition.when.tool;
+        patterns.is_empty() || patterns.iter().any(|pattern| fits(pattern, name))
     }
 
     /// Whether a text of the input stands in the name of the model that a worker starts on (the
