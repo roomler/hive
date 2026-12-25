@@ -16,7 +16,7 @@
 
 use std::collections::BTreeSet;
 
-use super::commands::{Dialect, Judge, NESTED_MOST, nested};
+use super::commands::{Around, Dialect, Judge, NESTED_MOST, Simple, Words, nested};
 
 /// The name of the program of Hive.
 const HIVE: &str = "hive";
@@ -268,16 +268,21 @@ pub(super) fn assigns(word: &str) -> bool {
 struct Command<'w> {
     /// The name of its program.
     program: String,
+    /// The word that names it.
+    word: &'w str,
     /// The words before those that the program is given, its own name among them.
     before: &'w [&'w str],
     /// The words that the program is given.
     rest: &'w [&'w str],
+    /// Whether another program runs it, as `sudo` does.
+    is_run: bool,
 }
 
 impl<'w> Command<'w> {
     /// The command of these words, or `None` where they name none, as an assignment alone.
     fn of(words: &'w [&'w str], dialect: Dialect, variables: &Variables) -> Option<Self> {
         let mut left = words;
+        let mut is_run = false;
         loop {
             let (word, rest) = named(left)?;
             let program = variables.program(word, dialect);
@@ -289,12 +294,15 @@ impl<'w> Command<'w> {
                         && named(runner.given(rest)).is_some() =>
                 {
                     left = runner.given(rest);
+                    is_run = true;
                 }
                 _ => {
                     return Some(Self {
                         program,
+                        word,
                         before: &words[..words.len() - rest.len()],
                         rest,
+                        is_run,
                     });
                 }
             }
@@ -322,6 +330,12 @@ fn named<'w>(words: &'w [&'w str]) -> Option<(&'w str, &'w [&'w str])> {
     }
 }
 
+/// Whether PowerShell keeps in a variable what the command of these words says ([`named`]).
+pub(super) fn is_kept(words: &[&str]) -> bool {
+    let name = words.first().and_then(|first| first.strip_prefix('$'));
+    name.is_some_and(|name| name.contains('=') || words.get(1) == Some(&"="))
+}
+
 /// Whether the words of `program` are a text alone, in which a route is no request.
 pub(super) fn takes_a_text(program: &str) -> bool {
     TEXT_ALONE.contains(&program)
@@ -336,27 +350,77 @@ pub(super) fn answers(program: &str, words: &[&str]) -> bool {
     }
 }
 
-/// Whether the command of these words, behind which the files `reads` stand after `<`, in a text at `depth`
-/// that is read as `dialect`, is one that `judge` asks about, or runs one.
-pub(super) fn judged(
+/// The name of the program that these words run, where they name one.
+pub(super) fn program_of(
     words: &[&str],
-    reads: &[&str],
+    dialect: Dialect,
+    variables: &Variables,
+) -> Option<String> {
+    Command::of(words, dialect, variables).map(|command| command.program)
+}
+
+/// Whether the command of these words, with this around it, in a text at `depth` that is read as `dialect`, is one
+/// that `judge` asks about, or runs one.
+pub(super) fn judged(
+    Words {
+        words,
+        quotes,
+        called,
+        around,
+    }: Words<'_>,
     dialect: Dialect,
     depth: u8,
     variables: &Variables,
     judge: &dyn Judge,
 ) -> bool {
     let texts = |words: &[&str]| words.iter().any(|word| judge.text(word));
+    let is_a_value =
+        dialect == Dialect::PowerShell && !called && matches!(quotes.first(), Some(Some((0, _))));
+    let command = match words {
+        // `"NAME=$value"` and `"$name = $value"` assign nothing there.
+        [word, rest @ ..] if is_a_value && (assigns(word) || is_kept(&words[..1])) => {
+            Some(Command {
+                program: program(word),
+                word,
+                before: &words[..1],
+                rest,
+                is_run: false,
+            })
+        }
+        _ => Command::of(words, dialect, variables),
+    };
     let Some(Command {
         program,
+        word,
         before,
         rest,
-    }) = Command::of(words, dialect, variables)
+        is_run,
+    }) = command
     else {
-        return !reads.is_empty() && judge.command("", &[], reads) || texts(words);
+        let unnamed = Simple {
+            around,
+            ..Simple::default()
+        };
+        return !around.reads.is_empty() && judge.command(&unnamed) || texts(words);
     };
     let program = program.as_str();
-    if judge.command(program, rest, reads) {
+    // The quotes of the word that names the program, where they stand right before its name.
+    let at = before.len() - 1;
+    let quoted = quotes.get(at).copied().flatten();
+    let value = quoted.filter(|(from, _)| words[at].len() == from + word.len());
+    // A program that another one runs is none that PowerShell reads as a value: `sudo 'a'`.
+    let is_there = dialect == Dialect::PowerShell && !called && !is_run;
+    let command = Simple {
+        program,
+        words: rest,
+        word,
+        value: value.filter(|_| is_there).map(|(_, quote)| quote),
+        around: Around {
+            kept: around.kept || dialect == Dialect::PowerShell && !is_a_value && is_kept(words),
+            ..around
+        },
+    };
+    if judge.command(&command) {
         return true;
     }
     let open = judge.is_open_to(program);
@@ -371,8 +435,8 @@ pub(super) fn judged(
         let started: Vec<&str> = started.iter().map(String::as_str).collect();
         return open && texts(rest)
             || depth < NESTED_MOST
-                // PowerShell reads no file with `<`.
-                && judged(&started, &[], dialect, depth + 1, variables, judge);
+                // PowerShell reads no file with `<`, and what the program prints goes into a window of its own.
+                && judged(Words::of(&started), dialect, depth + 1, variables, judge);
     }
     if let Some(shell) = Dialect::of_the_shell(program)
         && let Some(given) = Given::to(program, shell, rest)

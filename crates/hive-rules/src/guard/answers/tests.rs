@@ -5,7 +5,7 @@ use hive_core::time::Timestamp;
 use serde_json::json;
 use serde_json::value::{RawValue, to_raw_value};
 
-use super::commands::READ_MOST;
+use super::commands::{Around, Place, Quote, READ_MOST};
 use super::*;
 use crate::contract::Through;
 
@@ -567,11 +567,17 @@ fn a_judge_is_asked_about_each_command_with_its_words_and_what_it_reads() {
 struct Told(RefCell<Vec<String>>);
 
 impl Judge for Told {
-    fn command(&self, program: &str, words: &[&str], reads: &[&str]) -> bool {
+    fn command(&self, command: &Simple<'_>) -> bool {
+        let Simple {
+            program,
+            words,
+            around,
+            ..
+        } = command;
         let words = words.join(" ");
         let mut told = self.0.borrow_mut();
-        told.push(format!("{program}|{words}|{}", reads.join(" ")));
-        program == "stop"
+        told.push(format!("{program}|{words}|{}", around.reads.join(" ")));
+        *program == "stop"
     }
 
     fn is_open_to(&self, _: &str) -> bool {
@@ -581,6 +587,329 @@ impl Judge for Told {
     fn text(&self, text: &str) -> bool {
         self.0.borrow_mut().push(format!("text {text}"));
         false
+    }
+}
+
+/// A judge hears where what a command prints goes, what stands behind it, and which text it is given.
+#[test]
+fn a_judge_is_told_where_what_a_command_prints_goes() {
+    /// Keeps what stands around each command with a word.
+    struct Heard(RefCell<Vec<String>>);
+
+    impl Judge for Heard {
+        fn command(&self, command: &Simple<'_>) -> bool {
+            let Around {
+                given,
+                writes,
+                behind,
+                kept,
+                ..
+            } = command.around;
+            if !command.program.is_empty() {
+                let (given, writes) = (given.join(" "), writes.join(" "));
+                let kept = if kept { "kept" } else { "" };
+                let program = command.program;
+                (self.0.borrow_mut()).push(format!("{program}/{given}/{writes}/{behind}/{kept}"));
+            }
+            false
+        }
+
+        fn is_open_to(&self, _: &str) -> bool {
+            false
+        }
+
+        fn text(&self, _: &str) -> bool {
+            false
+        }
+    }
+
+    let (posix, powershell) = (Dialect::Posix, Dialect::PowerShell);
+    for (dialect, text, heard) in [
+        (posix, "a", &["a////"][..]),
+        (posix, "a >b", &["a//b//"]),
+        (posix, "a >> b 2>c", &["a//b//"]),
+        (posix, "a 1>b", &["a//b//"]),
+        (posix, "a '2'>b", &["a//b//"]),
+        (posix, "a >|b", &["a//b//"]),
+        (posix, "a &>b", &["a//b//"]),
+        (posix, "a >&b", &["a//b//"]),
+        (posix, "a >b >c", &["a//b c//"]),
+        // What takes the errors alone, or is no file, takes nothing that it prints.
+        (posix, "a 2>b", &["a////"]),
+        (posix, "a 2>>b", &["a////"]),
+        (posix, "a 2>&1", &["a////"]),
+        (posix, "a >&2", &["a////"]),
+        (posix, "a >& 2", &["a////"]),
+        (posix, "a >& '2'", &["a////"]),
+        (posix, "a >&2-", &["a////"]),
+        (posix, "a >&$fd", &["a////"]),
+        (posix, "a >&2b", &["a//2b//"]),
+        (posix, "a > 2", &["a//2//"]),
+        (posix, "a 2>&b", &["a////"]),
+        (posix, "a 1>&b", &["a//b//"]),
+        (posix, "a >&-", &["a////"]),
+        (posix, "a <>b", &["a////"]),
+        (posix, "a <&b", &["a////"]),
+        (powershell, "a <b", &["a////"]),
+        (posix, "$x=a b", &["a////"]),
+        (posix, "a <<<'b c' <<< d", &["a/b c d///"]),
+        (
+            posix,
+            "a|b >c; d\ne",
+            &["a///|b >c; d\ne/", "b//c/; d\ne/", "d///\ne/", "e////"],
+        ),
+        (
+            posix,
+            "a || b && c",
+            &["a///|| b && c/", "b///&& c/", "c////"],
+        ),
+        (posix, "x=$(a) b", &["a///) b/", "b////"]),
+        (posix, "sudo a >b | c", &["a//b/| c/", "c////"]),
+        (posix, "a=b c", &["c////"]),
+        (
+            powershell,
+            "(a) | b { c }",
+            &["a///) | b { c }/", "b///{ c }/", "c///}/"],
+        ),
+        (
+            powershell,
+            "$x = a; $x=a; b",
+            &["a///; $x=a; b/kept", "a///; b/kept", "b////"],
+        ),
+        (powershell, "$x -eq 1", &["$x////"]),
+        (powershell, "start a >b", &["start//b//", "a////"]),
+    ] {
+        let judge = Heard(RefCell::new(Vec::new()));
+        let looked = commands::in_input(&raw(&json!(text)), dialect, &judge);
+        assert_eq!(looked, Looked::Nothing, "{text}");
+        assert_eq!(judge.0.into_inner(), heard, "{text}");
+    }
+    // The words of a list are no text.
+    let judge = Heard(RefCell::new(Vec::new()));
+    commands::in_input(&raw(&json!(["a", ">", "b"])), posix, &judge);
+    assert_eq!(judge.0.into_inner(), ["a////"]);
+}
+
+/// A judge hears where a command of PowerShell stands, which says whether what it gives is printed, and which string
+/// is a value and runs nothing.
+#[test]
+fn a_judge_is_told_where_a_command_of_powershell_stands() {
+    /// Keeps the word that names each command, where it stands, and whether it is a value. `say` prints its words.
+    struct Heard(RefCell<Vec<String>>);
+
+    impl Judge for Heard {
+        fn command(&self, command: &Simple<'_>) -> bool {
+            let value = match command.value {
+                None => "",
+                Some(Quote::Literal) => " '",
+                Some(Quote::Expands) => " \"",
+            };
+            let Around { place, kept, .. } = command.around;
+            assert!(kept || place != Place::Kept);
+            let place = if kept { Place::Kept } else { place };
+            (self.0.borrow_mut()).push(format!("{} {place:?}{value}", command.word));
+            false
+        }
+
+        fn is_open_to(&self, _: &str) -> bool {
+            false
+        }
+
+        fn text(&self, _: &str) -> bool {
+            false
+        }
+
+        fn prints(&self, program: &str) -> bool {
+            program == "say"
+        }
+    }
+
+    for (text, heard) in [
+        ("a; b", &["a Statement", "b Statement"][..]),
+        ("a\nb & c", &["a Statement", "b Statement", "c Statement"]),
+        ("a | b && c", &["a Statement", "b Statement", "c Statement"]),
+        // What is within a parenthesis with which a statement begins, and what follows it.
+        ("($a).b; c", &["$a Printed", ".b Elsewhere", "c Statement"]),
+        ("(($a)) c", &["$a Printed", "c Elsewhere"]),
+        ("@($a)", &["@ Statement", "$a Printed"]),
+        ("$($a)", &["$a Printed", "$() Statement"]),
+        (
+            "\"a $($b) $($c)\"",
+            &["$b Printed", "$c Printed", "a $() $() Statement \""],
+        ),
+        (
+            "('a' + ($b) + $c)",
+            &["a Printed '", "$b Printed", "+ Given"],
+        ),
+        ("(a $b) c", &["a Printed", "c Elsewhere"]),
+        // What a command is given that prints it, and what another is given.
+        (
+            "say ($a) $b ($c); $d",
+            &[
+                "say Statement",
+                "$a Printed",
+                "$b Given",
+                "$c Printed",
+                "$d Statement",
+            ],
+        ),
+        ("say \"a $($b)\"", &["$b Printed", "say Statement"]),
+        ("say @\"\n$($a)\n\"@", &["$a Printed", "say Statement"]),
+        ("say @($a)", &["say Statement", "$a Printed"]),
+        (
+            "a ($b) $c",
+            &["a Statement", "$b Elsewhere", "$c Elsewhere"],
+        ),
+        (
+            "a \"$($b)\" (say ($c))",
+            &["$b Elsewhere", "a Statement", "say Elsewhere", "$c Printed"],
+        ),
+        ("a @\"\n$($b)\n\"@", &["$b Elsewhere", "a Statement"]),
+        ("[a]::b($c)", &["[a]::b Statement", "$c Elsewhere"]),
+        (
+            "say ([a]::b($c))",
+            &["say Statement", "[a]::b Printed", "$c Printed"],
+        ),
+        // A condition asks, and its block prints.
+        (
+            "if ($a) { $b } else { $c }",
+            &["$a Elsewhere", "$b Statement", "$c Statement"],
+        ),
+        (
+            "while ($a) { $b }\n$c",
+            &["$a Elsewhere", "$b Statement", "$c Statement"],
+        ),
+        (
+            "a | % { $b }",
+            &["a Statement", "% Statement", "$b Statement"],
+        ),
+        // A variable takes it, whatever stands between them.
+        ("$a = $b; $c", &["$b Kept", "$c Statement"]),
+        ("$a=($b); $c", &["$b Kept", "$c Statement"]),
+        ("$a = \"$($b)\"", &["$b Kept", "$() Kept \""]),
+        (
+            "$a = if ($b) { $c } else { $d }\n$e",
+            &["$b Kept", "$c Kept", "$d Kept", "$e Statement"],
+        ),
+        ("$a = b | c { $d }", &["b Kept", "c Kept", "$d Kept"]),
+        // A table takes it, and so does the program that is started.
+        (
+            "@{ a = $b; c = ($d) }",
+            &["@ Statement", "a Elsewhere", "c Elsewhere", "$d Elsewhere"],
+        ),
+        ("$a = @{ b = 1 }", &["@ Kept", "b Kept"]),
+        (
+            "start a ($b)",
+            &["$b Elsewhere", "start Statement", "a Untold"],
+        ),
+        // A string is a value where nothing calls it.
+        ("'a'", &["a Statement '"]),
+        ("\"a\" + 'b'", &["a Statement \""]),
+        ("$a = 'b'", &["b Kept '"]),
+        ("$a='b'", &["b Kept '"]),
+        ("'a=b' -f c", &["a=b Statement '"]),
+        // A here-string is told with its first quote.
+        ("@'\na\n'@", &["'\na Statement '"]),
+        ("@\"\na\n\"@", &["\"\na Statement \""]),
+        ("& 'a' 'b'", &["a Statement"]),
+        ("b | & \"a\"", &["b Statement", "a Statement"]),
+        // Behind what runs nothing an `&` calls, and behind a command it ends that one.
+        ("$a = & 'b' c; 'd'", &["b Statement", "d Statement '"]),
+        ("$a=& 'b'; $c", &["b Statement", "$c Statement"]),
+        ("$a = & \"b\" | c", &["b Statement", "c Statement"]),
+        ("$a += & \"b\"", &["$a Statement", "b Statement"]),
+        ("Return & 'b' c", &["Return Statement", "b Statement"]),
+        ("return a & 'b' c", &["return Statement", "b Statement '"]),
+        ("return a& 'b' c", &["return Statement", "b Statement '"]),
+        ("throw & 'b'", &["throw Statement", "b Statement"]),
+        ("exit & 'b'", &["exit Statement", "b Statement"]),
+        ("[a]$b = & 'c'", &["[a]$b Statement", "c Statement"]),
+        ("'$a=' & 'b'", &["$a= Statement '", "b Statement '"]),
+        ("a b= & 'c'", &["a Statement", "c Statement '"]),
+        (
+            "foreach ($a in & 'b' c) { $a }",
+            &[
+                "foreach Statement",
+                "$a Elsewhere",
+                "b Elsewhere",
+                "$a Statement",
+            ],
+        ),
+        ("$a = b & $c", &["b Kept", "$c Statement"]),
+        ("$a = b & 'c'", &["b Kept", "c Statement '"]),
+        // Behind a program that runs another one a string is no value.
+        ("sudo 'a' b", &["a Statement"]),
+        ("$x = sudo \"a\"", &["a Kept"]),
+        ("return 'a'", &["return Statement"]),
+        // A string assigns nothing.
+        ("\"$a = $b\"", &["$a = $b Statement \""]),
+        ("\"$a=$($b)\"", &["$b Printed", "$a=$() Statement \""]),
+        (
+            "\"$a;b=$c;d=$e\"; f",
+            &["$a;b=$c;d=$e Statement \"", "f Statement"],
+        ),
+        (
+            "say (\"$a = \" + ($b) + $c)",
+            &["say Statement", "$a =  Printed \"", "$b Printed", "+ Given"],
+        ),
+        (". 'a' b", &["a Statement"]),
+        ("'.' a", &[". Statement '"]),
+        (
+            "a & 'b'; 'c' && 'd'",
+            &[
+                "a Statement",
+                "b Statement '",
+                "c Statement '",
+                "d Statement '",
+            ],
+        ),
+        ("a'b'", &["ab Statement"]),
+    ] {
+        let judge = Heard(RefCell::new(Vec::new()));
+        commands::in_input(&raw(&json!(text)), Dialect::PowerShell, &judge);
+        assert_eq!(judge.0.into_inner(), heard, "{text}");
+    }
+    // No other shell is told so.
+    for (text, heard) in [
+        ("$(a) 'b' (c)", &["a Untold", "$() Untold", "c Untold"][..]),
+        (
+            "'a' & 'b'; if c; then d; fi",
+            &["a Untold", "b Untold", "c Untold", "d Untold", "fi Untold"],
+        ),
+        (". 'a'", &[". Untold"]),
+        ("pwsh -c \"'a'\"", &["pwsh Untold", "a Statement '"]),
+    ] {
+        let judge = Heard(RefCell::new(Vec::new()));
+        commands::in_input(&raw(&json!(text)), Dialect::Posix, &judge);
+        assert_eq!(judge.0.into_inner(), heard, "{text}");
+    }
+}
+
+/// The first program is that of the command, and none that a substitution among its words runs.
+#[test]
+fn the_first_program_of_a_text_is_that_of_its_command() {
+    for (text, program) in [
+        ("tee log", "tee"),
+        ("tee \"$(mktemp)\"", "tee"),
+        ("sudo tee -a \"$(pwd)/.env\" | cat", "tee"),
+        ("tee `pwd`/log", "tee"),
+        ("sed \"s/a/$(date)/\"", "sed"),
+        (
+            "docker login -u \"$(cat user.txt)\" --password-stdin",
+            "docker",
+        ),
+        ("A=\"$(cat a)\" docker login", "docker"),
+        ("A=$(date a) cat", "cat"),
+        ("A=`date a` cat", "cat"),
+        ("(cat)", "cat"),
+        ("$(cat a) b", "$()"),
+        ("", ""),
+    ] {
+        assert_eq!(
+            commands::first_program(text, Dialect::Posix),
+            program,
+            "{text}"
+        );
     }
 }
 

@@ -33,7 +33,7 @@ use std::time::Duration;
 
 use hive_core::name::RuleName;
 
-use crate::contract::{Answer, Answered, Ask};
+use crate::contract::{Answer, Answered, Ask, Can, Point};
 
 use super::{Ordered, Unreachables};
 
@@ -141,26 +141,28 @@ impl Asker {
         let mut way = lock(&self.way);
         if let Some(late) = &way.late {
             match late.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => return self.unreached(&ask, Unreached::Busy),
+                Err(mpsc::TryRecvError::Empty) => {
+                    return self.unreached(ask.point, ask.can, Unreached::Busy);
+                }
                 Ok(_) | Err(mpsc::TryRecvError::Disconnected) => way.late = None,
             }
         }
         let (answer, answered) = mpsc::channel();
-        let job = Job {
-            ask: ask.clone(),
-            answer,
-        };
-        if way.jobs.send(job).is_err() {
-            return self.unreached(&ask, Unreached::Gone);
+        let (point, can) = (ask.point, ask.can);
+        // The ask itself goes to the thread. A copy of one that carries a long result would take most of the bound.
+        if way.jobs.send(Job { ask, answer }).is_err() {
+            return self.unreached(point, can, Unreached::Gone);
         }
         match answered.recv_timeout(within) {
             Ok(Some(answer)) => Asked::Answered(answer),
-            Ok(None) => self.unreached(&ask, Unreached::Panicked),
+            Ok(None) => self.unreached(point, can, Unreached::Panicked),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 way.late = Some(answered);
-                self.unreached(&ask, Unreached::TooLong)
+                self.unreached(point, can, Unreached::TooLong)
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => self.unreached(&ask, Unreached::Gone),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.unreached(point, can, Unreached::Gone)
+            }
         }
     }
 
@@ -189,14 +191,14 @@ impl Asker {
 
     /// The answer of an ask that the list did not answer: what each rule on its point does when
     /// the node cannot be reached, by the list in force.
-    fn unreached(&self, ask: &Ask, why: Unreached) -> Asked {
-        let can_refuse = ask.can.and(ask.point.most()).refuse;
+    fn unreached(&self, point: Point, can: Can, why: Unreached) -> Asked {
+        let can_refuse = can.and(point.most()).refuse;
         Asked::Unreached {
             why,
             answer: self
                 .in_force()
                 .unreachables()
-                .answer(ask.point, Answered::Node, can_refuse),
+                .answer(point, Answered::Node, can_refuse),
         }
     }
 

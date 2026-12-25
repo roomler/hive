@@ -26,6 +26,7 @@ pub mod asker;
 pub mod defined;
 pub mod record;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -34,7 +35,7 @@ use hive_core::name::RuleName;
 use self::defined::Defined;
 use crate::contract::{
     Action, Answer, Answered, Ask, Done, Go, ListError, Matched, Point, Rule, RuleList,
-    SanitizerRules, Unreachable, Verdict,
+    SanitizerRules, StartsOn, Subject, Unreachable, Verdict,
 };
 
 /// Where a rule of the list comes from, as `hive rules` prints it.
@@ -166,7 +167,7 @@ impl Ordered {
     /// The answer to `ask`, as [`RuleList::answer`] gives it, which tells `asks` the name of each
     /// rule before it asks it.
     pub fn answer_telling(&self, ask: &Ask, mut asks: impl FnMut(&RuleName)) -> Answer {
-        let mut ask = ask.clone();
+        let mut ask = Cow::Borrowed(ask);
         let mut answer = Answer::go_on();
         let point = ask.point;
         let places = self.on.get(&point).map_or(&[][..], Vec::as_slice);
@@ -217,12 +218,31 @@ impl RuleList for Ordered {
     }
 }
 
+/// `ask` about another `subject`. The one that it is about now can be a result of many megabytes, so it is not copied
+/// with the rest.
+fn of_another(ask: &Ask, subject: Subject, starts_on: Option<StartsOn>) -> Ask {
+    Ask {
+        point: ask.point,
+        through: ask.through,
+        at: ask.at,
+        node: ask.node,
+        harness: ask.harness.clone(),
+        run: ask.run,
+        agent: ask.agent,
+        session: ask.session,
+        turn: ask.turn,
+        subject,
+        can: ask.can,
+        starts_on,
+    }
+}
+
 /// Applies a verdict: `Ok` with what became of it and the end of the answer where it ends it, and
 /// `Err` where the point, whoever asks or the rule cannot take it.
 fn apply(
     rule: &dyn Rule,
     verdict: &Verdict,
-    ask: &mut Ask,
+    ask: &mut Cow<'_, Ask>,
     answer: &mut Answer,
 ) -> Result<(Done, Option<Go>), ()> {
     if rule.reports_only() && *verdict != Verdict::Act(Action::Allow) {
@@ -256,8 +276,9 @@ fn apply(
         })),
         Action::Rewrite { with } if can.rewrite => {
             let starts_on = rule.starts_on(ask);
-            ask.subject = ask.subject.rewritten(with).ok_or(())?;
-            ask.starts_on = starts_on.or(ask.starts_on.take());
+            let subject = ask.subject.rewritten(with).ok_or(())?;
+            let starts_on = starts_on.or_else(|| ask.starts_on.clone());
+            *ask = Cow::Owned(of_another(ask, subject, starts_on));
             answer.rewritten = Some(with.clone());
             Ok(None)
         }

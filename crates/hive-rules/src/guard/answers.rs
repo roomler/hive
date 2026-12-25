@@ -8,7 +8,7 @@
 //! - a call that names the route `/v1/inbox/<item>/answer` or `/v1/inbox/<item>/defer`: anywhere
 //!   in the input of a class that reaches the network (`network`, `browser` and the tools of a
 //!   connector), and in a command of the class `execute`. The commands that search, print or record
-//!   a text may name it ([`words`]), and so may a here-document that is written into a file.
+//!   a text may name it (`words.rs`), and so may a here-document that is written into a file.
 //!
 //! Half of a character, as a cut text ends with, is read as a sign of its own, and the rest of the
 //! input is judged as it stands.
@@ -27,7 +27,7 @@
 //! [`READ_MOST`](commands::READ_MOST) bytes is not read, so that no call holds up the asks of another
 //! session.
 
-pub(crate) mod commands;
+pub mod commands;
 mod words;
 
 use hive_core::event::tool::ToolClass;
@@ -35,7 +35,7 @@ use hive_core::name::RuleName;
 use serde_json::Value;
 
 use crate::contract::{Action, Answered, Ask, Point, Rule, Runner, Subject, Unreachable, Verdict};
-use commands::{Dialect, Judge, Looked};
+use commands::{Dialect, Judge, Looked, Simple};
 
 /// The name of the rule in the list.
 pub const NAME: &str = "answers-are-the-persons";
@@ -131,8 +131,8 @@ impl Rule for AnswersAreThePersons {
 struct Answers;
 
 impl Judge for Answers {
-    fn command(&self, program: &str, words: &[&str], _: &[&str]) -> bool {
-        words::answers(program, words)
+    fn command(&self, command: &Simple<'_>) -> bool {
+        words::answers(command.program, command.words)
     }
 
     fn is_open_to(&self, program: &str) -> bool {
