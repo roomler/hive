@@ -422,6 +422,30 @@ fn a_clock_moved_back_while_a_job_asks_outside_writes_its_firing_at_its_beginnin
     assert_eq!(fired["data"]["began"], fired["at"]);
 }
 
+/// A job that wants its timer now is not started a second time while it runs, wherever the clock is
+/// set, and its next time follows by its rule.
+#[test]
+fn a_job_that_runs_is_not_started_beside_itself_by_a_clock_set_back() {
+    let (name, Want::Again(when)) = every_five("limits") else {
+        unreachable!("the job comes again");
+    };
+    let mut book = Book::new();
+    let mut driver = Driver::new(at(0), node());
+    let wants = vec![(name, Want::Now(when))];
+    let mut jobs = Jobs::of(wants, Run::Outside(Ask::Limits));
+    let first = look(&mut driver, &book, &mut jobs, at(30 * MINUTE));
+    take(&mut book, &first.batches);
+    let runs = look(&mut driver, &book, &mut jobs, at(31 * MINUTE));
+    assert_eq!(runs.outside.len(), 1);
+    assert_eq!(runs.outside[0].next, Some(at(36 * MINUTE)));
+    for minute in [10, 11, 12] {
+        let back = look(&mut driver, &book, &mut jobs, at(minute * MINUTE));
+        take(&mut book, &back.batches);
+        assert_eq!(back.outside, [], "at {minute}");
+    }
+    assert_eq!(jobs.runs, 1);
+}
+
 #[test]
 fn a_wish_whose_place_has_a_gap_in_its_tree_stops_the_driver() {
     let book = Book::new();

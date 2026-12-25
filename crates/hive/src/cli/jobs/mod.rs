@@ -25,6 +25,8 @@ use hive_orch::timers::book::Book;
 use hive_orch::timers::record::JobName;
 
 use super::code::Code;
+pub mod start;
+
 use super::look::{Fault, Look};
 use super::out::figure;
 use super::out::text::{Align, Column, Table, WIDTH, printable};
@@ -39,7 +41,7 @@ pub const COMMAND: Command = Command {
     about: "Hive's own jobs: what is due and what ran.",
     words: &[],
     clashes: &[],
-    subcommands: &[],
+    subcommands: &[start::COMMAND],
     run: Run::Parsed(run),
 };
 

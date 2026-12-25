@@ -46,6 +46,10 @@ impl Job for Limits {
         Want::Again(When::Every(self.every))
     }
 
+    fn by_hand(&self) -> bool {
+        true
+    }
+
     fn run(&mut self, firing: &Firing, seen: &Followers, now: Timestamp) -> Run {
         let _ = (firing, seen, now);
         ask(Ask::Limits)

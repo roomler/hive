@@ -64,7 +64,8 @@ fn a_home_without_jobs_toml_runs_no_job() {
             off("retention"),
             off("analysis"),
             off("cache"),
-            off("handoff")
+            off("handoff"),
+            off("proposals")
         ]
     );
     let set = Record::Set(Set {
@@ -94,6 +95,7 @@ fn a_file_that_does_not_read_keeps_every_job_off_and_says_why() {
         format!("{on}every = \"5x\"\n"),
         format!("{on}[retention]\nat = \"25:00\"\n"),
         format!("{on}[handoff]\nidle = \"0m\"\n"),
+        format!("{on}[proposals]\nevery = \"0m\"\n"),
     ];
     for text in &texts {
         let (settings, unread) = Settings::of_home(Some(text));
@@ -700,4 +702,83 @@ fn a_run_that_folds_without_a_pass_is_given_up_with_a_line_and_asked_no_more() {
         (name, Want::These(Vec::new()))
     );
     assert_eq!(jobs.folding(&group, &book, &seen), Vec::<String>::new());
+}
+
+/// The job `proposals` wants its first timer now and each further one an interval after the last
+/// firing: a week, or the length that the settings give.
+#[test]
+fn the_proposals_come_at_once_and_then_at_their_interval() {
+    let name: JobName = "proposals".parse().unwrap();
+    let of = |text: &str| {
+        let (settings, unread) = Settings::of_home(Some(text));
+        assert_eq!(unread, None, "{text}");
+        Jobs::of(&settings)
+    };
+    let week = 7 * 24 * 3_600_000;
+    for (text, every) in [
+        ("[proposals]\non = true\n", week),
+        ("[proposals]\non = true\nevery = \"2h\"\n", 2 * 3_600_000),
+    ] {
+        let mut jobs = of(text);
+        assert_eq!(jobs.names(), std::slice::from_ref(&name));
+        let when = When::Every(millis(every));
+        let (seen, mut book) = (Followers::new(), Book::new());
+        let want = |jobs: &Jobs, book: &Book| {
+            let wants = jobs.wants(book, &seen, at(0));
+            wants.into_iter().find(|(job, _)| job == &name).unwrap().1
+        };
+        assert_eq!(want(&jobs, &book), Want::Now(when.clone()));
+        let fires = Firing {
+            job: name.clone(),
+            ..firing()
+        };
+        assert_eq!(jobs.run(&fires, &seen, at(0)), Run::Outside(Ask::Propose));
+        let set = Record::Set(Set {
+            timer: fires.timer,
+            job: name.clone(),
+            key: None,
+            due: at(0),
+        });
+        book.take(at(0), Place::default(), [1; 16], set);
+        let fired = Record::Fired(crate::timers::record::Fired {
+            timer: fires.timer,
+            job: name.clone(),
+            due: at(0),
+            began: at(0),
+            late: None,
+            // One that failed waits for the next interval as well.
+            outcome: TimerOutcome::Failed,
+        });
+        book.take(at(0), Place::default(), [2; 16], fired);
+        assert_eq!(want(&jobs, &book), Want::Again(when.clone()));
+        jobs.start([name.clone()].into());
+        assert_eq!(want(&jobs, &book), Want::Now(when), "started by hand");
+        jobs.start(BTreeSet::new());
+        assert!(matches!(want(&jobs, &book), Want::Again(_)));
+    }
+}
+
+/// Only a job that is on and that comes at the times of a rule can be started by hand.
+#[test]
+fn a_job_is_started_by_hand_where_it_is_on_and_comes_at_a_rule() {
+    let text = "[limits]\non = true\n[analysis]\non = true\n[cache]\non = true\n";
+    let mut jobs = Jobs::of(&Settings::of_home(Some(text)).0);
+    for (name, startable) in [
+        ("limits", Ok(())),
+        ("analysis", Err(NotStarted::ByItself)),
+        ("cache", Err(NotStarted::ByItself)),
+        ("proposals", Err(NotStarted::Off)),
+        ("nothing", Err(NotStarted::Unknown)),
+    ] {
+        assert_eq!(jobs.startable(&name.parse().unwrap()), startable, "{name}");
+    }
+    // Retention, which this build keeps off, comes at a time of day.
+    let retention = Retention::of(&Settings::default()).expect("the settings read");
+    assert!(retention.by_hand());
+    let all: BTreeSet<JobName> = jobs.all().into_iter().collect();
+    assert_eq!(all.len(), 6);
+    jobs.start(all);
+    let now = |(_, want): &(JobName, Want)| matches!(want, Want::Now(_));
+    let wants = jobs.wants(&Book::new(), &Followers::new(), at(0));
+    assert_eq!(wants.iter().filter(|want| now(want)).count(), 1);
 }

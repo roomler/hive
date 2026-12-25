@@ -22,6 +22,11 @@
 //! fires once, late, and its next time follows that firing: Hive's own jobs never catch up on what
 //! they missed.
 //!
+//! Such a job may want its timer now, as one that the person starts by hand: a timer that is still to
+//! come is replaced by one that is due at the look, and one that is due, or that fires, stays. The next
+//! time of its rule then follows that firing. The driver holds such a wish back while the timer of the
+//! job is in flight, so that a clock set back starts no second one beside it.
+//!
 //! A look changes nothing: its steps are written by its caller, and the book changes only by the
 //! events that the store commits.
 
@@ -56,6 +61,9 @@ pub enum Want {
     Off,
     /// One timer of the installation, at the times of a rule.
     Again(When),
+    /// One timer of the installation, as [`Want::Again`], that is due now: a job that the person
+    /// started by hand, or one whose first firing waits for no interval.
+    Now(When),
     /// These timers, one for each place and key, as a job that watches sessions wants.
     These(Vec<Wish>),
 }
@@ -177,6 +185,23 @@ pub fn look(book: &Book, wants: &[(JobName, Want)], at: Look) -> Vec<Step> {
                 }
             }
             Want::Again(when) => look_again(book, job, when, &mine, at.now, &mut steps),
+            Want::Now(when) => match mine.iter().find(|(_, entry)| is_the_one(entry)) {
+                // It is due already, or it is firing.
+                Some((_, entry)) if entry.due <= at.now => {
+                    look_again(book, job, when, &mine, at.now, &mut steps);
+                }
+                _ => {
+                    for (timer, entry) in &mine {
+                        let why = if is_the_one(entry) {
+                            CancelWhy::Replaced
+                        } else {
+                            CancelWhy::Unwanted
+                        };
+                        steps.push(cancel(*timer, job, why));
+                    }
+                    steps.push(set(job, Place::default(), None, at.now));
+                }
+            },
             Want::These(wishes) => look_these(book, job, wishes, &mine, &mut steps),
         }
     }
@@ -207,6 +232,11 @@ pub fn look(book: &Book, wants: &[(JobName, Want)], at: Look) -> Vec<Step> {
     steps
 }
 
+/// Whether a timer is the one of a job that comes again: of the installation and of no key.
+pub(super) fn is_the_one(entry: &Entry) -> bool {
+    entry.place == Place::default() && entry.key.is_none()
+}
+
 /// The steps of a job that comes again: it keeps its one timer of the installation and of no key,
 /// sets it again where it is still to come and no longer keeps the rule, and cancels every other
 /// as unwanted.
@@ -220,7 +250,7 @@ fn look_again(
 ) {
     let mut kept = false;
     for (timer, entry) in mine {
-        let the_one = !kept && entry.place == Place::default() && entry.key.is_none();
+        let the_one = !kept && is_the_one(entry);
         if !the_one {
             steps.push(cancel(*timer, job, CancelWhy::Unwanted));
             continue;
