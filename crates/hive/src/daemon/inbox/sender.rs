@@ -114,6 +114,7 @@
 //! Whose an answer is).
 
 use hive_api::contract::error::{ErrorCode, Problem};
+use hive_core::finding::ProposalId;
 use hive_core::id::{AgentId, SessionId};
 use hive_core::needs::NeedsYouId;
 
@@ -129,7 +130,7 @@ pub enum Persons {
     Rules,
     /// A prompt into a session.
     Prompt(SessionId),
-    /// Another command on a session that Hive launches.
+    /// Another command: on a session that Hive launches, or on a proposal.
     Command(Commanded),
     /// The making of a one-time code, the first step on the way to the credential of a page.
     Code,
@@ -156,7 +157,7 @@ impl Persons {
     }
 }
 
-/// A command on a session that Hive launches, beside its prompt.
+/// A command on a session that Hive launches, beside its prompt, or the decision of a proposal.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Commanded {
     /// The launch of a new one.
@@ -169,6 +170,8 @@ pub enum Commanded {
     Rotate(AgentId),
     /// The return to this one, which ended.
     Continue(SessionId),
+    /// The decision of this proposal, by which Hive changes a file of the person.
+    Decide(ProposalId),
 }
 
 impl Commanded {
@@ -176,7 +179,7 @@ impl Commanded {
     pub fn starts(self) -> bool {
         match self {
             Self::Launch | Self::Rotate(_) | Self::Continue(_) => true,
-            Self::Interrupt(_) | Self::Stop(_) => false,
+            Self::Interrupt(_) | Self::Stop(_) | Self::Decide(_) => false,
         }
     }
 
@@ -188,6 +191,7 @@ impl Commanded {
             Self::Stop(_) => "stop",
             Self::Rotate(_) => "rotation",
             Self::Continue(_) => "return to a session",
+            Self::Decide(_) => "decision",
         }
     }
 
@@ -199,6 +203,7 @@ impl Commanded {
             Self::Stop(_) => "stops a session",
             Self::Rotate(_) => "rotates an agent",
             Self::Continue(_) => "goes on with a session that ended",
+            Self::Decide(_) => "decides a proposal",
         }
     }
 
@@ -207,7 +212,9 @@ impl Commanded {
         match self {
             Self::Launch => "launch again",
             Self::Rotate(_) => "rotate again",
-            Self::Interrupt(_) | Self::Stop(_) | Self::Continue(_) => "send it again",
+            Self::Interrupt(_) | Self::Stop(_) | Self::Continue(_) | Self::Decide(_) => {
+                "send it again"
+            }
         }
     }
 
@@ -218,7 +225,7 @@ impl Commanded {
             Self::Launch | Self::Rotate(_) | Self::Continue(_) => {
                 "Send it in a terminal that no session started"
             }
-            Self::Interrupt(_) | Self::Stop(_) => {
+            Self::Interrupt(_) | Self::Stop(_) | Self::Decide(_) => {
                 "Send it in a terminal that no session started, or in the web UI, which hive open opens there"
             }
         }
@@ -275,6 +282,9 @@ pub enum NotThePersons {
     /// It is this command, which starts a session, and the watch knows no process of this live session,
     /// which may have sent it.
     StartUnheld(Commanded, SessionId),
+    /// It is the decision of a proposal, and the watch knows no process of this live session, which may
+    /// have sent it.
+    DecisionUnheld(SessionId),
     /// It is this command on a session, and may come from the processes of a session whose harness
     /// runs as the process of this id with more rights than the daemon.
     CommandMayBeOfASession(Commanded, SessionId, u32),
@@ -400,6 +410,12 @@ impl NotThePersons {
             Self::StartUnheld(command, session) => {
                 return start_unheld(command, &[session], Learns::ByUse);
             }
+            Self::DecisionUnheld(session) => (
+                ErrorCode::CommandRefused,
+                format!(
+                    "The daemon does not know which process runs the session {session}, so the decision may come from there: send it in the web UI, which hive open opens."
+                ),
+            ),
             Self::CommandMayBeOfASession(command, session, process) => (
                 ErrorCode::CommandRefused,
                 format!(
@@ -517,8 +533,11 @@ pub fn not_the_persons(
             Some(NotThePersons::CommandUntold(command))
         }
         (Persons::Command(command), Whose::NoSession | Whose::Unplaced(..)) => unheld
-            .filter(|_| command.starts())
-            .map(|session| NotThePersons::StartUnheld(command, session))
+            .and_then(|session| match command {
+                Commanded::Decide(_) => Some(NotThePersons::DecisionUnheld(session)),
+                _ if command.starts() => Some(NotThePersons::StartUnheld(command, session)),
+                _ => None,
+            })
             .or_else(|| {
                 closed.map(|(session, process)| {
                     NotThePersons::CommandMayBeOfASession(command, session, process)
@@ -529,7 +548,9 @@ pub fn not_the_persons(
 
 /// Why a request for `asked` that carries the credential of a page is not taken as the person's, as
 /// [`not_the_persons`] says it, where it is asked about at all ([`Persons::asked_of_a_page`]). A sender
-/// that the system does not name is a browser on another machine, but where it starts a session.
+/// that the system does not name is a browser on another machine, but where it starts a session. The
+/// decision of a proposal is taken here also while the watch knows no process of a live session, so that
+/// the person has a way in which it is not refused.
 pub fn not_the_persons_by_a_page(
     whose: Whose,
     asked: Persons,
@@ -541,6 +562,7 @@ pub fn not_the_persons_by_a_page(
             not_the_persons(whose, asked, unheld, closed)
         }
         (_, Whose::Untold(_)) => None,
+        (Persons::Command(Commanded::Decide(_)), _) => not_the_persons(whose, asked, None, closed),
         _ => not_the_persons(whose, asked, unheld, closed),
     }
 }
@@ -564,6 +586,9 @@ pub fn not_placed(whose: Whose, asked: Persons) -> Option<String> {
         Persons::Command(Commanded::Rotate(agent)) => format!("a rotation of the agent {agent}"),
         Persons::Command(Commanded::Continue(session)) => {
             format!("the return to the session {session}")
+        }
+        Persons::Command(Commanded::Decide(proposal)) => {
+            format!("a decision of the proposal {proposal}")
         }
         Persons::Code | Persons::Page | Persons::Conversation => return None,
     };
@@ -599,6 +624,10 @@ mod tests {
 
     fn rotation() -> Commanded {
         Commanded::Rotate(AgentId::new(Timestamp::MIN, [8; RANDOM_BYTES]))
+    }
+
+    fn proposal() -> ProposalId {
+        ProposalId::new(Timestamp::MIN, [5; RANDOM_BYTES])
     }
 
     fn item() -> Persons {
@@ -886,6 +915,27 @@ mod tests {
                 Some("the web UI"),
             ),
             (
+                NotThePersons::CommandOfASession(Commanded::Decide(proposal()), session(1), 41),
+                ErrorCode::CommandRefused,
+                &[
+                    "The decision",
+                    "only the person decides a proposal",
+                    "a terminal that no session started, or in the web UI, which hive open opens there",
+                    session(1).to_string().as_str(),
+                ],
+                None,
+            ),
+            (
+                NotThePersons::DecisionUnheld(session(1)),
+                ErrorCode::CommandRefused,
+                &[
+                    "the decision",
+                    "in the web UI, which hive open opens",
+                    session(1).to_string().as_str(),
+                ],
+                Some("a terminal"),
+            ),
+            (
                 NotThePersons::CommandMayBeOfASession(Commanded::Launch, session(1), 41),
                 ErrorCode::CommandRefused,
                 &[
@@ -1045,6 +1095,40 @@ mod tests {
         }
     }
 
+    /// The decision of a proposal is refused to a session, and to a terminal while the watch knows no
+    /// process of a live one. The web UI is a way that is open then.
+    #[test]
+    fn a_decision_of_a_proposal_is_refused_to_a_session_and_the_web_ui_stays_open() {
+        let command = Commanded::Decide(proposal());
+        let asked = Persons::Command(command);
+        assert!(asked.asked_of_a_page());
+        let (own, other) = (Whose::Session(session(1), 41), Some(session(2)));
+        let of_a_session = Some(NotThePersons::CommandOfASession(command, session(1), 41));
+        for unheld in [None, other] {
+            assert_eq!(not_the_persons(own, asked, unheld, None), of_a_session);
+            assert_eq!(
+                not_the_persons_by_a_page(own, asked, unheld, None),
+                of_a_session
+            );
+        }
+        let not_placed = WHYS.map(|why| Whose::Unplaced(why, Around::Unread));
+        for whose in [Whose::NoSession].into_iter().chain(not_placed) {
+            assert_eq!(not_the_persons(whose, asked, None, None), None, "{whose:?}");
+            assert_eq!(
+                not_the_persons(whose, asked, other, None),
+                Some(NotThePersons::DecisionUnheld(session(2))),
+                "{whose:?}"
+            );
+            assert_eq!(not_the_persons_by_a_page(whose, asked, other, None), None);
+        }
+        for why in WHYS {
+            let whose = Whose::Untold(why);
+            let untold = Some(NotThePersons::CommandUntold(command));
+            assert_eq!(not_the_persons(whose, asked, None, None), untold, "{why:?}");
+            assert_eq!(not_the_persons_by_a_page(whose, asked, other, None), None);
+        }
+    }
+
     /// While a session runs with more rights than the daemon, a sender that was not placed and whose
     /// environment does not read may be its own, and is refused what only the person does. One of
     /// which the environment reads is taken, and so is one whose climb came to its end. Where no
@@ -1070,6 +1154,14 @@ mod tests {
             (
                 Persons::Command(Commanded::Stop(session(2))),
                 NotThePersons::CommandMayBeOfASession(Commanded::Stop(session(2)), session(1), 41),
+            ),
+            (
+                Persons::Command(Commanded::Decide(proposal())),
+                NotThePersons::CommandMayBeOfASession(
+                    Commanded::Decide(proposal()),
+                    session(1),
+                    41,
+                ),
             ),
             (
                 Persons::Code,
@@ -1183,6 +1275,10 @@ mod tests {
                 (
                     Commanded::Continue(session(3)),
                     format!("the return to the session {}", session(3)),
+                ),
+                (
+                    Commanded::Decide(proposal()),
+                    format!("a decision of the proposal {}", proposal()),
                 ),
             ] {
                 let said = not_placed(unplaced, Persons::Command(command)).expect("a line");

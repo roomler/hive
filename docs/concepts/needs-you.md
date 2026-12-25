@@ -197,7 +197,7 @@ This is a guard against an agent that answers in an ordinary way. It is no wall 
 - a session that Hive was never told of, as one of a profile without Hive's hooks. It launches, interrupts and stops as the person, and answers and prompts other sessions
 - a process that asks the keeper of a launched session itself, by the port and the token that the keeper wrote in the home. It can stop that session and write to it, and the daemon hears nothing of it
 
-The check stands before the answers of the inbox, before the confirmation of the standing rules, before the four commands on a session, which are a launch, a prompt, an interrupt and a stop, before the rotation of an agent and the return to a session, before the way to a page and before the command that sets a [budget](cost.md), and before nothing else. With the token, a session can still stop the daemon and send a hook. No agent launches a session yet.
+The check stands before the answers of the inbox, before the confirmation of the standing rules, before the four commands on a session, which are a launch, a prompt, an interrupt and a stop, before the rotation of an agent and the return to a session, before the way to a page, before the command that sets a [budget](cost.md) and before the command that decides a [proposal](optimizer.md), which no daemon serves yet, and before nothing else. A session is refused that decision, and so is a terminal while Hive knows no process of a session that runs. The web UI takes it then, so the person always has a way. With the token, a session can still stop the daemon and send a hook. No agent launches a session yet.
 
 ## Reused, and what Hive adds
 
