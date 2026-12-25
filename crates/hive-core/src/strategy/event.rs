@@ -34,7 +34,7 @@ use crate::event::{
     ReportKey, Source, Who, Why, account, agent, analysis, artifact, model_request, permission,
     route, schedule, session, task, template, tool, turn,
 };
-use crate::id::{AgentId, LoopId, NodeId, RunId, SessionId, TurnId, WorkspaceId};
+use crate::id::{AccountId, AgentId, LoopId, NodeId, RunId, SessionId, TurnId, WorkspaceId};
 use crate::name::HarnessName;
 use crate::needs::NeedsYouId;
 use crate::time::Duration;
@@ -761,6 +761,25 @@ pub fn generators() -> Vec<Generator> {
             account,
         });
     kinds.push(kind(profile));
+    // Only a skip has an end, and a new order is another order of the same accounts.
+    let skip = (
+        id(AccountId::new),
+        proptest::option::of(proptest::option::of(timestamp())),
+    )
+        .prop_map(|(account, skip)| account::SkipSet {
+            account,
+            skipped: skip.is_some(),
+            until: skip.flatten(),
+        });
+    kinds.push(kind(skip));
+    let order = proptest::collection::btree_set(id(AccountId::new), 2..=4)
+        .prop_map(|accounts| accounts.into_iter().collect::<Vec<_>>())
+        .prop_flat_map(|before| (Just(before.clone()).prop_shuffle(), Just(before)))
+        .prop_filter("an order that is the one before", |(order, before)| {
+            order != before
+        })
+        .prop_map(|(order, before)| account::Reordered { order, before });
+    kinds.push(kind(order));
     kinds.extend(secret_kinds());
     kinds.extend(rule_kinds());
     kinds.extend(needs_kinds());

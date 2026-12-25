@@ -450,6 +450,10 @@ kinds! {
     TaskItemUnchecked(task::ItemUnchecked),
     /// `steer.switched`
     SteerSwitched(steer::Switched),
+    /// `account.skip_set`
+    AccountSkipSet(account::SkipSet),
+    /// `account.reordered`
+    AccountReordered(account::Reordered),
     ; tests:
     /// `probe.made`, in its second version, which the tests read from its first by its upcast.
     Probe(tests::Probe),
@@ -905,6 +909,9 @@ pub enum EventError {
     Firing,
     /// A change of a profile whose account before is the account after.
     Profile,
+    /// A skip of an account that is taken back and has an end. Or a new order that does not hold the
+    /// accounts of the one before, each once, or that is the one before.
+    Accounts,
     /// A message from an agent to itself.
     Message,
     /// An artifact that says neither where it is nor what it holds, or that names its tasks out of
@@ -999,6 +1006,9 @@ impl fmt::Display for EventError {
             ),
             Self::Profile => f.write_str(
                 "a profile changes from one account to another, signed out being one of them",
+            ),
+            Self::Accounts => f.write_str(
+                "only a skip that is not taken back has an end, and a new order holds the accounts of the one before, each once, in another order",
             ),
             Self::Step => f.write_str(
                 "a step ends as its kind does: only a script names an exit and an output, and only a gate an answer",
@@ -1142,6 +1152,9 @@ impl EventError {
             ),
             Self::Profile => Across(
                 "a change of a profile goes from one account to another, a rule across the account before and the account after",
+            ),
+            Self::Accounts => Across(
+                "a skip that is taken back has no end, and a new order holds the accounts of the one before, each once, in another order, rules across the fields of the data",
             ),
             Self::Message => Across(
                 "an agent sends a message to an agent other than itself, a rule across the envelope and the data",
