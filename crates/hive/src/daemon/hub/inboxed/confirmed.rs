@@ -225,6 +225,79 @@ fn a_rule_takes_nothing_by_a_confirmation_that_is_not_the_last_one_of_the_log() 
     }
 }
 
+/// A job of the tick may wait in the line of the writer right behind a confirmation of the person, which takes a rule
+/// back or confirms the same rules anew. The hub knows of neither as it hands the job over, with the rules from before
+/// it. The job runs behind the confirmation, so it answers by nothing from before it.
+#[test]
+fn a_job_right_behind_a_confirmation_answers_nothing_by_the_rules_from_before_it() {
+    use hive_store::contract::Writer as _;
+
+    use crate::daemon::keep::{InMemory, Keeper as _, QUEUE_OF_JOBS};
+    for before in ["nothing", "the rule taken back", "the same rules"] {
+        let mut case = Case::new("confirmed-in-the-line");
+        let item = case.asks("shop/src");
+        let Case { hubbed, clock, .. } = &mut case;
+        confirms(hubbed, 1);
+        clock.advance(ms(60 * 60_000));
+        let mut rules = declared(hubbed).spelled();
+        if before == "the rule taken back" {
+            rules
+                .rules
+                .retain(|rule| rule.rule.as_str() != "half-an-hour");
+            assert_eq!(rules.rules.len(), 1, "the one that asks");
+        }
+        let mut later = of_kind(hubbed, "needs_you.rules_confirmed").remove(0);
+        later["id"] = json!(EventId::new(clock.now(), [7; RANDOM_BYTES]));
+        later["at"] = json!(clock.now());
+        later["data"]["rules"] = json!(rules.reference());
+
+        // The writer is held, so what is handed to it waits in its line.
+        let keeper = |store| {
+            let (keeper, running) = InMemory::start(store, QUEUE_OF_JOBS)?;
+            Ok((keeper.clone(), (keeper, running)))
+        };
+        let (line, _running) = hubbed.hub.hand_over(keeper).expect("a keeper");
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        let holds = line.try_run(move |_| Ok(held.recv().is_ok()), drop);
+        holds.expect("the line takes it");
+        if before != "nothing" {
+            let confirmation = line.try_run(
+                move |writer| {
+                    let put = writer.put(passed(rules.text().as_bytes()));
+                    put.expect("the store takes the body");
+                    writer.append(vec![later.to_string()]).map(drop)
+                },
+                drop,
+            );
+            confirmation.expect("the line takes it");
+        }
+        let job = hubbed.hub.fall_due().expect("the hub holds the rule due");
+        go.send(()).expect("the writer waits");
+        hubbed.hub.fell_due(job.kept_now());
+
+        let confirmed = of_kind(hubbed, "needs_you.rules_confirmed").len();
+        assert_eq!(confirmed, 1 + usize::from(before != "nothing"), "{before}");
+        let answered = of_kind(hubbed, "needs_you.answered").len();
+        assert_eq!(
+            answered,
+            usize::from(before == "nothing"),
+            "{before}: rule_takes in crates/hive/src/daemon/inbox.rs"
+        );
+        // The hub took the confirmation with the job, and the next tick answers by what it confirms.
+        while let Some(comparing) = hubbed.hub.rules_to_compare() {
+            drop(hubbed.hub.rules_compared(comparing.run()));
+        }
+        clock.advance(ms(45 * 60_000));
+        let again = hubbed.hub.fall_due().map(|job| job.kept_now());
+        assert_eq!(again.is_some(), before == "the same rules", "{before}");
+        if let Some(kept) = again {
+            hubbed.hub.fell_due(kept);
+        }
+        let is_taken = matches!(stands(hubbed, item), State::Taken(_));
+        assert_eq!(is_taken, before != "the rule taken back", "{before}");
+    }
+}
+
 #[test]
 fn a_confirmation_of_other_rules_than_those_declared_is_a_conflict_and_writes_nothing() {
     let (mut hubbed, _) = declaring();
