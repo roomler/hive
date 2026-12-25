@@ -374,6 +374,7 @@ const FORMS: &[(&str, Asks)] = &[
         Asks::Left("it prints what the project files say, and no file holds a value of the vault"),
     ),
     ("rules", Asks::With(&["rules"])),
+    ("sanitize", Asks::With(&["sanitize {brief}"])),
     ("check", Asks::With(&["check"])),
     ("db check", Asks::With(&["db check"])),
     (
@@ -940,6 +941,10 @@ impl Ids {
             BTreeSet::new()
         };
         let archive = |kind: &str| [place.archive(kind).display().to_string()].into();
+        // A file of an archive that holds the value.
+        let brief = place
+            .archive("coordinator")
+            .join("shop/workers/W-1/brief.md");
         let of = BTreeMap::from([
             ("run", named("run")),
             ("agent", named("agent")),
@@ -951,6 +956,7 @@ impl Ids {
             ("handoffs", archive("handoffs")),
             ("coordinator", archive("coordinator")),
             ("registry", archive("registry")),
+            ("brief", [brief.display().to_string()].into()),
             ("port", [api.port.to_string()].into()),
         ]);
         Self { serves, of }
