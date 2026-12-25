@@ -32,6 +32,9 @@ pub const CONFIRM: &str = "/v1/inbox/rules/confirm";
 /// What the confirmation is called where its end is said.
 pub const WHAT: &str = "the confirmation of the standing rules";
 
+/// What is said once the daemon took it, in the words of the web UI.
+pub const TAKEN: &str = "The standing rules are confirmed.";
+
 /// The question. What a yes does is said by the rules, in their last lines. The question counts of it only the
 /// folders that it takes out of what was confirmed ([`Shown::falls`]).
 pub const QUESTION: &str = "Confirm the standing rules as a whole, as you read them? A yes does what you read at their end, under WHAT A YES DOES.";
@@ -485,6 +488,10 @@ impl Panel for Rules {
         }
         .min(last);
         PanelStep::Stay
+    }
+
+    fn taken(&self) -> Option<&'static str> {
+        Some(TAKEN)
     }
 
     fn passed(&mut self, key: Key) -> bool {

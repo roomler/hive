@@ -691,7 +691,7 @@ fn told(item: &Value, lines: &[Line]) -> BTreeSet<String> {
                 "takes"
             }
             words if words == yes::OPENS => "kept",
-            "It takes these projects out of what was confirmed. No rule answers in them already:" => {
+            "It takes these projects out of what was confirmed. No rule answers in them now either:" => {
                 "leaves"
             }
             "It changes nothing: all of this was confirmed already." => "nothing",

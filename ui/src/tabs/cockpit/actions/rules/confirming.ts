@@ -144,7 +144,8 @@ export class Confirming {
     const wrong = (words: string): void => void word.says("wrong", words);
     if (!(error instanceof Refused)) return wrong(`The daemon did not answer. ${MAY_STAND}`);
     const said = error.problem?.message ?? `The daemon answered ${error.status}.`;
-    if (error.again || (error.status >= 500 && error.status !== 501)) return wrong(`${said} ${MAY_STAND}`);
+    // A daemon that is busy did nothing. It says nothing of a send before that got no answer (`again`).
+    if (error.again || (error.status >= 500 && error.status !== 501 && error.problem?.error !== "busy")) return wrong(`${said} ${MAY_STAND}`);
     if (error.status === 501) return wrong(NOT_YET);
     if (error.status === 422) {
       wrong(`Nothing was confirmed. ${said}`);

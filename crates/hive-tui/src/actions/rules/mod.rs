@@ -766,7 +766,12 @@ fn declared_project(
             "ANOTHER PROJECT stood at this path when the rules were confirmed, of the id {other}. What was confirmed for that one is not confirmed for this one."
         ));
     }
-    stopped(page, claimed_by.as_deref(), not_loaded.as_deref());
+    stopped(
+        page,
+        claimed_by.as_deref(),
+        not_loaded.as_deref(),
+        "as they stand in this list",
+    );
     if let Some(was) = was {
         page.says("BEFORE, as it was confirmed:");
         page.looked_through(false, |page| spelled_project(page, was));
@@ -806,11 +811,16 @@ fn gone_project(page: &mut Page, project: &GoneProject) {
     page.says("Project, as it was confirmed:");
     page.looked_through(false, |page| spelled_project(page, was));
     page.says("No declared rule brings it into the list now, or Hive does not know it any more. No rule answers in it.");
-    stopped(page, claimed_by.as_deref(), not_loaded.as_deref());
+    stopped(
+        page,
+        claimed_by.as_deref(),
+        not_loaded.as_deref(),
+        "which takes this project out",
+    );
 }
 
-/// What keeps every rule from answering in a project.
-fn stopped(page: &mut Page, claimed_by: Option<&str>, not_loaded: Option<&str>) {
+/// What keeps every rule from answering in a project. `how` says what a yes confirms where a folder is gone.
+fn stopped(page: &mut Page, claimed_by: Option<&str>, not_loaded: Option<&str>, how: &str) {
     page.looked_through(false, |page| {
         if let Some(file) = claimed_by {
             page.with(
@@ -820,7 +830,9 @@ fn stopped(page: &mut Page, claimed_by: Option<&str>, not_loaded: Option<&str>) 
         }
         if let Some(place) = not_loaded {
             page.with(
-                "STOPPED: this folder or file of it does not load, so no rule answers in it or under it. Mend a file that does not read. Bring back a folder that is gone, or confirm the rules again, which leaves it out:",
+                format!(
+                    "STOPPED: this folder or file of it does not load, so no rule answers in it or under it. Mend a file that does not read. Bring back a folder that is gone, or confirm the rules again, {how}:"
+                ),
                 place,
             );
         }

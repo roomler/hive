@@ -353,6 +353,13 @@ fn the_end_of_a_yes_that_was_left_is_not_taken_for_that_of_the_next() {
             .last()
             .contains("the standing rules that your files")
     );
+    // What the person has to see to stands first, and a key goes on to the other.
+    drives.key(Key::Char('v'));
+    let stands = drives.screen.last();
+    assert!(
+        stands.contains("The standing rules are confirmed."),
+        "{stands}"
+    );
 }
 
 #[test]
