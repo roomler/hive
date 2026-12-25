@@ -197,6 +197,19 @@ pub struct AnswerInForce {
     pub choice: Option<u32>,
 }
 
+impl AnswerInForce {
+    /// The answer that `event` records, given `by` the person or a standing rule. A later revision
+    /// adds what more it says, so whoever makes one makes it here.
+    pub fn new(event: EventId, by: Decider, at: Timestamp, choice: Option<u32>) -> Self {
+        Self {
+            event,
+            by,
+            at,
+            choice,
+        }
+    }
+}
+
 /// A standing rule that will take the recommendation of an item, and when.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct RuleTakes {

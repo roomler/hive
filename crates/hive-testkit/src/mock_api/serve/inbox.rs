@@ -141,12 +141,7 @@ pub fn items(
                 } else {
                     ItemState::Answered
                 };
-                view.answer = Some(AnswerInForce {
-                    event: event.id,
-                    by,
-                    at: event.at,
-                    choice: answered.choice,
-                });
+                view.answer = Some(AnswerInForce::new(event.id, by, event.at, answered.choice));
                 if let Some(said) = &mut view.said {
                     said.answer = answered.text.as_ref().map(|_| Words::of(ANSWERED));
                 }
