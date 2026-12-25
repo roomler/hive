@@ -460,6 +460,20 @@ impl World {
     /// The facts of a spawn of the session 31 at `at`. They are read twice, by the lines of cost and by the
     /// sums that are kept of them, and say the same.
     pub fn facts(&self, at: Timestamp) -> Result<Facts, NoFacts> {
+        let (facts, by_the_sums) = self.asks(|around| facts(session_id(31), at, around));
+        let said = |facts: &Result<Facts, NoFacts>| {
+            let facts = facts.as_ref().ok()?;
+            Some((facts.spent(), facts.unplaced().clone()))
+        };
+        if let Some(by_the_sums) = &by_the_sums {
+            assert_eq!(said(by_the_sums), said(&facts), "both sums say the same");
+        }
+        facts
+    }
+
+    /// What `ask` says of what the daemon knows here: by the lines of cost, and by the sums that are kept of
+    /// them, where the lines read.
+    pub fn asks<T>(&self, ask: impl Fn(&Around<'_>) -> T) -> (T, Option<T>) {
         let (mut tree, mut told) = (Tree::default(), Told::default());
         let store = self.log(&[&*self.folded, &*self.lost].concat());
         rebuild(&mut tree, &store.reader()).expect("the store in memory reads");
@@ -512,42 +526,34 @@ impl World {
         let kept = Keeper::holding(self.lines(), &line, &Zone::utc(), runs);
         let of = |kept: Option<Kept<'_>>,
                   lines: &dyn Fn(Option<Timestamp>) -> Result<_, Problem>| {
-            facts(
-                session_id(31),
-                at,
-                &Around {
-                    launched: self.launched,
-                    tree: &tree,
-                    told: &told,
-                    stands: &stands,
-                    projects: trees.last().expect("the tree of the files"),
-                    held: &held,
-                    all: self.all,
-                    accounts: &Self::accounts(),
-                    prices: Some(&self.prices()),
-                    zone: &Zone::utc(),
-                    harnesses: core::slice::from_ref(&harness),
-                    agent: self.agent,
-                    answered: self.answered.clone(),
-                    tested: tested.as_ref(),
-                    kept,
-                    lines,
-                    types: &|| types::of(&Disk, Some(&self.place()), Some(&self.config()), &[]),
-                },
-            )
+            ask(&Around {
+                launched: self.launched,
+                tree: &tree,
+                told: &told,
+                gives: None,
+                stands: &stands,
+                projects: trees.last().expect("the tree of the files"),
+                held: &held,
+                all: self.all,
+                accounts: &Self::accounts(),
+                prices: Some(&self.prices()),
+                zone: &Zone::utc(),
+                harnesses: core::slice::from_ref(&harness),
+                agent: self.agent,
+                answered: self.answered.clone(),
+                tested: tested.as_ref(),
+                kept,
+                lines,
+                types: &|| types::of(&Disk, Some(&self.place()), Some(&self.config()), &[]),
+            })
         };
-        let facts = of(None, &lines);
-        if !self.no_spend {
-            let by_the_sums = of(Some(kept.as_it_is()), &|_| {
+        let by_the_lines = of(None, &lines);
+        let by_the_sums = (!self.no_spend).then(|| {
+            of(Some(kept.as_it_is()), &|_| {
                 panic!("the sums that are kept say it")
-            });
-            let said = |facts: &Result<Facts, NoFacts>| {
-                let facts = facts.as_ref().ok()?;
-                Some((facts.spent(), facts.unplaced().clone()))
-            };
-            assert_eq!(said(&by_the_sums), said(&facts), "both sums say the same");
-        }
-        facts
+            })
+        });
+        (by_the_lines, by_the_sums)
     }
 
     fn lines(&self) -> Vec<CostLine> {

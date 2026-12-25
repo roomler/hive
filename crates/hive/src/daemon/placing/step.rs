@@ -20,6 +20,8 @@
 //! - **A worker that is weighed at the price of another model**, since its own has none, and the
 //!   definitions of types that do not read are said on the standard error as well, each once a minute
 //!   ([`Unplaced::weighed`], [`Unplaced::unread`]). The log has no field for either.
+//! - **A launch** asks the router at the level of the same rule ([`level_of_launch`]), and its events are made
+//!   here as those of a worker are (`super::launch::events`).
 //! - **A session in a version of its harness that Hive was not tested with** is asked nothing, so no rule
 //!   and no budget holds a worker there, also one that is reached. The daemon says so of each session that
 //!   Hive launched, at its first hook that finds the rule in the list ([`Untested`]), until a hook of it states
@@ -49,14 +51,16 @@ use hive_core::name::RuleName;
 use hive_core::placement::{AccountRef, DialSetting};
 use hive_core::time::Timestamp;
 use hive_router::budget::{Budget, HELD_FOR, Place};
-use hive_rules::contract::{Action, Ask, Go, Matched, Point, Subject, Verdict};
-use hive_rules::list::Ordered;
+use hive_rules::contract::{Action, Ask, Go, Matched, Point, Subject, Through, Verdict};
 use hive_rules::list::asker::{Asked, Unreached};
+use hive_rules::list::{Ordered, Origin};
 use hive_store::projections::cost::Cost;
 use hive_store::projections::cost::day::Zone;
+use serde_json::value::RawValue;
 
 use super::budgets::Told;
 use super::desk::{Desk, Went, stopped, unheld};
+use super::launch::ToPlace;
 use super::worker::NoFacts;
 use crate::cli::hook::starts_workers;
 use crate::daemon::ruled::{NotReached, SAID_EVERY_MS, late};
@@ -64,6 +68,7 @@ use crate::enforce::record::{ReachedBudget, Refusal};
 use crate::enforce::worker::Record;
 use crate::enforce::{NAME, NOTE, SCRIPT, SPAWNS};
 use crate::rules::hook::{Decided as Asking, NotRecorded, decisions};
+use crate::rules::start::HELD;
 
 /// The tools at whose call the router is asked: those that spawn a worker, and the one that runs a script
 /// that does.
@@ -90,6 +95,39 @@ pub fn level_of(ask: &Ask, list: &Ordered, desk: &Desk) -> Option<Level> {
     let mut rules = list.rules();
     let (rule, _) = rules.find(|(rule, _)| rule.name().as_str() == NAME)?;
     desk.level_of(rule.as_ref(), ask)
+}
+
+/// The level at which the router in `list` holds the launch `asked` at `now`: the one that its rule says to
+/// `desk` of any call that spawns a worker, since the list does not say it. Without the rule it is `Shadow`.
+/// `None` where the list stands in for a file of rules that is refused (`crate::rules::start`): that file may
+/// set a level, and nobody knows which.
+pub fn level_of_launch(
+    asked: &ToPlace,
+    now: Timestamp,
+    list: &Ordered,
+    desk: &Desk,
+) -> Option<Level> {
+    let mut rules = list.rules();
+    if rules.any(|(rule, origin)| matches!(origin, Origin::BuiltIn) && rule.name().as_str() == HELD)
+    {
+        return None;
+    }
+    if !holds(list) {
+        return Some(Level::Shadow);
+    }
+    let call = ExternalId::from_reported(SPAWNS[0])
+        .ok()
+        .zip(RawValue::from_string("{}".to_owned()).ok());
+    let said = call.and_then(|(tool, input)| {
+        let class = None;
+        let subject = Subject::ToolCall { tool, class, input };
+        let point = Point::ToolAboutToRun;
+        let mut ask = Ask::new(point, Through::Hook, now, asked.node, subject);
+        ask.session = Some(asked.session);
+        level_of(&ask, list, desk)
+    });
+    // A rule that says no level holds as much as it can.
+    Some(said.unwrap_or(Level::Enforce))
 }
 
 /// Whether what is held for a worker whose call was fired at `fired` still counts at `now`: a hold ends by
@@ -209,7 +247,11 @@ pub struct Stood {
 }
 
 /// The event of `data` where `stood`, made by Hive, at `at`.
-fn event(
+///
+/// # Errors
+///
+/// As [`of_refusal`].
+pub fn event(
     stood: Stood,
     at: Timestamp,
     data: Data,
@@ -645,7 +687,9 @@ mod tests {
     use hive_core::clock::{Entropy, NoEntropy};
     use hive_core::event::budget::BudgetPlace;
     use hive_core::id::RANDOM_BYTES;
-    use hive_rules::contract::{Answer, Point, SanitizerRules, Through};
+    use hive_rules::contract::{
+        Answer, Answered, Point, Rule, Runner, SanitizerRules, Through, Unreachable, Verdict,
+    };
     use hive_store::contract::{MemoryStore, Store, StoreId, Writer, rebuild};
 
     use serde_json::value::RawValue;
@@ -658,6 +702,60 @@ mod tests {
 
     /// Where the rules are stated.
     const RULES: &str = "the module doc of crates/hive/src/daemon/placing/step.rs";
+
+    /// A rule under the name of the router that says no level.
+    struct Silent(RuleName);
+
+    impl Rule for Silent {
+        fn name(&self) -> &RuleName {
+            &self.0
+        }
+        fn points(&self) -> &[Point] {
+            &[Point::ToolAboutToRun]
+        }
+        fn runs(&self) -> Runner {
+            Runner::Code
+        }
+        fn reports_only(&self) -> bool {
+            false
+        }
+        fn unreachable(&self) -> Unreachable {
+            Unreachable::Open
+        }
+        fn answered(&self) -> Answered {
+            Answered::Home
+        }
+        fn evaluate(&self, _: &Ask) -> Option<Verdict> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_rule_of_the_router_that_says_no_level_holds_a_launch_as_enforce_does() {
+        let asked = ToPlace {
+            project: project_id(2),
+            role: None,
+            tier: None,
+            node: super::super::world::node(),
+            run: run_id(101),
+            opens: true,
+            cap: None,
+            agent: agent_id(101),
+            session: session_id(101),
+        };
+        let level = |rules: Vec<Arc<dyn Rule>>| {
+            let list = Ordered::of(SanitizerRules::of_this_build(), rules, Vec::new());
+            let list = list.expect("the list of a test");
+            level_of_launch(&asked, at(10), &list, &Desk::default())
+        };
+        assert_eq!(level(Vec::new()), Some(Level::Shadow), "{RULES}");
+        let silent = Silent(NAME.parse().expect("a name of a rule"));
+        assert_eq!(
+            level(vec![Arc::new(silent)]),
+            Some(Level::Enforce),
+            "{RULES}"
+        );
+    }
 
     /// Randomness that counts, so that each id is another.
     #[derive(Default)]

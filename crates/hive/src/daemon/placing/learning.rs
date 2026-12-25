@@ -60,9 +60,8 @@ impl Unlearned {
     /// whose place the tree does not know yet stays to be asked.
     fn places(&mut self, tree: &Tree, here: NodeId) -> Vec<(Place, BTreeSet<(RunId, ProjectId)>)> {
         let of_tree = || {
-            let agents = (tree.runs().into_iter()).flat_map(|run| tree.agents(run.id));
-            let sessions = agents.flat_map(|node| tree.sessions(node.agent.id));
-            sessions.map(|session| session.id).collect()
+            let runs = tree.runs().into_iter();
+            runs.flat_map(|run| sessions_of(tree, run.id)).collect()
         };
         let sessions = self.sessions.get_or_insert_with(of_tree);
         let mut places: BTreeMap<WorkspaceId, (Place, BTreeSet<(RunId, ProjectId)>)> =
@@ -93,6 +92,20 @@ impl Unlearned {
         });
         places.into_values().collect()
     }
+}
+
+/// The sessions of the agents of a run.
+fn sessions_of(tree: &Tree, run: RunId) -> impl Iterator<Item = SessionId> {
+    let agents = tree.agents(run).into_iter();
+    let sessions = agents.flat_map(move |node| tree.sessions(node.agent.id));
+    sessions.map(|session| session.id)
+}
+
+/// The places that the sessions of a run work in or worked in, as the log shows them. One of them may stand there
+/// several times.
+pub fn places_of(tree: &Tree, run: RunId) -> impl Iterator<Item = Place> {
+    let placements = sessions_of(tree, run).flat_map(move |session| tree.placements(session));
+    placements.filter_map(move |(_, placement)| tree.place(placement.workspace()))
 }
 
 /// The places that are to be read, and where what they say goes.

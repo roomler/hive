@@ -114,6 +114,8 @@ pub struct Around<'a> {
     pub tree: &'a Tree,
     /// The budgets that the person set.
     pub told: &'a Told,
+    /// The budget that a launch gives its run, which its job writes and the log does not hold yet.
+    pub gives: Option<Budget>,
     /// The definition files that stand for the place of the session.
     pub stands: &'a Stands,
     /// The project tree of the daemon, with the project of the work that is filed nowhere. A tree of the
@@ -244,6 +246,91 @@ pub fn facts(session: SessionId, at: Timestamp, around: &Around<'_>) -> Result<F
     let rules = levels
         .as_ref()
         .map(|levels| Rules::new(levels.policy(&price)));
+    let of = weighing((run, project), (&runs, runs_whole), at, around)?;
+    let types = if of.budgets.is_empty() {
+        Types::default()
+    } else {
+        (around.types)()
+    };
+    Ok(Facts {
+        session,
+        at,
+        launched: around.launched,
+        agent: around.agent,
+        parent: around.agent.unwrap_or(own_agent),
+        placement,
+        runs,
+        runs_whole,
+        projects: of.projects,
+        rules,
+        tested: around.tested.cloned(),
+        pins: levels.as_ref().map(pins).unwrap_or_default(),
+        files: of.files,
+        unread: of.unread,
+        accounts: around.accounts.to_vec(),
+        budgets: of.budgets,
+        zone: around.zone.clone(),
+        prices: around.prices.cloned(),
+        harnesses: around.harnesses.to_vec(),
+        spends: of.spends,
+        model,
+        types,
+        left: of.left,
+        unplaced: of.unplaced,
+        uncapped: of.uncapped,
+        all: around.all,
+    })
+}
+
+/// What holds a piece of work at one time, and what was spent of it.
+#[derive(Clone, Debug)]
+pub struct Weighing {
+    /// The projects that hold the work, its own first.
+    pub projects: Vec<ProjectId>,
+    /// What the files of those say.
+    pub files: Vec<Limited>,
+    /// The problems of the files where the limits are not known.
+    pub unread: Option<Vec<problem::Problem>>,
+    /// The budgets that hold it, or may hold it.
+    pub budgets: Vec<Budget>,
+    /// What was spent of them, or nothing where there is none.
+    pub spends: Spends,
+    /// [`Facts::left`].
+    pub left: Vec<ProjectId>,
+    /// The projects that no file and no tree ever gave, whose work of the day a budget may lack.
+    pub unplaced: BTreeSet<ProjectId>,
+    /// Those of a run above the work, whose files may cap it.
+    pub uncapped: BTreeSet<ProjectId>,
+}
+
+/// What holds work of the run `run` of `project`, whose line of runs is `runs`, that one first, at the time
+/// `at` of the daemon. The log need not hold a start of `run`, as before a launch that opens it: nothing was
+/// spent in it then.
+///
+/// # Errors
+///
+/// Where what was spent does not read.
+pub fn weighing(
+    (run, project): (RunId, ProjectId),
+    (runs, runs_whole): (&[RunId], bool),
+    at: Timestamp,
+    around: &Around<'_>,
+) -> Result<Weighing, NoFacts> {
+    let known = Runs {
+        tree: around.tree,
+        told: around.told,
+    };
+    let started = |run: RunId| known.started(run);
+    let above = |run: RunId| known.above(run);
+    // The runs that may have spent something.
+    let is_new = started(run).is_none();
+    let of_log = &runs[usize::from(is_new)..];
+    let snapshot = &around.stands.snapshot;
+    let own = around.stands.own.as_ref();
+    let prices = Prices {
+        table: around.prices,
+        at,
+    };
     let projects = around.held.of(run, project);
     let (files, unread) = limits(snapshot, &projects, (own, &around.stands.mains));
     // The budgets of other work are left out, however many there are. One of any run may be that of a run
@@ -255,10 +342,12 @@ pub fn facts(session: SessionId, at: Timestamp, around: &Around<'_>) -> Result<F
         Place::Account(_) => true,
     };
     let mut budgets = around.told.budgets(around.accounts, holds);
+    budgets.extend(around.gives);
     budgets.extend(of_days(&files));
-    for one in &runs {
+    for one in runs {
         // The cap of a run stands in the files of the projects that hold its own work.
-        let Some(of) = started(*one).map(|run| run.project) else {
+        let of = (*one == run).then_some(project);
+        let Some(of) = of.or_else(|| Some(started(*one)?.project)) else {
             continue;
         };
         if (*one, of) == (run, project) {
@@ -275,20 +364,20 @@ pub fn facts(session: SessionId, at: Timestamp, around: &Around<'_>) -> Result<F
         }
     }
     let mut unplaced = BTreeSet::new();
-    let (spends, types) = if once.is_empty() {
-        (Spends::default(), Types::default())
+    let spends = if once.is_empty() {
+        Spends::default()
     } else {
-        let of_run = |one: &Budget| matches!(one.place, Place::Run(run) if runs.contains(&run));
+        let of_run = |one: &Budget| matches!(one.place, Place::Run(run) if of_log.contains(&run));
         let of_project = |one: &Budget| matches!(one.place, Place::Project(_));
         let is_of_project = once.iter().any(of_project);
         let asked = Asked {
             day: around.zone.day(at),
-            runs: &runs,
+            runs: of_log,
             projects: &projects,
             held: around.held,
         };
         let kept = (around.kept).and_then(|kept| Some((kept, kept.spends(asked, known, prices)?)));
-        let spends = if let Some((kept, spends)) = kept {
+        if let Some((kept, spends)) = kept {
             if is_of_project {
                 unplaced.extend(kept.projects_on(asked.day));
             }
@@ -308,8 +397,7 @@ pub fn facts(session: SessionId, at: Timestamp, around: &Around<'_>) -> Result<F
                 unplaced.extend(lines.iter().filter(of_today).map(|line| line.project));
             }
             Spends::of(&lines, &above, around.held, around.zone, prices)
-        };
-        (spends, (around.types)())
+        }
     };
     let over = runs.iter().skip(1).filter_map(|one| started(*one));
     let mut uncapped: BTreeSet<ProjectId> = over.map(|run| run.project).collect();
@@ -325,33 +413,15 @@ pub fn facts(session: SessionId, at: Timestamp, around: &Around<'_>) -> Result<F
         let limits = |of: &Limited| of.project == *one && of.files.iter().any(of_file);
         once.iter().any(budget) || files.iter().any(limits)
     });
-    Ok(Facts {
-        session,
-        at,
-        launched: around.launched,
-        agent: around.agent,
-        parent: around.agent.unwrap_or(own_agent),
-        placement,
-        runs,
-        runs_whole,
+    Ok(Weighing {
         projects,
-        rules,
-        tested: around.tested.cloned(),
-        pins: levels.as_ref().map(pins).unwrap_or_default(),
         files,
         unread,
-        accounts: around.accounts.to_vec(),
         budgets: once,
-        zone: around.zone.clone(),
-        prices: around.prices.cloned(),
-        harnesses: around.harnesses.to_vec(),
         spends,
-        model,
-        types,
         left,
         unplaced,
         uncapped,
-        all: around.all,
     })
 }
 
@@ -402,6 +472,47 @@ fn limits(
         }
     }
     (files, (!unread.is_empty()).then_some(unread))
+}
+
+/// The places whose budgets hold work of these runs and projects on `account`, where the person's list
+/// `accounts` names that one.
+pub fn places(
+    (runs, projects): (&[RunId], &[ProjectId]),
+    account: Option<&AccountRef>,
+    accounts: &[Account],
+) -> Vec<Place> {
+    let runs = runs.iter().copied().map(Place::Run);
+    let projects = projects.iter().copied().map(Place::Project);
+    let account = account.map(|named| listed(accounts, named));
+    let account = account.and_then(|named| match named {
+        AccountRef::Listed { account } => Some(Place::Account(account)),
+        AccountRef::Fingerprint { .. } => None,
+    });
+    runs.chain(projects).chain(account).collect()
+}
+
+/// What nobody could hold a piece of `work`, a worker or a launch, to since a project has no place yet:
+/// `unasked` where the place of a run was not asked, and what [`Weighing::unplaced`] and
+/// [`Weighing::uncapped`] name.
+pub fn without_a_place(
+    work: &str,
+    unasked: Option<&str>,
+    (unplaced, uncapped): (&BTreeSet<ProjectId>, &BTreeSet<ProjectId>),
+) -> Option<String> {
+    let mut said = Vec::from_iter(unasked.map(str::to_owned));
+    if !unplaced.is_empty() {
+        said.push(format!(
+            "Hive has read no file of {}, so the budgets of this {work} may lack what was spent there today.",
+            names(unplaced)
+        ));
+    }
+    if !uncapped.is_empty() {
+        said.push(format!(
+            "Hive has read no file of {}, where a run above this one works, so the {work} was not held to any cap that it may set.",
+            names(uncapped)
+        ));
+    }
+    (!said.is_empty()).then(|| said.join(" "))
 }
 
 /// The most projects that are named in one sentence.
@@ -534,14 +645,8 @@ impl Facts {
     /// The places whose budgets hold the worker: its runs, its projects, and the account of its
     /// session, where the person's list names it.
     pub fn places(&self) -> Vec<Place> {
-        let runs = self.runs.iter().copied().map(Place::Run);
-        let projects = self.projects.iter().copied().map(Place::Project);
-        let account = account_of(&self.placement).map(|named| listed(&self.accounts, named));
-        let account = account.and_then(|named| match named {
-            AccountRef::Listed { account } => Some(Place::Account(account)),
-            AccountRef::Fingerprint { .. } => None,
-        });
-        runs.chain(projects).chain(account).collect()
+        let account = account_of(&self.placement);
+        places((&self.runs, &self.projects), account, &self.accounts)
     }
 
     /// Whether the start of each run above the work is known, so that each budget of them was looked for.
@@ -557,26 +662,10 @@ impl Facts {
 
     /// What nobody could hold the worker to since a project has no place yet, in words for the coordinator.
     fn without_a_place(&self) -> Option<String> {
-        let mut said = Vec::new();
-        if !self.all && !self.budgets.is_empty() {
-            said.push(
-                "Hive has not read yet where each run works, so the budgets of this worker may lack what was spent there."
-                    .to_owned(),
-            );
-        }
-        if !self.unplaced.is_empty() {
-            said.push(format!(
-                "Hive has read no file of {}, so the budgets of this worker may lack what was spent there today.",
-                names(&self.unplaced)
-            ));
-        }
-        if !self.uncapped.is_empty() {
-            said.push(format!(
-                "Hive has read no file of {}, where a run above this one works, so the worker was not held to any cap that it may set.",
-                names(&self.uncapped)
-            ));
-        }
-        (!said.is_empty()).then(|| said.join(" "))
+        let unasked = "Hive has not read yet where each run works, so the budgets of this worker may lack what was spent there.";
+        let is_whole = self.all || self.budgets.is_empty();
+        let unasked = (!is_whole).then_some(unasked);
+        without_a_place("worker", unasked, (&self.unplaced, &self.uncapped))
     }
 
     /// The model whose price a budget took for one that has none of its own, or `None` where it has one,

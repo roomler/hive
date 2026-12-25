@@ -6,8 +6,9 @@
 //! that hold it ([`runs`], [`line`]), and the types of workers that a session can call ([`types`]). The files
 //! are read before the hub takes a hook ([`laid`]). The words of the item that a reached budget raises stand in
 //! [`item`].
+//! A worker ([`worker`]) and a launch ([`launch`]) are asked about with all of that.
 //!
-//! Nothing here decides: the router does, and `crate::enforce` says what becomes of a worker.
+//! Nothing here decides: the router does, and `crate::enforce` says what becomes of each.
 
 pub mod budgets;
 pub mod came;
@@ -16,6 +17,7 @@ pub mod files;
 pub mod item;
 pub mod kept;
 pub mod laid;
+pub mod launch;
 pub mod learning;
 pub mod line;
 pub mod near;

@@ -71,6 +71,10 @@
 //! ask let go of by its time, by the end of its session or for want of room stays away: the first two would
 //! go again with the next ask, and the oldest call of a full desk has shadow mode as above.
 //!
+//! **A launch** ([`Desk::launch`]) is placed and its price held in one step of its own job, so it stands in the
+//! one line with the workers: neither takes money that is held for the other. Nothing waits for a call of it,
+//! since its session and its agent are known from the start.
+//!
 //! **What the desk keeps is in memory.** After a restart no worker waits and nothing is held: a worker
 //! that was called before has no decision here, and shadow mode decides it.
 
@@ -81,11 +85,14 @@ use hive_core::event::placement::{Decided, Level};
 use hive_core::id::{AgentId, ExternalId, SessionId};
 use hive_core::placement::DialSetting;
 use hive_core::time::Timestamp;
+use hive_router::enforce::account_of;
 use hive_rules::contract::{Ask, Rule, SaidBy, StartsOn};
 
 use super::item::Estimated;
+use super::launch::{self, Listed};
 use super::spent::Holds;
 use super::worker::Facts;
+use crate::enforce::launch::{Launch, NoLaunch};
 use crate::enforce::worker::{Outcome, Record};
 use crate::enforce::{Becomes, Spawn, Spawns};
 
@@ -263,6 +270,8 @@ pub enum Back {
     /// A call that waited starts no worker: it waits again. What was held for it is not taken again,
     /// since the hook that ended it comes again.
     Ended(SessionId, ExternalId, Called),
+    /// A session was to be launched: what is held for it, by an id of the desk's own, is given back.
+    Launched(SessionId, ExternalId),
 }
 
 impl Desk {
@@ -299,6 +308,37 @@ impl Desk {
             call,
             answered: None,
         });
+    }
+
+    /// Places the launch of `facts` at `level` and takes what is held for it, in one step, with what takes that
+    /// back. The holds that are over are let go first. `listed` are the person's accounts, and `done` and
+    /// `is_over` are those of [`Self::open`].
+    ///
+    /// # Errors
+    ///
+    /// Why it is refused. Nothing is held for it then.
+    pub fn launch(
+        &self,
+        (facts, level): (&launch::Facts, Level),
+        listed: &dyn Listed,
+        done: impl Fn(SessionId, AgentId) -> bool,
+        is_over: impl Fn(SessionId) -> bool,
+    ) -> Result<(Launch, Option<Back>), NoLaunch> {
+        let now = facts.at();
+        let mut state = self.state();
+        state.holds.settle(now, |session, agent| {
+            is_over(session) || done(session, agent)
+        });
+        let launch = facts.outcome(level, listed, &state.holds)?;
+        let back = launch.hold.map(|price| {
+            let (session, agent) = (facts.asked().session, facts.asked().agent);
+            let call = state.unnamed(now);
+            let places = facts.places(account_of(&launch.placement));
+            state.holds.take((session, &call), price, places, now);
+            state.holds.ran(session, &call, Some(agent));
+            Back::Launched(session, call)
+        });
+        Ok((launch, back))
     }
 
     /// Says of the spawn of an ask that the router is not asked of it, and why (the module doc).
@@ -498,6 +538,7 @@ impl Desk {
                     state.forgets(session, &call);
                     state.waits_again((session, call), called);
                 }
+                Back::Launched(session, call) => state.holds.given_back(session, &call),
             }
         }
     }
