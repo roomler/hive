@@ -555,23 +555,25 @@ The building on this chain takes 3.9 days. The other 10 days are days of use.
 
 The calendar above is an estimate in build days, and it stays one. On 2026-12-17 the person committed to dates for the phases, and the plan holds to them. They are not estimates: where the work runs slower, it is caught up by working wider or in another way. The coordinator says a slip early, with its numbers. The milestones of the tracker carry the same dates.
 
+On 2026-12-25 the person moved the dates of phases 1 to 3 to those of the table, and gave B70 and B71 dates of their own, which stand below it. The pace and the catch-up below the table are those of 2026-12-17 and 2026-12-18, on which the first dates were set.
+
 Phases 4 and 5 have been [postponed](#postponed-phases) since 2026-12-24, and have no date until the person takes them up again. The estimates are those of the calendar as it stood on 2026-12-17, before that decision.
 
 | A phase in daily use | Its acceptance | The date held to | The estimate, in calendar days from the start of the work on 2026-12-05 |
 |---|---|---|---|
-| **1 · See** | B26 done | 2026-12-26 | 2026-12-11 |
-| **2 · Steer** | B40 done | 2027-01-02 | 2026-12-18 |
-| **3 · Launch** | B52 done | 2027-01-05 | 2026-12-21 |
+| **1 · See** | B26 done | 2026-12-30 | 2026-12-11 |
+| **2 · Steer** | B40 done | 2027-01-15 | 2026-12-18 |
+| **3 · Launch** | B52 done | 2027-01-16 | 2026-12-21 |
 | **4 · Spread** | B62 done | none, postponed | 2026-12-25 |
 | **5 · Know** | B68 done | none, postponed | 2026-12-27 |
 
-The blocks of phase 1 that B26 starts after are closed by 2026-12-22.
+The blocks of phase 1 that B26 starts after are closed before B26 starts, early enough that its three days of use end by the date of phase 1.
 
 The dates follow from the pace that was measured, and not from the plan's. On 2026-12-17, seven days after the freeze, about 87.5 of the 142.5 units planned for B08 to B25 before 2026-12-16 had landed: 12.5 units a calendar day, against about 70 a day that the calendar assumed in the wide stretch after the freeze. 43 of 86 reviews in a fresh session sent a change back, 50 %, and 9 of the 11 reviews of a change of more than 1,500 lines. Landing a change took about 50 minutes at the median. Agent-hours were not recorded, so the effort per unit is not measured yet. B26's step of re-basing measures it.
 
 The dates hold only with the catch-up that was decided with them, from 2026-12-18: phase 2's ready blocks built beside phase 1, every block of phase 1 that is still open staffed, changes of about 1,500 lines at most, and landing in more than one lane. Three things moved out of the way of B26 on the same day. B23 is built beside phase 2 and closed before B40. The seven nights in a row of B24 may run inside the three days of use of B26, and B24 is closed before B40. The person lines of B12, B13, B16, B17 and B20 are judged inside those three days, and not before each of those blocks closes. On 2026-12-18 the coordinator settled what the person's word "per your recommendation" carries with it. The `justfile` is held by B22, then B25, then B23, so that B25 no longer waits for B23 and B23 is off the way of B26. The kill test of B08 a thousand rounds a night moves to B23 and holds before B40, and B08 closes on its other lines. B18 closes on its own canvas: the pick of a library is no gate of it, and the page of its spike stays for a later pick. The tables of [section 3](#3-the-blocks) show what B26 and B40 start after, and the longest chain above no longer runs through B23.
 
-B70 and B71 joined phase 3 on 2026-12-25, on a decision of the person. B52 waits for neither, so no date of phases 1 to 3 rests on them. B62 waits for both.
+B70 and B71 joined phase 3 on 2026-12-25, on a decision of the person. B52 waits for neither, so no date of phases 1 to 3 rests on them. B62 waits for both. Each is held to a date of its own, which is the date of no phase: B70 is done by 2027-01-20, and B71 by 2027-01-24.
 
 ## 5. Estimates
 
