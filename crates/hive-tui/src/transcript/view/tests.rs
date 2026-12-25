@@ -548,6 +548,7 @@ fn the_tool_that_runs_is_said_beside_the_conversation() {
     let state = State {
         session: Some((SessionState::Running, at("2026-12-06T10:02:00.000Z"))),
         tool: Some(("Bash".to_owned(), at("2026-12-06T10:03:00.000Z"))),
+        by_hand: Some(true),
     };
     assert!(view.take(Came::State(state.clone())));
     assert!(!view.take(Came::State(state)), "nothing changed");
@@ -614,4 +615,171 @@ fn the_keys_that_leave_close_the_view_or_the_cockpit() {
     assert_eq!(view.on_key(Key::Esc), Turn::Close);
     assert_eq!(view.on_key(Key::Char('q')), Turn::Quit);
     assert_eq!(view.on_key(Key::Char('i')), Turn::Nothing);
+}
+
+/// A field that keeps what it was told, types after `w`, and answers each letter with something else.
+#[derive(Default)]
+struct Noted {
+    typed: String,
+    typing: bool,
+}
+
+impl Field for Noted {
+    fn rows(&self, width: u16, _: u16) -> Vec<Vec<Piece>> {
+        // More rows than any window has, to see that the view holds them back.
+        let first = format!("[{}] {width}", self.typed);
+        let rest = (0..40).map(|row| format!("row {row}"));
+        let rows = core::iter::once(first).chain(rest);
+        rows.map(|row| vec![(row, Ink::Text)]).collect()
+    }
+
+    fn typing(&self) -> bool {
+        self.typing
+    }
+
+    fn on_key(&mut self, key: Key, _: Timestamp) -> Does {
+        match key {
+            Key::Char('w') if !self.typing => {
+                self.typing = true;
+                Does::Redraw
+            }
+            Key::PageUp => Does::Reads(key),
+            Key::Enter => Does::Send(Ask {
+                what: "prompt".to_owned(),
+                method: "POST",
+                target: "/v1/x".to_owned(),
+                body: Vec::new(),
+            }),
+            Key::Ctrl('c') => Does::Quit,
+            Key::Char(letter) => {
+                self.typed.push(letter);
+                Does::Redraw
+            }
+            _ => Does::Say("no".to_owned()),
+        }
+    }
+
+    fn on_paste(&mut self, text: &str) -> Does {
+        self.typed.push_str(text);
+        Does::Redraw
+    }
+}
+
+fn with_field(came: Came) -> Conversation {
+    let mut view = Conversation::new(whose(), "reviewer of ep-7", Zone::utc())
+        .with_field(Some(Box::new(Noted::default())));
+    assert!(view.take(came));
+    drawn(&view);
+    view
+}
+
+fn now() -> Timestamp {
+    "2026-12-06T10:00:00.000Z".parse().expect("a time")
+}
+
+#[test]
+fn a_field_stands_under_the_text_and_takes_half_of_the_rows_at_most() {
+    let view = with_field(end(lines(1, 20), None));
+    let rows = text(&view);
+    // Twelve rows stand between the borders.
+    assert_eq!(rows[6], "[] 72");
+    assert_eq!(rows[11], "row 4");
+    assert!(
+        rows[5].contains("word 20"),
+        "the end is in sight: {rows:#?}"
+    );
+    let small = drawn_in(&view, (76, 6));
+    assert!(small[2].contains("word 20"), "{small:#?}");
+    assert!(small[3].contains("[] 72"), "{small:#?}");
+}
+
+#[test]
+fn while_the_person_types_every_key_is_the_fields_and_none_a_command_of_the_view() {
+    let mut view = with_field(end(lines(1, 20), None));
+    // Reading, the keys of the view go first, and the field hears of the rest.
+    assert!(matches!(
+        view.press(Key::Char('k'), now()),
+        Pressed::Turn(Turn::Redraw)
+    ));
+    assert!(text(&view).iter().any(|row| row.starts_with("> ")));
+    assert!(matches!(
+        view.press(Key::Char('w'), now()),
+        Pressed::Turn(Turn::Redraw)
+    ));
+    for letter in "quxjk?".chars() {
+        let pressed = view.press(Key::Char(letter), now());
+        assert!(matches!(pressed, Pressed::Turn(Turn::Redraw)), "{letter}");
+    }
+    assert!(matches!(view.press(Key::Esc, now()), Pressed::Say(_)));
+    let rows = text(&view);
+    assert!(rows.contains(&"[quxjk?] 72".to_owned()), "{rows:#?}");
+    assert!(!rows.iter().any(|row| row.starts_with("> ")), "{rows:#?}");
+    // It hands back what moves the conversation, asks for its call, and leaves.
+    let before = text(&view)[0].clone();
+    view.press(Key::PageUp, now());
+    assert_ne!(text(&view)[0], before);
+    assert!(matches!(view.press(Key::Enter, now()), Pressed::Send(ask) if ask.what == "prompt"));
+    assert!(matches!(
+        view.press(Key::Ctrl('c'), now()),
+        Pressed::Turn(Turn::Quit)
+    ));
+}
+
+#[test]
+fn a_paste_is_the_fields_and_a_view_without_one_passes_it_over() {
+    let mut view = with_field(end(lines(1, 2), None));
+    assert!(matches!(view.paste("q"), Pressed::Turn(Turn::Redraw)));
+    assert!(text(&view).contains(&"[q] 72".to_owned()));
+    let mut bare = opened(end(lines(1, 2), None));
+    assert!(matches!(bare.paste("q"), Pressed::Turn(Turn::Nothing)));
+    assert!(matches!(
+        bare.press(Key::Char('q'), now()),
+        Pressed::Turn(Turn::Quit)
+    ));
+}
+
+/// A field of its own for what it was told, which the test reads.
+struct Tells(std::sync::mpsc::Sender<String>);
+
+impl Field for Tells {
+    fn rows(&self, _: u16, _: u16) -> Vec<Vec<Piece>> {
+        Vec::new()
+    }
+
+    fn typing(&self) -> bool {
+        false
+    }
+
+    fn on_key(&mut self, _: Key, _: Timestamp) -> Does {
+        Does::Nothing
+    }
+
+    fn items(&mut self, items: &[TranscriptItem], page: bool) -> bool {
+        for item in items {
+            let _ = self.0.send(format!("{} {page}", item.id.as_str()));
+        }
+        false
+    }
+
+    fn state(&mut self, state: &State) -> bool {
+        let _ = self.0.send(format!("{:?}", state.by_hand));
+        false
+    }
+}
+
+#[test]
+fn a_field_hears_of_the_items_of_a_page_of_those_that_come_and_of_the_state() {
+    let (sender, told) = std::sync::mpsc::channel();
+    let mut view = Conversation::new(whose(), "reviewer", Zone::utc())
+        .with_field(Some(Box::new(Tells(sender))));
+    view.take(end(lines(1, 2), None));
+    view.take(more(lines(3, 3)));
+    view.take(Came::State(State {
+        session: None,
+        tool: None,
+        by_hand: Some(false),
+    }));
+    let told: Vec<String> = told.try_iter().collect();
+    assert_eq!(told, ["1.0 true", "2.0 true", "3.0 false", "Some(false)"]);
+    assert!(view.into_field().is_some(), "the field outlives its view");
 }

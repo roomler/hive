@@ -24,6 +24,8 @@ pub struct Running {
     after: Option<Cursor>,
     /// The calls, by the harness's id of each, or by the event's where the harness gives none.
     open: BTreeMap<String, (String, Timestamp)>,
+    /// Whether an event says that Hive launched the session.
+    launched: bool,
 }
 
 impl Running {
@@ -80,8 +82,14 @@ impl Running {
                 }
             },
             Data::TurnStarted(_) | Data::TurnEnded(_) => self.open.clear(),
+            Data::SessionLaunched(_) => self.launched = true,
             _ => {}
         }
+    }
+
+    /// Whether Hive launched the session, as an event of it says.
+    pub fn is_launched(&self) -> bool {
+        self.launched
     }
 
     /// The call that was made last of those that did not finish: the tool, and since when.
@@ -154,6 +162,18 @@ mod tests {
         assert_eq!(last_of(&one).as_deref(), Some("Bash"));
         one.push(finished(4, Some("a"), "Bash"));
         assert_eq!(last_of(&one), None);
+    }
+
+    #[test]
+    fn a_launch_says_that_hive_started_the_session() {
+        let mut running = Running::default();
+        running.take(&page(&[called(1, None, "Bash")], None), None);
+        assert!(!running.is_launched());
+        let launched = (examples().into_iter())
+            .find(|event| matches!(event.data, Data::SessionLaunched(_)))
+            .expect("an example of a launch");
+        running.take(&page(&[json!(launched)], None), None);
+        assert!(running.is_launched());
     }
 
     #[test]
