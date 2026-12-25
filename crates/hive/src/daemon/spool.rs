@@ -54,7 +54,7 @@
 //! holds its lock, that its handle is still the file of its name, and makes a new file where it
 //! is not: a pass takes a file under its name of writing whose lock no writer holds, as one that a
 //! writer that stopped between its create and its rename left, renames it to a segment of the
-//! drain, and takes its frame, or sets aside as torn what the writer cut short. A file
+//! drain, and takes its frame, or counts as torn what the writer cut short. A file
 //! that is not the user's own alone is refused as it is (`home.rs`, The appended file). A writer
 //! syncs nothing: a crash of the shim or of the daemon loses nothing that `write` took, and a loss
 //! of power may lose the last seconds that the system had not written yet, which come back as a
@@ -104,16 +104,17 @@
 //!
 //! A hook is taken through the keeper as a posted hook is, and nothing of a batch is settled before
 //! the store is synced through its takes (`listen.rs`, The serving). Once the pass took every
-//! hook of a segment, it sets the torn bytes and the hooks refused for what they hold aside into
-//! `<home>/spool/<harness>/unread/`, and removes the segment: torn bytes as
-//! `<segment>.<offset>.torn`, and a hook as `<the text of its stamp>.hook`, as in the form of
-//! earlier builds, each under `<stem>-<n>.<ending>` where a file of the folder has that name, so
-//! that nothing set aside takes the place of what was set aside before. Where it left hooks of a
-//! segment, as a keeper that is busy leaves them, or one that another hands now, it first writes
-//! them into a new segment, synced, and removes the old one then. A daemon that ends before the
-//! removal finds the segment again at its next start, and the record of the hooks taken keeps each
-//! hook from being taken twice (`taken.rs`). What is set aside is said once, never taken again and
-//! never lost.
+//! hook of a segment, it sets the hooks refused for what they hold aside into
+//! `<home>/spool/<harness>/unread/`, counts the torn bytes, which nothing keeps, and removes the
+//! segment. A hook is set aside once each value in it is masked, as
+//! `masked-<the text of its stamp>.hook`, and under `<stem>-<n>.<ending>` where a file of the folder
+//! has that name, so that nothing set aside takes the place of what was set aside before. What is set
+//! aside is said once and never taken again, and goes after a week ([`aside`]). Where the pass left
+//! hooks of a segment, as a keeper that is busy leaves them, or one that another hands now, or one
+//! that is refused while nothing can search it, it first writes them into a new segment, synced, and
+//! removes the old one then. A daemon that ends before the removal finds the segment again at its
+//! next start, and the record of the hooks taken keeps each hook from being taken twice
+//! (`taken.rs`).
 //!
 //! The drain reads the files of the form of earlier builds as well: one file for each hook, under
 //! the name `<the text of its stamp>.hook`, which it removes once its hook is taken. A file of the
@@ -202,11 +203,11 @@
 //! # The bound
 //!
 //! The spool of one harness holds at most the bytes of a [`Bound`]; the shim passes [`BOUND`]. A
-//! hook has 50 ms in all, so [`keep`] lists no folder and writes no count: it reads the size of
-//! `open.log` from its handle, and lists the folder only where it renames the file at
-//! [`RENAME_AT`], or where it keeps its frame apart. Where the files of the harness then hold the
-//! bytes of the bound, it writes
-//! nothing and answers [`Kept::Full`], which the caller tells from an error of the file system; so
+//! hook has 50 ms in all, so [`keep`] writes no count: it reads the size of `open.log` from its
+//! handle, and lists the folder only where the file is new, as after each pass of the drain, where it
+//! renames it at [`RENAME_AT`], and where it keeps its frame apart. So what the passes leave in the
+//! spool counts, as hooks that nothing can search. Where the files of the harness then hold the bytes
+//! of the bound, it writes nothing and answers [`Kept::Full`], which the caller tells from an error of the file system; so
 //! does an input larger than the bound. The shim then drops the input and counts it. The spool may
 //! so pass the bound by what one `open.log` holds: the bound is a guard and no account.
 
@@ -225,6 +226,10 @@ use super::home::{
 };
 use super::stamp::Stamp;
 
+pub mod aside;
+
+use aside::Asides;
+
 /// The folder of the spool in the home.
 pub const SPOOL: &str = "spool";
 
@@ -241,10 +246,14 @@ pub const SEGMENT: &str = "seg";
 /// The folder of the files and the bytes that do not read, in a harness's folder.
 pub const UNREAD: &str = "unread";
 
-/// The ending of the count of a harness's spool that earlier builds kept beside its folder,
-/// `<home>/spool/<harness>.count`, which a pass removes once the folder holds no file of the form
-/// of earlier builds: a shim of an earlier build makes it again from the files where it is missing.
-const OLD_COUNT: &str = "count";
+/// The ending of torn bytes that earlier builds set aside.
+const TORN: &str = "torn";
+
+/// The ending of the count of a harness beside its folder, `<home>/spool/<harness>.count`: what went
+/// from the folder of the unread ([`aside::Gone`]). Earlier builds kept the count of the spool under
+/// it, which a pass removes once the folder holds no file of the form of earlier builds: a shim of an
+/// earlier build makes it again from the files where it is missing.
+const COUNT: &str = "count";
 
 /// The size of `open.log` at which a writer renames it to a segment before it writes.
 pub const RENAME_AT: u64 = 1024 * 1024;
@@ -480,11 +489,15 @@ enum Place {
 pub struct Drained {
     /// The hooks taken, which left the spool.
     pub taken: u64,
-    /// The files, the frames refused for what they hold and the torn bytes that do not read, set
-    /// aside.
+    /// The files and the frames refused for what they hold, set aside once they were searched.
     pub unread: u64,
-    /// The files that the system did not let the drain read now, left in place for the next pass,
-    /// each with the kind of the error of its read.
+    /// Those that stay in the spool, as nothing can search them now or a link stands in the place of a
+    /// folder of it ([`aside`]).
+    pub stay: u64,
+    /// What went from the folder of the unread, and the torn bytes, which never came into it.
+    pub gone: aside::Gone,
+    /// The files that the system did not let the drain read or move aside now, left in place for the
+    /// next pass, each with the kind of the error.
     pub left: Vec<(PathBuf, io::ErrorKind)>,
 }
 
@@ -1223,7 +1236,7 @@ fn segment(harness: &str, file: &Path, held: Option<Handle>) -> io::Result<Segme
 /// Takes for the drain the file `file` under its name of writing, `<name>.seg.new`, where no writer
 /// holds it: one that a writer that kept its frame apart left as it stopped between its create and
 /// its rename (the module doc, The appended file). It renames the file to a new segment of the
-/// drain under its exclusive lock, so that the pass reads its frame, and sets aside as torn what
+/// drain under its exclusive lock, so that the pass reads its frame, and counts as torn what
 /// the writer cut short. A file whose writer holds its lock is left to it, and so is one that the
 /// system does not let the drain open now. Gives whether it took the file.
 fn salvaged(file: &Path) -> io::Result<bool> {
@@ -1399,7 +1412,7 @@ fn ordered(hooks: &mut Vec<Spooled>) {
 /// `open.log` to a segment first ([`sealed_as`]), and reads the hooks of the files and of the
 /// segments, each segment under its exclusive lock as the policy says ([`read_segment`]); and it
 /// removes the count of a harness's spool of earlier builds once the harness's folder holds no
-/// file of that form ([`OLD_COUNT`]). Without, it reads those of each `open.log` as well, and takes
+/// file of that form ([`COUNT`]). Without, it reads those of each `open.log` as well, and takes
 /// no lock and renames nothing, so that it holds no writer. A home without a spool holds nothing.
 ///
 /// It lists the folder of each harness under the lock of the renames of this process
@@ -1511,7 +1524,10 @@ fn scanned(home: &Path, mut seal: Option<Policy<'_>>) -> io::Result<Scan> {
         if seal.is_some() && !earlier {
             // A count that is not there, or that the system does not let the drain remove now, is
             // no error: the next pass removes it.
-            let _ = fs::remove_file(home.join(SPOOL).join(format!("{harness}.{OLD_COUNT}")));
+            let count = home.join(SPOOL).join(format!("{harness}.{COUNT}"));
+            if !aside::is_count(&count) {
+                let _ = fs::remove_file(count);
+            }
         }
     }
     ordered(&mut scan.hooks);
@@ -1597,6 +1613,7 @@ pub fn keep_noted(
     let open = folder.join(OPEN);
     let mut unnamed = None;
     let mut misnamed = 0_u32;
+    let mut within = false;
     for _ in 0..OPENS {
         let mut file = match opened_to_append(&open) {
             Ok(file) => file,
@@ -1629,10 +1646,14 @@ pub fn keep_noted(
         if held.saturating_add(size) > bound.bytes {
             return Ok(Kept::Full(Full::Bytes));
         }
-        if held >= RENAME_AT {
+        // A pass renames the file, and what it leaves in the spool counts as well.
+        if !within && (held == 0 || held >= RENAME_AT) {
             if bytes_of(&folder)?.saturating_add(size) > bound.bytes {
                 return Ok(Kept::Full(Full::Bytes));
             }
+            within = true;
+        }
+        if held >= RENAME_AT {
             match fs::rename(&open, writers_segment(&folder, stamp)) {
                 // Renamed, by this writer or by another in between: the file of the name is new.
                 Ok(()) => continue,
@@ -1882,6 +1903,9 @@ pub fn drain(
 /// # Errors
 ///
 /// The error that ended the drain before the last hook, with what it did up to there.
+///
+/// It sets aside what a take refuses as it came ([`Asides::UNSEARCHED`]), and so does [`drain`]: the
+/// daemon drains by [`drain_batched`].
 pub fn drain_holding<G>(
     home: &Path,
     mut take: impl FnMut(&Spooled, &[u8]) -> (io::Result<()>, G),
@@ -1889,6 +1913,7 @@ pub fn drain_holding<G>(
     drain_batched(
         home,
         1,
+        &Asides::UNSEARCHED,
         |hook, body| {
             let (took, holding) = take(hook, body);
             (Taking::Now(took), holding)
@@ -1920,6 +1945,7 @@ pub enum Taking<W> {
 /// hook whose outcome is an error stays or is set aside as it would alone, whatever became of the
 /// hooks beside it. An error that ends the pass ends the handing: the outcomes of the hooks handed
 /// before it are still waited for and counted, and the hooks after it wait for the next pass.
+/// `asides` searches what is set aside, without which it stays in the spool ([`aside`]).
 /// `synced` is handed the outcomes of each batch, and that of each hook whose outcome comes at
 /// once, before any of them counts, and may turn a hook taken into an error, which leaves it for
 /// a later pass: the daemon waits there until the store is synced through the takes (the module
@@ -1931,6 +1957,7 @@ pub enum Taking<W> {
 pub fn drain_batched<W, G>(
     home: &Path,
     most: usize,
+    asides: &Asides<'_>,
     mut hand: impl FnMut(&Spooled, &[u8]) -> (Taking<W>, G),
     mut wait: impl FnMut(W, &mut G) -> io::Result<()>,
     mut synced: impl FnMut(&mut [io::Result<()>]),
@@ -1946,12 +1973,14 @@ pub fn drain_batched<W, G>(
         drained: &mut drained,
         became: &mut became,
         held: &mut held,
+        asides,
         synced: &mut synced,
     };
     let ended = take_each(&scan, most, &mut hand, &mut wait, &mut counts);
-    let settled = settle_segments(&scan.segments, &became, &mut drained);
+    let settled = settle_segments(&scan.segments, &became, asides, &mut drained);
     drop(held);
-    match ended.and(settled) {
+    let tidied = aside::tidied(home, asides, &mut drained);
+    match ended.and(settled).and(tidied) {
         Ok(()) => Ok(drained),
         Err(error) => Err(Cut { error, drained }),
     }
@@ -1974,6 +2003,8 @@ struct Counts<'a, G> {
     became: &'a mut Became,
     /// What `hand` holds of each hook, until its segment is settled.
     held: &'a mut Vec<G>,
+    /// How a hook that is refused is set aside.
+    asides: &'a Asides<'a>,
     /// What is handed the outcomes before they count ([`drain_batched`]).
     synced: &'a mut dyn FnMut(&mut [io::Result<()>]),
 }
@@ -1989,8 +2020,7 @@ fn take_each<'a, W, G>(
     counts: &mut Counts<'_, G>,
 ) -> io::Result<()> {
     for file in &scan.unread {
-        aside(file)?;
-        counts.drained.unread += 1;
+        aside::file(file, counts.asides, counts.drained)?;
     }
     let mut batch: Vec<(&'a Spooled, W, G)> = Vec::new();
     let mut ended = Ok(());
@@ -2021,13 +2051,12 @@ fn take_one<'a, W, G>(
         Ok(body) => body,
         Err(error) if error.kind() == io::ErrorKind::InvalidData => {
             match hook.place {
-                Place::File => {
-                    aside(&hook.file)?;
-                    drained.unread += 1;
-                }
-                Place::Frame { .. } => {
+                Place::File => aside::file(&hook.file, counts.asides, drained)?,
+                Place::Frame { .. } if counts.asides.open() => {
                     became.refused.insert(hook.file.clone());
                 }
+                // It stays while nothing can search it.
+                Place::Frame { .. } => drained.stay += 1,
             }
             return Ok(());
         }
@@ -2114,11 +2143,15 @@ fn outcome<G>(
             counts.became.taken.insert(hook.file.clone());
         }
         (Err(error), Place::File) if error.kind() == io::ErrorKind::InvalidData => {
-            aside(&hook.file)?;
-            counts.drained.unread += 1;
+            aside::file(&hook.file, counts.asides, counts.drained)?;
         }
         (Err(error), Place::Frame { .. }) if error.kind() == io::ErrorKind::InvalidData => {
-            counts.became.refused.insert(hook.file.clone());
+            // It stays while nothing can search it.
+            if counts.asides.open() {
+                counts.became.refused.insert(hook.file.clone());
+            } else {
+                counts.drained.stay += 1;
+            }
         }
         // Another hands the hook now, and settles it.
         (Err(error), _) if error.kind() == io::ErrorKind::ResourceBusy => {}
@@ -2135,11 +2168,16 @@ fn outcome<G>(
     Ok(())
 }
 
-/// Settles the segments that a pass or a handing read by what became of their hooks: the torn
-/// bytes and the hooks refused are set aside, the hooks left are written into a new segment,
+/// Settles the segments that a pass or a handing read by what became of their hooks: the hooks
+/// refused are set aside, the torn bytes are counted, the hooks left are written into a new segment,
 /// synced, and the segment goes (the module doc, The drain). A segment with nothing taken and
 /// nothing refused stays as it is, and so does one that another settled meanwhile.
-fn settle_segments(segments: &[Segment], became: &Became, drained: &mut Drained) -> io::Result<()> {
+fn settle_segments(
+    segments: &[Segment],
+    became: &Became,
+    asides: &Asides<'_>,
+    drained: &mut Drained,
+) -> io::Result<()> {
     let mut first = None;
     for segment in segments {
         let gone = |hook: &Spooled| {
@@ -2148,7 +2186,7 @@ fn settle_segments(segments: &[Segment], became: &Became, drained: &mut Drained)
         if !segment.hooks.iter().any(gone) && !segment.hooks.is_empty() {
             continue;
         }
-        if let Err(error) = settle_segment(segment, became, drained) {
+        if let Err(error) = settle_segment(segment, became, asides, drained) {
             first.get_or_insert(error);
         }
     }
@@ -2156,7 +2194,12 @@ fn settle_segments(segments: &[Segment], became: &Became, drained: &mut Drained)
 }
 
 /// Settles one segment ([`settle_segments`]), under the lock of [`SEGMENTS`].
-fn settle_segment(segment: &Segment, became: &Became, drained: &mut Drained) -> io::Result<()> {
+fn settle_segment(
+    segment: &Segment,
+    became: &Became,
+    asides: &Asides<'_>,
+    drained: &mut Drained,
+) -> io::Result<()> {
     let _lock = SEGMENTS.lock().unwrap_or_else(PoisonError::into_inner);
     let bytes = match read_own(&segment.file, SEGMENT_MOST) {
         Ok(bytes) => bytes,
@@ -2164,10 +2207,6 @@ fn settle_segment(segment: &Segment, became: &Became, drained: &mut Drained) -> 
         Err(error) => return Err(error),
     };
     let folder = segment.file.parent().unwrap_or(&segment.file);
-    let name = segment
-        .file
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     let range = |at: u64, length: u64| {
         let from = usize::try_from(at).unwrap_or(usize::MAX).min(bytes.len());
         let to = usize::try_from(at.saturating_add(length))
@@ -2175,41 +2214,64 @@ fn settle_segment(segment: &Segment, became: &Became, drained: &mut Drained) -> 
             .min(bytes.len());
         &bytes[from..to]
     };
-    let unread = folder.join(UNREAD);
-    for (at, length) in &segment.torn {
-        make_own_folder(&unread)?;
-        write_own(
-            &unused(&unread, &format!("{name}.{at}.torn")),
-            range(*at, *length),
-        )?;
-        drained.unread += 1;
-    }
-    let mut left = Vec::new();
-    for hook in &segment.hooks {
-        let Place::Frame { at, length, .. } = hook.place else {
-            continue;
-        };
-        if became.refused.contains(&hook.file) {
+    let (mut made, mut stay) = (Vec::new(), 0);
+    let mut parted = || -> io::Result<Option<usize>> {
+        let mut left = Vec::new();
+        for hook in &segment.hooks {
+            let Place::Frame { at, length, .. } = hook.place else {
+                continue;
+            };
+            if became.taken.contains(&hook.file) {
+                continue;
+            }
             // A frame refused for what it holds lies aside under the name of its hook, as a file of
             // the form of earlier builds does.
-            let named = hook
-                .file
-                .file_name()
-                .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-            make_own_folder(&unread)?;
-            write_own(&unused(&unread, &named), range(at, length))?;
-            drained.unread += 1;
-        } else if !became.taken.contains(&hook.file) {
-            left.extend_from_slice(range(at, length));
+            let named = hook.file.file_name().unwrap_or_default().to_string_lossy();
+            let refused = became.refused.contains(&hook.file);
+            let aside = if refused {
+                aside::set(folder, &named, range(at, length), asides)?
+            } else {
+                None
+            };
+            stay += u64::from(refused && aside.is_none());
+            match aside {
+                Some(aside) => made.push(aside),
+                None => left.extend_from_slice(range(at, length)),
+            }
         }
+        let refused = made.len();
+        // No hook of it goes, as where nothing refused can be set aside now: it stays as it is.
+        if !left.is_empty() && left.len() == bytes.len() {
+            return Ok(None);
+        }
+        if !left.is_empty() {
+            let rest = new_segment(folder);
+            write_own(&rest, &left)?;
+            made.push(rest);
+        }
+        aside::removed(&segment.file)?;
+        Ok(Some(refused))
+    };
+    // The hooks that leave the spool are told, and not the file of the segment. Where a hook cannot be
+    // set aside, or the system does not let the segment go now, what was made of it goes again, so that
+    // nothing lies there twice and the passes make no copy after the other.
+    let parted = parted();
+    if parted.is_ok() {
+        drained.stay += stay;
     }
-    if !left.is_empty() {
-        write_own(&new_segment(folder), &left)?;
-    }
-    // The hooks that leave the spool are told, and not the file of the segment.
-    match fs::remove_file(&segment.file) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
+    let refused = match parted {
+        Ok(Some(refused)) => refused,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            for file in made {
+                let _ = aside::removed(&file);
+            }
+            return Err(error);
+        }
+    };
+    drained.unread += u64::try_from(refused).unwrap_or(u64::MAX);
+    for (_, length) in &segment.torn {
+        aside::torn(folder, *length, drained);
     }
     for hook in &segment.hooks {
         if became.taken.contains(&hook.file) {
@@ -2377,14 +2439,18 @@ impl Handed {
 
     /// Settles the hooks handed once their batches are kept, as [`drain`] settles a hook that it
     /// took: `taken` says what became of each hook, in the order in which it was handed. The hook
-    /// taken leaves the spool, one refused for what it holds is set aside with those that did not
-    /// read, and any other stays for a pass, as does one of which `taken` says nothing. The first
+    /// taken leaves the spool, one refused for what it holds is set aside by `asides` with those that
+    /// did not read, and any other stays for a pass, as does one of which `taken` says nothing. The first
     /// error that left a hook, or that ended the handing, is the answer.
     ///
     /// # Errors
     ///
     /// That error, with what was settled before it.
-    pub fn settle(self, taken: impl IntoIterator<Item = io::Result<()>>) -> io::Result<Drained> {
+    pub fn settle(
+        self,
+        taken: impl IntoIterator<Item = io::Result<()>>,
+        asides: &Asides<'_>,
+    ) -> io::Result<Drained> {
         let mut drained = Drained::default();
         let mut left = self.ended;
         let mut became = Became::default();
@@ -2402,11 +2468,14 @@ impl Handed {
                     became.taken.insert(hook.file);
                 }
                 (Err(error), Place::File) if error.kind() == io::ErrorKind::InvalidData => {
-                    aside(&hook.file)?;
-                    drained.unread += 1;
+                    aside::file(&hook.file, asides, &mut drained)?;
                 }
                 (Err(error), Place::Frame { .. }) if error.kind() == io::ErrorKind::InvalidData => {
-                    became.refused.insert(hook.file);
+                    if asides.open() {
+                        became.refused.insert(hook.file);
+                    } else {
+                        drained.stay += 1;
+                    }
                 }
                 (Err(error), _) => {
                     left.get_or_insert(error);
@@ -2415,13 +2484,11 @@ impl Handed {
         }
         for hook in self.unread {
             match hook.place {
-                Place::File => {
-                    aside(&hook.file)?;
-                    drained.unread += 1;
-                }
-                Place::Frame { .. } => {
+                Place::File => aside::file(&hook.file, asides, &mut drained)?,
+                Place::Frame { .. } if asides.open() => {
                     became.refused.insert(hook.file);
                 }
+                Place::Frame { .. } => drained.stay += 1,
             }
         }
         let touched: Vec<Segment> = self
@@ -2433,7 +2500,7 @@ impl Handed {
                 })
             })
             .collect();
-        settle_segments(&touched, &became, &mut drained)?;
+        settle_segments(&touched, &became, asides, &mut drained)?;
         left.map_or(Ok(drained), Err)
     }
 }
@@ -2771,25 +2838,6 @@ fn unused(unread: &Path, name: &str) -> PathBuf {
     path
 }
 
-/// Moves a file of a harness's folder into the folder of the unread beside it, under a name that
-/// no file there has ([`unused`]).
-fn aside(file: &Path) -> io::Result<()> {
-    let (Some(folder), Some(name)) = (file.parent(), file.file_name()) else {
-        return Ok(());
-    };
-    let unread = folder.join(UNREAD);
-    make_own_folder(&unread)?;
-    let _lock = SEGMENTS.lock().unwrap_or_else(PoisonError::into_inner);
-    match fs::rename(file, unused(&unread, &name.to_string_lossy())) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-        _ => {
-            #[cfg(test)]
-            testing::left(file);
-            Ok(())
-        }
-    }
-}
-
 /// Removes a file of the spool, where it is there.
 fn remove(file: &Path) -> io::Result<()> {
     match fs::remove_file(file) {
@@ -3033,7 +3081,8 @@ mod tests {
             Drained {
                 taken: 3,
                 unread: 0,
-                left: Vec::new()
+                left: Vec::new(),
+                ..Drained::default()
             }
         );
         assert!(
@@ -3080,7 +3129,8 @@ mod tests {
             Drained {
                 taken: 3,
                 unread: 0,
-                left: Vec::new()
+                left: Vec::new(),
+                ..Drained::default()
             }
         );
         let all = events(&reader);
@@ -3126,7 +3176,8 @@ mod tests {
             Drained {
                 taken: 1,
                 unread: 2,
-                left: Vec::new()
+                left: Vec::new(),
+                ..Drained::default()
             },
             "a file of no stamp and a hook refused for what it holds are moved aside"
         );
@@ -3181,6 +3232,7 @@ mod tests {
                 taken: 0,
                 unread: 0,
                 left: vec![(files[0].clone(), io::ErrorKind::WouldBlock)],
+                ..Drained::default()
             },
             "the file that did not read is among what the drain left"
         );
@@ -3333,10 +3385,10 @@ mod tests {
     /// A writer renames `open.log` to `<its stamp>.seg` once it finds the file at its size, and
     /// writes into a new `open.log`, which it creates for its user alone as it did the first. Held
     /// by the means of the tests as well: every listing of a folder of the spool passes `listed`,
-    /// which counts them, and a keep lists the folder only where it renames the file, where the
-    /// bytes of the harness meet the bound.
+    /// which counts them, and a keep lists the folder once where the file is new and where it renames
+    /// it, where the bytes of the harness meet the bound, and nowhere else.
     #[test]
-    fn a_writer_renames_open_log_at_its_size_and_lists_the_folder_there_alone() {
+    fn a_writer_renames_open_log_at_its_size_and_lists_the_folder_there_and_where_it_is_new() {
         let home = Home::new("spool-rename").expect("a home of the test");
         let folder = home.folder().join(SPOOL).join("claude-code");
         let large = vec![b'x'; usize::try_from(RENAME_AT).expect("a size")];
@@ -3351,7 +3403,8 @@ mod tests {
         for n in 1..=10 {
             let (done, listings) = keeps(n, b"{}");
             assert!(matches!(done, Ok(Kept::File(_))), "{n}: {done:?}");
-            assert_eq!(listings, 0, "a keep below the size lists no folder");
+            let new = u64::from(n == 1);
+            assert_eq!(listings, new, "a keep below the size lists no folder");
         }
         let (done, listings) = keeps(11, &large);
         assert!(
@@ -3491,10 +3544,10 @@ mod tests {
     }
 
     /// A frame whose check fails in the middle of a segment, and a frame cut short at its end, are
-    /// torn: their bytes are set aside into `unread/` and counted once, and the frames after the
-    /// torn one are taken.
+    /// torn: their bytes are counted once and kept nowhere, and the frames after the torn one are
+    /// taken.
     #[test]
-    fn a_torn_tail_and_a_torn_middle_frame_are_set_aside_and_counted_and_the_frames_after_them_taken()
+    fn a_torn_tail_and_a_torn_middle_frame_are_counted_and_not_kept_and_the_frames_after_them_taken()
      {
         let home = Home::new("spool-torn").expect("a home of the test");
         for (stamp, body) in hooks() {
@@ -3505,15 +3558,11 @@ mod tests {
         let mut bytes = fs::read(&open).expect("the file of the spool");
         let (frames, _) = frames_of(&bytes);
         let middle = &frames[1];
-        let (from, to) = (
-            usize::try_from(middle.at).expect("an offset"),
-            usize::try_from(middle.at + middle.length).expect("an offset"),
-        );
+        let to = usize::try_from(middle.at + middle.length).expect("an offset");
         bytes[to - 6] ^= 0xff;
-        let torn_middle = bytes[from..to].to_vec();
         let tail = framed(&stamp(4), NO_FLAGS, b"{}").expect("a frame");
-        let torn_tail = tail[..tail.len() / 2].to_vec();
-        bytes.extend_from_slice(&torn_tail);
+        let tail = &tail[..tail.len() / 2];
+        bytes.extend_from_slice(tail);
         fs::write(&open, &bytes).expect("the file is written over");
         let (mut daemon, _) = hub();
         let mut take = into(&mut daemon);
@@ -3523,25 +3572,19 @@ mod tests {
             take(hook, body)
         })
         .expect("the spool drains");
+        let gone = aside::Gone {
+            torn: 2,
+            torn_bytes: middle.length + tail.len() as u64,
+            ..aside::Gone::default()
+        };
         assert_eq!(
-            (drained.taken, drained.unread),
-            (2, 2),
-            "the two whole frames are taken, and the two torn ranges set aside"
+            (drained.taken, drained.unread, drained.gone),
+            (2, 0, gone),
+            "the two whole frames are taken, and the two torn ranges counted"
         );
         assert_eq!(taken, [stamp(1), stamp(3)], "the frame after the torn one");
-        let unread = folder.join(UNREAD);
-        let mut aside: Vec<Vec<u8>> = names(&unread)
-            .iter()
-            .map(|name| fs::read(unread.join(name)).expect("a file set aside"))
-            .collect();
-        aside.sort();
-        let mut expected = vec![torn_middle, torn_tail];
-        expected.sort();
-        assert_eq!(
-            aside, expected,
-            "the torn bytes lie in {UNREAD}/ as they were"
-        );
-        assert_eq!(names(&folder), [UNREAD], "the segment went");
+        assert!(names(&folder).is_empty(), "the segment went");
+        assert_eq!(aside::Gone::read(&folder), gone, "the count holds both");
         assert_eq!(
             drain(home.folder(), &mut take).expect("the spool drains again"),
             Drained::default(),
@@ -3578,7 +3621,8 @@ mod tests {
             Drained {
                 taken: 3,
                 unread: 0,
-                left: Vec::new()
+                left: Vec::new(),
+                ..Drained::default()
             }
         );
         assert!(names(&folder).is_empty(), "{:?}", names(&folder));
@@ -3627,7 +3671,7 @@ mod tests {
             "the handing renamed open.log first"
         );
         let settled = handed
-            .settle([Ok(()), Ok(()), Ok(())])
+            .settle([Ok(()), Ok(()), Ok(())], &Asides::UNSEARCHED)
             .expect("the hooks settle");
         assert_eq!((settled.taken, settled.unread), (3, 0));
         assert_eq!(held(home.folder()), [stamp(4)], "the later hook waits");
@@ -3760,6 +3804,7 @@ mod tests {
                 taken: 0,
                 unread: 0,
                 left: vec![(segment, io::ErrorKind::WouldBlock)],
+                ..Drained::default()
             }),
             "the pass leaves the segment that the writer holds, and says it"
         );
@@ -4136,11 +4181,14 @@ mod tests {
             [stamp(1), stamp(2), same_time, stamp(3), stamp(4)],
             "the files of the hooks handed stay until they are settled"
         );
-        let settled = handed.settle([
-            Ok(()),
-            Err(io::Error::other("the hub answered 503")),
-            Err(io::Error::new(io::ErrorKind::InvalidData, "refused")),
-        ]);
+        let settled = handed.settle(
+            [
+                Ok(()),
+                Err(io::Error::other("the hub answered 503")),
+                Err(io::Error::new(io::ErrorKind::InvalidData, "refused")),
+            ],
+            &Asides::UNSEARCHED,
+        );
         assert!(
             settled
                 .as_ref()
@@ -4197,7 +4245,7 @@ mod tests {
         .expect("the spool hands");
         assert_eq!(given, [stamp(2)], "a hand that fails ends the handing");
         assert!(busy.cut(), "the handing was cut");
-        let settled = busy.settle([Ok(())]);
+        let settled = busy.settle([Ok(())], &Asides::UNSEARCHED);
         assert!(
             settled
                 .as_ref()
@@ -4231,7 +4279,7 @@ mod tests {
             handed.is_empty() && given.is_empty(),
             "a handing that does not ask to read it again leaves a file that it may not read now"
         );
-        drop(handed.settle(Vec::new()));
+        drop(handed.settle(Vec::new(), &Asides::UNSEARCHED));
         assert!(!unread.exists(), "nothing is moved aside");
         testing::refuse_reads(1, io::ErrorKind::WouldBlock);
         let first = drain(home.folder(), into(&mut daemon)).expect("the spool drains");
@@ -4328,7 +4376,7 @@ mod tests {
             read.push((hook.stamp, body.to_vec()));
             if let Some(handed) = handed.take() {
                 let settled = handed
-                    .settle([Ok(()), Ok(())])
+                    .settle([Ok(()), Ok(())], &Asides::UNSEARCHED)
                     .expect("the handing settles");
                 assert_eq!(settled.taken, 2, "the handing settles both segments");
             }
@@ -4394,7 +4442,7 @@ mod tests {
             writer
                 .write_all(&frame)
                 .expect("a frame with a flag that this build does not know");
-            set_aside.push((format!("{}.{ENDING}", stamp(n).text()), frame));
+            set_aside.push((format!("masked-{}.{ENDING}", stamp(n).text()), frame));
         }
         drop(writer);
         let last = 2 + u8::try_from(unknown.len()).expect("a count of bits");
@@ -4568,7 +4616,7 @@ mod tests {
             writer
                 .write_all(&frame)
                 .expect("a frame whose field does not read");
-            set_aside.push((format!("{}.{ENDING}", stamp(n).text()), frame));
+            set_aside.push((format!("masked-{}.{ENDING}", stamp(n).text()), frame));
         }
         drop(writer);
         kept(home.folder(), "claude-code", &stamp(6), &even(6));
@@ -4814,7 +4862,10 @@ mod tests {
             "each hook up to the stamp is handed with its note"
         );
         handed
-            .settle([Ok(()), Err(io::Error::other("the hub answered 503"))])
+            .settle(
+                [Ok(()), Err(io::Error::other("the hub answered 503"))],
+                &Asides::UNSEARCHED,
+            )
             .expect_err("a take that failed is said");
         let mut left = Vec::new();
         drain(home.folder(), |hook, body| {
@@ -4831,8 +4882,8 @@ mod tests {
 
     /// What a pass sets aside never takes the place of what was set aside before (the review of
     /// #463, F4): a hook refused for what it holds lies aside under the name of its hook, and a
-    /// second of that name, a file of the form of earlier builds of that name and torn bytes whose
-    /// name a file has, each under a name of its own.
+    /// second of that name and a file of the form of earlier builds of that name, each under a name of
+    /// its own.
     #[test]
     fn nothing_set_aside_takes_the_place_of_what_was_set_aside_before() {
         let home = Home::new("spool-aside").expect("a home of the test");
@@ -4859,23 +4910,12 @@ mod tests {
                 .unread,
             1
         );
-        let torn = format!("w.{SEGMENT}.0.torn");
-        write_own(&unread.join(&torn), b"set aside before").expect("a file set aside before");
-        write_own(&folder.join(format!("w.{SEGMENT}")), b"torn bytes").expect("a torn segment");
-        assert_eq!(
-            drain(home.folder(), refusing)
-                .expect("the pass drains")
-                .unread,
-            1
-        );
         let stem = stamp(1).text();
         let frame = |n: u8| framed(&stamp(1), NO_FLAGS, &body(n)).expect("a frame");
         let mut expected = vec![
-            (named, frame(1)),
-            (format!("{stem}-1.{ENDING}"), frame(2)),
-            (format!("{stem}-2.{ENDING}"), body(3)),
-            (torn, b"set aside before".to_vec()),
-            (format!("w.{SEGMENT}.0-1.torn"), b"torn bytes".to_vec()),
+            (format!("masked-{named}"), frame(1)),
+            (format!("masked-{stem}-1.{ENDING}"), frame(2)),
+            (format!("masked-{stem}-2.{ENDING}"), body(3)),
         ];
         expected.sort();
         let aside: Vec<(String, Vec<u8>)> = names(&unread)
@@ -4984,7 +5024,7 @@ mod tests {
         );
         assert!(
             handed
-                .settle(Vec::new())
+                .settle(Vec::new(), &Asides::UNSEARCHED)
                 .is_err_and(|error| error.to_string() == "the budget ran out")
         );
         kept(home.folder(), "claude-code", &stamp(3), b"{}");
@@ -5026,7 +5066,7 @@ mod tests {
         let count = home
             .folder()
             .join(SPOOL)
-            .join(format!("claude-code.{OLD_COUNT}"));
+            .join(format!("claude-code.{COUNT}"));
         write_own(&count, b"1 2").expect("the count of an earlier build");
         write_own(&folder.join(format!("{}.{ENDING}", stamp(1).text())), b"{}")
             .expect("a file of the earlier form");
@@ -5076,7 +5116,7 @@ mod tests {
         })
         .expect("the pass drains");
         assert_eq!(drained.taken, 1);
-        assert!(handed.settle([busy()]).is_err());
+        assert!(handed.settle([busy()], &Asides::UNSEARCHED).is_err());
         assert_eq!(
             held(home.folder()),
             [stamp(1)],
@@ -5096,7 +5136,11 @@ mod tests {
         let mut handed = Some(handed);
         drain(home.folder(), |_, _| {
             if let Some(handed) = handed.take() {
-                assert!(handed.settle([busy(), Ok(())]).is_err());
+                assert!(
+                    handed
+                        .settle([busy(), Ok(())], &Asides::UNSEARCHED)
+                        .is_err()
+                );
             }
             Err(flying())
         })
@@ -5161,7 +5205,8 @@ mod tests {
                 Ok(Drained {
                     taken: 1,
                     unread: 0,
-                    left: Vec::new()
+                    left: Vec::new(),
+                    ..Drained::default()
                 }),
                 vec![stamp(1)]
             )),
@@ -5188,7 +5233,7 @@ mod tests {
     /// A writer that keeps its frame apart passes over the name of a segment under whose name of
     /// writing a file is there, as one that a writer stopped inside its write left: it keeps the
     /// hook under the next name, and neither removes nor changes the file that it did not create,
-    /// which the next pass takes and sets aside as torn.
+    /// which the next pass takes and counts as torn.
     #[test]
     fn a_writer_that_keeps_apart_passes_over_a_file_that_a_stopped_writer_left_for_the_pass() {
         let home = Home::new("spool-apart-left").expect("a home of the test");
@@ -5216,15 +5261,14 @@ mod tests {
             [(stamp(1), b"{}".to_vec()), (stamp(2), b"{}".to_vec())],
             "a pass takes the hook kept apart under the next name"
         );
-        assert_eq!(
-            names(&folder),
-            [UNREAD.to_owned()],
+        assert!(
+            names(&folder).is_empty(),
             "the pass takes the file under its name of writing"
         );
         assert_eq!(
-            names(&folder.join(UNREAD)).len(),
+            aside::Gone::read(&folder).torn,
             1,
-            "and sets its bytes aside as torn"
+            "and counts its bytes as torn"
         );
     }
 
@@ -5266,7 +5310,8 @@ mod tests {
                 Ok(Drained {
                     taken: 1,
                     unread: 0,
-                    left: vec![(segment.clone(), io::ErrorKind::WouldBlock)]
+                    left: vec![(segment.clone(), io::ErrorKind::WouldBlock)],
+                    ..Drained::default()
                 }),
                 vec![stamp(1)]
             )),
@@ -5417,6 +5462,7 @@ mod tests {
         let drained = drain_batched(
             home.folder(),
             MOST,
+            &Asides::UNSEARCHED,
             |hook, _| {
                 steps.borrow_mut().push(None);
                 (Taking::Later(hook.stamp), ())
@@ -5433,7 +5479,8 @@ mod tests {
             Drained {
                 taken: u64::from(HOOKS),
                 unread: 0,
-                left: Vec::new()
+                left: Vec::new(),
+                ..Drained::default()
             }
         );
         assert!(
@@ -5472,6 +5519,7 @@ mod tests {
         let cut = drain_batched(
             home.folder(),
             16,
+            &Asides::UNSEARCHED,
             |hook, _| (Taking::Later(hook.stamp), ()),
             |at, ()| {
                 if at == stamp(4) {
@@ -5494,7 +5542,8 @@ mod tests {
             Drained {
                 taken: 8,
                 unread: 1,
-                left: Vec::new()
+                left: Vec::new(),
+                ..Drained::default()
             },
             "the hooks beside the failed one are taken, and the refused one is set aside"
         );
@@ -5532,6 +5581,7 @@ mod tests {
         let cut = drain_batched(
             home.folder(),
             4,
+            &Asides::UNSEARCHED,
             |hook, _| {
                 if hook.stamp == stamp(5) {
                     (Taking::Now(Ok(())), ())
@@ -5560,6 +5610,7 @@ mod tests {
         let drained = drain_batched(
             home.folder(),
             4,
+            &Asides::UNSEARCHED,
             |hook, _| {
                 if hook.stamp == stamp(5) {
                     (Taking::Now(Ok(())), ())
@@ -5788,7 +5839,7 @@ mod tests {
         );
         assert_eq!((handed.cut(), given), (false, vec![1, 2]));
         handed
-            .settle([Ok(()), Ok(())])
+            .settle([Ok(()), Ok(())], &Asides::UNSEARCHED)
             .expect("the handing settles");
         for n in 3..=4 {
             kept(root, "claude-code", &stamp(n), &even(n));
@@ -6148,7 +6199,7 @@ mod tests {
 
     /// A file under its name of writing that no writer holds, as one that a writer that kept its
     /// frame apart left as it stopped between its write and its rename, or inside its write, is
-    /// taken by a pass: its whole frame is taken, and what was cut short set aside as torn; a file
+    /// taken by a pass: its whole frame is taken, and what was cut short counted as torn; a file
     /// whose writer holds its lock is left to it (the re-check of #463, low d). The writer that
     /// stops lets go of its lock ([`let_go`]).
     #[test]
@@ -6175,17 +6226,14 @@ mod tests {
                 Ok(())
             })
             .expect("the spool drains");
-            (taken, drained.unread)
+            (taken, drained.gone.torn)
         };
-        let (taken, unread) = pass();
+        let (taken, torn) = pass();
         assert_eq!(taken, [(stamp(1), even(1)), (stamp(2), even(2))]);
-        assert_eq!(unread, 1, "the frame cut short is set aside as torn");
+        assert_eq!(torn, 1, "the frame cut short is counted as torn");
         assert_eq!(
             names(&folder),
-            [
-                format!("{}.{SEGMENT}.new", stamp(4).text()),
-                UNREAD.to_owned()
-            ],
+            [format!("{}.{SEGMENT}.new", stamp(4).text())],
             "the file that its writer holds is left to it"
         );
         let_go(holder);
@@ -6194,7 +6242,7 @@ mod tests {
             (vec![(stamp(4), even(4))], 0),
             "the file that its writer let go of is taken"
         );
-        assert_eq!(names(&folder), [UNREAD.to_owned()]);
+        assert_eq!(names(&folder), Vec::<String>::new());
     }
 
     /// A writer that keeps its frame apart and finds its file taken by a pass between its create
@@ -6253,7 +6301,9 @@ mod tests {
             )
             .expect("the spool hands");
             assert_eq!(given, [stamp(1)]);
-            handed.settle([Ok(())]).expect("the handing settles");
+            handed
+                .settle([Ok(())], &Asides::UNSEARCHED)
+                .expect("the handing settles");
             kept(&root, "claude-code", &stamp(2), &even(2));
             assert_eq!(sealed(&folder), None);
             later = Some(segment_of_the_drain(&folder));

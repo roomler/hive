@@ -543,6 +543,7 @@ use super::readings;
 use super::ruled::{AskedBefore, Since, stated_in};
 use super::served::{Aside, Beside, Flight, Reading, Through, Write};
 use super::sources::{Deadline, created, pause, proof_bytes, token_bytes};
+use super::spool::aside::Asides;
 use super::spool::{self, Cut, Drained, SPOOL, Spooled, UNREAD};
 use super::stamp::{SEED_BYTES, STAMP, Stamp};
 use super::starting::{self, Starting, Step};
@@ -1502,6 +1503,7 @@ pub fn serve_within(
         token,
         diagnostics: diagnostics.clone(),
         doors,
+        clock: Arc::clone(&clock),
         stopping: Arc::clone(&stopping),
         flight: Arc::default(),
         sessions: Mutex::default(),
@@ -1792,6 +1794,8 @@ struct Drain {
     /// What reads a hook before the hub is asked, taken from the hub once, so that a pass waits for no
     /// call on the hub before it hands one.
     doors: Doors,
+    /// The clock of the daemon, by which what lies aside in the spool goes.
+    clock: Arc<dyn Clock>,
     stopping: Arc<Stopping>,
     /// The files of the spool whose hooks are in flight: each from the hand that queued its job
     /// until its file is settled, with what became of its hook once its job ended (the module doc,
@@ -1940,13 +1944,22 @@ impl Drain {
     /// once the session of each hook of Claude Code that it left and the drain does not know yet
     /// ([`Drain::learn`]). A pass that ended before the last hook gives what it did with its error.
     /// A pass over the spool of a home that is not the daemon's any more touches nothing.
+    ///
+    /// The sanitizer searches what is set aside, and makes its matcher first where the vault changed:
+    /// the pass runs on a thread of its own, and holds no lock then.
     fn pass(&self) -> Result<Drained, Cut> {
         if !(self.stands)() {
             return Ok(Drained::default());
         }
+        self.doors.ready();
+
         let drained = spool::drain_batched(
             &self.home,
             BATCH_MOST,
+            &Asides {
+                masks: &|bytes| self.doors.searched(bytes),
+                now: Some(self.clock.now()),
+            },
             |hook, body| self.give(hook, body),
             |waiting, flying| self.kept(waiting, flying),
             |taken| once_synced(&self.hub, taken),
@@ -2193,6 +2206,7 @@ impl Drain {
             Ok((handed, given)) => {
                 let (home, diagnostics) = (self.home.clone(), self.diagnostics.clone());
                 let hub = Arc::clone(&self.hub);
+                let (doors, clock) = (self.doors.clone(), Arc::clone(&self.clock));
                 Some(Ahead {
                     cut: handed.cut(),
                     given,
@@ -2200,7 +2214,12 @@ impl Drain {
                     flying,
                     settle: Box::new(move |mut taken| {
                         once_synced(&hub, &mut taken);
-                        if let Some(line) = drained_line(&home, handed.settle(taken).as_ref()) {
+                        let asides = Asides {
+                            masks: &|bytes| doors.searched(bytes),
+                            now: Some(clock.now()),
+                        };
+                        let settled = handed.settle(taken, &asides);
+                        if let Some(line) = drained_line(&home, settled.as_ref()) {
                             diagnostics.say(line);
                         }
                     }),
@@ -2704,7 +2723,8 @@ fn member(body: &[u8], name: &str) -> Option<String> {
 /// holds, as the `503` of a keeper that is busy, ends that pass alone, and a later pass takes its
 /// file. A pass that took or moved files says so through `say`; one that ended with files in place
 /// says why, once, until a pass ends otherwise, so that a keeper that stays busy for a while is
-/// said once (the module doc, The start). Every pass, one that a take ended as well, counts in
+/// said once (the module doc, The start). Hooks that were refused and stay in the spool are said once
+/// for each reason, until a pass leaves none ([`stay_line`]). Every pass, one that a take ended as well, counts in
 /// `misses` the passes in a row that did not read each file that the system did not let them read,
 /// and a file missed in each of [`MISSES`] passes in a row is said once ([`missed`]).
 fn passes(
@@ -2715,7 +2735,7 @@ fn passes(
     mut pass: impl FnMut() -> Result<Drained, Cut>,
     mut say: impl FnMut(String),
 ) {
-    let mut left = None;
+    let (mut left, mut stay) = (None, None);
     while !stopping.load(Ordering::SeqCst) {
         let drained = pass();
         let line = drained_line(home, drained.as_ref().map_err(|cut| &cut.error));
@@ -2735,6 +2755,19 @@ fn passes(
         );
         for line in lines {
             say(line);
+        }
+        let stays = match &drained {
+            Ok(drained) => drained.stay,
+            Err(cut) => cut.drained.stay,
+        };
+        if stays > 0 {
+            let why = why_they_stay(home);
+            if stay.as_ref() != Some(&why) {
+                say(stay_line(home, stays, &why));
+            }
+            stay = Some(why);
+        } else if whole {
+            stay = None;
         }
         left = line.filter(|_| drained.is_err());
         if ticks.recv().is_err() {
@@ -2786,7 +2819,7 @@ fn missed(
         *passes = passes.saturating_add(1);
         if *passes == MISSES {
             lines.push(format!(
-                "hive daemon: the system did not let the drain read the file {} of the spool in {MISSES} passes in a row ({kind}), so it stays for a later pass, and no hook that ends a turn or a session waits for it until it reads",
+                "hive daemon: the system did not let the drain read or move the file {} of the spool in {MISSES} passes in a row ({kind}), so it stays for a later pass, and no hook that ends a turn or a session waits for it until it reads",
                 file.display()
             ));
         }
@@ -3224,30 +3257,82 @@ fn scanned(
     (Some(defined), said)
 }
 
-/// The line that says what a drain did, `None` where the spool held nothing.
+/// Why hooks that the daemon refused stay in the spool of `home`: a link in the place of a folder of the
+/// spool, or that nothing can search them now.
+fn why_they_stay(home: &Path) -> String {
+    let links = spool::aside::links(home).unwrap_or_default();
+    if links.is_empty() {
+        return "they cannot be searched for secrets now".to_owned();
+    }
+    let links: Vec<String> = (links.iter())
+        .map(|link| link.display().to_string())
+        .collect();
+    format!(
+        "a link or a file stands in the place of a folder of the spool: {}",
+        links.join(", ")
+    )
+}
+
+/// The line that says that `stay` hooks and files which the daemon refused stay in the spool, and `why`.
+fn stay_line(home: &Path, stay: u64, why: &str) -> String {
+    format!(
+        "hive daemon: {stay} hooks and files that do not read stay in the spool {} and are not set aside: {why}",
+        home.join(SPOOL).display()
+    )
+}
+
+/// The line that says what a drain did, `None` where it did nothing.
 fn drained_line(home: &Path, drained: Result<&Drained, &io::Error>) -> Option<String> {
     let spool = home.join(SPOOL);
-    match drained {
-        Ok(Drained {
-            taken: 0,
-            unread: 0,
-            ..
-        }) => None,
-        Ok(Drained {
-            taken, unread: 0, ..
-        }) => Some(format!(
+    let drained = match drained {
+        Ok(drained) => drained,
+        Err(error) => {
+            return Some(format!(
+                "hive daemon: the spool {} was drained in part, so a later pass takes the rest: {error}",
+                spool.display()
+            ));
+        }
+    };
+    let Drained {
+        taken,
+        unread,
+        gone,
+        ..
+    } = drained;
+    let mut did = Vec::new();
+    if *unread > 0 {
+        did.push(format!(
+            "set {unread} hooks that do not read aside into {UNREAD}/ beside them"
+        ));
+    }
+    if gone.torn > 0 {
+        did.push(format!(
+            "dropped {} torn hooks of {} bytes, which cannot be searched for secrets",
+            gone.torn, gone.torn_bytes
+        ));
+    }
+    if gone.files > 0 {
+        did.push(format!(
+            "removed {} files of {} bytes from {UNREAD}/, the oldest there",
+            gone.files, gone.bytes
+        ));
+    }
+    if *taken == 0 && did.is_empty() {
+        return None;
+    }
+    did.insert(
+        0,
+        format!(
             "hive daemon: took {taken} hooks from the spool {}",
             spool.display()
-        )),
-        Ok(Drained { taken, unread, .. }) => Some(format!(
-            "hive daemon: took {taken} hooks from the spool {}, and set {unread} hooks and torn bytes that do not read aside into {UNREAD}/ beside them",
-            spool.display()
-        )),
-        Err(error) => Some(format!(
-            "hive daemon: the spool {} was drained in part, so a later pass takes the rest: {error}",
-            spool.display()
-        )),
-    }
+        ),
+    );
+    let last = did.pop()?;
+    Some(if did.is_empty() {
+        last
+    } else {
+        format!("{}, and {last}", did.join(", "))
+    })
 }
 
 /// Starts the parts of the daemon (`parts.rs`) in the order of their list, each told to ask
@@ -5567,6 +5652,7 @@ mod tests {
     mod keyed;
     mod once;
     mod scans;
+    mod unread;
 
     /// The wait of each step of a request of a test, a socket timeout: far past what a step takes.
     const WAIT: Duration = Duration::from_secs(30);
@@ -10537,6 +10623,7 @@ mod tests {
         (port, token): (u16, &Token),
     ) -> Arc<Drain> {
         let doors = (hub.lock().unwrap_or_else(PoisonError::into_inner)).doors();
+        let clock = (hub.lock().unwrap_or_else(PoisonError::into_inner)).clock();
         Arc::new(Drain {
             home: home.folder().to_owned(),
             hub: Arc::clone(hub),
@@ -10544,6 +10631,7 @@ mod tests {
             token: token.clone(),
             diagnostics: Diagnostics::new().0,
             doors,
+            clock,
             stopping: Arc::default(),
             flight: Arc::default(),
             sessions: Mutex::default(),
