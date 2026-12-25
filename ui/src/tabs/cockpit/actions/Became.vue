@@ -4,7 +4,7 @@ shows a command that no row of the panel shows any more, with what it was for, u
 away or asks another of that session or item. The question of the page (`Ask.vue`) stands here too,
 where a row of this panel asked it, and in Needs you the item that the person answers (`Item.vue`). -->
 <script setup lang="ts">
-import { computed, onBeforeUnmount } from "vue";
+import { computed, defineAsyncComponent, onBeforeUnmount } from "vue";
 
 import { useShell } from "../../../shell/context.ts";
 import type { PanelName } from "../parts.ts";
@@ -12,9 +12,11 @@ import { answeringOf } from "./answering.ts";
 import Ask from "./Ask.vue";
 import { commandsOf, wordsOf } from "./commands.ts";
 import { leaves } from "./focus.ts";
-import Item from "./Item.vue";
 import { questionOf } from "./question.ts";
 import { ALARMS, nameOf, titleOf } from "./steer.ts";
+
+/** It is loaded as the person opens the first item, so that the Cockpit shows without it. */
+const Item = defineAsyncComponent(() => import("./Item.vue"));
 
 const props = defineProps<{ panel: PanelName }>();
 const shell = useShell();
@@ -22,8 +24,8 @@ const commands = commandsOf(shell);
 const question = questionOf(shell);
 const asked = computed(() => (question.asked.value?.panel === props.panel ? question.asked.value : null));
 const answering = answeringOf(shell);
-/** Every item stands in Needs you. */
-const item = computed(() => (props.panel === "needs" ? answering.asked.value : null));
+/** Every item of the Cockpit stands in Needs you. */
+const item = computed(() => (answering.asked.value?.place === props.panel ? answering.asked.value : null));
 const alone = computed(() => commands.alone(props.panel));
 const news = computed(() => (commands.news.value?.panel === props.panel ? commands.news.value.text : ""));
 

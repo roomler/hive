@@ -14,7 +14,7 @@ import type { InboxItemView } from "../../../api/generated.ts";
 import type { Press } from "../../../api/press.ts";
 import type { Shell } from "../../../shell/context.ts";
 import { answerOf, asideOf, type ItemDeed, type ItemRow, itemSaid, NO_ITEM, NOT_SENT, overOf } from "./answer.ts";
-import { type Commands, commandsOf, FOLLOW_MINUTES, type Order } from "./commands.ts";
+import { type Commands, commandsOf, FOLLOW_MINUTES, type Order, type Place } from "./commands.ts";
 import { Follow, type Given, inTime } from "./follow.ts";
 import { NODE_ASKED, Nodes } from "./nodes.ts";
 import type { Where } from "./steer.ts";
@@ -23,6 +23,8 @@ import type { Where } from "./steer.ts";
 export interface Opened {
   row: ItemRow;
   deed: ItemDeed;
+  /** Where the person opened it, which says what became of the answer. */
+  place: Place;
 }
 
 /** How far the item was read. */
@@ -60,10 +62,10 @@ export class Answering {
     });
   }
 
-  /** The person opens the item of a row, unless a command on it is on its way. */
-  open(deed: ItemDeed, row: ItemRow): void {
+  /** The person opens the item of a row of Needs you, or of a conversation, unless a command on it is on its way. */
+  open(deed: ItemDeed, row: ItemRow, place: Place = "needs"): void {
     if (this.#commands.held.value.get(row.item)?.stand.at === "sending") return;
-    this.asked.value = { deed, row };
+    this.asked.value = { deed, row, place };
     this.stand.value = { at: "reading" };
     this.over.value = null;
     this.#until = this.#given.clock.now() + FOLLOW_MINUTES * 60_000;
@@ -115,7 +117,7 @@ export class Answering {
   async #send(press: Press, order: Order | null, note: string | undefined): Promise<boolean> {
     const { asked, stand } = { asked: this.asked.value, stand: this.stand.value };
     if (order === null || asked === null || stand.at !== "read" || this.waits() !== null) return false;
-    const sending = this.#commands.send(press, order, { who: itemSaid(asked.row, stand.item.number, this.where.value), panel: "needs", note });
+    const sending = this.#commands.send(press, order, { who: itemSaid(asked.row, stand.item.number, this.where.value), panel: asked.place, note });
     this.close();
     await sending;
     return this.#commands.held.value.get(order.on)?.stand.at === "taken";

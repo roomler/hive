@@ -4,3 +4,20 @@
 .over-talk .asks dl { display: block; flex-basis: 100%; margin: 0 0 0.5em; }
 .over-talk .asks dt { font-weight: 600; }
 .over-talk .asks dd { margin: 0; }
+
+/* The words of an item, in the form that the Cockpit gives them: each text in a box of its own, with a gutter over it
+ * in which only the page draws, and a mark there at each line. */
+.over-talk .said { container-type: normal; }
+.over-talk .said p { margin: 0.25em 0; }
+.over-talk .said .words { max-width: 72ch; border-left: 3px solid var(--line); background: var(--raised); }
+.over-talk .said .words p { position: relative; padding-left: 1.25em; background: inherit; white-space: pre-wrap; tab-size: 4; overflow-wrap: anywhere; margin: 0; }
+.over-talk .said .words p::before { content: ""; position: absolute; z-index: 1; inset: 0 auto 0 0; width: 1em; background: inherit; }
+.over-talk .said .words .line::before { content: "|"; content: "|" / "new line"; position: absolute; z-index: 2; left: 0.4em; color: var(--muted); font-style: normal; }
+.over-talk .said .words .line:first-child::before { content: "|"; content: "|" / ""; }
+.over-talk .said .box { min-width: 0; margin: 0.25em 0; }
+.over-talk .said .options { list-style: none; padding: 0; }
+.over-talk .said .options li { display: grid; grid-template-columns: minmax(3em, max-content) minmax(0, 1fr); gap: 0 0.5em; margin: 0.5em 0; }
+.over-talk .said .rest, .over-talk .said .cut, .over-talk .said .missing { color: var(--alarm-text); }
+.over-talk .said .rest, .over-talk .said .cut { margin: 0; }
+.over-talk .hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@media (max-width: 30em) { .over-talk .said .options li { grid-template-columns: minmax(0, 1fr); } }

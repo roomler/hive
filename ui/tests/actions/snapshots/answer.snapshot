@@ -9,7 +9,7 @@ exports[`the buttons of an item: answered 1`] = `
 <div class="steer answer">
 <button type="button" aria-label="Answer the item of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;" aria-disabled="false">Answer</button>
 <button type="button" aria-label="Put aside the item of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;" aria-disabled="false">Put aside</button>
-<p class="became">The answer is recorded. Your own words were not sent with it. They still stand in the field of the item.</p>
+<p class="became">The answer is sent. Your own words were not sent with it. They still stand in the field of the item.</p>
 <button type="button" aria-label="Put away what became of the answer to item 3 of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;">Put away</button></div>
 `;
 
