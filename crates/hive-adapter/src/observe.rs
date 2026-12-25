@@ -242,8 +242,8 @@ impl fmt::Debug for Cx<'_> {
 }
 
 /// What Hive knows of the sessions on the node of an input, as the daemon tells an adapter: those
-/// that it launched and ended, those whose start or whose end it holds, what stands open in them, and
-/// how their turns ended.
+/// that it launched and ended, those whose start or whose end it holds, those that started alone, what
+/// stands open in them, and how their turns ended.
 pub trait Known: Send + Sync {
     /// The tree of a session that Hive launched, by the harness's own id of it, or `None` for a
     /// session that Hive did not launch.
@@ -331,6 +331,22 @@ pub trait Known: Send + Sync {
     /// told so writes no reading of limits that it cannot name an account for.
     fn account(&self, _session: SessionId) -> Option<AccountRef> {
         None
+    }
+
+    /// Whether Hive started the session alone ([`Launch::alone`](crate::Launch::alone)).
+    ///
+    /// The hooks of a harness are off in such a session, so an adapter has another writer there for what
+    /// they write in every other one. Two sources may name one turn by two ids, so the source that ends the
+    /// turns of the session starts them as well, and an adapter told so writes no turn, and nothing that
+    /// stands in one, from any other source.
+    ///
+    /// Hive answers so for as long as it holds the session, also after the session ended and after the
+    /// daemon started anew: a transcript may be read long after its session.
+    ///
+    /// The default answers no, so that every implementor builds unchanged, and an adapter told so writes
+    /// what it wrote before.
+    fn started_alone(&self, _session: SessionId) -> bool {
+        false
     }
 }
 
@@ -919,6 +935,10 @@ mod tests {
             cx.known.account(session),
             None,
             "the default of Known::account names no account: look at it in crates/hive-adapter/src/observe.rs"
+        );
+        assert!(
+            !cx.known.started_alone(session),
+            "the default of Known::started_alone says that no session started alone: look at it in crates/hive-adapter/src/observe.rs"
         );
     }
 

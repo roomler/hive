@@ -43,7 +43,7 @@ flowchart TB
 
 ## Capabilities
 
-An adapter declares what its harness can do, by the rows of this table and by no other name. The router and the cockpit read the declaration instead of assuming. The table is from each project's documentation in December 2026. Nothing in it has been run against a live harness yet, so each cell is to be confirmed when its adapter is built. A session can be resumed on every harness, as the level of exec carries a session id to resume.
+An adapter declares what its harness can do, by the rows of this table and by no other name. The router and the cockpit read the declaration instead of assuming. The table is from each project's documentation in December 2026. Nothing in it but the last row has been run against a live harness yet, so each cell is to be confirmed when its adapter is built. A session can be resumed on every harness, as the level of exec carries a session id to resume.
 
 | Capability | Claude Code | Codex | pi | oh-my-pi | OpenCode |
 |---|---|---|---|---|---|
@@ -66,6 +66,9 @@ An adapter declares what its harness can do, by the rows of this table and by no
 | resume a session | yes | yes | yes | yes | yes |
 | fork a session | to confirm | to confirm | to confirm | to confirm | to confirm |
 | takes a session id from Hive | to confirm | to confirm | to confirm | to confirm | to confirm |
+| starts with nothing loaded by itself | from 2.1.354 | to confirm | to confirm | to confirm | to confirm |
+
+A session that **starts alone** loads nothing by itself: no file of instructions, no memory, and no skill, role, hook or connector of a file, wherever the file stands. Its brief and its role, which Hive gives it, are all that tells it what to do. It has the tools for reading alone, in one folder beside its workspace, and no tool where it is given no folder. An agent that judges the work of a session starts so, because a session can write every file that a harness loads by itself, and one of them could tell the judge to pass. A role that the person confirmed does not help against it. The mode is the harness's promise and not Hive's, so such a session starts in an empty folder as well, and an adapter whose harness has no such mode refuses the launch. The cell of Claude Code rests on sixteen short runs of release 2.1.354 over planted files, on one system and of the harness's own flag, not yet of a launch by Hive. No earlier release was run so, and one may have the mode as well.
 
 The adapter of Claude Code declares three of its cells before a live run has confirmed them, for a session that Hive launches: the interrupt, the answer to a question, and the session id from Hive. It is built and tested on them against the fake harness of the test kit alone. It does not declare the steer in the middle of a turn.
 
