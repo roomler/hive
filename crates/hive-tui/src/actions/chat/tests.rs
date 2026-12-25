@@ -5,6 +5,7 @@ use hive_api::contract::query::ProjectSet;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::actions::tests::of_the_api;
 use crate::cockpit::{Cockpit, Effect, Input};
 use crate::draw::layout::width_of;
 use crate::draw::{Drawn, Screen as _, TextScreen};
@@ -102,7 +103,7 @@ fn rows(chat: &Chat, width: u16, most: u16) -> Vec<String> {
 
 fn asked(does: Does) -> Ask {
     match does {
-        Does::Send(ask) => ask,
+        Does::Send(ask) => of_the_api(ask),
         _ => panic!("nothing is sent"),
     }
 }

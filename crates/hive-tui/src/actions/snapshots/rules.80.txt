@@ -21,4 +21,4 @@
 | |   | clients/acme                                                         | |
 | |   +94 more                                                               | |
 +-+--------------------------------------------------------------------------+-+
- j k  l h  enter  g G  ctrl+u ctrl+d  i inbox  p  ?  x  q quit  a  d  s  z  r
+ j k  l h  enter  g G  ctrl+u ctrl+d  i  p  ?  x  q quit  a  d  s  z  r  n

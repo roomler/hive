@@ -61,7 +61,7 @@ pub const AT_ONCE_MS: u64 = 20;
 
 /// How long `z` has to rest, in milliseconds, before it interrupts again. A keyboard waits for up to a second
 /// before it repeats a key that is held down.
-const HELD_MS: u64 = 1_100;
+pub(super) const HELD_MS: u64 = 1_100;
 
 /// How many keys at once are a paste.
 const PASTED_KEYS: u32 = 3;
@@ -171,7 +171,7 @@ pub mod says {
 
 /// How fast the keys come, by which a paste that comes as keys is told from a person who types.
 #[derive(Clone, Copy, Default, Debug)]
-struct Pace {
+pub(super) struct Pace {
     /// When the last key was read.
     last: Option<Timestamp>,
     /// How many keys before it came at once with the one after them.
@@ -188,7 +188,7 @@ impl Pace {
     /// Takes a key that was read at `read`. Whether it belongs to a paste, or comes too soon after one. A key
     /// that moves is in no paste and counts for none: a terminal gives the wheel of a mouse as arrows, several
     /// at once.
-    fn takes(&mut self, key: Key, read: Timestamp) -> bool {
+    pub(super) fn takes(&mut self, key: Key, read: Timestamp) -> bool {
         if matches!(
             key,
             Key::Up
@@ -298,7 +298,7 @@ fn prompt(held: &Held, text: &str) -> Ask {
 }
 
 /// Whether a prompt is longer than what goes to the daemon at once.
-fn is_too_long(text: &str) -> bool {
+pub(super) fn is_too_long(text: &str) -> bool {
     serde_json::to_string(text).map_or(true, |sent| sent.len() > PROMPT_MOST)
 }
 

@@ -27,4 +27,4 @@
 +- pause of reviewer, shop/api/export, session 00000000, node 06070809 --------+
 | Refused. Hive may not steer sessions yet: the setting steer is off           |
 +------------------------------------------------------------------------------+
- j k  l h  enter  g G  ctrl+u ctrl+d  i inbox  p  ?  x  q quit  a  d  s  z  r
+ j k  l h  enter  g G  ctrl+u ctrl+d  i  p  ?  x  q quit  a  d  s  z  r  n

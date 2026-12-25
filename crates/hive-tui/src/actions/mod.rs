@@ -29,6 +29,7 @@ pub mod inbox;
 
 use hive_core::id::NodeId;
 
+use crate::cockpit::Undone;
 use crate::draw::layout::{cut_path, wrap};
 use crate::extend::{Ask, Extension, Panel, PanelStep, Reply};
 use crate::page::{Held, Page};
@@ -38,6 +39,7 @@ use crate::view::Selected;
 use crate::view::keys::{Binding, Key};
 
 pub mod rules;
+pub mod start;
 
 /// The steering of the cockpit, which `crate::EXTENSIONS` names.
 pub struct Steer;
@@ -63,6 +65,10 @@ pub const BINDINGS: &[Binding] = &[
     Binding {
         keys: "r",
         does: "rules",
+    },
+    Binding {
+        keys: "n",
+        does: "new session",
     },
 ];
 
@@ -145,6 +151,14 @@ fn on(node: &str) -> String {
 }
 
 impl Extension for Steer {
+    fn answered(&self, what: &str, answer: &Result<(), Undone>) -> Option<String> {
+        start::answered(what, answer)
+    }
+
+    fn holds_words(&self) -> Option<&'static str> {
+        start::holds_words()
+    }
+
     fn bindings(&self) -> &'static [Binding] {
         BINDINGS
     }
@@ -161,6 +175,9 @@ impl Extension for Steer {
                 });
             }
             Key::Char('r') => return Some(Reply::Open(Box::new(rules::panel::Rules::new()))),
+            Key::Char('n') => {
+                return Some(Reply::Open(Box::new(start::Start::new(selected, page))));
+            }
             _ => return None,
         };
         let Some(selected) = selected else {
@@ -254,4 +271,4 @@ impl Panel for Confirm {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
