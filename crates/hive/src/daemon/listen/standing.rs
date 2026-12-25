@@ -11,7 +11,8 @@
 //! seconds ([`super::Bounds::spool`]), before each hook of the spool that it hands to the hub, in a
 //! pass and ahead of an end alike, before each tick of the importer of transcripts and each tick of
 //! the ends, before the export keeps its state, before and after each scan of the definition files,
-//! and before that scan writes the file of the checkouts. It is never woken for the look alone.
+//! before that scan writes the file of the checkouts, and before the file of the key of the hooks or
+//! of the inputs that were dropped is written or removed. It is never woken for the look alone.
 //! Where another file is there, or none, it says so once, takes nothing more of the spool, and stops
 //! as where a client asks for it (the module doc of `listen.rs`, The stop). Its serving then ends
 //! with an error, so that `hive daemon` ends with 1, and an entry of `hive daemon install` starts a
@@ -23,6 +24,8 @@
 //!   a tick of the ends writes, as the watch of the harnesses.
 //! - The file of the checkouts stays as it is there, or is not made, and the definition files there are not taken
 //!   (`defined/kept.rs`).
+//! - The key of the hooks stays as it is there: an ask for another key, or to forget it, is refused, and an input
+//!   that was dropped is not counted (`hook_key.rs`).
 //! - The importer writes no memory (`import.rs`), which says from where another daemon reads its
 //!   transcripts on, and the export keeps no state (`export.rs`).
 //! - The store is let go without its close, which would remove the files of bodies by their path

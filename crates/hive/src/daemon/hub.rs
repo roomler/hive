@@ -280,7 +280,7 @@ use super::memory::{GivesBack, give_back};
 use super::once::{self, Before, Once};
 use super::open::{Opens, Outstanding, opens};
 use super::opened::Used;
-use super::parts::Serve;
+use super::parts::{Serve, Stands};
 use super::paths::{Own, installation_only};
 use super::placing::desk::{Desk, Went};
 use super::placing::files::Grounds;
@@ -6900,6 +6900,11 @@ pub struct DoorOfHooks {
 }
 
 impl DoorOfHooks {
+    /// Has the keys of the hooks ask `stands` at each change of a file of the home (`hook_key.rs`).
+    pub fn while_stands(&self, stands: Stands) {
+        self.keys.while_stands(stands);
+    }
+
     /// Whether `asked` is a hook that passes the door with a key of the hooks. It waits for nothing.
     pub fn admits(&self, asked: &Asked<'_>) -> bool {
         asked.method == "POST"

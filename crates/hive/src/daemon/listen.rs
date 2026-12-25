@@ -1472,6 +1472,7 @@ pub fn serve_within(
         let standing = Arc::clone(&standing);
         Arc::new(move || standing.stands())
     };
+    door_of_the_hooks.while_stands(Arc::clone(&stands));
     let started = started_parts(&home, &stands, &diagnostics, port, &hub, bounds.grace);
     let mut parts = match started {
         Ok(parts) => parts,
@@ -5562,6 +5563,8 @@ mod tests {
 
     mod aside;
     mod came;
+    #[cfg(unix)]
+    mod keyed;
     mod once;
     mod scans;
 

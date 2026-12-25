@@ -220,7 +220,7 @@ fn named_plainly(name: &str) -> io::Result<()> {
 }
 
 /// The error of a write into a home that is not the daemon's any more.
-fn went(home: &Path) -> io::Error {
+pub(crate) fn went(home: &Path) -> io::Error {
     io::Error::new(
         io::ErrorKind::NotFound,
         format!(
@@ -2427,6 +2427,8 @@ mod tests {
         use hive_core::time::Timestamp;
         let test = Home::new("hook-key").expect("a folder of the test");
         let home = test.folder().join("hive");
+        // The start of a daemon makes its home, and an ask for the key makes none.
+        make_home(&home).expect("the home of the daemon");
         let (keys, _) = Keys::load(&home);
         let at = Timestamp::from_unix_millis(1_893_484_800_000).expect("a time");
         keys.give(Ask::Give, at, 4317, || Some([1; 32]))
