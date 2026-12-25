@@ -7,7 +7,9 @@
 //! `stopped` of `session.ended`, in the session's run and under its agent, with the actor of the
 //! request, and hands what it asks to the part's thread, which does it once that event is kept.
 //! A prompt, an interrupt and a stop name a session that the part holds; any other is
-//! `404 not_found`.
+//! `404 not_found`. A prompt that is the harness's command `/clear`, under any of its names, is refused
+//! before anything is written ([`begins_anew`]), so that the person reads why it does not do what it does in
+//! the terminal: it would take the session to an id that the daemon does not know.
 //!
 //! A launch goes through seams, each given by the block that owns its truth:
 //!
@@ -63,6 +65,7 @@ use hive_store::ingest::ROOT;
 use hive_store::projections::tree::Tree;
 
 use hive_claude::launch::control::{Definitions, Logins};
+use hive_claude::steer::begins_anew;
 
 use super::keeper::{REACH, Reach};
 use super::part::{
@@ -541,6 +544,11 @@ impl Commands {
         let (text, data, what) = match asked.route {
             "sessions.prompt" => {
                 let body: PromptBody = read_body(asked.body)?;
+                if begins_anew(&body.text) {
+                    return Err(refused(
+                        "Hive does not follow a session through /clear yet. Start a new session instead.",
+                    ));
+                }
                 if let Some(refusal) = seams.bodies_missing("sends no prompt") {
                     return Err(refusal);
                 }
