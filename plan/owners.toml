@@ -535,7 +535,7 @@ B44 = ["crates/hive-orch/src/workflow/**", "crates/hive-registry/src/kinds/workf
 
 B45 = ["crates/hive-orch/src/planner/**", "crates/hive/src/cli/preflight/**", "crates/hive/src/cli/plan/**"]
 
-B46 = ["crates/hive-orch/src/templates/**", "crates/hive-registry/src/kinds/template/**", "templates/**", "crates/hive/src/cli/templates/**", "crates/hive-registry/schemas/hive-template.schema.json"]
+B46 = ["crates/hive-orch/src/templates/**", "crates/hive-registry/src/kinds/template/**", "templates/**", "crates/hive/src/cli/templates/**", "crates/hive-registry/schemas/hive-template.schema.json", "crates/hive/src/templates/**"]
 
 B47 = [
   "crates/hive-orch/src/schedules/**",
