@@ -15,6 +15,8 @@
 //! ([`TASK_NOTIFICATION`]), and keeps nothing of the text. Of the input and the result of a tool
 //! it takes a few keys: the name of a skill and whether the skill loaded, and of a task of the
 //! harness's own list its id and its status ([`TaskKeys`]), never its subject or its description.
+//! Of what goes on in the background of a session when its turn ends it takes the kind of each piece of
+//! work and the number of the prompts that wait, and nothing else of either ([`Payload::Stopped`]).
 //! It walks past the rest, so that a result of any form, an object or the list of blocks that a
 //! tool of an MCP server gives, reads alike.
 //!
@@ -31,6 +33,8 @@ use core::fmt;
 use core::marker::PhantomData;
 use std::borrow::Cow;
 
+use hive_core::cost::Count;
+use hive_core::event::turn::{BackgroundKind, GoesOn};
 use hive_rules::guard::halves::made_whole;
 use serde::Deserialize;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -45,6 +49,18 @@ pub const TASK_NOTIFICATION: &str = "<task-notification>";
 /// recording of release 2.1.346 and the page name it. The other reasons are `stop`, `rewind` and
 /// `other`.
 pub const PERMISSION_DENIED: &str = "permission_denied";
+
+/// The kinds of work in the background, by the words of the page (Stop input). The page says that the
+/// harness gives a word of its own for a kind that it does not name there.
+const BACKGROUND: [(&str, BackgroundKind); 7] = [
+    ("shell", BackgroundKind::Command),
+    ("subagent", BackgroundKind::Worker),
+    ("monitor", BackgroundKind::Monitor),
+    ("workflow", BackgroundKind::Workflow),
+    ("teammate", BackgroundKind::Teammate),
+    ("cloud session", BackgroundKind::CloudSession),
+    ("MCP task", BackgroundKind::ToolTask),
+];
 
 /// The keys that every input carries, or may.
 #[derive(Clone, PartialEq, Eq, Debug, Deserialize)]
@@ -146,8 +162,12 @@ pub enum Payload {
     },
     /// `SubagentStart` and `SubagentStop`: their keys are in [`Common`].
     Worker,
-    /// `Stop`.
-    Stopped,
+    /// `Stop`: what goes on or waits in the session after the turn. `None` where the input lacks one of the
+    /// two lists that say it, as where the harness could not ask: that is not said, and never nothing.
+    Stopped {
+        /// The work in the background by its kind, and the number of the prompts that wait.
+        goes_on: Option<GoesOn>,
+    },
     /// `StopFailure`: the name of the error, such as `rate_limit`, and never its details.
     StopFailed {
         /// The error's name.
@@ -275,7 +295,12 @@ pub fn read(bytes: &[u8]) -> Result<(HookPoint, Common, Payload), NotRead> {
             }
         }
         HookPoint::SubagentStart | HookPoint::SubagentStop => Payload::Worker,
-        HookPoint::Stop => Payload::Stopped,
+        HookPoint::Stop => {
+            let keys: StoppedKeys = keys(bytes)?;
+            Payload::Stopped {
+                goes_on: keys.goes_on(),
+            }
+        }
         HookPoint::StopFailure => {
             let keys: StopFailedKeys = keys(bytes)?;
             Payload::StopFailed {
@@ -412,6 +437,29 @@ struct FailedKeys {
     is_interrupt: Leaf,
     #[serde(default)]
     duration_ms: Leaf,
+}
+
+/// The keys of `Stop`.
+#[derive(Deserialize)]
+struct StoppedKeys {
+    #[serde(default)]
+    background_tasks: Each<Under<Type>>,
+    #[serde(default)]
+    session_crons: Each<IgnoredAny>,
+}
+
+impl StoppedKeys {
+    /// What goes on or waits, where the input holds both lists.
+    fn goes_on(self) -> Option<GoesOn> {
+        let work = self.background_tasks.0?.into_iter().map(|task| {
+            let word = task.0.text();
+            let kind = |(name, kind)| (word.as_deref() == Some(name)).then_some(kind);
+            // The harness lists what is in flight and nothing else, so an entry of any form counts.
+            (BACKGROUND.into_iter().find_map(kind)).unwrap_or(BackgroundKind::Other)
+        });
+        let timed_prompts = u64::try_from(self.session_crons.0?.len()).ok()?;
+        Some(GoesOn::counted(work, Count::new(timed_prompts).ok()?))
+    }
 }
 
 /// The key of `StopFailure`.
@@ -569,6 +617,68 @@ impl<'de> Visitor<'de> for NoticeVisitor {
     }
 }
 
+/// The entries of a list, read from a value of any form: `None` where the value is no list.
+struct Each<T>(Option<Vec<T>>);
+
+impl<T> Default for Each<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Each<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(EachVisitor::<T>(PhantomData))
+    }
+}
+
+struct EachVisitor<T>(PhantomData<T>);
+
+impl<'de, T: Deserialize<'de>> Visitor<'de> for EachVisitor<T> {
+    type Value = Each<T>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a value of JSON")
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Each<T>, E> {
+        Ok(Each::default())
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Each<T>, E> {
+        Ok(Each::default())
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Each<T>, E> {
+        Ok(Each::default())
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Each<T>, E> {
+        Ok(Each::default())
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Each<T>, E> {
+        Ok(Each::default())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Each<T>, E> {
+        Ok(Each::default())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Each<T>, A::Error> {
+        let mut entries = Vec::new();
+        while let Some(entry) = seq.next_element()? {
+            entries.push(entry);
+        }
+        Ok(Each(Some(entries)))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Each<T>, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(Each::default())
+    }
+}
+
 /// One key of an object that a reading takes from a value.
 trait Key {
     /// The key.
@@ -587,6 +697,13 @@ struct Id;
 
 impl Key for Id {
     const KEY: &'static str = "id";
+}
+
+/// `background_tasks[].type`.
+struct Type;
+
+impl Key for Type {
+    const KEY: &'static str = "type";
 }
 
 /// `tool_response.statusChange.to`.
@@ -783,6 +900,95 @@ mod tests {
             );
             let (_, _, payload) = read(bytes.as_bytes()).unwrap();
             assert_eq!(payload, Payload::Prompt { notice: false }, "{prompt}");
+        }
+    }
+
+    /// What a `Stop` with these keys beside its common ones says of what goes on.
+    fn counted(own: &str) -> Option<GoesOn> {
+        let bytes =
+            format!(r#"{{"hook_event_name":"Stop","session_id":"s","prompt_id":"p"{own}}}"#);
+        let (_, common, payload) = read(bytes.as_bytes()).unwrap();
+        assert!(!format!("{common:?}{payload:?}").contains("secret"));
+        let Payload::Stopped { goes_on } = payload else {
+            panic!("{payload:?} is of no Stop");
+        };
+        goes_on
+    }
+
+    #[test]
+    fn what_goes_on_after_a_turn_is_read_by_its_kind_alone() {
+        let own = r#","background_tasks":[
+            {"id":"secret","type":"subagent","status":"running","description":"secret","agent_type":"secret"},
+            {"id":"secret","type":"shell","status":"done","description":"secret","command":"secret"},
+            {"type":"monitor","server":"secret","tool":"secret"},{"type":"workflow","name":"secret"},
+            {"type":"teammate"},{"type":"cloud session"},{"type":"MCP task"},{"type":"shell"}],
+            "session_crons":[{"id":"secret","schedule":"secret","recurring":true,"prompt":"secret"},{}]"#;
+        let goes_on = counted(own).expect("both lists are there");
+        let counts: Vec<_> = (goes_on.background.iter())
+            .map(|one| (one.kind, one.count.get()))
+            .collect();
+        assert_eq!(
+            counts,
+            [
+                (BackgroundKind::Command, 2),
+                (BackgroundKind::Worker, 1),
+                (BackgroundKind::Monitor, 1),
+                (BackgroundKind::Workflow, 1),
+                (BackgroundKind::Teammate, 1),
+                (BackgroundKind::CloudSession, 1),
+                (BackgroundKind::ToolTask, 1),
+            ]
+        );
+        assert_eq!(goes_on.timed_prompts.get(), 2);
+        assert!(
+            counted(r#","background_tasks":[],"session_crons":[]"#)
+                .unwrap()
+                .is_nothing()
+        );
+    }
+
+    #[test]
+    fn work_of_a_kind_that_nobody_knows_is_work_and_never_an_empty_list() {
+        for entry in [
+            r#"{"type":"secret"}"#,
+            r#"{"type":"Shell"}"#,
+            r#"{"type":""}"#,
+            r#"{"type":7}"#,
+            r#"{"id":"secret"}"#,
+            "{}",
+            r#""secret""#,
+            "7",
+            "null",
+            "[]",
+        ] {
+            let own = format!(r#","background_tasks":[{entry}],"session_crons":[]"#);
+            let goes_on = counted(&own).expect("both lists are there");
+            assert!(!goes_on.is_nothing(), "{entry}");
+            let one = GoesOn::counted([BackgroundKind::Other], Count::ZERO);
+            assert_eq!(goes_on, one, "{entry}");
+        }
+        for entry in ["{}", "null", "7", r#""secret""#] {
+            let own = format!(r#","background_tasks":[],"session_crons":[{entry}]"#);
+            assert!(!counted(&own).unwrap().is_nothing(), "{entry}");
+        }
+    }
+
+    #[test]
+    fn a_list_that_is_not_there_is_not_said_and_never_empty() {
+        for own in [
+            "",
+            r#","background_tasks":[]"#,
+            r#","session_crons":[]"#,
+            r#","background_tasks":null,"session_crons":[]"#,
+            r#","background_tasks":[],"session_crons":null"#,
+            r#","background_tasks":{"n":1},"session_crons":[]"#,
+            r#","background_tasks":0,"session_crons":[]"#,
+            r#","background_tasks":-1,"session_crons":[]"#,
+            r#","background_tasks":0.5,"session_crons":[]"#,
+            r#","background_tasks":false,"session_crons":[]"#,
+            r#","background_tasks":"secret","session_crons":[]"#,
+        ] {
+            assert_eq!(counted(own), None, "{own}");
         }
     }
 

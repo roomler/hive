@@ -26,7 +26,7 @@
 //! | `PermissionDenied` | `permission.decided` as `deny`, and `tool.finished` as `refused` | derived from `tool_use_id` |
 //! | `SubagentStart` | `agent.started`: a worker of the session's agent, hosted in its session, named by its type | derived from `agent_id` |
 //! | `SubagentStop` | `agent.finished` of that worker, as `done`; nothing where `agent_type` is the empty text; a stop that names no type is read as B07 read it | derived from `agent_id` |
-//! | `Stop` | `turn.ended` as `finished`; and the closings of the turn: `permission.decided` as `deny` and `tool.finished` as `refused` for each call that stands | made; each closing derived from the `tool_use_id` of its call |
+//! | `Stop` | `turn.ended` as `finished`, with what goes on in the session after it, where the input says both how much work is in its background and how many prompts wait for their time ([What goes on](#what-goes-on)); and the closings of the turn: `permission.decided` as `deny` and `tool.finished` as `refused` for each call that stands | made; each closing derived from the `tool_use_id` of its call |
 //! | `StopFailure` | `turn.ended` as `finished`, and `model_request.failed` with the name of the error where it names one; and the closings of `Stop` | made; the closings as at `Stop` |
 //! | `Interrupt` | `turn.ended` as `interrupted`, with the person as its actor where the context names the person, `source` is `user` and Hive did not launch the session ([Whose a prompt is](#whose-a-prompt-is)); and the closings of the turn: where `reason` is `permission_denied`, `permission.decided` as `deny` and `tool.finished` as `refused` for the call of each request that stands, or for the latest call that stands where no request of the turn stands, and `tool.finished` as `interrupted` for every other call that stands | made; the closings as at `Stop` |
 //! | `PostCompact` | `session.compacted`, with no sizes and no actor | made |
@@ -72,6 +72,19 @@
 //! Each reading but the closings leans on its one input, and on what Hive holds of the start and
 //! the end of its session, and on no other input: two points that the harness runs side by side
 //! give the same events in either order.
+//!
+//! # What goes on
+//!
+//! A session whose turn ended may still work: a command, a worker or a call of a tool runs on in its
+//! background, or a prompt waits in it for its time, and all of it ends with the session. The harness
+//! alone knows, and says it at `Stop`, in `background_tasks` and `session_crons`. The page says of the two that
+//! they tell a session that is done from one that waits for its background to wake it, that they are there
+//! where the harness can ask, and that they are empty where nothing goes on. So the end of the turn says
+//! what goes on where the input holds both lists, and says nothing of it where one is missing. Not said is
+//! never nothing. A piece of work of a kind that the page does not name is `other`, and counts.
+//!
+//! `StopFailure` and `Interrupt` hold neither list. `SubagentStop` holds both, of the session above the
+//! worker, whose turn it does not end: the harness wakes that session, and its own `Stop` says them again.
 //!
 //! # The closings
 //!
@@ -547,12 +560,18 @@ impl Place<'_> {
                 self.worker_started(common, observed);
             }
             Payload::Worker => self.worker_finished(common, observed),
-            Payload::Stopped => {
-                self.turn_ended(common, TurnEndCause::Finished {}, None, observed);
+            Payload::Stopped { goes_on } => {
+                let ended = turn::Ended::of(TurnEndCause::Finished {});
+                let ended = match goes_on {
+                    Some(goes_on) => ended.with(goes_on),
+                    None => ended,
+                };
+                self.turn_ended(common, ended, None, observed);
                 self.close(common, Closing::Refuse, observed);
             }
             Payload::StopFailed { error } => {
-                self.turn_ended(common, TurnEndCause::Finished {}, None, observed);
+                let ended = turn::Ended::of(TurnEndCause::Finished {});
+                self.turn_ended(common, ended, None, observed);
                 self.request_failed(common, error.as_deref(), observed);
                 self.close(common, Closing::Refuse, observed);
             }
@@ -561,7 +580,8 @@ impl Place<'_> {
                     .by_hand()
                     .filter(|_| source.as_deref() == Some("user"))
                     .map(|person| Actor::Person { person });
-                self.turn_ended(common, TurnEndCause::Interrupted {}, person, observed);
+                let ended = turn::Ended::of(TurnEndCause::Interrupted {});
+                self.turn_ended(common, ended, person, observed);
                 let closing = if refused {
                     Closing::RefuseAsked
                 } else {
@@ -1403,7 +1423,7 @@ impl Place<'_> {
     fn turn_ended(
         &self,
         common: &Common,
-        cause: TurnEndCause,
+        ended: turn::Ended,
         actor: Option<Actor>,
         observed: &mut Observed,
     ) {
@@ -1413,7 +1433,6 @@ impl Place<'_> {
         let Some(id) = self.made("the end of a turn", observed) else {
             return;
         };
-        let ended = turn::Ended::of(cause);
         write(
             observed,
             self.fields(id, ended.into(), agent, Some(turn), actor),
