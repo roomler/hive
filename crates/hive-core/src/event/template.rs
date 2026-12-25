@@ -1,13 +1,16 @@
-//! The template family: a template acted (`docs/concepts/template.md`). Only Hive writes the
-//! kind, which has no key.
+//! The template family: a template acted, and a person confirmed the templates of the definition
+//! files (`docs/concepts/template.md`). Only Hive writes the kinds, which have no key.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::needs::by_hive;
 use super::schedule::Output;
-use super::{Depth, EventError, EventFields, Keying, Kind, KindName, Version, Who};
+use super::{Actor, Depth, EventError, EventFields, Keying, Kind, KindName, Version, Who};
+use crate::body::BodyRef;
 use crate::id::AgentId;
 use crate::name::TemplateName;
+use crate::needs::NeedsError;
 use crate::plan::DefinitionVersion;
 use crate::spine::StepInstance;
 use crate::time::Duration;
@@ -179,11 +182,83 @@ pub enum Rung {
     Agent,
 }
 
+/// `template.confirmed`: a person confirmed the templates that the definition files declare, all of
+/// them.
+///
+/// A template runs a script as the person, outside of the permissions of a harness, and starts
+/// agents that cost money, and the file that declares it lies where a session can write it. So a
+/// template of a file acts only as a person confirmed it, and until then what it would replace
+/// stays in force. What they confirm is the whole list with the text of each file. `templates`
+/// refers to the body that spells it, and a reference is the hash of its body, so what was read and
+/// what was confirmed cannot differ. What ships with Hive is not in the list and needs no yes.
+///
+/// The body names the projects of the templates too, with their folders, since a session can write what
+/// makes a folder one of a project: a template of a project acts only in the folders that were confirmed
+/// for it. The yes is to the words of the files and to those places, and not to what a command runs, as
+/// a script of the repository that is changed later. Nor is it to the words of a role that the body
+/// does not hold: an agent whose role is not confirmed does not start. A body that spells no template
+/// takes back every yes before it.
+///
+/// Who confirmed and when are the envelope's actor and time. The actor is a person: a rule, a
+/// schedule or an agent never confirms a template. Hive alone writes it, so its source is `hive`: the
+/// event gives a right, and no hook and no transcript may bring one. It sits at the installation
+/// and in no run. A writer refuses a reference that is no SHA-256 of a body, as one that stands for
+/// words that were not kept. A reader keeps it, as it keeps every reference of a scheme that it does
+/// not know.
+///
+/// How a reader counts the confirmations:
+///
+/// - The last one stands: the one with the later `at`, and of two at one time the one with the
+///   later id. It replaces those before it as a whole.
+/// - Only one whose `node` is the reader's own counts, since the scripts run on the node whose files
+///   declare them.
+/// - One whose body is gone, does not read, or spells something that the reader does not know
+///   confirms nothing, and the one before it does not come back. Then no template of a file acts.
+/// - After an event of this kind that a build cannot read in full, as one of a later version, no
+///   template of a file acts until a confirmation that it reads.
+///
+/// Serialised as `{"templates":"sha256:..."}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Confirmed {
+    /// The templates, spelled in one body.
+    pub templates: BodyRef,
+}
+
+impl Kind for Confirmed {
+    const NAME: &'static str = "template.confirmed";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Installation, Depth::Installation);
+    const WHO: Who = Who::Needed;
+    const KEYING: Keying = Keying::Unkeyed;
+
+    /// The templates are named by the hash of the body that spells them.
+    fn check_making(&self, _event: &EventFields) -> Result<(), EventError> {
+        if self.templates.as_str().starts_with("sha256:") {
+            Ok(())
+        } else {
+            Err(EventError::Needs(NeedsError::NoHash))
+        }
+    }
+
+    /// Hive writes it, and the actor is a person.
+    fn check(&self, event: &EventFields) -> Result<(), EventError> {
+        by_hive(event)?;
+        match event.actor {
+            Some(Actor::Person { .. }) => Ok(()),
+            _ => Err(EventError::Actor),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::tests::{AGENT, EVENT, PERSON, read, round_trip, text};
-    use crate::strategy::{assert_covers, template_position};
+    use crate::event::Source;
+    use crate::event::tests::{AGENT, EVENT, PERSON, made, read, round_trip, text};
+    use crate::strategy::{HARNESS_SOURCES, assert_covers, template_position};
+
+    const RULE: &str = r#"{"kind":"rule","rule":"take-recommendation","project":null}"#;
 
     #[test]
     fn the_generator_draws_every_place_where_a_template_acts() {
@@ -204,6 +279,70 @@ mod tests {
             r#"{{"template":"second-opinion","version":"14","at":{at},"outcome":"{outcome}","rung":"{rung}","agent":{agent},"outputs":[{}],"took":1200}}"#,
             outputs.join(",")
         )
+    }
+
+    /// The text of a confirmation, from Hive.
+    fn confirmed(templates: &str, actor: &str, depth: Depth) -> String {
+        let data = format!(r#"{{"templates":"{templates}"}}"#);
+        text(EVENT, "template.confirmed", &data, actor, depth)
+            .replace(r#""source":"hook""#, r#""source":"hive""#)
+    }
+
+    #[test]
+    fn the_templates_are_confirmed_by_a_person_at_the_installation() {
+        round_trip(&confirmed(BODY, PERSON, Depth::Installation));
+        let agent = format!(r#"{{"kind":"agent","agent":"{AGENT}"}}"#);
+        for actor in [RULE, agent.as_str()] {
+            assert_eq!(
+                read(&confirmed(BODY, actor, Depth::Installation)).unwrap_err(),
+                EventError::Actor,
+                "template.confirmed with the actor {actor} is read. Only a person confirms what runs as them: hold that in Confirmed::check in src/event/template.rs"
+            );
+        }
+        assert_eq!(
+            read(&confirmed(BODY, "null", Depth::Installation)).unwrap_err(),
+            EventError::NoActor
+        );
+        for depth in [Depth::Run, Depth::Agent, Depth::Session, Depth::Turn] {
+            assert_eq!(
+                read(&confirmed(BODY, PERSON, depth)).unwrap_err(),
+                EventError::TooDeep,
+                "{depth:?}"
+            );
+        }
+        let more = confirmed(BODY, PERSON, Depth::Installation)
+            .replace(r#""templates":"#, r#""template":"rig-check","templates":"#);
+        assert!(matches!(read(&more).unwrap_err(), EventError::Data { .. }));
+    }
+
+    /// A confirmation gives a right, and what a hook, a transcript or a source of a later build
+    /// says gives none.
+    #[test]
+    fn hive_alone_says_which_templates_were_confirmed() {
+        let whole = confirmed(BODY, PERSON, Depth::Installation);
+        let sources = HARNESS_SOURCES.iter().map(Source::as_str);
+        for source in sources.chain(["api"]) {
+            let other = whole.replace(r#""source":"hive""#, &format!(r#""source":"{source}""#));
+            assert_eq!(
+                read(&other).unwrap_err(),
+                EventError::Needs(NeedsError::NotHive),
+                "template.confirmed from the source {source} is read. Only Hive writes it: hold that in Confirmed::check in src/event/template.rs"
+            );
+        }
+    }
+
+    #[test]
+    fn a_confirmation_is_made_with_the_hash_of_its_text_alone() {
+        assert!(made(&confirmed(BODY, PERSON, Depth::Installation)).is_ok());
+        for scheme in ["withheld", "sha256-of", "blake3"] {
+            let other = confirmed(&BODY.replace("sha256", scheme), PERSON, Depth::Installation);
+            assert_eq!(
+                made(&other).unwrap_err(),
+                EventError::Needs(NeedsError::NoHash),
+                "a confirmation of templates under {scheme} is made. Nobody can tell later what it confirmed: hold that in Confirmed::check_making in src/event/template.rs"
+            );
+            round_trip(&other);
+        }
     }
 
     fn read_ran(data: &str, actor: &str, depth: Depth) -> Result<(), EventError> {

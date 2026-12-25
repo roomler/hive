@@ -63,6 +63,7 @@ use super::resource::Resource;
 use super::router::RouterSessionPage;
 use super::secrets::{RotatedBody, ScopeBody, SecretOne, SecretPage, StoreBody, UseBody};
 use super::tasks::TaskPage;
+use super::templates::{ConfirmTemplatesRequest, DeclaredTemplates};
 use super::transcripts::{TRANSCRIPT_FRAMES, TitlePage, TranscriptPage};
 use super::views::{
     AccountPage, ActorView, AgentView, Installation, NodePage, One, PlacementPage, ProjectPage,
@@ -930,6 +931,32 @@ pub const ROUTES: &[Route] = &[
         summary: "Says of one project that it moved, so that its new place is the one that is kept, or that it is gone, by the hash of what the person was shown. Where the files say something else by now, or the project waits no more, it is 409 command_conflict. No event records it, so the answer names none. It is the person's alone, as an answer is: a command that a process of a session sends is refused, 422 command_refused.",
     },
     Route {
+        id: "templates.list",
+        method: Method::Get,
+        path: "/v1/templates",
+        resource: Resource::Templates,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<NoQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<One<DeclaredTemplates>>),
+        errors: &[ErrorCode::BadParameter],
+        summary: "The templates that Hive ships and those that the definition files declare now: each with its words, the points it stands on, what carries it out, and how it stands against what a person confirmed last, with the projects in whose folders those of a project act, and with the hash that templates.confirm takes.",
+    },
+    Route {
+        id: "templates.confirm",
+        method: Method::Post,
+        path: "/v1/templates/confirm",
+        resource: Resource::Templates,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<NoQuery>(),
+        request: Some(schema::<ConfirmTemplatesRequest>),
+        answer: Answer::Accepted,
+        errors: COMMAND,
+        summary: "Confirms the declared templates as a whole, by the hash that the person was shown, so that they come into force, those of a project in the folders that the person was shown: their scripts run as the person. A client sends the hash of what it showed, and nothing where that is another one than the server gives. Where the files declare something else by now, or the person confirmed since, it is 409 command_conflict. Where nobody can confirm them as they stand it is 422 command_refused. It is the person's alone: a command that a process of a session sends is 422 command_refused too.",
+    },
+    Route {
         id: "codes.make",
         method: Method::Post,
         path: "/v1/codes",
@@ -1149,13 +1176,15 @@ mod tests {
         ("titles.list", "GET", "/v1/titles"),
         ("project-moves.list", "GET", "/v1/project-moves"),
         ("project-moves.confirm", "POST", "/v1/project-moves"),
+        ("templates.list", "GET", "/v1/templates"),
+        ("templates.confirm", "POST", "/v1/templates/confirm"),
         ("codes.make", "POST", "/v1/codes"),
         ("open.redeem", "POST", "/v1/open"),
     ];
 
     /// The routes that take a `POST`: the commands of a session, behind the setting steer, the
-    /// commands of the vault, of the budgets and of the inbox, behind the switch of phase 2, and the
-    /// two of the door.
+    /// commands of the vault, of the budgets and of the inbox, behind the switch of phase 2, the
+    /// confirmation of the templates, and the two of the door.
     const POSTS: &[&str] = &[
         "sessions.launch",
         "sessions.prompt",
@@ -1171,6 +1200,7 @@ mod tests {
         "inbox.defer",
         "budgets.set",
         "project-moves.confirm",
+        "templates.confirm",
         "codes.make",
         "open.redeem",
     ];

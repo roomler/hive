@@ -1493,7 +1493,8 @@ fn subject(data: &Data) -> Option<Named> {
         | Data::WorkspaceRecorded(_)
         | Data::ImportProgressed(_)
         | Data::NeedsYouRulesConfirmed(_)
-        | Data::SteerSwitched(_) => None,
+        | Data::SteerSwitched(_)
+        | Data::TemplateConfirmed(_) => None,
     }
 }
 

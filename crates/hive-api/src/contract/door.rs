@@ -1165,6 +1165,7 @@ mod tests {
     use crate::contract::project_moves::ConfirmMove;
     use crate::contract::routes::ROUTES;
     use crate::contract::secrets::{RotatedBody, ScopeBody, StoreBody, UseBody};
+    use crate::contract::templates::ConfirmTemplatesRequest;
 
     const PORT: u16 = 47123;
     const DEV: &str = "http://localhost:5173";
@@ -1940,7 +1941,7 @@ mod tests {
         let code = Code::from_bytes([3; 32]);
         let code = code.as_str();
         type Held = fn(&str, &str, &str);
-        let rows: [(&str, Held, String, String); 12] = [
+        let rows: [(&str, Held, String, String); 13] = [
             (
                 "sessions.launch",
                 an_object_alone::<LaunchBody>,
@@ -1990,6 +1991,12 @@ mod tests {
                 an_object_alone::<ConfirmMove>,
                 format!(r#"{{"project":"{ID}","shown":"{rules}","said":"gone"}}"#),
                 format!(r#"["{ID}","{rules}","gone"]"#),
+            ),
+            (
+                "templates.confirm",
+                an_object_alone::<ConfirmTemplatesRequest>,
+                format!(r#"{{"templates":"{rules}","seen":null}}"#),
+                format!(r#"["{rules}",null]"#),
             ),
             // The empty list reads as an answer that says nothing, and `[0]` as the first option.
             (

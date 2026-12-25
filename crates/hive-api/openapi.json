@@ -1960,6 +1960,32 @@
         ],
         "type": "object"
       },
+      "ConfirmTemplatesRequest": {
+        "additionalProperties": false,
+        "description": "The body of `POST /v1/templates/confirm`.",
+        "properties": {
+          "seen": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EventId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The event of the confirmation against which the person was shown the differences, the one in\nforce as the client read them, or `null` where nobody had confirmed any templates. A\nconfirmation given since is `409 command_conflict`."
+          },
+          "templates": {
+            "$ref": "#/components/schemas/BodyRef",
+            "description": "The hash of what the person was shown, [`DeclaredTemplates::declared`]. Where the files declare\nsomething else by now it is `409 command_conflict`."
+          }
+        },
+        "required": [
+          "templates"
+        ],
+        "type": "object"
+      },
       "ContextView": {
         "description": "The context of a session.",
         "properties": {
@@ -2834,6 +2860,174 @@
         ],
         "type": "object"
       },
+      "DeclaredTemplate": {
+        "description": "A template with how it stands: each entry of [`DeclaredTemplates::templates`].",
+        "properties": {
+          "at": {
+            "description": "The points it stands on. None for one that is used by its name alone.",
+            "items": {
+              "$ref": "#/components/schemas/Point"
+            },
+            "type": "array"
+          },
+          "declared": {
+            "description": "Whether it is declared now: by a file, or by Hive for one that ships. `false` for one that was\nconfirmed and that no file declares any more, and for one whose file does not load, which acts as\nit was confirmed too. The canonical form holds those that a file declares, whatever `state` says.",
+            "type": "boolean"
+          },
+          "file": {
+            "description": "The file that declares it, as the system of the server spells its path. `null` for one that ships\nand for one that no file declares any more. It is no part of the canonical form.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hidden_signs": {
+            "description": "Whether `text`, `was` or `file` holds a sign that a screen does not show or that changes the\norder of what it shows. A line feed is none, and a carriage return is one.",
+            "type": "boolean"
+          },
+          "ladder": {
+            "description": "What carries out its rungs, in the order of its ladder.",
+            "items": {
+              "$ref": "#/components/schemas/TemplateRung"
+            },
+            "type": "array"
+          },
+          "name": {
+            "$ref": "#/components/schemas/TemplateName",
+            "description": "Its name."
+          },
+          "place": {
+            "$ref": "#/components/schemas/TemplatePlace",
+            "description": "Where it is declared."
+          },
+          "state": {
+            "$ref": "#/components/schemas/TemplateState",
+            "description": "How it stands where it is declared."
+          },
+          "text": {
+            "description": "What its file says, or what was confirmed where no file declares it any more. Each line ends with\na line feed alone, whichever ends the file has, and a byte order mark is left out.",
+            "type": "string"
+          },
+          "version": {
+            "$ref": "#/components/schemas/DefinitionVersion",
+            "description": "The version of its file, or of what was confirmed where no file declares it any more: `sha256:`\nand the hash of `text`."
+          },
+          "was": {
+            "description": "What a person confirmed where its file says something else now, and `null` otherwise.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "place",
+          "name",
+          "declared",
+          "version",
+          "text",
+          "at",
+          "ladder",
+          "state",
+          "hidden_signs"
+        ],
+        "type": "object"
+      },
+      "DeclaredTemplates": {
+        "description": "The templates as the definition files declare them now, with those that Hive ships, against those\nthat a person confirmed last: `GET /v1/templates`.",
+        "properties": {
+          "confirmed": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TemplatesConfirmation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The last confirmation. `null` where nobody confirmed any templates, and where the server cannot\nread the event of the last one, as one of a later version. It stands here also where the server\nhas not the text of what was confirmed, or does not know that text whole. In each of these cases\nno template of a file acts, and each of them `waits`."
+          },
+          "declared": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BodyRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What `templates.confirm` takes: `sha256:` and the hash of the canonical form of the declared\ntemplates. `null` where `refused` says why nobody can confirm them.\n\nThe form is one line of JSON in UTF-8 with no whitespace outside its texts, in which only a\nquotation mark, a backslash and the control characters below U+0020 are escaped, as\n`JSON.stringify` of ECMAScript writes them. It holds `form`, `version`, `projects` and\n`templates`, in this order: the mark `hive.templates`, the version of the form, the member `says`\nof each entry of `projects` of this answer, in its order, and for each entry of `templates` of\nthis answer that has `declared` and does not ship with Hive, in its order, `place`, `name`,\n`version` and `text`. No member is left out, and one that is `null` is written so. A project is\nwritten as in the form of the standing rules: `project`, `path`, `parent`, `folders`, `others`;\na folder: `node`, `folder`, `stands`, `repository`; one of `others`: `folder`, `repository`,\n`project`, `path`; in `repository` `common` and then `checkout`.\n\nA client shows the person each text to its end, with the projects and their folders, and says that\nthe yes covers the words of the files and not what a command in them runs. It makes the form of\nwhat it showed, and sends its hash only where that is the one that stands here. Where the two\ndiffer it showed something else than it would confirm, and sends nothing.\n\nThe hash of this form is `sha256:ee58e121deb752690c7f821e3de8df8bfb5ee2233d57ee042c0135107ec8be94`:\n\n`{\"form\":\"hive.templates\",\"version\":1,\"projects\":[{\"project\":\"019af463-8f9b-7003-8203-040506070809\",\"path\":\"clients\",\"parent\":null,\"folders\":[],\"others\":[]},{\"project\":\"019af463-8f9b-7001-8203-040506070809\",\"path\":\"clients/acme\",\"parent\":\"019af463-8f9b-7003-8203-040506070809\",\"folders\":[{\"node\":null,\"folder\":\"/srv/work/acme\",\"stands\":true,\"repository\":null},{\"node\":\"laptop\",\"folder\":\"C:\\\\work\\\\acme\",\"stands\":false,\"repository\":null}],\"others\":[]},{\"project\":\"019af463-8f9b-7002-8203-040506070809\",\"path\":\"clients/acme/shop\",\"parent\":\"019af463-8f9b-7001-8203-040506070809\",\"folders\":[{\"node\":null,\"folder\":\"/srv/work/shop\",\"stands\":true,\"repository\":{\"common\":\"/srv/work/shop.git\",\"checkout\":\"/srv/work/shop\"}}],\"others\":[{\"folder\":\"/srv/work/till\",\"repository\":{\"common\":\"/srv/work/shop.git\",\"checkout\":\"/srv/work/till\"},\"project\":\"019af463-8f9b-7004-8203-040506070809\",\"path\":\"clients/acme/till\"}]}],\"templates\":[{\"place\":{\"kind\":\"home\"},\"name\":\"rig-check\",\"version\":\"sha256:50fdd8d6496aa6693a32a3956fd96b599c7399e4b337fbba02d4acfcf69de2e9\",\"text\":\"at: run.before_start\\nladder:\\n  - script: just rig-status\\n\"},{\"place\":{\"kind\":\"project\",\"project\":\"019af463-8f9b-7001-8203-040506070809\"},\"name\":\"tests\",\"version\":\"sha256:8896a1a4d2598466f19ff42b792121252bae7d1fb62f44e3d95ff1b88dfb6489\",\"text\":\"at: agent.says_done\\nladder:\\n  - script: cargo test\\n\"}]}`"
+          },
+          "gone_projects": {
+            "description": "Each project of the confirmation in force that `projects` does not hold any more, in the order of\nits form. The templates that were confirmed for it act on in its folders until the next\nconfirmation.",
+            "items": {
+              "$ref": "#/components/schemas/RuleProject"
+            },
+            "type": "array"
+          },
+          "projects": {
+            "description": "The projects in whose folders the declared templates of projects act once they are confirmed, in\nthe order of their paths by their bytes, as [`SpelledTemplates::projects`] says. None where only\nthe home declares templates, and none where `refused` says that the server does not give them.\n\nA template of a project acts in the folders alone that were confirmed for it and for the projects\nbelow it, and in the same places of their git worktrees. A folder that is new, or whose file says\nanother project, another name or another parent by now, brings the templates of no other project\ninto it, and changes the hash, so the person is asked again.",
+            "items": {
+              "$ref": "#/components/schemas/TemplatesProject"
+            },
+            "type": "array"
+          },
+          "refused": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TemplatesRefused"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why nobody can confirm the declared templates as they stand, or `null` where a person can. A\nconfirmation that is sent all the same is `422 command_refused`."
+          },
+          "templates": {
+            "description": "Every template: those that Hive ships, those of the home, and those of each project in the order\nof their ids by their bytes, and of one place in the order of their names. A place and a name\nstand here once. Where several checkouts of a project hold a file of one name, one counts: that of\na checkout before that of a worktree of it, and of several the one whose path comes first by its\nbytes ([`DeclaredTemplate::file`]). Where `refused` says that the server does not give the\ndeclared ones, only those that Hive ships.",
+            "items": {
+              "$ref": "#/components/schemas/DeclaredTemplate"
+            },
+            "type": "array"
+          },
+          "version": {
+            "description": "The version of the canonical form, 1 today. A client makes the form in the version that it\nknows. Where this is another one it sends no confirmation, and says that it is too old for these\ntemplates.",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "projects",
+          "gone_projects",
+          "templates"
+        ],
+        "type": "object"
+      },
+      "DeclaredTemplatesOne": {
+        "description": "One thing. Serialised as `{\"cursor\":\"...\",\"at\":\"...\",\"item\":{...}}`.",
+        "properties": {
+          "at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When the server made the answer."
+          },
+          "cursor": {
+            "$ref": "#/components/schemas/Cursor",
+            "description": "The cursor of the last event that the answer reflects."
+          },
+          "item": {
+            "$ref": "#/components/schemas/DeclaredTemplates",
+            "description": "The thing."
+          }
+        },
+        "required": [
+          "cursor",
+          "at",
+          "item"
+        ],
+        "type": "object"
+      },
       "DeferRequest": {
         "additionalProperties": false,
         "description": "The body of `POST /v1/inbox/{item}/defer`.",
@@ -2847,6 +3041,10 @@
           "until"
         ],
         "type": "object"
+      },
+      "DefinitionVersion": {
+        "$ref": "#/components/schemas/ExternalId",
+        "description": "The version of a definition, such as a workflow, a swarm or a template, as the place that keeps\nthe definition names it. A leaf type, which the event of a template that ran uses as well.\n\nIt is opaque: `14` and a content hash are both versions, and the block that builds the\ndefinitions decides what is written in it. It is no counter, which two homes or two branches\ncould both give out. It is as strict as an [`ExternalId`]: 1 to 256 characters of printable\ntext without spaces. Serialised as the text, `\"14\"`."
       },
       "Delivery": {
         "description": "How the vault delivers a secret (`docs/concepts/vault.md`, how a secret is delivered).\n\nSerialised as `\"environment\"`, `\"helper\"` or `\"brokered\"`.",
@@ -6426,6 +6624,13 @@
         ],
         "type": "object"
       },
+      "Point": {
+        "description": "A point where a template acts, in Hive's own grammar of a stored name: what it is about and the\nmoment, joined by a dot, such as `run.before_start` or `agent.says_done`. A checked name, never\nopen text. Serialised as the text.",
+        "maxLength": 64,
+        "minLength": 3,
+        "pattern": "^[a-z][a-z0-9_]*\\.[a-z][a-z0-9_]*$",
+        "type": "string"
+      },
       "Problem": {
         "description": "The body of every answer that is no success. It names the code, a sentence for a person, and\nwhere the code needs one, the parameter or the cursor.\n\nSerialised as `{\"error\":\"bad_parameter\",\"message\":\"...\",\"parameter\":\"project\",\"cursor\":null}`.",
         "properties": {
@@ -6993,6 +7198,11 @@
           {
             "const": "project-moves",
             "description": "The projects that moved or are gone, until the person says that it is right (phase 2): built, and\nserved by a server that keeps the places of the projects.",
+            "type": "string"
+          },
+          {
+            "const": "templates",
+            "description": "The templates that the definition files declare and those that Hive ships, with the\nconfirmation of the person (phase 3): built, and served by a server that carries them out.",
             "type": "string"
           },
           {
@@ -9764,6 +9974,311 @@
         "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
         "type": "string"
       },
+      "TemplatePlace": {
+        "description": "Where a template is declared. Serialised as `{\"kind\":\"home\"}` or\n`{\"kind\":\"project\",\"project\":\"<id>\"}`.",
+        "oneOf": [
+          {
+            "description": "It ships with Hive.",
+            "properties": {
+              "kind": {
+                "const": "shipped",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A file of the home.",
+            "properties": {
+              "kind": {
+                "const": "home",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A file of a project.",
+            "properties": {
+              "kind": {
+                "const": "project",
+                "type": "string"
+              },
+              "project": {
+                "$ref": "#/components/schemas/ProjectId",
+                "description": "The project."
+              }
+            },
+            "required": [
+              "kind",
+              "project"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A place that this build does not know, from a later revision.",
+            "properties": {
+              "kind": {
+                "const": "other",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "TemplateRung": {
+        "description": "What carries out a rung of a ladder. Serialised with its `kind`: `{\"kind\":\"code\"}`,\n`{\"kind\":\"script\"}` or `{\"kind\":\"agent\"}`.",
+        "oneOf": [
+          {
+            "description": "Code of Hive.",
+            "properties": {
+              "kind": {
+                "const": "code",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A command, which runs as the person.",
+            "properties": {
+              "kind": {
+                "const": "script",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "An agent, which costs money. None starts by version 1 of the form, which holds no role.",
+            "properties": {
+              "kind": {
+                "const": "agent",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A rung that this build does not know, from a later revision.",
+            "properties": {
+              "kind": {
+                "const": "other",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "TemplateState": {
+        "description": "How a template stands. Serialised as its name. Where more than one is true of a template, the first of\nthese is said: `not_built`, `waits`, `limited`, `replaced`, `gone`, `changed`, `in_force`. What\nit does not say then stands beside it: [`DeclaredTemplate::declared`] is `false` for one that is\ngone, and [`DeclaredTemplate::was`] holds the words of one that changed.",
+        "oneOf": [
+          {
+            "const": "in_force",
+            "description": "It acts as its file says it.",
+            "type": "string"
+          },
+          {
+            "const": "waits",
+            "description": "Nobody confirmed it. What it would replace acts.",
+            "type": "string"
+          },
+          {
+            "const": "changed",
+            "description": "Its file says something else than what a person confirmed, which acts.",
+            "type": "string"
+          },
+          {
+            "const": "gone",
+            "description": "No file declares it any more, or its file does not load. It acts as a person confirmed it.",
+            "type": "string"
+          },
+          {
+            "const": "replaced",
+            "description": "It is confirmed or shipped, and a nearer template of its name acts in its place.",
+            "type": "string"
+          },
+          {
+            "const": "limited",
+            "description": "A template of its name that no nearer one replaces is declared further out, and acts.",
+            "type": "string"
+          },
+          {
+            "const": "not_built",
+            "description": "It ships with Hive, and this build has not all the code that its ladder names, so it does not\nact. One of a file is never said so: once it is confirmed, its use fails at the rung whose code\nis missing, so that no check falls away unseen.",
+            "type": "string"
+          },
+          {
+            "const": "other",
+            "description": "A state that this build does not know, from a later revision.",
+            "type": "string"
+          }
+        ]
+      },
+      "TemplatesConfirmation": {
+        "description": "A confirmation of the templates by a person.",
+        "properties": {
+          "at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When it was given."
+          },
+          "event": {
+            "$ref": "#/components/schemas/EventId",
+            "description": "The event that records it."
+          },
+          "templates": {
+            "$ref": "#/components/schemas/BodyRef",
+            "description": "What was confirmed: the hash of the canonical form of the templates then."
+          }
+        },
+        "required": [
+          "event",
+          "at",
+          "templates"
+        ],
+        "type": "object"
+      },
+      "TemplatesProject": {
+        "description": "A project of the declared templates, against the confirmation in force: each entry of\n[`DeclaredTemplates::projects`].",
+        "properties": {
+          "hidden_signs": {
+            "description": "Whether one of the texts of `says` holds a sign that a screen does not show, as\n[`DeclaredTemplate::hidden_signs`] says it of a template. It says nothing of `was`, nor does one\nof [`DeclaredTemplates::gone_projects`] of its own, so a client looks through those itself.",
+            "type": "boolean"
+          },
+          "new": {
+            "description": "Whether the confirmation in force holds no project of this id.",
+            "type": "boolean"
+          },
+          "says": {
+            "$ref": "#/components/schemas/RuleProject",
+            "description": "What it is, as the canonical form spells it. Where the words of its type speak of the standing\nrules, the declared templates are meant here."
+          },
+          "was": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuleProject"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the project of this id was in the confirmation in force, where it was something else, and\n`null` where it was the same or stands in none."
+          }
+        },
+        "required": [
+          "says",
+          "new",
+          "hidden_signs"
+        ],
+        "type": "object"
+      },
+      "TemplatesRefused": {
+        "description": "Why nobody can confirm the declared templates as they stand. Serialised with its `kind`. Where more\nthan one is true, the first of these is said: `not_passed`, `too_long`, `unread`.\n\nThe server gives the words of the declared templates, of the confirmed ones and of their projects,\nand the names of files, only where its sanitizer passes them as they are and where the form is not\ntoo long. With `not_passed` and `too_long` it gives those that Hive ships alone, and no project. With\n`unread` it gives each that loads.",
+        "oneOf": [
+          {
+            "description": "Their canonical form is longer than 65,536 bytes.",
+            "properties": {
+              "bytes": {
+                "description": "How many bytes the form has.",
+                "maximum": 4294967295,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "file": {
+                "description": "The file that takes the most of them.",
+                "type": "string"
+              },
+              "kind": {
+                "const": "too_long",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "bytes",
+              "file"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The sanitizer of the server does not pass them as they are, as where a script holds a secret, or\nthe server has none that passes a text. It may be the words that were confirmed which it passes no\nmore, as after a new pattern. No file mends that: the person takes that confirmation back.",
+            "properties": {
+              "kind": {
+                "const": "not_passed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A file that may declare a template or a project does not load, so nobody knows all of them. The\nperson mends it, or takes it away, before they can confirm. A template of such a file that was\nconfirmed is given as one that no file declares, and acts.",
+            "properties": {
+              "files": {
+                "description": "The first of the files in the order of their paths by their bytes, 16 at the most. A path may\nhold a sign that a screen does not show, and a client looks through them itself.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "kind": {
+                "const": "unread",
+                "type": "string"
+              },
+              "more": {
+                "description": "How many more there are.",
+                "maximum": 4294967295,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "files",
+              "more"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A reason that this build does not know, from a later revision.",
+            "properties": {
+              "kind": {
+                "const": "other",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Tier": {
         "description": "A named class of capability and price that resolves to a concrete model and effort on each\nharness. The five names are decided (decision D13). Which model and effort each one is on a\nharness is configuration, and it changes when a vendor ships a model.\n\nThe tiers have no order here. Which of two tiers costs less is decided by that mapping, so the\nrouter owns the rule that a downgrade goes to a cheaper tier. One rule holds by the meaning of\nthe names and is kept here: nothing is downgraded to `max`.\n\nSerialised as its name: `\"deep\"`, `\"standard\"`, `\"fast\"`, `\"bulk\"` or `\"max\"`.",
         "oneOf": [
@@ -11023,7 +11538,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.33.0"
+    "version": "1.34.0"
   },
   "openapi": "3.1.1",
   "paths": {
@@ -24146,6 +24661,563 @@
         "x-hive-credential": "any"
       }
     },
+    "/v1/templates": {
+      "get": {
+        "operationId": "templates.list",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeclaredTemplatesOne"
+                }
+              }
+            },
+            "description": "The templates that Hive ships and those that the definition files declare now: each with its words, the points it stands on, what carries it out, and how it stands against what a person confirmed last, with the projects in whose folders those of a project act, and with the hash that templates.confirm takes.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: bad_parameter, bad_body. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "bad_parameter",
+              "bad_body"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: token_missing, token_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "token_missing",
+              "token_refused"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: host_refused, origin_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "host_refused",
+              "origin_refused"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_found. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_found"
+            ]
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
+            "headers": {
+              "Allow": {
+                "$ref": "#/components/headers/Allow"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "method_not_allowed"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: body_too_large. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "body_too_large"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: internal. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
+            ]
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "The templates that Hive ships and those that the definition files declare now: each with its words, the points it stands on, what carries it out, and how it stands against what a person confirmed last, with the projects in whose folders those of a project act, and with the hash that templates.confirm takes.",
+        "tags": [
+          "templates"
+        ],
+        "x-hive-credential": "any"
+      }
+    },
+    "/v1/templates/confirm": {
+      "post": {
+        "operationId": "templates.confirm",
+        "parameters": [
+          {
+            "description": "The id of the command: a UUID of version 7 that the client makes once for the command and sends again with the same command. The same id again gives the same answer, and the same id with another body is 409 command_conflict.",
+            "in": "header",
+            "name": "Hive-Command",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfirmTemplatesRequest"
+              }
+            }
+          },
+          "description": "One JSON object of at most 16384 bytes, read strictly.",
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accepted"
+                }
+              }
+            },
+            "description": "Confirms the declared templates as a whole, by the hash that the person was shown, so that they come into force, those of a project in the folders that the person was shown: their scripts run as the person. A client sends the hash of what it showed, and nothing where that is another one than the server gives. Where the files declare something else by now, or the person confirmed since, it is 409 command_conflict. Where nobody can confirm them as they stand it is 422 command_refused. It is the person's alone: a command that a process of a session sends is 422 command_refused too.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: bad_parameter, bad_body. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "bad_parameter",
+              "bad_body"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: token_missing, token_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "token_missing",
+              "token_refused"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: host_refused, origin_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "host_refused",
+              "origin_refused"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_found. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_found"
+            ]
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
+            "headers": {
+              "Allow": {
+                "$ref": "#/components/headers/Allow"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "method_not_allowed"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: command_conflict. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "command_conflict"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: body_too_large. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "body_too_large"
+            ]
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: command_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "command_refused"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: internal. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
+            ]
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Confirms the declared templates as a whole, by the hash that the person was shown, so that they come into force, those of a project in the folders that the person was shown: their scripts run as the person. A client sends the hash of what it showed, and nothing where that is another one than the server gives. Where the files declare something else by now, or the person confirmed since, it is 409 command_conflict. Where nobody can confirm them as they stand it is 422 command_refused. It is the person's alone: a command that a process of a session sends is 422 command_refused too.",
+        "tags": [
+          "templates"
+        ],
+        "x-hive-credential": "any"
+      }
+    },
     "/v1/titles": {
       "get": {
         "operationId": "titles.list",
@@ -25181,6 +26253,9 @@
     },
     {
       "name": "project-moves"
+    },
+    {
+      "name": "templates"
     }
   ],
   "x-hive-event-schema": "crates/hive-core/schema/event.schema.json",

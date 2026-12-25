@@ -431,7 +431,7 @@ pub enum RulesMark {
 }
 
 /// The reference to `text`: `sha256:` and its hash.
-fn reference_to(text: &str) -> BodyRef {
+pub(super) fn reference_to(text: &str) -> BodyRef {
     let text = format!("sha256:{}", digits(&Sha256::digest(text)));
     BodyRef::try_from(text).unwrap_or_else(|_| unreachable!("a hash is a reference"))
 }
@@ -471,26 +471,14 @@ impl SpelledRules {
     }
 
     /// Whether this build knows every part of these rules, and whether they are written in the one way
-    /// in which the form writes them. Every project that one of them names is there, also the one whose
-    /// file declares it: each once, in the order of their paths, each after the one above it and with
-    /// that one's path before its own name. Each path that a file names stands once and in its order, as
-    /// does each folder of a project, and no folder stands with two projects. A folder that stands beside a
-    /// project holds another one, and stands there once and in its order.
+    /// in which the form writes them. The projects are ([`are_whole`]), and every project that a rule
+    /// names is there, also the one whose file declares it. Each path that a file names stands once and
+    /// in its order.
     fn is_whole(&self) -> bool {
         let path_of = |id: ProjectId| {
             let project = self.projects.iter().find(|one| one.project == id);
             project.map(|one| one.path.as_str())
         };
-        let in_order = (self.projects.windows(2)).all(|two| two[0].path < two[1].path);
-        let once = (self.projects.iter().enumerate()).all(|(at, one)| {
-            self.projects[..at]
-                .iter()
-                .all(|before| before.project != one.project)
-        });
-        let placed = self.projects.iter().all(|one| {
-            let above = one.path.rsplit_once('/').map(|(above, _)| above);
-            one.parent.map(path_of) == above.map(Some)
-        });
         let named = self.rules.iter().all(|rule| match &rule.holds_in {
             RuleReach::Everywhere {} => true,
             RuleReach::Projects { projects } => {
@@ -503,29 +491,49 @@ impl SpelledRules {
             .all(|project| path_of(project).is_some());
         let names =
             (self.rules.iter()).all(|rule| (rule.names.windows(2)).all(|two| two[0] < two[1]));
-        let place = |folder: &RuleFolder| {
-            let node = folder.node.as_ref().map(ToString::to_string);
-            (node, folder.folder.clone())
-        };
-        let filed = (self.projects.iter())
-            .all(|one| (one.folders.windows(2)).all(|two| place(&two[0]) <= place(&two[1])));
-        let mut stands = BTreeSet::new();
-        let folders = self.projects.iter().flat_map(|one| &one.folders);
-        let apart = folders.map(place).all(|at| stands.insert(at));
-        let beside = self.projects.iter().all(|one| {
-            let another = |other: &RuleOther| {
-                let own =
-                    |folder: &RuleFolder| folder.node.is_none() && folder.folder == other.folder;
-                (other.project, &other.path) != (one.project, &one.path)
-                    && !one.folders.iter().any(own)
-            };
-            one.others.iter().all(another)
-                && (one.others.windows(2)).all(|two| two[0].folder < two[1].folder)
-        });
         let known = self.rules.iter().all(|rule| rule.does.is_known());
-        let projects = in_order && once && placed && filed && apart && beside;
+        let projects = are_whole(&self.projects);
         self.version == Self::VERSION && projects && named && declared && names && known
     }
+}
+
+/// Whether these projects of a canonical form are written in the one way in which a form writes them:
+/// each once, in the order of their paths, each after the one above it and with that one's path before
+/// its own name. The folders of each stand in their order, and no folder stands with two projects. A
+/// folder that stands beside a project holds another one, and stands there once and in its order.
+pub(super) fn are_whole(projects: &[RuleProject]) -> bool {
+    let path_of = |id: ProjectId| {
+        let project = projects.iter().find(|one| one.project == id);
+        project.map(|one| one.path.as_str())
+    };
+    let in_order = (projects.windows(2)).all(|two| two[0].path < two[1].path);
+    let once = (projects.iter().enumerate()).all(|(at, one)| {
+        projects[..at]
+            .iter()
+            .all(|before| before.project != one.project)
+    });
+    let placed = projects.iter().all(|one| {
+        let above = one.path.rsplit_once('/').map(|(above, _)| above);
+        one.parent.map(path_of) == above.map(Some)
+    });
+    let place = |folder: &RuleFolder| {
+        let node = folder.node.as_ref().map(ToString::to_string);
+        (node, folder.folder.clone())
+    };
+    let filed = (projects.iter())
+        .all(|one| (one.folders.windows(2)).all(|two| place(&two[0]) <= place(&two[1])));
+    let mut stands = BTreeSet::new();
+    let folders = projects.iter().flat_map(|one| &one.folders);
+    let apart = folders.map(place).all(|at| stands.insert(at));
+    let beside = projects.iter().all(|one| {
+        let another = |other: &RuleOther| {
+            let own = |folder: &RuleFolder| folder.node.is_none() && folder.folder == other.folder;
+            (other.project, &other.path) != (one.project, &one.path) && !one.folders.iter().any(own)
+        };
+        one.others.iter().all(another)
+            && (one.others.windows(2)).all(|two| two[0].folder < two[1].folder)
+    });
+    in_order && once && placed && filed && apart && beside
 }
 
 /// One standing rule, as [`SpelledRules`] spells it. A rule is known by its file and its name: two

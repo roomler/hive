@@ -928,6 +928,8 @@ fn the_door_tells_by_the_route_what_only_the_person_does() {
         "secrets.scope",
         "secrets.store",
         "secrets.use",
+        // The person's as well.
+        "templates.confirm",
     ];
     let mut posts: Vec<_> = (ROUTES.iter())
         .filter(|route| route.method != Method::Get)

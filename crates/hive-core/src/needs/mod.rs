@@ -433,10 +433,11 @@ pub enum NeedsError {
     PersonOnly,
     /// An item with an agent and no run.
     NoRun,
-    /// A confirmation of the standing rules that names them by something else than the SHA-256 of
-    /// the body that spells them. Only a writer holds it.
+    /// A confirmation of the standing rules, or of the templates, that names them by something else
+    /// than the SHA-256 of the body that spells them. Only a writer holds it.
     NoHash,
-    /// A confirmation of the standing rules, or a lapse of some, that another source than Hive says.
+    /// A confirmation of the standing rules or of the templates, or a lapse of some rules, that
+    /// another source than Hive says.
     NotHive,
 }
 
@@ -450,8 +451,8 @@ impl fmt::Display for NeedsError {
                 "only the person answers a review, a budget, a secret, a handle or a stopped loop"
             }
             Self::NoRun => "an item with an agent has the agent's run",
-            Self::NoHash => "the standing rules are confirmed by the SHA-256 of their text",
-            Self::NotHive => "only Hive says which standing rules were confirmed and which lapsed",
+            Self::NoHash => "the standing rules and the templates are confirmed by the SHA-256 of their text",
+            Self::NotHive => "only Hive says which standing rules and which templates were confirmed, and which rules lapsed",
         })
     }
 }
