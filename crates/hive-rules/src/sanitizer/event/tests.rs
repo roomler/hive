@@ -58,12 +58,13 @@ const CLOSED: [&str; 25] = [
 ];
 
 /// The kinds that Hive alone writes, whose source is no word from outside.
-const BY_HIVE: [&str; 9] = [
+const BY_HIVE: [&str; 10] = [
     "import.progressed",
     "needs_you.rules_confirmed",
     "needs_you.rules_lapsed",
     "run.defined",
     "steer.switched",
+    "template.confirmed",
     "timer.cancelled",
     "timer.fired",
     "timer.set",
