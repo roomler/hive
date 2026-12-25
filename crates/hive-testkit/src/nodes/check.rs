@@ -98,7 +98,7 @@ pub fn device_of<'a>(node: &Node, devices: &'a [Device]) -> Result<&'a Device, S
         [device] => *device,
         more => {
             return Err(format!(
-                "the carrier lists {} devices by the name of {whose}",
+                "the carrier lists {} devices by the name of {whose}: in the landscape, name it by the id of the one that is meant",
                 more.len()
             ));
         }

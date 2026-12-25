@@ -29,8 +29,8 @@
 //!
 //! A child gets the environment that the selftest gives it ([`Children`]) and no other: the
 //! variables of the system that a process needs, `HIVE_HOME`, `CLAUDE_CONFIG_DIR` and the temporary
-//! folder of the prefix, and none whose name starts with `ANTHROPIC_`, `CLAUDE_` or `HIVE_` beyond
-//! those, so that nothing of a real account, profile or home reaches it.
+//! folder of the prefix, [`IN_SESSION_VAR`], and none whose name starts with `ANTHROPIC_`, `CLAUDE_`
+//! or `HIVE_` beyond those, so that nothing of a real account, profile or home reaches it.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -87,6 +87,12 @@ pub const SYSTEM_VARS: &[&str] = &[
 /// The variables that the selftest sets for every child to the prefix's own folders.
 pub const PREFIX_VARS: &[&str] = &["HIVE_HOME", "CLAUDE_CONFIG_DIR", "TMPDIR", "TEMP", "TMP"];
 
+/// The variable that says to `hive daemon start` that a start in the shell of a session of a harness
+/// is meant, where it would refuse it: such a daemon ends with the session. The selftest sets it to
+/// `1` for every child, whatever its own process was given. The daemon of a prefix ends with the
+/// selftest, which may well run in such a shell.
+pub const IN_SESSION_VAR: &str = "HIVE_START_IN_SESSION";
+
 /// The environment that every child of one selftest gets.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Children {
@@ -97,7 +103,7 @@ pub struct Children {
 impl Children {
     /// The environment of the children of a selftest in `prefix`, from the selftest's own `env`:
     /// each of [`SYSTEM_VARS`] that it has, by the name it has, then `HIVE_HOME`, `CLAUDE_CONFIG_DIR`
-    /// and the temporary folder of the prefix.
+    /// and the temporary folder of the prefix, and [`IN_SESSION_VAR`].
     pub fn of(env: &Env, prefix: &Prefix) -> Self {
         let mut vars = BTreeMap::new();
         for name in SYSTEM_VARS {
@@ -113,6 +119,7 @@ impl Children {
         for name in ["TMPDIR", "TEMP", "TMP"] {
             vars.insert(name.to_owned(), prefix.temp().into_os_string());
         }
+        vars.insert(IN_SESSION_VAR.to_owned(), OsString::from("1"));
         Self { vars }
     }
 }
@@ -529,6 +536,7 @@ pub(super) mod tests {
             ("CLAUDE_CODE_USE_BEDROCK", "1"),
             ("HIVE_HOME", "/invented/real/home"),
             ("HIVE_TOKEN", "invented"),
+            (IN_SESSION_VAR, "an-invented-word"),
             ("GITHUB_TOKEN", "invented"),
             ("AWS_SECRET_ACCESS_KEY", "invented"),
             ("TMPDIR", "/invented/real/temp"),
@@ -544,7 +552,23 @@ pub(super) mod tests {
                 }
             })
         };
-        for (name, value) in &children.vars {
+        assert_eq!(
+            children.vars.get(IN_SESSION_VAR),
+            Some(&OsString::from("1")),
+            "set by the selftest, and not handed on as it was given"
+        );
+        assert_eq!(
+            Children::of(&env_with(&[]), &prefix)
+                .vars
+                .get(IN_SESSION_VAR),
+            Some(&OsString::from("1")),
+            "set where the selftest was given none"
+        );
+        for (name, value) in children
+            .vars
+            .iter()
+            .filter(|(name, _)| *name != IN_SESSION_VAR)
+        {
             assert!(
                 allowed(name),
                 "{name} is a variable of the system or of the prefix"
@@ -607,11 +631,13 @@ pub(super) mod tests {
             assert!(
                 !upper.starts_with("ANTHROPIC_")
                     && (!upper.starts_with("CLAUDE_") || upper == "CLAUDE_CONFIG_DIR")
-                    && (!upper.starts_with("HIVE_") || upper == "HIVE_HOME"),
+                    && (!upper.starts_with("HIVE_")
+                        || upper == "HIVE_HOME"
+                        || (upper == IN_SESSION_VAR && value == "1")),
                 "the child sees {name}"
             );
         }
-        for name in ["HIVE_HOME", "CLAUDE_CONFIG_DIR"] {
+        for name in ["HIVE_HOME", "CLAUDE_CONFIG_DIR", IN_SESSION_VAR] {
             assert!(
                 seen.iter().any(|seen| seen.eq_ignore_ascii_case(name)),
                 "the child sees {name}: {seen:?}"

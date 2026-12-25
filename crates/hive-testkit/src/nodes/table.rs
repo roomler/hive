@@ -3,11 +3,14 @@
 //!
 //! It names each node by its tags ([`super::landscape::Tags::public`]), with a number after them
 //! where two nodes have the same tags, and never by its name. Its first part is a row for each
-//! node: how it came out, where it came out so, and the hook's 99th percentile against its budget
-//! where the selftest timed the hooks. Where is in the runner's own words alone, never in a text of
-//! the node: the step that failed, with the checks asked of a selftest that failed which its report
-//! does not say passed, or why the runner refused the node. Its second part is a row for each cell
-//! asked, with each system: `green` where a node of the cell's kind and of that system passed, and
+//! node: how it came out, where it came out so, and Hive's share of a hook at the 99th percentile
+//! against its budget where the selftest timed the hooks. Where is in the runner's own words alone,
+//! never in a text of the node: the step that failed, with the checks asked of a selftest that failed
+//! which its report does not say passed, or why the runner refused the node. Beside `hooks` it says
+//! where the check failed by the start of the program, as the report judges it
+//! ([`BY_THE_START`]). Its second part stands where a report holds the times of the hooks: a row for
+//! each such node, with the two forms of a hook, the start of the program and the empty process
+//! beside each other. Its last part is a row for each cell asked, with each system: `green` where a node of the cell's kind and of that system passed, and
 //! with it every check of the cell, `failed` where such a node ran and none passed, `refused` where
 //! no such node ran and the runner refused one, `untested` where the check had no such node, or none
 //! that reached the release, and the block that checks a cell that the selftest does not. A node that
@@ -19,13 +22,18 @@
 use super::cells::{By, Cell, Kind, checks_for};
 use super::check::{NodeResult, Outcome};
 use super::landscape::NodeSystem;
-use super::report::Outcome as ReportOutcome;
+use super::report::{Outcome as ReportOutcome, Times};
+
+/// What the table says beside a `hooks` that failed by the start of the program: the report judges it
+/// ([`super::report::HooksRead::by_the_start`]).
+pub const BY_THE_START: &str = "the start of the program";
 
 /// The table of `results` and `cells`, in Markdown.
 pub fn table(results: &[NodeResult], cells: &[&Cell]) -> String {
     let names = row_names(results);
-    let mut text =
-        String::from("## The nodes\n\n| Node | Outcome | Where | Hook p99 |\n|---|---|---|---|\n");
+    let mut text = String::from(
+        "## The nodes\n\n| Node | Outcome | Where | Hive's share of a hook, p99 |\n|---|---|---|---|\n",
+    );
     for (result, name) in results.iter().zip(&names) {
         let (outcome, place) = match &result.outcome {
             Outcome::Passed => ("passed", String::new()),
@@ -37,14 +45,15 @@ pub fn table(results: &[NodeResult], cells: &[&Cell]) -> String {
         let hook = result
             .report
             .as_ref()
-            .and_then(|report| Some((report.hook_p99_ms?, report.hook_budget_ms?)))
-            .map(|(p99, budget)| format!("{p99} of {budget} ms"))
+            .and_then(|report| Some((report.hook_share_p99_ms?, report.hook_budget_ms?)))
+            .map(|(share, budget)| format!("{share} of {budget} ms"))
             .unwrap_or_default();
         text.push_str(&format!(
             "| {name} | {outcome} | {} | {hook} |\n",
             cell_text(&place)
         ));
     }
+    text.push_str(&hooks_table(results, &names));
     text.push_str("\n## The cells\n\n| Cell | Phase |");
     for system in NodeSystem::ALL {
         text.push_str(&format!(" {} |", system.name()));
@@ -66,15 +75,50 @@ pub fn table(results: &[NodeResult], cells: &[&Cell]) -> String {
     text
 }
 
+/// The part of the table with the times of the hooks, a row for each of `results` whose report holds
+/// them under its name of `names`, or nothing where none does.
+fn hooks_table(results: &[NodeResult], names: &[String]) -> String {
+    let both = |times: Times| format!("{}, {}", times.p50, times.p95);
+    let rows: String = results
+        .iter()
+        .zip(names)
+        .filter_map(|(result, name)| Some((name, result.report.as_ref()?.hooks?)))
+        .map(|(name, hooks)| {
+            format!(
+                "| {name} | {} | {} | {} | {} | {} | {} |\n",
+                hooks.calls,
+                both(hooks.command),
+                both(hooks.empty),
+                both(hooks.start),
+                hooks.start_share_p50_ms,
+                both(hooks.http)
+            )
+        })
+        .collect();
+    if rows.is_empty() {
+        return rows;
+    }
+    format!(
+        "\n## The hooks\n\nMilliseconds, at the 50th and the 95th percentile.\n\n| Node | Calls | Hook, `command` | Empty process | Start of the program | The start above an empty process, p50 | Hook, `http` |\n|---|---|---|---|---|---|---|\n{rows}"
+    )
+}
+
 /// Where a node failed, in the runner's own words: the step, and for the selftest the checks that
 /// the runner asked of the node which its report does not say passed.
 fn failed_where(result: &NodeResult, step: &str, cells: &[&Cell]) -> String {
     let Some(report) = result.report.as_ref().filter(|_| step == "selftest") else {
         return step.to_owned();
     };
-    let not_passed: Vec<&str> = checks_for(&Kind::of(&result.node.tags), cells)
+    let not_passed: Vec<String> = checks_for(&Kind::of(&result.node.tags), cells)
         .into_iter()
         .filter(|check| report.outcome_of(check) != Some(ReportOutcome::Passed))
+        .map(|check| {
+            if check == "hooks" && report.hooks.is_some_and(|hooks| hooks.by_the_start) {
+                format!("{check} ({BY_THE_START})")
+            } else {
+                check.to_owned()
+            }
+        })
         .collect();
     if not_passed.is_empty() {
         step.to_owned()

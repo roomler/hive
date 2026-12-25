@@ -13,7 +13,7 @@ use crate::nodes::TEST_TAG;
 use crate::nodes::carrier::bounded;
 use crate::nodes::carrier::roomler::Roomler;
 use crate::nodes::carrier::{Carrier, Device};
-use crate::nodes::check::{admit, admit_landscape};
+use crate::nodes::check::{admit, admit_landscape, device_of};
 use crate::nodes::landscape::{Landscape, Node, NodeSystem};
 use crate::nodes::probe::{Facts, RunsAs};
 use crate::nodes::publish::{
@@ -221,6 +221,25 @@ fn a_name_the_carrier_lists_twice_is_refused() {
         names_nothing(&why);
         assert!(verbs.iter().all(|verb| verb == "devices"), "{verbs:?}");
     }
+    // The refusal says the way out, and the id reaches the one that is meant.
+    let mut second = device("quillon-7", true);
+    second["id"] = json!("0000000000000000000000ff");
+    let (devices, _) = listed(
+        "safety-by-id",
+        &json!([device("quillon-7", true), second, home_device()]),
+    );
+    let why = admit(quillon, &devices).expect_err("two devices of one name");
+    assert!(
+        why.contains("name it by the id of the one that is meant"),
+        "{why}"
+    );
+    let mut meant = quillon.clone();
+    meant.name = "0000000000000000000000ff".to_owned();
+    assert_eq!(
+        device_of(&meant, &devices).map(|device| device.id.as_str()),
+        Ok("0000000000000000000000ff")
+    );
+
     let mut address = device("pelican-5", true);
     address["display_name"] = json!("192.0.2.31");
     let (devices, _) = listed(
