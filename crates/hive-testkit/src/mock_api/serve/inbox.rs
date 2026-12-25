@@ -411,13 +411,20 @@ pub(super) fn refused(
                     "The answer in force is not the one that this answer saw: read the item again.",
                 ));
             }
-            if answer.choice.is_none() && answer.text.as_deref().is_none_or(str::is_empty) {
+            let words = answer.text.as_deref().map(str::trim);
+            let in_words = words.is_some_and(|words| !words.is_empty());
+            if answer.choice.is_none() && !in_words {
                 return refuse("An answer chooses an option, says something in words, or both.");
             }
             let offered =
                 |choice: u32| usize::try_from(choice).is_ok_and(|k| k < item.options.len());
             if answer.choice.is_some_and(|choice| !offered(choice)) {
                 return refuse("The answer chooses an option that the item does not offer.");
+            }
+            if in_words && matches!(item.kind, NeedsYouKind::Permission { .. }) {
+                return refuse(
+                    "A permission is answered with an option alone: words grant nothing, and those beside an option reach no session.",
+                );
             }
             None
         }
@@ -676,6 +683,49 @@ mod tests {
             Some(Words::whole(ANSWERED)),
             "the words of the answer in force"
         );
+    }
+
+    /// A permission is answered with an option alone, since the harness takes a yes or a no: words, alone or
+    /// beside an option, are `422 command_refused`. Any other item takes both. A blank text is no words.
+    #[test]
+    fn a_permission_is_answered_with_an_option_alone() {
+        let log = GoldenLog::read(&seed::folder()).expect("the seed log reads");
+        let items = check::seed_items(&log);
+        let waiting = items
+            .iter()
+            .find(|item| waits(item) && item.answer.is_none());
+        let mut item = waiting
+            .expect("the seed log holds an item that waits")
+            .clone();
+        let at = item.raised_at;
+        let person = Actor::Person {
+            person: PersonId::new(at, [1; RANDOM_BYTES]),
+        };
+        let permission = NeedsYouKind::Permission {
+            request: EventId::new(at, [2; RANDOM_BYTES]),
+        };
+        for (kind, takes_words) in [(permission, false), (NeedsYouKind::Question {}, true)] {
+            item.kind = kind;
+            for (choice, text, taken) in [
+                (Some(0), None, true),
+                (Some(0), Some("Only this once"), takes_words),
+                (None, Some("Only this once"), takes_words),
+                (Some(0), Some(" "), true),
+                (None, Some(" "), false),
+            ] {
+                let answer = Command::Answer(AnswerRequest {
+                    choice,
+                    text: text.map(str::to_owned),
+                    seen: None,
+                });
+                assert_eq!(
+                    refused(&item, &answer, Some(&person), at).map(|problem| problem.error),
+                    (!taken).then_some(ErrorCode::CommandRefused),
+                    "{choice:?} with {text:?} to {:?}",
+                    item.kind
+                );
+            }
+        }
     }
 
     /// Only the person answers an item: an agent's answer to an item that waits, which the
