@@ -867,8 +867,10 @@ fn the_door_tells_by_the_route_what_only_the_person_does() {
     let host = format!("127.0.0.1:{PORT}");
     let always = ["codes.make", "findings.list", "open.redeem"];
     let steered = [
+        "agents.rotate",
         "inbox.answer",
         "inbox.defer",
+        "sessions.continue",
         "sessions.interrupt",
         "sessions.launch",
         "sessions.prompt",

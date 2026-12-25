@@ -1,8 +1,8 @@
 //! Whose an answer to an item is: a command of the inbox is the person's, and never that of the
 //! processes of a session, and so are a prompt into a session, which answers "done, awaiting you" by
 //! another door, the other commands on a session that Hive launches, which are its launch, its
-//! interrupt and its stop, and the way to a page, which answers for the person
-//! (`docs/concepts/needs-you.md`).
+//! interrupt, its stop, the rotation of its agent and the return to it, and the way to a page, which
+//! answers for the person (`docs/concepts/needs-you.md`).
 //!
 //! An agent runs as the person's user, so it can read the token of `api.json` and send an answer to
 //! its own request as the person. So the socket asks the system, for each command of the inbox and
@@ -21,7 +21,8 @@
 //!   record first (`watch/keepers.rs`), so that a restart refuses no prompt of the person, but where a hook
 //!   said that another harness, which names no process, acts in the session. A launch
 //!   is about no session that runs: any live one may have sent it, so it is refused while the watch
-//!   knows no process of any one of them. An interrupt and a stop are not refused for that, so a session
+//!   knows no process of any one of them. A rotation and the return to a session that ended start one
+//!   as well and can give it a prompt, so they are judged as a launch is. An interrupt and a stop are not refused for that, so a session
 //!   that the watch does not know can interrupt and stop one that Hive launched, as every program of
 //!   the person's user can end it without Hive: a stop is the brake of the person;
 //! - the climb from the sender broke off, the system does not give its environment, and a session
@@ -34,12 +35,12 @@
 //! person who is refused sees what to blame and what to end.
 //!
 //! A request with the credential of a page is the person's, as only the person's browser holds it,
-//! and is not asked of the system, but for a launch, an interrupt and a stop
+//! and is not asked of the system, but for the commands on a session beside its prompt
 //! ([`Persons::asked_of_a_page`]). A session can make itself a page while the watch knows no process
 //! of it (A session that is not known, below), and it is known later: so the command itself is asked
 //! about, and refused to the processes of a session. A browser on another machine is held by no
-//! process that the system names, so an interrupt and a stop of such a page are taken. A launch is
-//! not: no page of the web UI launches a session.
+//! process that the system names, so an interrupt and a stop of such a page are taken. A command
+//! that starts a session is not: no page of the web UI sends one.
 //!
 //! So no session may come to such a credential. The same question stands before both steps of the
 //! way to one, with the setting steer and without it, since a page reads the conversations then as
@@ -103,7 +104,7 @@
 //! Whose an answer is).
 
 use hive_api::contract::error::{ErrorCode, Problem};
-use hive_core::id::SessionId;
+use hive_core::id::{AgentId, SessionId};
 use hive_core::needs::NeedsYouId;
 
 use crate::daemon::harness::Around;
@@ -147,15 +148,29 @@ pub enum Commanded {
     Interrupt(SessionId),
     /// The stop of this one.
     Stop(SessionId),
+    /// The rotation of this agent, whose work goes on in its next session.
+    Rotate(AgentId),
+    /// The return to this one, which ended.
+    Continue(SessionId),
 }
 
 impl Commanded {
+    /// Whether it starts a session, to which it can give a prompt.
+    pub fn starts(self) -> bool {
+        match self {
+            Self::Launch | Self::Rotate(_) | Self::Continue(_) => true,
+            Self::Interrupt(_) | Self::Stop(_) => false,
+        }
+    }
+
     /// The command as a thing.
     fn name(self) -> &'static str {
         match self {
             Self::Launch => "launch",
             Self::Interrupt(_) => "interrupt",
             Self::Stop(_) => "stop",
+            Self::Rotate(_) => "rotation",
+            Self::Continue(_) => "return to a session",
         }
     }
 
@@ -165,14 +180,27 @@ impl Commanded {
             Self::Launch => "launches a session",
             Self::Interrupt(_) => "interrupts a session",
             Self::Stop(_) => "stops a session",
+            Self::Rotate(_) => "rotates an agent",
+            Self::Continue(_) => "goes on with a session that ended",
         }
     }
 
-    /// Where the person sends it instead: a launch from a terminal alone, since no page of the web UI
-    /// launches a session.
+    /// How the person sends it once more.
+    fn again(self) -> &'static str {
+        match self {
+            Self::Launch => "launch again",
+            Self::Rotate(_) => "rotate again",
+            Self::Interrupt(_) | Self::Stop(_) | Self::Continue(_) => "send it again",
+        }
+    }
+
+    /// Where the person sends it instead: one that starts a session from a terminal alone, since no page
+    /// of the web UI sends it.
     fn instead(self) -> &'static str {
         match self {
-            Self::Launch => "Send it in a terminal that no session started",
+            Self::Launch | Self::Rotate(_) | Self::Continue(_) => {
+                "Send it in a terminal that no session started"
+            }
             Self::Interrupt(_) | Self::Stop(_) => {
                 "Send it in a terminal that no session started, or in the web UI, which hive open opens there"
             }
@@ -216,8 +244,9 @@ pub enum NotThePersons {
     CommandOfASession(Commanded, SessionId, u32),
     /// It is this command on a session, and the system names no process that sent it.
     CommandUntold(Commanded),
-    /// It is a launch, and the watch knows no process of this live session, which may have sent it.
-    LaunchUnheld(SessionId),
+    /// It is this command, which starts a session, and the watch knows no process of this live session,
+    /// which may have sent it.
+    StartUnheld(Commanded, SessionId),
     /// It is this command on a session, and may come from the processes of a session whose harness
     /// runs as the process of this id with more rights than the daemon.
     CommandMayBeOfASession(Commanded, SessionId, u32),
@@ -304,9 +333,12 @@ impl NotThePersons {
                     command.instead()
                 ),
             ),
-            Self::CommandUntold(Commanded::Launch) => (
+            Self::CommandUntold(command) if command.starts() => (
                 ErrorCode::CommandRefused,
-                "The system names no process that sent the launch, so it may be a session's: send it in a terminal that no session started, on the node of the daemon.".to_owned(),
+                format!(
+                    "The system names no process that sent the {}, so it may be a session's: send it in a terminal that no session started, on the node of the daemon.",
+                    command.name()
+                ),
             ),
             Self::CommandUntold(command) => (
                 ErrorCode::CommandRefused,
@@ -315,7 +347,9 @@ impl NotThePersons {
                     command.name()
                 ),
             ),
-            Self::LaunchUnheld(session) => return launch_unheld(&[session], Learns::ByUse),
+            Self::StartUnheld(command, session) => {
+                return start_unheld(command, &[session], Learns::ByUse);
+            }
             Self::CommandMayBeOfASession(command, session, process) => (
                 ErrorCode::CommandRefused,
                 format!(
@@ -339,13 +373,13 @@ pub enum Learns {
     ByUse,
 }
 
-/// The refusal of a launch while the watch knows no process of any of `sessions`, which come to be known as
-/// `learns` says. It names every one of them, so that the person does what is to be done in one round, and says
+/// The refusal of `command`, which starts a session, while the watch knows no process of any of `sessions`,
+/// which come to be known as `learns` says. It names every one of them, so that the person does what is to be done in one round, and says
 /// what helps in each case: use makes a session known that nobody used since the daemon started. It does not
 /// where a start of the session named no harness (`watch.rs`, A start that names no harness), or where the
 /// harness runs as a program that is none to Hive, and there the end of the session does. One whose harness is
 /// gone has nobody to use it or to end it, and goes as a quiet one, or once it is taken up again.
-pub fn launch_unheld(sessions: &[SessionId], learns: Learns) -> Problem {
+pub fn start_unheld(command: Commanded, sessions: &[SessionId], learns: Learns) -> Problem {
     let named: Vec<String> = sessions.iter().map(ToString::to_string).collect();
     let (which, shown) = if let [one] = named.as_slice() {
         (format!("the session {one}"), "it")
@@ -355,25 +389,27 @@ pub fn launch_unheld(sessions: &[SessionId], learns: Learns) -> Problem {
             "each",
         )
     };
+    let again = command.again();
     let helps = match learns {
-        Learns::Soon => {
-            "It started a short time ago and still learns which sessions run: as a rule it knows within two minutes, so launch again then."
-        }
-        Learns::ByUse => {
-            "After each start of the daemon a session makes itself known by its next hook: use it once, and then launch again. End one that is still named after that: it went on while the daemon was down, or it runs as a program that Hive does not know. One that is open nowhere any more goes by itself an hour, or at the latest a day, after its last event, and at once where you take it up again."
-        }
+        Learns::Soon => format!(
+            "It started a short time ago and still learns which sessions run: as a rule it knows within two minutes, so {again} then."
+        ),
+        Learns::ByUse => format!(
+            "After each start of the daemon a session makes itself known by its next hook: use it once, and then {again}. End one that is still named after that: it went on while the daemon was down, or it runs as a program that Hive does not know. One that is open nowhere any more goes by itself an hour, or at the latest a day, after its last event, and at once where you take it up again."
+        ),
     };
     Problem::new(
         ErrorCode::CommandRefused,
         format!(
-            "The daemon does not know which process runs {which}, so the launch may come from there. hive sessions shows {shown} by the last characters of its id. {helps}"
+            "The daemon does not know which process runs {which}, so the {} may come from there. hive sessions shows {shown} by the last characters of its id. {helps}",
+            command.name()
         ),
     )
 }
 
 /// Why a request for `asked`, which only the person does, is not taken as the person's, or `None`
 /// where it is: `whose` its connection is, the live session that asked the item that it is about, or
-/// into which it is a prompt, or any one where it is a launch, where the watch knows no process of
+/// into which it is a prompt, or any one where it starts a session, where the watch knows no process of
 /// that session, `unheld`, and a session whose harness runs with more rights than the daemon, with
 /// the id of its process, where there is one, `closed`.
 pub fn not_the_persons(
@@ -422,8 +458,8 @@ pub fn not_the_persons(
             Some(NotThePersons::CommandUntold(command))
         }
         (Persons::Command(command), Whose::NoSession | Whose::Unplaced(..)) => unheld
-            .filter(|_| command == Commanded::Launch)
-            .map(NotThePersons::LaunchUnheld)
+            .filter(|_| command.starts())
+            .map(|session| NotThePersons::StartUnheld(command, session))
             .or_else(|| {
                 closed.map(|(session, process)| {
                     NotThePersons::CommandMayBeOfASession(command, session, process)
@@ -434,7 +470,7 @@ pub fn not_the_persons(
 
 /// Why a request for `asked` that carries the credential of a page is not taken as the person's, as
 /// [`not_the_persons`] says it, where it is asked about at all ([`Persons::asked_of_a_page`]). A sender
-/// that the system does not name is a browser on another machine, but where it launches.
+/// that the system does not name is a browser on another machine, but where it starts a session.
 pub fn not_the_persons_by_a_page(
     whose: Whose,
     asked: Persons,
@@ -442,7 +478,9 @@ pub fn not_the_persons_by_a_page(
     closed: Option<(SessionId, u32)>,
 ) -> Option<NotThePersons> {
     match (asked, whose) {
-        (Persons::Command(Commanded::Launch), _) => not_the_persons(whose, asked, unheld, closed),
+        (Persons::Command(command), _) if command.starts() => {
+            not_the_persons(whose, asked, unheld, closed)
+        }
         (_, Whose::Untold(_)) => None,
         _ => not_the_persons(whose, asked, unheld, closed),
     }
@@ -463,6 +501,10 @@ pub fn not_placed(whose: Whose, asked: Persons) -> Option<String> {
             format!("an interrupt of the session {session}")
         }
         Persons::Command(Commanded::Stop(session)) => format!("a stop of the session {session}"),
+        Persons::Command(Commanded::Rotate(agent)) => format!("a rotation of the agent {agent}"),
+        Persons::Command(Commanded::Continue(session)) => {
+            format!("the return to the session {session}")
+        }
         Persons::Code | Persons::Page | Persons::Conversation => return None,
     };
     let why = match why {
@@ -493,6 +535,10 @@ mod tests {
 
     fn session(n: u8) -> SessionId {
         SessionId::new(Timestamp::MIN, [n; RANDOM_BYTES])
+    }
+
+    fn rotation() -> Commanded {
+        Commanded::Rotate(AgentId::new(Timestamp::MIN, [8; RANDOM_BYTES]))
     }
 
     fn item() -> Persons {
@@ -684,7 +730,49 @@ mod tests {
                 Some("a terminal"),
             ),
             (
-                NotThePersons::LaunchUnheld(session(1)),
+                NotThePersons::CommandOfASession(rotation(), session(1), 41),
+                ErrorCode::CommandRefused,
+                &[
+                    "The rotation comes",
+                    "only the person rotates an agent",
+                    "Send it in a terminal that no session started",
+                    "the process 41, which runs the session ",
+                ],
+                Some("the web UI"),
+            ),
+            (
+                NotThePersons::CommandUntold(rotation()),
+                ErrorCode::CommandRefused,
+                &["the rotation", "a terminal that no session started"],
+                Some("the web UI"),
+            ),
+            (
+                NotThePersons::StartUnheld(rotation(), session(1)),
+                ErrorCode::CommandRefused,
+                &["the rotation", "use it once, and then rotate again"],
+                Some("the web UI"),
+            ),
+            (
+                NotThePersons::CommandOfASession(Commanded::Continue(session(2)), session(1), 41),
+                ErrorCode::CommandRefused,
+                &[
+                    "The return to a session comes",
+                    "only the person goes on with a session that ended",
+                    "Send it in a terminal that no session started",
+                ],
+                Some("the web UI"),
+            ),
+            (
+                NotThePersons::StartUnheld(Commanded::Continue(session(2)), session(1)),
+                ErrorCode::CommandRefused,
+                &[
+                    "the return to a session",
+                    "use it once, and then send it again",
+                ],
+                Some("the web UI"),
+            ),
+            (
+                NotThePersons::StartUnheld(Commanded::Launch, session(1)),
                 ErrorCode::CommandRefused,
                 &[
                     "the launch",
@@ -762,15 +850,22 @@ mod tests {
     }
 
     /// A launch, an interrupt and a stop are refused to every process of a session and to a sender that
-    /// nobody names. While the watch knows no process of a live session, a launch is refused to every
-    /// terminal, and the person can still interrupt and stop.
+    /// nobody names, and so are a rotation and the return to a session. While the watch knows no process of
+    /// a live session, a command that starts one is refused to every terminal, and the person can still
+    /// interrupt and stop.
     #[test]
     fn a_command_on_a_session_is_refused_to_a_session_and_a_launch_while_one_is_not_known() {
         let (stop, interrupt) = (
             Commanded::Stop(session(2)),
             Commanded::Interrupt(session(2)),
         );
-        for command in [Commanded::Launch, interrupt, stop] {
+        let starts = [
+            Commanded::Launch,
+            rotation(),
+            Commanded::Continue(session(2)),
+        ];
+        for command in starts.into_iter().chain([interrupt, stop]) {
+            let starts = starts.contains(&command);
             let asked = Persons::Command(command);
             let judged = |whose, unheld| not_the_persons(whose, asked, unheld, None);
             for unheld in [None, Some(session(2))] {
@@ -789,15 +884,13 @@ mod tests {
                     );
                 }
             }
-            let not_held =
-                (command == Commanded::Launch).then_some(NotThePersons::LaunchUnheld(session(2)));
+            let not_held = starts.then_some(NotThePersons::StartUnheld(command, session(2)));
             let of_no_session = [Whose::NoSession]
                 .into_iter()
                 .chain(WHYS.map(|why| Whose::Unplaced(why, Around::Unread)));
             let by_a_page = |whose, unheld| not_the_persons_by_a_page(whose, asked, unheld, None);
             for why in WHYS {
-                let refused =
-                    (command == Commanded::Launch).then_some(NotThePersons::CommandUntold(command));
+                let refused = starts.then_some(NotThePersons::CommandUntold(command));
                 assert_eq!(
                     by_a_page(Whose::Untold(why), None),
                     refused,
@@ -954,6 +1047,11 @@ mod tests {
                 (
                     Commanded::Stop(session(3)),
                     format!("a stop of the session {}", session(3)),
+                ),
+                (rotation(), "a rotation of the agent ".to_owned()),
+                (
+                    Commanded::Continue(session(3)),
+                    format!("the return to the session {}", session(3)),
                 ),
             ] {
                 let said = not_placed(unplaced, Persons::Command(command)).expect("a line");
