@@ -35,7 +35,8 @@ pub const RELEASES: &[&str] = &["2.1.332", "2.1.347", "2.1.354"];
 
 /// The shapes that the tested releases wrote, each as its `type`, its `subtype` and what the
 /// importer does with it. 2.1.332 wrote every one of them but those under the name of a later
-/// release.
+/// release. A shape that a tested release wrote in daily use and that no recording holds stands last,
+/// passed over, with what its fields are.
 pub const SHAPES: &[(&str, Option<&str>, Known)] = &[
     ("assistant", None, Known::Read),
     ("user", None, Known::Read),
@@ -72,6 +73,12 @@ pub const SHAPES: &[(&str, Option<&str>, Known)] = &[
     ("call-started", None, Known::Passed),
     ("declined-call", None, Known::Passed),
     ("file-history-delta", None, Known::Passed),
+    // Written by release 2.1.354 in daily use, and by no recording of it: a pull request that the
+    // session opened or named, by its number, its address and its repository, and the codes of what
+    // the harness's own record of the flow of data left out. Neither names a request, a call, a
+    // turn or a worker, and no event takes anything of either.
+    ("data-flow-incomplete", None, Known::Passed),
+    ("pr-link", None, Known::Passed),
 ];
 
 /// What the importer does with a line of this shape, written by this version. Every tested
@@ -105,8 +112,8 @@ mod tests {
     fn every_shape_of_each_release_is_known_under_it_and_under_any_version() {
         assert_eq!(
             SHAPES.len(),
-            28,
-            "the 21 shapes of 2.1.332, the 4 that 2.1.347 adds and the 3 that 2.1.354 adds"
+            30,
+            "the 21 shapes of 2.1.332, the 4 that 2.1.347 adds, the 3 that 2.1.354 adds and the 2 that it wrote in no recording"
         );
         for release in RELEASES {
             for (kind, subtype, what) in SHAPES {
