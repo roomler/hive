@@ -88,7 +88,8 @@
 //!
 //! The daemon stops the importer before the store stops. The stop wakes its thread, and the keeper
 //! refuses each part of lines from then on, so that a tick under way ends at its next part, as it
-//! ends where the store refuses one, and no other tick comes. A part of lines that the writer of the
+//! ends where the store refuses one, and no other tick comes. The importer says then that it stops with
+//! the daemon ([`DaemonStops`]), and no failure of the store. A part of lines that the writer of the
 //! store holds as the stop comes, or that waits for it, is dropped before its events are appended, and
 //! the next start reads it again; one whose events are being appended is kept. A keeper that gives way looks again
 //! at once, and a read of the log at the start ends at its next page. The importer then writes
@@ -127,7 +128,7 @@ use super::served::QUIET;
 use super::served::{Flight, Handing, Write};
 use super::sources::Deadline;
 use crate::import::handle::Handle;
-use crate::import::importer::{self, Importer, Keep, Progressing};
+use crate::import::importer::{self, DaemonStops, Importer, Keep, Progressing};
 use crate::import::{folders, progress};
 
 /// The entries of one page of the read of the log at the start.
@@ -557,11 +558,14 @@ impl Keep for Keeper {
             self.give_way();
             if self.stopping.load(Ordering::SeqCst) {
                 self.refused = true;
-                return Err(io::Error::other("the daemon stops"));
+                return Err(DaemonStops.into());
             }
         }
         let lines = !part.bytes.is_empty();
         let stopping = Arc::clone(&self.stopping);
+        // Whether the writer dropped the part for the stop, and not for an error of the store.
+        let dropped = Arc::new(AtomicBool::new(false));
+        let drops = Arc::clone(&dropped);
         let handing = Handing {
             harness: part.harness.to_owned(),
             source: Source::TranscriptImport,
@@ -571,14 +575,19 @@ impl Keep for Keeper {
             adding: Box::new(move |observed| {
                 // The batch is not appended yet: the next start reads the part again.
                 if lines && stopping.load(Ordering::SeqCst) {
-                    return Err(StoreError::new("the daemon stops"));
+                    drops.store(true, Ordering::SeqCst);
+                    return Err(StoreError::new(DaemonStops));
                 }
                 progressed(progress(observed))
             }),
         };
         let observed = self.writer.hand(handing).map_err(|not| {
             self.refused = true;
-            io::Error::other(not.to_string())
+            if dropped.load(Ordering::SeqCst) {
+                DaemonStops.into()
+            } else {
+                io::Error::other(not.to_string())
+            }
         })?;
         self.handed |= lines;
         Ok(observed)

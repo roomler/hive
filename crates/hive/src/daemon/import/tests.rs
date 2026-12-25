@@ -721,7 +721,8 @@ fn a_stopping_keeper_refuses_a_part_of_lines_and_takes_a_progress_alone() {
         bytes: &recorded,
         resume: None,
     };
-    assert!(kept.take(lines, Box::new(|_| None)).is_err());
+    let refused = kept.take(lines, Box::new(|_| None)).expect_err("a part");
+    assert!(DaemonStops::is(&refused), "{refused}");
     assert!(logged(&hub).is_empty());
     let body = json!({
         "harness": "claude-code", "transcript": session, "resume": null,
@@ -792,8 +793,10 @@ fn a_part_under_way_at_the_stop_is_dropped_and_taken_again() {
         resume: None,
     };
     let progress = body.clone();
-    let taken = kept.take(part(&recorded), Box::new(move |_| Some(progress)));
-    assert!(taken.is_err(), "the daemon stops");
+    let refused = kept
+        .take(part(&recorded), Box::new(move |_| Some(progress)))
+        .expect_err("the daemon stops");
+    assert!(DaemonStops::is(&refused), "{refused}");
     assert!(kept.refused, "the look of the tick is not whole");
     assert!(logged(&hub).is_empty(), "nothing of the part is appended");
     let progress = body.clone();
@@ -819,11 +822,10 @@ fn through_the_keeper_a_part_and_its_progress_are_one_batch() {
         bytes: &recorded,
         resume: None,
     };
-    let taken = kept.take(lines, Box::new(|_| Some(json!({"no": "progress"}))));
-    assert!(
-        taken.is_err(),
-        "a progress that does not read drops the batch"
-    );
+    let refused = kept
+        .take(lines, Box::new(|_| Some(json!({"no": "progress"}))))
+        .expect_err("a progress that does not read drops the batch");
+    assert!(!DaemonStops::is(&refused), "{refused}");
     assert!(logged(&hub).is_empty(), "nothing of the part is appended");
 }
 
