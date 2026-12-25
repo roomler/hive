@@ -236,13 +236,28 @@ impl Folders {
     /// Where a session asks that works in `folder`, as the disk says it now, or `None` where no folder
     /// stands there.
     pub fn place(&self, places: &dyn Resolve, folder: &Path) -> Option<Where> {
-        let folder = real(places, folder)?;
+        Some(self.at(places, real(places, folder)?))
+    }
+
+    /// As [`Folders::place`], and for a folder that is gone where a session would ask if somebody made it
+    /// again, with nothing in it: below the nearest folder above it that stands. A session can take a folder
+    /// away and make it again, so what the person is told of one does not go by whether it stands as they look.
+    pub fn place_once_made(&self, places: &dyn Resolve, folder: &Path) -> Option<Where> {
+        let mut above = folder.ancestors();
+        let (above, stands) = above.find_map(|at| Some((at, real(places, at)?)))?;
+        let below = folder.strip_prefix(above).ok()?;
+        let folder = (below.iter()).fold(stands, |at, name| at.join(name));
+        Some(self.at(places, folder))
+    }
+
+    /// Where a session asks that works in the resolved `folder`.
+    fn at(&self, places: &dyn Resolve, folder: PathBuf) -> Where {
         let declares = self.declares(places, &folder);
-        Some(Where {
+        Where {
             declares: declares.map(|(at, project)| (at.to_owned(), project)),
             gits: gits(places, &folder),
             folder,
-        })
+        }
     }
 
     /// The nearest folder at or above the resolved `folder` that a project file declares, with the
