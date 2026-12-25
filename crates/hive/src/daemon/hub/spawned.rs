@@ -19,7 +19,8 @@
 //!   had answered it, and it came from the spool. Its facts are laid once the answer stands, and the desk
 //!   is closed on them, so that the next call finds what its worker is about to spend. A call that was
 //!   refused so holds nothing, and neither does a hook of the spool that is older than a hold may be
-//!   ([`step::holds_from`]).
+//!   ([`step::holds_from`]). One that comes after the result of its call holds for the worker that the result named
+//!   (`placing/desk.rs`).
 //! - **What the shim did** stands, also where the daemon took the hook and its answer reached nobody. The
 //!   hook that such a shim leaves in the spool lays the facts of a call that went on and has no hold, since the
 //!   daemon refused it, and gives back what is held for one that the shim refused
@@ -277,8 +278,13 @@ impl Spawned {
         // the hook names.
         let now = taken.clock.now();
         let place = place_of(tree, session, taken.here);
-        let laid = laid.filter(|laid| laid.is_of(place.as_ref()));
-        let laid = laid.map_or(Err(NoFacts::Late), Laid::files);
+        // What was read for another place, or for none, was not late. Where nothing was read, as where the list held
+        // no router when the hook came, nobody can say that the session moved.
+        let laid = match laid {
+            Some(laid) if laid.is_of(place.as_ref()) => laid.files(),
+            Some(_) => Err(NoFacts::Moved),
+            None => Err(NoFacts::Late),
+        };
         // Where nobody knows what they say, as where they came too late, the router is not asked. A worker that
         // starts all the same holds its price, by the files as they were read before, for which no disk is asked.
         // Nor is it asked where nobody knows whose call it is.
@@ -399,16 +405,21 @@ impl Spawned {
         self.laid.set(true);
     }
 
-    /// Has the words that the harness reads of the call pass the door of the job.
+    /// Has the words that the harness reads of the call pass the door of the job. While the vault is closed those
+    /// that the router makes of the call are left out. What another rule says goes out, as at every other tool.
     pub(super) fn words(&self, decided: &mut Decided) {
-        let pass = |words: &mut String| {
-            *words = self.taken.through.words(std::mem::take(words));
-        };
+        let through = &self.taken.through;
         let (Asked::Answered(answer) | Asked::Unreached { answer, .. }) = &mut decided.asked;
-        if let Go::Refused { reason, .. } = &mut answer.go {
-            pass(reason);
+        if let Go::Refused { by, reason } = &mut answer.go {
+            let is_fixed = |words: &str| !step::is_of_router(by) || step::names_nothing(words);
+            *reason = through.words(std::mem::take(reason), true, is_fixed);
         }
-        answer.context.iter_mut().for_each(pass);
+        let matched = &answer.matched;
+        let is_fixed =
+            |words: &str| step::is_of_another(matched, words) || step::names_nothing(words);
+        for words in &mut answer.context {
+            *words = through.words(std::mem::take(words), false, is_fixed);
+        }
     }
 
     /// The list is asked again of the call: nothing became of it yet.
@@ -501,7 +512,7 @@ impl Spawned {
         }
         for event in observed {
             if let Some((session, call)) = step::failed(event) {
-                steps.extend(desk.refused(session, call));
+                steps.extend(desk.failed(session, call));
             }
             let ended = match &event.data {
                 Data::TurnEnded(_) => event.session.zip(Some(Ends::Agent(event.agent))),

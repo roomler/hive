@@ -81,6 +81,7 @@ use hive_store::projections::tree::Tree;
 use hive_store::projections::tree::places::Place;
 
 use super::hub::Checkouts;
+use super::placing::came::Came;
 use crate::cli::router::view::{NotDecided, view_of};
 
 /// What the daemon keeps for the list of the router beside its projections: the memory of the
@@ -228,6 +229,8 @@ pub struct Asks<'a> {
     pub checkouts: &'a dyn Checkouts,
     /// The file system of the node.
     pub places: &'a dyn Resolve,
+    /// The folders that hold a value of the vault, as they came. The log shows each without it.
+    pub came: &'a Came,
 }
 
 impl Asks<'_> {
@@ -251,7 +254,9 @@ impl Asks<'_> {
 /// workspace is the one that `tree` records for it, where the workspace is a folder of `node`, the
 /// node of the home whose registry gives the policies. Where the daemon reads the files of the
 /// person (`checkouts`), the policies are those of the snapshot that stands, once the registry was
-/// asked for the checkout of each workspace not in `asked`, which then holds it (the module doc).
+/// asked for the checkout of each workspace not in `asked`, which then holds it (the module doc). One whose
+/// folder holds a value of the vault is asked for by the folder as a hook named it, and where nobody knows
+/// that, nobody has read its files, so it waits for the next change of a file.
 ///
 /// It gives the texts with the decisions that they write, which the caller gives back to the writer
 /// where it does not write the texts (`Shadow::unwritten`).
@@ -276,6 +281,10 @@ pub fn decisions(
         let Some(recorded) = checkouts else {
             let checkout = place.and_then(|place| place.checkout);
             return policies.policy(facts, checkout.as_ref());
+        };
+        let came = place.as_ref().map(|place| recorded.came.place(place));
+        let Some(place) = came.map_or(Some(None), |place| place.map(Some)) else {
+            return OfRoutes::NoRoutes;
         };
         if let Some(place) = &place
             && asked.insert(workspace)

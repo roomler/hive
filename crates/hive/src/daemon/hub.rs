@@ -198,8 +198,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hive_adapter::{
-    Adapter, Cx, EndedTurn, HarnessVersion, Input, Known, ObserveError, Observed, OpenCall,
-    Skipped, Standing, Tested, Tree as SessionTree,
+    Adapter, Cx, Declaration, EndedTurn, HarnessVersion, Input, Known, ObserveError, Observed,
+    OpenCall, Skipped, Standing, Tested, Tree as SessionTree,
 };
 use hive_api::contract::command::{Accepted, COMMAND, command_id};
 use hive_api::contract::cursor::{AnyUuid, Cursor};
@@ -261,6 +261,8 @@ pub use self::fold::step_apart;
 use self::fold::{Call, Fold, RowsOf, RowsOfCall};
 pub use self::fold::{Ready, Wanted, lend};
 use self::spawned::{Placing, Spawned};
+#[cfg(test)]
+pub(crate) use self::turn::has_the_turn;
 pub use self::turn::with_the_turn;
 use self::turn::{Apart, Turn};
 use super::ahead::{Ahead, Pages};
@@ -534,6 +536,9 @@ pub struct Hub<S: Store> {
     /// The most that the job of a hook waits for the answer of the list in force: [`ASK_MOST`],
     /// but in a test, whose asker answers in its own time on a loaded machine.
     asks_within: core::time::Duration,
+    /// What ends the pause before a call is asked about again in a test, in the place of the time.
+    #[cfg(test)]
+    pauses: Option<ruled::Pauses>,
     /// The standing rules of the inbox in force, and since when they stand (`inbox.rs`, The standing
     /// rules).
     standing: items::Standing,
@@ -1097,7 +1102,7 @@ enum Took {
     },
     /// A hook about whose call the list gave no answer in time. Its job wrote nothing and took nothing, and it is
     /// to be handed in again after this pause (`ruled.rs`, A call that starts workers).
-    Again(core::time::Duration),
+    Again(ruled::Pause),
     /// A body of telemetry, of this content type, of the harness named: what its receiver made of
     /// it, or why it did not read, in which case the job wrote nothing.
     Telemetry {
@@ -1247,9 +1252,9 @@ impl Kept {
     }
 
     /// The pause after which the hook whose job this is is to be handed in again ([`Hub::serve_laid`]).
-    pub fn again(&self) -> Option<core::time::Duration> {
+    pub fn again(&self) -> Option<&ruled::Pause> {
         match &self.0 {
-            Ok(Took::Again(pause)) => Some(*pause),
+            Ok(Took::Again(pause)) => Some(pause),
             _ => None,
         }
     }
@@ -2071,6 +2076,8 @@ where
             rules: given.rules,
             launches: given.launches,
             asks_within: ASK_MOST,
+            #[cfg(test)]
+            pauses: None,
             standing: items::Standing::new(Arc::clone(confirming.in_force()), started),
             confirming: confirmed::Comparisons::new(confirming),
             waits: None,
@@ -2990,6 +2997,14 @@ where
         self.shadow_notice.notify_one();
     }
 
+    /// The door that asks the disk where the folders lead that hooks named with a value, where one waits for that
+    /// (`through.rs`). A pass looks for the checkout of a session by the folder as it came, and the log may hold the
+    /// one behind a link. The task that runs the passes asks before each, with no lock held.
+    pub(crate) fn leads_ahead(&self) -> Option<JobDoor> {
+        let door = self.through();
+        door.has_to_ask().then_some(door)
+    }
+
     /// Decides in shadow mode, in a job of the writer, every subject that came to wait since the
     /// pass before, or that the writer is to ask again (`router.rs`, The writer of shadow mode):
     /// a pass, which the daemon runs over the whole log at its start, for the sessions that ran
@@ -3004,7 +3019,7 @@ where
         let viewed = Arc::clone(&self.viewed);
         let shadow = Arc::clone(&self.routing.shadow);
         let checkouts = self.checkouts.clone();
-        let places = Arc::clone(&self.resolve);
+        let (places, came) = (Arc::clone(&self.resolve), Arc::clone(self.says.came()));
         let (node, said) = (self.installation.node, self.diagnostics.clone());
         let job = move |writer: &mut S, view: Viewing<S>| {
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3016,6 +3031,7 @@ where
                 checkouts.as_deref().map(|checkouts| Asks {
                     checkouts,
                     places: places.as_ref(),
+                    came: &came,
                 }),
                 node,
                 &taking,
@@ -3386,14 +3402,8 @@ where
         since: Since,
         framed: Option<&Option<HarnessVersion>>,
     ) -> Option<laid::Ahead> {
-        let asker = self.rules.as_ref()?.asker();
-        let placing = self.placing.as_ref().filter(|_| self.asks_the_router())?;
-        let mut adapters = self.adapters.iter().map(|adapter| adapter.declaration());
-        let of = adapters.find(|of| of.harness.as_str() == harness)?;
-        let launches = self.launches.as_deref()?;
-        let session = call.session.as_str();
-        of.tested(&ruled::launched_with(harness, session, framed, launches)?)
-            .ok()?;
+        let of = self.asked_about(harness, &call, framed)?;
+        let (asker, placing) = (self.rules.as_ref()?.asker(), self.placing.as_ref()?);
         let here = self.installation.node;
         let known = SessionTree::by_hand(&of.harness, of.session_ids, here, &call.session);
         let projections = self.projections();
@@ -3413,6 +3423,43 @@ where
             #[cfg(test)]
             hand: placing.hand.clone(),
         })
+    }
+
+    /// Whether anything is read ahead for `call` ([`Hub::reads_ahead`]), which takes the projections. The
+    /// answer takes none, so a call in a session that the person started waits for no turn at them.
+    pub fn reads_for(
+        &self,
+        harness: &str,
+        call: &laid::Call,
+        framed: Option<&Option<HarnessVersion>>,
+    ) -> bool {
+        self.asked_about(harness, call, framed).is_some()
+    }
+
+    /// What the adapter of `harness` declares, where the list in force asks the router about `call`: Hive
+    /// launched its session, in a version that it was tested with.
+    fn asked_about(
+        &self,
+        harness: &str,
+        call: &laid::Call,
+        framed: Option<&Option<HarnessVersion>>,
+    ) -> Option<&Declaration> {
+        if !self.asks_the_router() {
+            return None;
+        }
+        let mut adapters = self.adapters.iter().map(|adapter| adapter.declaration());
+        let of = adapters.find(|of| of.harness.as_str() == harness)?;
+        let launches = self.launches.as_deref()?;
+        let session = call.session.as_str();
+        of.tested(&ruled::launched_with(harness, session, framed, launches)?)
+            .ok()?;
+        Some(of)
+    }
+
+    /// No time ends the pause before a call is asked about again from now on, but `pauses` does.
+    #[cfg(test)]
+    pub(crate) fn pauses_by(&mut self, pauses: ruled::Pauses) {
+        self.pauses = Some(pauses);
     }
 
     /// No time ends the wait for a reading ahead from now on, but `hand` does.
@@ -4801,6 +4848,8 @@ where
         };
         let projections = self.projections_apart();
         let asks_within = self.asks_within;
+        #[cfg(test)]
+        let pauses = self.pauses.clone();
         let launches = self.launches.clone();
         let job = move |writer: &mut S, view: Viewing<S>| {
             let stated = ruled::known(&harness, &body, framed.as_ref(), launches.as_deref());
@@ -5003,11 +5052,15 @@ where
                 where_logged(&mut decided.ask);
             }
             // Nothing is written, held or taken of a hook of which the list is asked again.
-            if let Some(pause) = asked_again {
+            if let Some(lasts) = asked_again {
                 if let Some(spawned) = &spawned {
                     spawned.leaves();
                 }
-                return Ok(Took::Again(pause));
+                return Ok(Took::Again(ruled::Pause {
+                    lasts,
+                    #[cfg(test)]
+                    by: pauses.clone(),
+                }));
             }
             // A worker starts by such a call as well where it goes on, and what it is about to spend is held.
             // The answer stands by now, so this takes no time from it.
@@ -11931,6 +11984,101 @@ mod tests {
                     "late: {late}: whether its run is filed under the project, and its tier: look at Asks::ask in router.rs"
                 );
             }
+        }
+
+        /// The log shows the folder of the checkout without a value of the vault. After a restart its
+        /// session is decided by no other files than its own, once a hook named the folder.
+        #[test]
+        fn a_session_in_a_folder_that_holds_a_value_is_decided_by_its_files_after_a_restart() {
+            for by_link in [false, true] {
+                decided_after_a_restart(by_link);
+            }
+        }
+
+        /// The session of the test above names its folder as it is, or by a link above it.
+        fn decided_after_a_restart(by_link: bool) {
+            use crate::daemon::placing::world::links;
+            use crate::sanitizer::tests::{HANDLE, guarding};
+            let home = TestHome::new("shadow-came").expect("a home of the test");
+            let above = home.folder().join("above");
+            std::fs::create_dir_all(&above).expect("a folder");
+            let named = if by_link {
+                let link = home.folder().join("link");
+                links(&above, &link);
+                link
+            } else {
+                above
+            };
+            let clone = named.join("planted-value-02").join("clone");
+            let hive = clone.join(".hive");
+            std::fs::create_dir_all(&hive).expect("a checkout");
+            let id = project_id(0x61);
+            let text = format!("id = \"{id}\"\nname = \"clone\"\n");
+            std::fs::write(hive.join("project.toml"), text).expect("a file");
+            let tier = "[default]\ntier = \"fast\"\n";
+            std::fs::write(hive.join("router.toml"), tier).expect("a file");
+            let clock = Arc::new(SimulatedClock::new(start()));
+            let world = || world_of(vec![project(id, "clone", None)]);
+            let begun = || {
+                let (mut hub, bearer) = reporting(&clock, world());
+                let (sanitizer, told, _) = guarding();
+                told.guards(&[(HANDLE, "planted-value-02")]);
+                sanitizer.ready();
+                hub.guard = Some(sanitizer);
+                let ids = Home {
+                    node: hub.installation.node,
+                    person: hub.installation.person,
+                    unfiled: project_id(0x62),
+                };
+                let watching = crate::daemon::defined::Watching::load(
+                    &home.folder().join("hive-home"),
+                    ids,
+                    Arc::clone(&clock) as _,
+                    Arc::new(hive_registry::file::Disk),
+                    Arc::new(hive_store::ingest::places::Disk),
+                    None,
+                );
+                hub.watch_checkouts(watching.checkouts(None));
+                (hub, bearer)
+            };
+            let hook = |event: &str| {
+                serde_json::json!({
+                    "hook_event_name": event,
+                    "session_id": "one",
+                    "cwd": clone,
+                    "source": "startup",
+                    "prompt": "go",
+                })
+                .to_string()
+            };
+            let (mut hub, bearer) = begun();
+            post(&mut hub, &bearer, &clock, &[hook("SessionStart")]);
+            let before = texts(&hub);
+            assert!(before.iter().all(|text| !text.contains("planted")));
+
+            let (mut hub, bearer) = begun();
+            hub.grow(before).unwrap_or_else(|_| panic!("the log grows"));
+            let tiers = |hub: &mut Hub<MemoryStore>| {
+                hub.define_policies(Arc::new(super::super::NoPolicies));
+                if let Some(door) = hub.leads_ahead() {
+                    door.leads();
+                }
+                let waiting = hub.decide_shadow().expect("a pass");
+                let _ = hub.written(waiting.kept_now());
+                let texts = texts(hub);
+                let decided = texts
+                    .iter()
+                    .filter(|text| text.contains("placement.decided"));
+                let fast = decided
+                    .clone()
+                    .filter(|text| text.contains(r#""tier":"fast""#));
+                (decided.count(), fast.count())
+            };
+            let look = "look at `decisions` in router.rs";
+            let nobody = "nobody named the folder";
+            assert_eq!(tiers(&mut hub), (0, 0), "{by_link}, {nobody}: {look}");
+            post(&mut hub, &bearer, &clock, &[hook("UserPromptSubmit")]);
+            assert_eq!(tiers(&mut hub), (1, 1), "{by_link}: {look}");
         }
 
         /// A scan of the definition files whose listing is held, as on a share that does not

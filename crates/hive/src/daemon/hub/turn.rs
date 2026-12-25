@@ -267,6 +267,15 @@ pub(super) fn with_the_turn_kept<S: Store, A, B, T>(
     gave
 }
 
+/// Has the turn at the projections of `hub` while `call` runs, with the hub free, as the work between the
+/// two parts of [`with_the_turn_kept`] has it.
+#[cfg(test)]
+pub(crate) fn has_the_turn<S: Store, T>(hub: &Mutex<Hub<S>>, call: impl FnOnce() -> T) -> T {
+    let turn = Arc::clone(&lock(hub).turn);
+    let _has = turn.wait();
+    call()
+}
+
 #[cfg(test)]
 mod tests {
     use core::ops::ControlFlow;

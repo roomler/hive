@@ -215,6 +215,12 @@ pub(crate) struct AsMasked {
 /// The most different words that a line about what was withheld holds.
 const SAID: usize = 4;
 
+/// What the harness reads in the place of the reason of a refusal while the vault cannot be asked.
+const REFUSED_UNCHECKED: &str = "Hive refused this call, and nothing was started. The reason is left out, since the vault cannot be asked now whether a value of it stands there. The same call may be made again later. If it is refused like this again and again, go on without it and tell the person that Hive cannot ask the vault.";
+
+/// What the harness reads in the place of other words about a call while the vault cannot be asked.
+const SAID_UNCHECKED: &str = "Hive has words about this call that are left out, since the vault cannot be asked now whether a value of it stands in them. Tell the person that Hive cannot ask the vault.";
+
 impl JobDoor {
     /// The door of a job, over what `sanitizer` knows when the job asks first.
     pub(crate) fn of(sanitizer: Option<&HomeSanitizer>) -> Self {
@@ -294,9 +300,34 @@ impl JobDoor {
     }
 
     /// `words`, what the harness reads of a call, with each value masked as in [`Self::line`], since the router
-    /// names a file by its path and a model as the call gave it.
-    pub(crate) fn words(&self, words: String) -> String {
+    /// names a file by its path and a model as the call gave it. `refuses` says whether they are the reason of a
+    /// refusal, and `is_fixed` of words that they need no look: they name nothing of the call and of its place, or
+    /// another rule than the router said them, whose words go out at every other tool as they are.
+    ///
+    /// While a vault stands that cannot be asked, other words are left out, since nobody can say whether a value
+    /// stands in them (`docs/concepts/sanitizer.md`, Unchecked means unsent). A home without a vault has no value to
+    /// look for, so there they go out as they are.
+    pub(crate) fn words(
+        &self,
+        words: String,
+        refuses: bool,
+        is_fixed: impl Fn(&str) -> bool,
+    ) -> String {
+        if self.is_closed() && !is_fixed(&words) {
+            let left_out = if refuses {
+                REFUSED_UNCHECKED
+            } else {
+                SAID_UNCHECKED
+            };
+            return left_out.to_owned();
+        }
         self.said_or(words, "Hive has words about this call that are left out, since they were not searched to their end for the values of the vault. Tell the person.")
+    }
+
+    /// Whether a vault stands that could not be asked for the texts of this job.
+    fn is_closed(&self) -> bool {
+        let known = self.now.get_or_init(|| self.looks());
+        matches!(known, Some(Known::Before { .. }))
     }
 
     /// `text` with each value masked, or `or` where it cannot be searched to its end.
@@ -427,6 +458,32 @@ impl JobDoor {
             self.resolve(&folder.or_else(|| self.led_to(&place.folder, cwd))?);
             came.place(place)
         })
+    }
+
+    /// Whether a hook named a folder with a value of which the disk was not asked yet where it leads.
+    pub(crate) fn has_to_ask(&self) -> bool {
+        let said = self.said.as_ref();
+        said.is_some_and(|said| !said.came.waits().is_empty())
+    }
+
+    /// Asks the disk where the folders lead that hooks named with a value, each once, and keeps what it says for the
+    /// doors of other jobs: a place that the log holds by the folder behind a link is known then. It may wait for the
+    /// store of the system and for the disk, so no lock is held, and no job of the writer does it.
+    pub(crate) fn leads(&self) {
+        let Some(said) = self.said.as_ref().filter(|_| self.has_to_ask()) else {
+            return;
+        };
+        if let Some(sanitizer) = &self.sanitizer {
+            sanitizer.ready();
+        }
+        // What the disk says could not be kept.
+        if self.of_the_job().is_none() {
+            return;
+        }
+        for named in said.came.waits() {
+            self.keeps_all(&self.places.resolve_named(&named, &named));
+            said.came.was_asked(&named);
+        }
     }
 
     /// The folder that the log holds as `logged`, as the disk spells it, where `cwd` leads to it, or else one that

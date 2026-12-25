@@ -70,9 +70,10 @@
 //! hooks of others, and as often as the time of the hook allows ([`Due::asks_again`]). Each ask is one like any
 //! other, with the same bound, and it takes what is known and held by then.
 //!
-//! What the last ask leaves without an answer goes on. It counts as below, and the answer to the harness says that
-//! nothing holds the worker (`placing/step.rs`). So it does where no time was left to ask at all, up to the end of
-//! the shim's wait: such a call gets no `503`, which would say nothing.
+//! What the last ask leaves without an answer goes by the level of the router (`placing/step.rs`): at `enforce` it
+//! is refused, with words that ask for the same call again, and at `advise` it goes on, and the answer to the
+//! harness says that nothing holds the worker. It counts as below. So it is where no time was left to ask at all,
+//! up to the end of the shim's wait: such a call gets no `503`, which would say nothing.
 //!
 //! Of an ask that no rule answered the log says nothing where what passed went on, but where it is
 //! an end that is let go (below). So the hub counts
@@ -133,6 +134,7 @@ use hive_store::log::follow::Followers;
 use hive_store::projections::cost::Cost;
 use serde::Deserialize;
 
+use super::sources::Deadline;
 use super::spool::Note;
 use super::stamp::{Stamp, StampClock};
 use crate::cli::hook::{ANSWER_WAIT, WAITED_ANSWER_WAIT};
@@ -209,6 +211,31 @@ impl AskedBefore {
 
 /// The pause before the list is asked again for the first time. Each further one is twice as long.
 const AGAIN_AFTER: Duration = Duration::from_millis(20);
+
+/// The pause after which a hook is handed in again whose call the list left without an answer.
+#[derive(Clone)]
+pub struct Pause {
+    /// How long it is ([`Due::asks_again`]).
+    pub lasts: Duration,
+    /// What ends it in a test in the place of the time.
+    #[cfg(test)]
+    pub by: Option<Pauses>,
+}
+
+/// What a test is told of each pause, and what ends it.
+#[cfg(test)]
+pub type Pauses = std::sync::Arc<dyn Fn(Duration) -> Deadline + Send + Sync>;
+
+impl Pause {
+    /// Its end, from now on.
+    pub fn end(&self) -> Deadline {
+        #[cfg(test)]
+        if let Some(by) = &self.by {
+            return by(self.lasts);
+        }
+        Deadline::after(self.lasts)
+    }
+}
 
 /// When the answer of the rules to one ask is due (the module doc, The time of an answer).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -690,8 +717,10 @@ pub fn by_the_shim(
         let Data::RuleDecided(decision) = &made.data else {
             continue;
         };
+        // The same rule may have asked for something else, as the router for a rewrite of a call that its shim
+        // then refused.
         let stands = own.iter().any(|event| match &event.data {
-            Data::RuleDecided(own) => own.rule == decision.rule,
+            Data::RuleDecided(own) => (&own.rule, &own.asked) == (&decision.rule, &decision.asked),
             _ => false,
         });
         if decision.done != Done::Unable && !stands {
