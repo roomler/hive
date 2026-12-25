@@ -40,6 +40,10 @@
 //! that one has spent or ended as every other. After one that failed it holds nothing. After a restart nobody
 //! knows what the result said: the call waits then as one whose result is still to come.
 //!
+//! What closes a call at the end of its turn is no result ([`Desk::refused`]). The harness said nothing of that call,
+//! and its hook and its result may lie in the spool. So its hold goes, and a hook of it that comes later takes it
+//! again, until the result comes, the next turn ends or its time is over.
+//!
 //! **An end** of an agent, or of a turn of it, ends what its own calls left, and no more ([`Ends`]): a
 //! worker that goes on while the agent that hosts it is done still waits for the results of its calls,
 //! and a call of an agent that nobody knows ends with no other one. Every call of a session ends with
@@ -429,8 +433,9 @@ impl Desk {
         Some((called, back))
     }
 
-    /// The call `call` of `session` started no worker, as its shim says, which refused it: what is held for it is
-    /// given back. That is no result of the call. Where another hook of it says that it went on, it holds again.
+    /// The call `call` of `session` is taken to start no worker, since its shim refused it, or since the end of its turn
+    /// closed it: what is held for it is given back. That is no result of the call. Where another hook of it says that
+    /// it went on, it holds again.
     pub fn refused(&self, session: SessionId, call: &ExternalId) -> Option<Back> {
         self.state().ends(session, call)
     }

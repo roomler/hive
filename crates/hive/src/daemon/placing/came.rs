@@ -138,6 +138,12 @@ impl Came {
         }
     }
 
+    /// How many folders are kept. It only grows: where it stands as it stood, a folder that nobody knew then is not
+    /// known now.
+    pub fn count(&self) -> usize {
+        self.known().values().map(BTreeSet::len).sum()
+    }
+
     /// Keeps `came`, a folder that a hook named and that holds a value, as [`Self::keeps`] does, and as one that may
     /// lead to the folder that the log holds.
     pub fn names(&self, came: &Folder, values: &dyn Finder) {

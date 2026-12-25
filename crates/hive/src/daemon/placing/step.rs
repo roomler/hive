@@ -378,6 +378,28 @@ pub fn failed(event: &Event) -> Option<(SessionId, &ExternalId)> {
     Some((event.session?, finished.harness_id.as_ref()?))
 }
 
+/// What the input was that ended a call with no worker.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EndedBy {
+    /// The result that the harness gave of the call.
+    Result,
+    /// The end of the turn. The harness says nothing of a call that it leaves open, so the adapter closes it, and a
+    /// result may still come.
+    Turn,
+    /// The call itself, which came after the end of its turn and is closed as that end closes one.
+    Call,
+}
+
+/// What the input of the events `observed` was, where a call in it [`failed`].
+pub fn ended_by(observed: &[Event]) -> EndedBy {
+    let says = observed.iter().find_map(|event| match event.data {
+        Data::ToolCalled(_) => Some(EndedBy::Call),
+        Data::TurnEnded(_) => Some(EndedBy::Turn),
+        _ => None,
+    });
+    says.unwrap_or(EndedBy::Result)
+}
+
 /// The sessions that Hive launched in a version of their harness that it was not tested with, with that
 /// version, as the hooks of each state it while the router holds workers.
 #[derive(Clone, Default, Debug)]

@@ -39,6 +39,7 @@ use super::super::{
 };
 use super::*;
 use crate::cli::hook::HARNESS_VERSION;
+use crate::daemon::ends::Ends;
 use crate::daemon::placing::files::{self, Not, Stands, Worktrees};
 use crate::daemon::placing::laid::{Ahead, Call, Reading, SoFar};
 use crate::daemon::placing::types::{self, Types};
@@ -2692,6 +2693,43 @@ fn a_call_of_the_spool_that_comes_after_its_result_holds_for_the_worker_that_run
             let told = played.spawns("toolu_3");
             assert_ne!(told["permissionDecision"], "deny", "{case}: {told}");
         }
+    }
+}
+
+/// The end of a turn closes each call that it leaves open, of which the harness said nothing: the hook of the call and
+/// its result may lie in the spool. So what is held for it goes with the turn and is taken again as its hook comes,
+/// whether the daemon took the call before or not, and a second worker does not go past the budget. Where the daemon
+/// lost the input of the end (`ends.rs`), the adapter closes a call that comes after it at the hook of the call itself.
+#[test]
+fn a_call_that_the_end_of_its_turn_closed_holds_again_as_its_hook_comes() {
+    for (was_taken, is_lost) in [(false, false), (true, false), (false, true)] {
+        let case = format!("taken before: {was_taken}, the end is lost: {is_lost}: {RULES}");
+        let mut played = played(for_one("hub-closed-call"), Some(Level::Enforce));
+        // The hooks were fired just now, so a hold may still stand for them.
+        played.stamped = played.hubbed.hub.clock.now().unix_millis() - 60_000;
+        played.next += 1;
+        let of_the_call = played.next;
+        if was_taken {
+            let (status, _) = played.posted(of_the_call, true, reviewer("toolu_1"));
+            assert_eq!((status, played.desk.stands()), (200, (1, 1)), "{case}");
+        }
+        played.posts(json!({ "hook_event_name": "Stop", "prompt_id": "p1" }));
+        assert_eq!(played.desk.stands(), (0, 0), "{case}");
+        if is_lost {
+            played.hubbed.hub.record_ends(Ends::in_memory());
+        }
+        played.note = Some(Note {
+            stated: Some(VERSION.to_owned()),
+            ..Note::default()
+        });
+        let (status, _) = played.posted(of_the_call, true, reviewer("toolu_1"));
+        assert_eq!((status, played.desk.stands()), (200, (1, 1)), "{case}");
+        let mut result = result("toolu_1", "a1", model("opus").as_str());
+        result["tool_response"]["status"] = json!("async_launched");
+        played.posts(result);
+        assert_eq!(played.desk.stands(), (0, 1), "{case}");
+        let told = played.spawns("toolu_2");
+        assert_eq!(told["permissionDecision"], "deny", "{case}: {told}");
     }
 }
 
