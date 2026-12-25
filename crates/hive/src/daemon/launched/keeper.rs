@@ -642,7 +642,8 @@ pub enum Tell {
     /// The session ended, and no process of its tree runs: the harness's exit code, where it gave
     /// one.
     Ended {
-        /// The exit code.
+        /// The exit code, or on Linux and macOS, where a signal ended the harness, the negative
+        /// number of that signal: no exit code is negative there.
         code: Option<i32>,
     },
     /// The ask is refused, for this reason; and in place of [`Tell::Ended`], an end of the tree
@@ -901,7 +902,11 @@ fn keep(
         None => Ok(()),
     };
     let ending = keep.finish(&spec.folder);
-    served.and(read).map(|()| ending.ok().flatten())
+    // The keeper itself ends with an exit code alone.
+    served.and(read).map(|()| {
+        let code = ending.ok().flatten();
+        code.filter(|code| cfg!(windows) || *code >= 0)
+    })
 }
 
 /// How the end of a session's tree went: the harness's exit code, where it gave one, once no
@@ -909,11 +914,25 @@ fn keep(
 type Ending = Result<Option<i32>, String>;
 
 /// How the end of a tree went, from what [`Tree::end`] gave: the harness's exit code where it ended
-/// within the bounds, and otherwise the words of the error, which name what still runs.
+/// within the bounds, or the signal that ended it ([`Tell::Ended`]), and otherwise the words of the
+/// error, which name what still runs.
 fn ending(ended: io::Result<Option<ExitStatus>>) -> Ending {
     ended
-        .map(|status| status.and_then(|status| status.code()))
+        .map(|status| status.and_then(|status| status.code().or_else(|| signalled(status))))
         .map_err(|error| error.to_string())
+}
+
+/// The negative number of the signal that ended a process, where one did.
+#[cfg(unix)]
+fn signalled(status: ExitStatus) -> Option<i32> {
+    use std::os::unix::process::ExitStatusExt as _;
+    status.signal().map(|signal| -signal)
+}
+
+/// No signal ends a process on Windows.
+#[cfg(not(unix))]
+fn signalled(_: ExitStatus) -> Option<i32> {
+    None
 }
 
 /// What the keeper tells of `ending`: [`Tell::Ended`] only where no process of the tree runs, and

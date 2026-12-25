@@ -102,6 +102,10 @@ pub enum Given {
     Broken,
 }
 
+/// Who is told of the end of a session: with the folder of the session, and the exit code of the harness where
+/// the keeper told one ([`Tell::Ended`]).
+pub type Ends = Arc<dyn Fn(&str, Option<i32>) + Send + Sync>;
+
 /// Starts each session in a keeper of its own, and reaches it there.
 #[derive(Clone)]
 pub struct KeeperSpawn {
@@ -125,6 +129,8 @@ pub struct KeeperSpawn {
     given: Arc<Mutex<BTreeMap<String, Given>>>,
     /// The byte after the last line that was given of each stream, by the folder of its session.
     read: Arc<Mutex<BTreeMap<String, u64>>>,
+    /// Who is told of each session that ended while a follower gave its stream, if anybody.
+    ends: Option<Ends>,
 }
 
 impl core::fmt::Debug for KeeperSpawn {
@@ -155,6 +161,22 @@ impl KeeperSpawn {
             answer_wait: ANSWER_WAIT,
             given: Arc::default(),
             read: Arc::default(),
+            ends: None,
+        }
+    }
+
+    /// Its followers tell `ends` of each session that ended, once they gave each line of its stream and before
+    /// they say that they did ([`Given::Whole`]), which is what lets a stopped session go.
+    #[must_use]
+    pub fn with_ends(mut self, ends: Ends) -> Self {
+        self.ends = Some(ends);
+        self
+    }
+
+    /// Tells of the end of the session in the folder `process`, whose stream was given to it.
+    fn ended(&self, process: &str, code: Option<i32>) {
+        if let Some(ends) = &self.ends {
+            ends(process, code);
         }
     }
 
@@ -419,7 +441,10 @@ fn follow(
                         "A process outside of the launched session in {process} still held its output {} seconds after its end: what that process writes from then on is not kept.",
                         waited / 1000
                     )),
-                    Tell::Ended { .. } => return spawn.gave(&process, from, Given::Whole),
+                    Tell::Ended { code } => {
+                        spawn.ended(&process, code);
+                        return spawn.gave(&process, from, Given::Whole);
+                    }
                     Tell::Refused { why } => {
                         return gave_up(format!("its keeper refused to give the stream on: {why}"));
                     }
@@ -463,6 +488,7 @@ fn follow(
                     lines.over();
                     return gave_up(match replay(&process, next, &*lines) {
                         Ok(()) => {
+                            spawn.ended(&process, None);
                             spawn.gave(&process, from, Given::Whole);
                             format!(
                                 "its keeper is gone ({error}), and the lines of the stream from byte {next} on were read from its file"
