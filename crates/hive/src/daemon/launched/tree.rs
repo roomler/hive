@@ -107,6 +107,7 @@ use hive_core::clock::Clock;
 use hive_core::time::{Duration, Timestamp};
 
 use super::start::{self, Harness, Input, Start};
+use crate::daemon::holder::{CLIMB_MOST, Named, OfTheSystem, Tree as Processes};
 #[cfg(all(unix, not(target_os = "linux")))]
 use kin::Process;
 
@@ -263,6 +264,31 @@ impl Tree {
         &mut self.child
     }
 
+    /// How many programs of the tree run that the harness does not hold: none of the parents of such a
+    /// one is the harness, since what started it has ended, as a shell that put it in the background. A
+    /// server of the harness and whatever runs below it are held by it. All of it ends with the tree.
+    ///
+    /// # Errors
+    ///
+    /// Where the system does not say it of one of them, so that nobody can tell.
+    pub fn left_behind(&mut self) -> io::Result<usize> {
+        let harness = self.child.id();
+        for _ in 0..LOOKS_MOST {
+            let (running, sure) = self.running()?;
+            let left = left_behind(harness, &running, &mut OfTheSystem::default())?;
+            if left > 0 || sure {
+                return Ok(left);
+            }
+            pause_between_looks();
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "which programs run in the tree of the harness {harness} is not known: at each look one had just ended"
+            ),
+        ))
+    }
+
     /// Ends the harness and every process below it, politely and then hard as the module doc
     /// says, and gives back once none of them runs. `input` is the harness's standard input where
     /// the keeper still holds it, which the end closes first. The hard end ends again, in each
@@ -300,6 +326,60 @@ impl Tree {
     }
 }
 
+/// How often the tree is looked at for what was left behind in it, where a look is not sure.
+const LOOKS_MOST: usize = 100;
+
+/// Waits a moment before the next look.
+fn pause_between_looks() {
+    let (_open, pause) = std::sync::mpsc::channel::<()>();
+    let _ = pause.recv_timeout(std::time::Duration::from_millis(10));
+}
+
+/// How many of the processes `running` have no parent, near or far, that is the process `harness`, by what
+/// `system` says of them. One that ended meanwhile is none.
+fn left_behind(harness: u32, running: &[u32], system: &mut dyn Processes) -> io::Result<usize> {
+    let mut left = 0;
+    for &id in running.iter().filter(|id| **id != harness) {
+        left += usize::from(is_held(harness, id, system)? == Some(false));
+    }
+    Ok(left)
+}
+
+/// Whether the parents of the process `id` lead to the process `harness`, or `None` where it has ended.
+fn is_held(harness: u32, id: u32, system: &mut dyn Processes) -> io::Result<Option<bool>> {
+    let not_known = |of: u32| {
+        io::Error::other(format!(
+            "the system does not say what started the program {of}"
+        ))
+    };
+    let (mut at, mut below) = (id, None);
+    for _ in 0..CLIMB_MOST {
+        let (made, parent) = match system.named(at) {
+            Named::Runs { made, parent } => (made, parent),
+            Named::Gone => return Ok((at != id).then_some(false)),
+            Named::Refused | Named::Unanswered => return Err(not_known(at)),
+        };
+        // Windows keeps the id of a parent that ended, and gives it to another process: one that was made
+        // after its child did not start it.
+        if made.zip(below).is_some_and(|(made, below)| made > below) {
+            return Ok(Some(false));
+        }
+        if at == harness {
+            return Ok(Some(true));
+        }
+        // Linux gives the keeper what lost its parent.
+        if at == std::process::id() {
+            return Ok(Some(false));
+        }
+        below = made.or(below);
+        let Some(parent) = parent else {
+            return Ok(Some(false));
+        };
+        at = parent;
+    }
+    Err(not_known(id))
+}
+
 /// Waits `millis` milliseconds, as a pause between two rounds of a wait.
 #[cfg(not(target_os = "linux"))]
 fn pause(millis: u32) {
@@ -309,6 +389,11 @@ fn pause(millis: u32) {
 
 #[cfg(windows)]
 impl Tree {
+    /// The ids of the processes of the tree that run, and whether no other can.
+    fn running(&self) -> io::Result<(Vec<u32>, bool)> {
+        Ok((self.holder.job.others()?, true))
+    }
+
     /// Ends hard each process of the job but the keeper; asks nothing politely.
     fn signal(&self, signal: Signal) {
         if signal == Signal::End
@@ -358,6 +443,20 @@ impl Tree {
 
 #[cfg(target_os = "linux")]
 impl Tree {
+    /// The ids of the processes of the tree that run, and whether no other can.
+    #[allow(clippy::unused_self, reason = "the same shape as on the other systems")]
+    fn running(&self) -> io::Result<(Vec<u32>, bool)> {
+        let mut running = Vec::new();
+        for found in linux::descendants(std::process::id())? {
+            if let Some(pidfd) = linux::held(&found)?
+                && !linux::ended(&pidfd)?
+            {
+                running.push(found.id);
+            }
+        }
+        Ok((running, true))
+    }
+
     /// Sends the signal to the harness's group while the harness is not yet reaped, and to each
     /// process below the keeper that is still the walked one. What cannot be held is left to the
     /// wait, which gives it as an error.
@@ -433,6 +532,13 @@ impl Tree {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 impl Tree {
+    /// The ids of the processes of the tree that run, and whether the look is sure that no other does.
+    fn running(&mut self) -> io::Result<(Vec<u32>, bool)> {
+        let look = self.watch.look()?;
+        let running = look.running().iter().map(|found| found.id).collect();
+        Ok((running, look.sure))
+    }
+
     /// Sends the signal to the harness's group and to each process of the tree outside it. What the
     /// look cannot give is left to the wait, which gives it as an error.
     fn signal(&mut self, signal: Signal) {
@@ -2383,5 +2489,75 @@ mod macos_tests {
     fn the_system_says_the_numbers_of_a_process_of_another_user() {
         let first = macos::process(1).expect("the system says it");
         assert_eq!((first.unique, first.group, first.ended), (1, 1, false));
+    }
+}
+
+#[cfg(test)]
+mod left_tests {
+    use std::collections::HashMap;
+
+    use super::{Named, Processes, left_behind};
+    use crate::daemon::harness::{Around, Role};
+    use crate::daemon::sources::Process;
+
+    /// The processes of a system by their ids.
+    struct Listed(HashMap<u32, Named>);
+
+    impl Processes for Listed {
+        fn named(&mut self, id: u32) -> Named {
+            self.0.get(&id).copied().unwrap_or(Named::Gone)
+        }
+
+        fn around(&mut self, _: Process) -> Around {
+            unreachable!("the climb asks no environment")
+        }
+
+        fn role(&mut self, _: Process) -> Role {
+            unreachable!("the climb asks no program")
+        }
+    }
+
+    const fn runs(made: u64, parent: u32) -> Named {
+        Named::Runs {
+            made: Some(made),
+            parent: Some(parent),
+        }
+    }
+
+    /// The harness is 10. It holds a server through a shell, 11 and 12. What lost its parent is left: 21, below a
+    /// shell that has ended, with 22 below it, 23, which the keeper took, and 24, whose parent's id was given to a
+    /// process that is younger than it, though that one is held.
+    #[test]
+    fn what_no_living_parent_holds_was_left_behind() {
+        let keeper = std::process::id();
+        let mut system = Listed(HashMap::from([
+            (keeper, runs(1, 1)),
+            (10, runs(5, keeper)),
+            (11, runs(6, 10)),
+            (12, runs(7, 11)),
+            (21, runs(8, 20)),
+            (22, runs(9, 21)),
+            (23, runs(8, keeper)),
+            (30, runs(20, 10)),
+            (24, runs(8, 30)),
+            (40, Named::Refused),
+            (41, runs(8, 40)),
+            (42, Named::Unanswered),
+            (50, runs(8, 51)),
+            (51, runs(8, 50)),
+        ]));
+        let mut left = |running: &[u32]| left_behind(10, running, &mut system).ok();
+        assert_eq!(left(&[]), Some(0));
+        assert_eq!(left(&[10, 11, 12]), Some(0));
+        for one in [21, 22, 23, 24] {
+            assert_eq!(left(&[10, 11, one, 12]), Some(1), "{one}");
+        }
+        assert_eq!(left(&[10, 11, 21, 22, 23]), Some(3));
+        // One that has ended since the look runs no more.
+        assert_eq!(left(&[10, 60]), Some(0));
+        // Where the system does not say it, nobody can tell, and a circle is no tree.
+        for unknown in [40, 41, 42, 50] {
+            assert_eq!(left(&[10, unknown]), None, "{unknown}");
+        }
     }
 }

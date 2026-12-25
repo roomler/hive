@@ -615,7 +615,7 @@ fn installed(home: &Path) -> PathBuf {
 }
 
 /// The steps of a session that takes its brief and `prompts` prompts more, and then ends.
-fn turns(prompts: usize) -> Vec<Step> {
+pub(crate) fn turns(prompts: usize) -> Vec<Step> {
     let mut steps = vec![Step::Start { resumed_from: None }];
     steps.extend((0..=prompts).map(|_| Step::Await(Awaited::FollowUp)));
     steps.push(Step::End { exit: 0 });
@@ -4664,6 +4664,29 @@ fn busy_keeper(folder: &Path) -> Vec<u8> {
     });
     std::fs::write(folder.join(REACH), reach.to_string()).expect("the reach");
     own
+}
+
+/// The daemon asks the keeper of a session what a command left behind in it, and where the keeper is not there or
+/// does not answer it says why, never that there is nothing.
+#[test]
+fn the_keeper_of_a_session_says_what_was_left_behind_in_it() {
+    let home = Home::new("launched-part-left").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let orphans = Orphans::of(&kit);
+    let mut steps = turns(3);
+    steps.insert(1, Step::Orphan { new_session: false });
+    let (daemon, part, session, folder) = one_session(&home, &kit, steps);
+    the_orphan(&orphans);
+    assert_eq!(part.commands().left_behind(session), Ok(1));
+    let other = SessionId::new(at(), [9; RANDOM_BYTES]);
+    let of_nobody = part.commands().left_behind(other);
+    assert!(of_nobody.is_err_and(|why| why.contains("does not hold")));
+    let own = busy_keeper(&folder);
+    assert!(part.commands().left_behind(session).is_err());
+    std::fs::write(folder.join(REACH), own).expect("the keeper answers again");
+    assert_eq!(part.commands().left_behind(session), Ok(1));
+    drop((daemon, part));
 }
 
 /// A command of a session whose keeper does not answer is tried again until it does: the prompt
