@@ -1,0 +1,358 @@
+//! How Hive runs git on a repository that others may write.
+//!
+//! A session can write the settings of the repository in which it works, and git runs what some
+//! settings name: the programs of a diff, of a filter, of a check of signatures, and those that the
+//! settings of a submodule name in its turn. No list of settings that are switched off would be
+//! whole. So Hive runs only the commands of [`COMMANDS`], which read and write objects, names and the
+//! index and look at none of that, and what differs between two of them it works out itself
+//! ([`super::objects`]).
+//!
+//! What these commands do run is switched off: the hooks, the monitor of the file system, and a git
+//! in a submodule. The working copy is the folder that Hive names and not one that a setting names.
+//! Git fetches nothing and asks nothing: no object that a partial clone lacks, no name, no password.
+//!
+//! Each run has an end in time, and so has a whole pass over a repository ([`Git::within`]): git waits
+//! for ever at a settings file that is a pipe, and a long history is read for hours. What did not end
+//! is [`GitError::Late`], and [`Git::was_late`] says afterwards that something was left out.
+//!
+//! The variables of git's own are taken out of the environment, since those that a hook of git sets
+//! would send the command to another repository or another index.
+
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::io::{ErrorKind, Read, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::thread::Builder;
+use std::time::Duration;
+
+/// The longest that one run takes, and one answer of a run that gives several.
+const RUN: Duration = Duration::from_secs(10);
+
+/// The commands that Hive runs, and no other.
+const COMMANDS: &[&str] = &["cat-file", "check-ignore", "ls-files", "rev-list"];
+
+/// The settings that hold over those of the repository.
+const SETTINGS: &[&str] = &[
+    "core.fsmonitor=false",
+    "core.quotePath=false",
+    "submodule.recurse=false",
+];
+
+/// The setting that names the folder of hooks as a file, in which none can lie. On Windows it is this
+/// program: `/dev/null` is there a folder at the root of the current drive, which any user can make.
+fn no_hooks() -> std::io::Result<OsString> {
+    let file = if cfg!(windows) {
+        std::env::current_exe()?
+    } else {
+        PathBuf::from("/dev/null")
+    };
+    let mut setting = OsString::from("core.hooksPath=");
+    setting.push(file);
+    Ok(setting)
+}
+
+/// The variables that hold for every run.
+const VARIABLES: &[(&str, &str)] = &[
+    ("GIT_NO_LAZY_FETCH", "1"),
+    ("GIT_NO_REPLACE_OBJECTS", "1"),
+    ("GIT_OPTIONAL_LOCKS", "0"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("LC_ALL", "C"),
+];
+
+/// Why git gave no answer.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum GitError {
+    /// It could not be started.
+    NotStarted(ErrorKind),
+    /// The folder is not the root of a working copy, or cannot be read. Git would find a repository
+    /// above it, and take the folder for the whole of its working copy.
+    NoRoot,
+    /// It ended with an error.
+    Failed {
+        /// The command of git, as `rev-parse`.
+        command: String,
+        /// What it said.
+        said: String,
+    },
+    /// It did not end in its time, by the command.
+    Late(String),
+}
+
+impl fmt::Display for GitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotStarted(ErrorKind::NotFound) => f.write_str("git was not found"),
+            Self::NotStarted(kind) => write!(f, "git could not be started: {kind}"),
+            Self::NoRoot => f.write_str("the folder is not the root of a working copy of git"),
+            Self::Failed { command, said } => write!(f, "git {command} failed: {said}"),
+            Self::Late(command) => write!(f, "git {command} did not end in time"),
+        }
+    }
+}
+
+impl std::error::Error for GitError {}
+
+/// The time of a pass: past where it is over. Whoever counts it waits for the other end of `_held`, and
+/// so for no longer than the pass goes on.
+#[derive(Debug, Default)]
+struct Pass {
+    past: Arc<AtomicBool>,
+    _held: Option<Sender<()>>,
+}
+
+/// Git in one folder.
+#[derive(Clone, Debug)]
+pub struct Git {
+    folder: PathBuf,
+    variables: Vec<(OsString, OsString)>,
+    pass: Arc<Pass>,
+    /// Whether something did not end in its time.
+    late: Arc<AtomicBool>,
+}
+
+impl Git {
+    /// Git in the root of a working copy.
+    pub fn new(folder: impl Into<PathBuf>) -> Self {
+        Self {
+            folder: folder.into(),
+            variables: Vec::new(),
+            pass: Arc::default(),
+            late: Arc::default(),
+        }
+    }
+
+    /// The same for one pass that begins now and takes no longer than `time` as a whole.
+    pub fn within(&self, time: Duration) -> Result<Self, GitError> {
+        let past = Arc::new(AtomicBool::new(time.is_zero()));
+        let (held, ended) = channel::<()>();
+        let over = Arc::clone(&past);
+        beside(move || {
+            if ended.recv_timeout(time) == Err(RecvTimeoutError::Timeout) {
+                over.store(true, Ordering::Relaxed);
+            }
+        })?;
+        Ok(Self {
+            pass: Arc::new(Pass {
+                past,
+                _held: Some(held),
+            }),
+            late: Arc::default(),
+            ..self.clone()
+        })
+    }
+
+    /// Whether something was left out since it did not end in its time.
+    pub fn was_late(&self) -> bool {
+        self.late.load(Ordering::Relaxed)
+    }
+
+    /// Waits for what a command gives, as long as one may take.
+    pub(super) fn wait<T>(&self, command: &str, from: &Receiver<T>) -> Result<T, GitError> {
+        let late = || {
+            self.late.store(true, Ordering::Relaxed);
+            GitError::Late(command.to_owned())
+        };
+        if self.pass.past.load(Ordering::Relaxed) {
+            return Err(late());
+        }
+        from.recv_timeout(RUN).map_err(|error| match error {
+            RecvTimeoutError::Timeout => late(),
+            RecvTimeoutError::Disconnected => GitError::NotStarted(ErrorKind::BrokenPipe),
+        })
+    }
+
+    /// The same with one more variable, which holds over what is taken out of the environment.
+    #[must_use]
+    pub fn with(mut self, name: impl Into<OsString>, value: impl Into<OsString>) -> Self {
+        self.variables.push((name.into(), value.into()));
+        self
+    }
+
+    /// The folder.
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    /// Starts a command of [`COMMANDS`], with a pipe to each of its three ends.
+    pub(super) fn start<A: AsRef<OsStr>>(&self, args: &[A]) -> Result<Child, GitError> {
+        let name = args.first().map(AsRef::as_ref).unwrap_or_default();
+        if !COMMANDS.iter().any(|known| name == *known) {
+            return Err(GitError::Failed {
+                command: name.to_string_lossy().into_owned(),
+                said: "Hive does not run this command".to_owned(),
+            });
+        }
+        if self.folder.join(".git").symlink_metadata().is_err() {
+            return Err(GitError::NoRoot);
+        }
+        let failed = |error: std::io::Error| GitError::NotStarted(error.kind());
+        let mut command = Command::new("git");
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().to_uppercase().starts_with("GIT_") {
+                command.env_remove(name);
+            }
+        }
+        command.envs(VARIABLES.iter().copied());
+        command.env("GIT_WORK_TREE", &self.folder);
+        // A `.git` that is there and is no repository has git look further up, and take the folder for
+        // the whole of the working copy of what it finds there.
+        let folder = std::path::absolute(&self.folder).map_err(failed)?;
+        if let Some(above) = folder.parent() {
+            let above = std::env::join_paths([above]);
+            let above = above.map_err(|_| GitError::NoRoot)?;
+            command.env("GIT_CEILING_DIRECTORIES", above);
+        }
+        command.envs(self.variables.iter().map(|(name, value)| (name, value)));
+        command.arg("--no-pager");
+        for setting in SETTINGS {
+            command.args(["-c", setting]);
+        }
+        command.arg("-c").arg(no_hooks().map_err(failed)?);
+        command.args(args).current_dir(&self.folder);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            /// `CREATE_NO_WINDOW`: a daemon has no console, and git would open one.
+            const NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(NO_WINDOW);
+        }
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command.spawn().map_err(failed)
+    }
+
+    /// Runs a command of git, given `input`, and gives how it ended with what it printed.
+    pub fn run<A: AsRef<OsStr>>(&self, args: &[A], input: &[u8]) -> Result<Output, GitError> {
+        let mut child = self.start(args)?;
+        let command = args.first().map(AsRef::as_ref).unwrap_or_default();
+        let command = command.to_string_lossy();
+        let printed = (|| {
+            if let Some(mut stdin) = child.stdin.take() {
+                let input = input.to_vec();
+                // Where git does not read it to its end, how it ends says why.
+                beside(move || drop(stdin.write_all(&input)))?;
+            }
+            let (stdout, stderr) = (all_of(child.stdout.take())?, all_of(child.stderr.take())?);
+            Ok((self.wait(&command, &stdout)?, self.wait(&command, &stderr)?))
+        })();
+        if printed.is_err() {
+            // What reads its pipes ends with it, or with a program that it started itself.
+            let _ = child.kill();
+        }
+        // Both of its pipes are closed, so it ends.
+        let status = child.wait();
+        let (stdout, stderr) = printed?;
+        let status = status.map_err(|error| GitError::NotStarted(error.kind()))?;
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+
+    /// What a command prints, where it ends well.
+    pub fn bytes<A: AsRef<OsStr>>(&self, args: &[A], input: &[u8]) -> Result<Vec<u8>, GitError> {
+        let output = self.run(args, input)?;
+        if output.status.success() {
+            return Ok(output.stdout);
+        }
+        let said = String::from_utf8_lossy(&output.stderr);
+        Err(GitError::Failed {
+            command: args
+                .first()
+                .map(|name| name.as_ref().to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            said: said.trim().to_owned(),
+        })
+    }
+
+    /// What a command prints as text, without the end of its last line.
+    pub fn line<A: AsRef<OsStr>>(&self, args: &[A]) -> Result<String, GitError> {
+        let text = String::from_utf8_lossy(&self.bytes(args, b"")?).into_owned();
+        Ok(text.trim_end_matches(['\r', '\n']).to_owned())
+    }
+
+    /// What a command prints with a zero byte between its parts. A part that is no UTF-8 is left out:
+    /// no instruction file could name it.
+    pub fn parts<A: AsRef<OsStr>>(&self, args: &[A]) -> Result<Vec<String>, GitError> {
+        let bytes = self.bytes(args, b"")?;
+        let parts = bytes.split(|byte| *byte == 0);
+        Ok(parts
+            .filter(|part| !part.is_empty())
+            .filter_map(|part| String::from_utf8(part.to_vec()).ok())
+            .collect())
+    }
+}
+
+/// Does something in a thread of its own.
+pub(super) fn beside(what: impl FnOnce() + Send + 'static) -> Result<(), GitError> {
+    let started = Builder::new().name("git".to_owned()).spawn(what);
+    let failed = |error: std::io::Error| GitError::NotStarted(error.kind());
+    started.map(drop).map_err(failed)
+}
+
+/// Everything that comes out of a pipe, once it is closed.
+fn all_of(pipe: Option<impl Read + Send + 'static>) -> Result<Receiver<Vec<u8>>, GitError> {
+    let (give, get) = channel();
+    if let Some(mut pipe) = pipe {
+        beside(move || {
+            let mut bytes = Vec::new();
+            // What cannot be read to its end is not given, and whoever waits for it is told so.
+            if pipe.read_to_end(&mut bytes).is_ok() {
+                let _ = give.send(bytes);
+            }
+        })?;
+    }
+    Ok(get)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_is_waited_for_when_the_pass_is_over() {
+        let git = Git::new(".").within(Duration::ZERO).expect("a pass");
+        let (give, get) = channel();
+        give.send(1).expect("sent");
+        assert!(!git.was_late());
+        assert_eq!(
+            git.wait("ls-files", &get),
+            Err(GitError::Late("ls-files".into()))
+        );
+        assert!(git.was_late());
+        let git = git.within(RUN).expect("a pass");
+        assert_eq!((git.wait("ls-files", &get), git.was_late()), (Ok(1), false));
+    }
+
+    #[test]
+    fn a_command_that_looks_at_more_than_objects_is_not_run() {
+        for name in ["diff", "diff-tree", "grep", "log", "show", "status", "-c"] {
+            let ran = Git::new(".").run(&[name], b"");
+            let Err(GitError::Failed { command, .. }) = ran else {
+                panic!("git {name} was run");
+            };
+            assert_eq!(command, name);
+        }
+    }
+
+    #[test]
+    fn the_folder_of_hooks_is_a_file_that_is_there() {
+        let setting = no_hooks().expect("the setting");
+        let setting = setting.to_str().expect("text");
+        let file = setting.strip_prefix("core.hooksPath=").expect("its name");
+        let file = Path::new(file);
+        assert!(
+            file.is_absolute(),
+            "a path with no drive is taken from the current one"
+        );
+        assert!(file.exists() && !file.is_dir(), "{}", file.display());
+    }
+}

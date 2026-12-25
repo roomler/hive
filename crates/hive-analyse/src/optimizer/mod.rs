@@ -28,6 +28,8 @@
 //! edge of a sealed project but with the person's own layers.
 
 pub mod breaker;
+pub mod git;
+pub mod objects;
 pub mod owner;
 pub mod pins;
 pub mod repeat;
