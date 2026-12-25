@@ -6,7 +6,8 @@
 //! plain, base64 in both alphabets at each of the three places within a group of three bytes,
 //! URL-encoded in both cases, with a space as `+` and with every byte escaped, and hexadecimal in
 //! both cases, with encoders of this module's own, so that it checks the matcher of the vault and
-//! is not checked by it.
+//! is not checked by it. A value that JSON writes with an escape ([`Canary::escaped`]) is found as a
+//! string of JSON holds it as well, and as one inside another string does.
 //!
 //! A value that was cut is found as well, as by a line of a log or a name that holds so many
 //! characters and no more: the first [`CUT`] bytes of a value are enough, in each of its forms, and
@@ -38,6 +39,10 @@ const DRAWN: usize = 24;
 /// The first bytes of a value that tell it from every other: the marker and 8 of the letters and
 /// digits drawn after it. A search finds a value that was cut after them.
 pub const CUT: usize = MARKER.len() + 8;
+
+/// What stands behind the marker in the values of [`Canary::escaped`], which JSON writes with an
+/// escape: the first two always, and the third where the text has to be ASCII.
+const ESCAPED: [char; 3] = ['"', '\\', '\u{e9}'];
 
 /// What a value is drawn from after the marker.
 const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
@@ -92,7 +97,8 @@ impl core::fmt::Debug for Canary {
 pub struct Found {
     /// The number of the value, from 0.
     pub value: usize,
-    /// The form it was found in, by its name: `plain`, `base64`, `base64-url`, `url`, `hex`.
+    /// The form it was found in, by its name: `plain`, `base64`, `base64-url`, `url`, `json`,
+    /// `json in json`, `hex`.
     pub form: &'static str,
     /// The place: a file by its path, or a name the test gave a stream.
     pub place: String,
@@ -114,6 +120,26 @@ impl Canary {
                 values.push(value);
             }
         }
+        Self::of(values, &mut draw)
+    }
+
+    /// Values drawn from `seed` that JSON writes with an escape: one with a quotation mark, one with a
+    /// backslash and one with a letter past ASCII.
+    pub fn escaped(seed: u64) -> Self {
+        let mut draw = Draw::new(seed);
+        let values = ESCAPED
+            .iter()
+            .map(|&escaped| {
+                let mut value = format!("{MARKER}{escaped}").into_bytes();
+                value.extend((0..DRAWN).map(|_| draw.of(ALPHABET)));
+                value
+            })
+            .collect();
+        Self::of(values, &mut draw)
+    }
+
+    /// The canary of `values`, its short value drawn from `draw`.
+    fn of(values: Vec<Vec<u8>>, draw: &mut Draw) -> Self {
         let mut short = b"hc".to_vec();
         short.extend((0..5).map(|_| draw.of(ALPHABET)));
         let forms: Vec<Form> = values
@@ -281,6 +307,13 @@ fn forms(value: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
                 .collect(),
         ));
     }
+    // A string of JSON, and a string of JSON inside another, each with the letter as it is and in
+    // ASCII. What JSON writes with no escape is the plain form.
+    for escape in [json_least, json_ascii] {
+        let once = escape(value);
+        forms.push(("json in json", json_least(&once)));
+        forms.push(("json", once));
+    }
     forms.push(("hex", hex(value, false)));
     forms.push(("hex", hex(value, true)));
     let mut kept: Vec<(&'static str, Vec<u8>)> = Vec::new();
@@ -290,6 +323,34 @@ fn forms(value: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
         }
     }
     kept
+}
+
+/// `value` as a string of JSON holds it, with an escape only where JSON asks for one.
+fn json_least(value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(value.len());
+    for &byte in value {
+        if matches!(byte, b'"' | b'\\') {
+            out.push(b'\\');
+        }
+        out.push(byte);
+    }
+    out
+}
+
+/// `value` as a string of JSON in ASCII holds it: `\u` and four digits for each character that JSON
+/// can or must write with an escape.
+fn json_ascii(value: &[u8]) -> Vec<u8> {
+    let mut out = String::new();
+    for character in String::from_utf8_lossy(value).chars() {
+        if character.is_ascii() && !matches!(character, '"' | '\\') {
+            out.push(character);
+        } else {
+            for unit in character.encode_utf16(&mut [0; 2]) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out.into_bytes()
 }
 
 /// The digits of base64 in the standard alphabet.
