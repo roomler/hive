@@ -53,6 +53,24 @@ pub(super) fn passed(
     )
 }
 
+/// What the sanitizer caught at the door `door` in a turn, on which it did `action`.
+pub(super) fn caught(
+    (minute, n): (i64, u8),
+    (s, t): (u8, u8),
+    door: &Value,
+    action: &str,
+    secret: &SecretRef,
+) -> String {
+    text(
+        event_id(minute, n),
+        minute,
+        At::Turn(s, t),
+        Value::Null,
+        "secret.caught",
+        json!({"secret": secret, "door": door, "action": action}),
+    )
+}
+
 /// The raise of the item about `secret` in the session `s`, as the daemon writes it.
 pub(super) fn raised_for(minute: i64, n: u8, s: u8, secret: &SecretRef) -> String {
     let option = json!({"text": BODY, "then": BODY});
@@ -133,6 +151,35 @@ fn each_secret_and_each_session_has_an_item_of_its_own_in_the_order_they_were_fo
         (&reached[0], &reached[5]),
         (&Reached::Prompt, &Reached::Stored)
     );
+}
+
+/// A value of the vault in the input of a call is known to the model that wrote it, whether the call was
+/// refused or ran. What was caught before a model read it raises nothing, nor does a pattern in an input.
+#[test]
+fn a_value_that_a_model_wrote_into_a_call_raises_an_item() {
+    let (db, token) = (handle(HANDLE), pattern("token", None));
+    let call = |kind| json!({"kind": kind, "harness_id": "toolu_1", "tool": "Bash"});
+    let (refused, ran) = (call("tool_call"), json!({"kind": "stored"}));
+    for (door, action) in [(&refused, "refused"), (&ran, "replaced")] {
+        let inbox = inbox_of(&[caught((1, 1), (1, 1), door, action, &db)]);
+        assert_eq!(
+            to_raise(&inbox),
+            [about(session(1), &db).unwrap()],
+            "{door}"
+        );
+        let first = &secrets(&inbox)[0].1;
+        assert_eq!((&first.reached, &first.secret), (&Reached::Input, &db));
+    }
+    let (prompt, composed) = (json!({"kind": "typed_prompt"}), json!({"kind": "composed"}));
+    let nothing = [
+        caught((1, 1), (1, 1), &refused, "refused", &token),
+        caught((2, 1), (1, 1), &ran, "masked", &token),
+        caught((3, 1), (1, 1), &prompt, "held", &db),
+        caught((4, 1), (1, 1), &composed, "replaced", &db),
+        caught((5, 1), (1, 1), &call("harness_result"), "replaced", &db),
+        caught((6, 1), (1, 1), &call("connector_result"), "replaced", &db),
+    ];
+    assert_eq!(to_raise(&inbox_of(&nothing)), []);
 }
 
 #[test]
