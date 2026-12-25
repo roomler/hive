@@ -1781,9 +1781,17 @@ fn a_worker_whose_routes_nobody_knows_waits_at_enforce_and_reads_the_file() {
     };
     let refused = desk(Level::Enforce, 0).some();
     let says = format!(
-        "Hive starts no worker here yet: {WHY} Once that is mended the same call starts it."
+        "Hive starts no worker here yet: {WHY} Tell the person, who mends it: the same call starts the worker then."
     );
     assert_eq!(refused.becomes, Becomes::Refused(says));
+    // The run stays in its project where the file of its checkout declares another one.
+    let mut unknown = desk(Level::Enforce, 0);
+    let file = "tree/.hive/project.toml".to_owned();
+    unknown.waits = Some(Why::Unknown { file });
+    assert_eq!(
+        words(&unknown.some()),
+        "Hive starts no worker here yet: Hive reads no declaration of the project of this work in tree/.hive/project.toml, so nobody knows which rule holds this work. Tell the person, who mends it: the same call starts the worker then. Where that file reads and declares another project now, a new session there is placed by it."
+    );
     assert_eq!(refused.record, Some(Record::NoRoutes));
     // Nothing is held for it, and no money is waited for.
     assert_eq!((refused.hold, refused.since), (None, None));
