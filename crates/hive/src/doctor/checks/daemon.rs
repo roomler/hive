@@ -12,10 +12,13 @@
 //!   start it again, which would begin the whole start again. `web` and `roundtrip` skip. Of a
 //!   daemon with nothing else to say, how often no rule answered an ask of it in the last days
 //!   (`daemon/ruled/late.rs`): a `warn` that names each point with its count, those after which the
-//!   call went on apart from those after which it was refused. Of a daemon whose part that holds the
-//!   launched sessions did not start (`daemon/launching/off.rs`): a `warn` that says why, beside what
-//!   else it found, since the daemon serves on without that part: until its next start, or until the
-//!   folder of the sessions lists where that is the reason, for which the daemon asks it again by itself.
+//!   call went on apart from those after which it was refused. It says how the setting steer stands
+//!   where the person ever turned it, and a `warn` where that is not as they turned it. Before the
+//!   asks, a `warn` where the file of the commands that act is half full (`daemon/once.rs`). Of a
+//!   daemon whose part that holds the launched sessions did not start (`daemon/launching/off.rs`): a
+//!   `warn` that says why, beside what else it found, since the daemon serves on without that part:
+//!   until its next start, or until the folder of the sessions lists where that is the reason, for
+//!   which the daemon asks it again by itself.
 //! - `web`: `GET /` of the daemon answers 200 with an HTML page, the embedded web UI (block
 //!   B17). A `404` is a build without the web UI, a `warn` that says so. `skip` where `daemon`
 //!   failed.
@@ -38,6 +41,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fs;
 use std::io;
 use std::path::Path;
 use std::time::Duration;
@@ -52,8 +56,11 @@ use crate::cli::client::{Answered, Client, NotTheDaemon};
 use crate::daemon::home::{HOME_VAR, NotOwn};
 use crate::daemon::hub::HOOKS;
 use crate::daemon::launching::off;
+use crate::daemon::once;
+use crate::daemon::paths::STEER;
 use crate::daemon::ruled::late;
 use crate::daemon::starting;
+use crate::daemon::steered::{self, Told};
 use crate::doctor::machine::CHILD_MOST;
 use crate::doctor::report::{Check, Findings, Id};
 
@@ -245,7 +252,36 @@ pub fn daemon(given: &Given<'_>, done: &[Check]) -> Check {
         "the daemon of the home answers with its proof: build {}, API {major}.{revision}",
         installation.build
     );
-    without_a_part(given, unanswered(given, says))
+    without_a_part(given, as_it_serves(given, says))
+}
+
+/// The finding of a daemon that answers as it should, as `says` tells it, with how the setting steer stands: a `warn`
+/// where that is not as the person turned it, or where the record of the commands is half full.
+fn as_it_serves(given: &Given<'_>, mut says: String) -> Check {
+    if let Ok(answered) = ask(given, Id::Daemon, "GET", STEER, b"")
+        && answered.status == 200
+        && let Some(Told {
+            says: steer,
+            advice,
+        }) = steered::told(&answered.body)
+    {
+        says = format!("{says}; {steer}");
+        if let Some(advice) = advice {
+            return Check::warn(Id::Daemon, says, advice);
+        }
+    }
+    let record = given.home.join(once::FILE);
+    if fs::metadata(&record).is_ok_and(|file| file.len() >= once::HALF) {
+        return Check::warn(
+            Id::Daemon,
+            format!(
+                "{says}. {} holds half of what it takes. Once it is full, Hive launches, prompts, interrupts and stops no session until the commands of more than a day ago go",
+                record.display()
+            ),
+            "find out what sends Hive so many commands of a session, and stop it",
+        );
+    }
+    unanswered(given, says)
 }
 
 /// `found`, the finding of a daemon that answers as it should, or a `warn` that says beside it why the
