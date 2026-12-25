@@ -293,7 +293,11 @@ fn state(look: &Look<'_>, whose: Whose, running: &mut Running) -> Result<State, 
             let observed = view.item.session.placement.reason().is_none();
             (
                 Some((view.item.state, view.item.since)),
-                Some(observed && !running.is_launched()),
+                if observed {
+                    running.is_launched().map(|launched| !launched)
+                } else {
+                    Some(false)
+                },
             )
         }
     };

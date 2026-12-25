@@ -622,6 +622,8 @@ fn the_keys_that_leave_close_the_view_or_the_cockpit() {
 struct Noted {
     typed: String,
     typing: bool,
+    /// When the last key was read that the view asked about.
+    asked: Option<Timestamp>,
 }
 
 impl Field for Noted {
@@ -657,6 +659,11 @@ impl Field for Noted {
             }
             _ => Does::Say("no".to_owned()),
         }
+    }
+
+    /// Two keys of one moment are a paste.
+    fn is_pasted(&mut self, _: Key, read: Timestamp) -> bool {
+        self.asked.replace(read) == Some(read)
     }
 
     fn on_paste(&mut self, text: &str) -> Does {
@@ -736,6 +743,24 @@ fn a_paste_is_the_fields_and_a_view_without_one_passes_it_over() {
         bare.press(Key::Char('q'), now()),
         Pressed::Turn(Turn::Quit)
     ));
+}
+
+#[test]
+fn a_key_that_the_field_knows_for_one_of_a_paste_is_no_command_of_the_view() {
+    let mut view = with_field(end(lines(1, 20), None));
+    view.press(Key::Char('j'), now());
+    let before = text(&view);
+    for key in [Key::Char('x'), Key::Char('q'), Key::Char('k'), Key::Esc] {
+        let pressed = view.press(key, now());
+        assert!(matches!(pressed, Pressed::Turn(Turn::Redraw)), "{key:?}");
+    }
+    assert_eq!(text(&view), before);
+    // Ctrl+C leaves whatever it came with, and a key of another moment is a command.
+    let leaves = view.press(Key::Ctrl('c'), now());
+    assert!(matches!(leaves, Pressed::Turn(Turn::Quit)));
+    let later = "2026-12-06T10:00:01.000Z".parse().expect("a time");
+    let closes = view.press(Key::Char('x'), later);
+    assert!(matches!(closes, Pressed::Turn(Turn::Close)));
 }
 
 /// A field of its own for what it was told, which the test reads.

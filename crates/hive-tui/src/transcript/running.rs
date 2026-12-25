@@ -26,6 +26,8 @@ pub struct Running {
     open: BTreeMap<String, (String, Timestamp)>,
     /// Whether an event says that Hive launched the session.
     launched: bool,
+    /// Whether an event did not read in this build, which may be the launch.
+    unread: bool,
 }
 
 impl Running {
@@ -38,11 +40,17 @@ impl Running {
     /// `None`. Whether more follow it.
     pub fn take(&mut self, page: &EventPage, agent: Option<AgentId>) -> bool {
         for item in &page.items {
-            if let EventItem::Read { event, .. } = item
-                && let Ok(ReadEvent::Read(event)) = event.read()
-                && (agent.is_none() || event.agent == agent)
-            {
-                self.event(&event);
+            match item {
+                EventItem::Read { event, .. } => match event.read() {
+                    Ok(ReadEvent::Read(event)) => {
+                        if agent.is_none() || event.agent == agent {
+                            self.event(&event);
+                        }
+                    }
+                    _ => self.unread = true,
+                },
+                EventItem::Unread { .. } => self.unread = true,
+                _ => {}
             }
             self.after = Some(item.cursor().clone());
         }
@@ -87,9 +95,10 @@ impl Running {
         }
     }
 
-    /// Whether Hive launched the session, as an event of it says.
-    pub fn is_launched(&self) -> bool {
-        self.launched
+    /// Whether Hive launched the session, as an event of it says. `None` where none says so and one did not
+    /// read, as of a newer daemon.
+    pub fn is_launched(&self) -> Option<bool> {
+        (self.launched || !self.unread).then_some(self.launched)
     }
 
     /// The call that was made last of those that did not finish: the tool, and since when.
@@ -168,12 +177,17 @@ mod tests {
     fn a_launch_says_that_hive_started_the_session() {
         let mut running = Running::default();
         running.take(&page(&[called(1, None, "Bash")], None), None);
-        assert!(!running.is_launched());
+        assert_eq!(running.is_launched(), Some(false));
         let launched = (examples().into_iter())
             .find(|event| matches!(event.data, Data::SessionLaunched(_)))
             .expect("an example of a launch");
+        // One that does not read may be the launch.
+        let mut later = json!(launched);
+        later["version"] = json!(99);
+        running.take(&page(&[later], None), None);
+        assert_eq!(running.is_launched(), None);
         running.take(&page(&[json!(launched)], None), None);
-        assert!(running.is_launched());
+        assert_eq!(running.is_launched(), Some(true));
     }
 
     #[test]
