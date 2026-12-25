@@ -574,7 +574,7 @@ impl Clean {
         words: &[&str],
         profile: Option<&Path>,
     ) -> (Option<i32>, String, String) {
-        if words.first() == Some(&"setup") || words == ["daemon", "start"] {
+        if matches!(words, ["setup", ..] | ["daemon", "start" | "restart"]) {
             self.started.store(true, Ordering::SeqCst);
         }
         let mut command = Command::new(program);
