@@ -1,7 +1,7 @@
 //! What a crate that serves a resource beside the server of phase 1 is given, and how it writes:
 //! the state of the daemon and the actor of the request ([`Serving`]), a command that runs on the
-//! writer of the store ([`Command`]), and work beside the lock of the hub ([`Aside`]). A part of the
-//! daemon writes through the same writer ([`Write`]).
+//! writer of the store ([`Command`]), work beside the lock of the hub ([`Aside`]), and a command with
+//! such work before it ([`Working`]). A part of the daemon writes through the same writer ([`Write`]).
 //!
 //! # A command
 //!
@@ -56,6 +56,41 @@
 //! the daemon says a call that does not come back (`live.rs`, Beside the lock).
 //!
 //! [`Serve`]: super::parts::Serve
+//!
+//! # Work before a command
+//!
+//! Every hook waits for the thread of the writer, so the job of a command reads and writes the store
+//! and does nothing else. A command that has to run a program first, as git for the commit of a
+//! proposal, gives that work beside its job ([`Reply::Working`]). The hub does the following.
+//!
+//! - **The id is judged first.** One that the ledger knows is answered from it, and no work runs. The
+//!   same command sent while the work of the first runs waits for the first and is then judged anew, so
+//!   it gets the answer of the first, or runs where the first left none. Another path or body under that
+//!   id is the conflict.
+//! - **The work runs in a room of its own**, one at a time, with no lock held and apart from the reads of
+//!   files, so no hook, no read and no other command waits for it. A request whose time does not come
+//!   soon is `503 busy`, as one with work beside the lock is.
+//! - **It is a task of its own.** A client that goes ends its request and not the work, so what the work
+//!   did outside is recorded all the same.
+//! - **It is judged again before its job is handed over**: the credential, the setting on which the route
+//!   hangs, and whose the connection is. The command of a process that counts as a session's by now is
+//!   refused and writes nothing. A connection of which the system says nothing any more keeps what it
+//!   said at first, since the client may have gone.
+//! - **Its job goes to the writer** as that of any command does, under the id by which it was judged. What
+//!   the work refuses is kept under that id too. Work that panicked, that did not run, or whose job is
+//!   not kept leaves nothing under it.
+//!
+//! What the resource keeps to:
+//!
+//! - It gives the work whatever the state is, and refuses at once only what no state would take, as a
+//!   body that does not read. What it claims it claims in the work, and its job holds the claim, which
+//!   goes with the job, run or dropped. Else the same command sent again is refused for the claim of the
+//!   first.
+//! - The work ends by itself within a bound, as nothing ends a thread from outside. Until then its place
+//!   and its id are held. The daemon says work that does not come back.
+//! - What the work did outside may stand with no event, as after a kill of the daemon in between, so a
+//!   later command finds it done and records it. The ledger that judges the id is that of the memory: the
+//!   file of the home (`once.rs`) holds no command with work before it.
 //!
 //! # A read of bodies
 //!
@@ -226,6 +261,8 @@ pub enum Reply {
     Command(Command),
     /// Work that reads files, which runs once the lock of the hub is free.
     Aside(Aside),
+    /// A command with work before it (the module doc, Work before a command).
+    Working(Working),
     /// A read that needs bodies, which the writer of the store alone reads (the module doc, A read of
     /// bodies).
     Reading(Box<dyn Reading>),
@@ -525,6 +562,18 @@ impl Command {
         Self::deciding(|deciding| job(deciding), conflict)
     }
 
+    /// The command whose work gave this (the module doc, Work before a command). One that the work refused
+    /// writes nothing, and its answer is kept under its id.
+    pub(crate) fn worked(gave: Result<Job, Answer>, conflict: Answer) -> Self {
+        let job = gave.unwrap_or_else(|refused| Box::new(move |_| Ok(Decided::Refused(refused))));
+        Self {
+            job,
+            conflict,
+            refused: false,
+            says: Members::new(),
+        }
+    }
+
     /// As [`Command::new`], for a job that is judged against the writer's own copy of the inbox
     /// ([`Deciding`]).
     pub fn deciding(
@@ -553,6 +602,82 @@ impl Command {
             refused: true,
             ..Self::new(move |_| Ok(Decided::Refused(answer)), conflict)
         }
+    }
+}
+
+/// The work before a command: it gives the job of the command, or the answer that refuses it.
+pub(crate) type Work = Box<dyn FnOnce() -> Result<Job, Answer> + Send>;
+
+/// A command with work before it, as a route of a served resource gives it (the module doc, Work before
+/// a command).
+pub struct Working {
+    pub(crate) work: Work,
+    pub(crate) conflict: Answer,
+}
+
+impl Working {
+    /// The command whose job `work` gives, or the answer that refuses it. Its id sent again with another
+    /// path or body is answered with `conflict`, as that of a [`Command`] is.
+    pub fn new(
+        work: impl FnOnce() -> Result<Job, Answer> + Send + 'static,
+        conflict: Answer,
+    ) -> Self {
+        Self {
+            work: Box::new(work),
+            conflict,
+        }
+    }
+}
+
+/// What a command sent that is under way, and the watch that ends with it.
+type First = (Sent, watch::Receiver<()>);
+
+/// The commands whose work runs or waits, each by its id with what it sent. The watch of each ends with it.
+#[derive(Clone, Default)]
+pub(crate) struct Underway(Arc<Mutex<HashMap<AnyUuid, First>>>);
+
+/// What is known of a command among those under way.
+pub(crate) enum Begins {
+    /// Nothing: it is under way until this is dropped.
+    New(Under),
+    /// The same command is: its watch ends with it.
+    Same(watch::Receiver<()>),
+    /// Its id is, with another path or body.
+    Conflict,
+}
+
+/// The place of one command among those under way, given back at its drop.
+pub(crate) struct Under {
+    of: Underway,
+    id: AnyUuid,
+    /// Its end is what those wait for that sent the same command. It goes after the entry.
+    _ends: watch::Sender<()>,
+}
+
+impl Underway {
+    /// Begins the command `id`, which sent `sent`.
+    pub(crate) fn begin(&self, id: AnyUuid, sent: Sent) -> Begins {
+        let mut under_way = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match under_way.get(&id) {
+            Some((first, ends)) if *first == sent => Begins::Same(ends.clone()),
+            Some(_) => Begins::Conflict,
+            None => {
+                let (ends, ended) = watch::channel(());
+                under_way.insert(id, (sent, ended));
+                Begins::New(Under {
+                    of: self.clone(),
+                    id,
+                    _ends: ends,
+                })
+            }
+        }
+    }
+}
+
+impl Drop for Under {
+    fn drop(&mut self) {
+        let mut under_way = self.of.0.lock().unwrap_or_else(PoisonError::into_inner);
+        under_way.remove(&self.id);
     }
 }
 

@@ -333,8 +333,8 @@ use super::ruled::{
     self, Answers, AskedBefore, ByTheShim, Launches, LaunchesNow, NotReached, Ruled, Since, Unasked,
 };
 use super::served::{
-    self, Aside, Command, Decided, Deciding, Flight, Found, Handing, Ledger, Members, On, PartJob,
-    Reading, Reply, Sent, Serving, Viewing,
+    self, Aside, Begins, Command, Decided, Deciding, Flight, Found, Handing, Ledger, Members, On,
+    PartJob, Reading, Reply, Sent, Serving, Under, Underway, Viewing, Work, Working,
 };
 use super::skips;
 #[cfg(test)]
@@ -544,6 +544,10 @@ pub struct Hub<S: Store> {
     growth: Growth,
     /// Where the work of the served resources beside the lock of the hub runs (`live.rs`).
     room: Room,
+    /// Where the work before a command runs, and the commands whose work does (`served.rs`, Work before
+    /// a command).
+    works: Room,
+    underway: Underway,
     /// The process of the harness of each session that a hook named (`watch.rs`), which the jobs
     /// of the hooks and of the tick change on the thread of the keeper, in their order.
     watch: Arc<Mutex<Watched>>,
@@ -2545,6 +2549,11 @@ pub enum Served {
     /// A read that needs bodies, which the socket takes in steps ([`Hub::read_on`]), and whose answer
     /// is then made in the room as the work of a served resource is (`served.rs`, A read of bodies).
     Reading(Box<dyn Reading>, Room),
+    /// A command with work before it, which the socket runs with no lock held, and then hands its job to
+    /// [`Hub::command_of`] (`served.rs`, Work before a command).
+    Working(Box<Works>),
+    /// The same command as one whose work runs: the socket asks the hub again once this watch ended.
+    Behind(tokio::sync::watch::Receiver<()>),
     /// The answer to `POST /daemon/stop`, after which the daemon stops.
     Stop(Answer),
     /// The answer to a hook or to a body of telemetry, once its job on the writer of the store is
@@ -2555,6 +2564,36 @@ pub enum Served {
     /// by [`Hub::telemetry_part`] and answered by [`Hub::answer_kept`] (the module doc of
     /// `telemetry.rs`, In parts).
     Telemetry(Box<Telemetering>),
+}
+
+/// A command with work before it, once its id was judged ([`Served::Working`]).
+pub struct Works {
+    /// The command, to be handed to [`Hub::command_of`].
+    pub(super) named: Commanding,
+    /// Its work.
+    pub(super) work: Work,
+    /// The answer to its id sent again with another path or body.
+    pub(super) conflict: Answer,
+    /// Where the work runs.
+    pub(super) room: Room,
+    /// Its place among the commands under way, held until it is answered.
+    pub(super) under: Under,
+}
+
+impl core::fmt::Debug for Works {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Works").finish_non_exhaustive()
+    }
+}
+
+/// What a command is judged by before its job: its id, the digest of what it sent, its route, and whether it
+/// is taken by the setting steer alone.
+#[derive(Clone, Copy)]
+pub(super) struct Commanding {
+    id: AnyUuid,
+    sent: Sent,
+    route: &'static str,
+    by_steer: bool,
 }
 
 /// A body of telemetry that its receiver takes, to be taken in parts ([`Served::Telemetry`]).
@@ -2724,6 +2763,8 @@ where
             gives_back: Arc::new(give_back),
             assets: ui::ASSETS,
             places: Places::new(),
+            works: room.one_at_a_time(),
+            underway: Underway::default(),
             room,
             growth,
             watch: Arc::new(Mutex::new(watch)),
@@ -3383,6 +3424,25 @@ where
                 self.answer_kept(kept)
             }
             Served::Telemetry(telemetering) => self.telemetry_whole(&telemetering),
+            Served::Working(works) => {
+                let Works {
+                    named,
+                    work,
+                    conflict,
+                    under,
+                    ..
+                } = *works;
+                let handed = self.command_of(named, Command::worked(work(), conflict), None);
+                let answer = match handed {
+                    Served::Waits(waiting) => self.answer_kept(waiting.kept_now()),
+                    Served::Whole(answer) => answer,
+                    _ => server::refuse(ErrorCode::Internal),
+                };
+                drop(under);
+                answer
+            }
+            // This call holds the hub, so the first of the two cannot end before it.
+            Served::Behind(_) => server::refuse(ErrorCode::Busy),
         }
     }
 
@@ -4780,6 +4840,7 @@ where
                 }
                 Reply::Aside(aside) => Served::Aside(aside, self.room.of(route.id)),
                 Reply::Reading(reading) => Served::Reading(reading, self.room.of(route.id)),
+                Reply::Working(working) => self.working(request, route.id, working, by_steer),
             };
         }
         let answered = server::answer(asking, &state, &mut self.door, &mut draw);
@@ -4880,31 +4941,109 @@ where
         server::installation_beside(&self.installation, &beside, sanitizer, waits, unknown)
     }
 
-    /// Hands the job of `command` to the writer of the store, judged first by the ledger of the
-    /// commands by its id (`served.rs`, A command): the wait for what it decided, which
-    /// [`Hub::answer_kept`] answers `202` once it is kept, or the answer at once to a command
-    /// without its id, or whose job the keeper does not take. The command of a `route` that acts each
-    /// time that it runs is judged by the file of the home as well (`once.rs`). The job places a launch by
-    /// what was read ahead for the request, which `origin` has (`hub/spawned.rs`). One that is taken
-    /// `by_steer` alone is refused where the person turned steer off before its job.
+    /// Hands the job of `command` to the writer of the store ([`Hub::command_of`]) with what was read ahead
+    /// for the request, which `origin` has, or answers at once a command without its id.
     fn command(
         &mut self,
         request: &Request<'_>,
-        route: &str,
+        route: &'static str,
         command: Command,
         origin: Origin<'_>,
         by_steer: bool,
     ) -> Served {
-        let Some(id) = commanded(request.headers) else {
-            return Served::Whole(refused(
-                ErrorCode::BadParameter,
-                "A command carries the header Hive-Command: a UUID of version 7 that its client made for it.",
-            ));
+        match commanding(request, route, by_steer) {
+            Ok(named) => self.command_of(named, command, origin.laid().cloned()),
+            Err(refused) => Served::Whole(refused),
+        }
+    }
+
+    /// Judges the id of a command with work before it (`served.rs`, Work before a command): the work for
+    /// the socket to run, the answer to a command that came before, or the wait for one under way.
+    fn working(
+        &mut self,
+        request: &Request<'_>,
+        route: &'static str,
+        Working { work, conflict }: Working,
+        by_steer: bool,
+    ) -> Served {
+        let named = match commanding(request, route, by_steer) {
+            Ok(named) => named,
+            Err(refused) => return Served::Whole(refused),
         };
+        // It is taken off those under way once the ledger holds what it decided, so it is asked first.
+        let under = match self.underway.begin(named.id, named.sent) {
+            Begins::New(under) => under,
+            Begins::Same(first) => return Served::Behind(first),
+            Begins::Conflict => return Served::Whole(conflict),
+        };
+        let found = lock(&self.commands).find(named.id, named.sent, self.clock.now());
+        if found != Found::New {
+            // The answer waits until what the first wrote is kept, as that to any command does. The job
+            // runs only where that was rolled back meanwhile.
+            let gone =
+                |_: &mut dyn Deciding| Err(StoreError::new("the first command was not kept"));
+            return self.command_of(named, Command::deciding(gone, conflict), None);
+        }
+        Served::Working(Box::new(Works {
+            named,
+            work,
+            conflict,
+            room: self.works.of(route),
+            under,
+        }))
+    }
+
+    /// The refusal of a command whose work ran meanwhile, before its job is handed over (`served.rs`, Work
+    /// before a command), given `whose` the system says now that its connection is: the door does not
+    /// pass it any more, its route is not served any more as the setting went off, or it is a session's by
+    /// now, and the person's by the first judgement, `sender` where its route asks who sent it.
+    pub(super) fn refused_since(
+        &self,
+        asked: &Asked<'_>,
+        body: &[u8],
+        whose: Whose,
+        sender: &Sender,
+    ) -> Option<Answer> {
+        let reached = match admit(&self.door, asked) {
+            Ok(passed) => passed.reach(),
+            Err(code) => return Some(server::refuse(code)),
+        };
+        if self.served_by(&reached).is_none() {
+            let says = "The setting that this command needs was switched off while its work ran. Its \
+                        event is not written.";
+            return Some(refused(ErrorCode::CommandRefused, says));
+        }
+        // Of any other the first judgement holds: a session that began since is not known to have sent it.
+        if !matches!(whose, Whose::Session(..)) {
+            return None;
+        }
+        self.not_the_persons(asked, body, whose).or_else(|| {
+            let says =
+                "The process that sent this command is a session's. Its event is not written.";
+            (*sender == Sender::Person).then(|| refused(ErrorCode::CommandRefused, says))
+        })
+    }
+
+    /// Hands the job of `command` to the writer of the store, judged first by the ledger of the
+    /// commands by its id (`served.rs`, A command): the wait for what it decided, which
+    /// [`Hub::answer_kept`] answers `202` once it is kept, or the answer at once where the keeper does not
+    /// take the job. The command of a route that acts each time that it runs is judged by the file of the home
+    /// as well (`once.rs`). The job places a launch by `laid`, what was read ahead for the request
+    /// (`hub/spawned.rs`). One that is taken by the setting steer alone is refused where the person turned steer
+    /// off before its job.
+    pub(super) fn command_of(
+        &mut self,
+        named: Commanding,
+        command: Command,
+        laid: Option<Arc<Laid>>,
+    ) -> Served {
+        let Commanding {
+            id,
+            sent,
+            route,
+            by_steer,
+        } = named;
         let at = self.clock.now();
-        // The ledger keeps the digest of what the command sent, and no copy of its body, which
-        // may hold a secret (`served.rs`, A command).
-        let sent = Sent::of(request.path, request.body);
         let Command {
             job,
             conflict,
@@ -4923,7 +5062,7 @@ where
         let (ends, begins) = (once.clone(), Arc::clone(&began));
         let (unwritten, unended) = (self.diagnostics.clone(), self.diagnostics.clone());
         let withdrawn = by_steer.then(|| Arc::clone(&self.withdrawn));
-        let (laid, rules) = (origin.laid().cloned(), self.rules.clone());
+        let rules = self.rules.clone();
         let (clock, entropy) = (Arc::clone(&self.clock), Arc::clone(&self.entropy));
         let (spawned, inbox) = (self.spawned(&through), self.inbox());
         // The checkout of a launch that the daemon does not have yet, and whether this command recorded the launch.
@@ -9338,6 +9477,29 @@ fn says_over(passed: &Passed<'_>) -> bool {
 
 fn refused(code: ErrorCode, message: &str) -> Answer {
     server::problem(&Problem::new(code, message), &[])
+}
+
+/// The id of the command that `request` sends and the digest of what it sent, or the refusal of one
+/// without its id. The ledger keeps the digest and no copy of the body, which may hold a secret
+/// (`served.rs`, A command).
+fn commanding(
+    request: &Request<'_>,
+    route: &'static str,
+    by_steer: bool,
+) -> Result<Commanding, Answer> {
+    let id = commanded(request.headers).ok_or_else(|| {
+        refused(
+            ErrorCode::BadParameter,
+            "A command carries the header Hive-Command: a UUID of version 7 that its client made for it.",
+        )
+    })?;
+    let sent = Sent::of(request.path, request.body);
+    Ok(Commanding {
+        id,
+        sent,
+        route,
+        by_steer,
+    })
 }
 
 /// The answer to a request whose job on the writer of the store was not kept: `503 busy` where the

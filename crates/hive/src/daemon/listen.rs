@@ -284,7 +284,8 @@
 //! outside it (`Hub::open_reader`). Nor does a resource that reads files hold that lock: its work
 //! runs once the lock is free, two calls at once at the most ([`Served::Aside`], `live.rs`, Beside
 //! the lock). Those that wait for them are bounded in their number and in their time, so that they
-//! leave the hooks their connections.
+//! leave the hooks their connections. A command may have work before its job, as a run of git, which is a
+//! task of its own in a room of its own ([`Served::Working`], `served.rs`, Work before a command).
 //!
 //! On the tick of the ends, a minute ([`CLOSE_EVERY`]) on the timer of the daemon after the tick
 //! before it, or sooner after a tick that folded (below), the hub closes the runs that the ingest
@@ -555,7 +556,7 @@ use super::hook_key::{self, Keys};
 use super::hub::{
     DoorOfHooks, Given, HOOK_MOST, Hub, InOrder, Keeps, Kept as JobKept, Leaving, Looking,
     NotWritten, Parts, Ready, Rebuild, Request, Served, StopDoor, Telemetering, Waiting, Wanted,
-    lend, not_written, step_apart, with_the_log_followed, with_the_turn,
+    Works, lend, not_written, step_apart, with_the_log_followed, with_the_turn,
 };
 use super::ids;
 use super::inbox::Looked;
@@ -579,7 +580,7 @@ use super::placing::lost::{self, Lost};
 use super::placing::step::holds_from;
 use super::readings;
 use super::ruled::{AskedBefore, Pause, Since, stated_in, waited_by_the_shim};
-use super::served::{Aside, Beside, Flight, Reading, Through, Write};
+use super::served::{Aside, Beside, Command, Flight, Reading, Through, Write};
 use super::sources::{Deadline, created, pause, proof_bytes, token_bytes};
 use super::spool::aside::{Asides, Back};
 use super::spool::{self, Cut, Drained, Got, Held, OPEN, SPOOL, Spooled, UNREAD};
@@ -2626,6 +2627,8 @@ impl Drain {
             | Served::Stream(_)
             | Served::List(_)
             | Served::Aside(..)
+            | Served::Working(_)
+            | Served::Behind(_)
             | Served::Reading(..)
             | Served::Telemetry(_) => Err(io::Error::other(
                 "the hub answered a hook with neither a job nor an answer",
@@ -2679,6 +2682,8 @@ impl Drain {
                 | Served::Stream(_)
                 | Served::List(_)
                 | Served::Aside(..)
+                | Served::Working(_)
+                | Served::Behind(_)
                 | Served::Reading(..)
                 | Served::Telemetry(_) => server::refuse(ErrorCode::Internal),
             },
@@ -3154,6 +3159,8 @@ impl Ahead {
                 | Served::Stream(_)
                 | Served::List(_)
                 | Served::Aside(..)
+                | Served::Working(_)
+                | Served::Behind(_)
                 | Served::Reading(..)
                 | Served::Telemetry(_) => Became::Answered(server::refuse(ErrorCode::Internal)),
             });
@@ -4964,6 +4971,8 @@ struct Posted {
     laid: Option<Arc<Laid>>,
     /// Who sent it, where its route asks ([`sent_by`]).
     sender: Sender,
+    /// The connection that it came over, for a command that is judged once more ([`worked`]).
+    accepted: Option<Accepted>,
 }
 
 impl Posted {
@@ -5165,6 +5174,8 @@ enum Again {
     /// The hooks handed ahead of it hold the room of the queue: they, its budget, and the refusal
     /// that it is answered with where that runs out.
     Room(Box<(Option<Ahead>, Option<Deadline>, Answer)>),
+    /// The same command is under way, until this watch ends.
+    Same(watch::Receiver<()>),
 }
 
 /// Whose the node of the daemon of `home` is, by the word of the registry where the start loaded one: the picture and the ingest
@@ -5266,14 +5277,15 @@ async fn read_within(
 /// that waits for its job and answers it, spawned as the job is handed over. Where the request is
 /// a hook that ends a turn or a session, `ending` hands the hooks of the spool of its session from
 /// before it to the hub first, and its job waits for room within its budget (the module doc, The
-/// serving). The time of an answer of the rules counts from `since`. `None` where a call on the hub
-/// panicked.
+/// serving). The time of an answer of the rules counts from `since`. A command with work before it is
+/// judged once more over the connection `accepted`. `None` where a call on the hub panicked.
 async fn served<S>(
     hub: Arc<Mutex<Hub<S>>>,
     owned: Arc<Owned>,
     body: Vec<u8>,
     ending: Option<(HandAhead, End)>,
-    (ruled, since, sender): (Ruling, Since, Sender),
+    (ruled, since): (Ruling, Since),
+    (sender, accepted): (Sender, Option<Accepted>),
 ) -> Option<Handed>
 where
     S: Store + Send + 'static,
@@ -5308,6 +5320,7 @@ where
         reading: None,
         laid,
         sender,
+        accepted,
     };
     let mut ready = Ready::default();
     loop {
@@ -5336,6 +5349,12 @@ where
                         after, hook, handing, budget, ruled,
                     ))))
                 }
+                // The work before a command runs in a task of its own as well, so a client that goes
+                // ends the request and not the work.
+                Served::Working(works) => Ok(Handed::Answering(
+                    spawning.spawn(worked(after, posted, *works)),
+                )),
+                Served::Behind(first) => Err(Again::Same(first)),
                 // A body of telemetry is taken in its parts by a task of its own, as the job of a
                 // hook is waited for.
                 Served::Telemetry(telemetering) => {
@@ -5371,6 +5390,8 @@ where
                     Err(_) => return None,
                 }
             }
+            // Its sender is dropped with the first command, once that was answered.
+            Some(Err(Again::Same(mut first))) => while first.changed().await.is_ok() {},
             Some(Err(Again::Room(held))) => {
                 let (handing, budget, answer) = *held;
                 // It waits for room within its budget, and is answered `503` once that ran out,
@@ -5391,6 +5412,71 @@ where
             None => return None,
         }
     }
+}
+
+/// The answer to a command with work before it (`served.rs`, Work before a command), which `posted` sent: the
+/// work runs in its room, the command is judged once more, and its job goes to the writer. `None` where the
+/// work or a call on the hub panicked.
+async fn worked<S>(
+    hub: Arc<Mutex<Hub<S>>>,
+    posted: Posted,
+    Works {
+        named,
+        work,
+        conflict,
+        room,
+        under,
+    }: Works,
+) -> Option<Answer>
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync,
+{
+    let gave = match room.done(work).await {
+        Ok(gave) => gave,
+        Err(Ran::Busy) => return Some(too_much()),
+        Err(_) => return None,
+    };
+    if gave.is_ok()
+        && let Some(refused) = refused_since(&hub, &posted).await
+    {
+        return Some(refused);
+    }
+    let command = Command::worked(gave, conflict);
+    let handed = on_the_hub(&hub, move |hub| hub.command_of(named, command, None)).await?;
+    let answer = match handed {
+        Served::Waits(waiting) => {
+            let kept = waiting.kept().await;
+            on_the_hub(&hub, move |hub| hub.answer_kept(kept)).await
+        }
+        Served::Whole(answer) => Some(answer),
+        _ => None,
+    };
+    // Who sent the same command waited for this, and finds the answer in the ledger.
+    drop(under);
+    answer
+}
+
+/// The refusal of a command whose work ran meanwhile, by what holds now (`Hub::refused_since`). The
+/// system is asked once more whose the connection is.
+async fn refused_since<S>(hub: &Arc<Mutex<Hub<S>>>, posted: &Posted) -> Option<Answer>
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync,
+{
+    let (accepted, sender) = (posted.accepted.clone(), posted.sender.clone());
+    let judged = judged_by(
+        hub,
+        &posted.owned,
+        &posted.body,
+        move |harnesses, for_a_name| whose_is(accepted.clone(), harnesses, for_a_name),
+        move |hub, asked, given, told| {
+            let untold = holder::Whose::Untold(holder::Untold::Unanswered);
+            let whose = told.map_or(untold, |told| told.whose);
+            hub.refused_since(asked, given, whose, &sender)
+        },
+    );
+    judged.await.unwrap_or_else(Some)
 }
 
 /// The paths below which the inputs of the harnesses are posted, their hooks and their status lines.
@@ -5435,18 +5521,24 @@ where
     S::Reader: Reader + Send + Sync,
 {
     judged(hub, owned, body, move |harnesses, for_a_name| {
-        let accepted = accepted.clone();
-        async move {
-            match accepted {
-                Some(accepted) => {
-                    asked_till_told(move || holder::told(&accepted, harnesses.clone(), for_a_name))
-                        .await
-                }
-                None => holder::Whose::Untold(holder::Untold::Unanswered).into(),
-            }
-        }
+        whose_is(accepted.clone(), harnesses, for_a_name)
     })
     .await
+}
+
+/// What the system says of whose the connection `accepted` is, against these harnesses, and whether for a
+/// name.
+async fn whose_is(
+    accepted: Option<Accepted>,
+    harnesses: Vec<(hive_core::id::SessionId, super::watch::Held)>,
+    for_a_name: bool,
+) -> holder::Told {
+    match accepted {
+        Some(accepted) => {
+            asked_till_told(move || holder::told(&accepted, harnesses.clone(), for_a_name)).await
+        }
+        None => holder::Whose::Untold(holder::Untold::Unanswered).into(),
+    }
 }
 
 /// [`sent_by`], where `asks` is asked whose the connection is, against the harnesses that it is given, and
@@ -5462,8 +5554,36 @@ where
     S::Reader: Reader + Send + Sync,
     F: Future<Output = holder::Told>,
 {
+    let judge = |hub: &Hub<S>, asked: &Asked<'_>, given: &[u8], told: Option<holder::Told>| {
+        let Some(told) = told else {
+            return Ok(UNASKED.clone());
+        };
+        match hub.not_the_persons(asked, given, told.whose) {
+            Some(refused) => Err(refused),
+            None => Ok(hub.sender(asked, told)),
+        }
+    };
+    judged_by(hub, owned, body, asks, judge).await.flatten()
+}
+
+/// What `judge` says of the request on the hub, given what `asks` said of its connection, or nothing where
+/// the system is not asked about such a request. It is asked again where a hook named another harness
+/// meanwhile, as what it said is then old.
+async fn judged_by<S, F, T>(
+    hub: &Arc<Mutex<Hub<S>>>,
+    owned: &Arc<Owned>,
+    body: &[u8],
+    asks: impl Fn(Vec<(hive_core::id::SessionId, super::watch::Held)>, bool) -> F,
+    judge: impl Fn(&Hub<S>, &Asked<'_>, &[u8], Option<holder::Told>) -> T + Clone + Send + 'static,
+) -> Result<T, Answer>
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync,
+    F: Future<Output = holder::Told>,
+    T: Send + 'static,
+{
     for _ in 0..ASKS_MOST {
-        let (asking, given) = (Arc::clone(owned), body.to_vec());
+        let (asking, given, of_nobody) = (Arc::clone(owned), body.to_vec(), judge.clone());
         let asked = on_the_hub(hub, move |hub| {
             let headers = asking.headers();
             let asked = Asked {
@@ -5471,16 +5591,19 @@ where
                 path: &asking.path,
                 headers: &headers,
             };
-            Some((hub.asks_whose(&asked, &given)?, hub.asks_for_a_name(&asked)))
+            match hub.asks_whose(&asked, &given) {
+                Some(harnesses) => Ok((harnesses, hub.asks_for_a_name(&asked))),
+                None => Err(of_nobody(hub, &asked, &given, None)),
+            }
         });
         let (harnesses, for_a_name) = match asked.await {
-            Some(Some(asked)) => asked,
-            Some(None) => return Ok(UNASKED.clone()),
+            Some(Ok(asked)) => asked,
+            Some(Err(judged)) => return Ok(judged),
             None => return Err(server::refuse(ErrorCode::Internal)),
         };
         let against = harnesses.clone();
         let told = asks(harnesses, for_a_name).await;
-        let (judging, given) = (Arc::clone(owned), body.to_vec());
+        let (judging, given, judge) = (Arc::clone(owned), body.to_vec(), judge.clone());
         let judged = on_the_hub(hub, move |hub| {
             let headers = judging.headers();
             let asked = Asked {
@@ -5489,15 +5612,10 @@ where
                 headers: &headers,
             };
             // A harness was named that the system was not asked about: what it said is old.
-            (!hub.named_since(&asked, &against)).then(|| {
-                match hub.not_the_persons(&asked, &given, told.whose) {
-                    Some(refused) => Err(refused),
-                    None => Ok(hub.sender(&asked, told)),
-                }
-            })
+            (!hub.named_since(&asked, &against)).then(|| judge(hub, &asked, &given, Some(told)))
         });
         match judged.await {
-            Some(Some(sent_by)) => return sent_by,
+            Some(Some(judged)) => return Ok(judged),
             Some(None) => {}
             None => return Err(server::refuse(ErrorCode::Internal)),
         }
@@ -5787,7 +5905,7 @@ where
     // door told both by the route.
     let mut sender = UNASKED.clone();
     if asks_whose {
-        sender = match sent_by(hub, &owned, &body, accepted).await {
+        sender = match sent_by(hub, &owned, &body, accepted.clone()).await {
             Ok(sender) => sender,
             Err(refused) => return response(refused, closes),
         };
@@ -5805,7 +5923,8 @@ where
         Arc::clone(&owned),
         body,
         ending,
-        (ruled, since, sender),
+        (ruled, since),
+        (sender, accepted),
     );
     // The handing ahead of such a hook and its serving run as a task of their own, which the
     // request awaits: a client that goes ends the request and not the task, so what was handed
@@ -5894,7 +6013,7 @@ where
             }
             // The call on the hub turns every job that it hands over into the task that waits for
             // it, so none comes back here.
-            Served::Waits(_) | Served::Telemetry(_) => {
+            Served::Waits(_) | Served::Telemetry(_) | Served::Working(_) | Served::Behind(_) => {
                 response(server::refuse(ErrorCode::Internal), true)
             }
         },
@@ -5907,15 +6026,17 @@ where
     answered
 }
 
+/// The answer to a request whose work found no place, or whose time did not come soon.
+fn too_much() -> Answer {
+    let says = "The daemon takes no more work of this kind now. Ask again in a moment.";
+    server::problem(&Problem::new(ErrorCode::Busy, says), &[])
+}
+
 /// The answer to a request whose work beside the lock gives no stream.
 fn beside(ran: Ran, closes: bool) -> Response {
     match ran {
         Ran::Gave(Beside::Whole(answer)) => response(answer, closes),
-        Ran::Busy => {
-            let says = "The daemon takes no more work of this kind now. Ask again in a moment.";
-            let problem = Problem::new(ErrorCode::Busy, says);
-            response(server::problem(&problem, &[]), closes)
-        }
+        Ran::Busy => response(too_much(), closes),
         Ran::Gave(Beside::Stream(_)) | Ran::Panicked => {
             response(server::refuse(ErrorCode::Internal), true)
         }
@@ -6001,7 +6122,15 @@ where
         };
         (
             answering,
-            served(hub, owned, body, None, (ruled, since, UNASKED.clone())).await,
+            served(
+                hub,
+                owned,
+                body,
+                None,
+                (ruled, since),
+                (UNASKED.clone(), None),
+            )
+            .await,
         )
     });
     let Ok((answering, handed)) = task.await else {
@@ -8571,7 +8700,8 @@ mod tests {
                 Arc::new(owned),
                 Vec::new(),
                 None,
-                (ruled, since, UNASKED.clone()),
+                (ruled, since),
+                (UNASKED.clone(), None),
             );
             assert!(runtime.block_on(serving).is_some(), "{path} is answered");
             hub.lock()
