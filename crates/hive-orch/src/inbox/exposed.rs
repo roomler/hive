@@ -1,7 +1,11 @@
 //! The secrets that reached a model in a session, or that Hive stored: what the inbox raises an item for,
 //! which asks the person to rotate the secret (`docs/concepts/needs-you.md`, the kind secret).
 //!
-//! The sanitizer writes one event for each time that it found one (`secret.exposed`, `secret.passed`). An
+//! The sanitizer writes one event for each time that it found one (`secret.exposed`, `secret.passed`), and
+//! `secret.caught` where it acted on one. What it caught before a model read it raises nothing, but for a
+//! value of the vault in the input of a call: the model wrote the input, so it knows the value, whether the
+//! call was refused or ran. What a pattern takes for a secret there raises nothing, since a model writes
+//! many a text of that form that opens nothing. An
 //! agent that prints a key twenty times must raise one item and not twenty, so an item is about a secret
 //! and a session: its id is made from the two ([`item`]), and the log takes it once, whoever writes it and
 //! however often. How often the secret was found grows while the item stands ([`Exposures::times`]).
@@ -10,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hive_core::event::secret::{Exposed, OpenDoor, Unchecked};
+use hive_core::event::secret::{Caught, Door, Exposed, OpenDoor, Unchecked};
 use hive_core::event::{Data, Event};
 use hive_core::handle::SecretRef;
 use hive_core::id::{AgentId, ExternalId, RunId, SessionId, TurnId};
@@ -25,6 +29,8 @@ pub enum Reached {
     Prompt,
     /// It stood in the result of this tool, as the harness names it, and the model read it.
     Result(ExternalId),
+    /// It stood in the input of a call, which the model wrote.
+    Input,
     /// It stands in what Hive stored.
     Stored,
 }
@@ -60,6 +66,11 @@ impl Exposure {
                 };
                 (secret.as_ref()?, reached)
             }
+            Data::SecretCaught(Caught {
+                secret: secret @ SecretRef::Handle { .. },
+                door: Door::ToolCall { .. } | Door::Stored {},
+                ..
+            }) => (secret, Reached::Input),
             _ => return None,
         };
         Some(Self {

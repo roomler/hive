@@ -119,6 +119,7 @@ pub const READS: &[&str] = &[
     "session.launched",
     "session.resumed",
     "session.ended",
+    "secret.caught",
     "secret.exposed",
     "secret.passed",
 ];
@@ -338,7 +339,7 @@ impl Inbox {
     pub const NAME: &'static str = "inbox";
 
     /// The version of what it computes.
-    pub const VERSION: u32 = 10;
+    pub const VERSION: u32 = 11;
 
     /// An empty inbox.
     pub fn new() -> Self {
@@ -622,7 +623,7 @@ impl Inbox {
             Data::NeedsYouRulesConfirmed(_) | Data::NeedsYouRulesLapsed(_) => {
                 self.confirmations.take(event);
             }
-            Data::SecretExposed(_) | Data::SecretPassed(_) => {
+            Data::SecretCaught(_) | Data::SecretExposed(_) | Data::SecretPassed(_) => {
                 if let Some((session, about)) = self.exposures.take(event) {
                     self.of_session
                         .entry(session)

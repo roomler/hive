@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use super::confirmed::{confirmed, elsewhere, lapsed, own, taken_out};
 use super::ends::{finished, of_worker, resumed};
-use super::exposed::{HANDLE, handle, in_a_result, passed, raised_for};
+use super::exposed::{HANDLE, caught, handle, in_a_result, passed, raised_for};
 use super::fold::{answered_at, ended, started};
 use super::*;
 use crate::inbox::confirm::given;
@@ -236,6 +236,8 @@ fn events() -> Vec<Value> {
     texts.push(raised_for(10, 71, 1, &secret));
     let typed = passed(10, 72, At::Turn(2, 3), "typed_prompt", Some(&secret));
     texts.push(typed);
+    let ran = json!({"kind": "stored"});
+    texts.push(caught((10, 73), (2, 3), &ran, "replaced", &secret));
     texts.push(turn_ended(11, (2, 3)));
     texts.push(resumed(11, 2));
     texts.extend(ended(11, 2));
