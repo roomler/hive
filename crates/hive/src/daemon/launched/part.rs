@@ -149,7 +149,9 @@
 //! still ([`Lets`]). What may not go is not sent: a prompt is given up and said, and an answer is told as
 //! [`Outcome::Withheld`]. Where the daemon cannot tell of an answer, nothing goes out either, and it is
 //! tried again within the bound. A stop and an interrupt are asked of nobody, since they only take away, and
-//! a prompt that may not go does not go before a stop that waits.
+//! a prompt that may not go does not go before a stop that waits. A launch waits for the writer and asks what
+//! is installed before its harness starts, so it asks the daemon last. One that may not go any more did not begin,
+//! and that is recorded as of every other launch that failed.
 //!
 //! An answer is not kept for the next start of the part, unlike a prompt: who handed it is told
 //! that it was not given, holds its event, and may hand it again.
@@ -484,7 +486,7 @@ pub trait Lets: Send + Sync {
     /// daemon cannot tell.
     fn answer(&self, record: EventId) -> Option<bool>;
 
-    /// Whether a command that gives something to a session may go now, as a prompt.
+    /// Whether a command that starts a session or gives something to one may go now, as a launch or a prompt.
     fn command(&self) -> bool;
 }
 
@@ -3397,6 +3399,10 @@ impl Worker {
             Ok(reach) => reach,
             Err(error) => return failed(error.to_string()),
         };
+        // Asked last, and before anything is kept, so that what the person took back meanwhile holds.
+        if !self.shared.lets_command() {
+            return failed("the daemon lets no launch begin now".into());
+        }
         // The account first, so that a session that is kept has it.
         let account = account(&launch.placement).cloned();
         let limits = Limits {

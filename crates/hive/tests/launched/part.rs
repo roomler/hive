@@ -23,7 +23,7 @@ use hive::daemon::launched::commands::{
     ToPlace, WithoutHub, Workspaces, sessions_in,
 };
 use hive::daemon::launched::keeper::{
-    ARRIVED, Ask, REACH, Reach, Record, STREAM, TREE, Tell, start_of,
+    ARRIVED, Ask, ERRORS, REACH, Reach, Record, STREAM, TREE, Tell, start_of,
 };
 use hive::daemon::launched::part::{
     ACT_MOST, Answers, Given, Intake, KEPT, Keeper, LAUNCHING, LIMITS, Launched, Launching, Lets,
@@ -874,8 +874,8 @@ impl Daemon {
 
     /// What the part said so far, and what each session's folder holds besides its stream: the
     /// record of the part and the record of the tree whole, the keeper's reach through its
-    /// `Debug`, which shows no part of its token or of its proof key, and of any other file its
-    /// name alone, as the reach that a keeper killed in its write leaves under another name, since
+    /// `Debug`, which shows no part of its token or of its proof key, the last lines that the harness of
+    /// the test wrote on its standard error, and of any other file its name alone, as the reach that a keeper killed in its write leaves under another name, since
     /// the message of a failure stands in a public log.
     fn said(&self) -> String {
         let mut text = self.diagnosed();
@@ -903,6 +903,12 @@ impl Daemon {
                 } else if name == KEPT || name == TREE {
                     let bytes = std::fs::read(file.path()).unwrap_or_default();
                     text.push_str(&format!("\n  {name}: {}", String::from_utf8_lossy(&bytes)));
+                } else if name == ERRORS {
+                    let said = std::fs::read(file.path()).unwrap_or_default();
+                    let said = String::from_utf8_lossy(&said);
+                    let mut last: Vec<&str> = said.lines().rev().take(5).collect();
+                    last.reverse();
+                    text.push_str(&format!("\n  {name}, its last lines: {last:#?}"));
                 } else if name != STREAM {
                     text.push_str(&format!("\n  {name}"));
                 }
@@ -3140,11 +3146,13 @@ fn a_launch_recorded_and_not_begun_at_a_kill_is_said_once_by_the_next_start() {
         );
         assert_eq!(run_ends(&daemon), [RunOutcome::NotStarted]);
     }
+    let said = || {
+        let log = daemon.diagnosed();
+        log.matches("never began; its end is recorded").count()
+    };
+    daemon.within("the daemon's log says it", || said() > 0);
     assert_eq!(
-        daemon
-            .diagnosed()
-            .matches("never began; its end is recorded")
-            .count(),
+        said(),
         1,
         "the daemon's log says it once: look at not_begun in crates/hive/src/daemon/launched/part.rs"
     );
@@ -3533,6 +3541,53 @@ fn a_launch_whose_folder_is_there_already_is_refused_and_starts_no_keeper() {
         Some(&b"an earlier session"[..]),
         "the earlier session's folder is changed"
     );
+}
+
+/// A launch that was recorded begins only where the daemon lets it go still. Where the person took that back
+/// between the check of the command and its record, no harness starts, nothing of the session is kept, and the
+/// log says that the launch did not begin.
+#[test]
+fn a_launch_begins_only_where_the_daemon_lets_it_go_once_it_is_recorded() {
+    for may_go in [true, false] {
+        let home = Home::new("launched-part-lets-launch").expect("a folder");
+        let _ends = Ends(home.folder().to_owned());
+        let kit = installed(home.folder());
+        let daemon = Daemon::new(home.folder());
+        let mut launched = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
+        let lets = Letting::new(Some(true));
+        launched.asks(Arc::clone(&lets) as Arc<dyn Lets>);
+        daemon.start(&mut launched);
+        let recording = recording(
+            &launched,
+            "sessions.launch",
+            None,
+            &launch_body("Pick the apples."),
+        )
+        .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status));
+        let harness_id = (recording.harness_id())
+            .expect("a launch gives the harness an id")
+            .clone();
+        let folder = hive_claude::launch::folder(&home.folder().join(SESSIONS), &harness_id);
+        script(&kit, &harness_id, turns(1));
+        lets.says(Some(may_go));
+        (daemon.memory.run(|writing| recording.record(writing))).expect("the record is written");
+        if may_go {
+            daemon.within("the harness starts and takes its brief", || {
+                stream_lines(&folder).len() >= 2
+            });
+            assert!(ends(&daemon).is_empty(), "{}", daemon.diagnosed());
+            continue;
+        }
+        daemon.within("the launch is recorded as one that never began", || {
+            ends(&daemon) == ["lost"] && left_launching(home.folder()) == 0
+        });
+        assert_eq!(run_ends(&daemon), [RunOutcome::NotStarted]);
+        daemon.within("the daemon's log says why", || {
+            (daemon.diagnosed()).contains("the daemon lets no launch begin now")
+        });
+        assert!(launched.held().is_empty(), "nothing is held");
+        assert!(!folder.exists(), "and nothing is kept");
+    }
 }
 
 #[test]
@@ -6242,6 +6297,9 @@ fn a_time_that_does_not_read_for_a_moment_is_looked_at_again() {
             expected,
             "the times read again: {mends}: look at looked in crates/hive/src/daemon/launched/part.rs"
         );
+        daemon.within("the daemon's log says it", || {
+            daemon.diagnosed().contains("it is looked at again")
+        });
         let said = daemon.diagnosed();
         assert_eq!(
             said.matches("it is looked at again").count(),
@@ -9583,9 +9641,12 @@ fn an_interrupt_lets_go_of_a_prompt_that_was_left_and_of_the_stop_that_it_took_b
         replayed(folder, "Go on.") && left_pending(folder) == 0
     });
     assert!(!replayed(folder, CARRY), "the prompt left was sent");
-    let said = faulted.daemon.diagnosed();
+    let said = || faulted.daemon.diagnosed();
+    faulted.daemon.within("the daemon's log says it", || {
+        said().contains("is given up: the person prompted")
+    });
+    let said = said();
     assert!(!said.contains("the interrupt of the session"), "{said}");
-    assert!(said.contains("is given up: the person prompted"), "{said}");
     assert!(
         faulted.part.held().contains(&faulted.session),
         "the session is stopped"
@@ -9609,8 +9670,9 @@ fn a_stop_that_a_faulted_thread_left_is_done_at_once() {
         || !faulted.folder.join(REACH).exists() && faulted.part.held().is_empty(),
     );
     assert!(!replayed(&faulted.folder, CARRY), "the prompt was sent");
-    let said = faulted.daemon.diagnosed();
-    assert!(said.contains("the session is stopped first"), "{said}");
+    faulted.daemon.within("the daemon's log says why", || {
+        (faulted.daemon.diagnosed()).contains("the session is stopped first")
+    });
 }
 
 /// A stop that a later prompt of the person took back is not done at once, also where the part was not told of
