@@ -22,6 +22,11 @@
 //! stand after those that run and say when each went quiet and when it closes. While the sanitizer is
 //! closed, a text of its own above the items says for how long and why, whole.
 //!
+//! Where the lists of the runs left out empty runs, in which nothing was asked, the line of the
+//! runs says how many and the command that lists them, `281 empty left out: hive runs --empty`. That
+//! stands on a line of its own where the line of the runs has no room for it, so that the command is
+//! never cut.
+//!
 //! With `--json` it prints one object, each member the answer of one route as the daemon gave it
 //! ([`MEMBERS`]), and `trees` a list of the answers of `runs.tree`, one for each live run: a script
 //! reads each member by the schema of its route in the document of the API.
@@ -73,6 +78,9 @@ pub type Status = Loaded;
 /// The columns of the label of a part, its blank before it included.
 const LABEL: usize = 11;
 
+/// The columns of a line of words beside the label.
+const ROOM: usize = WIDTH - LABEL - 1;
+
 /// The text of `hive status`, within 80 columns.
 pub fn render(status: &Status) -> String {
     render_in(status, Style::PLAIN)
@@ -80,6 +88,11 @@ pub fn render(status: &Status) -> String {
 
 /// [`render`], with the marks coloured where `style` colours.
 pub fn render_in(status: &Status, style: Style) -> String {
+    render_counting(status, 0, style)
+}
+
+/// [`render_in`], with how many empty runs the lists left out.
+fn render_counting(status: &Status, left_out: u64, style: Style) -> String {
     let page = cockpit::page(status);
     let mut text = head(&page);
     for said in &page.sanitizer {
@@ -88,7 +101,7 @@ pub fn render_in(status: &Status, style: Style) -> String {
         }
     }
     text.push_str(&labelled("needs you", &needs_you(&page), style));
-    text.push_str(&labelled("runs", &runs(status, &page), style));
+    text.push_str(&labelled("runs", &runs(status, &page, left_out), style));
     text.push_str(&labelled("limits", &limits(&page), style));
     text.push_str(&labelled("today", &today(&page), style));
     text
@@ -124,8 +137,12 @@ fn head(page: &Page) -> String {
 /// under the first.
 fn labelled(label: &str, part: &Part, style: Style) -> String {
     let mut lines: Vec<String> = Vec::new();
-    if let Some(first) = &part.line {
-        lines.push(format!(" {}", cut(first, WIDTH - LABEL - 1)));
+    if let Some(words) = &part.line {
+        lines.extend(
+            words
+                .split('\n')
+                .map(|line| format!(" {}", cut(line, ROOM))),
+        );
     }
     if let Some(table) = &part.table {
         lines.extend(
@@ -148,7 +165,7 @@ fn labelled(label: &str, part: &Part, style: Style) -> String {
     text
 }
 
-/// A part: a line of words, then a table, either of which may be missing.
+/// A part: a line of words, or more than one, then a table, either of which may be missing.
 struct Part {
     line: Option<String>,
     table: Option<Table>,
@@ -203,22 +220,29 @@ fn needs_you(page: &Page) -> Part {
     }
 }
 
-/// How many runs are live, how many of them are quiet where any is, and how many ended today, then
-/// the live runs, the quiet ones after those that run.
-fn runs(status: &Status, page: &Page) -> Part {
+/// How many runs are live, how many of them are quiet where any is, how many ended today and how
+/// many empty ones were left out where any was, then the live runs, the quiet ones after those that
+/// run.
+fn runs(status: &Status, page: &Page, left_out: u64) -> Part {
     let more = |more: bool| if more { "+" } else { "" };
     let quiet = if page.quiet == 0 {
         String::new()
     } else {
         format!(", {} quiet", page.quiet)
     };
-    let line = format!(
+    let mut line = format!(
         "{}{} live{quiet}, {}{} ended today",
         page.live,
         more(page.more.live),
         status.ended_today.len(),
         more(page.more.ended)
     );
+    if left_out > 0 {
+        let empty = format!("{left_out} empty left out: hive runs --empty");
+        let fits = line.len() + ", ".len() + empty.len() <= ROOM;
+        line.push_str(if fits { ", " } else { "\n" });
+        line.push_str(&empty);
+    }
     let mut table = Table::new(&[NAME, NAME, FIGURE, NUMBER, FIGURE]);
     for block in page.runs.iter().take(status.live.len()) {
         let row = &block.row;
@@ -331,8 +355,16 @@ fn run(call: &mut Call<'_, '_>) -> Code {
             return call.fault(&fault);
         }
     };
+    let left_out = left_out(&recorder.answers);
     let json = json_of(&recorder.answers);
-    call.show(&json, |style| render_in(&loaded, style))
+    call.show(&json, |style| render_counting(&loaded, left_out, style))
+}
+
+/// How many empty runs the lists of the runs say that they left out.
+fn left_out(answers: &[cockpit::Recorded]) -> u64 {
+    let runs = answers.iter().filter(|answer| answer.route == "runs.list");
+    runs.filter_map(|answer| answer.raw["left_out"].as_u64())
+        .sum()
 }
 
 /// The JSON of `hive status`: each answer under its member of [`MEMBERS`], by the order of the
@@ -402,7 +434,8 @@ mod tests {
             assert_eq!((code, errors.as_str()), (Code::Done, ""));
             let asked = daemon.asked();
             assert!(
-                asked.contains(&format!("/v1/runs?ended=true&ended_since={since}&limit=50")),
+                asked.iter().any(|target| target
+                    .starts_with(&format!("/v1/runs?ended=true&ended_since={since}&limit=50"))),
                 "the runs that ended today, from the start of the day in {zone}: {asked:?}"
             );
             assert!(
@@ -477,7 +510,8 @@ mod tests {
         quiet["quiet_since"] = json!("2030-01-07T19:30:00.000Z");
         quiet["closes_at"] = json!("2030-01-07T20:30:00.000Z");
         let tree = |view: &serde_json::Value| json!({"cursor": "store.1", "at": EVENING, "item": {"run": view, "agents": [], "sessions": []}});
-        let live = fake::page_at(json!([quiet.clone(), running.clone()]), EVENING);
+        let mut live = fake::page_at(json!([quiet.clone(), running.clone()]), EVENING);
+        live["left_out"] = json!(3);
         let daemon = daemon("UTC")
             .with("/v1/runs?ended=false", live.clone())
             .with(
@@ -504,7 +538,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                " runs       1 live, 1 quiet, 0 ended today",
+                " runs       1 live, 1 quiet, 0 ended today, 3 empty left out: hive runs --empty",
                 "            session-c  shop  running                           5m  $0.00",
                 "            session-a  shop  quiet since 19:30, closes 20:30  32m  $0.00",
             ],
@@ -514,6 +548,60 @@ mod tests {
         assert_eq!(code, Code::Done);
         let value: serde_json::Value = serde_json::from_str(&output).expect("JSON");
         assert_eq!(value["runs"], live, "the live runs as the daemon gave them");
+    }
+
+    /// Each of the two lists of runs says how many empty runs it left out, and the line of the runs
+    /// says both together with the command that lists them.
+    #[test]
+    fn status_says_how_many_empty_runs_the_lists_left_out() {
+        let page = |left_out: u64| {
+            let mut page = fake::page_at(json!([]), EVENING);
+            page["left_out"] = json!(left_out);
+            page
+        };
+        let daemon = daemon("UTC")
+            .with("/v1/runs?ended=false", page(12))
+            .with("/v1/runs?ended=true", page(269));
+        let (code, output, errors) = ran(&daemon, &["status"]);
+        assert_eq!((code, errors.as_str()), (Code::Done, ""));
+        let line = output.lines().find(|line| line.starts_with(" runs"));
+        assert_eq!(
+            line,
+            Some(" runs       0 live, 0 ended today, 281 empty left out: hive runs --empty")
+        );
+    }
+
+    /// The command that lists the empty runs is never cut: it stands behind the counts of the runs
+    /// where the line has room for it to its last column, and on a line of its own where it has not.
+    #[test]
+    fn the_command_that_lists_the_empty_runs_is_never_cut() {
+        for (left_out, want) in [
+            (
+                10_000_000_000_u64,
+                vec![
+                    " runs       0 live, 0 ended today, 10000000000 empty left out: hive runs --empty",
+                ],
+            ),
+            (
+                100_000_000_000,
+                vec![
+                    " runs       0 live, 0 ended today",
+                    "            100000000000 empty left out: hive runs --empty",
+                ],
+            ),
+        ] {
+            let mut live = fake::page_at(json!([]), EVENING);
+            live["left_out"] = json!(left_out);
+            let daemon = daemon("UTC").with("/v1/runs?ended=false", live);
+            let (code, output, errors) = ran(&daemon, &["status"]);
+            assert_eq!((code, errors.as_str()), (Code::Done, ""));
+            let lines: Vec<&str> = output
+                .lines()
+                .skip_while(|line| !line.starts_with(" runs"))
+                .take_while(|line| !line.starts_with(" limits"))
+                .collect();
+            assert_eq!(lines, want);
+        }
     }
 
     #[test]

@@ -2,8 +2,9 @@
 //!
 //! The run is named by its id, or by its name, the newest run of that name, which
 //! `GET /v1/runs?name=<name>&limit=1` gives; with no run named, the newest run of
-//! `GET /v1/runs?limit=1`. The command asks `GET /v1/runs/<run>/tree`, then the lists that name its
-//! nodes and accounts, and prints a line for the run and a row for each card:
+//! `GET /v1/runs?limit=1&empty=false`, which is no run in which nothing was asked. The command asks
+//! `GET /v1/runs/<run>/tree`, then the lists that name its nodes and accounts, and prints a line
+//! for the run and a row for each card:
 //!
 //! ```text
 //! export-214 · shop-backend · needs you · 3h12m · $18.39 · agents 7h40m · tasks 4/6
@@ -29,7 +30,7 @@
 //! daemon gave it.
 //!
 //! A run that the name or the id does not find ends the command with 4, as does a log with no
-//! run yet where no run is named.
+//! run yet where no run is named, or none but empty ones, which it counts.
 
 pub mod mermaid;
 
@@ -37,9 +38,10 @@ use std::collections::BTreeMap;
 
 use hive_api::contract::resource::Resource;
 use hive_api::contract::views::{
-    AccountPage, AccountView, AgentView, Installation, NodePage, NodeView, One, RunPage, RunTree,
-    RunView, SessionState, SessionView,
+    AccountPage, AccountView, AgentView, Installation, NodePage, NodeView, One, RunTree, RunView,
+    SessionState, SessionView, SiftedRuns,
 };
+use hive_core::cost::Count;
 use hive_core::id::{AgentId, RunId};
 use hive_core::placement::PlacementFields;
 use hive_core::spine::{AgentOutcome, Hosting};
@@ -49,6 +51,7 @@ use super::look::cockpit::{self, card_word, row_word};
 use super::look::{Fault, Look};
 use super::out::Style;
 use super::out::text::{Align, Column, Table, WIDTH, cut, printable};
+use super::runs::without_empty;
 use super::words::{Call, Command, Kind, Run, Value, Word};
 
 /// The most that a command waits for each step of a request, by the name that the walking skeleton
@@ -349,9 +352,11 @@ pub(crate) fn find(look: &Look<'_>, named: Option<&str>) -> Result<RunId, Found>
     let mut params = vec![("limit", "1".to_owned())];
     if let Some(name) = named {
         params.push(("name", name.to_owned()));
+    } else {
+        params.extend(without_empty(look));
     }
     let page = look
-        .get::<RunPage>("runs.list", "/v1/runs", &params)
+        .get::<SiftedRuns>("runs.list", "/v1/runs", &params)
         .map_err(Found::Fault)?;
     page.typed
         .items
@@ -359,7 +364,12 @@ pub(crate) fn find(look: &Look<'_>, named: Option<&str>) -> Result<RunId, Found>
         .map(|view| view.run.id)
         .ok_or_else(|| {
             Found::Missing(named.map_or_else(
-                || "The log holds no run yet.".to_owned(),
+                || match page.typed.left_out.map_or(0, Count::get) {
+                    0 => "The log holds no run yet.".to_owned(),
+                    left_out => format!(
+                        "The log holds no run in which something was asked, and {left_out} in which nothing was: hive runs --empty lists them."
+                    ),
+                },
                 |name| format!("No run is named \"{}\".", printable(name)),
             ))
         })
@@ -882,7 +892,7 @@ mod tests {
             ),
             (
                 vec!["tree"],
-                vec!["/v1/runs?limit=1".to_owned(), tree.clone()],
+                vec!["/v1/runs?limit=1&empty=false".to_owned(), tree.clone()],
             ),
         ] {
             let daemon = daemon().with(
@@ -910,6 +920,22 @@ mod tests {
             (code, errors.as_str()),
             (Code::NotThere, "hive tree: The log holds no run yet.\n")
         );
+        let mut page = fake::page(json!([]));
+        page["left_out"] = json!(281);
+        let (code, _, errors) = ran(&Fake::new().with("/v1/runs", page), &["tree"]);
+        assert_eq!(
+            (code, errors.as_str()),
+            (
+                Code::NotThere,
+                "hive tree: The log holds no run in which something was asked, and 281 in which nothing was: hive runs --empty lists them.\n"
+            )
+        );
+        // A daemon of a revision before the parameter is not asked with it.
+        let mut older = fake::installation("UTC");
+        older["api"]["revision"] = json!(hive_api::contract::query::EMPTY_FROM - 1);
+        let older = Fake::new().with("/v1/installation", older);
+        let _ = ran(&older, &["tree"]);
+        assert_eq!(older.asked(), ["/v1/installation", "/v1/runs?limit=1"]);
         let missing = daemon().refusing(&tree, 404, "not_found");
         let (code, _, errors) = ran(&missing, &["tree", &id_text]);
         assert_eq!(code, Code::NotThere, "{errors}");
