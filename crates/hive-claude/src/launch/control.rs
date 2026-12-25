@@ -63,7 +63,7 @@
 //! [`AsksAQuestion`], and the request waits on. Either closes the request it sent. A yes of the
 //! person names the input that they were shown, and goes only to a call that waits with that very
 //! input ([`ClaudeControl::answer_permission`]): the words that they read can be those of another
-//! call, since a hook tells of the calls as well.
+//! call, since a hook tells of the calls as well. So do the words with which they answer a question.
 //!
 //! A request can be read before Hive holds its call open, since the hook that tells of the call takes
 //! another way and may wait in the spool. Nobody is told of the request then, so the control keeps its
@@ -741,7 +741,10 @@ impl ClaudeControl {
     ) -> Result<(), ControlError> {
         self.given(tested)?;
         let held = self.reached(reach, tested)?;
-        self.able(Some(Capability::AnswerPermission))?;
+        self.able(Some(match judged {
+            Judged::Yes { .. } | Judged::No => Capability::AnswerPermission,
+            Judged::Words { .. } => Capability::AnswerQuestion,
+        }))?;
         self.answer(&held, call, None, Some(by), |waiting| match judged {
             Judged::Yes { shown } if waiting.tool != steer::QUESTION_TOOL => {
                 if shown == waiting.input.get() {
@@ -751,6 +754,13 @@ impl ClaudeControl {
                 }
             }
             Judged::Yes { .. } => Err(ControlError::Harness(Box::new(AsksAQuestion))),
+            Judged::Words { shown, text }
+                if waiting.tool == steer::QUESTION_TOOL && shown == waiting.input.get() =>
+            {
+                steer::answer(&waiting.request, &waiting.input, text)
+                    .map_err(|error| ControlError::Harness(Box::new(error)))
+            }
+            Judged::Words { .. } => Err(ControlError::Harness(Box::new(ShownAnother))),
             Judged::No => Ok(steer::deny(&waiting.request)),
         })
     }
@@ -903,6 +913,14 @@ pub enum Judged {
         /// over beside the request ([`hive_adapter::Asked::words`]), whole and unchanged.
         shown: String,
     },
+    /// The words that answer the question of the agent that they were shown. A call of another tool takes
+    /// none.
+    Words {
+        /// The input of the call that asks, as [`Judged::Yes`] has it.
+        shown: String,
+        /// The answer, one for the whole call ([`steer::answer`]).
+        text: String,
+    },
     /// A no, which grants nothing and so names nothing.
     No,
 }
@@ -912,6 +930,9 @@ impl std::fmt::Debug for Judged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Yes { shown } => write!(f, "Yes({} bytes)", shown.len()),
+            Self::Words { shown, text } => {
+                write!(f, "Words({} bytes to {} bytes)", text.len(), shown.len())
+            }
             Self::No => f.write_str("No"),
         }
     }

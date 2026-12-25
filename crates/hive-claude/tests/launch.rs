@@ -3194,32 +3194,104 @@ fn an_answer_goes_to_the_request_of_its_call_and_closes_it() {
     control.steer(&reach, yes("toolu_4"), &tested).unwrap();
 }
 
-/// A yes to the permission of the tool of questions would give the agent no answer: it sends
-/// nothing and is refused with a reason of its own, and the question waits on for its answer.
+/// A yes to the permission of the tool of questions would give the agent no answer, or let what the agent
+/// itself wrote in the place of the answer stand as the person's. By neither way of a yes does anything go
+/// out: it is refused with a reason of its own, and the question waits on for its answer.
 #[test]
 fn a_yes_to_a_question_is_refused_and_the_question_waits_on() {
     let scratch = Scratch::new("control-question");
     let (control, spawn, tested, reach) = answering(&scratch);
-    let questions = json!({ "questions": [{ "question": "Which branch?", "options": [] }] });
+    let questions = json!({
+        "questions": [{ "question": "Which branch?", "options": [] }],
+        "answers": { "Which branch?": "main" },
+        "annotations": { "Which branch?": { "notes": "The person agrees." } },
+    });
     for (request, call) in [("req-1", "toolu_1"), ("req-2", "toolu_2")] {
         spawn.write(&can_use(request, QUESTION_TOOL, call, &questions));
     }
     let before = spawn.seen().len();
-    let refused = control.steer(&reach, yes("toolu_1"), &tested);
-    assert!(
-        matches!(&refused, Err(ControlError::Harness(why)) if why.is::<AsksAQuestion>()),
-        "look at steer in crates/hive-claude/src/launch/control.rs: {refused:?}"
-    );
+    let judged = Judged::Yes {
+        shown: questions.to_string(),
+    };
+    for refused in [
+        control.steer(&reach, yes("toolu_1"), &tested),
+        control.answer_permission(&reach, &id("toolu_1"), &judged, &tested, "record-1"),
+    ] {
+        assert!(
+            matches!(&refused, Err(ControlError::Harness(why)) if why.is::<AsksAQuestion>()),
+            "look at steer and answer_permission in crates/hive-claude/src/launch/control.rs: {refused:?}"
+        );
+    }
     assert_eq!(spawn.seen().len(), before, "a yes to a question is sent");
     control
         .steer(&reach, reply("toolu_1", "The release branch."), &tested)
         .unwrap();
     control.steer(&reach, no("toolu_2"), &tested).unwrap();
-    let behaviours: Vec<Value> = spawn.seen()[before..]
+    let given: Vec<Value> = spawn.seen()[before..]
         .iter()
-        .map(|seen| sent(seen)["response"]["response"]["behavior"].clone())
+        .map(|seen| sent(seen)["response"]["response"].clone())
         .collect();
-    assert_eq!(behaviours, ["allow", "deny"]);
+    let input = json!({
+        "questions": questions["questions"],
+        "answers": { "Which branch?": "The release branch." },
+    });
+    assert_eq!(
+        (&given[0]["behavior"], &given[0]["updatedInput"]),
+        (&json!("allow"), &input)
+    );
+    assert_eq!(given[1]["behavior"], "deny");
+    assert_eq!(given.len(), 2);
+}
+
+/// The words of the person answer the call of questions that they were shown and no other:
+/// for a question asked again with another input, for the same one written in another way, and for a call of
+/// another tool, nothing is sent and the call waits on. A question that took its answer takes no second one.
+#[test]
+fn the_words_of_the_person_answer_the_question_that_was_shown_and_no_other() {
+    let scratch = Scratch::new("control-words");
+    let (control, spawn, tested, reach) = answering(&scratch);
+    let asked = |last: &str| {
+        json!({ "questions": [
+            { "question": "Which branch?", "options": [{ "label": "main" }, { "label": last }] },
+            { "question": "And when?", "options": [] },
+        ] })
+    };
+    spawn.write(&can_use("req-1", QUESTION_TOOL, "toolu_1", &asked("next")));
+    spawn.write(&can_use("req-2", "Bash", "toolu_2", &asked("next")));
+    let before = spawn.seen().len();
+    let give = |call: &str, shown: String| {
+        let words = Judged::Words {
+            shown,
+            text: "main, on Friday".to_owned(),
+        };
+        control.answer_permission(&reach, &id(call), &words, &tested, "answer")
+    };
+    let whole = asked("next").to_string();
+    for (call, shown) in [
+        ("toolu_1", asked("other").to_string()),
+        ("toolu_1", whole.replacen(':', ": ", 1)),
+        ("toolu_1", String::new()),
+        ("toolu_2", whole.clone()),
+    ] {
+        let refused = give(call, shown.clone());
+        assert!(
+            matches!(&refused, Err(ControlError::Harness(why)) if why.is::<ShownAnother>()),
+            "{call}, {shown}: {refused:?}"
+        );
+    }
+    assert_eq!(spawn.seen().len(), before, "nothing went out");
+    give("toolu_1", whole.clone()).expect("the question waits and is the one that was shown");
+    let line = sent(&spawn.seen()[before]);
+    assert_eq!(line["response"]["request_id"], "req-1");
+    let answer = &line["response"]["response"];
+    assert_eq!(answer["behavior"], "allow");
+    let mut input = asked("next");
+    // One text for both questions goes as one reply to the call.
+    input["answers"] = json!({});
+    input["response"] = json!("main, on Friday");
+    assert_eq!(answer["updatedInput"], input);
+    assert!(matches!(give("toolu_1", whole), Err(ControlError::Gone)));
+    assert_eq!(spawn.seen().len(), before + 1, "it is answered once");
 }
 
 /// A yes of the person goes only to a call that waits with the input that they were shown, byte for
@@ -3280,8 +3352,17 @@ fn a_yes_grants_the_call_that_was_shown_and_no_other() {
     assert_eq!(of(0), (&json!("req-3"), &json!("allow")));
     assert_eq!(answers[0]["response"]["updatedInput"], input("ls -a"));
     assert_eq!(of(1), (&json!("req-2"), &json!("deny")));
-    let printed = format!("{:?}", yes("damson"));
-    assert!(!printed.contains("damson"), "{printed}");
+    let words = Judged::Words {
+        shown: "damson".into(),
+        text: "quince".into(),
+    };
+    for judged in [yes("damson"), words] {
+        let printed = format!("{judged:?}");
+        let quotes = ["damson", "quince"]
+            .iter()
+            .any(|word| printed.contains(word));
+        assert!(!quotes, "{printed}");
+    }
 }
 
 /// The result of a call, its denial and the end of the turn close what waits, so that no answer
