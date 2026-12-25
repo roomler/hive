@@ -37,7 +37,7 @@ Where a harness reports this breakdown itself, the adapter uses it. Otherwise Hi
 | Finding | How it is found | Needs a model? |
 |---|---|---|
 | **stale reference**: a path, command, flag or function that no longer exists | checked against the repository | no |
-| **duplicate**: the same rule in two layers, or in memory and in an instruction file | text comparison | no |
+| **duplicate**: the same rule in two instruction files that one session loads, or twice in one | text comparison | no |
 | **cache breaker**: a date, a counter or an id in an early layer, behind words that say that it moves | pattern | no |
 | **unused**: a skill never loaded, an MCP server whose tools were never called, a memory entry that never applied | events, of which a loaded skill and what a session was given are [not kinds yet](event.md#what-no-kind-holds-yet) | no |
 | **wrong owner**: the same fact in the memory of five projects, or a fact about a machine in a project's memory | comparison along the [project tree](project.md#the-project-tree) | no |
@@ -46,6 +46,8 @@ Where a harness reports this breakdown itself, the adapter uses it. Otherwise Hi
 | **rule for a few paths, loaded everywhere** | the paths it mentions | partly |
 | **history told as instruction**: "in March we tried X" | read and classify | yes |
 | **dated wording**: emphasis and repetition written for older models | a vendor's audit guide, where one exists | yes |
+
+Two rules are the same where the words and the signs are, and only the blanks between them differ. What is merely alike is for a reader: one of the two may be the exception to the other. A row of a table is not compared, and neither are files that no session loads together, as those of two folders side by side or of two harnesses.
 
 ## Propose
 
