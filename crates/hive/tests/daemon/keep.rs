@@ -98,17 +98,18 @@ fn installed(home: &Home) -> Installed {
 
 /// The plan of the session of the harness installed in `installed`.
 fn plan(installed: &Installed, home: &Home) -> Plan {
+    // It adds to an empty plan, so a field that a plan gets later leaves this test as it is.
+    let mut env = EnvPlan::default();
+    env.remove.extend(VARIABLES);
+    env.set.extend([
+        (HOME, EnvValue::Path(installed.folder().to_path_buf())),
+        // The name of the dialect, which a value of a path carries as its text.
+        (DIALECT, EnvValue::Path(PathBuf::from("native"))),
+    ]);
     Plan {
         program: hive_testkit::fake::args::program().unwrap_or_else(|why| panic!("{why:?}")),
         args: vec!["--session-id".into(), SESSION.into()],
-        env: EnvPlan {
-            remove: VARIABLES.to_vec(),
-            set: vec![
-                (HOME, EnvValue::Path(installed.folder().to_path_buf())),
-                // The name of the dialect, which a value of a path carries as its text.
-                (DIALECT, EnvValue::Path(PathBuf::from("native"))),
-            ],
-        },
+        env,
         dir: home.folder().to_owned(),
         folder: home.folder().join("sessions").join("one"),
         session: ExternalId::from_reported(SESSION).expect("an id"),
