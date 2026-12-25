@@ -41,9 +41,11 @@ A provider says how much of a window is used, and never what one request took of
 
 The person lists their accounts in the order they should be used. Hive uses the first until it runs out, then the next, and so on down the list. When a window of an earlier account resets, new work goes back to it.
 
-<!-- sketch: not built yet, B31 -->
+The order stands in the accounts file as `order`, which names every account of the file once. It stands above the first `[[account]]`, since a key below one is a key of that account. Without it the accounts are used in the order in which the file lists them. What `[use]` leaves out has the value shown here, and a file without it has them all. `[use.provider.<name>]` holds what differs for one provider, and is refused where no account of the file is at that provider:
+
+<!-- sketch: not a definition -->
 ```toml
-# the order, in the accounts file that B31 grows   (syntax not final)
+# the order, in the accounts file, above the accounts that it names
 order = ["personal-max", "second-max", "api-work"]
 
 [use]
@@ -156,7 +158,7 @@ Hive therefore starts only the vendor's own tool, under a profile the person sig
 
 ## Sketch
 
-The accounts file is personal: Hive reads it in the home, `~/.hive/accounts.toml`, and refuses it inside a repository. Phase 1 reads each account with its id, its name, its provider, its kind and its tags, and each profile in which it is signed in on the node of the home, by its harness and its configuration directory. The `id` stays when the account is renamed, and Hive never writes it into the file: `hive check` gives a fresh id to write for an account without one, as for a project. A configuration directory is a folder written whole, or a folder below the person's folder written as `~/<names>`. One harness and one folder stand once in the file, as the file reads them, so that a profile is of one account; where two spellings of the file resolve to one folder, the first profile stands. A profile has no key where its folder does not resolve, or lies on another share or machine than the home and the person's folder, since [a path in a file](project.md#sketch) makes Hive contact no other machine: the daemon says how many have none.
+The accounts file is personal: Hive reads it in the home, `~/.hive/accounts.toml`, and refuses it inside a repository. It holds each account with its id, its name, its provider, its kind and its tags, and each profile in which it is signed in, by its harness and its configuration directory. A profile is of the node of the home, or of the other node that it names. The `id` stays when the account is renamed, and Hive never writes it into the file: `hive check` gives a fresh id to write for an account without one, as for a project. A configuration directory is a folder written whole, or a folder below the person's folder written as `~/<names>`. One harness and one folder stand once for each node in the file, as the file reads them, so that a profile is of one account; where two spellings of the file resolve to one folder, the first profile stands. A profile has no key where its folder does not resolve, or lies on another share or machine than the home and the person's folder, since [a path in a file](project.md#sketch) makes Hive contact no other machine: the daemon says how many have none.
 
 ```toml
 # ~/.hive/accounts.toml
@@ -174,12 +176,21 @@ tags = ["personal"]
 
 The reader of the file derives the key of each profile by the one function in hive-core, from the folder as the file system of the node resolves it, as `hive setup claude` does for the key that it writes into the status line. A reading of the status line of a session that the person started by hand names the key of its profile, so it can be read as the limits of the account whose profile has that key. Without the file such a reading reaches no account but the one that a report of its session names.
 
-Block B31 grows the file: profiles on other nodes, an API account with the handle of its key and a budget, and the order above. A profile that names a node is refused until then, and so is every other key that B31 adds.
+An API account names the handle of its key and never the key: a value that is no handle is refused, and the message does not repeat it. A subscription names none, since its login stays where the harness put it. `budget_per_day_usd` is the most that a day on the account may cost. A file with the order, the rules and both kinds of account:
 
-<!-- sketch: not built yet, B31 -->
 ```toml
-# what B31 adds to the accounts file   (syntax not final)
+# ~/.hive/accounts.toml
+order = ["personal-max", "api-work"]
+
+[use]
+new_sessions_until = "85%"
+
+# what differs for one provider
+[use.provider.anthropic]
+between_subscriptions = "never"
+
 [[account]]
+id = "0193a5b2-7c00-7abc-8def-0123456789ad"
 name = "personal-max"
 provider = "anthropic"
 kind = "subscription"
@@ -191,6 +202,7 @@ tags = ["personal"]
   config_dir = "~/.claude-personal"
 
 [[account]]
+id = "0193a5b2-7c00-7abc-8def-0123456789ae"
 name = "api-work"
 provider = "anthropic"
 kind = "api"

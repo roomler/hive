@@ -5,12 +5,34 @@
   "type": "object",
   "properties": {
     "account": {
-      "description": "The accounts, in the person's order.",
+      "description": "The accounts, in the person's order where `order` gives no other.",
       "type": "array",
       "default": [],
       "items": {
         "$ref": "#/definitions/AccountEntry"
       }
+    },
+    "order": {
+      "description": "The names of the accounts in the person's order, each once. Without it the order of the file\nstands. It stands above the first `[[account]]`, since a key below one is a key of that account.",
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "$ref": "#/definitions/AccountName"
+      },
+      "uniqueItems": true
+    },
+    "use": {
+      "description": "The rules for using the accounts.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/UseEntry"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
   },
   "additionalProperties": false,
@@ -19,11 +41,33 @@
       "description": "An account as the file writes it.",
       "type": "object",
       "properties": {
+        "budget_per_day_usd": {
+          "description": "The most that a day on it may cost, in US dollars.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Amount"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "id": {
           "description": "The account's id. Read as text, so that an account without one, or with another text, is\ntold what to write.",
           "allOf": [
             {
               "$ref": "#/definitions/AccountId"
+            }
+          ]
+        },
+        "key": {
+          "description": "The handle of the key of an API account, `vault:<names>`, and never the key. Read as text, so\nthat a value that is no handle is said to be none.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Handle"
+            },
+            {
+              "type": "null"
             }
           ]
         },
@@ -109,8 +153,68 @@
       },
       "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
     },
+    "Amount": {
+      "description": "An amount of US dollars as a file writes it: a whole number, a decimal, or a decimal text. The\nproject's limits and the price table read money so. It is read by hand, with one message for\nevery value that is none: \"an amount of US dollars, as 40, 0.3 or \\\"0.30\\\"\".",
+      "anyOf": [
+        {
+          "description": "A whole number of dollars.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        {
+          "description": "A decimal, read by its shortest spelling.",
+          "type": "number",
+          "format": "double"
+        },
+        {
+          "description": "A decimal text, as `\"0.30\"`.",
+          "type": "string"
+        }
+      ]
+    },
+    "BetweenSubscriptions": {
+      "description": "What happens before a move from a subscription that is used up to another one of the same\nprovider.",
+      "oneOf": [
+        {
+          "description": "The person is asked, once per window, and nothing moves before the answer.",
+          "type": "string",
+          "const": "ask"
+        },
+        {
+          "description": "The work goes on there without a question.",
+          "type": "string",
+          "const": "auto"
+        },
+        {
+          "description": "The other subscriptions of the provider are skipped.",
+          "type": "string",
+          "const": "never"
+        }
+      ]
+    },
+    "Handle": {
+      "description": "A reference to a secret that a text carries in place of the value, such as\n`vault:client/reports-db`. It names the secret and never holds it. A leaf type.\n\n`vault:` and one or more names joined by `/`, each name as the name types spell them, 256\ncharacters at most in all. Serialised as the text.",
+      "type": "string",
+      "maxLength": 256,
+      "minLength": 7,
+      "not": {
+        "pattern": "(?:^vault:|/)(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:/|$)"
+      },
+      "pattern": "^vault:[a-z0-9][a-z0-9_-]{0,63}(?:/[a-z0-9][a-z0-9_-]{0,63})*$"
+    },
     "HarnessName": {
       "description": "The name of a harness: an agent program that Hive drives from outside, such as\n`claude-code`.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "LandscapeName": {
+      "description": "The name the person gave a thing in a landscape file: a landscape, a node, a VPN or a\ntunnel, such as `app-vm` or `corp`. It is never a host name or an address, which stay in\nthe file (`docs/concepts/node-and-landscape.md`).",
       "type": "string",
       "maxLength": 64,
       "minLength": 1,
@@ -134,6 +238,17 @@
               "$ref": "#/definitions/HarnessName"
             }
           ]
+        },
+        "node": {
+          "description": "Another node, by the name the person gives it. A profile without it is of the node of the\nhome.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/LandscapeName"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -152,6 +267,39 @@
       },
       "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
     },
+    "ProviderUse": {
+      "description": "What differs for a provider, as the file writes it.",
+      "type": "object",
+      "properties": {
+        "between_subscriptions": {
+          "description": "What happens before a move between two subscriptions of this provider.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/BetweenSubscriptions"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "between_subscriptions"
+      ]
+    },
+    "Strategy": {
+      "description": "How an account is chosen for a new session.",
+      "oneOf": [
+        {
+          "description": "The first account of the person's order that has headroom.",
+          "type": "string",
+          "const": "priority"
+        },
+        {
+          "description": "The emptiest account, whatever the order.",
+          "type": "string",
+          "const": "most-headroom"
+        }
+      ]
+    },
     "Tag": {
       "description": "A free label on a Hive object, such as `work` on an account. A project narrows the accounts\nit may use by tag, so that a file in a repository names a tag and never an account.",
       "type": "string",
@@ -161,6 +309,89 @@
         "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
       },
       "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "UseEntry": {
+      "description": "The table `[use]` as the file writes it. What it leaves out is as [`Using::default`] says.",
+      "type": "object",
+      "properties": {
+        "between_subscriptions": {
+          "description": "What happens before a move from a subscription that is used up to another one of the same\nprovider.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BetweenSubscriptions"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "new_sessions_until": {
+          "description": "The share of any window of an account from which on new sessions go to the next account, as\n`90%`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "pattern": "^(?:[1-9][0-9]?|100)%$"
+        },
+        "provider": {
+          "description": "What differs for a provider, by its name.",
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[a-z0-9][a-z0-9_-]{0,63}$": {
+              "$ref": "#/definitions/ProviderUse"
+            }
+          }
+        },
+        "rotate_at": {
+          "description": "The share of any window of an account from which on its agents are rotated to the next\naccount, as `96%`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "pattern": "^(?:[1-9][0-9]?|100)%$"
+        },
+        "strategy": {
+          "description": "How an account is chosen for a new session.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Strategy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "when_all_used": {
+          "description": "What happens when the whole order is used up.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/WhenAllUsed"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "WhenAllUsed": {
+      "description": "What happens when the whole order is used up.",
+      "oneOf": [
+        {
+          "description": "The work is held until an account has headroom again.",
+          "type": "string",
+          "const": "wait"
+        },
+        {
+          "description": "The person is asked.",
+          "type": "string",
+          "const": "ask"
+        }
+      ]
     }
   }
 }

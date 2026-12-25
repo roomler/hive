@@ -1,8 +1,14 @@
-//! The accounts file: `~/.hive/accounts.toml`, the person's list of accounts and of the profiles in
-//! which each is signed in, as far as phase 1 reads it. Block B11 reads this part first, and block
-//! B31 grows the kind: profiles on other nodes, an API key named by a handle, a budget, the order.
+//! The accounts file: `~/.hive/accounts.toml`, the person's list of accounts, the profiles in which
+//! each is signed in, their order, and the rules for using them. Hive reads it and never writes it.
 //!
 //! ```toml
+//! order = ["personal-max", "api-work"]
+//!
+//! [use]
+//! new_sessions_until = "90%"
+//! rotate_at = "96%"
+//! between_subscriptions = "ask"
+//!
 //! [[account]]
 //! id = "019af463-8f9b-7001-8203-040506070809"
 //! name = "personal-max"
@@ -13,30 +19,47 @@
 //!   [[account.profile]]
 //!   harness = "claude-code"
 //!   config_dir = "~/.claude-personal"
+//!
+//! [[account]]
+//! id = "019af463-8f9b-7002-8203-040506070809"
+//! name = "api-work"
+//! provider = "anthropic"
+//! kind = "api"
+//! key = "vault:anthropic/work"
+//! budget_per_day_usd = 60
 //! ```
 //!
 //! # Rules of the file
 //!
 //! - The file is personal: the loader refuses it inside a repository, where it would name
 //!   somebody's accounts in a file that others read, and reads it in the home alone.
+//! - `order` names each account of the file once, in the order in which they are used. Without it
+//!   the order of the file stands. A list that leaves an account out is refused, since every reader
+//!   takes the place of an account in the list for its place in the order. It stands above the first
+//!   `[[account]]`, since a key below one is a key of that account.
+//! - `[use]` holds the rules for using them ([`Using`]), and each key that it leaves out has its
+//!   default. `[use.provider.<name>]` holds what differs for one provider, which is that of an account
+//!   of the file.
 //! - `id` is the account's id, a UUID in its canonical spelling, and is required. It stays when
 //!   the account is renamed, and Hive never writes it into the file: `hive check` prints a fresh id
 //!   for an account without one, as for a project.
 //! - `name` is the person's name for the account (`AccountName`), `provider` the provider's name,
 //!   `kind` is `subscription` or `api`, and `tags` are names, each once. No id and no name stands
 //!   twice in the file.
+//! - `key` is the handle of the key of an API account, and never the key: a value that is no handle
+//!   is refused and not repeated. A subscription has none, since its login stays where the harness
+//!   put it. `budget_per_day_usd` is the most that a day on the account may cost.
 //! - Each `[[account.profile]]` names its harness and its configuration directory, `config_dir`:
-//!   a folder written whole, or a folder below the person's folder written as `~/<names>`. A
-//!   profile is of the node of the home in phase 1, so a profile that names a `node` is refused:
-//!   profiles on other nodes come with B31, as does every other key that B31 adds, which is no
-//!   key of this build. One harness and one folder stand once in the file as the file reads them,
-//!   so that `~/.claude` and `~\.claude` are one folder, and a profile is of one account.
+//!   a folder written whole, or a folder below the person's folder written as `~/<names>`. It is of
+//!   the node of the home, or of the other node that `node` names; a profile of this node names
+//!   none. One harness and one folder stand once for each node, as the file reads them, so that
+//!   `~/.claude` and `~\.claude` are one folder, and a profile is of one account.
 //!
 //! # The key of a profile
 //!
 //! A source that sees a session and not its account, as a status line does, names the profile of
 //! the session by its key (`ProfileKey`), which `hive setup claude` writes into the status line.
-//! [`keys`] derives the key of each profile of the file the same way: the one function of
+//! [`keys`] derives the key of each profile of the node of the home the same way: the one function of
 //! `hive-core`, `ProfileKey::derive`, over the node of the home, the harness and the folder as the
 //! file system of the node resolves it. The caller gives the resolver, since this crate reads no
 //! file system beyond the files of its kinds: the daemon gives the one by which it resolves the
@@ -49,6 +72,8 @@
 use std::path::{Path, PathBuf};
 
 use hive_core::account::{Account, AccountFields, AccountKind, AccountName, ProviderName, Tag};
+use hive_core::cost::Money;
+use hive_core::handle::Handle;
 use hive_core::id::{AccountId, NodeId, ProfileKey};
 use hive_core::name::{HarnessName, LandscapeName};
 use hive_core::place::Folder;
@@ -62,10 +87,12 @@ use crate::kind::{FileOf, Kind, Layout, Pattern};
 use crate::place::Places;
 use crate::problem::{Code, Problem};
 use crate::registry::{Origin, Snapshot};
+use crate::value::Amount;
 
 mod using;
 
-pub use using::{BetweenSubscriptions, Strategy, Using, WhenAllUsed};
+use using::using_of;
+pub use using::{BetweenSubscriptions, ProviderUse, Strategy, UseEntry, Using, WhenAllUsed};
 
 /// The name of the accounts file in the home.
 pub const ACCOUNTS_FILE: &str = "accounts.toml";
@@ -93,7 +120,17 @@ impl Kind for AccountsKind {
     fn make(&self, fields: AccountsFile, file: &FileOf<'_>) -> Result<Accounts, Vec<Problem>> {
         let mut problems = Vec::new();
         let mut listed: Vec<Listed> = Vec::new();
-        let mut folders: Vec<(HarnessName, ConfigDir)> = Vec::new();
+        let mut folders: Vec<Written> = Vec::new();
+        let providers: Vec<ProviderName> = (fields.accounts.iter())
+            .map(|entry| entry.provider.clone())
+            .collect();
+        let using = using_of(
+            fields.using.unwrap_or_default(),
+            &providers,
+            "use",
+            file,
+            &mut problems,
+        );
         for (index, entry) in fields.accounts.into_iter().enumerate() {
             let at = Places::item("account", index);
             let Some(one) = listed_of(entry, &at, file, &mut folders, &mut problems) else {
@@ -121,8 +158,14 @@ impl Kind for AccountsKind {
                 listed.push(one);
             }
         }
+        // An account with a problem of its own is not listed, and the order is not held against it.
+        if problems.is_empty()
+            && let Some(order) = fields.order
+        {
+            in_order(&mut listed, &order, file, &mut problems);
+        }
         if problems.is_empty() {
-            Ok(Accounts { listed })
+            Ok(Accounts { listed, using })
         } else {
             Err(problems)
         }
@@ -130,16 +173,23 @@ impl Kind for AccountsKind {
 }
 
 /// The accounts file as it is written.
-#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AccountsFile {
-    /// The accounts, in the person's order.
+    /// The names of the accounts in the person's order, each once. Without it the order of the file
+    /// stands. It stands above the first `[[account]]`, since a key below one is a key of that account.
+    #[schemars(extend("uniqueItems" = true))]
+    pub order: Option<Vec<AccountName>>,
+    /// The rules for using the accounts.
+    #[serde(rename = "use")]
+    pub using: Option<UseEntry>,
+    /// The accounts, in the person's order where `order` gives no other.
     #[serde(default, rename = "account")]
     pub accounts: Vec<AccountEntry>,
 }
 
 /// An account as the file writes it.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AccountEntry {
     /// The account's id. Read as text, so that an account without one, or with another text, is
@@ -155,6 +205,12 @@ pub struct AccountEntry {
     /// The tags by which a project may use it.
     #[serde(default)]
     pub tags: Vec<Tag>,
+    /// The handle of the key of an API account, `vault:<names>`, and never the key. Read as text, so
+    /// that a value that is no handle is said to be none.
+    #[schemars(with = "Option<Handle>")]
+    pub key: Option<String>,
+    /// The most that a day on it may cost, in US dollars.
+    pub budget_per_day_usd: Option<Amount>,
     /// The profiles in which it is signed in.
     #[serde(default, rename = "profile")]
     pub profiles: Vec<ProfileEntry>,
@@ -164,11 +220,9 @@ pub struct AccountEntry {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileEntry {
-    /// A node, by the name the person gives it. Refused in phase 1, where a profile is of the
-    /// node of the home: profiles on other nodes come with B31. It is read so that the file says
-    /// so, and it is no key of the schema yet.
+    /// Another node, by the name the person gives it. A profile without it is of the node of the
+    /// home.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(skip)]
     pub node: Option<LandscapeName>,
     /// The harness it is signed in for.
     pub harness: HarnessName,
@@ -180,8 +234,10 @@ pub struct ProfileEntry {
 /// What the accounts file defines: the accounts in the person's order, each with its profiles.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Accounts {
-    /// The accounts, in the order of the file.
+    /// The accounts, in the person's order.
     pub listed: Vec<Listed>,
+    /// The person's rules for using them.
+    pub using: Using,
 }
 
 /// One account of the file, with its profiles.
@@ -191,9 +247,16 @@ pub struct Listed {
     pub account: Account,
     /// The profiles in which it is signed in, on the node of the home, in the order of the file.
     pub profiles: Vec<ListedProfile>,
+    /// The profiles in which it is signed in on other nodes, each with the name of its node, in the
+    /// order of the file. Their folders lie there, and nothing here asks for them.
+    pub elsewhere: Vec<(LandscapeName, ListedProfile)>,
+    /// The handle of the key of an API account, where the file names one.
+    pub key: Option<Handle>,
+    /// The most that a day on it may cost, where the file says so.
+    pub budget_per_day: Option<Money>,
 }
 
-/// A profile of an account on the node of the home.
+/// A profile of an account on one node.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ListedProfile {
     /// The harness it is signed in for.
@@ -252,6 +315,43 @@ impl ConfigDir {
     }
 }
 
+/// A profile that stands in the file: its node, where it names one, its harness and its folder.
+type Written = (Option<LandscapeName>, HarnessName, ConfigDir);
+
+/// Puts the accounts into the order that the file writes, which names each of them once.
+fn in_order(
+    listed: &mut [Listed],
+    order: &[AccountName],
+    file: &FileOf<'_>,
+    problems: &mut Vec<Problem>,
+) {
+    for (index, name) in order.iter().enumerate() {
+        let at = Places::item("order", index);
+        if order[..index].contains(name) {
+            problems.push(file.problem(
+                &at,
+                Code::DuplicateName,
+                "an account stands once in `order`",
+            ));
+        } else if listed.iter().all(|one| one.account.name != *name) {
+            problems.push(file.problem(
+                &at,
+                Code::WrongValue,
+                "expected the `name` of an account of this file",
+            ));
+        }
+    }
+    let place = |one: &Listed| order.iter().position(|name| *name == one.account.name);
+    if listed.iter().any(|one| place(one).is_none()) {
+        problems.push(file.problem(
+            "order",
+            Code::WrongValue,
+            "`order` names every account of the file: add those that are missing, at the end where they are to be used last",
+        ));
+    }
+    listed.sort_by_key(place);
+}
+
 /// An account of the file made from its entry, with the problems of the entry, or `None` where it
 /// has one. The folders of the profiles listed before it are given, so that one harness and one
 /// folder stand once.
@@ -259,7 +359,7 @@ fn listed_of(
     entry: AccountEntry,
     at: &str,
     file: &FileOf<'_>,
-    folders: &mut Vec<(HarnessName, ConfigDir)>,
+    folders: &mut Vec<Written>,
     problems: &mut Vec<Problem>,
 ) -> Option<Listed> {
     let before = problems.len();
@@ -297,17 +397,39 @@ fn listed_of(
         }
     }
     tags.sort();
+    let key = entry.key.and_then(|text| {
+        let at = Places::key(at, "key");
+        if entry.kind == AccountKind::Subscription {
+            problems.push(file.problem(
+                &at,
+                Code::WrongValue,
+                "a subscription has no key: its login stays where the harness put it, and Hive starts the harness in its profile",
+            ));
+            return None;
+        }
+        match file.handle(&at, &text) {
+            Ok(handle) => Some(handle),
+            Err(problem) => {
+                problems.push(problem);
+                None
+            }
+        }
+    });
+    let budget_per_day = entry.budget_per_day_usd.and_then(|amount| {
+        let money = amount.money().ok();
+        if money.is_none() {
+            problems.push(file.problem(
+                &Places::key(at, "budget_per_day_usd"),
+                Code::WrongValue,
+                "expected an amount of US dollars, as 40, 0.3 or \"0.30\"",
+            ));
+        }
+        money
+    });
     let mut profiles = Vec::new();
+    let mut elsewhere = Vec::new();
     for (index, profile) in entry.profiles.into_iter().enumerate() {
         let at = Places::item(&Places::key(at, "profile"), index);
-        if profile.node.is_some() {
-            problems.push(file.problem(
-                &Places::key(&at, "node"),
-                Code::NotBuilt,
-                "profiles on other nodes come with B31: a profile of this build is of the node of the home, and names no node",
-            ));
-            continue;
-        }
         let Some(config_dir) = ConfigDir::of(&profile.config_dir) else {
             problems.push(file.problem(
                 &Places::key(&at, "config_dir"),
@@ -317,20 +439,28 @@ fn listed_of(
             continue;
         };
         // One folder once as the file reads it: `~/.claude` and `~\.claude` are one folder.
-        let written = (profile.harness.clone(), config_dir.clone());
+        let written = (
+            profile.node.clone(),
+            profile.harness.clone(),
+            config_dir.clone(),
+        );
         if folders.contains(&written) {
             problems.push(file.problem(
                 &Places::key(&at, "config_dir"),
                 Code::DuplicateName,
-                "a folder of a harness is the profile of one account, and stands once in the file",
+                "a folder of a harness on a node is the profile of one account, and stands once in the file",
             ));
             continue;
         }
         folders.push(written);
-        profiles.push(ListedProfile {
+        let listed = ListedProfile {
             harness: profile.harness,
             config_dir,
-        });
+        };
+        match profile.node {
+            Some(node) => elsewhere.push((node, listed)),
+            None => profiles.push(listed),
+        }
     }
     let id = id?;
     if problems.len() > before {
@@ -345,7 +475,13 @@ fn listed_of(
         tags,
     })
     .ok()?;
-    Some(Listed { account, profiles })
+    Some(Listed {
+        account,
+        profiles,
+        elsewhere,
+        key,
+        budget_per_day,
+    })
 }
 
 /// The accounts file of the home in a snapshot, or `None` where the home has none or it never
@@ -417,6 +553,7 @@ mod tests {
     use crate::file::Memory;
     use crate::kind::Kinds;
     use crate::registry::load;
+    use hive_core::account::Share;
 
     const A: &str = "019af463-8f9b-7001-8203-040506070809";
     const B: &str = "019af463-8f9b-7002-8203-040506070809";
@@ -525,6 +662,67 @@ mod tests {
         assert_eq!(records, [id(B), id(A)]);
     }
 
+    /// The whole file: the order that it writes, the rules for using the accounts, a profile on
+    /// another node, which has no key here, an API account with the handle of its key, and a budget.
+    #[test]
+    fn the_order_the_rules_and_the_settings_of_each_account_load() {
+        let text = format!(
+            "order = [\"work-api\", \"personal-max\"]\n\n[use]\nstrategy = \"most-headroom\"\nnew_sessions_until = \"85%\"\nrotate_at = \"100%\"\nbetween_subscriptions = \"never\"\nwhen_all_used = \"ask\"\n\n[use.provider.rival]\nbetween_subscriptions = \"auto\"\n\n{}\n{}",
+            account(
+                A,
+                "personal-max",
+                "\n  [[account.profile]]\n  harness = \"claude-code\"\n  config_dir = \"/kept\"\n\n  [[account.profile]]\n  node = \"laptop\"\n  harness = \"claude-code\"\n  config_dir = \"/kept\"\n"
+            ),
+            account(
+                B,
+                "work-api",
+                "key = \"vault:maker/work\"\nbudget_per_day_usd = 60\n"
+            )
+            .replace("subscription", "api")
+            .replace("anthropic", "rival"),
+        );
+        let snapshot = loaded(&text, None);
+        assert_eq!(said(&snapshot), []);
+        let read = of(&snapshot).expect("the file loads");
+        let [api, personal] = &read.listed[..] else {
+            panic!("two accounts");
+        };
+        assert_eq!(api.account.id, id(B), "the order that the file writes");
+        assert_eq!(
+            api.key.as_ref().map(Handle::as_str),
+            Some("vault:maker/work")
+        );
+        assert_eq!(api.budget_per_day, Money::from_micros(60_000_000).ok());
+        assert_eq!(personal.profiles.len(), 1);
+        assert_eq!(personal.elsewhere.len(), 1);
+        assert_eq!(personal.elsewhere[0].0.as_str(), "laptop");
+        let keys = keys(&snapshot, node(), None, &|folder| Some(folder.clone()));
+        assert_eq!(keys.len(), 1, "a profile of another node has no key here");
+
+        let provider = |name: &str| name.parse().unwrap_or_else(|_| panic!("a provider"));
+        assert_eq!(
+            read.using,
+            Using {
+                strategy: Strategy::MostHeadroom,
+                new_sessions_until: Share::at_most_whole(850_000),
+                rotate_at: Share::WHOLE,
+                between: BetweenSubscriptions::Never,
+                between_at: [(provider("rival"), BetweenSubscriptions::Auto)].into(),
+                when_all_used: WhenAllUsed::Ask,
+            }
+        );
+        // A file that writes no rule has the defaults, the question before a move among them.
+        let snapshot = loaded(&account(A, "personal-max", ""), None);
+        let using = &of(&snapshot).expect("the file loads").using;
+        assert_eq!(*using, Using::default());
+        assert_eq!(
+            using.between(&provider("anthropic")),
+            BetweenSubscriptions::Ask
+        );
+        assert_eq!(using.new_sessions_until, Share::at_most_whole(900_000));
+        assert_eq!(using.rotate_at, Share::at_most_whole(960_000));
+    }
+
     #[test]
     fn a_home_without_the_file_has_no_accounts_and_no_keys() {
         let memory = Memory::new();
@@ -571,14 +769,17 @@ mod tests {
                 vec![(6, 19, Code::DuplicateName)],
             ),
             (
-                account(
-                    A,
-                    "personal-max",
-                    &profile(
-                        "  node = \"secret-word\"\n  harness = \"claude-code\"\n  config_dir = \"~/.claude\"\n",
-                    ),
-                ),
-                vec![(8, 3, Code::NotBuilt)],
+                account(A, "personal-max", "key = \"vault:maker/work\"\n"),
+                vec![(6, 1, Code::WrongValue)],
+            ),
+            (
+                account(A, "personal-max", "key = \"secret-word\"\n")
+                    .replace("subscription", "api"),
+                vec![(6, 1, Code::NotAHandle)],
+            ),
+            (
+                account(A, "personal-max", "budget_per_day_usd = \"secret-word\"\n"),
+                vec![(6, 22, Code::WrongValue)],
             ),
             (
                 account(
@@ -641,11 +842,61 @@ mod tests {
                 vec![(8, 1, Code::DuplicateName)],
             ),
             (
-                account(A, "personal-max", "").replace(
-                    "[[account]]\n",
-                    "order = [\"secret-word\"]\n\n[[account]]\n",
+                format!(
+                    "order = [\"secret-word\"]\n{}",
+                    account(A, "personal-max", "")
                 ),
-                vec![(1, 1, Code::UnknownKey)],
+                vec![(1, 10, Code::WrongValue), (1, 1, Code::WrongValue)],
+            ),
+            (
+                format!(
+                    "order = [\"personal-max\", \"personal-max\"]\n{}",
+                    account(A, "personal-max", "")
+                ),
+                vec![(1, 26, Code::DuplicateName)],
+            ),
+            (
+                format!(
+                    "[use]\nrotate_at = \"secret-word\"\n{}",
+                    account(A, "a", "")
+                ),
+                vec![(2, 1, Code::WrongValue)],
+            ),
+            (
+                "[use]\nstrategy = \"secret-word\"\n".to_owned(),
+                vec![(2, 12, Code::WrongValue)],
+            ),
+            (
+                "[use]\nnew_sessions_until = \"97%\"\n".to_owned(),
+                vec![(2, 1, Code::WrongValue)],
+            ),
+            (
+                "[use]\nrotate_at = \"80%\"\n".to_owned(),
+                vec![(2, 1, Code::WrongValue)],
+            ),
+            (
+                format!(
+                    "[use.provider.secret-word]\nbetween_subscriptions = \"never\"\n{}",
+                    account(A, "personal-max", "")
+                ),
+                vec![(1, 15, Code::WrongValue)],
+            ),
+            // One folder of one harness twice on another node.
+            (
+                account(
+                    A,
+                    "personal-max",
+                    &format!(
+                        "{}{}",
+                        profile(
+                            "  node = \"laptop\"\n  harness = \"claude-code\"\n  config_dir = \"/kept\"\n"
+                        ),
+                        profile(
+                            "  node = \"laptop\"\n  harness = \"claude-code\"\n  config_dir = \"/kept\"\n"
+                        ),
+                    ),
+                ),
+                vec![(15, 3, Code::DuplicateName)],
             ),
         ];
         for (text, expected) in cases {
@@ -662,6 +913,31 @@ mod tests {
                     problem.message
                 );
             }
+        }
+    }
+
+    /// A share is written as a text from `1%` to `100%`. Every other value is refused at its line with what
+    /// one looks like, whatever its type, and both shares may be the same.
+    #[test]
+    fn a_share_that_is_none_is_told_what_one_looks_like() {
+        for value in [
+            "\"0%\"", "\"101%\"", "\"90\"", "\"05%\"", "\"\"", "90", "0.9", "true",
+        ] {
+            for key in ["new_sessions_until", "rotate_at"] {
+                let snapshot = loaded(&format!("[use]\n{key} = {value}\n"), None);
+                let said: Vec<_> = (snapshot.problems().iter())
+                    .map(|problem| (problem.line, problem.code, problem.message.as_str()))
+                    .collect();
+                let expected = "expected a share of a window from `1%` to `100%`, as `90%`";
+                assert_eq!(said, [(2, Code::WrongValue, expected)], "{key} = {value}");
+            }
+        }
+        for same in ["1%", "9%", "10%", "95%", "100%"] {
+            let text = format!("[use]\nnew_sessions_until = \"{same}\"\nrotate_at = \"{same}\"\n");
+            let snapshot = loaded(&text, None);
+            assert_eq!(said(&snapshot), [], "{same}");
+            let using = &of(&snapshot).expect("the file loads").using;
+            assert_eq!(using.new_sessions_until, using.rotate_at, "{same}");
         }
     }
 
