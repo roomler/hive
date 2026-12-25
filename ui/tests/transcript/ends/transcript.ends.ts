@@ -347,7 +347,7 @@ test("a jump holds against the glide of the key before it, and any move of the p
       })`);
     assert.ok((await steps("")) <= 2, "the jump holds");
     assert.ok((await steps("", TO_END)) <= 2, "the click that begins a jump does not end its hold");
-    for (const move of ['press("ArrowUp");', ...["wheel", "touchstart", "pointerdown", "click"].map((kind) => `document.body.dispatchEvent(new Event("${kind}", { bubbles: true }));`)]) {
+    for (const move of ['press("ArrowUp");', ...[["Event", "wheel"], ["Event", "touchstart"], ["PointerEvent", "pointerdown"], ["MouseEvent", "click"]].map(([of, kind]) => `document.body.dispatchEvent(new ${of}("${kind}", { bubbles: true }));`)]) {
       assert.ok((await steps(move)) > 200, `the page goes with the person after ${move}`);
     }
     // A move of which the browser tells nothing waits for the end of the hold.
