@@ -38,8 +38,9 @@ pub struct Ask {
     pub turn: Option<TurnId>,
     /// What passes.
     pub subject: Subject,
-    /// What the harness lets the answer do at this point. The list takes no more than the most
-    /// that the point lets an answer do ([`Point::most`]), whatever this says.
+    /// What the harness lets the answer do at this point, and whether whoever asks can start a use of
+    /// a template. The list takes no more than the most that the point lets an answer do
+    /// ([`Point::most`]), whatever this says.
     pub can: Can,
     /// What a worker will start on by the call that passes, where that call spawns one and whoever
     /// asks looked for it. `None` of every other ask, and of one that nobody looked for.
@@ -253,12 +254,13 @@ pub enum Typed {
     Nobody,
 }
 
-/// What the harness lets the answer do at a point, from its adapter's declaration. The default
-/// lets the answer do nothing but let it pass.
+/// What the answer may do at a point: what the harness lets it do, from its adapter's declaration,
+/// and whether whoever asks can start a use of a template. The default lets the answer do nothing
+/// but let it pass.
 ///
 /// An answer never holds more than its point can take: no refusal where it cannot refuse, no hold
-/// where it cannot hold, no rewrite where it cannot rewrite, and no context where it cannot add
-/// context.
+/// where it cannot hold, no rewrite where it cannot rewrite, no context where it cannot add
+/// context, and no template to start where whoever asks can start none.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
 #[non_exhaustive]
 pub struct Can {
@@ -271,16 +273,31 @@ pub struct Can {
     pub rewrite: bool,
     /// Add context for the agent.
     pub add_context: bool,
+    /// Ask for a use of a template: whoever asks can start one, and holds what passes until it
+    /// ended ([`Done::Starts`](super::Done::Starts)). A hook never can, since the harness waits
+    /// for it. Whoever holds the state of a run or of an agent can, at a point of minutes.
+    pub start: bool,
 }
 
 impl Can {
-    /// What a point lets the answer do.
+    /// What a point lets the answer do, where whoever asks can start no template.
     pub const fn new(refuse: bool, hold: bool, rewrite: bool, add_context: bool) -> Self {
         Self {
             refuse,
             hold,
             rewrite,
             add_context,
+            start: false,
+        }
+    }
+
+    /// This, where whoever asks can start a use of a template and holds what passes until it ended
+    /// ([`Can::start`]).
+    #[must_use]
+    pub const fn starting(self) -> Self {
+        Self {
+            start: true,
+            ..self
         }
     }
 
@@ -291,6 +308,7 @@ impl Can {
             hold: self.hold && other.hold,
             rewrite: self.rewrite && other.rewrite,
             add_context: self.add_context && other.add_context,
+            start: self.start && other.start,
         }
     }
 
@@ -300,5 +318,6 @@ impl Can {
             && (!self.hold || other.hold)
             && (!self.rewrite || other.rewrite)
             && (!self.add_context || other.add_context)
+            && (!self.start || other.start)
     }
 }

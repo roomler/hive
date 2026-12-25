@@ -250,9 +250,11 @@ pub enum Asked {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Done {
-    /// It was applied: the answer of the list holds it.
+    /// It was applied: the answer of the list holds it, or the use of the template that it asked
+    /// for began. What came of the use stands in `template.ran`.
     Applied,
-    /// The point or the harness cannot do it, so the answer goes on without it.
+    /// The point or the harness cannot do it, or no use of the template that it asked for began, so
+    /// the answer does not hold it.
     Unable,
     /// The list was not reached in time, and the answer is the one that the rule declared for an
     /// unreachable list.
