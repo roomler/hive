@@ -1140,12 +1140,13 @@ impl Grounds for OfPlaces {
 }
 
 /// What the daemon says of the problems of a snapshot, or `None` where it has none. It names how
-/// many there are, and never what a file holds.
+/// many there are, and never what a file holds. It says what becomes of a file that does not load: its last
+/// good definition stays, and at the start, or in a file that is new, there is none.
 fn problems_line(snapshot: &Snapshot) -> Option<String> {
     match snapshot.problems().len() {
         0 => None,
         problems => Some(format!(
-            "hive daemon: the definition files have {problems} problems, which hive check names; a file that no longer loads keeps its last good definition"
+            "hive daemon: the definition files have {problems} problems, which hive check names; a file that no longer loads keeps its last good definition, and one that never loaded does not hold"
         )),
     }
 }
