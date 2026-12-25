@@ -26,6 +26,7 @@ const MADE: &[&str] = &[
     "checkouts.json.broken",
     "commands.jsonl",
     "commands.jsonl.new",
+    "jobs-started/proposals",
     "daemon.lock",
     "hive-daemon-0badcafe.task.xml",
     "logs/daemon.log",
@@ -115,6 +116,7 @@ const THEIRS: &[&str] = &[
     "hive.db.before-7-1893.copy",
     "tui.json.old.new",
     "a.xml",
+    "jobs-started/letter.txt",
     "logs/letter.txt",
     "logs/daemon.old.log",
     "logs/daemon.0.log",
@@ -186,7 +188,7 @@ fn real(path: &str) -> Option<Vec<u8>> {
     } else if is("import/claude-code") {
         let folder = std::env::temp_dir().join("a sh\u{f6}p");
         format!("{0}\n{0}\n", folder.display())
-    } else if path == "import/claude-code.lock" {
+    } else if ["import/claude-code.lock", "jobs-started/proposals"].contains(&path) {
         String::new()
     } else if is("import/claude-code.memory") {
         r#"{"bindings":[],"handed":[],"marked":[]}"#.to_owned()
