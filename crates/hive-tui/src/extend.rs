@@ -18,7 +18,8 @@
 //!
 //! A panel that shows more than the page holds names a route ([`Panel::reads`]), which the cockpit asks
 //! with `GET` alone, and it is handed the answer ([`Panel::read`]). A panel that has to hear how its call
-//! ended stays open while the call is under way ([`PanelStep::Send`]).
+//! ended stays open while the call is under way ([`PanelStep::Send`]), and an extension hears it with the
+//! panel closed too ([`Extension::answered`]).
 //!
 //! An extension may give a conversation a field, in which the person writes to its session
 //! ([`Extension::field`]). A panel that the field opens closes to the conversation.
@@ -28,6 +29,9 @@
 //! was in sight ([`Panel::drawn`]): one that forgets it takes an answer to words that were on no
 //! frame, and nothing of the cockpit stops it.
 
+use hive_core::time::Timestamp;
+
+use crate::cockpit::Undone;
 use crate::load::Asked;
 use crate::page::Page;
 use crate::transcript::field::Field;
@@ -47,6 +51,20 @@ pub trait Extension: Sync {
     /// one has the place under that conversation ([`crate::transcript::field`]).
     fn field(&self, whose: Whose) -> Option<Box<dyn Field>> {
         let _ = whose;
+        None
+    }
+
+    /// Hears how a call ended, by its name ([`Ask::what`]), before the panel that sent it does and also where
+    /// that panel was closed. Every extension hears of every call, and answers for its own alone. Gives what
+    /// is said under that name in place of the words of the panel and of the cockpit, or `None` for those.
+    fn answered(&self, what: &str, answer: &Result<(), Undone>) -> Option<String> {
+        let _ = (what, answer);
+        None
+    }
+
+    /// Where it keeps words that the person wrote and that were not sent, as it follows "What you wrote", or
+    /// `None` where it keeps none. They are lost when Hive leaves, and a person who quits is told so once.
+    fn holds_words(&self) -> Option<&'static str> {
         None
     }
 }
@@ -138,6 +156,13 @@ pub trait Panel: Send {
     /// came, the cockpit says its own.
     fn taken(&self) -> Option<&'static str> {
         None
+    }
+
+    /// Hears when the next key was read from the terminal, before that key comes to [`Panel::on_key`] or
+    /// [`Panel::passed`]. A panel with a field tells by it a paste that a console gives as keys, all at
+    /// once, from a person who types.
+    fn read_at(&mut self, read: Timestamp) {
+        let _ = read;
     }
 
     /// What a key does. Esc closes every panel before it reaches this.

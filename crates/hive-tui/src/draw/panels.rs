@@ -132,6 +132,9 @@ fn too_small(pen: &mut Pen<'_>, width: u16, height: u16, shown: &Shown<'_>) {
         (_, Some(outcome)) if outcome.bad => {
             Some("What is said of a call waits for you until then.")
         }
+        (Some(Overlay::Conversation(..)), _) => {
+            Some("Until then no key does anything but esc and ctrl+c, which quits.")
+        }
         _ => None,
     };
     lines.extend(
