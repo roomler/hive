@@ -1123,7 +1123,8 @@ mod stand_ins {
                 !root.join("stage-r7").exists(),
                 "the clean after left the stage"
             );
-            assert!(root.exists() && root_stage.exists());
+            assert!(!root.exists(), "the clean after left the empty root");
+            assert!(root_stage.exists(), "the clean after ran as the superuser");
 
             let wanted: Vec<String> = (0..lines).flat_map(|_| drop.clone()).collect();
             assert_eq!(superuser.drops(), wanted, "{name}");

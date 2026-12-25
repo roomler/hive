@@ -50,7 +50,8 @@ fn profile(profile: &std::path::Path) -> (Vec<(OsString, OsString)>, PathBuf) {
 
 /// The clean before a run removes every stage of an earlier run under the root of the selftest,
 /// and the clean after it the stage of this run: each removes nothing else, a run of the selftest
-/// and a file beside them among it, and each finds a root that is not there and passes.
+/// and a file beside them among it, and each finds a root that is not there and passes. The clean
+/// after a run takes the root away with it once nothing else is in it, and nothing above it.
 #[test]
 fn the_clean_removes_the_stages_and_nothing_else() {
     let home = Home::new("remote-clean").expect("a home");
@@ -102,6 +103,20 @@ fn the_clean_removes_the_stages_and_nothing_else() {
     );
     run(Step::CleanBefore);
     assert_eq!(names(), ["other", "run-r1", "stage-file"]);
+    run(Step::CleanAfter);
+    assert_eq!(
+        names(),
+        ["other", "run-r1", "stage-file"],
+        "a root that holds anything stays"
+    );
+
+    fs::remove_dir_all(&root).expect("the root goes");
+    fs::create_dir_all(root.join("stage-r7").join("inside")).expect("a folder");
+    run(Step::CleanAfter);
+    assert!(
+        !root.exists(),
+        "the root that the fetch made goes with its last stage"
+    );
     assert!(place.join("beside").is_file());
 }
 
