@@ -16,7 +16,12 @@ Row `kind`. The current version of each kind of the ledger of kinds, by its gold
 | `account.skip_set` | account, version 1 | [crates/hive-core/golden/account.skip_set/v1.jsonl](../../crates/hive-core/golden/account.skip_set/v1.jsonl) | tested |
 | `agent.finished` | agent, version 2 | [crates/hive-core/golden/agent.finished/v2.jsonl](../../crates/hive-core/golden/agent.finished/v2.jsonl) | tested |
 | `agent.message_sent` | agent, version 1 | [crates/hive-core/golden/agent.message_sent/v1.jsonl](../../crates/hive-core/golden/agent.message_sent/v1.jsonl) | tested |
+| `agent.review_finished` | agent, version 1 | [crates/hive-core/golden/agent.review_finished/v1.jsonl](../../crates/hive-core/golden/agent.review_finished/v1.jsonl) | tested |
+| `agent.review_started` | agent, version 1 | [crates/hive-core/golden/agent.review_started/v1.jsonl](../../crates/hive-core/golden/agent.review_started/v1.jsonl) | tested |
 | `agent.started` | agent, version 1 | [crates/hive-core/golden/agent.started/v1.jsonl](../../crates/hive-core/golden/agent.started/v1.jsonl) | tested |
+| `agent.worker_allowed` | agent, version 1 | [crates/hive-core/golden/agent.worker_allowed/v1.jsonl](../../crates/hive-core/golden/agent.worker_allowed/v1.jsonl) | tested |
+| `agent.worker_messaged` | agent, version 1 | [crates/hive-core/golden/agent.worker_messaged/v1.jsonl](../../crates/hive-core/golden/agent.worker_messaged/v1.jsonl) | tested |
+| `agent.worker_refused` | agent, version 1 | [crates/hive-core/golden/agent.worker_refused/v1.jsonl](../../crates/hive-core/golden/agent.worker_refused/v1.jsonl) | tested |
 | `analysis.finding_recorded` | analysis, version 2 | [crates/hive-core/golden/analysis.finding_recorded/v2.jsonl](../../crates/hive-core/golden/analysis.finding_recorded/v2.jsonl) | tested |
 | `analysis.proposal_decided` | analysis, version 1 | [crates/hive-core/golden/analysis.proposal_decided/v1.jsonl](../../crates/hive-core/golden/analysis.proposal_decided/v1.jsonl) | tested |
 | `analysis.proposal_made` | analysis, version 2 | [crates/hive-core/golden/analysis.proposal_made/v2.jsonl](../../crates/hive-core/golden/analysis.proposal_made/v2.jsonl) | tested |
@@ -53,9 +58,13 @@ Row `kind`. The current version of each kind of the ledger of kinds, by its gold
 | `plan.rejected` | plan, version 1 | [crates/hive-core/golden/plan.rejected/v1.jsonl](../../crates/hive-core/golden/plan.rejected/v1.jsonl) | tested |
 | `route.checked` | route, version 1 | [crates/hive-core/golden/route.checked/v1.jsonl](../../crates/hive-core/golden/route.checked/v1.jsonl) | tested |
 | `rule.decided` | rule, version 2 | [crates/hive-core/golden/rule.decided/v2.jsonl](../../crates/hive-core/golden/rule.decided/v2.jsonl) | tested |
+| `run.bounded` | run, version 1 | [crates/hive-core/golden/run.bounded/v1.jsonl](../../crates/hive-core/golden/run.bounded/v1.jsonl) | tested |
 | `run.defined` | run, version 1 | [crates/hive-core/golden/run.defined/v1.jsonl](../../crates/hive-core/golden/run.defined/v1.jsonl) | tested |
 | `run.ended` | run, version 1 | [crates/hive-core/golden/run.ended/v1.jsonl](../../crates/hive-core/golden/run.ended/v1.jsonl) | tested |
+| `run.paused` | run, version 1 | [crates/hive-core/golden/run.paused/v1.jsonl](../../crates/hive-core/golden/run.paused/v1.jsonl) | tested |
+| `run.resumed` | run, version 1 | [crates/hive-core/golden/run.resumed/v1.jsonl](../../crates/hive-core/golden/run.resumed/v1.jsonl) | tested |
 | `run.started` | run, version 1 | [crates/hive-core/golden/run.started/v1.jsonl](../../crates/hive-core/golden/run.started/v1.jsonl) | tested |
+| `run.stopping` | run, version 1 | [crates/hive-core/golden/run.stopping/v1.jsonl](../../crates/hive-core/golden/run.stopping/v1.jsonl) | tested |
 | `schedule.fired` | schedule, version 1 | [crates/hive-core/golden/schedule.fired/v1.jsonl](../../crates/hive-core/golden/schedule.fired/v1.jsonl) | tested |
 | `secret.allowance_ended` | secret, version 1 | [crates/hive-core/golden/secret.allowance_ended/v1.jsonl](../../crates/hive-core/golden/secret.allowance_ended/v1.jsonl) | tested |
 | `secret.allowed` | secret, version 1 | [crates/hive-core/golden/secret.allowed/v1.jsonl](../../crates/hive-core/golden/secret.allowed/v1.jsonl) | tested |

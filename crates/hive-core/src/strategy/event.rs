@@ -5,6 +5,7 @@ use proptest::strategy::ValueTree;
 use proptest::test_runner::{Config, RngSeed, TestRunner};
 use serde_json::Value;
 
+use super::bounds::bounds_kinds;
 use super::budget::budget_kinds;
 use super::import::import_kinds;
 use super::log::log_kinds;
@@ -853,6 +854,7 @@ pub fn generators() -> Vec<Generator> {
     kinds.push(kind(order));
     kinds.extend(secret_kinds());
     kinds.extend(rule_kinds());
+    kinds.extend(bounds_kinds());
     kinds.extend(needs_kinds());
     kinds.extend(task_kinds());
     kinds.extend(plan_kinds());
@@ -876,13 +878,15 @@ pub fn generators() -> Vec<Generator> {
 pub const ALSO_HIVE: [&str; 3] = ["agent.started", "agent.finished", "session.ended"];
 
 /// The kinds that only Hive writes, by their stored names, as their doc comments and the pages
-/// say: the one place that names them. Such a kind has no key, but for Hive's report of the accepted
-/// changes that a session started with, and its events name the source `hive`. This is no check on a source when an event is made, since a source is an open name: the
+/// say: the one place that names them. Such a kind has no key, but for [`HIVE_KEYED`] and for Hive's
+/// report of the accepted changes that a session started with, and its events name the source `hive`.
+/// This is no check on a source when an event is made, since a source is an open name: the
 /// record of a workspace, the progress of an import, the events of a timer, the record of the
-/// definitions of a run, that report of the accepted changes, the confirmation and the lapse of standing rules, the confirmation of the
-/// templates, the turn of the setting steer, and the yes to lost events alone hold their source in
-/// their own checks.
-pub const ONLY_HIVE: [&str; 59] = [
+/// definitions of a run, that report of the accepted changes, the confirmation and the lapse of
+/// standing rules, the confirmation of the templates, the turn of the setting steer, the yes to lost
+/// events, and the bounds of a run with what they do to its workers alone hold their source in their
+/// own checks.
+pub const ONLY_HIVE: [&str; 68] = [
     "session.instructed",
     "session.launched",
     "placement.decided",
@@ -942,7 +946,20 @@ pub const ONLY_HIVE: [&str; 59] = [
     "secret.allowance_ended",
     "secret.file_allowed",
     "log.loss_accepted",
+    "run.bounded",
+    "run.paused",
+    "run.resumed",
+    "run.stopping",
+    "agent.worker_allowed",
+    "agent.worker_refused",
+    "agent.worker_messaged",
+    "agent.review_started",
+    "agent.review_finished",
 ];
+
+/// The kinds of [`ONLY_HIVE`] that are keyed by their occurrence: a call of a harness that Hive let
+/// through. The call is the harness's and has its id, and the answer is Hive's.
+pub const HIVE_KEYED: [&str; 2] = ["agent.worker_allowed", "agent.worker_messaged"];
 
 /// The named sources of a harness: every named source but Hive.
 pub const HARNESS_SOURCES: [Source; 5] = [

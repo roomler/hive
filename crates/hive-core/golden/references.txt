@@ -425,3 +425,20 @@ secret.allowance_ended /allowed EventId
 secret.file_allowed /answered NeedsYouId
 secret.file_allowed /project ProjectId
 log.loss_accepted /rows/#/id EventId
+run.bounded /roles/#/role RoleName definition of a role
+run.bounded /swarm/swarm SwarmName definition of a swarm
+run.bounded /swarm/version ExternalId label
+run.bounded /verify/#/by RoleName definition of a role
+run.bounded /verify/#/harness HarnessName definition of a harness, as the installation's adapters name it, or `other-family`
+run.bounded /verify/#/on RoleName definition of a role
+agent.worker_allowed /harness_id ExternalId join tool.called /harness_id
+agent.worker_allowed /role RoleName definition of a role
+agent.worker_refused /harness_id ExternalId join tool.called /harness_id
+agent.worker_refused /role(reported)/name ReportedName label
+agent.worker_refused /role(role)/role RoleName definition of a role
+agent.worker_refused /worker AgentId
+agent.worker_messaged /harness_id ExternalId join tool.called /harness_id
+agent.worker_messaged /worker AgentId
+agent.review_started /reviewer AgentId
+agent.review_started /role RoleName definition of a role
+agent.review_finished /reviewer AgentId

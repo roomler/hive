@@ -604,7 +604,8 @@ fn event_of(text: &Value) -> Event {
 
 /// One event of every kind whose id is made from what a harness reports, in the session that an
 /// event starts, which is the first of them, and the others as the transcript gives them, all in
-/// one second. A kind that is new comes in by itself, by its [`Keying`].
+/// one second, but for those that Hive alone writes for a call. A kind that is new comes in by itself, by its
+/// [`Keying`].
 fn given(start: &Value) -> Vec<Value> {
     let of = |part: &str| {
         start[part]
@@ -626,16 +627,14 @@ fn given(start: &Value) -> Vec<Value> {
         let (family, _) = kind.split_once('.').expect("a name of two words");
         let mut text = serde_json::to_value(example).expect("an event is written as JSON");
         text["at"] = moved(&start["at"], 20 * i64::try_from(texts.len()).expect("few"));
-        // This report is written by Hive alone, and is not read from another source.
-        if kind != "session.instructed" {
-            text["source"] = json!("transcript_import");
-        }
+        let by_hive = hive_core::strategy::ONLY_HIVE.contains(&kind);
+        text["source"] = json!(if by_hive { "hive" } else { "transcript_import" });
         let (mut agent, mut in_session) = (start["agent"].clone(), start["session"].clone());
         let data = &mut text["data"];
         if example.data.keying() == Keying::Report {
             let about = format!("{family}.{}", data["on"]["kind"].as_str().expect("a kind"));
             data["about"] = json!(made[&about].to_string());
-        } else if family == "agent" {
+        } else if family == "agent" && !by_hive {
             let id = ExternalId::from_reported("a-worker").expect("an id");
             data["worker"] = json!({"session": session, "harness_id": id});
             if kind == "agent.started" {
@@ -707,7 +706,8 @@ fn an_event_that_a_second_source_gives_reads_nothing_but_itself() {
     let mut wrong = Vec::new();
     for text in &given {
         let (mut again, mut forms) = (text.clone(), Vec::new());
-        if text["data"]["about"].is_null() && text["source"] != "hook" {
+        let of_one = !text["data"]["about"].is_null() || text["source"] == "hive";
+        if !of_one && text["source"] != "hook" {
             again["source"] = json!("hook");
             again["at"] = moved(&text["at"], 7);
             forms.push(again.clone());

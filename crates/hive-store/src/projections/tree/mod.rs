@@ -2785,7 +2785,7 @@ const REPORTS: [&str; 6] = [
 ];
 
 /// The kinds that Hive alone writes, by their stored names: no session goes on by one.
-const OF_HIVE_ALONE: [&str; 59] = [
+const OF_HIVE_ALONE: [&str; 68] = [
     "session.instructed",
     "session.launched",
     "placement.decided",
@@ -2845,6 +2845,15 @@ const OF_HIVE_ALONE: [&str; 59] = [
     "secret.allowance_ended",
     "secret.file_allowed",
     "log.loss_accepted",
+    "run.bounded",
+    "run.paused",
+    "run.resumed",
+    "run.stopping",
+    "agent.worker_allowed",
+    "agent.worker_messaged",
+    "agent.worker_refused",
+    "agent.review_started",
+    "agent.review_finished",
 ];
 
 /// Where a source stands in the order of sources of the store (`contract::held`): the six sources
