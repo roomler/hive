@@ -131,6 +131,7 @@ use super::golden::{Checkpoint, GoldenLog, LogError};
 
 mod budgets;
 pub mod inbox;
+mod ticks;
 mod transcripts;
 use super::http::{self, Body, Framing, JSON, Then, Unread};
 use transcripts::{Talk, Viewer, Whose};
@@ -2388,12 +2389,14 @@ fn standing(texts: &[String], taken: &[bool], after: u32) -> Vec<hive_core::even
 }
 
 /// What the mock keeps of one task while it reads a log: its earliest creation, its latest change
-/// and its latest change that names a checklist, each with the time and the id of its event.
+/// and its latest change that names a checklist, each with the time and the id of its event, and its
+/// ticks.
 #[derive(Default)]
 struct Kept {
     made: Option<(TaskOrder, Option<RunId>, Option<SessionId>, task::Created)>,
     moved: Option<(TaskOrder, TaskStatus, Option<AgentId>)>,
     checklist: Option<(TaskOrder, Vec<ChecklistItemSpec>)>,
+    ticks: ticks::Ticks,
 }
 
 /// An event of a task, by its time and then its id, which order the events of a task.
@@ -2410,8 +2413,7 @@ type TaskOrder = (hive_core::time::Timestamp, hive_core::event::EventId);
 /// stands as its latest `task.updated` left it, whatever the order of the two: its status and its
 /// owner are those of that change, or `todo` and the owner of the creation where none came. Its
 /// checklist is that of its latest change that names one, or else that of the creation, each item
-/// with no check, since the ticks of an item are of the tasks that Hive keeps, which a later block
-/// reads. Its session is that of its creation, for a task mirrored from a harness's own list, and
+/// with the check that its ticks give it ([`ticks::Ticks::check`]). Its session is that of its creation, for a task mirrored from a harness's own list, and
 /// `null` for a task that Hive keeps. Its times are those of its creation and of its last event. A
 /// task with no creation, or whose creation is in no run of `views`, gives no item, and nor does
 /// one whose events make no task that the record holds.
@@ -2431,8 +2433,12 @@ pub fn tasks(
                     task.made = Some((order, event.run, event.session, created.clone()));
                 }
             }
+            Data::TaskItemChecked(checked) => {
+                kept.entry(checked.task).or_default().ticks.take(&event);
+            }
             Data::TaskUpdated(updated) => {
                 let task = kept.entry(updated.task).or_default();
+                task.ticks.take(&event);
                 if task.moved.as_ref().is_none_or(|(at, ..)| order > *at) {
                     task.moved = Some((order, updated.status, updated.owner));
                 }
@@ -2479,7 +2485,10 @@ pub fn tasks(
                 status,
                 checklist: checklist
                     .into_iter()
-                    .map(|spec| ChecklistItem::new(spec, None))
+                    .map(|spec| {
+                        let check = task.ticks.check(&spec);
+                        ChecklistItem::new(spec, check)
+                    })
                     .collect(),
                 ticket: created.ticket,
                 harness_id: created.harness_id,
