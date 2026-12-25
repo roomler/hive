@@ -12,7 +12,8 @@
 //!   session.
 //! - **A refusal** is the one that the writer of shadow mode keeps for the session's own agent
 //!   ([`Shadow::refused`]): a session refused with no dial of its tier on its harness reads as
-//!   `refused` with `no_dial`. The writer keeps its refusals in memory, so a restart forgets them
+//!   `refused` with `no_dial`, and one whose launch would wait ([`Shadow::waiting`]) with `waits`, why, and
+//!   the file to mend. The writer keeps both in memory, so a restart forgets them
 //!   until its first pass over the log decides again. The row of a folded session holds the
 //!   refusal as the writer held it when the row was written, and keeps it across a restart.
 //!
@@ -37,8 +38,8 @@
 //! **The policy of a session** is the one that the snapshot of the registry that stands gives its
 //! project, with the router file of the checkout of its workspace as its own where the tree knows
 //! that checkout (D15 of B19, [`Policies`]). While files disagree about that project, it is the policy
-//! by which a launch of the same work would be placed, and where that launch would wait the session is
-//! undecided and the writer keeps why (`hive_router::rules::ways`). Where the daemon reads the files
+//! by which a launch of the same work would be placed, and where that launch would wait nothing is
+//! decided and the writer keeps why (`hive_router::rules::ways`), which the list shows. Where the daemon reads the files
 //! of the person, the snapshot is the one that stands when the job decides, and the writer first asks the registry
 //! for the checkout of the workspace of each subject, once for each workspace in a run of the
 //! daemon (`Checkouts::below`): so a session that starts below a checkout, a worker in it, and a
@@ -59,7 +60,7 @@
 
 use core::cmp::Reverse;
 use core::fmt;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use hive_api::contract::error::{ErrorCode, Problem};
@@ -68,11 +69,10 @@ use hive_core::clock::{Clock, Entropy, draw};
 use hive_core::event::{Event, EventId};
 use hive_core::id::{NodeId, SessionId, WorkspaceId};
 use hive_core::place::Folder;
-use hive_router::contract::NoPlacement;
 use hive_router::rules::files;
 use hive_router::shadow::decide::{Facts, ShadowEvent};
 use hive_router::shadow::drift::Spellings;
-use hive_router::shadow::ledger::{Ledger, Subject};
+use hive_router::shadow::ledger::Ledger;
 use hive_router::shadow::writer::{OfRoutes, Shadow};
 use hive_store::contract::StoreError;
 use hive_store::ingest::places::Resolve;
@@ -81,7 +81,7 @@ use hive_store::projections::tree::Tree;
 use hive_store::projections::tree::places::Place;
 
 use super::hub::Checkouts;
-use crate::cli::router::view::view_of;
+use crate::cli::router::view::{NotDecided, view_of};
 
 /// What the daemon keeps for the list of the router beside its projections: the memory of the
 /// writer of shadow mode, with its refusals, and the spellings by which a drift is judged.
@@ -134,10 +134,9 @@ impl Routed<'_> {
             .shadow
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let refused = writing.shadow.refused();
         let mut items = Vec::new();
         for session in self.ledger.sessions() {
-            items.extend(self.made(session, refused)?);
+            items.extend(self.made(session, &writing.shadow)?);
         }
         items.sort_by_key(|item| Reverse((item.started_at, item.session)));
         Ok(items)
@@ -151,23 +150,27 @@ impl Routed<'_> {
             .shadow
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        self.made(session, writing.shadow.refused())
+        self.made(session, &writing.shadow)
     }
 
-    /// The item of a session, with the refusals that the writer keeps.
+    /// The item of a session, with why the writer took no decision, where it keeps why.
     fn made(
         &self,
         session: SessionId,
-        refused: &BTreeMap<Subject, NoPlacement>,
+        shadow: &Shadow,
     ) -> Result<Option<RouterSessionView>, Problem> {
-        let why = self
+        let subject = self
             .ledger
             .facts(session)
-            .and_then(|facts| refused.get(&(session, facts.agent)));
+            .map(|facts| (session, facts.agent));
+        let not_decided = NotDecided {
+            refused: subject.and_then(|subject| shadow.refused().get(&subject)),
+            waits: subject.and_then(|subject| shadow.waiting().get(&subject)),
+        };
         view_of(
             self.ledger,
             session,
-            why,
+            not_decided,
             self.cost,
             &self.routing.spellings,
         )

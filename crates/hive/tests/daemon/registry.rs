@@ -842,7 +842,7 @@ fn decisions_of(serving: &Serving, projects: &[&str]) -> BTreeMap<String, String
 /// A session that starts below a checkout is decided in shadow mode by the router file of that
 /// checkout, which the files of the home lack (D15 of B19), by the pass after the hook that starts
 /// it, though no scan gave the hub the checkout yet. A session whose checkout's router file never
-/// loaded waits undecided (D14 of B19); once the file loads, the start of the daemon after a
+/// loaded waits, and the list names the file (D14 of B19); once the file loads, the start of the daemon after a
 /// restart, whose registry holds the home alone, decides it by that file, and decides the first
 /// session nothing again. A decision made on the files of the home alone would name the shipped
 /// default, the tier `standard`, and neither model of the checkouts.
@@ -891,7 +891,8 @@ fn a_session_below_a_checkout_is_decided_in_shadow_by_the_router_file_of_the_che
         "decided at the hook by the router file of its checkout: {first_decided}"
     );
     assert!(
-        at_the_hooks[projects[1]].contains("\"undecided\""),
+        at_the_hooks[projects[1]].contains("\"waits\"")
+            && at_the_hooks[projects[1]].contains("router.toml never loaded"),
         "a router file of the checkout that never loaded withholds the policy: {}",
         at_the_hooks[projects[1]]
     );
