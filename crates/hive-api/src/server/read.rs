@@ -28,7 +28,7 @@ use std::collections::BTreeSet;
 
 use hive_core::account::Account;
 use hive_core::cost::{Count, PriceTable, PriceTableFields};
-use hive_core::id::{AgentId, NodeId, ProfileKey, ProjectId, RunId, SessionId};
+use hive_core::id::{AccountId, AgentId, NodeId, ProfileKey, ProjectId, RunId, SessionId};
 use hive_core::placement::{AccountRef, DialSetting};
 use hive_core::spine::{Agent, Project, Run, Session};
 use hive_core::time::{Duration, Timestamp};
@@ -36,7 +36,7 @@ use hive_store::contract::{Position, Reader};
 use hive_store::log::fold::{FoldedRead, Mark};
 use hive_store::projections::cost::Cost;
 use hive_store::projections::cost::day::Zone;
-use hive_store::projections::limits::Limits;
+use hive_store::projections::limits::{Known, Limits};
 use hive_store::projections::tasks::Tasks;
 use hive_store::projections::time::Time;
 use hive_store::projections::tree::Tree;
@@ -52,8 +52,8 @@ use crate::contract::query::Day;
 use crate::contract::router::RouterSessionView;
 use crate::contract::tasks::TaskView;
 use crate::contract::views::{
-    AccountView, AgentView, NodeView, PlacementView, ProjectView, RunTree, RunView, SessionState,
-    SessionView, Uses,
+    AccountState, AccountView, AgentView, LastPlacement, NodeView, PlacementView, ProjectView,
+    RunTree, RunView, SessionState, SessionView, Uses,
 };
 
 /// The views of phase 1 as of the cursor of the answer, read where they are asked for: a page of
@@ -634,6 +634,29 @@ pub trait Made {
 
     /// The findings, as [`Views::findings`] gives them.
     fn findings(&self) -> Result<Vec<FindingView>, Problem>;
+
+    /// What the order of the person makes of the accounts of the list `listed` at `at`, where `live` says
+    /// on which of them a session runs that has not ended ([`AccountView::state`], [`AccountView::last`]).
+    /// An account that it does not name has neither, and a daemon that keeps no order names none.
+    fn ordered(
+        &self,
+        _listed: Known<'_>,
+        _live: &dyn Fn(AccountId) -> bool,
+        _at: Timestamp,
+    ) -> Vec<Ordered> {
+        Vec::new()
+    }
+}
+
+/// What the order of the person makes of one account of the list.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Ordered {
+    /// The account.
+    pub account: AccountId,
+    /// How the order uses it.
+    pub state: Option<AccountState>,
+    /// The newest decision of the router that chose it.
+    pub last: Option<LastPlacement>,
 }
 
 /// The lists of a daemon that makes none: each list empty, as before the first event.

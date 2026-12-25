@@ -47,6 +47,12 @@ fn fitting(route: &str) -> String {
             r#"{"project":"019af463-8f9b-7abc-8abc-0123456789ab","shown":"sha256:0000000000000000000000000000000000000000000000000000000000000000","said":"gone"}"#
         }
         "templates.confirm" => OTHER_TEMPLATES,
+        "account-order.set" => {
+            r#"{"order":["019af463-8f9b-7abc-8abc-0123456789ab"],"seen":["019af463-8f9b-7abc-8abc-0123456789ab"]}"#
+        }
+        "account-order.skip" => {
+            r#"{"account":"019af463-8f9b-7abc-8abc-0123456789ab","skipped":true,"until":null}"#
+        }
         "secrets.rotated" => r#"{"guard":"guarded"}"#,
         "secrets.scope" => {
             r#"{"scope":{"projects":{"kind":"every"},"roles":{"kind":"every"},"nodes":{"kind":"every"}}}"#

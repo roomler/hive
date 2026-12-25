@@ -98,7 +98,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use hive_core::account::{Account, Limit, Share};
+use hive_core::account::{Account, Limit, LimitWindow, Share};
 use hive_core::actor::Actor;
 use hive_core::cost::{CostError, Count, Money, TokenCounts};
 use hive_core::event::EventId;
@@ -107,6 +107,7 @@ use hive_core::event::tool::ToolClass;
 use hive_core::handle::Handle;
 use hive_core::id::{AgentId, ExternalId, NodeId, PersonId, ProjectId, RunId, SessionId};
 use hive_core::name::{HarnessName, LandscapeName};
+use hive_core::needs::NeedsYouId;
 use hive_core::placement::{AccountRef, Placement};
 use hive_core::spine::{Agent, Project, Run, Session};
 use hive_core::time::{Duration, Timestamp};
@@ -610,6 +611,75 @@ pub struct AccountView {
     /// What the chosen projects spent on it today, or `null` where the request named none: the
     /// share that those projects used, marked beside the whole.
     pub narrowed_today: Option<CostSum>,
+    /// How the order of the person uses the account at the `at` of the answer, or `null` where the server
+    /// does not say: for an account known only by its fingerprint, and on a server that does not keep the
+    /// order. An answer leaves out a member that is `null`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<AccountState>,
+    /// The newest decision of the router that chose the account, or `null` where none did or the server
+    /// does not say. Its level says whether it was applied: in shadow mode it was not. An answer leaves
+    /// out a member that is `null`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<LastPlacement>,
+}
+
+/// How the order of the person uses an account. Serialised with its kind, such as
+/// `{"kind":"in_use"}` or `{"kind":"skipped","until":null}`.
+///
+/// It is what holds for the account wherever work runs. That a project may not use it, or that a node has
+/// no profile of it, holds for some work alone, and the decision on that work says it.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AccountState {
+    /// New sessions start on it.
+    InUse {},
+    /// No new session starts on it, and sessions that have not ended still run on it.
+    Draining {
+        /// The window that is past its threshold. Of several it is the one that resets last.
+        window: LimitWindow,
+        /// When that window resets, or `null` where no reset is known.
+        resets_at: Option<Timestamp>,
+    },
+    /// It has room and stands behind an account that takes the new sessions.
+    Fallback {},
+    /// It has room, and no new session starts on it: the setting `never` holds the step to it, or the
+    /// person's answer to wait does. It is said also while an account before it takes the new sessions.
+    /// Where none takes them, an account behind a step that is held or asked about is held as well.
+    Held {},
+    /// The person leaves it out.
+    Skipped {
+        /// Until when, or `null` until the person takes it back.
+        until: Option<Timestamp>,
+    },
+    /// It is past the threshold for new sessions, and no session runs on it.
+    UsedUp {
+        /// The window that is past its threshold. Of several it is the one that resets last.
+        window: LimitWindow,
+        /// When that window resets, or `null` where no reset is known.
+        resets_at: Option<Timestamp>,
+    },
+    /// It has room, and new sessions start on it once the person has agreed.
+    Asking {
+        /// The item of the inbox that asks, or `null` while the question is not raised yet.
+        item: Option<NeedsYouId>,
+    },
+    /// A state that this build does not know, from a later revision.
+    #[serde(other)]
+    Other,
+}
+
+/// The newest decision of the router that chose an account, as its event `placement.decided` says it.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct LastPlacement {
+    /// The event of the decision.
+    pub event: EventId,
+    /// When it was made.
+    pub at: Timestamp,
+    /// The session.
+    pub session: SessionId,
+    /// What was decided and why, with the accounts that were passed over for this one where the decision
+    /// holds them.
+    pub decided: Decided,
 }
 
 /// The newest reading of one window of an account.
@@ -762,6 +832,11 @@ mod tests {
         let node: NodeState =
             serde_json::from_str(r#""draining""#).expect("the JSON of the test reads as its type");
         assert_eq!(node, NodeState::Other);
+        // A state of an account may bring members of its own, and the list reads all the same.
+        let account: AccountState =
+            serde_json::from_str(r#"{"kind":"resting","until":"2026-12-06T11:00:00.000Z"}"#)
+                .expect("the JSON of the test reads as its type");
+        assert_eq!(account, AccountState::Other);
         let written: Vec<String> = STATES
             .iter()
             .map(|state| serde_json::to_string(state).expect("a value of the test writes as JSON"))
@@ -770,6 +845,31 @@ mod tests {
             written.join(","),
             r#""starting","running","idle","waiting","compacting","ended","lost","other""#
         );
+    }
+
+    /// An account is held with no more to say, and one is asked about before its question has an item.
+    #[test]
+    fn an_account_says_that_it_is_held_and_that_its_question_is_not_raised_yet() {
+        let id = "019af463-8f9b-7007-8203-040506070809";
+        let item = id.parse().expect("a text of the test reads as its type");
+        for (state, text) in [
+            (AccountState::Held {}, r#"{"kind":"held"}"#.to_owned()),
+            (
+                AccountState::Asking { item: None },
+                r#"{"kind":"asking","item":null}"#.to_owned(),
+            ),
+            (
+                AccountState::Asking { item: Some(item) },
+                format!(r#"{{"kind":"asking","item":"{id}"}}"#),
+            ),
+        ] {
+            let written =
+                serde_json::to_string(&state).expect("a value of the test writes as JSON");
+            assert_eq!(written, text);
+            let read: AccountState =
+                serde_json::from_str(&text).expect("the JSON of the test reads as its type");
+            assert_eq!(read, state);
+        }
     }
 
     #[test]

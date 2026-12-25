@@ -1159,6 +1159,7 @@ mod tests {
     use hive_core::id::PersonId;
 
     use super::*;
+    use crate::contract::account_order::{OrderBody, SkipBody};
     use crate::contract::budgets::BudgetBody;
     use crate::contract::inbox::{AnswerRequest, ConfirmRulesRequest, DeferRequest};
     use crate::contract::launch::{LaunchBody, PromptBody};
@@ -1941,7 +1942,7 @@ mod tests {
         let code = Code::from_bytes([3; 32]);
         let code = code.as_str();
         type Held = fn(&str, &str, &str);
-        let rows: [(&str, Held, String, String); 13] = [
+        let rows: [(&str, Held, String, String); 15] = [
             (
                 "sessions.launch",
                 an_object_alone::<LaunchBody>,
@@ -1997,6 +1998,18 @@ mod tests {
                 an_object_alone::<ConfirmTemplatesRequest>,
                 format!(r#"{{"templates":"{rules}","seen":null}}"#),
                 format!(r#"["{rules}",null]"#),
+            ),
+            (
+                "account-order.set",
+                an_object_alone::<OrderBody>,
+                format!(r#"{{"order":["{ID}"],"seen":["{ID}"]}}"#),
+                format!(r#"[["{ID}"],["{ID}"]]"#),
+            ),
+            (
+                "account-order.skip",
+                an_object_alone::<SkipBody>,
+                format!(r#"{{"account":"{ID}","skipped":true,"until":null}}"#),
+                format!(r#"["{ID}",true,null]"#),
             ),
             // The empty list reads as an answer that says nothing, and `[0]` as the first option.
             (

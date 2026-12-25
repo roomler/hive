@@ -1,0 +1,22 @@
+{
+  "route": "account-order.skip",
+  "log": "seed",
+  "request": {
+    "method": "POST",
+    "target": "/v1/account-order/skips",
+    "body": {
+      "account": "01a1b016-1680-7004-8001-000000000000",
+      "skipped": true,
+      "until": "2026-12-06T11:00:00.000Z"
+    }
+  },
+  "answer": {
+    "status": 501,
+    "body": {
+      "cursor": null,
+      "error": "not_built",
+      "message": "This server does not serve the resource account-order yet: GET /v1/installation names those that it serves.",
+      "parameter": null
+    }
+  }
+}

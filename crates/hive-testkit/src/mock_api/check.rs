@@ -98,9 +98,10 @@
 //! server names and holds the routes of `secrets` to `501 not_built` on it. The same holds for
 //! `transcripts` and `budgets`, unless the mock was started with them (`Options::transcripts`,
 //! `Options::budgets`): the seed log holds no conversation, and a command that sets a budget would
-//! write. The mock leaves `project-moves` and `templates` out as well: its log holds no project that
-//! moved, and it reads no file that declares a template. So the check asks their door, their paths and
-//! their refusals on a server that names them, and the tests of each server hold their answers.
+//! write. The mock leaves `project-moves`, `templates` and `account-order` out as well: its log holds
+//! no project that moved, it reads no file that declares a template, and the commands on the order
+//! would write. So the check asks their door, their paths and their refusals on a server that names
+//! them, and the tests of each server hold their answers.
 //!
 //! A server built further than the mock names a resource of a later phase that the mock leaves
 //! out, as `secrets` once the daemon serves the vault, and `budgets` once it sets one. The example
@@ -188,7 +189,7 @@
 //! the conversations.
 //!
 //! Each bound stands a route above the count of a server that names the conversations. The first,
-//! 11,506, stands 126 above 11,380: a list that pages and narrows asks about as many as the route
+//! 11,654, stands 126 above 11,528: a list that pages and narrows asks about as many as the route
 //! of the router, which asks 126 by a count of the requests of a run on its path and on the paths
 //! near it, 21 of them pages of the walks of its narrowed lists. The second, 2,283, stands the same
 //! 126 above 2,157: a route opens at most one connection for each request that it asks, where each
@@ -206,8 +207,9 @@
 //! and the lists that held it, raised the two counts by 123 and 40. The command that sets a budget,
 //! of which the mock serves nothing, raised the first by 75. The route of the titles raised the two
 //! bounds by 81 and 1, to a route above what a run then asked and opened. The two routes of the
-//! projects that moved, of which the mock serves nothing, raised the first by 148, and the two of the
-//! templates, of which it serves nothing either, by 150.
+//! projects that moved, of which the mock serves nothing, raised the first by 148, the two of the
+//! templates, of which it serves nothing either, by 150, and the two of the order of the accounts, of
+//! which it serves nothing either, by 148 again.
 //!
 //! # The place of an ended stream
 //!
@@ -304,7 +306,7 @@ const UNKNOWN_CURSOR: &str = "check-unknown.0";
 /// connections of a run"): one for each request and stream, which a server that keeps no
 /// connection takes. It stands a route above what a run asks of the mock, and each route that the
 /// check gains raises it by what that route asks.
-pub const RUN_CONNECTIONS_MOST: u64 = 11_506;
+pub const RUN_CONNECTIONS_MOST: u64 = 11_654;
 
 /// The most connections that one run of the check opens against a server of the seed log that
 /// keeps the contract and keeps a connection wherever a request lets it, as the mock does,
@@ -2950,7 +2952,9 @@ pub fn held_to_route(example: &Example) -> Result<(), String> {
         | "inbox.answer"
         | "inbox.defer"
         | "inbox.rules.confirm"
-        | "templates.confirm" => through::<Accepted>(&body),
+        | "templates.confirm"
+        | "account-order.set"
+        | "account-order.skip" => through::<Accepted>(&body),
         "inbox.list" => through::<InboxPage>(&body),
         "inbox.get" => through::<One<InboxItemView>>(&body),
         "inbox.words" => through::<One<ItemWords>>(&body),
@@ -3124,6 +3128,20 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
         let last = log.views.checkpoints.last()?;
         super::serve::inbox::declared(&last.views.projects).declared
     });
+    // The accounts of the person's list, in the order of the seed log.
+    let listed: Vec<_> = seed_log()
+        .ok()
+        .and_then(|log| {
+            let last = log.views.checkpoints.last()?;
+            let accounts = last.views.accounts.iter();
+            Some(
+                accounts
+                    .filter_map(|view| Some(view.account.as_ref()?.id))
+                    .collect(),
+            )
+        })
+        .unwrap_or_default();
+    let turned: Vec<_> = listed.iter().rev().copied().collect();
     let post = |target: &str, body: Option<Value>| ExampleRequest {
         method: "POST".to_owned(),
         target: target.to_owned(),
@@ -3342,6 +3360,26 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
                 Some(serde_json::json!({
                     "templates": format!("sha256:{}", "0".repeat(64)),
                     "seen": null,
+                })),
+            ),
+        ),
+        // The person's word on the order of the accounts, which the mock does not serve: the accounts of
+        // the seed log in the other order, and the first of them left out until an hour later.
+        (
+            "account-order.set",
+            post(
+                "/v1/account-order",
+                Some(serde_json::json!({ "order": turned, "seen": listed })),
+            ),
+        ),
+        (
+            "account-order.skip",
+            post(
+                "/v1/account-order/skips",
+                Some(serde_json::json!({
+                    "account": listed.first(),
+                    "skipped": true,
+                    "until": "2026-12-06T11:00:00.000Z",
                 })),
             ),
         ),
@@ -3722,7 +3760,8 @@ mod tests {
                 "budgets",
                 "titles",
                 "project-moves",
-                "templates"
+                "templates",
+                "account-order"
             ]),
             "the check says which resources it left out, by their names, so that the test of a server holds them to those that it is not built for yet (Asked::unserved)"
         );
@@ -3743,7 +3782,13 @@ mod tests {
         );
         assert_eq!(
             asked.unserved,
-            BTreeSet::from(["secrets", "budgets", "project-moves", "templates"])
+            BTreeSet::from([
+                "secrets",
+                "budgets",
+                "project-moves",
+                "templates",
+                "account-order"
+            ])
         );
         for (route, param) in [
             ("transcripts.get", "agent"),
@@ -3784,7 +3829,7 @@ mod tests {
         );
         assert_eq!(
             asked.unserved,
-            BTreeSet::from(["project-moves", "secrets", "templates"])
+            BTreeSet::from(["account-order", "project-moves", "secrets", "templates"])
         );
         let opened = api.accepted();
         assert!(
@@ -4236,13 +4281,14 @@ mod tests {
                         | Resource::Titles
                         | Resource::ProjectMoves
                         | Resource::Templates
+                        | Resource::AccountOrder
                 )
             })
             .map(|route| route.id)
             .collect();
         assert_eq!(
             left, left_out,
-            "the examples that the mock answers 501 not_built are those of secrets, transcripts, budgets, titles, project-moves and templates, which it leaves out"
+            "the examples that the mock answers 501 not_built are those of secrets, transcripts, budgets, titles, project-moves, templates and account-order, which it leaves out"
         );
     }
 

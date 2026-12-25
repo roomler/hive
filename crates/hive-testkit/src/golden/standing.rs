@@ -1636,6 +1636,8 @@ impl<'a> Reading<'a> {
                     limits,
                     live_sessions: u32::try_from(live_sessions).expect("fewer than 2^32 sessions"),
                     narrowed_today: None,
+                    state: None,
+                    last: None,
                 }
             })
             .collect()

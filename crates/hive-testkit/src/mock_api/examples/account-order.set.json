@@ -1,0 +1,27 @@
+{
+  "route": "account-order.set",
+  "log": "seed",
+  "request": {
+    "method": "POST",
+    "target": "/v1/account-order",
+    "body": {
+      "order": [
+        "01a1b016-1680-7004-8002-000000000000",
+        "01a1b016-1680-7004-8001-000000000000"
+      ],
+      "seen": [
+        "01a1b016-1680-7004-8001-000000000000",
+        "01a1b016-1680-7004-8002-000000000000"
+      ]
+    }
+  },
+  "answer": {
+    "status": 501,
+    "body": {
+      "cursor": null,
+      "error": "not_built",
+      "message": "This server does not serve the resource account-order yet: GET /v1/installation names those that it serves.",
+      "parameter": null
+    }
+  }
+}

@@ -41,6 +41,7 @@ use core::str::FromStr;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 
+use super::account_order::{OrderBody, SkipBody};
 use super::budgets::{BudgetAccepted, BudgetBody};
 use super::cost::CostTable;
 use super::door::{CodeView, Credential, OpenRequest};
@@ -298,7 +299,7 @@ const COMMAND: &[ErrorCode] = &[
     ErrorCode::CommandConflict,
     ErrorCode::CommandRefused,
 ];
-/// What a command on one thing, a handle, an item, a session or the place of a budget, can be
+/// What a command on one thing, a handle, an item, a session, an account or the place of a budget, can be
 /// refused with: those of every command, and a path or a place that names nothing.
 const COMMAND_ON_ONE: &[ErrorCode] = &[
     ErrorCode::BadParameter,
@@ -957,6 +958,32 @@ pub const ROUTES: &[Route] = &[
         summary: "Confirms the declared templates as a whole, by the hash that the person was shown, so that they come into force, those of a project in the folders that the person was shown: their scripts run as the person. A client sends the hash of what it showed, and nothing where that is another one than the server gives. Where the files declare something else by now, or the person confirmed since, it is 409 command_conflict. Where nobody can confirm them as they stand it is 422 command_refused. It is the person's alone: a command that a process of a session sends is 422 command_refused too.",
     },
     Route {
+        id: "account-order.set",
+        method: Method::Post,
+        path: "/v1/account-order",
+        resource: Resource::AccountOrder,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<NoQuery>(),
+        request: Some(schema::<OrderBody>),
+        answer: Answer::Accepted,
+        errors: COMMAND,
+        summary: "Puts the accounts of the person in another order, in the line order of the accounts file, and records it as account.reordered. It names the order that the person was shown, which is judged first: where the list has another one by then, it is 409 command_conflict whatever the new order holds. It is the person's alone: a command that a process of a session sends is refused, 422 command_refused.",
+    },
+    Route {
+        id: "account-order.skip",
+        method: Method::Post,
+        path: "/v1/account-order/skips",
+        resource: Resource::AccountOrder,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<NoQuery>(),
+        request: Some(schema::<SkipBody>),
+        answer: Answer::Accepted,
+        errors: COMMAND_ON_ONE,
+        summary: "Leaves an account of the person out of the order until a time or until the person takes it back, or takes that back, and records it as account.skip_set. It is the person's alone: a command that a process of a session sends is refused, 422 command_refused.",
+    },
+    Route {
         id: "codes.make",
         method: Method::Post,
         path: "/v1/codes",
@@ -1178,6 +1205,8 @@ mod tests {
         ("project-moves.confirm", "POST", "/v1/project-moves"),
         ("templates.list", "GET", "/v1/templates"),
         ("templates.confirm", "POST", "/v1/templates/confirm"),
+        ("account-order.set", "POST", "/v1/account-order"),
+        ("account-order.skip", "POST", "/v1/account-order/skips"),
         ("codes.make", "POST", "/v1/codes"),
         ("open.redeem", "POST", "/v1/open"),
     ];
@@ -1201,6 +1230,8 @@ mod tests {
         "budgets.set",
         "project-moves.confirm",
         "templates.confirm",
+        "account-order.set",
+        "account-order.skip",
         "codes.make",
         "open.redeem",
     ];
