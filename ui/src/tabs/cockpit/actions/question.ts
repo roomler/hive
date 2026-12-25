@@ -11,8 +11,7 @@ import { computed, type ComputedRef, type ShallowRef, shallowRef } from "vue";
 import type { Api } from "../../../api/client.ts";
 import type { Press } from "../../../api/press.ts";
 import type { Shell } from "../../../shell/context.ts";
-import type { PanelName } from "../parts.ts";
-import { type Commands, commandsOf, FOLLOW_MINUTES } from "./commands.ts";
+import { type Commands, commandsOf, FOLLOW_MINUTES, type Place } from "./commands.ts";
 import { Follow, type Given, sessionOf } from "./follow.ts";
 import { NODE_ASKED, Nodes } from "./nodes.ts";
 import { type Action, type Row, type Where, whoSaid } from "./steer.ts";
@@ -22,7 +21,7 @@ export interface Asked {
   action: Action;
   /** The session, as its row named it when it asked. */
   row: Row;
-  panel: PanelName;
+  panel: Place;
 }
 
 /** The question of the page. */
@@ -47,7 +46,7 @@ export class Question {
   }
 
   /** The person asks for an action on the session of a row, unless a command on it is on its way. */
-  ask(action: Action, row: Row, panel: PanelName): void {
+  ask(action: Action, row: Row, panel: Place): void {
     if (this.#commands.held.value.get(row.id)?.stand.at === "sending") return;
     this.asked.value = { action, row, panel };
     this.over.value = null;

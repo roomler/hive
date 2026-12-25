@@ -1,0 +1,6 @@
+/* What the dialogs over a conversation need of the style of the Cockpit, which is not loaded where the person opened
+ * the conversation by its address (`../../Page.vue`). */
+.over-talk .alarm { color: var(--alarm-text); font-weight: 600; }
+.over-talk .asks dl { display: block; flex-basis: 100%; margin: 0 0 0.5em; }
+.over-talk .asks dt { font-weight: 600; }
+.over-talk .asks dd { margin: 0; }
