@@ -3778,7 +3778,9 @@ where
         }
         not.map(|not| {
             let refusal = match not {
-                NotThePersons::LaunchUnheld(_) => sender::launch_unheld(&unheld, self.learns()),
+                NotThePersons::StartUnheld(command, _) => {
+                    sender::start_unheld(command, &unheld, self.learns())
+                }
                 not => not.refuses(),
             };
             server::problem(&refusal, &[])
@@ -3806,8 +3808,8 @@ where
     }
 
     /// The live sessions that `persons` is about: the one that asked the item, where the view holds
-    /// the item and one asked it, the one that a prompt goes to, and every one for a launch, since any
-    /// of them may have sent it.
+    /// the item and one asked it, the one that a prompt goes to, and every one for a command that starts a
+    /// session, since any of them may have sent it.
     fn about(&self, persons: Persons) -> Vec<SessionId> {
         let followers = self.projections();
         let session = match persons {
@@ -3816,7 +3818,7 @@ where
                 entry.and_then(|entry| entry.session)
             }
             Persons::Prompt(session) => Some(session),
-            Persons::Command(Commanded::Launch) => {
+            Persons::Command(command) if command.starts() => {
                 return one_of::<Unended>(&followers).between(None, NonZeroU64::MAX);
             }
             Persons::Command(_) | Persons::Code | Persons::Page | Persons::Conversation => None,
@@ -3855,6 +3857,10 @@ where
                     path_value(params, "session").ok().map(Persons::Prompt)
                 }
                 "sessions.launch" if steer => Some(Persons::Command(Commanded::Launch)),
+                "agents.rotate" if steer => (path_value(params, "agent").ok())
+                    .map(|agent| Persons::Command(Commanded::Rotate(agent))),
+                "sessions.continue" if steer => (path_value(params, "session").ok())
+                    .map(|session| Persons::Command(Commanded::Continue(session))),
                 "sessions.interrupt" if steer => (path_value(params, "session").ok())
                     .map(|session| Persons::Command(Commanded::Interrupt(session))),
                 "sessions.stop" if steer => (path_value(params, "session").ok())
