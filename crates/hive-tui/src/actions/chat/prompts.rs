@@ -112,12 +112,9 @@ impl Prompts {
         Some(self.list.remove(at).text)
     }
 
-    /// Puts the first one away that is not on its way. Whether there was one.
+    /// Puts away the last one that may be put away. Whether there was one.
     pub fn put_away(&mut self) -> bool {
-        let at = self
-            .list
-            .iter()
-            .position(|one| one.stands != Stands::Sending);
+        let at = self.list.iter().rposition(Prompt::may_be_put_away);
         at.map(|at| self.list.remove(at)).is_some()
     }
 
@@ -168,6 +165,12 @@ impl Prompt {
             self.stands,
             Stands::NotSent(_) | Stands::NotKnown(_) | Stands::NeverSeen
         )
+    }
+
+    /// Whether the person may put it away: it is not on its way, and its words are not lost by that, as they
+    /// would be where it was not sent.
+    pub fn may_be_put_away(&self) -> bool {
+        !matches!(self.stands, Stands::Sending | Stands::NotSent(_))
     }
 }
 
@@ -301,5 +304,27 @@ mod tests {
         prompts.answered(&Ok(()));
         assert!(prompts.put_away());
         assert!(!prompts.put_away());
+    }
+
+    #[test]
+    fn the_last_is_put_away_and_none_that_was_not_sent() {
+        let mut prompts = Prompts::default();
+        let ends = [
+            Ok(()),
+            Err(Undone::NotKnown("no answer".to_owned())),
+            Err(Undone::Refused(422, "no".to_owned())),
+        ];
+        for (text, end) in ["one", "two", "three"].into_iter().zip(ends) {
+            prompts.send(text.to_owned(), at(10));
+            prompts.answered(&end);
+        }
+        let stands = |prompts: &Prompts| {
+            let texts = prompts.list().iter().map(|one| one.text.clone());
+            texts.collect::<Vec<_>>()
+        };
+        assert!(prompts.put_away());
+        assert_eq!(stands(&prompts), ["one", "three"]);
+        assert!(prompts.put_away() && !prompts.put_away());
+        assert_eq!(prompts.take_back().as_deref(), Some("three"));
     }
 }

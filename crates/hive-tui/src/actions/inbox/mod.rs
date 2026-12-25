@@ -34,6 +34,7 @@
 //! The words of an item are drawn as the row writes them, each line behind a mark that only Hive
 //! writes ([`crate::page::needs`]). What the person types is shown the same way.
 
+use core::ops::ControlFlow;
 use std::cell::{Cell, RefCell};
 
 use hive_api::contract::inbox::{
@@ -43,7 +44,8 @@ use hive_core::event::EventId;
 use hive_core::needs::NeedsYouKind;
 use hive_core::time::{Duration, Timestamp};
 
-use crate::draw::layout::{most_end_of, most_width_of, wrap};
+use super::chat::question;
+use crate::draw::layout::{graphemes, most_end_of, most_width_of, wrap};
 use crate::extend::{Ask, Panel, PanelStep, Reply, Sight};
 use crate::page::needs::{ELSEWHERE, NeedsRow, attach, noted, plain};
 use crate::page::{Need, Page};
@@ -119,6 +121,19 @@ thread_local! {
     /// with its call, so words of a call that failed or was refused stand here for the next panel of
     /// their item. The cockpit hands every key on one thread.
     static SENT: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
+}
+
+/// The words that the person last sent to the command at `path`.
+pub(super) fn sent_to(path: &str) -> Option<String> {
+    SENT.with_borrow(|sent| {
+        let (to, words) = sent.as_ref()?;
+        (to == path).then(|| words.clone())
+    })
+}
+
+/// Keeps the words that go to the command at `path`, for the next panel of its item.
+pub(super) fn keeps(path: &str, words: &str) {
+    SENT.set(Some((path.to_owned(), words.to_owned())));
 }
 
 /// What an item offers to the person here.
@@ -223,10 +238,11 @@ fn does(item: &InboxItemView, number: usize) -> String {
 }
 
 /// Whether `item` is a permission with an option that is neither its yes nor its refusal, so that
-/// nobody can say here what an answer with it grants. An option whose words the API cut is not known
+/// nobody can say here what an answer with it grants. A question that is answered in words is none. An option whose words the API cut is not known
 /// to be one, and the refusal alone is offered beside it.
 fn is_odd(item: &InboxItemView) -> bool {
     matches!(item.kind, NeedsYouKind::Permission { .. })
+        && !question::is_one(item)
         && (1..=item.options.len())
             .filter_map(|number| option_of(item, number))
             .any(|words| !words.cut && words.text != ALLOW && words.text != DENY)
@@ -265,6 +281,22 @@ impl<'p> Stands<'p> {
     }
 }
 
+/// The row of the item of `before` as `page` has it, `None` where the page does not say how it stands, or why
+/// it takes no answer any more.
+pub(super) fn stands<'p>(
+    before: &NeedsRow,
+    page: &'p Page,
+) -> Result<Option<&'p NeedsRow>, &'static str> {
+    match Stands::of(before, page) {
+        Stands::Open(row) => match Elsewhere::of(row, page.inbox_unread) {
+            Some(elsewhere) => Err(elsewhere.why),
+            None => Ok(Some(row)),
+        },
+        Stands::Over(why) => Err(why),
+        Stands::Unknown => Ok(None),
+    }
+}
+
 /// Why an item takes no command as it stands on the page, or `None` where it waits, or where a rule took
 /// it and the person may still overturn that.
 fn over(item: &InboxItemView) -> Option<&'static str> {
@@ -292,18 +324,28 @@ fn row_of<'p>(selected: &Selected, page: &'p Page) -> Option<&'p NeedsRow> {
 
 /// The panel that answers the item of the marked row, or what is said of a row of no item.
 pub fn answer(selected: &Selected, page: &Page) -> Reply {
-    let Some(row) = row_of(selected, page) else {
-        return Reply::Say(NOTHING_ASKED.to_owned());
-    };
+    match row_of(selected, page) {
+        Some(row) => answer_row(row, page.inbox_unread),
+        None => Reply::Say(NOTHING_ASKED.to_owned()),
+    }
+}
+
+/// The panel that answers the item of `row`, or what is said of a row of no item. `unread` is whether the
+/// inbox was not read.
+pub fn answer_row(row: &NeedsRow, unread: bool) -> Reply {
     // What became of an item that waits no more goes before where it was to be answered, as for the
     // key that puts it aside.
     let waits = row.item.as_deref().is_none_or(|item| over(item).is_none());
-    if waits && let Some(elsewhere) = Elsewhere::of(row, page.inbox_unread) {
+    if waits && let Some(elsewhere) = Elsewhere::of(row, unread) {
         return Reply::Open(Box::new(elsewhere));
     }
     let Some(item) = row.item.as_ref() else {
         return Reply::Say(NOTHING_ASKED.to_owned());
     };
+    if question::is_one(item) {
+        let asked = question::Asked::of(row, item, named(row), over(item));
+        return Reply::Open(Box::new(asked));
+    }
     Reply::Open(Box::new(Answer {
         path: path(item, "answer"),
         named: named(row),
@@ -363,7 +405,7 @@ fn named(row: &NeedsRow) -> String {
 
 /// What the keys do, as lines of a width. Two blanks stand between one key and the next, and a line
 /// breaks there first, so that a key stays with what it does.
-fn hints(says: &str, width: u16) -> Vec<String> {
+pub(super) fn hints(says: &str, width: u16) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for hint in says.split("  ") {
         let wide = most_width_of(hint).saturating_add(2);
@@ -390,12 +432,12 @@ fn whole_title(title: &str, width: u16) -> Vec<String> {
 }
 
 /// The path of a command of `item`.
-fn path(item: &InboxItemView, command: &str) -> String {
+pub(super) fn path(item: &InboxItemView, command: &str) -> String {
     format!("/v1/inbox/{}/{command}", item.item)
 }
 
 /// The call of the command at `path` with `body`, as it was written, which does `what`.
-fn post(what: String, path: &str, body: serde_json::Result<Vec<u8>>) -> Ask {
+pub(super) fn post(what: String, path: &str, body: serde_json::Result<Vec<u8>>) -> Ask {
     Ask {
         what,
         method: "POST",
@@ -498,10 +540,7 @@ impl Answer {
 
     /// The words that the person last sent to this item, which it still waits for.
     fn sent(&self) -> Option<String> {
-        SENT.with_borrow(|sent| {
-            let (path, words) = sent.as_ref()?;
-            (*path == self.path).then(|| words.clone())
-        })
+        sent_to(&self.path)
     }
 
     /// The place from 0 of the option that is chosen, where the item has it.
@@ -517,7 +556,7 @@ impl Answer {
         self.held = (key == Key::Enter && !self.is_read()).then_some(READ_ON_TYPING);
         if key == Key::Enter && self.held.is_none() {
             let words = words.trim().to_owned();
-            SENT.set(Some((self.path.clone(), words.clone())));
+            keeps(&self.path, &words);
             return self.ask(None, Some(words));
         }
         // Any other key goes back to the words, and does nothing else.
@@ -542,6 +581,14 @@ impl Answer {
             }
             Key::Char(letter) => words.push(letter),
             Key::Space => words.push(' '),
+            Key::Backspace | Key::Ctrl('h') => {
+                let mut last = 0;
+                graphemes(&words, |at, _, _| {
+                    last = at;
+                    ControlFlow::Continue(())
+                });
+                words.truncate(last);
+            }
             Key::Ctrl('u') => words.clear(),
             Key::Ctrl('w') => {
                 let kept = words.trim_end();

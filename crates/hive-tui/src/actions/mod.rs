@@ -11,7 +11,9 @@
 //! - `r` opens the standing rules that the definition files declare, to be read and confirmed as a
 //!   whole ([`rules::panel`]). It needs no marked row.
 //!
-//! None sends anything by itself. The first two open a question ([`Confirm`]) that names the action, the
+//! The conversation of a session has a field, in which the person writes to it ([`chat`]).
+//!
+//! None of these keys sends anything by itself. The first two open a question ([`Confirm`]) that names the action, the
 //! agent, its run with the path of its project, the session, and its node where the installation has
 //! more than one. Enter confirms it, and every other key closes it and does nothing else, so a key
 //! held down and a word typed into the wrong window send nothing. The question is drawn whole or takes
@@ -30,6 +32,8 @@ use hive_core::id::NodeId;
 use crate::draw::layout::{cut_path, wrap};
 use crate::extend::{Ask, Extension, Panel, PanelStep, Reply};
 use crate::page::{Held, Page};
+use crate::transcript::field::Field;
+use crate::transcript::pages::Whose;
 use crate::view::Selected;
 use crate::view::keys::{Binding, Key};
 
@@ -166,6 +170,10 @@ impl Extension for Steer {
             return Some(Reply::Say(NO_SESSION.to_owned()));
         };
         Some(Reply::Open(Box::new(Confirm::of(action, held))))
+    }
+
+    fn field(&self, whose: Whose) -> Option<Box<dyn Field>> {
+        Some(Box::new(chat::Chat::new(whose)))
     }
 }
 
