@@ -52,19 +52,22 @@
 //!
 //! Until a kept checkout is a root its files are not known, and nobody takes that for a folder without a checkout.
 //! Work in it waits, and so does work whose project no file declares and which it declared last ([`awaited`]). The
-//! reason names its project file. A project whose parent it declares waits as one whose parent nobody declares.
-//! Other work does not wait for it, so a session that starts meanwhile in a folder that only the file of such a
-//! checkout names is filed as unfiled work, and stays there.
+//! reason names its project file. The start says how many such checkouts it could not read. A project whose parent
+//! it declares waits as one whose parent nobody declares. Other work does not wait for it, so a session that
+//! starts meanwhile in a folder that only the file of such a checkout names is filed as unfiled work, and stays
+//! there.
 //!
 //! Where the home has no such file, as at the first start of this build, or it does not read, the first turn of
-//! the scans asks for the checkout of each folder that the log records on this node (`workspace.recorded`), on
-//! the same threads, and waits [`WITHIN`] once. The file is written once each folder was asked for, whether it
+//! the scans asks for the checkout of each folder that the log records on this node (`workspace.recorded`), on the
+//! same threads, and waits [`WITHIN`] once. The file is written once each folder was asked for, whether it
 //! answered or not. A checkout of one that answers later is kept from the next scan on, and that of one that never
-//! does comes with its next session. The daemon says so where the log has folders and the file is missing. So it is
-//! where the file is not of its form, too long, or not the person's own: that
-//! is said and stops no start, and the file is set aside as [`ASIDE_FILE`] and not written over. The log does not
-//! know a checkout that lost its project file, nor which project one declared, so what waited for either waits no
-//! more.
+//! does comes with its next session. The daemon says so where the log has folders and the file is missing. A
+//! folder that never answers keeps its thread too, so a dead mount with many of them holds a thread for each, and
+//! the file is written after a quarter as many scans. Where the log does not read either, that is said once, and
+//! work whose project no file declares waits until it does. The log fills the file as well where that is not of
+//! its form, too long, or not the person's own: that is said and stops no start, and the file is set aside as
+//! [`ASIDE_FILE`] and not written over. The log does not know a checkout that lost its project file, nor which
+//! project one declared, so what waited for either waits no more.
 //!
 //! A file that the system does not let the daemon read, as one that another program holds for a moment, may
 //! still name such a checkout. So nothing is written: the daemon says it once, and each scan reads the file
@@ -286,6 +289,8 @@ struct Filling {
     missing: bool,
     /// Whether a file stands there that could not be read, which each scan reads again first.
     unread: bool,
+    /// Whether the log did not say the folders, which is said once.
+    failed: bool,
 }
 
 /// What stands in the place of the file.
@@ -577,6 +582,7 @@ impl Watching {
                 reader: Mutex::new(reader()),
                 missing,
                 unread,
+                failed: false,
             }),
             written: None,
             broken,
@@ -603,9 +609,24 @@ impl Watching {
         if let Some(asked) = asked {
             self.wait_for(&asked);
         }
+        self.say_away();
         // What the start gave is in the world that the hub is made with.
         self.given = self.added.load(Ordering::SeqCst);
         self.gone.store(0, Ordering::SeqCst);
+    }
+
+    /// Says how many kept checkouts were asked for and could not be read, and names the first.
+    fn say_away(&self) {
+        let (now, kept) = (self.clock.now(), away(&self.remembered));
+        let later = |away: &Away| away.from.is_some_and(|from| !is_due(from, now));
+        let mut later = kept.iter().filter(|(_, away)| later(away));
+        if let Some((first, _)) = later.next() {
+            self.say(format!(
+                "hive daemon: {} kept checkouts cannot be read, as on a drive that is away or on another machine, the first of them {}. Work in one of them waits until it is read, and so does the work of a project that no other file declares",
+                1 + later.count(),
+                first.display()
+            ));
+        }
     }
 
     /// Waits [`WITHIN`] at the most for the answers that were asked for, and says how many did not come.
@@ -768,6 +789,9 @@ impl Watching {
         };
         match said {
             Ok(folders) => {
+                if filling.failed && line.is_none() {
+                    line = Some("hive daemon: the log says the checkouts now".to_owned());
+                }
                 if filling.missing && !folders.is_empty() {
                     self.say(format!(
                         "hive daemon: the home has no {CHECKOUTS_FILE}, so the checkouts are taken from the folders of the log. A checkout that has no project file any more is not known by the log, and work there does not wait for the file"
@@ -780,10 +804,14 @@ impl Watching {
                 }
             }
             Err(error) => {
-                self.say(format!(
-                    "hive daemon: the log does not say the checkouts, and each scan asks it again: {error}"
-                ));
+                if !std::mem::replace(&mut filling.failed, true) {
+                    self.say(format!(
+                        "hive daemon: the log does not say the checkouts either, and each scan asks it again. Work whose project no file declares waits until then: {error}"
+                    ));
+                }
                 self.fill_later(filling);
+                self.unread.store(true, Ordering::SeqCst);
+                return line;
             }
         }
         self.unread.store(false, Ordering::SeqCst);

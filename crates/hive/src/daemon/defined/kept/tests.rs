@@ -2,6 +2,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use hive_core::clock::{Clock, SimulatedClock};
 use hive_core::id::{AgentId, PersonId, ProjectId, RANDOM_BYTES, RunId, SessionId};
+use hive_core::name::RunName;
 use hive_core::place::System;
 use hive_core::placement::{Placement, PlacementFields, Tier};
 use hive_core::time::Duration as Span;
@@ -11,7 +12,10 @@ use hive_router::enforce::files::limited;
 use hive_router::rules::ways::Why;
 use hive_router::shadow::decide::Facts;
 use hive_router::shadow::writer::OfRoutes;
-use hive_store::contract::{MemoryStore, Store as _, StoreId, Writer as _};
+use hive_store::contract::{
+    Counts, Difference, MemoryStore, Page, Position, ReadError, Scope, Store as _, StoreError,
+    StoreId, Stored, Writer as _,
+};
 use hive_store::ingest::Home;
 use hive_store::ingest::places::{Disk, Resolution};
 use hive_store::projections::tree::places::Place;
@@ -93,10 +97,20 @@ impl World {
 
     /// A start of the daemon over `files` and `places`, with what it says.
     fn start_on(&self, files: Arc<dyn Files>, places: Arc<dyn Resolve>) -> (Watching, Queue) {
+        self.start_with(files, places, Box::new(self.store.reader()))
+    }
+
+    /// A start of the daemon that takes from `reader` what the log says.
+    fn start_with(
+        &self,
+        files: Arc<dyn Files>,
+        places: Arc<dyn Resolve>,
+        reader: Box<dyn Reader>,
+    ) -> (Watching, Queue) {
         let (said, lines) = Diagnostics::new();
         let clock = Arc::clone(&self.clock) as Arc<dyn Clock>;
         let watching = Watching::load(&self.hive(), ids(), clock, files, places, None);
-        let mut watching = watching.keeping(&said, || Box::new(self.store.reader()));
+        let mut watching = watching.keeping(&said, || reader);
         watching.known();
         (watching, lines)
     }
@@ -106,6 +120,21 @@ impl World {
         let (mut watching, lines) = self.start_on_disk();
         self.scan(&mut watching);
         assert_eq!(lines.taken(), "", "{RULE}");
+        watching
+    }
+
+    /// A start that says once that `count` kept checkouts cannot be read, of which `first` is the first, and its
+    /// first scan.
+    fn start_without(&self, count: usize, first: &Path) -> Watching {
+        let (mut watching, lines) = self.start_on_disk();
+        self.scan(&mut watching);
+        let said = lines.taken();
+        let names = format!("the first of them {}.", first.display());
+        assert!(
+            said.contains(&format!("{count} kept checkouts cannot be read")),
+            "{said}"
+        );
+        assert!(said.contains(&names) && said.lines().count() == 1, "{said}");
         watching
     }
 
@@ -339,7 +368,7 @@ fn a_checkout_is_kept_until_its_folder_is_surely_gone() {
 
     // A start without the drive keeps it, and it is a checkout again once it is asked for after the drive came
     // back, or once a session starts there.
-    let mut watching = world.start();
+    let mut watching = world.start_without(1, &far);
     assert_eq!(kept(), std::slice::from_ref(&far), "{RULE}");
     assert_eq!(watching.registry().repositories(), Vec::<PathBuf>::new());
     std::fs::rename(&away, &drive).expect("the drive is back");
@@ -750,7 +779,9 @@ fn work_waits_for_a_kept_checkout_whose_drive_is_away() {
         let away = world.home.folder().join("away");
         std::fs::rename(&drive, &away).expect("the drive goes");
 
-        let mut watching = world.start();
+        // The file that a start without the drive writes still says the project.
+        drop(world.start_without(2, &far));
+        let mut watching = world.start_without(2, &far);
         let nowhere = world.home.folder().to_owned();
         let unfiled = session(ids().unfiled, at(9));
         for (facts, folder) in [(&of_shop, &far), (&of_shop, &nowhere), (&unfiled, &far)] {
@@ -787,7 +818,7 @@ fn a_kept_checkout_that_went_without_a_daemon_leaves_the_file() {
     std::fs::remove_dir_all(&near).expect("the checkout goes");
     let drive = far.parent().expect("the drive").to_owned();
     std::fs::remove_dir_all(&drive).expect("the drive goes");
-    let mut watching = world.start();
+    let mut watching = world.start_without(1, &far);
     assert_eq!(world.kept(), std::slice::from_ref(&far), "{RULE}");
     assert_eq!(world.scan(&mut watching), None, "a start has no news of it");
 
@@ -886,6 +917,94 @@ fn a_checkout_that_the_call_of_a_worker_brings_is_noted_like_one_of_a_session() 
     }
     assert!(locked(&watching.remembered).is_empty(), "{RULE}");
     assert_eq!(watching.registry().repositories().len(), 2);
+}
+
+/// Work in a kept checkout whose drive is away waits, though a second worktree declares the same project. Work of
+/// the project in that worktree does not.
+#[test]
+fn work_waits_for_its_own_checkout_beside_a_second_worktree() {
+    let world = World::new("kept-second");
+    let far = world.declare("drive/far", (SHOP, "shop"), None);
+    let near = world.declare("near", (SHOP, "shop"), None);
+    let of_shop = session(id(SHOP), at(1));
+    let mut watching = world.start();
+    for checkout in [&far, &near] {
+        given(&watching, &of_shop, checkout);
+    }
+    world.scan(&mut watching);
+    drop(watching);
+    let drive = far.parent().expect("the drive");
+    std::fs::rename(drive, world.home.folder().join("away")).expect("the drive goes");
+    let watching = world.start_without(1, &far);
+    assert_eq!(given(&watching, &of_shop, &far), unknown(&far), "{RULE}");
+    let beside = given(&watching, &of_shop, &near);
+    assert_eq!(tier(beside), Tier::Standard, "{RULE}");
+}
+
+/// A log whose first reads fail, as many as `fails` says.
+struct Failing(Box<dyn Reader>, AtomicU64);
+
+impl Reader for Failing {
+    fn store(&self) -> StoreId {
+        self.0.store()
+    }
+    fn read(
+        &self,
+        scope: &Scope,
+        after: Option<&Position>,
+        limit: NonZeroUsize,
+    ) -> Result<Page, ReadError> {
+        let left = |fails: u64| fails.checked_sub(1);
+        if (self.1.try_update(Ordering::SeqCst, Ordering::SeqCst, left)).is_ok() {
+            return Err(ReadError::Store(StoreError::new("the test fails the read")));
+        }
+        self.0.read(scope, after, limit)
+    }
+    fn get(&self, id: uuid::Uuid) -> Result<Option<Stored>, StoreError> {
+        self.0.get(id)
+    }
+    fn counts(&self) -> Result<Counts, StoreError> {
+        self.0.counts()
+    }
+    fn difference(&self, id: uuid::Uuid) -> Result<Option<Difference>, StoreError> {
+        self.0.difference(id)
+    }
+    fn run_named(&self, project: ProjectId, name: &RunName) -> Result<Option<RunId>, StoreError> {
+        self.0.run_named(project, name)
+    }
+}
+
+/// Neither the file nor the log says the checkouts. It is said once, and work whose project no file declares waits
+/// until the log reads.
+#[test]
+fn a_log_that_does_not_read_either_is_said_once_and_work_waits_for_it() {
+    let mut world = World::new("kept-neither");
+    let shop = world.declare("shop", (SHOP, "shop"), None);
+    world.recorded(1, &shop);
+    std::fs::create_dir_all(world.hive()).expect("the home");
+    std::fs::write(world.file(), "{").expect("the file");
+    let reader = Failing(Box::new(world.store.reader()), AtomicU64::new(2));
+    let (files, places) = (Arc::new(FilesOnDisk), Arc::new(Disk));
+    let (mut watching, lines) = world.start_with(files, places, Box::new(reader));
+    lines.taken();
+    let nowhere = world.home.folder().to_owned();
+    let of_nobody = session(id(CLIENTS), at(1));
+    for says in [1, 0] {
+        assert_eq!(world.scan(&mut watching), None);
+        let said = lines.taken();
+        assert_eq!(
+            said.matches("does not say the checkouts either").count(),
+            says,
+            "{said}"
+        );
+        let waits = given(&watching, &of_nobody, &nowhere);
+        assert!(matches!(waits, OfRoutes::Waits(_)), "{RULE}: {waits:?}");
+    }
+    let said = world.scan(&mut watching).expect("work is asked for again");
+    assert!(said.contains("the log says the checkouts now"), "{said}");
+    let given = given(&watching, &of_nobody, &nowhere);
+    assert_eq!(tier(given), Tier::Standard, "{RULE}");
+    assert_eq!(world.kept(), [shop], "{RULE}");
 }
 
 /// A checkout that gave no answer before the clock was set back is asked for again at the next scan.
