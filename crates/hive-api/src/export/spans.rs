@@ -1187,10 +1187,7 @@ pub(crate) mod sample {
 
         /// The end of an agent, done.
         pub(crate) fn agent_finished(&mut self, second: u64, (run, agent): (RunId, AgentId)) {
-            let data = agent::Finished {
-                outcome: AgentOutcome::Done,
-                worker: None,
-            };
+            let data = agent::Finished::of(AgentOutcome::Done, None);
             self.push(second, (run, Some(agent), None), Source::Hive, data.into());
         }
 
