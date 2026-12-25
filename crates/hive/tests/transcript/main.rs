@@ -20,7 +20,18 @@ use std::time::Duration;
 use hive::daemon::home::HOME_VAR;
 use hive::daemon::logs::{LOG_FILE, LOGS};
 use hive::daemon::sources::pause;
-use hive_api::contract::transcripts::{SessionTitle, TitlePage, TitledBy, UnreadWhy, VIEWERS_MOST};
+use hive_api::contract::transcripts::{
+    SaidBy, SessionTitle, TitlePage, TitledBy, TranscriptItem, UnreadWhy, VIEWERS_MOST,
+};
+use hive_core::actor::Actor;
+use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
+use hive_core::event::session::{Launched, Prompted};
+use hive_core::event::{Data, Event, EventFields, EventId, Source};
+use hive_core::id::{ExternalId, RANDOM_BYTES, RunId, SessionId};
+use hive_core::time::Timestamp;
+use hive_store::contract::Writer as _;
+use hive_store::sqlite::SqliteStore;
+use hive_store::sqlite::local::Roots;
 use hive_testkit::runner::process::Deadline;
 use serde_json::{Value, json};
 
@@ -642,4 +653,219 @@ fn add(home: &Path, handle: &str, value: &str) {
         "{}",
         String::from_utf8_lossy(&ran.stderr)
     );
+}
+
+/// The ids of the prompts of [`a_prompt_that_hive_handed_over_is_shown_as_the_persons`], as Hive gives them.
+const BRIEF: &str = "1b4e28ba-2fa1-41d2-883f-0016d3cca401";
+const IN_A_TURN: &str = "1b4e28ba-2fa1-41d2-883f-0016d3cca402";
+const OF_AN_AGENT: &str = "1b4e28ba-2fa1-41d2-883f-0016d3cca403";
+const LATER: &str = "1b4e28ba-2fa1-41d2-883f-0016d3cca404";
+const LATER_OF_AN_AGENT: &str = "1b4e28ba-2fa1-41d2-883f-0016d3cca405";
+
+/// How a line says that it is the first of its file, as each line of a test does.
+const FIRST: &str = "\"parentUuid\":null";
+
+/// The line `n` of a prompt that came on the stream under the id `given`, which names nobody.
+fn handed(n: u32, given: &str, text: &str) -> String {
+    let mut line: Value = serde_json::from_str(&line(n, "user", text)).expect("a line of a test");
+    line["uuid"] = json!(given);
+    line["promptSource"] = json!("sdk");
+    line["turnOrigin"] = json!("sdk");
+    format!("{line}\n")
+}
+
+/// The lines of one that a running turn took in: the harness's record that it waited, and the prompt.
+fn taken_into_a_turn(n: u32, given: &str, text: &str) -> String {
+    let mut line: Value = serde_json::from_str(&line(n, "user", "")).expect("a line of a test");
+    let fields = line.as_object_mut().expect("an object");
+    fields.remove("message");
+    let waited = json!({
+        "type": "queue-operation",
+        "operation": "enqueue",
+        "content": text,
+        "commandUuid": given,
+        "sessionId": SESSION,
+        "timestamp": fields["timestamp"],
+    });
+    fields.insert("type".to_owned(), json!("attachment"));
+    let attachment = json!({
+        "type": "queued_command",
+        "prompt": text,
+        "source_uuid": given,
+        "commandMode": "prompt",
+    });
+    fields.insert("attachment".to_owned(), attachment);
+    format!("{waited}\n{line}\n")
+}
+
+/// Writes into the log of the daemon of `home`, which does not run, that Hive launched `session` of
+/// `agent` and handed it `prompts`, each with who asked for it.
+fn launched(home: &Path, session: &str, agent: &str, prompts: &[(&str, Actor)]) {
+    let at = Timestamp::from_unix_millis(1_893_456_000_000).expect("a time");
+    let node = hive::vault::node(home).expect("the node of the home");
+    let session: SessionId = session.parse().expect("the id of a session");
+    let launch = Data::from(Launched {
+        rotation: None,
+        carry: None,
+        continues: None,
+    });
+    let body = format!("sha256:{}", "a".repeat(64));
+    let person = Actor::Person {
+        person: "01a1b016-1680-7001-8001-000000000000"
+            .parse()
+            .expect("a person"),
+    };
+    let says = prompts.iter().map(|(given, actor)| {
+        let given = ExternalId::from_reported(given).expect("the id of a prompt");
+        let body = body.clone().try_into().expect("a reference");
+        (actor.clone(), Data::from(Prompted::new(Some(given), body)))
+    });
+    let says = std::iter::once((person, launch)).chain(says);
+    let texts = says.zip(1_u8..).map(|((actor, data), n)| {
+        let event = Event::new(EventFields {
+            id: EventId::new(at, [n; RANDOM_BYTES]),
+            at,
+            node,
+            source: Source::Hive,
+            run: Some(RunId::derived(session)),
+            agent: Some(agent.parse().expect("the id of an agent")),
+            session: Some(session),
+            turn: None,
+            actor: Some(actor),
+            data,
+        });
+        serde_json::to_string(&event.expect("an event")).expect("the text of an event")
+    });
+    let made = draw(&SimulatedClock::new(at), &SeededEntropy::new(11)).expect("a draw");
+    let roots = Roots::of_this_process();
+    let mut store = SqliteStore::open(home, made, &roots, hive::cli::db::pause())
+        .unwrap_or_else(|why| panic!("the store of the home opens: {why}"))
+        .store;
+    store.append(texts.collect()).expect("the log takes them");
+    store
+        .close()
+        .unwrap_or_else(|why| panic!("the store closes: {why}"));
+}
+
+/// Who said each of `items`.
+fn by(items: &[TranscriptItem]) -> Vec<SaidBy> {
+    items.iter().map(|item| item.by).collect()
+}
+
+/// A prompt that the person gave through Hive names nobody in the transcript. It is theirs by Hive's own
+/// record, on the page and on the stream: the brief, one that a running turn took in, and a later one. One
+/// that an agent gave, and one that the record does not name, stay of nobody named, and so does each
+/// before the record says that Hive launched the session, and each in the transcript of a worker.
+#[test]
+fn a_prompt_that_hive_handed_over_is_shown_as_the_persons() {
+    let said = handed(1, BRIEF, "count the apples")
+        + &line(2, "assistant", "I look")
+        + &taken_into_a_turn(3, IN_A_TURN, "and the pears")
+        + &handed(4, OF_AN_AGENT, "and the plums")
+        + &line(5, "user", "and the nuts")
+        + &starts_the_worker(6);
+    let transcripts = Transcripts::of("handed-projects", &said);
+    std::fs::create_dir_all(transcripts.worker().parent().expect("a folder")).expect("a folder");
+    append(
+        &transcripts.worker(),
+        &(of_the_worker(&handed(1, BRIEF, "look into the barn"))
+            + &of_the_worker(
+                &handed(2, BRIEF, "and behind it").replace(FIRST, "\"parentUuid\":\"p-1\""),
+            )),
+    );
+    let home = home("handed", &transcripts);
+    let daemon = Serving::start(home.folder(), 31);
+    let session = daemon.session();
+    let worker = daemon.worker();
+    let words = |page: Vec<TranscriptItem>| -> Vec<(String, SaidBy)> {
+        let who = by(&page);
+        let mut each = kit::words(&page).into_iter();
+        let mut both = Vec::new();
+        for (item, by) in page.iter().zip(who) {
+            if !kit::words(std::slice::from_ref(item)).is_empty() {
+                both.push((each.next().expect("its words"), by));
+            }
+        }
+        both
+    };
+    let nobody = |text: &str| (text.to_owned(), SaidBy::Unstated);
+    let person = |text: &str| (text.to_owned(), SaidBy::Person);
+    let agent = |text: &str| (text.to_owned(), SaidBy::Agent);
+    assert_eq!(
+        words(daemon.read(&session).items),
+        [
+            nobody("count the apples"),
+            agent("I look"),
+            nobody("and the pears"),
+            nobody("and the plums"),
+            nobody("and the nuts"),
+        ],
+        "a session that Hive did not launch"
+    );
+    let (_, view) = daemon.get(&format!("/v1/sessions/{session}"));
+    let of = view["item"]["session"]["agent"]
+        .as_str()
+        .expect("an agent")
+        .to_owned();
+    daemon.stop();
+
+    let asked = Actor::Person {
+        person: "01a1b016-1680-7001-8001-000000000000"
+            .parse()
+            .expect("a person"),
+    };
+    let another = Actor::Agent {
+        agent: "01a1b016-1680-7001-8001-000000000009"
+            .parse()
+            .expect("an agent"),
+    };
+    launched(
+        home.folder(),
+        &session,
+        &of,
+        &[
+            (BRIEF, asked.clone()),
+            (IN_A_TURN, asked.clone()),
+            (OF_AN_AGENT, another.clone()),
+            (LATER, asked),
+            (LATER_OF_AN_AGENT, another),
+        ],
+    );
+    let daemon = Serving::start(home.folder(), 32);
+    let page = daemon.read(&session);
+    let newer = page.newer.clone().expect("the end of the page");
+    assert_eq!(
+        words(page.items),
+        [
+            person("count the apples"),
+            agent("I look"),
+            person("and the pears"),
+            nobody("and the plums"),
+            nobody("and the nuts"),
+        ]
+    );
+    let of_it = daemon.soon("the transcript of the worker is found", || {
+        let page = daemon.page(&format!("/v1/transcripts/{session}?agent={worker}"));
+        page.unread.is_none().then_some(page)
+    });
+    assert_eq!(by(&of_it.items), [SaidBy::Caller, SaidBy::Unstated]);
+
+    let target = format!("/v1/transcripts/{session}/live");
+    let (_, mut live) = daemon.live(&target, Some(newer.as_str()));
+    live.one("transcript_caught_up");
+    let mut next = |text: String| {
+        transcripts.append(&text);
+        let got = live.one("transcript_appended");
+        words(serde_json::from_value(got.data["items"].clone()).expect("the items of a frame"))
+    };
+    assert_eq!(
+        next(handed(8, LATER, "and the figs")),
+        [person("and the figs")]
+    );
+    assert_eq!(
+        next(handed(9, LATER_OF_AN_AGENT, "and the dates")),
+        [nobody("and the dates")]
+    );
+    drop(live);
+    daemon.stop();
 }

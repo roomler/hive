@@ -27,6 +27,11 @@
 //! request, while each file and each folder over it is judged as it is opened. One that cannot be read
 //! has no entry and no reason: the conversation says why.
 //!
+//! # Whose a prompt is
+//!
+//! What a line of the session's own transcript says of nobody named goes once more past the record of the
+//! prompts that Hive handed to that session (`prompts.rs`), on the page and on the stream alike.
+//!
 //! # What is held
 //!
 //! [`TranscriptPart`] makes one [`Open`] at the start of the daemon and takes it away at the stop,
@@ -59,6 +64,7 @@ use tokio::sync::watch;
 use super::file::{Key, Shelf};
 use super::guard::Guard;
 use super::page::{Page, Reads, page};
+use super::prompts::{Prompts, ReadsHanded};
 use super::show::counted;
 use super::tail::{EVERY, Next, Reader, Tails, Viewer};
 use super::title::{ReadsTitles, title};
@@ -74,13 +80,24 @@ const AGAIN: usize = 3;
 /// What reads the lines of the transcripts of one harness.
 type ReadsLines = fn(&[u8], Whose) -> Option<Line>;
 
+/// What reads the transcripts of one harness.
+#[derive(Clone, Copy)]
+struct Harness {
+    name: &'static str,
+    lines: ReadsLines,
+    titles: ReadsTitles,
+    handed: ReadsHanded,
+}
+
 /// The conversations of one daemon.
 pub struct Open {
     shelf: Arc<dyn Shelf>,
     guard: Arc<Guard>,
     tails: Tails,
-    /// What reads the lines of each harness, by its name.
-    readers: Vec<(&'static str, ReadsLines, ReadsTitles)>,
+    /// What reads the lines of each harness.
+    readers: Vec<Harness>,
+    /// The prompts that Hive handed to the sessions, by its own record.
+    prompts: Arc<Prompts>,
     /// The clock of the daemon.
     clock: Arc<dyn Clock>,
 }
@@ -88,7 +105,7 @@ pub struct Open {
 /// What the views say of whose transcript a request asks for.
 enum Asked {
     /// This one, whose lines this reads.
-    Of(Key, ReadsLines),
+    Of(Key, Harness),
     /// One that this daemon cannot read, for this reason, which no wait changes.
     Never(UnreadWhy),
     /// One of a session that the harness has not named yet.
@@ -111,11 +128,13 @@ fn not_found(what: &str) -> Problem {
 }
 
 impl Open {
-    /// The conversations that stand on `shelf`, masked by `guard` and read by `readers`.
-    pub fn new(
+    /// The conversations that stand on `shelf`, masked by `guard` and read by `readers`, with the
+    /// prompts that Hive handed over as `prompts` holds them.
+    fn new(
         shelf: Arc<dyn Shelf>,
         guard: Guard,
-        readers: Vec<(&'static str, ReadsLines, ReadsTitles)>,
+        readers: Vec<Harness>,
+        prompts: Prompts,
         clock: Arc<dyn Clock>,
     ) -> Self {
         let guard = Arc::new(guard);
@@ -130,8 +149,28 @@ impl Open {
             shelf,
             guard,
             readers,
+            prompts: Arc::new(prompts),
             clock,
         }
+    }
+
+    /// What reads a line of the transcript of `key`, and says whose its prompt is.
+    fn reader(&self, key: &Key, harness: Harness) -> Reader {
+        let (session, whose) = (key.session, whose(key));
+        let prompts = Arc::clone(&self.prompts);
+        Arc::new(move |text| {
+            let line = (harness.lines)(text, whose)?;
+            Some(match whose {
+                Whose::Session => prompts.settled(session, text, harness.handed, line),
+                Whose::Worker => line,
+            })
+        })
+    }
+
+    /// Ends each look at a file, and lets the log go.
+    fn stop(&self) {
+        self.tails.stop();
+        self.prompts.close();
     }
 
     /// Whose transcript `session` and `worker` name, from the views of the hub, and whether the
@@ -177,7 +216,7 @@ impl Open {
             return Asked::Never(UnreadWhy::OtherNode);
         }
         let harness = session.placement.harness().as_str();
-        let Some((_, reads, _)) = self.readers.iter().find(|(name, ..)| *name == harness) else {
+        let Some(reads) = self.readers.iter().find(|reads| reads.name == harness) else {
             return Asked::Never(UnreadWhy::NoReader);
         };
         match &session.harness_id {
@@ -208,21 +247,19 @@ impl Open {
 
     /// The page that `query` asks for of what `asked` names.
     fn page(&self, asked: &Asked, query: &TranscriptQuery) -> Result<Page, Not> {
-        let (key, reads) = match asked {
-            Asked::Of(key, reads) => (key, *reads),
+        let (key, read) = match asked {
+            Asked::Of(key, harness) => (key, self.reader(key, *harness)),
             Asked::Never(why) => return Err(Not::Unread(*why)),
             Asked::NotNamed => return Err(Not::Unread(UnreadWhy::NotLooked)),
         };
         let masks = self.guard.masks().ok_or(Not::Unread(UnreadWhy::Unmasked))?;
-        let whose = whose(key);
-        let read = |line: &[u8]| reads(line, whose);
         let limit = usize::try_from(query.limit).unwrap_or(usize::MAX);
         let looks = Looks::default();
         for _ in 0..AGAIN {
             let look = self.shelf.open(key, &looks).map_err(Not::Unread)?;
             let reads = Reads {
                 key,
-                read: &read,
+                read: read.as_ref(),
                 masks: &masks,
                 bounds: &BOUNDS,
             };
@@ -251,11 +288,11 @@ impl Open {
                 continue;
             };
             let harness = view.session.placement.harness().as_str();
-            let reads = self.readers.iter().find(|(name, ..)| *name == harness);
-            if let Some((.., reads)) = reads
+            let reads = self.readers.iter().find(|reads| reads.name == harness);
+            if let Some(reads) = reads
                 && let Asked::Of(key, _) = self.of(&view.session, None, state.installation.node)
             {
-                titled.push((key, *reads));
+                titled.push((key, reads.titles));
             }
         }
         Ok(titled)
@@ -285,9 +322,8 @@ impl Open {
     /// The frames of what `asked` names, after the cursor `after`.
     fn live(&self, asked: Asked, after: Option<TranscriptCursor>) -> io::Result<Streamed> {
         Ok(match asked {
-            Asked::Of(key, reads) => {
-                let whose = whose(&key);
-                let reader: Reader = Arc::new(move |line| reads(line, whose));
+            Asked::Of(key, harness) => {
+                let reader = self.reader(&key, harness);
                 Streamed::Viewer(self.tails.view(&key, &reader, after)?)
             }
             Asked::Never(why) => Streamed::told(why, false),
@@ -412,13 +448,18 @@ impl Part for TranscriptPart {
                 return Ok(());
             }
         };
+        let log = with.log.reader().map_err(|error| {
+            with.diagnostics.say(format!(
+                "The daemon does not say in a conversation which prompts were the person's: its log does not open: {error}."
+            ));
+        });
         let open = Open::new(
             Arc::new(super::shelf::Imported::new(with.home)),
             Guard::new(with.home),
-            vec![(
-                hive_claude::adapter::HARNESS,
-                |line, whose| Some(hive_claude::conversation::read(line, whose)),
-                |line| {
+            vec![Harness {
+                name: hive_claude::adapter::HARNESS,
+                lines: |line, whose| Some(hive_claude::conversation::read(line, whose)),
+                titles: |line| {
                     let title = hive_claude::conversation::title(line)?;
                     let by = if title.given {
                         TitledBy::Given
@@ -427,7 +468,9 @@ impl Part for TranscriptPart {
                     };
                     Some((title.text, by))
                 },
-            )],
+                handed: hive_claude::conversation::handed,
+            }],
+            Prompts::new(node, log.ok()),
             Arc::clone(with.clock),
         );
         hold(node, Arc::new(open));
@@ -449,11 +492,11 @@ fn hold(node: NodeId, open: Arc<Open>) {
     held.push((node, open));
 }
 
-/// Lets go of the conversations of the daemon of `node`, and ends each look at a file.
+/// Lets go of the conversations of the daemon of `node`, ends each look at a file and lets the log go.
 fn let_go(node: NodeId) {
     lock(&OPEN).retain(|(of, open)| {
         if *of == node {
-            open.tails.stop();
+            open.stop();
         }
         *of != node
     });
@@ -642,6 +685,14 @@ mod tests {
         }
     }
 
+    /// A harness of whose transcripts nothing is read.
+    const ONE_HARNESS: Harness = Harness {
+        name: "one-harness",
+        lines: |_, _| None,
+        titles: |_| None,
+        handed: |_| None,
+    };
+
     fn conversations() -> Open {
         conversations_on(Closed)
     }
@@ -654,7 +705,8 @@ mod tests {
         Open::new(
             Arc::new(shelf),
             Guard::opening(Path::new("no-home"), |_| Ok(None)),
-            vec![("one-harness", |_, _| None, |_| None)],
+            vec![ONE_HARNESS],
+            Prompts::new(HERE.parse().expect("the id of a node"), None),
             Arc::new(clock),
         )
     }
@@ -750,10 +802,10 @@ mod tests {
     fn no_page_is_read_while_the_vault_gives_no_matcher() {
         let guard = Guard::opening(Path::new("no-home"), |_| Err(NotOpened::NoIds));
         // The guard looks at the files of the vault first, and this folder holds none.
-        let reads: (_, ReadsLines, ReadsTitles) = ("one-harness", |_, _| None, |_| None);
         let clock = Arc::new(SimulatedClock::new(Timestamp::MIN));
-        let open = Open::new(Arc::new(Closed), guard, vec![reads], clock);
         let here: NodeId = HERE.parse().expect("the id of a node");
+        let prompts = Prompts::new(here, None);
+        let open = Open::new(Arc::new(Closed), guard, vec![ONE_HARNESS], prompts, clock);
         let asked = open.of(&session("one-harness", HERE, Some("a-name")), None, here);
         let query = TranscriptQuery {
             agent: None,
@@ -892,7 +944,12 @@ mod tests {
         let open = Open::new(
             Arc::clone(files) as Arc<dyn Shelf>,
             Guard::opening(Path::new("no-home"), |_| Ok(None)),
-            vec![("claude-code", |_, _| None, reads)],
+            vec![Harness {
+                name: "claude-code",
+                titles: reads,
+                ..ONE_HARNESS
+            }],
+            Prompts::new(*here, None),
             Arc::new(SimulatedClock::new(Timestamp::MIN)),
         );
         hold(*here, Arc::new(open));

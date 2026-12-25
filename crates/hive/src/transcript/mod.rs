@@ -14,6 +14,7 @@
 //! | [`mask`], [`guard`] | the handle in the place of each value of the vault, and the vault as it stands now |
 //! | [`show`] | a line as the items of the contract |
 //! | [`page`] | the newest items, or those before a cursor |
+//! | [`prompts`] | whose a prompt is that Hive handed over, where its line does not say it |
 //! | [`tail`] | the live end, looked at once for all its viewers |
 //! | [`title`] | the title of a session, from the end of its file |
 //! | [`unread`] | what is said where there is nothing to read |
@@ -29,6 +30,7 @@ pub mod guard;
 pub mod lines;
 pub mod mask;
 pub mod page;
+pub mod prompts;
 pub mod serve;
 pub mod shelf;
 pub mod show;
