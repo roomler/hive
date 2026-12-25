@@ -345,7 +345,18 @@ impl Played {
     /// Posts the hook `input` of the session under the stamp of `n`, with the version of its harness
     /// where `states` says so, and gives the status and what the harness reads.
     fn posted(&mut self, n: u8, states: bool, input: Value) -> (u16, Value) {
-        let kept = self.handed((n, AskedBefore::default()), states, input);
+        let (laid, note) = (self.laid.clone(), self.note.clone());
+        let asks = AskedBefore::default();
+        let mut kept = self.handed((n, asks), states, input.clone());
+        // Whoever hands a call of a worker in does so again where the rules gave no answer in time, as on a loaded
+        // machine, on which their thread may start late. A rule that never answers ends that as well.
+        for _ in 0..100 {
+            if kept.again().is_none() {
+                break;
+            }
+            (self.laid, self.note) = (laid.clone(), note.clone());
+            kept = self.handed((n, asks), states, input.clone());
+        }
         let answer = self.hubbed.hub.answer_kept(kept);
         let body = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
         (answer.status, body)
