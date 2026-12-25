@@ -10,7 +10,9 @@
 //!   events of the parser that `serde-saphyr` re-exports (`serde_saphyr::granit_parser`). The
 //!   options refuse a key written twice, a merge key `<<`, a tag that the reader does not know, and
 //!   a boolean other than `true` and `false`, and keep the budget and the limits of aliases of
-//!   `serde-saphyr`, so that a small file cannot grow large.
+//!   `serde-saphyr`, so that a small file cannot grow large. Two of them are lower: what the aliases of
+//!   a file repeat is at most [`MOST_ENTRIES`] events of its reader, of which an entry may take several,
+//!   and its texts, those that an alias repeats among them, are at most [`MOST_TEXT`] bytes.
 //! - **Markdown with front matter** (`.md`), for roles: the file starts with a line `---`, the
 //!   front matter ends at the next line `---` and is read as YAML, with its lines counted from the
 //!   second line of the file, and the rest is the body, from the line after the closing `---`, as
@@ -21,7 +23,8 @@
 //!
 //! A reader first walks the text for its places, where a break of the grammar stops it, and then
 //! types it. A text that does not read gives one problem, the first that its reader finds, at its
-//! place: `syntax` for the grammar, `front_matter` for a Markdown file without one, and for a
+//! place: `syntax` for the grammar, `front_matter` for a Markdown file without one, `too_large` at the
+//! start of the file for more entries than a definition may hold (`crate::place`), and for a
 //! value that does not fit the kind's fields `unknown_key`, `missing_key` or `wrong_value`, which
 //! [`read`] tells apart by the words that serde writes for each (`unknown field`, `missing field`,
 //! and `invalid type`, `invalid value`, `invalid length` and `unknown variant`, each at the start
@@ -51,8 +54,12 @@ mod yaml_text;
 
 use serde::de::DeserializeOwned;
 
-use crate::place::{Place, Places};
+use crate::place::{MOST_ENTRIES, Place, Places};
 use crate::problem::Code;
+
+/// The most bytes that the texts of a YAML file take, with what its aliases repeat: four times what a file may
+/// be long.
+pub const MOST_TEXT: usize = 1_048_576;
 
 /// The format of a definition file.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -103,7 +110,7 @@ pub struct Read<T> {
 pub struct Unread {
     /// Where the reader stopped.
     pub at: Place,
-    /// `syntax`, `front_matter`, `unknown_key`, `missing_key` or `wrong_value`.
+    /// `syntax`, `front_matter`, `too_large`, `unknown_key`, `missing_key` or `wrong_value`.
     pub code: Code,
     /// What it expected there, in the words of the reader.
     pub message: String,
@@ -145,7 +152,21 @@ pub fn yaml_options() -> serde_saphyr::Options {
     options.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::Error;
     options.merge_keys = serde_saphyr::MergeKeyPolicy::Error;
     options.reject_unsupported_tags = true;
+    options.alias_limits.max_total_replayed_events = MOST_ENTRIES;
+    if let Some(budget) = &mut options.budget {
+        budget.max_total_scalar_bytes = MOST_TEXT;
+    }
     options
+}
+
+/// The problem of a text that holds more than a definition may, in the words of `crate::place`: it is about
+/// the file as a whole.
+fn too_large(message: String) -> Unread {
+    Unread {
+        at: Place::START,
+        code: Code::TooLarge,
+        message,
+    }
 }
 
 /// The message of a key that is not known, before a kind names the keys that it knows there.
@@ -185,6 +206,7 @@ mod tests {
     use serde::Deserialize;
 
     use super::*;
+    use crate::place::{MOST_PATHS, steps};
 
     #[derive(Debug, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -549,6 +571,110 @@ mod tests {
                 read.map(|_| ()).map_err(|unread| unread.code),
                 Err(Code::Syntax)
             );
+        }
+    }
+
+    /// A list of so many entries, its key among them, in each format, on one line or on one each.
+    fn lists(key: &str, entries: usize, between: &str) -> [(Format, String); 3] {
+        let list = vec!["1"; entries - 1].join(between);
+        let yaml = format!("? {key}\n: [{list}]\n");
+        [
+            (Format::Toml, format!("{key} = [{list}]\n")),
+            (Format::Yaml, yaml.clone()),
+            (Format::Markdown, format!("---\n{yaml}---\nThe body.\n")),
+        ]
+    }
+
+    /// The work of the places grows with the entries of a text, and not with their square: four times the
+    /// entries take four times the steps, and a few more for what does not grow.
+    #[test]
+    fn the_places_of_a_text_take_steps_that_grow_with_its_entries_alone() {
+        for between in [",", ",\n  "] {
+            let [few, many] = [1_000, 4_000].map(|entries| {
+                lists("a", entries, between).map(|(format, text)| {
+                    let (steps, places) = steps::of(|| syntax(format, &text));
+                    let read = places.map(|places| places.iter().count());
+                    assert_eq!(read, Ok(entries), "{format:?}");
+                    steps
+                })
+            });
+            for (few, many) in few.into_iter().zip(many) {
+                assert!(few > 1_000, "the steps are counted: {few}");
+                assert!(
+                    many < few * 5,
+                    "{few} steps, and {many} for four times the entries"
+                );
+            }
+        }
+    }
+
+    /// A file of too many entries, or of too long paths, is refused whole and once, with how many it holds,
+    /// and the refusal repeats nothing of it. Its work ends at the bound.
+    #[test]
+    fn a_text_of_more_entries_than_a_definition_holds_is_too_large() {
+        for (format, text) in lists("a", MOST_ENTRIES, ",") {
+            let places = syntax(format, &text).map(|places| places.iter().count());
+            assert_eq!(places, Ok(MOST_ENTRIES), "{format:?}");
+        }
+        let key = "k".repeat(1_000);
+        for (texts, entries, bytes) in [
+            (lists("a", MOST_ENTRIES + 1, ","), MOST_ENTRIES + 1, 0),
+            (lists("a", 100_000, ","), 100_000, 0),
+            (lists(&key, 1_000, ","), 1_000, 0),
+            (lists(&key, 2_000, ","), 2_000, MOST_PATHS + 2 * key.len()),
+        ] {
+            for (format, text) in texts {
+                let (steps, read) = steps::of(|| read::<serde_json::Value>(format, &text));
+                let is_large = entries > MOST_ENTRIES || bytes > 0;
+                let Err(unread) = read else {
+                    assert!(!is_large, "{format:?}: {entries}");
+                    continue;
+                };
+                assert!(is_large, "{format:?}: {entries}: {unread:?}");
+                assert_eq!((unread.code, unread.at), (Code::TooLarge, Place::START));
+                let held = format!("the file holds {entries} keys and items of lists");
+                assert!(unread.message.starts_with(&held), "{}", unread.message);
+                assert!(!unread.message.contains("kkk"), "{}", unread.message);
+                let most = 2 * text.len() + MOST_ENTRIES * 100 + bytes;
+                assert!(steps < most, "{format:?}: {steps} steps, of {most}");
+            }
+        }
+    }
+
+    /// A key that is a list or a mapping has no path of its own that a kind names, and counts all the same.
+    #[test]
+    fn a_key_that_is_no_text_counts_as_an_entry() {
+        for (keys, expected) in [(100, None), (MOST_ENTRIES + 1, Some(Code::TooLarge))] {
+            for key in ["[]", "{}"] {
+                let text = format!("? {key}\n: 1\n").repeat(keys);
+                let unread = syntax(Format::Yaml, &text).err();
+                let code = unread.as_ref().map(|unread| unread.code);
+                assert_eq!(code, expected, "{keys} keys `{key}`: {unread:?}");
+            }
+        }
+    }
+
+    /// What the aliases of a file repeat has a bound in the events of its reader, and one in text.
+    #[test]
+    fn aliases_that_repeat_more_than_a_definition_holds_are_too_large() {
+        let long = "x".repeat(100_000);
+        let list = vec!["1"; 100].join(",");
+        for (anchor, aliases, expected) in [
+            (format!("[{list}]"), 50, None),
+            (format!("[{list}]"), 90, Some(Code::TooLarge)),
+            (long.clone(), 5, None),
+            (long, 15, Some(Code::TooLarge)),
+        ] {
+            let text = format!("a: &x {anchor}\nb: [{}]\n", vec!["*x"; aliases].join(", "));
+            for (format, text) in [
+                (Format::Yaml, text.clone()),
+                (Format::Markdown, format!("---\n{text}---\n")),
+            ] {
+                let unread = read::<serde_json::Value>(format, &text).err();
+                let code = unread.as_ref().map(|unread| unread.code);
+                assert_eq!(code, expected, "{format:?}: {aliases}: {unread:?}");
+                assert!(unread.is_none_or(|unread| !unread.message.contains("xxx")));
+            }
         }
     }
 

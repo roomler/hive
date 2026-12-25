@@ -17,7 +17,7 @@ use crate::file::{
 };
 use crate::kind::{Erased, Kinds, Shipped, Source};
 use crate::place::{Place, Places};
-use crate::problem::{Code, Problem};
+use crate::problem::{Code, Problem, bounded};
 use crate::version::{digest_of, version_of};
 
 /// The file of a kept project that makes its folder a root.
@@ -632,7 +632,7 @@ pub(crate) fn shipped(kinds: &Kinds) -> (Vec<Arc<FileState>>, Vec<Said>) {
 
 /// Reads one file of a kind from its bytes (the module doc of `crate::registry`, step 3): its
 /// text, its version, its fields in its format and the definition its kind makes. A problem keeps
-/// it out, and the state says so.
+/// it out, and the state says so, with no more problems than are said of one file ([`bounded`]).
 pub(crate) fn read(
     kind: &dyn Erased,
     origin: Origin,
@@ -701,15 +701,15 @@ pub(crate) fn read(
             state.loaded = Some(made.loaded);
             state.places = made.places;
         }
-        Err(problems) => state.problems = problems,
+        Err(problems) => state.problems = bounded(problems),
     }
     state
 }
 
 /// The snapshot of the files that were read and what was said of the others (the module doc of
 /// `crate::registry`, steps 4 and 5): the files and the problems in the order of a snapshot, then
-/// the problems of every kind's checks across files, in the order of the kinds. The snapshot keeps
-/// what was said, for a checkout that is added later (`scan::with_root`).
+/// the problems of every kind's checks across files, in the order of the kinds, no more of one file
+/// than are said ([`bounded`]). The snapshot keeps what was said, for a checkout that is added later (`scan::with_root`).
 pub(crate) fn assemble(
     kinds: &Kinds,
     roots: Vec<Root>,
@@ -746,7 +746,7 @@ pub(crate) fn assemble(
     for kind in kinds.built() {
         kind.check(&snapshot, &mut across);
     }
-    snapshot.problems.extend(across);
+    snapshot.problems.extend(bounded(across));
     snapshot
 }
 

@@ -199,8 +199,9 @@ impl Kind for ProjectKind {
         };
         let path = path_of(&fields, file, &mut problems);
         let mut tags: Vec<Tag> = Vec::new();
+        let mut known: BTreeSet<Tag> = BTreeSet::new();
         for (index, tag) in fields.tags.into_iter().enumerate() {
-            if tags.contains(&tag) {
+            if !known.insert(tag.clone()) {
                 problems.push(file.problem(
                     &Places::item("tags", index),
                     Code::DuplicateName,

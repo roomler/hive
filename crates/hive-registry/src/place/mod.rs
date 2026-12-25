@@ -8,8 +8,26 @@
 //! quoted key writes `"` and `\` with a `\` before each. The place of a key is where the key
 //! stands, and the place of an item where the item starts. A kind's checks name the path of the
 //! value they find wrong, and [`Places::at`] gives its place.
+//!
+//! # What a file may hold
+//!
+//! A definition holds at most [`MOST_ENTRIES`] entries, its keys and the items of its lists together,
+//! and the paths of them take at most [`MOST_PATHS`] bytes, since each path repeats the keys above it.
+//! A file that holds more is `too_large` and does not load, with how many it holds. It is never read in
+//! part: a file without its last entries may lack the limit or the rule that the person wrote there.
+//! The files of a checkout are read while a hook waits, and whoever wrote the repository wrote them, so
+//! what a kind does with the entries of one file has this bound as well.
+//!
+//! The places of a text take work that grows with its length and with its entries, and not with the
+//! one times the other: [`Lines`] finds each place with the same few steps wherever it lies.
 
 use std::collections::BTreeMap;
+
+/// The most entries that a definition holds: its keys and the items of its lists together.
+pub const MOST_ENTRIES: usize = 8_192;
+
+/// The most bytes that the paths of a definition take together.
+pub const MOST_PATHS: usize = 1_048_576;
 
 /// A place in a file: its line and its column, each from 1. The column counts characters.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -29,6 +47,7 @@ impl Place {
     /// character is the place of that character.
     pub fn of_offset(text: &str, offset: usize) -> Self {
         let before = &text[..text.floor_char_boundary(offset)];
+        steps::took(before.len());
         let (line_start, lines) = match before.rfind('\n') {
             Some(at) => (at + 1, before.matches('\n').count()),
             None => (0, 0),
@@ -38,6 +57,93 @@ impl Place {
             line: count(lines),
             column: count(column),
         }
+    }
+}
+
+/// The places of the byte offsets of one text, as [`Place::of_offset`] gives each, for a reader that asks for
+/// many: the text is read once, and each place then takes the same few steps, however long the text or its
+/// line is.
+#[derive(Debug)]
+pub(crate) struct Lines<'a> {
+    text: &'a str,
+    /// The byte offset at which each line starts.
+    starts: Vec<usize>,
+    /// How many characters start before each [`STRIDE`]th byte.
+    characters: Vec<usize>,
+}
+
+/// How many bytes lie between two counts of the characters of a text.
+const STRIDE: usize = 64;
+
+impl<'a> Lines<'a> {
+    /// The lines of a text.
+    pub(crate) fn of(text: &'a str) -> Self {
+        steps::took(text.len());
+        let breaks = text.bytes().enumerate().filter(|(_, byte)| *byte == b'\n');
+        let starts = core::iter::once(0).chain(breaks.map(|(at, _)| at + 1));
+        let mut characters = vec![0];
+        let mut before = 0;
+        for stride in text.as_bytes().chunks(STRIDE) {
+            before += starting(stride);
+            characters.push(before);
+        }
+        Self {
+            text,
+            starts: starts.collect(),
+            characters,
+        }
+    }
+
+    /// The place of a byte offset of the text.
+    pub(crate) fn place(&self, offset: usize) -> Place {
+        let offset = self.text.floor_char_boundary(offset);
+        let line = self.starts.partition_point(|start| *start <= offset) - 1;
+        Place {
+            line: count(line),
+            column: count(self.before(offset) - self.before(self.starts[line])),
+        }
+    }
+
+    /// How many characters start before a byte offset, which is no more than the length of the text.
+    fn before(&self, offset: usize) -> usize {
+        let stride = offset / STRIDE;
+        let rest = &self.text.as_bytes()[stride * STRIDE..offset];
+        steps::took(rest.len() + 1);
+        self.characters[stride] + starting(rest)
+    }
+}
+
+/// How many characters start in these bytes of a text: every byte but those that go on with one.
+fn starting(bytes: &[u8]) -> usize {
+    let starts = |byte: &&u8| **byte & 0b1100_0000 != 0b1000_0000;
+    bytes.iter().filter(starts).count()
+}
+
+/// The steps that a test counts, in place of the time that they take. Outside a test nothing is counted.
+pub(crate) mod steps {
+    #[cfg(test)]
+    thread_local! {
+        static TAKEN: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    /// Counts steps of the work of this thread.
+    #[cfg_attr(
+        not(test),
+        expect(clippy::missing_const_for_fn, reason = "a test counts")
+    )]
+    pub(crate) fn took(steps: usize) {
+        #[cfg(test)]
+        TAKEN.with(|taken| taken.set(taken.get() + steps));
+        #[cfg(not(test))]
+        let _ = steps;
+    }
+
+    /// The steps that `work` takes on this thread, with what it gives.
+    #[cfg(test)]
+    pub(crate) fn of<T>(work: impl FnOnce() -> T) -> (usize, T) {
+        let before = TAKEN.with(core::cell::Cell::get);
+        let given = work();
+        (TAKEN.with(core::cell::Cell::get) - before, given)
     }
 }
 
@@ -103,6 +209,68 @@ impl Places {
     /// The path of an item of a list below a path: `rule` and 2 give `rule[2]`.
     pub fn item(above: &str, index: usize) -> String {
         format!("{above}[{index}]")
+    }
+}
+
+/// The places that a reader records on its way through a text, up to the bounds of a definition (the module
+/// doc). Past a bound it only counts.
+#[derive(Debug, Default)]
+pub(crate) struct Entries {
+    places: Places,
+    /// How many entries the reader met.
+    met: usize,
+    /// The bytes of the paths that were made.
+    paths: usize,
+}
+
+impl Entries {
+    /// Meets an entry, and gives its path. `entry` gives the path and the place, and is asked for them within
+    /// the bounds alone: past them the path is empty, and nothing is recorded.
+    pub(crate) fn meet(&mut self, entry: impl FnOnce() -> (String, Place)) -> String {
+        self.name(|| {
+            let (path, at) = entry();
+            (path, Some(at))
+        })
+    }
+
+    /// Meets an entry whose place no path names, as a key that is a list, and gives its path as
+    /// [`Entries::meet`] does.
+    pub(crate) fn meet_unplaced(&mut self, path: impl FnOnce() -> String) -> String {
+        self.name(|| (path(), None))
+    }
+
+    fn name(&mut self, entry: impl FnOnce() -> (String, Option<Place>)) -> String {
+        self.met += 1;
+        if self.are_too_many() || self.paths > MOST_PATHS {
+            return String::new();
+        }
+        let (path, at) = entry();
+        self.paths += path.len();
+        steps::took(path.len());
+        if let Some(at) = at {
+            self.places.insert(path.clone(), at);
+        }
+        path
+    }
+
+    fn are_too_many(&self) -> bool {
+        self.met > MOST_ENTRIES
+    }
+
+    /// The places, or what the text holds too much of, in the words of a problem.
+    pub(crate) fn done(self) -> Result<Places, String> {
+        let met = self.met;
+        if self.are_too_many() {
+            Err(format!(
+                "the file holds {met} keys and items of lists, more than the {MOST_ENTRIES} that a definition may hold, so nothing of it is read"
+            ))
+        } else if self.paths > MOST_PATHS {
+            Err(format!(
+                "the file holds {met} keys and items of lists below names that are too long: with the names above each they take more than the {MOST_PATHS} bytes that they may, so nothing of it is read"
+            ))
+        } else {
+            Ok(self.places)
+        }
     }
 }
 
@@ -245,6 +413,30 @@ mod tests {
         // An offset past the end is the place after the last character.
         assert_eq!(Place::of_offset(text, 1_000), Place { line: 3, column: 1 });
         assert_eq!(Place::of_offset("", 3), Place::START);
+    }
+
+    /// The lines of a text give the place that the text alone gives, at each offset, inside a character
+    /// and past the end too.
+    #[test]
+    fn the_lines_of_a_text_give_the_place_of_each_offset() {
+        let long = "näme = \"名前\", ".repeat(40);
+        let texts = [
+            String::new(),
+            "\n".to_owned(),
+            "a = 1\r\nb = 2".to_owned(),
+            long.clone(),
+            format!("{long}\n\n{long}\n"),
+            "\u{1f41d}".repeat(33),
+            "x".repeat(STRIDE * 2),
+            format!("{}\n{}", "x".repeat(STRIDE - 1), "y".repeat(STRIDE)),
+        ];
+        for text in &texts {
+            let lines = Lines::of(text);
+            for offset in 0..text.len() + 3 {
+                let expected = Place::of_offset(text, offset);
+                assert_eq!(lines.place(offset), expected, "{offset} of {text:?}");
+            }
+        }
     }
 
     #[test]

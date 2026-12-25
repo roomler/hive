@@ -274,7 +274,7 @@ B10 = [
   "crates/hive-store/fixtures/pricing/**",
 ]
 
-B11 = ["crates/hive-registry/**", "crates/hive-registry/src/kinds/accounts/**", "crates/hive-registry/schemas/hive-accounts.schema.json", "tools/docs-check/definitions/**", "crates/hive/src/cli/check/**", "crates/hive/tests/accounts.rs"]
+B11 = ["crates/hive-registry/**", "crates/hive-registry/src/kinds/accounts/**", "crates/hive-registry/schemas/hive-accounts.schema.json", "tools/docs-check/definitions/**", "crates/hive/src/cli/check/**", "crates/hive/tests/accounts.rs", "crates/hive/tests/rules_too_large.rs"]
 
 B12 = [
   "crates/hive-claude/src/hooks/**",

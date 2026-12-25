@@ -32,6 +32,8 @@
 //! installation replaces one that Hive ships. B11 ships no role: a block that ships one adds its
 //! file to `shipped` of this kind.
 
+use std::collections::BTreeSet;
+
 use hive_core::event::tool::ToolClass;
 use hive_core::name::RoleName;
 use hive_core::placement::Tier;
@@ -107,10 +109,11 @@ impl Kind for RoleKind {
             tier
         });
         let mut tools = Vec::new();
+        let mut known = BTreeSet::new();
         for (index, text) in fields.tools.iter().flatten().enumerate() {
             let at = Places::item("tools", index);
             match ToolClass::try_from(text.clone()) {
-                Ok(class) if tools.contains(&class) => problems.push(file.problem(
+                Ok(class) if !known.insert(class.clone()) => problems.push(file.problem(
                     &at,
                     Code::DuplicateName,
                     "each tool class of `tools` is written once",
@@ -123,8 +126,9 @@ impl Kind for RoleKind {
                 )),
             }
         }
+        let mut known = BTreeSet::new();
         for (index, skill) in fields.skills.iter().enumerate() {
-            if fields.skills[..index].contains(skill) {
+            if !known.insert(skill) {
                 problems.push(file.problem(
                     &Places::item("skills", index),
                     Code::DuplicateName,

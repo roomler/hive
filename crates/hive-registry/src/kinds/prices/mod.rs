@@ -126,7 +126,7 @@ impl Kind for PricesKind {
         let table = PriceTable::new(PriceTableFields {
             as_of: fields.as_of.timestamp(),
             neutral,
-            tokens: made.tokens.into_iter().map(|(row, _)| row).collect(),
+            tokens: made.tokens,
             uses: made.uses.into_iter().map(|(row, _)| row).collect(),
         })
         .map_err(|error| {
@@ -167,12 +167,15 @@ impl Kind for PricesKind {
     }
 }
 
-/// The rows that a file makes, each with the path of the entry that wrote it, and the windows.
+/// What a price of a model holds for: one price holds for each.
+type Priced = (TokenClass, Vec<Condition>, Option<u64>, Timestamp);
+
+/// The rows that a file makes, those of the uses with the path of the entry that wrote it, and the windows.
 #[derive(Default)]
 struct Made {
     /// Each spelling of a model, with the path of the first entry that names it.
     spellings: BTreeMap<String, String>,
-    tokens: Vec<(TokenRow, String)>,
+    tokens: Vec<TokenRow>,
     uses: Vec<(UseRow, String)>,
     windows: BTreeMap<String, Count>,
 }
@@ -232,18 +235,21 @@ impl Made {
                 )),
             }
         }
+        // A spelling is written once in a file, so the prices of this model alone can meet.
+        let mut firsts = BTreeMap::new();
         let prices_at = Places::key(at, "price");
         for (index, price) in model.prices.iter().enumerate() {
             let price_at = Places::item(&prices_at, index);
-            self.price(price, &spellings, &price_at, file, problems);
+            self.price(price, (&spellings, &mut firsts), &price_at, file, problems);
         }
     }
 
-    /// The rows of one `[[model.price]]` for each spelling of its model, at `at`.
+    /// The rows of one `[[model.price]]` for each spelling of its model, at `at`. `firsts` holds the path of
+    /// the first price of the model for each class, conditions, length of prompt and day.
     fn price(
         &mut self,
         price: &PriceEntry,
-        spellings: &[DialSetting],
+        (spellings, firsts): (&[DialSetting], &mut BTreeMap<Priced, String>),
         at: &str,
         file: &FileOf<'_>,
         problems: &mut Vec<Problem>,
@@ -296,29 +302,30 @@ impl Made {
             ));
         }
         let from = price.from.timestamp();
+        if spellings.is_empty() {
+            return;
+        }
         let mut twice = None;
+        classes.retain(|(class, _)| {
+            let priced = (*class, conditions.clone(), price.prompt_above, from);
+            let first = firsts.get(&priced).cloned();
+            if first.is_none() {
+                firsts.insert(priced, at.to_owned());
+            }
+            let is_first = first.is_none();
+            twice = twice.take().or(first);
+            is_first
+        });
         for spelling in spellings {
-            for (class, per_million) in &classes {
-                let row = TokenRow {
+            self.tokens
+                .extend(classes.iter().map(|(class, per_million)| TokenRow {
                     model: spelling.clone(),
                     class: *class,
                     conditions: conditions.clone(),
                     prompt_above: price.prompt_above,
                     from,
                     per_million: *per_million,
-                };
-                let first = self.tokens.iter().find(|(other, _)| {
-                    other.model == row.model
-                        && other.class == row.class
-                        && other.conditions == row.conditions
-                        && other.prompt_above == row.prompt_above
-                        && other.from == row.from
-                });
-                match first {
-                    Some((_, first)) => twice = twice.or_else(|| Some(first.clone())),
-                    None => self.tokens.push((row, at.to_owned())),
-                }
-            }
+                }));
         }
         if let Some(first) = twice {
             problems.push(file.problem(
@@ -831,6 +838,18 @@ mod tests {
         );
         let duplicate = &snapshot.problems()[2].message;
         assert!(duplicate.contains("`model[1].names[0]`"), "{duplicate}");
+    }
+
+    /// A model without a spelling is one problem, and prices nothing: two like prices of it do not meet.
+    #[test]
+    fn the_prices_of_a_model_without_a_spelling_meet_none() {
+        let price = "[[model.price]]\nfrom = 2026-01-01\ninput = 1\n";
+        let model = |names: &str| {
+            let model = format!("as_of = 2026-12-13\n[[model]]\nnames = [{names}]\n");
+            said(&with_home(&format!("{model}{price}{price}")))
+        };
+        assert_eq!(model(""), [(3, 1, Code::WrongValue)]);
+        assert_eq!(model("\"m\""), [(7, 1, Code::Prices)]);
     }
 
     #[test]
