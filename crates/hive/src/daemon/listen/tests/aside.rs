@@ -861,12 +861,22 @@ fn a_conversation_is_refused_to_a_session_whatever_the_setting_says() {
 
 /// The requests that the socket asks about are those for what only the person does or reads, told by
 /// their route alone: the way to a page and what a resource names as the person's to read whatever the
-/// setting steer says, and an answer and a prompt where they do something.
+/// setting steer says, and an answer and the commands on a session where they do something.
 #[test]
 fn the_door_tells_by_the_route_what_only_the_person_does() {
     let host = format!("127.0.0.1:{PORT}");
     let always = ["codes.make", "findings.list", "open.redeem"];
-    let steered = ["inbox.answer", "inbox.defer", "sessions.prompt"];
+    let steered = [
+        "inbox.answer",
+        "inbox.defer",
+        "sessions.interrupt",
+        "sessions.launch",
+        "sessions.prompt",
+        "sessions.stop",
+    ];
+    // A name of these lists that the contract does not have yet counts for nothing, so a row may stand here
+    // before its command does.
+    let in_the_contract = |id: &&str| ROUTES.iter().any(|route| route.id == *id);
     for steer in [false, true] {
         let (hubbed, ..) = of_a_session(steer, 41, Shown::Open);
         let headers = [("Host", host.as_str()), ("Authorization", &hubbed.token)];
@@ -890,9 +900,41 @@ fn the_door_tells_by_the_route_what_only_the_person_does() {
             .collect();
         asked_about.sort_unstable();
         let steered = steered.iter().filter(|_| steer);
-        let mut held: Vec<_> = always.iter().chain(steered).copied().collect();
+        let held = always.iter().chain(steered).copied();
+        let mut held: Vec<_> = held.filter(in_the_contract).collect();
         held.sort_unstable();
         assert_eq!(asked_about, held, "steer {steer}");
+    }
+    // The commands that the door asks nobody about. One that joins the contract stands here or in the list above,
+    // by a decision and not by its silence, or this test is red: `Hub::persons` lets one that it does not name
+    // through as the person's. The first three are the person's, and a request that has a daemon serve one of them
+    // moves it to the list above. The commands of the vault say what `hive secrets` did already, and a use of a
+    // secret is judged by its grant.
+    let not_asked_about = [
+        "budgets.set",
+        "inbox.rules.confirm",
+        "project-moves.confirm",
+        "secrets.remove",
+        "secrets.rotated",
+        "secrets.scope",
+        "secrets.store",
+        "secrets.use",
+    ];
+    let mut posts: Vec<_> = (ROUTES.iter())
+        .filter(|route| route.method != Method::Get)
+        .map(|route| route.id)
+        .collect();
+    posts.sort_unstable();
+    let mut named: Vec<_> = (not_asked_about.iter())
+        .chain(&steered)
+        .chain(&["codes.make", "open.redeem"])
+        .copied()
+        .filter(in_the_contract)
+        .collect();
+    named.sort_unstable();
+    assert_eq!(posts, named);
+    for id in hive_api::contract::launch::COMMANDS {
+        assert!(steered.contains(id), "{id} is the person's");
     }
 }
 

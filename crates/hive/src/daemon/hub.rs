@@ -266,7 +266,7 @@ use super::holder::Whose;
 use super::hook_key::{self, Ask as KeyAsk, Judged, Keys, NotGiven, gone_on};
 use super::inbox::held::Holds;
 use super::inbox::refused::{self, Settled};
-use super::inbox::sender::{self, Persons};
+use super::inbox::sender::{self, Commanded, Learns, NotThePersons, Persons};
 use super::inbox::serve::Shown;
 use super::inbox::{self as items, InForce, Unwritten};
 use super::keep::{Busy, Keeper};
@@ -451,6 +451,8 @@ pub struct Hub<S: Store> {
     /// them: it says them again where another version comes or one goes, and not where only the
     /// count of the live processes of a version changes.
     records_skipped: BTreeSet<String>,
+    /// The harnesses whose records a tick of the ends took in since the start ([`Hub::learns`]).
+    records_taken: BTreeSet<String>,
     /// The inputs of hooks that the hub took, by their stamps (`taken.rs`), which the jobs of the
     /// hooks read and record on the thread of the keeper.
     taken: Arc<Mutex<Taken>>,
@@ -1880,6 +1882,7 @@ where
             unseen: Unseen::default(),
             records: BTreeMap::new(),
             records_skipped: BTreeSet::new(),
+            records_taken: BTreeSet::new(),
             taken,
             twins: Arc::default(),
             ruled: Arc::default(),
@@ -3493,26 +3496,27 @@ where
 
     /// The harnesses against which the system is asked whose a request with the body `body` is, where
     /// the request is for what only the person does or reads and does not carry the credential of a
-    /// page, or `None` for any other request (`inbox/sender.rs`), and for one that hands in a code
-    /// that does not wait to be used, which its route refuses. The socket asks the system outside the
-    /// lock of the hub, and hands what it said to [`Hub::not_the_persons`].
+    /// page, or is asked about with that credential too (`Persons::asked_of_a_page`), or `None` for any
+    /// other request (`inbox/sender.rs`), and for one that hands in a code that does not wait to be
+    /// used, which its route refuses. The socket asks the system outside the lock of the hub, and hands
+    /// what it said to [`Hub::not_the_persons`].
     pub fn asks_whose(&self, asked: &Asked<'_>, body: &[u8]) -> Option<Vec<(SessionId, Held)>> {
         let persons = self.persons(&admit(&self.door, asked).ok()?.reach())?;
-        match persons {
-            Persons::Item(_) | Persons::Prompt(_) => self.token_of_api_json(asked.headers).ok()?,
-            Persons::Code => {}
-            Persons::Page => {
-                // Read as its route reads it, so no body is a code there and none here.
-                let given: OpenRequest = read_body(body).ok()?;
-                // It is used on a copy, so the code still waits for the request that may use it.
-                let mut waiting = self.door.codes.clone();
-                waiting.redeem(&given.code, self.clock.now()).ok()?;
-            }
-            Persons::Conversation => self.token_of_api_json(asked.headers).ok()?,
+        if !persons.asked_of_a_page() {
+            self.token_of_api_json(asked.headers).ok()?;
+        }
+        if persons == Persons::Page {
+            // Read as its route reads it, so no body is a code there and none here.
+            let given: OpenRequest = read_body(body).ok()?;
+            // It is used on a copy, so the code still waits for the request that may use it.
+            let mut waiting = self.door.codes.clone();
+            waiting.redeem(&given.code, self.clock.now()).ok()?;
         }
         let about = self.about(persons);
         let mut watch = lock(&self.watch);
-        if let (Some(session), Some(home)) = (about, &self.home) {
+        // One look at the records of the keepers tells of every session that Hive launched.
+        let untold = about.into_iter().find(|about| !watch.told_of(*about));
+        if let (Some(session), Some(home)) = (untold, &self.home) {
             watch.ask_the_keepers(session, home);
         }
         Some(watch.harnesses())
@@ -3527,27 +3531,71 @@ where
         let about = self.about(persons);
         let (unheld, closed) = {
             let watch = lock(&self.watch);
-            (about.filter(|about| !watch.knows(*about)), watch.closed())
+            let unheld: Vec<_> = (about.into_iter())
+                .filter(|about| !watch.knows(*about))
+                .collect();
+            (unheld, watch.closed())
         };
-        let not = sender::not_the_persons(whose, persons, unheld, closed);
+        let first = unheld.first().copied();
+        let by_a_page = persons.asked_of_a_page() && self.token_of_api_json(asked.headers).is_err();
+        let not = if by_a_page {
+            sender::not_the_persons_by_a_page(whose, persons, first, closed)
+        } else {
+            sender::not_the_persons(whose, persons, first, closed)
+        };
         if not.is_none()
+            && !by_a_page
             && let Some(line) = sender::not_placed(whose, persons)
         {
             self.diagnostics.say(line);
         }
-        not.map(|not| server::problem(&not.refuses(), &[]))
+        not.map(|not| {
+            let refusal = match not {
+                NotThePersons::LaunchUnheld(_) => sender::launch_unheld(&unheld, self.learns()),
+                not => not.refuses(),
+            };
+            server::problem(&refusal, &[])
+        })
     }
 
-    /// The live session that `persons` is about: the one that asked the item, where the view holds
-    /// the item and one asked it, and the one that a prompt goes to.
-    fn about(&self, persons: Persons) -> Option<SessionId> {
+    /// How a session of which the watch knows no process comes to be known now: soon and by itself while the
+    /// records of the live processes of a harness whose importer runs were not taken in since the start, where
+    /// they tell of a process on this system at all, and else by its use (`watch.rs`, The records).
+    fn learns(&self) -> Learns {
+        let waits = |harness: &str| !self.records_taken.contains(harness);
+        if hive_claude::sessions::PROC_START_KNOWN && self.unseen.importers().any(waits) {
+            Learns::Soon
+        } else {
+            Learns::ByUse
+        }
+    }
+
+    /// Whether a process counts as a session's now that was not among `against`, those that the system
+    /// was asked about ([`Hub::asks_whose`]): a hook that named it came since. What the system said of a
+    /// request of that session is then that no session sent it, while the watch knows the session by now.
+    pub fn named_since(&self, against: &[(SessionId, Held)]) -> bool {
+        let now = lock(&self.watch).harnesses();
+        now.iter().any(|named| !against.contains(named))
+    }
+
+    /// The live sessions that `persons` is about: the one that asked the item, where the view holds
+    /// the item and one asked it, the one that a prompt goes to, and every one for a launch, since any
+    /// of them may have sent it.
+    fn about(&self, persons: Persons) -> Vec<SessionId> {
         let followers = self.projections();
         let session = match persons {
-            Persons::Item(item) => one_of::<Inbox>(&followers).entry(item)?.session?,
-            Persons::Prompt(session) => session,
-            Persons::Code | Persons::Page | Persons::Conversation => return None,
+            Persons::Item(item) => {
+                let entry = one_of::<Inbox>(&followers).entry(item);
+                entry.and_then(|entry| entry.session)
+            }
+            Persons::Prompt(session) => Some(session),
+            Persons::Command(Commanded::Launch) => {
+                return one_of::<Unended>(&followers).between(None, NonZeroU64::MAX);
+            }
+            Persons::Command(_) | Persons::Code | Persons::Page | Persons::Conversation => None,
         };
-        (!done(tree_of(&followers), session)).then_some(session)
+        let live = session.filter(|session| !done(tree_of(&followers), *session));
+        live.into_iter().collect()
     }
 
     /// Whether the socket asks the system whose a request is that the door passed and that reached
@@ -3559,9 +3607,13 @@ where
     }
 
     /// What of that which only the person does or reads `reached` is, or `None` for any other route.
-    /// While the setting steer is off, an answer and a prompt do nothing, and nobody is asked about
-    /// them. The way to a page and the reading of a conversation stand without it, and so does the
+    /// While the setting steer is off, an answer, a prompt and the other commands on a session do
+    /// nothing, and nobody is asked about them. The way to a page and the reading of a conversation stand without it, and so does the
     /// question.
+    ///
+    /// A command that it does not name is let through as the person's. So a test reads the commands of the
+    /// contract and is red for one that stands neither here nor in its list of those that nobody is asked about
+    /// (`listen/tests/aside.rs`).
     fn persons(&self, reached: &Reached<'_>) -> Option<Persons> {
         if self.is_the_persons(reached) {
             return Some(Persons::Conversation);
@@ -3575,6 +3627,11 @@ where
                 "sessions.prompt" if steer => {
                     path_value(params, "session").ok().map(Persons::Prompt)
                 }
+                "sessions.launch" if steer => Some(Persons::Command(Commanded::Launch)),
+                "sessions.interrupt" if steer => (path_value(params, "session").ok())
+                    .map(|session| Persons::Command(Commanded::Interrupt(session))),
+                "sessions.stop" if steer => (path_value(params, "session").ok())
+                    .map(|session| Persons::Command(Commanded::Stop(session))),
                 "codes.make" => Some(Persons::Code),
                 _ => None,
             },
@@ -4595,6 +4652,7 @@ where
     /// handed (`watch.rs`, The records).
     pub fn lose_gone(&mut self) -> Option<Waiting> {
         self.watch_records();
+        self.records_taken.extend(self.records.keys().cloned());
         let looked = {
             let followers = self.projections();
             let tree = tree_of(&followers);

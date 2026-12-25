@@ -3875,39 +3875,55 @@ where
     S: Store + Send + 'static,
     S::Reader: Reader + Send + Sync,
 {
-    let (asking, given) = (Arc::clone(owned), body.to_vec());
-    let asked = on_the_hub(hub, move |hub| {
-        hub.asks_whose(
-            &Asked {
-                method: &asking.method,
-                path: &asking.path,
-                headers: &asking.headers(),
-            },
-            &given,
-        )
-    });
-    let harnesses = match asked.await {
-        Some(harnesses) => harnesses?,
-        None => return Some(server::refuse(ErrorCode::Internal)),
-    };
-    let whose = match accepted {
-        Some(accepted) => asked_of_the_system(move || holder::whose(&accepted, harnesses)).await,
-        None => holder::Whose::Untold(holder::Untold::Unanswered),
-    };
-    let judging = Arc::clone(owned);
-    on_the_hub(hub, move |hub| {
-        hub.not_the_persons(
-            &Asked {
-                method: &judging.method,
-                path: &judging.path,
-                headers: &judging.headers(),
-            },
-            whose,
-        )
-    })
-    .await
-    .unwrap_or_else(|| Some(server::refuse(ErrorCode::Internal)))
+    for _ in 0..ASKS_MOST {
+        let (asking, given) = (Arc::clone(owned), body.to_vec());
+        let asked = on_the_hub(hub, move |hub| {
+            hub.asks_whose(
+                &Asked {
+                    method: &asking.method,
+                    path: &asking.path,
+                    headers: &asking.headers(),
+                },
+                &given,
+            )
+        });
+        let harnesses = match asked.await {
+            Some(harnesses) => harnesses?,
+            None => return Some(server::refuse(ErrorCode::Internal)),
+        };
+        let against = harnesses.clone();
+        let whose = match accepted.clone() {
+            Some(accepted) => {
+                asked_of_the_system(move || holder::whose(&accepted, harnesses)).await
+            }
+            None => holder::Whose::Untold(holder::Untold::Unanswered),
+        };
+        let judging = Arc::clone(owned);
+        let judged = on_the_hub(hub, move |hub| {
+            // A hook named a harness that the system was not asked about: what it said is old.
+            (!hub.named_since(&against)).then(|| {
+                hub.not_the_persons(
+                    &Asked {
+                        method: &judging.method,
+                        path: &judging.path,
+                        headers: &judging.headers(),
+                    },
+                    whose,
+                )
+            })
+        });
+        match judged.await {
+            Some(Some(refused)) => return refused,
+            Some(None) => {}
+            None => return Some(server::refuse(ErrorCode::Internal)),
+        }
+    }
+    Some(server::refuse(ErrorCode::Busy))
 }
+
+/// How often the system is asked whose one request is, where a hook names another harness each time
+/// between the question and the judgement. After that the request is refused as one of a busy daemon.
+const ASKS_MOST: usize = 4;
 
 /// What `asks` says of whose a connection is, asked off the workers of the runtime: unanswered where
 /// it panicked, so that a question that failed lets nobody through as the person.
@@ -13629,8 +13645,8 @@ mod tests {
     /// A prompt into a session gets the question that an answer to its item gets: with the token it
     /// is refused to the processes of a session, to nobody that the system names, and where the
     /// process of the session is not known. The record of its keeper makes that known, and so
-    /// makes what comes from that process the session's. The other commands of a session are asked
-    /// about by nothing.
+    /// makes what comes from that process the session's. An interrupt and a stop are refused to the same
+    /// senders, and not for a session whose process is not known.
     #[test]
     fn a_prompt_and_an_answer_are_refused_to_a_session_that_the_record_of_its_keeper_names() {
         /// The answer to a command of a session that passes: this hub launches nothing.
@@ -13748,8 +13764,17 @@ mod tests {
                 }
                 for command in ["interrupt", "stop"] {
                     let (status, words) = ask(&to(command), &token, &serde_json::json!({})).await;
-                    assert_eq!(status, PASSED, "{command}, {case}: {words}");
+                    let refused = says.filter(|says| !says.contains("does not know"));
+                    let passed = if refused.is_some() { 422 } else { PASSED };
+                    assert_eq!(status, passed, "{command}, {case}: {words}");
+                    let says = refused.unwrap_or_default();
+                    assert!(words.contains(says), "{command}, {case}: {words}");
                 }
+                // The record of the keeper makes the session known for a launch as well.
+                let body = serde_json::json!({});
+                let (status, words) = ask("/v1/sessions", &token, &body).await;
+                let passed = if says.is_some() { 422 } else { PASSED };
+                assert_eq!(status, passed, "a launch, {case}: {words}");
             }
             drop(client);
             drop(taken);
@@ -13760,7 +13785,8 @@ mod tests {
     /// A command of the inbox with the token of `api.json` is refused where it comes from the
     /// processes of a session, on whatever item, where the system names no process that sent it, and
     /// where the watch knows no process of the live session that asked (`inbox/sender.rs`). A command
-    /// with the credential of a page of the person, and a read, are not asked about. So a session
+    /// of it with the credential of a page of the person, and a read, are not asked about. A launch, an
+    /// interrupt and a stop are refused to a session with either credential. So a session
     /// may not make itself a page either: the making of a one-time code and its use are refused to
     /// its processes and to nobody else, a code whose use was refused still opens the person's page,
     /// and nothing is asked of a code that does not wait to be used. The way to a page is held so while
@@ -13916,6 +13942,40 @@ mod tests {
                 let nobodys = says.is_some_and(|says| says.contains("names no process"));
                 let refused = if of_a_session || nobodys { 422 } else { 404 };
                 assert_eq!(status, refused, "no item, {case}: {words}");
+                // Whose a launch, an interrupt and a stop are is asked with the credential of a page as
+                // well. A launch is refused while the process of a live session is not known.
+                let one = "/v1/sessions/019af463-8f9b-7001-8203-040506070809";
+                for (command, path) in [
+                    ("launch", "/v1/sessions".to_owned()),
+                    ("interrupt", format!("{one}/interrupt")),
+                    ("stop", format!("{one}/stop")),
+                ] {
+                    for bearer in [&token, &page] {
+                        let (_, words) = ask("POST", &path, bearer, Vec::new(), known).await;
+                        let launch = command == "launch";
+                        let refused = if of_a_session {
+                            Some("comes from a process of a session, and only the person")
+                        } else if nobodys {
+                            (launch || bearer == &token).then_some("names no process that sent the")
+                        } else {
+                            says.filter(|_| launch)
+                        };
+                        let whose = [
+                            "a process of a session",
+                            "names no process",
+                            "does not know which process",
+                        ];
+                        match refused {
+                            Some(says) => {
+                                assert!(words.contains(says), "{command}, {case}: {words}");
+                            }
+                            None => assert!(
+                                !whose.iter().any(|says| words.contains(says)),
+                                "{command}, {case}: {words}"
+                            ),
+                        }
+                    }
+                }
                 // The way to a page is refused to a process of a session, and to nobody else.
                 let code = |words: &str| -> Vec<u8> {
                     let made: serde_json::Value = serde_json::from_str(words).expect("a code");
