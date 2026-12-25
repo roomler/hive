@@ -15,6 +15,7 @@ workspace = true
 hive-core = { path = "../hive-core" }
 hive-router = { path = "../hive-router" }
 hive-store = { path = "../hive-store" }
+serde_json.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
@@ -22,4 +23,3 @@ hive-core = { path = "../hive-core", features = ["testing"] }
 hive-store = { path = "../hive-store", features = ["suite"] }
 hive-testkit = { path = "../hive-testkit" }
 proptest.workspace = true
-serde_json.workspace = true

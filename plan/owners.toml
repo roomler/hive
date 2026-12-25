@@ -488,7 +488,7 @@ B35 = ["crates/hive-orch/src/rotation/**", "crates/hive-orch/src/handoff/**", "c
 
 B36 = ["crates/hive-router/src/enforce/**", "crates/hive-router/src/budget/**", "crates/hive-router/src/escalate/**", "crates/hive-router/tests/holds.rs", "crates/hive-router/tests/limits.rs", "crates/hive/src/cli/why/**", "crates/hive/src/enforce/**"]
 
-B37 = ["crates/hive-analyse/src/optimizer/**", "crates/hive-analyse/src/proposals/**", "crates/hive/src/daemon/proposals.rs", "crates/hive/src/cli/proposals/**"]
+B37 = ["crates/hive-analyse/src/optimizer/**", "crates/hive-analyse/src/proposals/**", "crates/hive/src/daemon/proposals.rs", "crates/hive/src/cli/proposals/**", "crates/hive-analyse/tests/optimizer/**"]
 
 B38 = ["ui/src/tabs/cockpit/actions/**", "crates/hive-tui/src/actions/**", "crates/hive/src/cli/steer/**", "ui/tests/steer/**", "crates/hive/tests/steer.rs", "ui/tests/actions/**"]
 

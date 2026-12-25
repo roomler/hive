@@ -35,6 +35,7 @@ pub mod pins;
 pub mod repeat;
 pub mod stale;
 pub mod text;
+pub mod tracked;
 pub mod unused;
 
 use std::collections::BTreeMap;
