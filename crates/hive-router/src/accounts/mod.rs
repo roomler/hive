@@ -39,12 +39,20 @@
 //! which no such step leads, or only ones that were agreed to. After the answer to wait it starts
 //! only on an account that has room: one that is used up and still below `rotate_at`, before the
 //! account that the step would lead to. With none it waits.
+//!
+//! This is a pure core of the nightly mutation lane (B23).
 
 use hive_core::account::{Account, AccountKind, LimitReading, LimitWindow, Share};
 use hive_core::id::AccountId;
 use hive_core::placement::AccountSource;
 use hive_core::time::Timestamp;
 use hive_registry::kinds::accounts::{BetweenSubscriptions, Strategy, Using, WhenAllUsed};
+
+mod asking;
+mod states;
+
+pub use asking::{Item, asked, resets};
+pub use states::states;
 
 /// What a choice of an account is made from.
 #[derive(Clone, Copy)]
@@ -112,6 +120,8 @@ pub enum Answer {
     Continue,
     /// Wait for the reset.
     Wait,
+    /// End the work that no account can take. It is an answer to the question about a used up order alone.
+    Stop,
 }
 
 /// An account that was passed over, and why.
@@ -195,6 +205,17 @@ pub enum Choice {
         /// Why each account was passed over.
         passed: Vec<Passed>,
     },
+    /// On none, and the work is ended: the order is used up, and the person answered to stop. The answer
+    /// holds until the reset for other work that has no account either. It ends no work whose own question
+    /// is open or was answered with wait, since an end is never taken back.
+    ///
+    /// The caller ends the work that waits, and does so by the answer in the log, also where the daemon was
+    /// down until the reset: from then on the question no longer stands, and this order would start the work.
+    /// Work that is asked for after the reset starts as any other.
+    Stop {
+        /// Why each account was passed over.
+        passed: Vec<Passed>,
+    },
     /// On none, and no time changes it: no account of the order has a profile there that the project
     /// may use and that the person does not skip for good.
     Nowhere {
@@ -226,7 +247,8 @@ pub enum Moving {
         /// Why each account was passed over, up to the one that the step leads to.
         passed: Vec<Passed>,
     },
-    /// It stays: there is no account to move to, or the person answered to wait.
+    /// It stays: there is no account to move to, or the person answered to wait. After the answer to
+    /// stop it stays too, since that ends work that has no account, and this one still has its own.
     Hold {
         /// The first time at which the answer is another one, as far as the resets are known, or
         /// `None` where no known reset changes it.
@@ -245,6 +267,7 @@ pub fn choose(order: &Order<'_>, now: Timestamp) -> Choice {
         )
     };
     match order.start(now) {
+        Choice::Hold { passed, .. } if order.stopped(now) => Choice::Stop { passed },
         Choice::Hold { passed, .. } => Choice::Hold {
             until: order.until(now, starts),
             passed,
@@ -634,14 +657,18 @@ impl Order<'_> {
         }
     }
 
-    /// What holds a step to an API account that leaves these accounts: the answer to wait to any
-    /// question about one of them, and an open question.
+    /// What holds a step to an API account that leaves these accounts: the answer to wait to a question
+    /// about a step away from one of them, and an open one. A question about a whole order holds nothing
+    /// here: it was put for work that has no account, and this work has the API account.
     fn paid(&self, left: &[(usize, UsedUp)], now: Timestamp) -> Step {
         let find = |answer: Option<Answer>| {
             left.iter().find_map(|(at, _)| {
                 self.asked
                     .iter()
-                    .filter(|asked| asked.question.used_up == self.id(*at))
+                    .filter(|asked| {
+                        let question = &asked.question;
+                        question.used_up == self.id(*at) && question.move_to.is_some()
+                    })
                     .find(|asked| asked.answer == answer && self.stands(asked, now))
                     .map(|asked| (*at, &asked.question))
             })
@@ -673,28 +700,54 @@ impl Order<'_> {
                 .any(|window| window.window == question.window && used_at(window, now) >= threshold)
     }
 
-    /// The subscription on which a new session starts while a step is held. While a question is open it
-    /// is the first in the order that the step to it does not hold. After the answer to wait it is one
-    /// that has room, before the account that the step leads to.
-    fn meanwhile(&self, held: Held, now: Timestamp) -> Option<Chosen> {
+    /// Whether the person answered to stop, about an account that this work may use, and no question about
+    /// one is open or was answered with wait.
+    fn stopped(&self, now: Timestamp) -> bool {
+        let of_this_work = |asked: &&Asked| {
+            let here = |one: &Candidate<'_>| {
+                let id = one.account.id;
+                id == asked.question.used_up && one.profiled && (self.allowed)(one.account)
+            };
+            self.accounts.iter().any(here) && self.stands(asked, now)
+        };
+        let mut stop = false;
+        for asked in self.asked.iter().filter(of_this_work) {
+            match asked.answer {
+                None | Some(Answer::Wait) => return false,
+                Some(Answer::Stop) => stop = true,
+                Some(Answer::Continue) => {}
+            }
+        }
+        stop
+    }
+
+    /// Whether a new session may start on the account at a place while a step is held: on a
+    /// subscription to which no step is held. While a question is open it is one with headroom, or one
+    /// before the account that the step leads to that still has room below `rotate_at`. After the
+    /// answer to wait it is one of the latter alone.
+    fn rooms(&self, at: usize, held: Held, now: Timestamp) -> bool {
         // `most-headroom` has no before: there it is the account that the step leaves.
-        let before = |at: usize| match self.using.strategy {
+        let before = match self.using.strategy {
             Strategy::Priority => at < held.to,
             Strategy::MostHeadroom => at == held.left,
         };
+        let one = &self.accounts[at];
+        let open = if past(one.windows, self.threshold(), now).is_none() {
+            !held.waits
+        } else {
+            before && past(one.windows, self.using.rotate_at, now).is_none()
+        };
+        open && one.account.kind == AccountKind::Subscription
+            && self.closed(at, now).is_none()
+            && matches!(self.step(at, None, now), Step::Free)
+    }
+
+    /// The subscription on which a new session starts while a step is held: the first in the order
+    /// that may take it ([`Order::rooms`]).
+    fn meanwhile(&self, held: Held, now: Timestamp) -> Option<Chosen> {
         let mut passed = Vec::new();
         for at in self.ranked(now) {
-            let one = &self.accounts[at];
-            let open = if past(one.windows, self.threshold(), now).is_none() {
-                !held.waits
-            } else {
-                before(at) && past(one.windows, self.using.rotate_at, now).is_none()
-            };
-            if open
-                && one.account.kind == AccountKind::Subscription
-                && self.closed(at, now).is_none()
-                && matches!(self.step(at, None, now), Step::Free)
-            {
+            if self.rooms(at, held, now) {
                 return Some(self.chosen(at, passed));
             }
             let why = match self.judge(at, None, now) {
