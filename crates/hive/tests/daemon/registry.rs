@@ -334,7 +334,8 @@ fn the_projects_of_the_home_are_in_the_views_and_a_scan_adds_a_new_one() {
 }
 
 /// A project file that does not load leaves its project out, the daemon serves, and what it says at
-/// the start counts the problems and names nothing that the file holds.
+/// the start counts the problems, says that such a file does not hold, and names nothing that the file
+/// holds.
 #[test]
 fn a_file_that_does_not_load_is_said_by_the_count_of_its_problems_and_the_daemon_serves() {
     let home = Home::new("registry-problem").expect("a home of the test");
@@ -351,6 +352,10 @@ fn a_file_that_does_not_load_is_said_by_the_count_of_its_problems_and_the_daemon
     );
     let said = serving.said.line_with("problems, which hive check names");
     assert!(!said.contains("no-id-of-the-test"), "{said}");
+    assert!(
+        said.contains("one that never loaded does not hold"),
+        "{said}"
+    );
     serving.stop();
 }
 
