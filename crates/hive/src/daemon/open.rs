@@ -734,7 +734,7 @@ mod tests {
 
         /// The end of the turn of `at`, for `cause`.
         fn turn_end_as(&mut self, second: u64, at: In, cause: TurnEndCause) -> &mut Self {
-            self.push(second, at, None, over::Ended { cause }.into())
+            self.push(second, at, None, over::Ended::of(cause).into())
         }
 
         /// The end of the session of `at`, closed.

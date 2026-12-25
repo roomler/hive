@@ -978,7 +978,7 @@ impl NativeAdapter {
         };
         write(
             observed,
-            place.fields(id, Some(*turn), turn::Ended { cause }.into()),
+            place.fields(id, Some(*turn), turn::Ended::of(cause).into()),
         );
     }
 
@@ -994,9 +994,7 @@ impl NativeAdapter {
             && self.writes::<turn::Ended>(place.source)
             && let Some(id) = place.made("the end of a turn", observed)
         {
-            let ended = turn::Ended {
-                cause: TurnEndCause::SessionEnded {},
-            };
+            let ended = turn::Ended::of(TurnEndCause::SessionEnded {});
             write(observed, place.fields(id, Some(*turn), ended.into()));
         }
         let cause = if exit == 0 {

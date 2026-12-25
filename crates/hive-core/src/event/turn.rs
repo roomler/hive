@@ -128,6 +128,16 @@ pub struct Ended {
     pub cause: TurnEndCause,
 }
 
+impl Ended {
+    /// An end by this cause.
+    ///
+    /// Who makes an end makes it here and not by its fields, so that a later version of the kind adds a
+    /// field without a change to them.
+    pub const fn of(cause: TurnEndCause) -> Self {
+        Self { cause }
+    }
+}
+
 impl Kind for Ended {
     const NAME: &'static str = "turn.ended";
     const VERSION: Version = Version::FIRST;

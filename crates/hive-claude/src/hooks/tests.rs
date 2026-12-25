@@ -848,7 +848,7 @@ fn every_payload_shape_maps_to_its_events() {
             },
         })
     };
-    let turn_ended = |cause| Data::TurnEnded(turn::Ended { cause });
+    let turn_ended = |cause| Data::TurnEnded(turn::Ended::of(cause));
     let cases: Vec<(Value, Vec<(Data, Id)>)> = vec![
         (
             session_start(),
@@ -2060,9 +2060,7 @@ fn an_interrupt_by_the_person_names_them() {
         let event = one(&observed);
         assert_eq!(
             event.data,
-            Data::TurnEnded(turn::Ended {
-                cause: TurnEndCause::Interrupted {},
-            })
+            Data::TurnEnded(turn::Ended::of(TurnEndCause::Interrupted {}))
         );
         event.actor.clone()
     };

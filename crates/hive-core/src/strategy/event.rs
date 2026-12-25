@@ -124,7 +124,7 @@ fn spine_kinds() -> Vec<Generator> {
         kind(
             proptest::option::of(external_id()).prop_map(|harness_id| turn::Started { harness_id }),
         ),
-        kind(every().prop_map(|cause| turn::Ended { cause })),
+        kind(every().prop_map(turn::Ended::of)),
         kind(event_id().prop_map(|about| turn::Reported {
             about,
             on: turn::ReportOn::Started {},

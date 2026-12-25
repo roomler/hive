@@ -2399,9 +2399,7 @@ mod tests {
                     2,
                     true,
                     None,
-                    hive_core::event::turn::Ended {
-                        cause: TurnEndCause::Interrupted {},
-                    },
+                    hive_core::event::turn::Ended::of(TurnEndCause::Interrupted {}),
                 ),
                 SessionState::Idle,
                 Some(IdleFor::Unknown),
@@ -3012,9 +3010,7 @@ mod tests {
             6,
             true,
             None,
-            hive_core::event::turn::Ended {
-                cause: TurnEndCause::Finished {},
-            },
+            hive_core::event::turn::Ended::of(TurnEndCause::Finished {}),
         ));
         let after = standing_of(&world, &finished).views(minute(&log, 60));
         let worker = session_view(&after, asked.session);
