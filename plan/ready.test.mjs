@@ -196,11 +196,15 @@ test("a block that joins the plan later takes the next free number and belongs t
   // The files hold the blocks by phase, and the plan holds them by number.
   assert.deepEqual(p.blocks.map((b) => b.id), p.blocks.map((_, i) => "B" + String(i + 1).padStart(2, "0")));
   const late = p.blocks.filter((b, i) => p.blocks.slice(0, i).some((x) => x.phase > b.phase));
-  assert.deepEqual(late.map((b) => [b.id, b.phase]), [["B69", 2]]);
+  assert.deepEqual(late.map((b) => [b.id, b.phase]), [["B69", 2], ["B70", 3], ["B71", 3]]);
   for (const b of late) {
-    // It starts by the gate of its phase, and the acceptance of that phase waits for it as for any other.
-    assert.equal(gateOf(p, b), p.freeze.id);
-    assert.ok(before(p, p.accept[b.phase]).includes(b.id));
+    // It starts by the gate of its phase, and the acceptance of that phase waits for it as for any other,
+    // unless it leaves the block to the next one, as that of phase 3 leaves B70 and B71.
+    assert.equal(gateOf(p, b), b.phase === 2 ? p.freeze.id : p.accept[b.phase - 2].id);
+    const left = p.accept[b.phase].accept.later || [];
+    assert.equal(left.includes(b.id), b.phase === 3);
+    assert.equal(before(p, p.accept[b.phase]).includes(b.id), b.phase !== 3);
+    assert.equal(before(p, p.accept[b.phase + 1]).includes(b.id), b.phase === 3);
     assert.ok(p.blocks.every((x) => x.accept || x.phase >= b.phase || !before(p, x).includes(b.id)));
   }
 });

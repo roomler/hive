@@ -734,3 +734,5 @@ Row `line`. Each line of kind `script` of the checklist of a block, by a line `L
 | B67 | 3 | none | 3 |
 | B68 | 1 | none | 1 |
 | B69 | 6 | none | 6 |
+| B70 | 14 | none | 14 |
+| B71 | 9 | none | 9 |

@@ -68,10 +68,10 @@ How many of each the blocks of the plan name. Each stands for a suite, not for a
 | **0 · Foundations** | 4 | 2 | 3 | 2 |  |  |  | 3 | 1 |  | 1 |  |  |  | 16 |
 | **1 · See** | 2 | 7 | 9 | 2 | 4 | 3 | 2 | 16 | 9 | 3 | 2 | 2 | 2 | 2 | 65 |
 | **2 · Steer** |  | 11 | 12 | 1 | 1 | 2 | 2 | 13 | 10 | 1 | 2 |  |  | 3 | 58 |
-| **3 · Launch** | 1 | 6 | 6 | 1 | 2 | 1 | 1 | 9 | 10 | 1 | 1 |  |  | 1 | 40 |
+| **3 · Launch** | 1 | 8 | 8 | 2 | 2 | 1 | 3 | 11 | 12 | 1 | 3 |  |  | 1 | 53 |
 | **4 · Spread** |  | 3 | 4 | 2 | 1 | 1 | 1 | 8 | 5 | 6 | 3 |  |  |  | 34 |
 | **5 · Know** |  | 4 | 4 |  |  | 1 | 1 | 4 | 4 | 1 | 1 |  |  | 1 | 21 |
-| **All** | **7** | **33** | **38** | **8** | **8** | **8** | **7** | **53** | **39** | **12** | **10** | **2** | **2** | **7** | **234** |
+| **All** | **7** | **35** | **40** | **9** | **8** | **8** | **9** | **55** | **41** | **12** | **12** | **2** | **2** | **7** | **247** |
 <!-- /generated:tests -->
 
 ## The test kit
@@ -208,6 +208,8 @@ An **end-to-end** test uses the binary as it is shipped. It is installed or star
 | 5 | [B66](https://github.com/roomler/hive/issues/66) · Brokered connections and the tool gateway | A scenario agent queries a fake database through a brokered connection, followed by the search for the planted values across everything Hive wrote. |
 | 5 | [B67](https://github.com/roomler/hive/issues/67) · Knowledge tab and the secrets view | Browser flows on a seeded daemon, and the no-value search over every route and page. |
 | 2 | [B69](https://github.com/roomler/hive/issues/1025) · The conversation of a session, read live | A session of the fake harness followed in the browser and on the command line. |
+| 3 | B70 · Prompts, commands and keys in the conversation of a session | In the browser, on a session that Hive launched: name a skill, answer a permission in the conversation, interrupt, and go on. |
+| 3 | B71 · Attach: the harness's own screen in the web UI | In the browser: a session goes into the terminal, takes a prompt there, and goes back. |
 <!-- /generated:endToEnd -->
 
 ## The three systems
@@ -261,6 +263,8 @@ What differs per system, by block:
 | [B56](https://github.com/roomler/hive/issues/56) · Generic ACP adapter (hive-acp) | Agents are started as child processes with pipes. On Windows some of them are scripts behind a launcher, and the adapter starts the launcher the vendor documents. |
 | [B60](https://github.com/roomler/hive/issues/60) · Packages, service modes, signing and self-update | Windows: the installer for one user must not ask for elevation. A service runs as the system account and has no profile of the person.<br/>macOS: notarisation takes minutes and can fail for reasons outside the build. A LaunchDaemon has no access to the person's keychain.<br/>Linux: a system unit and a user unit differ in where the data lives. Lingering is needed for a user unit to outlive a logout. |
 | [B69](https://github.com/roomler/hive/issues/1025) · The conversation of a session, read live | Windows: another program may hold the file open and share nothing, and the listing of a folder does not show how a file grows while its writer holds it open.<br/>macOS and Linux: a file is replaced by a rename while it is read, and an inode is given again.<br/>All: a home on a network folder. The reader looks at the length of the file on a timer and rests on no notice of the system. |
+| B70 · Prompts, commands and keys in the conversation of a session | All: a path has a drive, a share, a junction or a link, and its letter case counts or does not. The check opens the folder and does not compare words. |
+| B71 · Attach: the harness's own screen in the web UI | Windows: the pseudo-terminal is ConPTY, which draws the screen anew in escapes of its own. The job object holds the tree. No console window opens.<br/>macOS and Linux: the terminal needs a session of the system of its own, and a closed terminal sends a signal that must not reach the harness by a restart of the daemon.<br/>All: the harness draws by the size and the colours that it is told, and a key has a code for each kind of terminal. |
 <!-- /generated:systems -->
 
 WSL is treated as a node of its own. A Windows machine with WSL is two nodes.
@@ -560,6 +564,8 @@ A harness version that the canary has not seen is observed and never steered, as
 | 4 | [B57](https://github.com/roomler/hive/issues/57) · oh-my-pi adapter (hive-omp) | A canary, under a cap. |
 | 4 | [B62](https://github.com/roomler/hive/issues/62) · Accept phase 4 · Spread | The run itself. |
 | 5 | [B68](https://github.com/roomler/hive/issues/68) · Accept phase 5 · Know | The ten questions and the rotation. |
+| 3 | B70 · Prompts, commands and keys in the conversation of a session | The rows of the table, in the steering canary of B32 and under its cap. |
+| 3 | B71 · Attach: the harness's own screen in the web UI | One resume into the terminal and back on Claude Code, in the steering canary of B32 and under its cap. |
 <!-- /generated:live -->
 
 ## What no test covers
