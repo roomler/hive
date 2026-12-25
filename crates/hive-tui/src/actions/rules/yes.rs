@@ -129,7 +129,7 @@ pub(super) fn what_a_yes_does(page: &mut Page, declared: &DeclaredRules, now: &P
     }
     if !declared.gone_projects.is_empty() {
         page.says(
-            "It takes these projects out of what was confirmed. No rule answers in them already:",
+            "It takes these projects out of what was confirmed. No rule answers in them now either:",
         );
         let gone = declared.gone_projects.iter();
         gone.for_each(|one| page.words(&one.was.path));

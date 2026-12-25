@@ -449,7 +449,7 @@ function declaredProject(page: Page, project: DeclaredProject, rules: readonly D
   if (held.some((rule) => answers(rule.says))) whatAnswers(page, says.project, places);
   const other = [...then].filter(([id, path]) => id !== says.project && path === says.path).map(([id]) => id).sort()[0];
   if (other !== undefined) page.says(`ANOTHER PROJECT stood at this path when the rules were confirmed, of the id ${other}. What was confirmed for that one is not confirmed for this one.`);
-  stopped(page, project);
+  stopped(page, project, "as they stand in this list");
   if (was != null) {
     page.says("BEFORE, as it was confirmed:");
     page.lookedThrough(false, (own) => spelledProject(own, was));
@@ -470,15 +470,16 @@ function goneProject(page: Page, project: GoneProject): void {
   page.says("Project, as it was confirmed:");
   page.lookedThrough(false, (own) => spelledProject(own, project.was));
   page.says("No declared rule brings it into the list now, or Hive does not know it any more. No rule answers in it.");
-  stopped(page, project);
+  stopped(page, project, "which takes this project out");
 }
 
-function stopped(page: Page, { claimed_by, not_loaded }: Pick<DeclaredProject, "claimed_by" | "not_loaded">): void {
+/** What keeps every rule from answering in a project. `how` says what a yes confirms where a folder is gone. */
+function stopped(page: Page, { claimed_by, not_loaded }: Pick<DeclaredProject, "claimed_by" | "not_loaded">, how: string): void {
   page.lookedThrough(false, (own) => {
     if (claimed_by != null)
       own.with("STOPPED: a file from elsewhere claims this project, its path or a folder of it, so no rule answers in it or under it, also after a yes, until you take the claim out of this file:", claimed_by);
     if (not_loaded != null)
-      own.with("STOPPED: this folder or file of it does not load, so no rule answers in it or under it. Mend a file that does not read. Bring back a folder that is gone, or confirm the rules again, which leaves it out:", not_loaded);
+      own.with(`STOPPED: this folder or file of it does not load, so no rule answers in it or under it. Mend a file that does not read. Bring back a folder that is gone, or confirm the rules again, ${how}:`, not_loaded);
   });
 }
 
@@ -581,7 +582,7 @@ class LastLines {
     confirms("It confirms these projects as they are shown above, and a rule begins to answer in each:", "begins");
     confirms("It confirms these projects as they are shown above, in which a rule may answer more by what stands before this:", "may");
     confirms("It confirms these projects as they are shown above, and no rule begins to answer in a folder that is listed with one now:", "stays");
-    this.#paths("It takes these projects out of what was confirmed. No rule answers in them already:", gone_projects.map((one) => one.was.path));
+    this.#paths("It takes these projects out of what was confirmed. No rule answers in them now either:", gone_projects.map((one) => one.was.path));
     falling(page, this.#item.falls ?? []);
     this.yes.falls = this.#places.countOfFalls(this.#item);
     this.#paths("These folders were confirmed with a project, or beside one, and stand in the list no more. From a yes on, a rule that answers in the project to which one then belongs may answer in it too. Which project that is, the daemon does not say:", this.#places.fallsUnsaid(this.#item));

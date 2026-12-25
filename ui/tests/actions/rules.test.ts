@@ -384,6 +384,8 @@ test("every other end of a confirmation is said as what it is", async () => {
     [refused(422, "command_refused", "The processes of a session confirm nothing."), "Nothing was confirmed. The processes of a session confirm nothing. Only you confirm the standing rules, from a page that you opened yourself."],
     [refused(501, "not_built", "later"), NOT_YET],
     [refused(500, "internal", "It broke."), "It broke. The confirmation may be recorded all the same: the rules say what was confirmed last."],
+    [refused(503, "busy", "It started nothing."), "Nothing was confirmed. It started nothing."],
+    [refused(503, "busy", "It started nothing.", true), "It started nothing. The confirmation may be recorded all the same: the rules say what was confirmed last."],
     [refused(409, "command_conflict", "Too late.", true), "Too late. The confirmation may be recorded all the same: the rules say what was confirmed last."],
     [new Unreached("gone"), "The daemon did not answer. The confirmation may be recorded all the same: the rules say what was confirmed last."],
   ] as const) {

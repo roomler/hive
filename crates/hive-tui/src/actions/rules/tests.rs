@@ -509,7 +509,7 @@ fn what_differs_from_the_last_confirmation_is_said() {
             with(|item| item["projects"][2]["not_loaded"] = json!("/srv/work/shop")),
             &[
                 "STOPPED: this folder or file of it does not load",
-                "which leaves it out:\n| /srv/work/shop\n",
+                "as they stand in this list:\n| /srv/work/shop\n",
             ],
         ),
         (
@@ -692,7 +692,7 @@ fn a_project_that_went_says_who_claims_it_and_what_does_not_load() {
         .expect("the projects that went");
     for said in [
         "until you take the claim out of this file:\n| /srv/c.toml\n",
-        "which leaves it out:\n| /srv/gone/shop\n",
+        "which takes this project out:\n| /srv/gone/shop\n",
     ] {
         assert!(went.contains(said), "{said}\nis not in\n{went}");
     }
