@@ -177,6 +177,43 @@ fn a_missing_large_foreign_or_broken_file_is_no_table() {
     assert_eq!(read(home.path()), None, "a large file is no table");
 }
 
+/// The router closes the calls that start workers at enforce and at no other level, and never a point. The file
+/// says so by the row of its rule, which a reader before this one takes as well. A rule of another name, or one of
+/// the file, says nothing of them.
+#[test]
+fn the_router_closes_the_calls_that_start_workers_at_enforce_alone() {
+    for (level, holds, closes) in [
+        (None, false, false),
+        (Some(Level::Shadow), false, false),
+        (Some(Level::Advise), true, false),
+        (Some(Level::Enforce), true, true),
+    ] {
+        let mut definitions = three();
+        definitions.settings.router = level;
+        let table = table_of(&definitions);
+        let read = Table::read(table.text().as_bytes()).expect("the table reads");
+        assert_eq!(read, table, "{level:?}");
+        assert_eq!(read.holds_the_router(), holds, "{level:?}");
+        let closed = read.closes_workers().map(RuleName::as_str);
+        assert_eq!(closed, closes.then_some("router"), "{level:?}");
+        assert_eq!(
+            read.closed_node,
+            table_of(&three()).closed_node,
+            "{level:?}"
+        );
+        assert_eq!(
+            read.closed_home,
+            table_of(&three()).closed_home,
+            "{level:?}"
+        );
+        let mut of_the_file = table.clone();
+        for row in &mut of_the_file.rules {
+            row.from = Origin::File;
+        }
+        assert_eq!(of_the_file.closes_workers(), None, "{level:?}");
+    }
+}
+
 /// The text whose digest is said of a file without the table of the router is the one from before
 /// that table, so no list in force changes its version by an update of Hive.
 #[test]

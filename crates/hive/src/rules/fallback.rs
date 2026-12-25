@@ -12,6 +12,8 @@
 //!   answered, it writes the refusal of [`Fallback::answer`] through the adapter's reply, and keeps
 //!   the input in the spool with the rule's name in its frame, from which the drain records the
 //!   decision as unreached.
+//! - At a call that starts workers, whose point no rule closes, the router at `enforce` closes the call alone
+//!   ([`fallback_of_workers`]): a worker that starts though nobody asked its budgets may spend for hours.
 //! - A missing table, one that does not read (`table::read`) and a point that the shim cannot name
 //!   are `Open`: a table is the daemon's word, and without it there is none.
 //!
@@ -68,6 +70,17 @@ impl Fallback {
 /// that the daemon published there.
 pub fn fallback(home: &Path, point: Point) -> Fallback {
     Fallback::of(table::read(home).as_ref(), point)
+}
+
+/// What a call that starts workers does at `point` in the home `home` where the daemon did not answer in time:
+/// what the point does, and where no rule closes that, the router may close the call (the module doc).
+pub fn fallback_of_workers(home: &Path, point: Point) -> Fallback {
+    let table = table::read(home);
+    let router = || table.as_ref()?.closes_workers().cloned();
+    match Fallback::of(table.as_ref(), point) {
+        Fallback::Open => router().map_or(Fallback::Open, Fallback::Closed),
+        closed => closed,
+    }
 }
 
 #[cfg(test)]

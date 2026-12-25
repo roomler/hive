@@ -96,24 +96,34 @@ No daemon has published a list: where none answers, every point lets everything 
 #[test]
 fn the_level_of_the_router_is_said_beside_its_rule() {
     let home = Home::new("router");
-    for (level, said_beside) in [("advise", true), ("enforce", true), ("shadow", false)] {
+    let closes = "enforce, which closes the calls that start workers and no other";
+    for (level, says, said_beside) in [
+        ("advise", "advise", Some("fails open")),
+        ("enforce", closes, Some("fails closed")),
+        ("shadow", "shadow", None),
+    ] {
         let text = format!("[router]\nlevel = \"{level}\"\n\n{FILE}");
         let (code, output, errors) = said(&home.0, &with_file(&home.0, &text));
         assert_eq!((code, errors.as_str()), (Code::Done, ""), "{level}");
         let ends = format!(
-            "  level {level}, for the workers of the sessions that Hive launched: the daemon launches none yet"
+            "  level {says}, for the workers of the sessions that Hive launched: the daemon launches none yet"
         );
         let of: Vec<&str> = output
             .lines()
             .filter(|line| line.ends_with(&ends))
             .collect();
-        assert_eq!(of.len(), usize::from(said_beside), "{output}");
+        assert_eq!(of.len(), usize::from(said_beside.is_some()), "{output}");
+        assert!(
+            of.iter()
+                .all(|line| line.contains(said_beside.unwrap_or_default())),
+            "{output}"
+        );
         assert!(
             of.iter()
                 .all(|line| line.contains(" router  from built_in")),
             "{output}"
         );
-        assert_eq!(output.contains("router"), said_beside, "{output}");
+        assert_eq!(output.contains("router"), said_beside.is_some(), "{output}");
     }
 }
 
