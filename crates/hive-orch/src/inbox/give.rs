@@ -10,8 +10,9 @@
 //! - An answer goes to the request that it answered and to no other: by the id of that request's own
 //!   call, in that request's own session. A request that names no call is given nothing, and no call
 //!   is guessed for it.
-//! - Only a session that Hive launched is given one ([`Way::Session`]). For any other the person attaches
-//!   to its terminal.
+//! - Only a session that Hive launched is given one ([`Way::Session`]), and only to a request that its
+//!   stream asked: what its hooks say may be of another call than their id names. For any other session the
+//!   person attaches to its terminal.
 //! - A permission is raised with its refusal last, and before it the option that lets the call run, or
 //!   nothing where the item cannot show the call ([`PERMISSION_OPTIONS`]). So the last option refuses,
 //!   the first of two allows, and an answer in words alone, or an item with other options, gives
@@ -68,7 +69,7 @@ fn give(inbox: &Inbox, entry: &Entry) -> Option<Give> {
         return None;
     }
     let asked = inbox.request(*request)?;
-    if entry.session != Some(asked.session) {
+    if entry.session != Some(asked.session) || !inbox.on_stream(*request) {
         return None;
     }
     let given = entry.answer()?;
