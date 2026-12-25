@@ -6,7 +6,9 @@ use hive_core::event::permission::PermissionVerdict::{self, Allow, Deny};
 use hive_store::log::fold::{Group, Parted as _};
 use serde_json::{Value, json};
 
+use super::super::answer::{Asked, Refusal, change, defer_with};
 use super::super::give::{Give, gives};
+use super::super::item::Entry;
 use super::super::record::REWAITED;
 use super::ends::{finished, of_worker};
 use super::streamed::{body, by_stream, says, with};
@@ -60,7 +62,7 @@ pub(super) fn asks_with(minute: i64, request: EventId, place: At, words: &[BodyR
 
 /// Session 1, which Hive launched, asks for a permission on its stream, and an item with `options`
 /// options is raised about it.
-fn asked(options: usize) -> Vec<String> {
+pub(super) fn asked(options: usize) -> Vec<String> {
     vec![
         launched(0, 1),
         by_stream(&requested(1, 1, (1, 1), Some(CALL), "Bash")),
@@ -404,6 +406,51 @@ fn the_end_of_a_turn_looks_at_its_own_requests_alone() {
         let ended = with(&log, &[turn_ended(5, (1, turn))]);
         assert_eq!(looked(&ended) - without, more, "{what}");
     }
+}
+
+/// The person changes an answer that its session may not have, with one that names it, while the request
+/// waits. One that names an answer of before, or none, conflicts, and it is the answer in force that is asked
+/// after. The item can be put aside for as long, and neither is taken once the session has the answer.
+#[test]
+fn an_answer_that_may_not_have_arrived_may_be_changed_while_its_request_waits() {
+    let log = with(&asked(2), &[answered(3, 1, person(), 0)]);
+    let in_force = event_id(3, 101);
+    let in_force_is = |event: Option<EventId>| {
+        move |entry: &Entry| entry.answer().map(|given| given.event) == event
+    };
+    let changed = |log: &[String], seen, under_way: Option<EventId>| {
+        let asks = Asked {
+            choice: Some(1),
+            words: false,
+            seen,
+        };
+        let under_way = in_force_is(under_way);
+        change(&inbox_of(log), item(1), &asks, &under_way, at(6)).map(drop)
+    };
+    assert_eq!(changed(&log, Some(in_force), Some(in_force)), Ok(()));
+    let closed = |judged| matches!(judged, Err(Refusal::Closed(_)));
+    let given = changed(&log, Some(in_force), None);
+    assert!(closed(given), "the session has it");
+    let before = Some(event_id(2, 101));
+    for seen in [before, None] {
+        let conflicts = Err(Refusal::Conflict(Some(in_force)));
+        assert_eq!(changed(&log, seen, Some(in_force)), conflicts, "{seen:?}");
+        let judged = changed(&log, seen, before);
+        assert!(closed(judged), "{seen:?}: the session has the one in force");
+    }
+    let ended = with(&log, &[turn_ended(5, (1, 1))]);
+    for seen in [Some(in_force), None] {
+        let judged = changed(&ended, seen, Some(in_force));
+        assert!(closed(judged), "{seen:?}: its request ended");
+    }
+    let aside = |log: &[String], until, under_way: Option<EventId>| {
+        let under_way = in_force_is(under_way);
+        defer_with(&inbox_of(log), item(1), at(until), &under_way, at(6)).map(drop)
+    };
+    assert_eq!(aside(&log, 30, Some(in_force)), Ok(()));
+    assert_eq!(aside(&log, 6, Some(in_force)), Err(Refusal::Passed));
+    assert!(closed(aside(&log, 30, None)), "the session has it");
+    assert!(closed(aside(&ended, 30, Some(in_force))), "it ended");
 }
 
 /// The index of what was answered depends only on the set of events, also where the request comes after

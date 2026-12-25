@@ -14,7 +14,10 @@
 //!    So is one that falls due by now ([`super::due::due`]) and whose expiry or withdrawal the
 //!    daemon has not written yet, such as a permission that the harness decided already: an answer
 //!    to it would reach nobody, and would be recorded as the person's. An item that a standing
-//!    rule took still waits, and the person's answer overturns or closes it.
+//!    rule took still waits, and the person's answer overturns or closes it. An answered permission
+//!    is not refused while its request waits and its session may not have the answer in force
+//!    ([`waits_on`]), which the daemon says: the list gives it, so the person may change that answer
+//!    ([`change`]) and put the item aside ([`defer_with`]).
 //! 3. An answer to a permission of a session that Hive did not launch is refused
 //!    ([`super::way::Way::Attach`]): the call waits in the terminal of that session, and nothing
 //!    carries an answer there. One that was recorded would close the item while the call waits on, and
@@ -24,7 +27,8 @@
 //!    call is refused as well ([`super::way::carries`]): it goes to a call by its id, so this one would reach
 //!    nobody, and the item would go from the list while the session waits.
 //! 4. An answer whose `seen` is not the event of the answer in force conflicts: someone answered
-//!    since the client read the item, a rule among them. A deferral names nothing that it saw.
+//!    since the client read the item, a rule among them. So does one to an answered permission that the
+//!    person may change, where it names an answer of before or none. A deferral names nothing that it saw.
 //! 5. An answer that names no option and no words, or an option that the item does not offer, is
 //!    refused. So is a permission answered in words, alone or beside an option: the harness takes a
 //!    yes or a no, so words alone grant nothing, and those beside an option would reach nobody. A question
@@ -39,6 +43,7 @@ use hive_core::time::Timestamp;
 
 use super::due::{Due, falls};
 use super::item::{Entry, State};
+use super::rank::waits_on;
 use super::record::Inbox;
 use super::source::is_question;
 use super::way::{Way, carries, way};
@@ -160,6 +165,19 @@ fn waiting(inbox: &Inbox, item: NeedsYouId, now: Timestamp) -> Result<Entry, Ref
     }
 }
 
+/// The item, where the list gives it at `now`: it waits, or its answer is under way still ([`waits_on`]).
+fn listed(
+    inbox: &Inbox,
+    item: NeedsYouId,
+    under_way: &dyn Fn(&Entry) -> bool,
+    now: Timestamp,
+) -> Result<Entry, Refusal> {
+    match (inbox.entry(item)).filter(|entry| waits_on(inbox, entry, under_way)) {
+        Some(entry) => Ok(entry),
+        None => waiting(inbox, item, now),
+    }
+}
+
 /// Whether the person's answer `asked` to `item` is written at `now`, as the module says.
 ///
 /// # Errors
@@ -171,7 +189,23 @@ pub fn answer(
     asked: &Asked,
     now: Timestamp,
 ) -> Result<Entry, Refusal> {
-    let entry = waiting(inbox, item, now)?;
+    change(inbox, item, asked, &|_| false, now)
+}
+
+/// [`answer`], where the person may change an answer that its session may not have: `under_way` says it of
+/// an item, as for the list ([`waits_on`]).
+///
+/// # Errors
+///
+/// As [`answer`].
+pub fn change(
+    inbox: &Inbox,
+    item: NeedsYouId,
+    asked: &Asked,
+    under_way: &dyn Fn(&Entry) -> bool,
+    now: Timestamp,
+) -> Result<Entry, Refusal> {
+    let entry = listed(inbox, item, under_way, now)?;
     let permission = matches!(entry.raised.kind, NeedsYouKind::Permission { .. });
     if permission && way(inbox, &entry) == Way::Attach {
         return Err(Refusal::NoWay);
@@ -214,7 +248,23 @@ pub fn defer(
     until: Timestamp,
     now: Timestamp,
 ) -> Result<Entry, Refusal> {
-    let entry = waiting(inbox, item, now)?;
+    defer_with(inbox, item, until, &|_| false, now)
+}
+
+/// [`defer`], where the person may put aside an answered item too whose answer is under way still, as
+/// `under_way` says ([`waits_on`]). The log may never end its request, and nothing else takes it away then.
+///
+/// # Errors
+///
+/// As [`defer`].
+pub fn defer_with(
+    inbox: &Inbox,
+    item: NeedsYouId,
+    until: Timestamp,
+    under_way: &dyn Fn(&Entry) -> bool,
+    now: Timestamp,
+) -> Result<Entry, Refusal> {
+    let entry = listed(inbox, item, under_way, now)?;
     if until <= now {
         return Err(Refusal::Passed);
     }

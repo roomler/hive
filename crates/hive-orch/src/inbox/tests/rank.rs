@@ -13,7 +13,10 @@ use super::super::item::Entry;
 use super::super::note::{Line, line};
 use super::super::rank::{
     AGENT_MINUTE, Cache, Facts, HORIZON_MILLIS, Ranked, Standing, Tier, blocked, pressure, rank,
+    rank_with, waits_on,
 };
+use super::give::asked;
+use super::streamed::with;
 use super::*;
 
 /// The agent of the session `n` of the tests.
@@ -545,6 +548,46 @@ hive:
 checkpoints:
   - "+5m"
 "#;
+
+/// An answered permission stands where it stood while the session may not have the answer and its request
+/// waits still, since the session waits on. [`waits_on`] says the same of its entry.
+#[test]
+fn an_answer_under_way_keeps_its_item_in_the_list() {
+    // The second item blocks nobody, so it costs less than the first, and the third costs more.
+    let others = [
+        raised(2, 2, At::Session(2), question(), None),
+        raised(2, 3, At::Session(3), question(), None),
+    ];
+    let table = Table::default()
+        .stands(agent(1), Standing::Stands)
+        .stands(agent(2), Standing::Ended)
+        .stands(agent(3), Standing::Stands)
+        .cache(agent(3), 12, Some(40));
+    let open = with(&asked(2), &others);
+    let log = with(&open, &[answered(3, 1, person(), 0)]);
+    let under_way = |entry: &Entry| {
+        entry
+            .answers
+            .iter()
+            .any(|given| given.event == event_id(3, 101))
+    };
+    let listed = |log: &[String], under_way: &dyn Fn(&Entry) -> bool| {
+        let inbox = inbox_of(log);
+        let listed = order(&rank_with(&inbox, &table, under_way, at(10)));
+        let entry = inbox.entry(item(1)).expect("the item");
+        assert_eq!(waits_on(&inbox, &entry, under_way), listed.contains(&1));
+        listed
+    };
+    assert_eq!(order(&rank(&inbox_of(&open), &table, at(10))), [3, 1, 2]);
+    assert_eq!(listed(&log, &|_| false), [3, 2], "it arrived");
+    assert_eq!(
+        listed(&log, &under_way),
+        [3, 1, 2],
+        "it stands where it stood"
+    );
+    let ended = with(&log, &[turn_ended(5, (1, 1))]);
+    assert_eq!(listed(&ended, &under_way), [3, 2], "it ended");
+}
 
 use hive_core::cost::{CacheLifetime, PriceTable, TokenClass, TokenRow};
 use hive_core::placement::DialSetting;

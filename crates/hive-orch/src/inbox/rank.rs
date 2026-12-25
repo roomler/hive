@@ -29,7 +29,8 @@ use hive_core::id::{AgentId, RunId};
 use hive_core::needs::NeedsYouId;
 use hive_core::time::{Duration, Timestamp};
 
-use super::item::{Entry, Number};
+use super::give::to_be_given;
+use super::item::{Entry, Number, State};
 use super::record::Inbox;
 
 /// How far ahead the order looks: fifteen minutes, in milliseconds.
@@ -239,9 +240,27 @@ pub fn tier(entry: &Entry, pressure: &Pressure, facts: &dyn Facts, now: Timestam
 
 /// The items that wait for the person, in the order of the inbox at `now`.
 pub fn rank(inbox: &Inbox, facts: &dyn Facts, now: Timestamp) -> Vec<Ranked> {
+    rank_with(inbox, facts, &|_| false, now)
+}
+
+/// Whether an answered permission is under way still: its request waits, and its session may not have the
+/// answer, which `under_way` says of an item from what became of each of its answers.
+pub fn waits_on(inbox: &Inbox, entry: &Entry, under_way: &dyn Fn(&Entry) -> bool) -> bool {
+    matches!(entry.state(), State::Answered(_)) && to_be_given(inbox, entry) && under_way(entry)
+}
+
+/// [`rank`], and with those items each answered permission that is under way still ([`waits_on`]). It stands
+/// where it stood, since its session waits on.
+pub fn rank_with(
+    inbox: &Inbox,
+    facts: &dyn Facts,
+    under_way: &dyn Fn(&Entry) -> bool,
+    now: Timestamp,
+) -> Vec<Ranked> {
     let mut placed: Vec<(Tier, Timestamp, Ranked)> = inbox
         .waiting()
         .into_iter()
+        .chain((inbox.answered().into_iter()).filter(|entry| waits_on(inbox, entry, under_way)))
         .filter_map(|entry| {
             let number = inbox.number(entry.raised.id)?;
             let pressure = pressure(&entry, facts, now);

@@ -173,6 +173,7 @@ Nobody grants what they were not shown. `hive answer <item> <answer>` shows the 
 - **The words of an agent never look like Hive's own.** Each line of them stands behind `| `, and a row that goes on with a long line behind `: `. A line behind neither is Hive's. Words that the daemon does not hold, and words that it cut, are said to be missing or cut at their place and once more right before the question.
 - **Each word has one meaning.** `yes` and `no` alone answer a permission and nothing else, by what its option says that it does. Where Hive holds no words of the options, `no` takes the last one, which is the refusal by the order in which Hive raises them, and `yes` takes none: no place grants anything. `--option <n>` chooses an option of any item, with no words beside it. All other words are the person's own. No single word takes a recommendation.
 - **What is said afterwards is what is known.** An answer that the daemon took is recorded, which does not yet say that it reached the one who asked. An answer that got no reply may be recorded, and the command says how to look.
+- **An answer that may not have arrived can be changed.** The command shows how far the answer in force came. While the session may wait still, another answer goes in its place, by the same steps. The yes or the no that the person gave already is not sent a second time, since Hive gives it by itself. Where the call takes no yes, the command says so and names the refusal.
 
 ### Steer is off until the person turns it on
 
