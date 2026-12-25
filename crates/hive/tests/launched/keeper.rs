@@ -548,8 +548,18 @@ fn the_keeper_says_how_many_programs_were_left_behind() {
         if programs > 0 {
             super::tree::the_orphan(&orphans);
         }
-        let mut left = asked(&reach, &Ask::LeftBehind);
-        assert_eq!(told(&mut left).0, Tell::LeftBehind { programs });
+        // The orphan writes its id before the program that started it ends, and is left behind from then on alone.
+        let deadline = Deadline::after(WAIT);
+        let (_open, pause) = mpsc::channel::<()>();
+        let said = loop {
+            let said = told(&mut asked(&reach, &Ask::LeftBehind)).0;
+            let is_early = programs > 0 && said == (Tell::LeftBehind { programs: 0 });
+            if !is_early || deadline.passed() {
+                break said;
+            }
+            let _ = pause.recv_timeout(Duration::from_millis(20));
+        };
+        assert_eq!(said, Tell::LeftBehind { programs });
         let mut end = asked(&reach, &Ask::End);
         assert!(matches!(told(&mut end).0, Tell::Ended { .. }));
     }
