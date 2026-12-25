@@ -1416,7 +1416,7 @@ impl Place<'_> {
         let Some(id) = self.made("the end of a turn", observed) else {
             return;
         };
-        let ended = turn::Ended { cause };
+        let ended = turn::Ended::of(cause);
         write(
             observed,
             self.fields(id, ended.into(), agent, Some(turn), actor),

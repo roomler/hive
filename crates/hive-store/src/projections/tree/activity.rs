@@ -860,7 +860,7 @@ mod tests {
     }
 
     fn turn_ended(cause: TurnEndCause) -> Data {
-        turn::Ended { cause }.into()
+        turn::Ended::of(cause).into()
     }
 
     fn requested() -> Data {

@@ -220,7 +220,7 @@ impl Place<'_> {
             return;
         };
         let now = self.cx.clock.now();
-        self.write(observed, id, now, turn::Ended { cause }.into());
+        self.write(observed, id, now, turn::Ended::of(cause).into());
         let standing = self.cx.known.standing(self.tree.session);
         let calls: Vec<&OpenCall> = standing
             .calls

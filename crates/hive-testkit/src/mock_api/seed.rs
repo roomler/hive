@@ -684,9 +684,7 @@ pub fn events() -> Vec<String> {
             next(40),
             40,
             s3.clone().turn(ids.t3),
-            turn::Ended {
-                cause: TurnEndCause::Finished {},
-            },
+            turn::Ended::of(TurnEndCause::Finished {}),
         ),
         made(
             next(41),
@@ -721,9 +719,7 @@ pub fn events() -> Vec<String> {
             next(45),
             45,
             s1.clone().turn(ids.t1),
-            turn::Ended {
-                cause: TurnEndCause::Finished {},
-            },
+            turn::Ended::of(TurnEndCause::Finished {}),
         ),
         made(
             req2,

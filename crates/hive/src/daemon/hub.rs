@@ -10298,9 +10298,7 @@ mod tests {
 
         /// The end of the turn of the tests that [`calls_and_requests`] holds.
         fn turn_end() -> turn::Ended {
-            turn::Ended {
-                cause: TurnEndCause::Finished {},
-            }
+            turn::Ended::of(TurnEndCause::Finished {})
         }
 
         /// The ends of the turn of the tests that [`calls_and_requests`] holds.

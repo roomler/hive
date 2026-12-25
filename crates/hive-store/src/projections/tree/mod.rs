@@ -3149,7 +3149,7 @@ mod tests {
 
         /// The end of a turn of a session, from the hook.
         fn turn_ended(&mut self, second: u64, (run, agent, session): Ids, cause: TurnEndCause) {
-            let data = turn::Ended { cause };
+            let data = turn::Ended::of(cause);
             let tree = (run, Some(agent), Some(session));
             self.push_from(Source::Hook, second, tree, None, data.into());
         }
