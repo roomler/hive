@@ -1,0 +1,474 @@
+//! `hive steer on` and `hive steer off`: the person turns the setting steer of the installation.
+//!
+//! The daemon keeps the setting in its log. A turn on holds from its next start and a turn off at once
+//! (`daemon/steered.rs`), so `hive steer on` starts the daemon again. Only the person turns it: the daemon
+//! asks the system whose the command is, and refuses one of a session. That refusal, and no question
+//! here, is what keeps a session out.
+//!
+//! `hive steer on`, in this order, each step that fails being the last:
+//!
+//! 1. The daemon says how steer stands. Where it is on already, the command says so.
+//! 2. It says what steer does and what it does not, and how long the last start of the daemon took.
+//! 3. It asks for four digits that are drawn for the question, on a terminal (`rules/ask.rs`). A script
+//!    has none and is refused: no word of the command stands for the person's yes.
+//! 4. Where Hive was not shown on this system to tell a session's processes from the person's, it says
+//!    that and asks once more, for other digits.
+//! 5. It turns steer on, starts the daemon again and says what that one holds.
+//!
+//! `hive steer off` asks nothing, since it takes a right away. But a session that Hive launched has no
+//! terminal of its own: with steer off nothing reaches it, and a call of it that asks waits. So the
+//! command names those that have no end, and turns steer off beside them with `--yes` alone. Where the
+//! daemon does not say how steer stands, the command turns it off all the same, and names them after it: a
+//! right is taken away without a look first.
+//!
+//! Where the daemon does not take a turn, as while it starts, or does not say that it did, the command says
+//! beside the daemon's words how steer stands then, on or off, and what to do. Where nobody says it, the person
+//! reads that it is not known.
+
+use std::io;
+use std::path::Path;
+use std::process::ExitCode;
+
+use hive_api::contract::error::Problem;
+use hive_core::clock::Entropy;
+use serde::Deserialize;
+
+use super::rules::ask::{Asking, LEAST, Not};
+use super::rules::digits_of;
+use super::session::{refused, unanswered};
+use crate::cli::answer::terminal::{Own, Terminal};
+use crate::cli::client::{Answered, Client, WAIT};
+use crate::cli::code::Code;
+use crate::cli::look;
+use crate::cli::words::Call;
+use crate::daemon::command;
+use crate::daemon::paths::{STEER, STEER_OFF, STEER_ON};
+use crate::daemon::sources::SystemEntropy;
+use crate::daemon::steered::OFF_NOT_WRITTEN;
+
+/// What steer does and does not, as the person reads it before the yes.
+const SAYS: [&str; 8] = [
+    "Steer is off. This turns it on for this home of Hive on this machine.",
+    "With steer on, your yes or no to a permission goes from Hive into the session that asked, where Hive launched that session. A yes lets that one call run, as its question showed it. A question that asks for more than yes or no is not answered this way.",
+    "An answer that you gave before goes in as well, at the start that turns steer on, where its call still waits.",
+    "Hive then also launches sessions, and prompts, pauses and stops those that it launched, when you say so. A standing rule that you confirmed may answer for you.",
+    "A session that you started yourself stays as it is: its questions are answered in its own terminal.",
+    "Besides such a rule only you answer. Hive refuses an answer that it can lay to a session. It is a guard and no wall: a process that hides where it came from is taken as yours.",
+    "hive steer off turns it off again. No update turns it on, and a copy of this home starts with steer off.",
+    "The daemon is started again for it. Your sessions go on meanwhile.",
+];
+
+/// What the person reads where gate 23 of the setting was not shown on their system.
+const NOT_SHOWN: &str = "Hive tells your processes from those of a session by what the system says of them. That was tried on Windows, and not on the system that you run. A session may find a way here that nobody looked for, and could then answer for you.";
+
+/// What the command says where no terminal is there to ask on.
+pub const NO_TERMINAL: &str = "Steer was not turned on: that takes your yes, and no terminal is here to ask on. Run it in a terminal of your own. No word of the command stands for the yes.";
+
+/// What the person reads after a turn off that the daemon did not take, while it holds steer on.
+const STILL_ON: &str = "Steer is still on. Run hive steer off again once the daemon takes it. Until then nothing goes through Hive into a session once hive daemon stop says that the daemon has stopped. It ends no daemon that hangs, which you then end yourself.";
+
+/// What they read where the daemon does not say how steer stands either, as while it starts.
+const NOT_KNOWN: &str = "It is not known whether steer is off, so take it as on. Run hive steer off again once the daemon answers. Until then nothing goes through Hive into a session once hive daemon stop says that the daemon has stopped. It ends no daemon that hangs, which you then end yourself.";
+
+/// What they read after a turn on of which the daemon does not say what came.
+const MAY_BE_ON: &str = "It is not known whether steer is on, now or from the next start of the daemon. hive daemon status says how it stands, and hive steer off turns it off.";
+
+/// What they read where the daemon did not answer the turn on, and says that its next start holds it.
+const ON_LATER: &str = "Steer is on from the next start of the daemon. hive steer on starts it again now, and hive steer off turns steer off.";
+
+/// What they read where this daemon holds it off, and its log does not say so.
+const ON_AGAIN: &str = "Steer is off in the daemon that runs, and on again from its next start. Run hive steer off again to have it off for good.";
+
+/// What they read where no daemon of the home was found.
+pub const NO_DAEMON: &str = "Steer was not turned off: no daemon took it, and the next one holds it as it was. Run hive daemon start, and then hive steer off again. Where steer was on, what waits for a session goes in at that start.";
+
+/// The answer about the setting (`daemon/steered.rs`, `said`).
+#[derive(Clone, PartialEq, Eq, Debug, Deserialize)]
+pub struct Said {
+    /// What the daemon that runs holds.
+    pub holds: bool,
+    /// What its next start holds.
+    pub next: bool,
+    /// Why that is off, where it is.
+    pub why: Option<String>,
+    /// How long its start took, in milliseconds.
+    pub start_ms: Option<u64>,
+    /// The sessions that Hive launched and that have no end.
+    #[serde(default)]
+    pub launched: Vec<String>,
+}
+
+/// The daemon of the home, as the command asks it and starts it again.
+pub trait Switch {
+    /// `method path` of the daemon's own paths, with no body.
+    fn ask(&self, method: &str, path: &str) -> io::Result<Answered>;
+
+    /// Starts the daemon again, and whether it answers.
+    fn again(&self, call: &mut Call<'_, '_>) -> bool;
+}
+
+/// The daemon of a home on this machine.
+struct Daemon<'a> {
+    client: Client,
+    home: &'a Path,
+}
+
+impl Switch for Daemon<'_> {
+    fn ask(&self, method: &str, path: &str) -> io::Result<Answered> {
+        self.client.ask(method, path, b"", WAIT)
+    }
+
+    fn again(&self, call: &mut Call<'_, '_>) -> bool {
+        // What the restart says is no answer of this command, so it goes to the standard error.
+        let mut said = Vec::new();
+        let ended = command::run(self.home, &["restart"], &mut said, &mut *call.errors);
+        let _ = call.errors.write_all(&said);
+        ended == ExitCode::SUCCESS
+    }
+}
+
+/// Where the command runs.
+pub struct Here<'a> {
+    /// The terminal of the person.
+    pub terminal: &'a dyn Terminal,
+    /// From where the digits of the question are drawn.
+    pub entropy: &'a dyn Entropy,
+    /// Whether Hive was shown on this system to tell a session's processes from the person's.
+    pub shown: bool,
+}
+
+/// Whether that was shown on the system for which this program was built. It was tried on Windows alone.
+pub const SHOWN: bool = cfg!(windows);
+
+/// `hive steer on`.
+pub fn on(call: &mut Call<'_, '_>) -> Code {
+    run(call, true)
+}
+
+/// `hive steer off`.
+pub fn off(call: &mut Call<'_, '_>) -> Code {
+    run(call, false)
+}
+
+/// Turns steer in the home of `call`.
+fn run(call: &mut Call<'_, '_>, on: bool) -> Code {
+    let here = Here {
+        terminal: &Own,
+        entropy: &SystemEntropy,
+        shown: SHOWN,
+    };
+    let home = call.home;
+    match Client::find(home) {
+        Ok(client) => turn(call, &Daemon { client, home }, &here, on),
+        Err(error) => {
+            let code = call.fault(&look::found(home, &error));
+            if on {
+                code
+            } else {
+                said(call, code, NO_DAEMON)
+            }
+        }
+    }
+}
+
+/// Why the daemon did not say how steer stands. The person read it already.
+struct Unsaid {
+    /// The code of the command.
+    code: Code,
+    /// Whether the daemon is of an older build, which has no such setting and so holds it nowhere.
+    is_older: bool,
+    /// Whether it said that it holds steer off, and that its log does not say so ([`OFF_NOT_WRITTEN`]).
+    is_off_now: bool,
+}
+
+/// Ends a turn that the daemon did not take with the code of `unsaid`, after the daemon's own words. The
+/// person reads how steer stands then.
+fn not_taken(call: &mut Call<'_, '_>, daemon: &dyn Switch, on: bool, unsaid: &Unsaid) -> Code {
+    let code = unsaid.code;
+    if unsaid.is_older {
+        return code;
+    }
+    if on {
+        return match looked(daemon) {
+            None => said(call, code, MAY_BE_ON),
+            Some(stands) if stands.holds || stands.next => said(call, code, ON_LATER),
+            Some(_) => code,
+        };
+    }
+    match looked(daemon) {
+        // Its own words said how steer stands, and what to do.
+        None if unsaid.is_off_now => code,
+        None => said(call, code, NOT_KNOWN),
+        Some(stands) if stands.holds => said(call, code, STILL_ON),
+        Some(stands) if stands.next => said(call, code, ON_AGAIN),
+        Some(_) => code,
+    }
+}
+
+/// How steer stands, where the daemon says it. Nothing is said where it does not.
+fn looked(daemon: &dyn Switch) -> Option<Said> {
+    let answered = daemon.ask("GET", STEER).ok()?;
+    let body = (answered.status == 200).then_some(answered.body)?;
+    serde_json::from_slice(&body).ok()
+}
+
+/// Turns steer off where the daemon did not say how it stands, and names the sessions that this leaves
+/// behind once it is off.
+fn off_unseen(call: &mut Call<'_, '_>, daemon: &dyn Switch) -> Code {
+    match asked(call, daemon, "POST", STEER_OFF) {
+        Err(unsaid) => not_taken(call, daemon, false, &unsaid),
+        Ok(stands) if stands.holds => said(call, Code::Failed, STILL_ON),
+        Ok(stands) => {
+            if !stands.launched.is_empty() {
+                let left = left_behind(&stands);
+                said(
+                    call,
+                    Code::Done,
+                    &format!("{left} Turn steer on again to reach them."),
+                );
+            }
+            shows(call, false, "Steer is off.\n")
+        }
+    }
+}
+
+/// Says `sentence` on the standard error and ends with `code`.
+fn said(call: &mut Call<'_, '_>, code: Code, sentence: &str) -> Code {
+    let command = call.command();
+    let _ = writeln!(call.errors, "{command}: {sentence}");
+    code
+}
+
+/// Asks the daemon `method path`, and says why where it does not say how steer stands.
+fn asked(
+    call: &mut Call<'_, '_>,
+    daemon: &dyn Switch,
+    method: &str,
+    path: &str,
+) -> Result<Said, Unsaid> {
+    let unsaid = |code| Unsaid {
+        code,
+        is_older: false,
+        is_off_now: false,
+    };
+    let answered = match daemon.ask(method, path) {
+        Ok(answered) => answered,
+        Err(error) => return Err(unsaid(call.fault(&unanswered(&error)))),
+    };
+    if answered.status == 200
+        && let Ok(stands) = serde_json::from_slice(&answered.body)
+    {
+        return Ok(stands);
+    }
+    Err(match serde_json::from_slice::<Problem>(&answered.body) {
+        Ok(_) if answered.status == 404 => Unsaid {
+            code: said(
+                call,
+                Code::Version,
+                "The daemon that runs is of an older build of Hive, which has no setting steer. hive daemon restart starts this one.",
+            ),
+            is_older: true,
+            is_off_now: false,
+        },
+        Ok(problem) => {
+            let is_off_now = problem.message == OFF_NOT_WRITTEN;
+            Unsaid {
+                is_off_now,
+                ..unsaid(call.fault(&refused(answered.status, problem)))
+            }
+        }
+        Err(_) => unsaid(said(
+            call,
+            Code::Version,
+            "The daemon answered what this build does not read. hive daemon restart starts the daemon of this build.",
+        )),
+    })
+}
+
+/// Turns steer `on` or off, in the order of the module.
+pub fn turn(call: &mut Call<'_, '_>, daemon: &dyn Switch, here: &Here<'_>, on: bool) -> Code {
+    let mut stands = if on {
+        match asked(call, daemon, "GET", STEER) {
+            Ok(stands) => stands,
+            Err(unsaid) => return unsaid.code,
+        }
+    } else {
+        match looked(daemon) {
+            Some(stands) => stands,
+            None => return off_unseen(call, daemon),
+        }
+    };
+    if stands.holds == on && stands.next == on && (on || turned_off(&stands)) {
+        let word = if on { "on" } else { "off" };
+        return shows(call, on, &format!("Steer is {word} already.\n"));
+    }
+    if stands.next != on || !(on || turned_off(&stands)) {
+        let asks = if on {
+            consents(call, here, &stands)
+        } else {
+            leaves(call, &stands)
+        };
+        if let Err(code) = asks {
+            return code;
+        }
+        let path = if on { STEER_ON } else { STEER_OFF };
+        stands = match asked(call, daemon, "POST", path) {
+            Ok(stands) => stands,
+            Err(unsaid) => return not_taken(call, daemon, on, &unsaid),
+        };
+    }
+    let word = if on { "on" } else { "off" };
+    // A daemon that holds it already needs no start.
+    if stands.holds != on {
+        if !daemon.again(call) {
+            let still = if on { "off" } else { "on" };
+            return said(
+                call,
+                Code::Failed,
+                &format!(
+                    "Steer is turned {word} from the next start of the daemon, and that start did not come: a daemon that still runs holds it {still}. hive daemon restart tries again."
+                ),
+            );
+        }
+        match asked(call, daemon, "GET", STEER) {
+            Ok(now) if now.holds == on => {}
+            Ok(_) => {
+                return said(
+                    call,
+                    Code::Failed,
+                    &format!(
+                        "The daemon was started again and does not hold steer {word}. Its log says why."
+                    ),
+                );
+            }
+            Err(unsaid) => {
+                let unknown = if on { MAY_BE_ON } else { NOT_KNOWN };
+                return said(call, unsaid.code, unknown);
+            }
+        }
+    }
+    shows(call, on, &format!("Steer is {word}.\n"))
+}
+
+/// Whether the last turn itself says off, or none was ever made: then there is nothing to write.
+fn turned_off(stands: &Said) -> bool {
+    !stands.next && matches!(stands.why.as_deref(), Some("off" | "never"))
+}
+
+/// Prints how steer stands now.
+fn shows(call: &mut Call<'_, '_>, on: bool, text: &str) -> Code {
+    call.show(&serde_json::json!({ "on": on }), |_| text.to_owned())
+}
+
+/// The person's yes to steer, and the code of the command where it does not come.
+fn consents(call: &mut Call<'_, '_>, here: &Here<'_>, stands: &Said) -> Result<(), Code> {
+    if !(here.terminal.answers() && here.terminal.shows()) {
+        return Err(said(call, Code::Failed, NO_TERMINAL));
+    }
+    let fits = |size: &crate::cli::answer::terminal::Size| {
+        size.columns >= LEAST.columns && size.rows >= LEAST.rows
+    };
+    let Some(screen) = here.terminal.size().filter(fits) else {
+        return Err(said(
+            call,
+            Code::Failed,
+            &format!(
+                "Steer was not turned on: this terminal does not say how large it is, or is smaller than {} columns and {} rows. Run it in a larger one.",
+                LEAST.columns, LEAST.rows
+            ),
+        ));
+    };
+    let mut says: Vec<String> = SAYS.iter().map(|line| (*line).to_owned()).collect();
+    if let Some(why) = before(stands) {
+        says.insert(1, why.to_owned());
+    }
+    if let (Some(took), Some(last)) = (stands.start_ms, says.last_mut()) {
+        last.push_str(&format!(
+            " The last start took {}.{} seconds.",
+            took / 1_000,
+            took % 1_000 / 100
+        ));
+    }
+    let mut texts = vec![says];
+    if !here.shown {
+        texts.push(vec![NOT_SHOWN.to_owned()]);
+    }
+    for text in texts {
+        let Ok(drawn) = here.entropy.draw() else {
+            return Err(said(
+                call,
+                Code::Failed,
+                "Steer was not turned on: the system gives no random digits for the question.",
+            ));
+        };
+        let mut asking = Asking {
+            errors: &mut *call.errors,
+            input: &mut *call.input,
+            terminal: here.terminal,
+        };
+        let text = laid_out(&text, screen.columns);
+        if let Err(not) = asking.confirms(&text, "", &digits_of(drawn), screen.columns) {
+            return Err(said(call, Code::Failed, sentence(not)));
+        }
+    }
+    Ok(())
+}
+
+/// The lines of `text` broken for `columns`, with an empty line after each.
+fn laid_out(text: &[String], columns: usize) -> String {
+    let room = u16::try_from(columns.saturating_sub(1)).unwrap_or(u16::MAX);
+    (text.iter())
+        .map(|line| hive_tui::draw::layout::wrap(line, room).join("\n") + "\n\n")
+        .collect()
+}
+
+/// Why steer reads as off where the person turned it on before.
+fn before(stands: &Said) -> Option<&'static str> {
+    match stands.why.as_deref()? {
+        "elsewhere" => Some(
+            "It was on before, for a home at another place or on another machine: this home was copied or moved.",
+        ),
+        "unread" => Some(
+            "The last turn of it was made by a later build of Hive, which this one does not read.",
+        ),
+        _ => None,
+    }
+}
+
+/// Why the person's yes did not come.
+fn sentence(not: Not) -> &'static str {
+    match not {
+        Not::Shown => "Steer was not turned on: what it does could not be shown.",
+        Not::Dropped => {
+            "Steer was not turned on: this terminal does not drop what was typed before the question. Run the command in a console window, or in a terminal of your own."
+        }
+        Not::ReadOn => "Steer was not turned on: what it does was not read to its end.",
+        Not::Digits => "Steer was not turned on: the digits of the question were not typed.",
+        Not::Size => {
+            "Steer was not turned on: the terminal changed its size meanwhile. Run the command again."
+        }
+    }
+}
+
+/// The sessions that steer off leaves behind, which `--yes` alone lets it do.
+fn leaves(call: &mut Call<'_, '_>, stands: &Said) -> Result<(), Code> {
+    if stands.launched.is_empty() || call.parsed.flag("--yes") {
+        return Ok(());
+    }
+    let left = left_behind(stands);
+    Err(said(
+        call,
+        Code::Failed,
+        &format!(
+            "Steer was not turned off. {left} Stop each with hive steer stop, or turn steer off all the same with --yes."
+        ),
+    ))
+}
+
+/// What the person reads of the launched sessions that have no end.
+fn left_behind(stands: &Said) -> String {
+    let sessions = stands.launched.join(", ");
+    format!(
+        "Hive launched sessions that have no end yet: {sessions}. They have no terminal, so with steer off no answer, prompt or stop reaches them, and a call of theirs that asks waits."
+    )
+}
