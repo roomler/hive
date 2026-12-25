@@ -9,7 +9,8 @@
 //! the system ends there is one that a crash ended there: nothing after the point ran.
 //!
 //! A test in this process counts the visits of a point on its own thread ([`visits`]), so that it
-//! counts what the store did, such as the copies that an opening wrote, and not how long it took.
+//! counts what the store did, such as the copies that an opening wrote, and not how long it took. Or it
+//! has its thread run something at a point ([`once_at`]).
 
 use std::cell::RefCell;
 use std::io::Write as _;
@@ -160,6 +161,18 @@ thread_local! {
     static VISITED: RefCell<[u64; Point::ALL.len()]> = const { RefCell::new([0; Point::ALL.len()]) };
 }
 
+/// What a test has this thread run at a point.
+type At = (Point, Box<dyn FnOnce()>);
+
+thread_local! {
+    static ONCE: RefCell<Option<At>> = const { RefCell::new(None) };
+}
+
+/// Runs `run` at the next visit of a point on this thread.
+pub fn once_at(point: Point, run: impl FnOnce() + 'static) {
+    ONCE.set(Some((point, Box::new(run))));
+}
+
 /// The visits of a point on this thread, since the thread began.
 pub fn visits(point: Point) -> u64 {
     let at = Point::ALL.iter().position(|each| *each == point);
@@ -171,6 +184,9 @@ pub fn visits(point: Point) -> u64 {
 pub fn reached(point: Point) {
     if let Some(at) = Point::ALL.iter().position(|each| *each == point) {
         VISITED.with_borrow_mut(|visited| visited[at] += 1);
+    }
+    if let Some((_, run)) = ONCE.with_borrow_mut(|once| once.take_if(|(at, _)| *at == point)) {
+        run();
     }
     let Some((at, visit)) = park_at() else {
         return;

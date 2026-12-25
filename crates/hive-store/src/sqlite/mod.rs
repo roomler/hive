@@ -453,6 +453,9 @@ impl SqliteStore {
             local::judge(home, roots).map_err(OpenError::NotLocal)?;
         }
         let file = home.join(FILE);
+        // Which folder the home is comes before all that may take long, so that the bodies are those of the
+        // home whose database this opens, whatever stands at the path by then.
+        let folder = crate::blobs::folder_at(home);
         // The lock comes before anything of the store is read or written.
         let lock = writer_lock(home, &file)?;
         let failed = |error| opening(&file, error);
@@ -539,7 +542,7 @@ impl SqliteStore {
             Ok(reread)
         })?;
         let (id, _) = store_row(&connection, &file)?;
-        let mut blobs = Files::new(home.join(crate::blobs::FOLDER), pause, care.synced);
+        let mut blobs = Files::new(home.join(crate::blobs::FOLDER), folder, pause, care.synced);
         if checked.is_some() {
             // The bodies that nobody synced before the stop are held to their hash, before the sweep,
             // which removes the file of each that did not hold.

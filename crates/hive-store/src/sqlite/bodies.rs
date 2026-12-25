@@ -117,7 +117,8 @@ pub(super) fn unmark(connection: &Connection, files: &Files) {
 /// nothing, not through what stood before the opening either, before a pass of the syncer synced that body
 /// (`Syncer::opens_behind`). Where a sync fails, no further body is synced, each keeps its mark, the sweep is
 /// owed, so that the next opening asks again, and the store has a sync that failed from its opening on
-/// (`owed`, # A sync that fails).
+/// (`owed`, # A sync that fails). Where the home went, each body keeps its row and its mark and the sweep is
+/// owed, so that the next opening of that home asks again.
 ///
 /// It reads what the system says, which may be its memory and not the disk. So where the disk lost a write
 /// and the daemon starts again without a start of the machine, a body holds here that a later loss of power
@@ -278,13 +279,14 @@ mod tests {
 
     /// Opens the store of a home, or fails the test.
     fn opened(home: &Home) -> Opened {
-        SqliteStore::open(
-            home.folder(),
-            made(),
-            &Roots::default(),
-            crate::sqlite::moving::Pause::none(),
-        )
-        .unwrap_or_else(|error| panic!("the store of {} opens: {error}", home.folder().display()))
+        opened_at(home.folder())
+    }
+
+    /// [`opened`], of the home at a path.
+    fn opened_at(home: &Path) -> Opened {
+        let pause = crate::sqlite::moving::Pause::none();
+        SqliteStore::open(home, made(), &Roots::default(), pause)
+            .unwrap_or_else(|error| panic!("the store of {} opens: {error}", home.display()))
     }
 
     /// The reference of a body, as the store makes it.
@@ -298,12 +300,16 @@ mod tests {
 
     /// The file of a reference in the blob store of a home.
     fn file_of(home: &Home, body: &BodyRef) -> PathBuf {
+        file_at(home.folder(), body)
+    }
+
+    /// [`file_of`], of the home at a path.
+    fn file_at(home: &Path, body: &BodyRef) -> PathBuf {
         let digest = body
             .as_str()
             .strip_prefix("sha256:")
             .expect("a reference of the scheme sha256");
-        home.folder()
-            .join(FOLDER)
+        home.join(FOLDER)
             .join("sha256")
             .join(&digest[..2])
             .join(&digest[2..])
@@ -944,6 +950,241 @@ mod tests {
             matches!(got, Err(BlobError::Unknown)),
             "a put that failed gave no reference, so its body is unknown, and the store gives {got:?}"
         );
+    }
+
+    /// The files below a folder, and none where it is not there.
+    fn files_below(folder: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                files.extend(files_below(&path));
+            } else {
+                files.push(path);
+            }
+        }
+        files
+    }
+
+    /// How a home goes under its open store. Windows refuses each but the last.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Goes {
+        Deleted,
+        MovedAway,
+        /// Moved away, and another home stands at its path.
+        Replaced,
+        /// A link above it, a junction on Windows, leads to a folder with another home.
+        LedElsewhere,
+    }
+
+    impl Goes {
+        const ALL: &[Self] = if cfg!(windows) {
+            &[Self::LedElsewhere]
+        } else {
+            &[
+                Self::Deleted,
+                Self::MovedAway,
+                Self::Replaced,
+                Self::LedElsewhere,
+            ]
+        };
+
+        /// Whether another home is at the path then.
+        fn another(self) -> bool {
+            matches!(self, Self::Replaced | Self::LedElsewhere)
+        }
+    }
+
+    /// Two homes in a folder of the kit, `one/home` and `two/home`, and `at`, a link to `one`.
+    struct Homes(Home);
+
+    impl Homes {
+        fn new(name: &str) -> Self {
+            let homes = Self(Home::new(name).expect("a home of the kit"));
+            for folder in ["one", "two"] {
+                std::fs::create_dir(homes.at(folder)).expect("a folder");
+            }
+            linked(&homes.at("one"), &homes.at("at"));
+            homes
+        }
+
+        fn at(&self, place: &str) -> PathBuf {
+            place
+                .split('/')
+                .fold(self.0.folder().to_owned(), |path, name| path.join(name))
+        }
+
+        /// What takes the home at `at/home` away.
+        fn goes(&self, how: Goes) -> impl FnOnce() + Send + use<> {
+            let [at, one, two] = ["at", "one", "two"].map(|place| self.at(place));
+            let away = self.at("away");
+            move || {
+                let home = one.join("home");
+                match how {
+                    Goes::Deleted => std::fs::remove_dir_all(&home).expect("the home is deleted"),
+                    Goes::MovedAway | Goes::Replaced => {
+                        std::fs::rename(&home, &away).expect("the home moves away");
+                    }
+                    Goes::LedElsewhere => leads(&at, &two),
+                }
+                if how == Goes::Replaced {
+                    std::fs::rename(two.join("home"), &home).expect("another takes its place");
+                }
+            }
+        }
+
+        /// The home is at its path again, where it was not deleted.
+        fn comes_back(&self, how: Goes) {
+            let home = self.at("one/home");
+            if how == Goes::LedElsewhere {
+                return leads(&self.at("at"), &self.at("one"));
+            }
+            if how == Goes::Replaced {
+                std::fs::rename(&home, self.at("two/home")).expect("the other home goes");
+            }
+            std::fs::rename(self.at("away"), home).expect("the home comes back");
+        }
+    }
+
+    /// Leads a link, on Windows a junction, to another folder.
+    fn leads(link: &Path, target: &Path) {
+        let removed = if cfg!(windows) {
+            std::fs::remove_dir(link)
+        } else {
+            std::fs::remove_file(link)
+        };
+        removed.expect("the link is removed");
+        linked(target, link);
+    }
+
+    /// Where a home went under its store, no body is written, made or removed at its path. It goes before a body
+    /// is put, or once the put looked at it and wrote the body beside its place, which is in the other home then
+    /// where there is one. The other home holds a body that the store has too: the store removes its own, which is
+    /// done at once by its mark, and the file goes once the home is back. So does what the put left beside.
+    #[test]
+    fn no_body_is_written_or_removed_in_a_home_that_went() {
+        use std::sync::Mutex;
+
+        use crate::sqlite::unsynced::{OfABody, on_the_bodies};
+
+        for (how, while_put) in Goes::ALL
+            .iter()
+            .flat_map(|how| [(*how, false), (*how, true)])
+        {
+            let case = format!("{how:?}, while a body is put: {while_put}");
+            let homes = Homes::new("body-went");
+            let home = homes.at("at/home");
+            let mut store = opened_at(&home).store;
+            let of_both = store.put(clean::passed(b"a body of both"));
+            let of_both = of_both.expect("a body is put");
+            let mut its_store = opened_at(&homes.at("two/home")).store;
+            let same = its_store.put(clean::passed(b"a body of both"));
+            assert_eq!(same.expect("a body is put"), of_both);
+            its_store.close().expect("the other store closes");
+
+            let goes = homes.goes(how);
+            if while_put {
+                let goes = Mutex::new(Some(goes));
+                let _steps = on_the_bodies(&homes.0, move |step, beside| {
+                    if step == OfABody::Written
+                        && let Some(goes) = goes.lock().expect("no test panics here").take()
+                    {
+                        goes();
+                        if how.another() {
+                            let folder = beside.parent().expect("the folder of the body");
+                            std::fs::create_dir_all(folder)?;
+                            write(beside, b"a new body");
+                        }
+                    }
+                    Ok(())
+                });
+                let put = store.put(clean::passed(b"a new body"));
+                assert!(matches!(put, Err(BlobError::Store(_))), "{case}: {put:?}");
+            } else {
+                goes();
+                let put = store.put(clean::passed(b"a new body"));
+                assert!(matches!(put, Err(BlobError::Store(_))), "{case}: {put:?}");
+            }
+            assert_eq!(
+                store.blobs.nothing_waits(),
+                !while_put,
+                "{case}: what it left"
+            );
+            let removed = store.remove_body(&of_both);
+            assert!(matches!(removed, Ok(true)), "{case}: {removed:?}");
+            let read = Blobs::get(&store, &of_both);
+            assert!(matches!(read, Err(BlobError::Removed)), "{case}: {read:?}");
+            store.close().expect("the store closes");
+            if how.another() {
+                let its_own = [file_at(&home, &of_both)];
+                assert_eq!(files_below(&home.join(FOLDER)), its_own, "{case}");
+            } else {
+                assert!(!home.exists(), "{case}: nothing is made at the path");
+            }
+
+            if how != Goes::Deleted {
+                homes.comes_back(how);
+                let again = opened_at(&home);
+                assert!(again.checked.is_some(), "{case}: the sweep is owed");
+                let left = files_below(&home.join(FOLDER));
+                assert_eq!(
+                    left,
+                    Vec::<PathBuf>::new(),
+                    "{case}: the sweep removes both"
+                );
+            }
+        }
+    }
+
+    /// The home goes while its store opens after an unclean stop, once the database is open: before the bodies
+    /// whose sync was owed are held to their hash, or before the sweep. Each body of another home that is at the
+    /// path then stays, and no later put writes there. The home that went loses no body either: its next opening
+    /// finds each whole, and sweeps again.
+    #[test]
+    fn an_opening_whose_home_goes_takes_no_body_of_another_and_loses_none() {
+        use crate::sqlite::points::{Point, once_at};
+
+        let points = [Point::Reread, Point::Swept];
+        for (how, point) in (Goes::ALL.iter()).flat_map(|how| points.map(|point| (*how, point))) {
+            let case = format!("{how:?} at the point {}", point.name());
+            let homes = Homes::new("body-opening");
+            let home = homes.at("at/home");
+            let mut store = opened_at(&home).store;
+            let owed = store.put(clean::passed(b"a body whose sync was owed"));
+            let owed = owed.expect("a body is put");
+            (store.connection.execute(super::OWE, [owed.as_str()])).expect("its mark is written");
+            // No close: the stop is unclean, so the next opening asks after the body and sweeps.
+            drop(store);
+            let mut its_store = opened_at(&homes.at("two/home")).store;
+            let mut its_own = [b"one".as_slice(), b"two", b"three"].map(|body| {
+                let put = its_store.put(clean::passed(body));
+                file_at(&home, &put.expect("a body is put"))
+            });
+            its_own.sort();
+            its_store.close().expect("the other store closes");
+
+            once_at(point, homes.goes(how));
+            let mut store = opened_at(&home).store;
+            let put = store.put(clean::passed(b"a new body"));
+            assert!(matches!(put, Err(BlobError::Store(_))), "{case}: {put:?}");
+            store.close().expect("the store closes");
+            if how.another() {
+                let mut stand = files_below(&home.join(FOLDER));
+                stand.sort();
+                assert_eq!(stand, its_own, "{case}: the bodies of the other home");
+            } else {
+                assert!(!home.exists(), "{case}: nothing is made at the path");
+            }
+
+            if how != Goes::Deleted {
+                homes.comes_back(how);
+                let again = opened_at(&home);
+                assert!(again.checked.is_some(), "{case}: the sweep is owed");
+                let read = Blobs::get(&again.store, &owed);
+                let read = read.unwrap_or_else(|why| panic!("{case}: the body is lost: {why:?}"));
+                assert_eq!(read, b"a body whose sync was owed", "{case}");
+            }
+        }
     }
 
     /// D14, the reviewer's case: a job puts a body and then fails. Its group keeps nothing, so no
