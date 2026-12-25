@@ -446,6 +446,12 @@ fn reached(refusal: &Refusal) -> &hive_core::event::budget::Reached {
     reached.unwrap_or_else(|| panic!("no reached budget: {refusal:?}"))
 }
 
+/// Of a budget that is reached with no refusal beside it: the dollars spent, and the run of the event.
+fn alone(outcome: &Outcome) -> Option<(u64, Option<RunId>)> {
+    let alone = outcome.reached.as_ref()?;
+    Some((alone.reached.spent.micros() / 1_000_000, alone.run))
+}
+
 /// The words that the coordinator reads.
 fn words(outcome: &Outcome) -> &str {
     match &outcome.becomes {
@@ -1718,7 +1724,10 @@ fn routes_that_do_not_read_are_said_and_are_no_way_past_a_budget() {
             ),
             "{level:?}: {reached:?}"
         );
-        assert_eq!((reached.record, reached.hold), (None, None), "{level:?}");
+        assert_eq!((&reached.record, reached.hold), (&None, None), "{level:?}");
+        // The log says that it is reached, and no refusal, which would name a tier.
+        assert_eq!(alone(&reached), Some((100, None)), "{level:?}");
+        assert_eq!(alone(&fits), None, "{level:?}");
     }
     // So does one that is reached beside another that is not.
     let [run, _] = runs();
@@ -1739,10 +1748,21 @@ fn routes_that_do_not_read_are_said_and_are_no_way_past_a_budget() {
             "{level:?}: {got:?}"
         );
     }
+    // One that leaves too little for the worker is reached for it, and one that money is held in is not.
     let over = desk(Level::Enforce, 92, 0);
     assert!(matches!(over.becomes, Becomes::Refused(_)), "{over:?}");
+    assert_eq!(alone(&over), Some((92, None)));
     let waits = desk(Level::Enforce, 60, 35);
     assert!(waits.since.is_some(), "{waits:?}");
+    assert_eq!(alone(&waits), None);
+    let mut of_run = Desk::new(Level::Enforce).budget(Place::Run(run), 100);
+    of_run.routes = false;
+    assert_eq!(alone(&of_run.some()), Some((100, Some(run))));
+    // Where the rules give a tier, the refusal says it all.
+    of_run.routes = true;
+    let refusal = of_run.some();
+    assert!(refused(&refusal).reached.is_some(), "{refusal:?}");
+    assert_eq!(alone(&refusal), None);
     assert_eq!(desk(Level::Advise, 92, 0).record, Some(Record::NoRoutes));
 }
 

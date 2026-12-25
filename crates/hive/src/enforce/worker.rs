@@ -64,7 +64,7 @@
 //!   the same way ([`Record::NoRoutes`]). Each budget holds it all the same, and so do the lists and the
 //!   seals of the accounts, which stand in another file: no file of routes that does not read is a way past
 //!   a cap or a list. The log records no refusal of such a worker, since a refusal names the tier of the
-//!   work.
+//!   work. It says that the budget is reached ([`Outcome::reached`]).
 //! - **Where the files of the project make its launches wait** (`hive_router::rules::ways::Why`), as a file
 //!   of routes that never loaded does, the worker is refused at `enforce` until the files change
 //!   ([`waits`]). A session can write such a file, so a worker that started as it was asked for would be
@@ -120,7 +120,7 @@ use hive_router::tiers::UNPRICED;
 use hive_store::projections::cost::day::Zone;
 use hive_tui::page::words;
 
-use super::record::{Refusal, limits_of};
+use super::record::{ReachedBudget, Refusal, limits_of};
 use super::{Becomes, WorkerType};
 
 /// The efforts that Claude Code takes where a call names a worker's effort.
@@ -212,6 +212,10 @@ pub struct Outcome {
     /// What the log records, or `None` where the outcome is no decision and no refusal, and where the
     /// log has no kind for the refusal (the module doc says of which).
     pub record: Option<Record>,
+    /// The reached budget that refuses work of which nobody knows the tier. The log says of it that the
+    /// budget is reached, as before a refusal, and holds no refusal, which would name the tier. `None` where
+    /// [`Self::record`] has the refusal, and where no reached budget refuses the work.
+    pub reached: Option<Box<ReachedBudget>>,
     /// What each budget that holds the work holds for the worker until it spends: the price of the
     /// model that it starts on, or `None` where it does not start, or where that price is not known.
     pub hold: Option<Money>,
@@ -385,6 +389,7 @@ impl Asks<'_> {
         Outcome {
             becomes,
             record,
+            reached: None,
             hold,
             holding: self.holding.clone(),
             since: None,
@@ -696,18 +701,22 @@ impl Asks<'_> {
     }
 
     /// The worker is refused by a budget for good. `tier` is the one that the rules gave it, where they
-    /// gave one, and the log names it, so without one there is no record.
+    /// gave one, and the log names it. Without one it says that the budget is reached, and no more.
     fn refuses(&self, bound: &Bound, tier: Option<Tier>, left_out: &[LeftOut]) -> Outcome {
         let zone = self.known.limits.zone;
         let refusal =
             tier.map(|tier| Refusal::new(BudgetWork::Worker, tier, bound, left_out, zone));
-        self.stops(
-            format!(
-                "Hive starts no worker here: {}",
-                why(self.known, bound, tier)
-            ),
-            refusal.map(|refusal| Record::Refused(Box::new(refusal))),
-        )
+        let alone = refusal.is_none().then(|| ReachedBudget::of(bound, zone));
+        Outcome {
+            reached: alone.map(Box::new),
+            ..self.stops(
+                format!(
+                    "Hive starts no worker here: {}",
+                    why(self.known, bound, tier)
+                ),
+                refusal.map(|refusal| Record::Refused(Box::new(refusal))),
+            )
+        }
     }
 
     /// The model that a call by a short name is weighed as here.
