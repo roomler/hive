@@ -24,7 +24,10 @@ use hive_core::strategy::{dial, every, folder, handle, id, name, name_text};
 use hive_registry::file::{FilePath, Root};
 use hive_registry::format::{self, Format};
 use hive_registry::kind::{FileOf, Kind};
-use hive_registry::kinds::accounts::{AccountEntry, AccountsFile, AccountsKind, ProfileEntry};
+use hive_registry::kinds::accounts::{
+    self, AccountEntry, AccountsFile, AccountsKind, BetweenSubscriptions, ProfileEntry,
+    ProviderUse, Strategy as Chosen, WhenAllUsed,
+};
 use hive_registry::kinds::prices::{
     ModelEntry, NeutralSettings, PriceEntry, PricesFile, PricesKind, UseEntry,
 };
@@ -579,6 +582,45 @@ fn a_price_table_round_trips() {
     });
 }
 
+/// The rules for using the accounts, as a file writes them: each left out or written, a share now
+/// and then as a text that is none, and what differs for a provider.
+fn rules_of_use() -> impl Strategy<Value = accounts::UseEntry> {
+    let share = || {
+        prop_oneof![
+            6 => (1_u32..=100).prop_map(|of| format!("{of}%")),
+            1 => one_of(vec!["0%", "101%", "90", "0.9", ""]),
+        ]
+    };
+    let provider = (name::<ProviderName>(), every::<BetweenSubscriptions>()).prop_map(
+        |(name, between_subscriptions)| {
+            let its = ProviderUse {
+                between_subscriptions,
+            };
+            (name, its)
+        },
+    );
+    (
+        prop::option::of(every::<Chosen>()),
+        prop::option::of(share()),
+        prop::option::of(share()),
+        prop::option::of(every::<BetweenSubscriptions>()),
+        prop::option::of(every::<WhenAllUsed>()),
+        prop::collection::vec(provider, 0..3),
+    )
+        .prop_map(
+            |(strategy, new_sessions_until, rotate_at, between, when_all_used, provider)| {
+                accounts::UseEntry {
+                    strategy,
+                    new_sessions_until,
+                    rotate_at,
+                    between_subscriptions: between,
+                    when_all_used,
+                    provider: provider.into_iter().collect::<BTreeMap<_, _>>(),
+                }
+            },
+        )
+}
+
 #[test]
 fn an_accounts_file_round_trips() {
     let ids = prop::option::of(prop_oneof![
@@ -609,18 +651,57 @@ fn an_accounts_file_round_trips() {
         name::<ProviderName>(),
         every::<AccountKind>(),
         prop::collection::vec(name::<Tag>(), 0..3),
+        prop::option::weighted(
+            0.3,
+            prop_oneof![
+                4 => handle().prop_map(|handle| handle.as_str().to_owned()),
+                1 => text(),
+            ],
+        ),
+        prop::option::of(amount()),
         prop::collection::vec(profile, 0..3),
     )
-        .prop_map(|(id, name, provider, kind, tags, profiles)| AccountEntry {
-            id,
-            name,
-            provider,
-            kind,
-            tags,
-            profiles,
+        .prop_map(
+            |(id, name, provider, kind, tags, key, budget_per_day_usd, profiles)| AccountEntry {
+                id,
+                name,
+                provider,
+                kind,
+                tags,
+                key,
+                budget_per_day_usd,
+                profiles,
+            },
+        );
+    // An order that names each account, now and then turned round or without the first of them.
+    let fields = (
+        prop::collection::vec(account, 0..4),
+        prop::option::of(rules_of_use()),
+        0_u8..4,
+    )
+        .prop_map(|(accounts, using, order)| {
+            // The rules of a provider are of one that an account has, but where the file has no order.
+            let using = using.map(|mut using| {
+                if order > 0 {
+                    let its = std::mem::take(&mut using.provider).into_values();
+                    let of = accounts.iter().map(|account| account.provider.clone());
+                    using.provider = of.zip(its).collect();
+                }
+                using
+            });
+            let names = accounts.iter().map(|account| account.name.clone());
+            let order = match order {
+                0 => None,
+                1 => Some(names.collect()),
+                2 => Some(names.rev().collect()),
+                _ => Some(names.skip(1).collect()),
+            };
+            AccountsFile {
+                order,
+                using,
+                accounts,
+            }
         });
-    let fields =
-        prop::collection::vec(account, 0..4).prop_map(|accounts| AccountsFile { accounts });
     round_trips("accounts", fields, |fields| {
         holds(&AccountsKind, "accounts.toml", &fields, None)
     });

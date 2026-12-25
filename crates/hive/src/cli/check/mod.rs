@@ -555,9 +555,9 @@ mod tests {
         }
     }
 
-    /// An accounts file of the home with an account without an id and a profile that names a
-    /// node, and an accounts file in a repository: each mistake is said with its file and its
-    /// line, and the account without an id is given a fresh one to write.
+    /// An accounts file of the home with an account without an id and a profile whose folder is
+    /// none, and an accounts file in a repository: each mistake is said with its file and its line,
+    /// and the account without an id is given a fresh one to write.
     #[test]
     fn the_mistakes_of_an_accounts_file_are_said_with_their_file_and_line() {
         let (_made, folder) = place("check-accounts");
@@ -567,7 +567,7 @@ mod tests {
             &home.join("accounts.toml"),
             "[[account]]\nname = \"personal-max\"\nprovider = \"anthropic\"\nkind = \"subscription\"\n\n\
              [[account]]\nid = \"019a3c00-0000-7000-8000-000000000003\"\nname = \"second-max\"\nprovider = \"anthropic\"\nkind = \"subscription\"\n\n\
-             \x20 [[account.profile]]\n  node = \"laptop\"\n  harness = \"claude-code\"\n  config_dir = \"~/.claude-second\"\n",
+             \x20 [[account.profile]]\n  node = \"laptop\"\n  harness = \"claude-code\"\n  config_dir = \"claude-second\"\n",
         );
         write(&app.join(".hive").join("project.toml"), PROJECT);
         write(
@@ -614,7 +614,10 @@ mod tests {
             said,
             [
                 ("home/accounts.toml:1:1".to_owned(), "no_id".to_owned()),
-                ("home/accounts.toml:13:3".to_owned(), "not_built".to_owned()),
+                (
+                    "home/accounts.toml:15:3".to_owned(),
+                    "wrong_value".to_owned()
+                ),
                 (
                     "app/.hive/accounts.toml:1:1".to_owned(),
                     "personal_file".to_owned()
