@@ -183,7 +183,7 @@ impl Play {
         if self.ended {
             Stands::Ended
         } else if self.works {
-            Stands::Working
+            working()
         } else {
             Stands::Idle {
                 session: self.session(),
@@ -207,7 +207,7 @@ impl Play {
             return standing(WORKER, self.stands());
         }
         let stands = if self.lead_works {
-            Stands::Working
+            working()
         } else {
             idle(LEAD)
         };
@@ -328,6 +328,11 @@ fn idle(agent: u8) -> Stands {
     }
 }
 
+/// An agent in a turn that began with the test.
+fn working() -> Stands {
+    Stands::Working { since: start() }
+}
+
 /// An agent without a session, since the start of the test.
 fn between() -> Stands {
     Stands::Between { since: start() }
@@ -439,7 +444,7 @@ fn nothing_is_due_to_an_agent_without_a_session() {
     let mut play = Play::new();
     play.send();
     let messages = play.messages();
-    for stands in [Stands::Working, between(), Stands::Ended] {
+    for stands in [working(), between(), Stands::Ended] {
         assert_eq!(messages.due(&standing(WORKER, stands), start()), None);
     }
     assert!(play.due().is_some());
@@ -561,14 +566,14 @@ fn a_message_that_will_not_arrive_is_told_back_once() {
         lost.into_iter().map(|lost| lost.tells).collect::<Vec<_>>()
     };
     let sender = standing(LEAD, idle(LEAD));
-    for stands in [play.stands(), Stands::Working, between()] {
+    for stands in [play.stands(), working(), between()] {
         assert_eq!(look(&play, stands, sender), [], "it still may arrive");
     }
     let ended = Stands::Ended;
     let item = item_of(play.messages().to(agent_id(WORKER)).next().unwrap());
     let person = Tells::Person { item };
     for (stands, tells) in [
-        (Stands::Working, Tells::Later),
+        (working(), Tells::Later),
         (between(), Tells::Later),
         (Stands::Ended, person.clone()),
     ] {
@@ -703,6 +708,8 @@ fn ten_lost_messages_are_one_word() {
             other => panic!("{other:?}"),
         }
         assert_eq!(look(&play), [], "one word for all of them");
+        let open = play.messages().open_to(agent_id(WORKER));
+        assert_eq!(open, 0, "no look reads them again");
         play.send();
         assert_eq!(ids(&look(&play)), [[play.sent[10]]], "and one for the next");
         play.restart(true);
@@ -815,8 +822,8 @@ fn an_item_that_is_replaced_tells_of_no_loss() {
     assert_eq!(lost(&messages).len(), 1);
 }
 
-/// The person is told once of an agent that has no session for a day while messages wait for it, and the
-/// messages still go to its next session. A sender that has none for a day is not waited for either.
+/// The person is told once of an agent that has no session for a day while messages wait for it, and of one
+/// that stays in one turn for a day while a stop does, and the messages still go to its next session or turn. A sender that has none for a day is not waited for either.
 #[test]
 fn an_agent_that_stays_without_a_session_is_told_to_the_person_once() {
     let mut play = Play::new();
@@ -845,9 +852,23 @@ fn an_agent_that_stays_without_a_session_is_told_to_the_person_once() {
     assert_eq!(play.losses(), [], "nothing is lost");
     play.write(WORKER, None, None, raised(stuck.item));
     assert_eq!(play.messages().stuck(stands, play.now()), [], "told once");
-    let working = |_| standing(WORKER, Stands::Working);
-    assert_eq!(play.messages().stuck(working, play.now()), []);
     assert_eq!(play.due().unwrap().message.id, play.sent[0]);
+
+    // A turn that does not end holds a stop back. What else waits is given at its end.
+    let works = |_| standing(WORKER, working());
+    assert_eq!(play.messages().stuck(works, play.now()), []);
+    play.send_a(MessageType::Stop);
+    let turn = play.messages().stuck(works, play.now());
+    let [turn] = &turn[..] else {
+        panic!("a stop waits for one agent")
+    };
+    assert!(turn.works && !stuck.works && turn.since == start() && turn.messages.len() == 3);
+    assert_ne!(turn.item, stuck.item);
+    let since = play.now();
+    let later = |_| standing(WORKER, Stands::Working { since });
+    assert_eq!(play.messages().stuck(later, play.now()), [], "another turn");
+    play.write(WORKER, None, None, raised(turn.item));
+    assert_eq!(play.messages().stuck(works, play.now()), [], "told once");
 
     play.ended = true;
     let of = |sender: Receiver| {
@@ -864,6 +885,59 @@ fn an_agent_that_stays_without_a_session_is_told_to_the_person_once() {
     let since = play.now();
     let just = standing(LEAD, Stands::Between { since });
     assert_eq!(of(just), Tells::Later);
+}
+
+/// A word to a sender that comes again as one of another message, or a message that comes again as one of
+/// another type, tells of no loss any more: what was told by it is open again.
+#[test]
+fn a_word_or_a_message_that_is_replaced_tells_of_no_loss() {
+    let mut play = Play::new();
+    play.send();
+    play.send();
+    let runs = play.stands();
+    play.ended = true;
+    play.tell();
+    assert_eq!(play.losses(), [], "one word told of both");
+    let of = |play: &Play, kind: &str| {
+        let mut texts = play.texts.iter().filter(|text| text.contains(kind));
+        serde_json::from_str::<serde_json::Value>(texts.next_back().unwrap()).unwrap()
+    };
+    let mut word = of(&play, "session.prompted");
+    let other = notice_of(EventId::new(start(), super::random(9, 1)));
+    word["data"]["prompt"] = serde_json::to_value(other).unwrap();
+    let mut message = of(&play, "agent.message_sent");
+    message["data"]["message"] = serde_json::json!("stop");
+    let both = [vec![play.sent[0], play.sent[1]]].to_vec();
+    let apart = [vec![play.sent[0]], vec![play.sent[1]]].to_vec();
+    for (replacement, lost) in [(word, both), (message, apart)] {
+        let (mut store, mut messages) = (store(), Messages::default());
+        store.append(play.texts.clone()).unwrap();
+        let at = catch_up(&mut messages, &store.reader(), None).unwrap();
+        store.append(vec![replacement.to_string()]).unwrap();
+        catch_up(&mut messages, &store.reader(), at.as_ref()).unwrap();
+        let open = messages.lost(|agent| play.stands_of(agent), play.now());
+        assert_eq!(ids(&open), lost, "after {replacement}");
+        let taken_up = standing(WORKER, runs);
+        let due = messages.due(&taken_up, play.now());
+        assert!(due.is_some(), "after {replacement}");
+    }
+}
+
+/// Of messages of which one was handed over and gave no sign, and one never was, it is said that no sign
+/// came: that holds of both, and that they could not be handed over does not.
+#[test]
+fn what_was_handed_over_once_says_that_no_sign_came() {
+    let mut play = Play::new();
+    play.send();
+    play.send();
+    play.deliver(false);
+    let silent = |agent| Receiver {
+        signs: agent == agent_id(LEAD),
+        ..play.stands_of(agent)
+    };
+    let lost = play.messages().lost(silent, play.now());
+    assert_eq!(ids(&lost), [play.sent.clone()]);
+    assert_eq!(lost[0].why, Why::NoSign);
 }
 
 /// The latest handing over is the one that the log took last: after a clock that was set back the
@@ -901,7 +975,7 @@ fn a_message_that_a_living_session_never_gives_back_is_told_back() {
     let messages = play.messages();
     let first = messages.to(agent_id(WORKER)).next().unwrap();
     let idle = standing(WORKER, play.stands());
-    let working = standing(WORKER, Stands::Working);
+    let working = standing(WORKER, working());
     let started = Receiver {
         watched: play.now(),
         ..idle
@@ -923,8 +997,8 @@ fn a_message_that_a_living_session_never_gives_back_is_told_back() {
 }
 
 /// A prompt can wait in the harness through a turn that is longer than the ten minutes, or while the
-/// machine sleeps. They count from when the agent was seen to wait again, so nothing is told as lost that
-/// it takes in a moment later.
+/// machine sleeps. They count from when the daemon looked again, of an agent too that waited before the
+/// sleep, so nothing is told as lost that it takes in a moment later.
 #[test]
 fn the_silence_counts_from_when_the_agent_waits() {
     let mut play = Play::new();

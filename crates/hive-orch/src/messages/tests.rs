@@ -302,6 +302,7 @@ fn a_text_says_that_it_comes_again_and_that_one_was_lost() {
         let starts = "From Hive, and from no agent: the 3 messages (question, milestone, question) that you sent coordinator did not arrive, and they are not sent again.";
         assert!(many.starts_with(starts), "{many}");
         let text = text::lost(&from.name, &one, why);
+        assert!(!text.contains("they") && !text.contains("They"), "{text}");
         assert!(
             text.starts_with(
                 "From Hive, and from no agent: the question that you sent coordinator "
@@ -343,7 +344,7 @@ fn what_the_person_is_told_says_what_helps() {
         (
             &[MessageType::Done, MessageType::Blocked],
             "The 2 messages (done, blocked) that developer-1 sent coordinator did not arrive",
-            "write to coordinator how it goes on.",
+            "look at the work of developer-1, and write to coordinator how it goes on, or end the work of the two.",
         ),
         (
             &[MessageType::Question],
@@ -355,6 +356,26 @@ fn what_the_person_is_told_says_what_helps() {
         assert!(text.starts_with(starts), "{text}");
         assert!(text.trim_end().ends_with(helps), "{text}");
     }
+    for (message, helps) in [
+        (MessageType::Stop, "nothing of developer-1 is left to stop."),
+        (
+            MessageType::Done,
+            "take coordinator up again, or go on without it.",
+        ),
+        (
+            MessageType::Question,
+            "take coordinator up again, or go on without it.",
+        ),
+    ] {
+        let (from, to) = if message.is_up() {
+            (&worker, &lead)
+        } else {
+            (&lead, &worker)
+        };
+        let text = text::given_up(from, to, &[message], Why::Ended);
+        assert!(text.contains(" for has ended. "), "{text}");
+        assert!(text.trim_end().ends_with(helps), "{text}");
+    }
     for refusal in [Refusal::TooMany(10), Refusal::Ceiling(100)] {
         let text = text::closed(&worker, &lead, refusal).unwrap();
         assert!(text.starts_with("developer-1 and coordinator sent each other 10"));
@@ -362,7 +383,11 @@ fn what_the_person_is_told_says_what_helps() {
     }
     assert_eq!(text::closed(&worker, &lead, Refusal::Full(20)), None);
     assert_eq!(
-        text::stuck(&worker, 1),
+        text::stuck(&worker, 2, true),
+        "developer-1 is in one turn for 24 hours, and a stop waits for it that it reads only after that turn. Interrupt the turn, and it is given the stop, or stop it yourself.\n"
+    );
+    assert_eq!(
+        text::stuck(&worker, 1, false),
         "developer-1 has no session for 24 hours, and 1 message waits for it. Start it again and it is given what waits, or end it.\n"
     );
 }

@@ -94,7 +94,7 @@ pub fn lost(to: &AgentName, messages: &[MessageType], why: Why) -> String {
         "From Hive, and from no agent: {these} that you sent {} did not arrive, and {not} sent \
          again. {}\n",
         to.as_str(),
-        because(why)
+        because(why, messages)
     )
 }
 
@@ -103,19 +103,29 @@ pub fn given_up(from: &AgentName, to: &AgentName, messages: &[MessageType], why:
     let (these, not) = these(messages);
     let (from, to) = (from.as_str(), to.as_str());
     let has = |message| messages.contains(&message);
+    let has_ended = why == Why::Ended;
     let helps = if has(MessageType::Stop) {
-        format!("{from} is not told. If {to} still runs, stop it yourself.")
-    } else if has(MessageType::Done) || has(MessageType::Blocked) {
-        format!(
-            "Neither of the two is told: look at the work of {from}, and write to {to} how it goes on."
-        )
+        if has_ended {
+            format!("{from} is not told, and nothing of {to} is left to stop.")
+        } else {
+            format!("{from} is not told. If {to} still runs, stop it yourself.")
+        }
     } else {
-        format!("{from} could not be told: write to {to} yourself, or end the work of the two.")
+        let told = if has(MessageType::Done) || has(MessageType::Blocked) {
+            format!("Neither of the two is told: look at the work of {from}, and")
+        } else {
+            format!("{from} could not be told:")
+        };
+        if has_ended {
+            format!("{told} take {to} up again, or go on without it.")
+        } else {
+            format!("{told} write to {to} how it goes on, or end the work of the two.")
+        }
     };
     format!(
         "{} that {from} sent {to} did not arrive, and {not} sent again. {} {helps}\n",
         capital(&these),
-        because(why)
+        because(why, messages)
     )
 }
 
@@ -139,9 +149,17 @@ pub fn closed(from: &AgentName, to: &AgentName, refusal: Refusal) -> Option<Stri
     ))
 }
 
-/// What Hive tells the person of an agent that has no session for long while messages wait for it.
-pub fn stuck(agent: &AgentName, waiting: usize) -> String {
+/// What Hive tells the person of an agent for which `waiting` messages wait while it has no session for
+/// long, or, where it `works`, while one turn of it does not end and a `stop` is among them.
+pub fn stuck(agent: &AgentName, waiting: usize, works: bool) -> String {
     let agent = agent.as_str();
+    if works {
+        return format!(
+            "{agent} is in one turn for {} hours, and a stop waits for it that it reads only after that \
+             turn. Interrupt the turn, and it is given the stop, or stop it yourself.\n",
+            super::record::AWAY_HOURS
+        );
+    }
     let wait = if waiting == 1 {
         "1 message waits".to_owned()
     } else {
@@ -169,11 +187,14 @@ fn these(messages: &[MessageType]) -> (String, &'static str) {
     }
 }
 
-fn because(why: Why) -> &'static str {
-    match why {
-        Why::Ended => "The agent that they were for has ended.",
-        Why::NoSign => "No sign came that they were read.",
-        Why::NotGiven => "They could not be handed over.",
+fn because(why: Why, messages: &[MessageType]) -> &'static str {
+    match (why, messages.len() == 1) {
+        (Why::Ended, true) => "The agent that it was for has ended.",
+        (Why::Ended, false) => "The agent that they were for has ended.",
+        (Why::NoSign, true) => "No sign came that it was read.",
+        (Why::NoSign, false) => "No sign came that they were read.",
+        (Why::NotGiven, true) => "It could not be handed over.",
+        (Why::NotGiven, false) => "They could not be handed over.",
     }
 }
 
