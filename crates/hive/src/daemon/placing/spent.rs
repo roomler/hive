@@ -486,6 +486,8 @@ mod tests {
             snapshot: Arc::default(),
             own: None,
             mains: Vec::new(),
+            alone: true,
+            is_nowhere: false,
         };
         held.learn([tree].into_iter(), &stands);
         held

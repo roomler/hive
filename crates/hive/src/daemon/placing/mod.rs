@@ -2,20 +2,26 @@
 //! the budgets that the person set and those that were reached ([`budgets`]), what each place has
 //! spent and what is held of it ([`spent`]), the sums of that from one ask to the next ([`kept`]), the
 //! prices that it is weighed by ([`prices`]), the definition files that stand for a piece of work
-//! ([`files`]), the runs and the projects that hold it ([`runs`], [`line`]), and the types of workers
-//! that a session can call ([`types`]).
+//! ([`files`]), by its folder as it came and not as the log shows it ([`came`]), the runs and the projects
+//! that hold it ([`runs`], [`line`]), and the types of workers that a session can call ([`types`]). The files
+//! are read before the hub takes a hook ([`laid`]).
 //!
 //! Nothing here decides: the router does, and `crate::enforce` says what becomes of a worker.
 
 pub mod budgets;
+pub mod came;
 pub mod desk;
 pub mod files;
 pub mod kept;
+pub mod laid;
+pub mod learning;
 pub mod line;
+pub mod near;
 pub mod prices;
 pub mod runs;
 pub mod spent;
+pub mod step;
 pub mod types;
 pub mod worker;
 #[cfg(test)]
-mod world;
+pub(super) mod world;

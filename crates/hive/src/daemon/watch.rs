@@ -2546,7 +2546,8 @@ mod tests {
                     body: input.as_bytes(),
                 };
                 let note = crate::daemon::spool::Note::default();
-                let Served::Waits(waiting) = hubbed.hub.serve_spooled(&request, &note, None) else {
+                let Served::Waits(waiting) = hubbed.hub.serve_spooled(&request, &note, None, None)
+                else {
                     panic!("a hook of the spool is a job of the hub");
                 };
                 hubbed.hub.answer_kept(waiting.kept_now()).status

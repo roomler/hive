@@ -635,7 +635,7 @@ fn handed(hubbed: &mut Hubbed, n: u8, input: &str, reading: &AsRead, spooled: bo
     };
     let served = if spooled {
         let note = Note::default();
-        hubbed.hub.serve_spooled(&request, &note, Some(reading))
+        (hubbed.hub).serve_spooled(&request, &note, Some(reading), None)
     } else {
         let since = Since {
             at: hubbed.hub.clock.now(),

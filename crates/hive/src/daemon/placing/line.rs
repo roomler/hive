@@ -16,8 +16,9 @@
 //! declares nearest to its place ([`super::files`]), where that is another than the one of the run: its
 //! worktree may lack the file of the project, or declare another id. Work in the main checkout itself is
 //! held by the project that this one declares, also where the run is of none: a file of a worktree that
-//! disagrees leaves the project out of the tree, and a run that begins then is filed under no project.
-//! Either is known once the daemon asked the place of the run ([`Lines::learn_run`]).
+//! disagrees leaves the project out of the tree, and a run that begins then is filed under no project. So is
+//! work in a project that its worktree alone has, as one that a branch brings: no main checkout says there
+//! what holds it. Either is known once the daemon asked the place of the run ([`Lines::learn_run`]).
 //!
 //! **Whoever weighs a budget by this asks the place of each run first** that may count in it, and not the
 //! one of the worker alone: another run may have spent the day of a project that only the files of its own
@@ -96,10 +97,10 @@ impl Lines {
         self.given.contains(&project)
     }
 
-    /// Learns that a main checkout which `stands` for work of the run `run`, or the own one where the work
-    /// is in no worktree, declares another project there than `project`, the one of the run.
+    /// Learns that a main checkout which `stands` for work of the run `run`, or the own one where no main
+    /// checkout has a project file at its folder, declares another project than `project`, the one of the run.
     pub fn learn_run(&mut self, run: RunId, project: ProjectId, stands: &Stands) {
-        let own = stands.own.iter().filter(|_| stands.mains.is_empty());
+        let own = stands.own.iter().filter(|_| stands.alone);
         let declared = own
             .chain(&stands.mains)
             .filter_map(|one| project_of(&stands.snapshot, one));
@@ -135,6 +136,8 @@ impl Lines {
             snapshot: Arc::default(),
             own: None,
             mains: Vec::new(),
+            alone: true,
+            is_nowhere: false,
         };
         self.learn(trees.iter().map(Vec::as_slice), &stands);
     }
@@ -241,6 +244,8 @@ mod tests {
             snapshot: Arc::default(),
             own: None,
             mains: Vec::new(),
+            alone: true,
+            is_nowhere: false,
         };
         lines.learn(trees.iter().map(Vec::as_slice), &stands);
         lines
@@ -279,6 +284,8 @@ mod tests {
             snapshot: world.registry().current(),
             own: None,
             mains: Vec::new(),
+            alone: true,
+            is_nowhere: false,
         };
         held.learn([].into_iter(), &stands);
         assert!(held.gives(project_id(2)), "{RULES}");
@@ -298,6 +305,8 @@ mod tests {
             snapshot: world.registry().current(),
             own: None,
             mains: Vec::new(),
+            alone: true,
+            is_nowhere: false,
         };
         held.learn(core::iter::empty(), &stands);
         assert_eq!(held.of(run(), web), [web, shop], "{RULES}");
@@ -305,7 +314,7 @@ mod tests {
     }
 
     #[test]
-    fn a_run_in_a_worktree_is_held_by_what_each_main_checkout_declares_and_not_by_its_own() {
+    fn a_run_in_a_worktree_is_held_by_its_own_file_where_no_main_checkout_has_one_there() {
         let world = World::new("line-mains");
         world.writes("projects/other/project.toml", &declares(3, ""));
         let [shop, web, other] = [1, 2, 3].map(project_id);
@@ -315,18 +324,22 @@ mod tests {
             let mut of = files.iter().filter(|one| one.definition.id == project);
             of.next().expect("a file of the test").origin.clone()
         };
-        let run_of = |own: Option<ProjectId>, mains: &[ProjectId]| {
+        let run_of = |own: Option<ProjectId>, mains: &[ProjectId], alone: bool| {
             let mut held = lines(&[]);
             let stands = Stands {
                 snapshot: Arc::clone(&snapshot),
                 own: own.map(origin),
                 mains: mains.iter().copied().map(origin).collect(),
+                alone,
+                is_nowhere: false,
             };
             held.learn_run(run(), id(8), &stands);
             held.of(run(), id(8))
         };
-        let both = run_of(Some(other), &[shop, web]);
+        let both = run_of(Some(other), &[shop, web], false);
         assert_eq!(both, [id(8), shop, web], "{RULES}");
-        assert_eq!(run_of(Some(other), &[]), [id(8), other], "{RULES}");
+        let alone = run_of(Some(other), &[shop], true);
+        assert_eq!(alone, [id(8), shop, other], "the worktree alone: {RULES}");
+        assert_eq!(run_of(Some(other), &[], true), [id(8), other], "{RULES}");
     }
 }

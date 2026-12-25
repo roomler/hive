@@ -82,7 +82,8 @@
 //! against. Where the adapter gives an ask of an input, the job asks the list of rules in force
 //! (`crate::rules::daemon`, `crate::rules::hook`) after it observed the input and before it hands
 //! anything to the ingest, and waits [`ASK_MOST`] for it at most: a rule that panics or takes too
-//! long costs that wait, and gives the answer of a list that cannot be reached. The ask, the queue
+//! long costs that wait, and gives the answer of a list that cannot be reached. Of a call that starts workers
+//! the list is asked again then, by a job of its own (`ruled.rs`, A call that starts workers). The ask, the queue
 //! before it, the commit and the wait after it have one bound, which counts from the moment at
 //! which the request came, and an ask for which nothing is left of it is not made (`ruled.rs`, The
 //! time of an answer). Each decision is an
@@ -212,7 +213,7 @@ use hive_api::contract::resource::Resource;
 use hive_api::contract::router::RouterSessionView;
 use hive_api::contract::routes::{Method, ROUTES, Route, Takes, path_value};
 use hive_api::server::events::Listing;
-use hive_api::server::read::{Made, Projected, Rows, Views, World};
+use hive_api::server::read::{Made, Projected, Rows, Unmade, Views, World};
 use hive_api::server::rows::Named;
 use hive_api::server::stream::{Next, Stream};
 use hive_api::server::{self, Answer, Answered, Asking, InstallationFacts, State};
@@ -230,7 +231,7 @@ use hive_orch::timers::book::Book;
 use hive_orch::timers::drive::{Answer as JobAnswer, Outside, Pending, Stopped};
 use hive_orch::timers::plan::LOOK_EVERY;
 use hive_router::shadow::ledger::Ledger as ShadowLedger;
-use hive_rules::contract::{Answer as RuleAnswer, Ask, Go};
+use hive_rules::contract::{Answer as RuleAnswer, Ask, Go, Point};
 use hive_rules::list::asker::ASK_MOST;
 use hive_store::contract::{
     Appended, Blobs, NoSanitizer, Position, ReadError, Reader, Sanitizer, Scope, Stale, Store,
@@ -256,6 +257,7 @@ use tokio::sync::{Notify, oneshot};
 pub use self::fold::step_apart;
 use self::fold::{Call, Fold, RowsOf, RowsOfCall};
 pub use self::fold::{Ready, Wanted, lend};
+use self::spawned::{Placing, Spawned};
 pub use self::turn::with_the_turn;
 use self::turn::{Apart, Turn};
 use super::ahead::{Ahead, Pages};
@@ -276,15 +278,25 @@ use super::open::{Opens, Outstanding, opens};
 use super::opened::Used;
 use super::parts::Serve;
 use super::paths::{Own, installation_only};
+use super::placing::desk::{Desk, Went};
+use super::placing::files::Grounds;
+use super::placing::kept::Moved;
+use super::placing::laid::{self, Laid};
+use super::placing::learning::Learning;
+use super::placing::{budgets, step};
 use super::quiet::{Due, Look, Quiet, Spent};
 use super::router::{Asks, NoPolicies, Policies, Routed, Routing, Writing, decisions};
 use super::ruled::late::Late;
-use super::ruled::{self, Answers, ByTheShim, Launches, NotReached, Ruled, Since, Unasked};
+use super::ruled::{
+    self, Answers, AskedBefore, ByTheShim, Launches, NotReached, Ruled, Since, Unasked,
+};
 use super::served::{
     self, Aside, Command, Decided, Deciding, Flight, Found, Handing, Ledger, On, PartJob, Reading,
     Reply, Sent, Serving, Viewing,
 };
 use super::skips;
+#[cfg(test)]
+use super::sources::Hand;
 use super::spool::Note;
 use super::stamp::{SEED_BYTES, STAMP, Sources, Stamp, StampClock, StampEntropy};
 use super::starting::Starting;
@@ -292,7 +304,7 @@ use super::taken::Taken;
 use super::telemetry::{
     self, NotReceived, PART_RECORDS, Received, Receiver, Signal, TELEMETRY_MOST,
 };
-use super::through::{Appends, AsRead, Doors, JobDoor, Says};
+use super::through::{Appends, AsRead, Doors, JobDoor, Says, where_logged};
 use super::twins::{Door as HookDoor, Name, Twins};
 use super::unseen::{Fate, UNSEEN_FOR_MS, Unended, Unseen, held_past};
 use super::watch::{HARNESS_PROCESS, Held, Lost, Start, Watched, harness_process};
@@ -414,6 +426,9 @@ pub struct Hub<S: Store> {
     /// The file system of the node, which the jobs of the ingest ask for the folder of a session: as it is
     /// for a hook, and beside its file for what a part read out of one ([`Hub::resolve_on`]).
     resolve: Arc<dyn Resolve>,
+    /// The enforcement of the router (`hub/spawned.rs`), or `None` where the hub has none
+    /// ([`Hub::place_workers`]): the rule of the router then has nothing to say.
+    placing: Option<Placing>,
     /// The origin of the dev server of the web UI, in the mode of development.
     dev: Option<String>,
     /// Views that stand in for the projections.
@@ -756,31 +771,32 @@ fn read_own<S: Store>(store: &S, read: &mut dyn FnMut(&dyn Reader)) {
     read(&store.reader());
 }
 
-/// What [`Viewed::taken`] copies of the projections of the hub for [`Viewed::again`]: the four
+/// What [`Viewed::taken`] copies of the projections of the hub for [`Viewed::again`]: the five
 /// of the writer's view, which the fold bounds, with their position.
 struct Copies {
     tree: Tree,
     open: Outstanding,
     inbox: Inbox,
     ledger: ShadowLedger,
+    told: budgets::Told,
     from: Option<Position>,
 }
 
-/// The tree, what stands open in each session, the ledger of shadow mode and the inbox
-/// (`inbox.rs`), as the writer sees them: what the commits and the jobs before the job that reads
+/// The tree, what stands open in each session, the ledger of shadow mode, the inbox (`inbox.rs`) and
+/// the budgets (`placing/budgets.rs`), as the writer sees them: what the commits and the jobs before the job that reads
 /// them in its open group wrote. They start from the projections of the hub, and each job of the
-/// ingest catches them up through the writer's own view before it reads them, the four of them at
-/// one position, so that a catch up reads the log once for them ([`follow_four`]). The four forget a
-/// group as it folds, in the job that writes its rows (`hub/fold.rs`), as the projections of the
-/// hub forget it. Where a group is rolled back, the position names a change that the store no
+/// ingest catches them up through the writer's own view before it reads them, the five of them at
+/// one position, so that a catch up reads the log once for them ([`follow_five`]). All but the budgets
+/// forget a group as it folds, in the job that writes its rows (`hub/fold.rs`), as the projections of
+/// the hub forget it. Where a group is rolled back, the position names a change that the store no
 /// longer holds, and the catch up builds them again from the log
 /// (`hive_store::log::follow::catch_up_mended`), as it does after a read that failed. In a hub that folds,
 /// the log holds every group that folded, which the projections of the hub no longer hold and no
-/// fold would find again, so the four take the projections of the hub again instead ([`Seed`]),
+/// fold would find again, so the five take the projections of the hub again instead ([`Seed`]),
 /// as they do once the hub rebuilt its projections, by a new price table or after a fold of the
-/// log that failed. Those projections may not have taken yet the event for which the four were to
+/// log that failed. Those projections may not have taken yet the event for which the five were to
 /// be built from the whole log, one that comes again in place of an event of a group that folded:
-/// then the four are built so, and take the projections once more as soon as these have taken it.
+/// then the five are built so, and take the projections once more as soon as these have taken it.
 #[derive(Default)]
 struct Viewed {
     tree: Tree,
@@ -789,13 +805,16 @@ struct Viewed {
     ledger: ShadowLedger,
     /// The inbox, which the jobs of the writer ask what to raise and what falls due (`inbox.rs`).
     inbox: Inbox,
+    /// The budgets that the person set and those that were reached, which the enforcement of the router
+    /// asks (`hub/spawned.rs`).
+    told: budgets::Told,
     /// Which of the open requests of the inbox a rule refused (`inbox/refused.rs`).
     settled: Settled,
     /// The calls that a rule holds of late, with its reason (`inbox/held.rs`).
     holds: Holds,
-    /// The position of the four.
+    /// The position of the five.
     at: Option<Position>,
-    /// The position at which the four were built from the whole log though the hub folds, so that
+    /// The position at which the five were built from the whole log though the hub folds, so that
     /// they hold every group that folded, until the projections of the hub reach it.
     whole: Option<Position>,
     /// The workspaces whose checkout the writer asked the registry for, in this run of the daemon
@@ -803,12 +822,12 @@ struct Viewed {
     asked: BTreeSet<WorkspaceId>,
     /// How many subjects held more than one shadow decision when the daemon last said so.
     twice: u64,
-    /// The projections of the hub, where it folds, which the four take again where they would
+    /// The projections of the hub, where it folds, which the five take again where they would
     /// otherwise be built from the whole log.
     seed: Option<Seed>,
 }
 
-/// The projections of a hub that folds, for its writer's view ([`Viewed`]): the four are copied
+/// The projections of a hub that folds, for its writer's view ([`Viewed`]): the five are copied
 /// from them again where they lost their place in the log, where a catch up would build them from
 /// the whole log, and once the hub swapped in projections that it rebuilt, which it marks here
 /// ([`Seed::again`]), so that the search of the fold, which runs over the writer's tree
@@ -837,6 +856,7 @@ impl Viewed {
             open: one_of::<Outstanding>(followers).clone(),
             ledger: one_of::<ShadowLedger>(followers).clone(),
             inbox: one_of::<Inbox>(followers).clone(),
+            told: one_of::<budgets::Told>(followers).clone(),
             settled: Settled::default(),
             holds: Holds::default(),
             at: followers.at().copied(),
@@ -855,29 +875,31 @@ impl Viewed {
             open: one_of::<Outstanding>(followers).clone(),
             inbox: one_of::<Inbox>(followers).clone(),
             ledger: one_of::<ShadowLedger>(followers).clone(),
+            told: one_of::<budgets::Told>(followers).clone(),
             from: followers.at().copied(),
         }
     }
 
-    /// Takes the four again from the projections, as [`Viewed::taken`] copied them, where a group
+    /// Takes the five again from the projections, as [`Viewed::taken`] copied them, where a group
     /// came back into them or they were rebuilt: the copies are brought up to the writer's own
-    /// view, in one read of the log for the four, and take the place of the writer's. The copy of
+    /// view, in one read of the log for the five, and take the place of the writer's. The copy of
     /// the ledger holds nothing that a writer has not taken yet, so the writer's next take from it
     /// is a first take, which gives every subject that waits again, as after a rebuild
     /// (`Ledger::take_fresh`), and what it decided since is in its view already. Where the store
-    /// fails, the four start again at the next catch up.
+    /// fails, the five start again at the next catch up.
     fn again<S>(&mut self, taken: Copies, writer: &S, view: Viewing<S>) -> Result<(), StoreError> {
         let Copies {
             mut tree,
             mut open,
             mut inbox,
             mut ledger,
+            mut told,
             from,
         } = taken;
         let mut caught = Ok(UNREAD);
         view(writer, &mut |reader| {
-            let four = (&mut tree, &mut open, &mut ledger, &mut inbox);
-            caught = follow_four(four, reader, from.as_ref());
+            let five = (&mut tree, &mut open, &mut ledger, &mut inbox, &mut told);
+            caught = follow_five(five, reader, from.as_ref());
         });
         match caught {
             Ok(reached) => {
@@ -885,6 +907,7 @@ impl Viewed {
                 self.open = open;
                 self.inbox = inbox;
                 self.ledger = ledger;
+                self.told = told;
                 self.at = reached.at;
                 self.whole = reached
                     .at
@@ -898,9 +921,9 @@ impl Viewed {
         }
     }
 
-    /// Takes what the writer holds after the position of the four, through its own view, in one
-    /// read of the log for the four. Where they hold no position, or the read built them from the
-    /// whole log, or the hub marked its projections rebuilt or took the event for which the four
+    /// Takes what the writer holds after the position of the five, through its own view, in one
+    /// read of the log for the five. Where they hold no position, or the read built them from the
+    /// whole log, or the hub marked its projections rebuilt or took the event for which the five
     /// were built so, and the hub folds, they take the projections of the hub again ([`Seed`]).
     /// Where the store fails, they start again at the next catch up.
     fn catch_up<S>(&mut self, writer: &S, view: Viewing<S>) -> Result<(), StoreError> {
@@ -929,8 +952,14 @@ impl Viewed {
         let at = self.at;
         view(writer, &mut |reader| {
             let (tree, open) = (&mut self.tree, &mut self.open);
-            let four = (tree, open, &mut self.ledger, &mut self.inbox);
-            caught = follow_four(four, reader, at.as_ref());
+            let five = (
+                tree,
+                open,
+                &mut self.ledger,
+                &mut self.inbox,
+                &mut self.told,
+            );
+            caught = follow_five(five, reader, at.as_ref());
         });
         match caught {
             Ok(reached) => {
@@ -950,7 +979,7 @@ impl Viewed {
         }
     }
 
-    /// Drops the four and their position after a read that failed, so that the next catch up
+    /// Drops the five and their position after a read that failed, so that the next catch up
     /// starts them again, and keeps what the writer said and the projections to take again.
     fn lost(&mut self) {
         let (twice, seed) = (self.twice, self.seed.take());
@@ -959,16 +988,22 @@ impl Viewed {
     }
 }
 
-/// Takes what the log holds after a position with the four projections of the writer's view, so that
+/// Takes what the log holds after a position with the five projections of the writer's view, so that
 /// a catch up reads each page of it once for them, and an event that comes again costs what the
 /// group that it is of costs (`hive_store::log::follow::catch_up_mended`).
-fn follow_four(
-    (tree, open, ledger, inbox): (&mut Tree, &mut Outstanding, &mut ShadowLedger, &mut Inbox),
+fn follow_five(
+    (tree, open, ledger, inbox, told): (
+        &mut Tree,
+        &mut Outstanding,
+        &mut ShadowLedger,
+        &mut Inbox,
+        &mut budgets::Told,
+    ),
     reader: &dyn Reader,
     after: Option<&Position>,
 ) -> Result<CaughtUp, StoreError> {
-    let mut four: [&mut dyn Mended; 4] = [tree, open, ledger, inbox];
-    catch_up_mended(&mut four, reader, after, VIEWED_PAGE)
+    let mut five: [&mut dyn Mended; 5] = [tree, open, ledger, inbox, told];
+    catch_up_mended(&mut five, reader, after, VIEWED_PAGE)
 }
 
 /// How many entries a read of the writer's view asks for.
@@ -1036,6 +1071,9 @@ enum Took {
         harness: String,
         observed: Result<Box<Read>, ObserveError>,
     },
+    /// A hook about whose call the list gave no answer in time. Its job wrote nothing and took nothing, and it is
+    /// to be handed in again after this pause (`ruled.rs`, A call that starts workers).
+    Again(core::time::Duration),
     /// A body of telemetry, of this content type, of the harness named: what its receiver made of
     /// it, or why it did not read, in which case the job wrote nothing.
     Telemetry {
@@ -1079,17 +1117,33 @@ struct Told {
 /// Where a hook that the hub serves comes from.
 #[derive(Clone, Copy)]
 enum Origin<'a> {
-    /// Its sender posted it, in a request that came then, and may wait for an answer of the rules.
-    Posted(Since, Option<&'a AsRead>),
-    /// The drain handed it from the spool, with what its frame says of it.
-    Spooled(&'a Note, Option<&'a AsRead>),
+    /// Its sender posted it, in a request that came then, and may wait for an answer of the rules. Beside it
+    /// stand its input as the sanitizer read it and the files of its place, where either was read before the
+    /// hub was asked ([`Hub::reads_ahead`]), and how often the list was asked of it before, where whoever
+    /// waits for its answer hands it in again.
+    Posted(
+        Since,
+        Option<&'a AsRead>,
+        Option<&'a Arc<Laid>>,
+        Option<AskedBefore>,
+    ),
+    /// The drain handed it from the spool, with what its frame says of it, and with its input and the files of
+    /// its place as they stand beside a hook that was posted.
+    Spooled(&'a Note, Option<&'a AsRead>, Option<&'a Arc<Laid>>),
 }
 
 impl<'a> Origin<'a> {
     /// Its input as the sanitizer read it, where that was done before the hub was asked.
     fn reading(self) -> Option<&'a AsRead> {
         match self {
-            Self::Posted(_, reading) | Self::Spooled(_, reading) => reading,
+            Self::Posted(_, reading, ..) | Self::Spooled(_, reading, _) => reading,
+        }
+    }
+
+    /// The files of its place, where they were read before the hub was asked.
+    fn laid(self) -> Option<&'a Arc<Laid>> {
+        match self {
+            Self::Posted(_, _, laid, _) | Self::Spooled(_, _, laid) => laid,
         }
     }
 }
@@ -1165,6 +1219,14 @@ impl Kept {
         }
     }
 
+    /// The pause after which the hook whose job this is is to be handed in again ([`Hub::serve_laid`]).
+    pub fn again(&self) -> Option<core::time::Duration> {
+        match &self.0 {
+            Ok(Took::Again(pause)) => Some(*pause),
+            _ => None,
+        }
+    }
+
     /// When the answer of the rules to the hook whose job this is is due, where it asked them.
     pub fn due(&self) -> Option<ruled::Due> {
         match &self.0 {
@@ -1219,6 +1281,7 @@ impl std::fmt::Debug for Took {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Hook { .. } => "Hook",
+            Self::Again(_) => "Again",
             Self::Telemetry { .. } => "Telemetry",
             Self::Closed => "Closed",
             Self::Shadow => "Shadow",
@@ -1865,6 +1928,7 @@ where
                 .unwrap_or_else(|| Arc::new(NoDeclarations)),
             checkouts: None,
             resolve: Arc::new(Disk),
+            placing: None,
             dev: given.dev,
             stand_in: given.stand_in,
             routing: Arc::new(Routing::new(
@@ -2459,6 +2523,8 @@ where
         self.catch_up_under_the_lock();
         let world = self.with_history(world);
         self.world = Arc::new(homed(world, self.installation.node));
+        // The sums of what was spent are made by the accounts of the world.
+        self.keep_up(&self.projections());
         let prices = prices.unwrap_or_else(no_prices);
         self.priced = prices.clone();
         let same = self
@@ -2663,6 +2729,66 @@ where
             .ok()?;
         self.shadow_due = false;
         Some(waiting)
+    }
+
+    /// Has the job of each hook lay the facts of a worker on `desk`, which the rule of the router asks,
+    /// with the files that `grounds` gives for the place of its session (`hub/spawned.rs`).
+    pub fn place_workers(&mut self, desk: Arc<Desk>, grounds: Arc<dyn Grounds>) {
+        self.placing = Some(Placing {
+            desk,
+            grounds,
+            unplaced: Arc::default(),
+            untested: Arc::default(),
+            held: Arc::default(),
+            unlearned: Arc::default(),
+            sums: Arc::default(),
+            came: Arc::clone(self.says.came()),
+            under_way: Arc::default(),
+            #[cfg(test)]
+            hand: None,
+        });
+        // What started before the hub places workers is asked for with the first worker of its place.
+        one_of::<Moved>(&self.projections()).begun();
+        self.keep_up(&self.projections());
+    }
+
+    /// Brings the sums of what was spent up to `followers`, the projections of the hub (`hub/spawned.rs`).
+    fn keep_up(&self, followers: &Followers) {
+        let Some(placing) = &self.placing else {
+            return;
+        };
+        let state = self.asks_the_router().then(|| Projected {
+            rows: rows_over(self.rows.as_ref(), &self.reader),
+            ..projected(
+                followers,
+                &self.projects,
+                &self.world,
+                self.installation.node,
+                self.clock.now(),
+                &Unmade,
+            )
+        });
+        let here = self.installation.node;
+        if let Some(line) = placing.keep_up(followers, here, state.as_ref()) {
+            self.diagnostics.say(line);
+        }
+    }
+
+    /// The enforcement of the router for one job with the door `through`, or `None` where the hub has none.
+    fn spawned(&self, through: &JobDoor) -> Option<Spawned> {
+        let taken = spawned::Taken {
+            followers: self.projections_apart(),
+            world: Arc::clone(&self.world),
+            projects: self.projects.clone(),
+            adapters: self.adapters.clone(),
+            here: self.installation.node,
+            rows: (self.rows.as_ref()).map(|rows| (Arc::clone(&rows.folds), rows.mark)),
+            log: Arc::clone(&self.apart) as _,
+            clock: Arc::clone(&self.clock),
+            diagnostics: self.diagnostics.clone(),
+            through: through.clone(),
+        };
+        Some(Spawned::new(self.placing.clone()?, taken))
     }
 
     /// Asks `checkouts` of the folder of each session that a hook starts, before the run of the
@@ -2904,7 +3030,7 @@ where
         since: Since,
         reading: Option<&AsRead>,
     ) -> Served {
-        self.serve_from(request, Origin::Posted(since, reading), None)
+        self.serve_from(request, Origin::Posted(since, reading, None, None), None)
     }
 
     /// Serves `request` as [`Hub::serve_since`] does, with the rows of the folded groups that were read
@@ -2917,10 +3043,98 @@ where
         reading: Option<&AsRead>,
         ready: Ready,
     ) -> Result<Served, Box<Wanted>> {
+        self.serve_looking(request, Origin::Posted(since, reading, None, None), ready)
+    }
+
+    /// [`Hub::serve_ready`], with what was read of the disk for the hook in `request`
+    /// ([`Hub::reads_ahead`]). The list was asked of it `asks` times before: where it gives no answer in time
+    /// to a call that starts workers, the job says after which pause to hand the hook in again
+    /// ([`Kept::again`]).
+    pub fn serve_laid(
+        &mut self,
+        request: &Request<'_>,
+        since: Since,
+        reading: Option<&AsRead>,
+        (laid, asks): (Option<&Arc<Laid>>, AskedBefore),
+        ready: Ready,
+    ) -> Result<Served, Box<Wanted>> {
+        let origin = Origin::Posted(since, reading, laid, Some(asks));
+        self.serve_looking(request, origin, ready)
+    }
+
+    fn serve_looking(
+        &mut self,
+        request: &Request<'_>,
+        origin: Origin<'_>,
+        ready: Ready,
+    ) -> Result<Served, Box<Wanted>> {
         let mut call = Call::with(ready);
-        let served = self.serve_from(request, Origin::Posted(since, reading), Some(&mut call));
+        let served = self.serve_from(request, origin, Some(&mut call));
         call.wanted()
             .map_or(Ok(served), |wanted| Err(Box::new(wanted)))
+    }
+
+    /// What is to be read of the disk for `call`, a call of a worker in a session of `harness`, before the
+    /// hub takes its hook and with no lock held (`placing/laid.rs`), and how long the hook waits for it, whose
+    /// request came at `since`. `None` where the list in force does not hold the rule of the router, which
+    /// alone asks for it, and for a session about whose calls no list is asked: one that the person started,
+    /// and one in a version that Hive was not tested with.
+    pub fn reads_ahead(
+        &self,
+        harness: &str,
+        call: laid::Call,
+        since: Since,
+    ) -> Option<laid::Ahead> {
+        let asker = self.rules.as_ref()?.asker();
+        let placing = self.placing.as_ref().filter(|_| self.asks_the_router())?;
+        let mut adapters = self.adapters.iter().map(|adapter| adapter.declaration());
+        let of = adapters.find(|of| of.harness.as_str() == harness)?;
+        let launches = self.launches.as_ref()?;
+        of.tested(&launches.version(harness, call.session.as_str())?)
+            .ok()?;
+        let here = self.installation.node;
+        let known = SessionTree::by_hand(&of.harness, of.session_ids, here, &call.session);
+        let projections = self.projections();
+        let tree = one_of(&projections);
+        let reading = laid::Reading::new(
+            (Arc::clone(&placing.grounds), self.through()),
+            placing.learning(self.through(), tree, here),
+            spawned::place_of(tree, known.session, here),
+            call,
+        );
+        let point = Point::ToolAboutToRun;
+        let is_closed = ruled::closes(asker, point, point.most());
+        let due = ruled::Due::of(since, harness, (point, true), is_closed);
+        Some(laid::Ahead {
+            reading: reading.counted(&placing.under_way),
+            within: due.reads_within(self.clock.now()),
+            #[cfg(test)]
+            hand: placing.hand.clone(),
+        })
+    }
+
+    /// No time ends the wait for a reading ahead from now on, but `hand` does.
+    #[cfg(test)]
+    pub(crate) fn reads_ahead_until(&mut self, hand: Hand) {
+        if let Some(placing) = &mut self.placing {
+            placing.hand = Some(hand);
+        }
+    }
+
+    /// The places that are to be read as the daemon begins to serve, with no lock held, so that the first
+    /// call of a worker finds them read (`placing/learning.rs`). `None` where the list in force does not hold
+    /// the rule of the router, or no run has a place that nobody asked.
+    pub fn learns_ahead(&self) -> Option<Learning> {
+        let placing = self.placing.as_ref().filter(|_| self.asks_the_router())?;
+        let here = self.installation.node;
+        placing.learning(self.through(), one_of(&self.projections()), here)
+    }
+
+    /// Whether the list in force holds the rule of the router. Only then do the calls that read ahead for it
+    /// take the projections.
+    pub fn asks_the_router(&self) -> bool {
+        let rules = self.rules.as_ref();
+        rules.is_some_and(|rules| step::holds(&rules.asker().in_force()))
     }
 
     /// Whether serving `asked` needs the projections (`turn.rs`): not what a harness posts, a hook, a
@@ -2947,14 +3161,15 @@ where
     /// Serves the hook of the spool in `request`, which its frame says `note` of, as
     /// [`Hub::serve`] serves the hook that the shim posts: but no rule is asked, since the shim
     /// answered the harness and the harness has gone on (the module doc, The rules). `reading` is as
-    /// in [`Hub::serve_since`].
+    /// in [`Hub::serve_since`], and `laid` is what was read of the disk for it ([`Hub::reads_ahead`]).
     pub fn serve_spooled(
         &mut self,
         request: &Request<'_>,
         note: &Note,
         reading: Option<&AsRead>,
+        laid: Option<&Arc<Laid>>,
     ) -> Served {
-        self.serve_from(request, Origin::Spooled(note, reading), None)
+        self.serve_from(request, Origin::Spooled(note, reading, laid), None)
     }
 
     /// Serves `request`, a hook of the spool where `spooled` is what its frame says. What it gives is
@@ -3722,7 +3937,7 @@ where
         // The socket gives the time at which the hook came whole, however long it then waited for
         // the hub (`listen.rs`, The serving).
         let at = match origin {
-            Origin::Posted(since, _) => since.at,
+            Origin::Posted(since, ..) => since.at,
             Origin::Spooled(..) => self.clock.now(),
         };
         let stamp = draw_32(self.entropy.as_ref()).and_then(|bytes| {
@@ -3937,13 +4152,26 @@ where
                 }
             }
         };
+        let spawned = self.spawned(&taking.through);
+        let settle = {
+            let give_back = spawned.as_ref().map(Spawned::settle);
+            move |kept: bool| {
+                settle(kept);
+                if let Some(give_back) = give_back {
+                    give_back(kept);
+                }
+            }
+        };
         let settle = fold::Back::settle(back.as_ref(), settle);
         let inbox = self.inbox();
         let watch = Arc::clone(&self.watch);
-        let (stated, since) = match origin {
-            Origin::Spooled(note, _) => (ruled::stated_in(note), None),
-            Origin::Posted(since, _) => (ruled::stated(request.headers), Some(since)),
+        let (stated, since, before) = match origin {
+            Origin::Spooled(note, ..) => (ruled::stated_in(note), None, None),
+            Origin::Posted(since, _, _, before) => {
+                (ruled::stated(request.headers), Some(since), before)
+            }
         };
+        let laid = origin.laid().cloned();
         let is_live = matches!(origin, Origin::Posted(..));
         // Whether a hook that names no process says that its harness names none: one that a command of Hive
         // posts, and neither the status line nor what the harness posts itself (`watch.rs`, An act that names
@@ -3952,8 +4180,9 @@ where
         // A hook of the spool was answered by its shim, so no rule is asked of it (the module
         // doc, The rules).
         let rules = self.rules.clone().zip(since);
+        let list = self.rules.clone();
         let shim = match origin {
-            Origin::Spooled(note, _) => Some(ruled::Shim::of(note)),
+            Origin::Spooled(note, ..) => Some(ruled::Shim::of(note)),
             Origin::Posted(..) => None,
         };
         let projections = self.projections_apart();
@@ -4057,6 +4286,11 @@ where
                 asked: calls,
                 ..
             } = observed;
+            if let (Some(spawned), Some((rules, _)), Some(version), None) =
+                (&spawned, &rules, &stated, &tested)
+            {
+                spawned.untested(rules, (&harness, version), &events);
+            }
             // The list in force answers before the batch is kept, and an input that it answered
             // before is answered as it was then (the module doc, The rules).
             let known = twin
@@ -4066,30 +4300,73 @@ where
                 .and_then(|first| lock(&answers).of(&first));
             let closed = (rules.as_ref().zip(ask.as_ref()))
                 .and_then(|((rules, _), ask)| ruled::closed_by(rules.asker(), ask.point, ask.can));
-            let due = since
-                .zip(ask.as_ref())
-                .map(|(since, ask)| ruled::Due::of(since, &harness, ask.point, closed.is_some()));
+            let due = since.zip(ask.as_ref()).map(|(since, ask)| {
+                let point = (ask.point, step::is_of_workers(ask));
+                ruled::Due::of(since, &harness, point, closed.is_some())
+            });
             let mut not_reached = None;
             let mut too_late = false;
+            let mut asked_again = None;
+            // At which level the router asks about the call, and the rule that closes it, where no other does.
+            let level = (spawned.as_ref().zip(rules.as_ref()).zip(ask.as_ref()))
+                .and_then(|((spawned, (rules, _)), ask)| spawned.level_of(ask, rules));
+            let closed_at = closed.clone().or_else(|| step::closed_at(level));
+            // Whether no rule was asked about the call: of a hook of the spool its shim says whether it went
+            // on. A call that the harness names is found where it stands on the desk already.
+            let mut unasked = match &shim {
+                Some(shim) => {
+                    let is_new = !again || held && step::called(&events).is_some();
+                    is_new && shim.closed.is_none() && step::holds_from(fired, hub_clock.now())
+                }
+                None => rules.is_some() && known.is_none(),
+            };
+            if let (Some(spawned), Some(Some(_))) =
+                (&spawned, shim.as_ref().map(|shim| &shim.closed))
+            {
+                spawned.refused_by_its_shim(&events);
+            }
             let asks = rules.filter(|_| known.is_none()).zip(due).zip(ask.clone());
-            let decided = asks.and_then(|(((rules, _), due), ask)| {
+            let mut decided = asks.and_then(|(((rules, _), due), ask)| {
                 let point = ask.point;
                 let now = hub_clock.now();
-                let decided = if due.is_late(now) {
+                let of_router = step::is_asked(&ask, &rules.asker().in_force());
+                // What becomes of a call that nobody answered goes out as long as its shim may read it.
+                let says = of_router && closed.is_none() && !due.is_over(now);
+                let decided = if due.is_late(now) && !says {
                     None
                 } else if due.left(now).is_zero() {
                     // At a point that a rule closes nothing is left only once it is late, so this
                     // refuses no end that would have to go ([`ruled::let_go`]).
-                    let decided = ruled::unasked(rules.asker(), ask, now);
+                    let mut decided = ruled::unasked(rules.asker(), ask, now);
+                    if of_router {
+                        step::unanswered(&mut decided, level);
+                    }
                     not_reached = NotReached::of(&decided, None);
                     Some(decided)
                 } else {
                     let cache = ruled::reads_the_cache(&ask)
                         .then(|| ruled::cache_now(&projections.lock(), &ask))
                         .flatten();
+                    // The facts of a worker, laid out before the list asks its router.
+                    unasked = false;
+                    if let Some(spawned) = &spawned {
+                        let laid = laid.as_deref();
+                        let input = (stated.is_some(), tested.as_ref(), laid);
+                        let views = (&viewed.tree, &viewed.told);
+                        spawned.open(&ask, &rules, input, &events, views);
+                    }
                     let within = due.asks_within(hub_clock.now(), asks_within);
                     let mut decided = rules.decide(ask, cache, within, hub_clock.as_ref());
                     ruled::let_go(&mut decided, &harness, &body);
+                    if of_router && step::is_missed(&decided.asked) {
+                        asked_again = before.and_then(|asks| due.asks_again(hub_clock.now(), asks));
+                    }
+                    if of_router {
+                        step::unanswered(&mut decided, level);
+                        if let Some(spawned) = &spawned {
+                            spawned.words(&mut decided);
+                        }
+                    }
                     not_reached = NotReached::of(&decided, rules.asker().last_asked());
                     // The shim gave up while the list was asked.
                     (!due.is_over(hub_clock.now())).then_some(decided)
@@ -4097,30 +4374,67 @@ where
                 if decided.is_none() {
                     too_late = true;
                     let is_let_go = ruled::is_let_go(point, &harness, &body);
-                    not_reached = Some(NotReached::too_late(point, closed, is_let_go));
+                    not_reached = Some(NotReached::too_late(point, closed_at, is_let_go));
                 }
                 decided
             });
+            if let Some(decided) = &mut decided {
+                where_logged(&mut decided.ask);
+            }
+            // Nothing is written, held or taken of a hook of which the list is asked again.
+            if let Some(pause) = asked_again {
+                if let Some(spawned) = &spawned {
+                    spawned.leaves();
+                }
+                return Ok(Took::Again(pause));
+            }
+            // A worker starts by such a call as well where it goes on, and what it is about to spend is held.
+            // The answer stands by now, so this takes no time from it.
+            unasked &= step::went(
+                decided.as_ref().map(|decided| &decided.asked),
+                not_reached.as_ref(),
+            ) == Went::Unanswered;
+            if let (Some(spawned), Some(list), Some(ask), true) = (&spawned, &list, &ask, unasked)
+                && step::is_asked(ask, &list.asker().in_force())
+            {
+                let laid = laid.as_deref();
+                let input = (stated.is_some(), tested.as_ref(), laid);
+                spawned.open(ask, list, input, &events, (&viewed.tree, &viewed.told));
+            }
             // The decisions stand after the events of the input, in its batch. An input whose stamp
             // the hub took and whose answer it knows no more is asked again, and decides nothing:
             // its first take wrote what was decided then.
-            let decisions = match decided.as_ref().filter(|_| !held) {
-                Some(decided) => {
-                    let ids = match stamp {
-                        Some(stamp) => &RuleEntropy::of(stamp.seed) as &dyn Entropy,
-                        None => hub_entropy.as_ref(),
-                    };
-                    way_back::events(decided, &events, taking.sources().0, ids)
-                        .map_err(StoreError::new)?
-                }
+            let of_the_stamp = stamp.map(|stamp| RuleEntropy::of(stamp.seed));
+            let ids = match &of_the_stamp {
+                Some(ids) => ids as &dyn Entropy,
+                None => hub_entropy.as_ref(),
+            };
+            let mut decisions = match decided.as_ref().filter(|_| !held) {
+                Some(decided) => way_back::events(decided, &events, taking.sources().0, ids)
+                    .map_err(StoreError::new)?,
                 None => Vec::new(),
             };
+            let decides = !decisions.is_empty();
+            // What became of the worker that the call spawns, and the worker that a result names
+            // (`hub/spawned.rs`). No answer waits for the sync of either: a refusal holds back what
+            // passes, and a result only says what ran.
+            if let Some(spawned) = &spawned {
+                let made = (taking.sources().0, ids);
+                let of_call =
+                    spawned.close((decided.as_ref(), not_reached.as_ref()), &viewed.told, made);
+                let of_call = of_call.map_err(StoreError::new)?;
+                if !held {
+                    decisions.extend(of_call);
+                    let of_results = spawned.results(ask.as_ref(), &events, made);
+                    decisions.extend(of_results.map_err(StoreError::new)?);
+                }
+            }
             let asked = known.is_some() || decided.is_some();
             let ruled = known.unwrap_or_else(|| Ruled {
                 answer: decided
                     .as_ref()
                     .map_or_else(RuleAnswer::go_on, |decided| decided.asked.answer().clone()),
-                decides: !decisions.is_empty(),
+                decides,
             });
             // The harness asks the person about a call only where it takes a hold.
             if ask.as_ref().is_some_and(|ask| ask.can.hold) {
@@ -4132,7 +4446,8 @@ where
             let mut by_the_shim = Ok(ByTheShim::default());
             if let Some(((shim, ask), stamp)) = shim.zip(ask.clone()).zip(stamp) {
                 view(writer, &mut |reader| {
-                    let (ask, shim) = (ask.clone(), shim.clone());
+                    let (mut ask, shim) = (ask.clone(), shim.clone());
+                    where_logged(&mut ask);
                     by_the_shim = ruled::by_the_shim(ask, shim, stamp, &events, reader);
                 });
             }
@@ -5342,6 +5657,11 @@ where
                 }
                 telemetry::received(&content_type)
             }
+            // Whoever hands a hook in again answers it by the last of its jobs.
+            Took::Again(_) => refused(
+                ErrorCode::Busy,
+                "The rules gave no answer in the time of this hook.",
+            ),
             // The close of the tick answers no request ([`Hub::closed`]), nor its ends
             // ([`Hub::lost`]).
             Took::Closed => refused(ErrorCode::Internal, "A close of runs answers no request."),
@@ -5476,6 +5796,12 @@ where
             // Whichever way the projections took the log, what they took of the sessions with no
             // end is settled against their tree.
             settled(&followers);
+            if !back.is_empty() {
+                one_of::<Moved>(&followers).came_back();
+            }
+            // In the same hold as the catch up above. Were the projections let go between the two, a fold
+            // could take a session out of them that the sums have yet to place.
+            self.keep_up(&followers);
             (followers.at().copied(), fold)
         };
         self.ahead.stands(reached.as_ref());
@@ -5597,6 +5923,8 @@ fn followed(zone: &str, prices: Option<PriceTable>) -> Followers {
         followers.add_parted(Outstanding::default())?;
         followers.add_parted(Unended::default())?;
         followers.add_parted(Inbox::new())?;
+        followers.add(budgets::Told::default())?;
+        followers.add(Moved::default())?;
         scheduler::follow(&mut followers)
     })();
     added.unwrap_or_else(|Twice(name)| unreachable!("the projection {name} is added once"));
@@ -6717,6 +7045,7 @@ pub(crate) mod testing {
 }
 
 mod fold;
+mod spawned;
 mod turn;
 
 #[cfg(test)]

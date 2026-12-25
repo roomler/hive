@@ -277,6 +277,7 @@ mod tests {
     use hive_testkit::runner::home::Home;
     use proptest::prelude::*;
 
+    use super::super::world::links;
     use super::*;
 
     /// Where the rules are stated.
@@ -486,22 +487,6 @@ mod tests {
                 is_read(&worktree(), wanted, &format!("{folder} {settings}"));
                 std::fs::remove_file(folders.at(&file)).expect("a file of a test");
             }
-        }
-    }
-
-    /// Makes a link at `at` to a folder. On Windows it is a junction, which every person may make.
-    fn links(to: &Path, at: &Path) {
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(to, at).expect("a link of a test");
-        #[cfg(windows)]
-        {
-            // The command reads a `/` as the start of a switch.
-            let plain = |path: &Path| -> PathBuf { path.components().collect() };
-            let mut command = std::process::Command::new("cmd");
-            command.args(["/C", "mklink", "/J"]);
-            let made = command.arg(plain(at)).arg(plain(to)).output();
-            let made = made.expect("the command of a test runs");
-            assert!(made.status.success(), "a junction is made: {made:?}");
         }
     }
 

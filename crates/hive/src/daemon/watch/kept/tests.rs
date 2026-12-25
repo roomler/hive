@@ -1897,7 +1897,7 @@ fn spooled(started: &Started, input: &str) -> u16 {
         body: input.as_bytes(),
     };
     let mut hub = started.hub.lock().unwrap_or_else(PoisonError::into_inner);
-    let Served::Waits(waiting) = hub.serve_spooled(&request, &Note::default(), None) else {
+    let Served::Waits(waiting) = hub.serve_spooled(&request, &Note::default(), None, None) else {
         panic!("a hook of the spool is a job of the hub");
     };
     hub.answer_kept(waiting.kept_now()).status

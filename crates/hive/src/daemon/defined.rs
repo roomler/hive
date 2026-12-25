@@ -63,6 +63,11 @@
 //! snapshot, with the projects of the checkout, as it gives a change of a file. A folder that no
 //! checkout holds adds nothing.
 //!
+//! A repository may hold a project below another one, each with its own file. The one of the session
+//! stands below the others, so each at a folder above it is added first, up to the top of the repository
+//! (`placing/files.rs`): a project whose parent nobody read has no place in the tree, and its run would be
+//! filed nowhere. In a repository whose top is the checkout this is one look at one name, since the writer waits.
+//!
 //! The checkout is added in the registry's two phases too: the job of the hook lists and reads the
 //! `.hive/` folder of the checkout alone, outside the lock of the registry, and takes the lock to
 //! make it a root and swap in the snapshot with its files, which keeps the files of the other roots
@@ -142,10 +147,15 @@ use hive_router::tiers::{UNPRICED, cost_of};
 use hive_store::ingest::Home;
 use hive_store::ingest::attribute::Declarations;
 use hive_store::ingest::places::{Resolution, Resolve};
+use hive_store::projections::tree::places::Place;
 
 use super::hub::{Checkouts, first_world, unfiled};
 use super::inbox::{InForce, answers};
+use super::placing::files::{self as place_files, Grounds, Not, Stands, Worktrees};
+use super::placing::near::Near;
+use super::placing::types::{self, Types};
 use super::router::Policies;
+use crate::doctor::machine::managed_settings;
 use crate::rules::file::{self as rules_file, Unread};
 use crate::rules::making::Definitions as RuleDefinitions;
 
@@ -607,6 +617,8 @@ pub struct Watching {
     home: PathBuf,
     /// The person's folder, below which the accounts file names a folder by `~`.
     person: Option<PathBuf>,
+    /// The worktrees that sessions started in since the load.
+    known: Arc<Worktrees>,
     /// How many checkouts the registry was given since its load ([`Watching::checkouts`]).
     added: Arc<AtomicU64>,
     /// How many of them the last scan gave the hub.
@@ -639,6 +651,7 @@ impl Watching {
             places,
             home: home.to_owned(),
             person,
+            known: Arc::default(),
             added: Arc::default(),
             given: 0,
             held,
@@ -705,6 +718,25 @@ impl Watching {
             person,
             declared: Mutex::new(None),
             policied: Mutex::new(None),
+        })
+    }
+
+    /// The files that a worker of a session is placed by, for the place of the session, with the person
+    /// of [`Watching::checkouts`].
+    pub fn grounds(&self, person: Option<PathBuf>) -> Arc<dyn Grounds> {
+        let managed = managed_settings(System::here(), &|name| std::env::var_os(name));
+        Arc::new(OfPlaces {
+            registry: Arc::clone(&self.registry),
+            known: Arc::clone(&self.known),
+            added: Arc::clone(&self.added),
+            files: Arc::clone(&self.files),
+            places: Arc::clone(&self.places),
+            home: self.home.clone(),
+            person,
+            managed: managed
+                .iter()
+                .filter_map(|file| Some(file.parent()?.to_owned()))
+                .collect(),
         })
     }
 
@@ -819,19 +851,33 @@ impl Checkouts for Below {
             .ok()
             .filter(|canonical| matches!(files.standing(canonical), Ok(Standing::Folder)))?;
         let checkout = repository_of(files, &canonical, &self.home, self.person.as_deref())?;
-        let added = Registry::add_repository_shared(&self.registry, &checkout, files);
-        // The checkout is counted once the snapshot that stands holds it, so a scan that reads the
-        // count and then the snapshot finds it there (`Watching::scan`).
-        if added.new {
-            self.added.fetch_add(1, Ordering::SeqCst);
+        let add = |checkout: &Path| {
+            let registry = self.registry.lock();
+            let stands = (registry.unwrap_or_else(PoisonError::into_inner)).current();
+            // The registry compares a checkout with the canonical path of each root that it has.
+            if (stands.roots()).contains(&Root::Repository(checkout.to_owned())) {
+                return stands;
+            }
+            let added = Registry::add_repository_shared(&self.registry, checkout, files);
+            // The checkout is counted once the snapshot that stands holds it, so a scan that reads the
+            // count and then the snapshot finds it there (`Watching::scan`).
+            if added.new {
+                self.added.fetch_add(1, Ordering::SeqCst);
+            }
+            added.snapshot
+        };
+        let not = Not {
+            home: &self.home,
+            person: self.person.as_deref(),
+        };
+        for above in place_files::above_a_checkout(files, not, &checkout) {
+            add(&above);
         }
+        let snapshot = add(&checkout);
         let places = self.places.as_ref();
-        Some(Of::made(
-            &self.declared,
-            added.snapshot,
-            places,
-            |snapshot| Arc::new(Declared::of(snapshot, self.node, places)),
-        ))
+        Some(Of::made(&self.declared, snapshot, places, |snapshot| {
+            Arc::new(Declared::of(snapshot, self.node, places))
+        }))
     }
 
     fn policies(&self) -> Arc<dyn Policies> {
@@ -844,6 +890,61 @@ impl Checkouts for Below {
         Of::made(&self.policied, snapshot, places, |snapshot| {
             Arc::new(Policied::of(snapshot, self.unfiled, places))
         })
+    }
+}
+
+/// [`Grounds`] over the registry of the daemon, which gets the checkouts of a place as [`Below`] gives
+/// it one, and over the files of its machine. The log names the place, so its files are asked for beside it
+/// and beside the person's own folders alone ([`Near`]).
+struct OfPlaces {
+    registry: Arc<Mutex<Registry>>,
+    known: Arc<Worktrees>,
+    added: Arc<AtomicU64>,
+    files: Arc<dyn Files>,
+    places: Arc<dyn Resolve>,
+    home: PathBuf,
+    person: Option<PathBuf>,
+    /// The folders in which an organisation keeps the settings of the harness on this node.
+    managed: Vec<PathBuf>,
+}
+
+impl OfPlaces {
+    /// The files that are asked for on the word of `place`, for a session whose configuration folder is
+    /// `config`.
+    fn near<'a>(&'a self, place: Option<&Place>, config: Option<&Path>) -> Near<'a> {
+        let managed = self.managed.iter().map(PathBuf::as_path);
+        let own = [Some(self.home.as_path()), self.person.as_deref(), config];
+        let own = own.into_iter().flatten().chain(managed);
+        Near::new(self.files.as_ref(), self.places.as_ref(), place, own)
+    }
+}
+
+impl Grounds for OfPlaces {
+    fn stands(&self, place: Option<&Place>) -> Stands {
+        let not = Not {
+            home: &self.home,
+            person: self.person.as_deref(),
+        };
+        // Counted once the snapshot that stands holds it, as in `Below::below`.
+        let mut added = || {
+            self.added.fetch_add(1, Ordering::SeqCst);
+        };
+        if place.is_some() {
+            for heard in self.known.heard() {
+                let by_git = (heard.checkout.as_ref(), heard.repository.as_ref());
+                (self.known).learn(&self.near(Some(&heard), None), by_git.0, by_git.1);
+            }
+        }
+        let of = (place, self.known.as_ref());
+        place_files::stands(&self.registry, &self.near(place, None), not, of, &mut added)
+    }
+
+    fn types(&self, place: Option<&Place>, config: Option<&Path>) -> Types {
+        types::of(&self.near(place, config), place, config, &self.managed)
+    }
+
+    fn met(&self, place: &Place) {
+        self.known.hears(place);
     }
 }
 
@@ -1529,6 +1630,132 @@ mod tests {
         assert_eq!(by_the_scan, Some(projects[0]));
         assert_eq!(files(&moved), Some(projects[0]), "no snapshot is new");
         assert_eq!(files(&folder(0)), None);
+    }
+
+    /// The first session of a daemon starts in a project below another one of its repository. Nothing above
+    /// the repository is read.
+    #[test]
+    fn a_session_that_starts_below_two_projects_of_a_repository_is_filed_under_the_lower_one() {
+        let home = TestHome::new("nested").expect("a home of the test");
+        let main = home.folder().join("outer").join("main");
+        std::fs::create_dir_all(main.join(".git")).expect("a folder of git");
+        let deep = main.join("api").join("src");
+        std::fs::create_dir_all(&deep).expect("a folder of the test");
+        for (folder, n, more) in [
+            ("outer", 4, "name = \"outer\"\n"),
+            ("outer/main", 2, "name = \"shop\"\n"),
+            ("outer/main/api", 3, "name = \"api\"\nparent = \"shop\"\n"),
+        ] {
+            let text = format!("id = \"{}\"\n{more}", project_id(n));
+            write(
+                home.folder(),
+                &format!("{folder}/.hive/project.toml"),
+                &text,
+            );
+        }
+        let clock = Arc::new(SimulatedClock::new(start()));
+        let watching = watching(&home.folder().join("hive-home"), &clock);
+        let checkouts = watching.checkouts(std::env::home_dir());
+        let folder = Folder::new(deep.display().to_string()).expect("a folder");
+        let declarations = checkouts.below(&folder).expect("a checkout holds it");
+        let of = hive_store::ingest::attribute::project_of(
+            declarations.as_ref(),
+            ids().node,
+            &spelled(&deep),
+            ids().unfiled,
+        );
+        assert_eq!(of.to_string(), project_id(3));
+        let mut names = names(&watching.defined().world);
+        names.sort();
+        assert_eq!(names, ["api", "shop", "unfiled"]);
+    }
+
+    /// A link that a session puts in the place of its folder leads the daemon to no other machine: neither
+    /// the files that a worker is placed by nor the types that it can be of are read there.
+    #[test]
+    fn the_files_of_a_place_are_read_beside_it_alone() {
+        let (home, by, away, cedar) = if cfg!(windows) {
+            (r"C:\hive", r"C:\work\by", r"C:\work\away", r"\\cedar\work")
+        } else {
+            ("/hive", "/work/by", "/work/away", "/net/cedar/work")
+        };
+        let memory = hive_registry::file::Memory::new();
+        for (n, folder) in [(1, by), (2, away)] {
+            let text = format!("id = \"{}\"\nname = \"shop-{n}\"\n", project_id(n));
+            let file = Path::new(folder).join(".hive").join("project.toml");
+            memory.write(&file, text.as_bytes());
+        }
+        let places = Arc::new(Noted::new(System::here(), &[(away, cedar)]));
+        let watching = Watching::load(
+            Path::new(home),
+            ids(),
+            Arc::new(SimulatedClock::new(start())),
+            Arc::new(memory),
+            Arc::clone(&places) as Arc<dyn Resolve>,
+            None,
+        );
+        let (grounds, config) = (watching.grounds(None), Path::new(home).join("config"));
+        for (at, is_read) in [(by, true), (away, false)] {
+            let folder = Folder::new(at).expect("a folder");
+            let place = Place {
+                node: ids().node,
+                key: at.to_owned(),
+                workspace: folder.workspace(ids().node),
+                folder,
+                resolved: true,
+                checkout: None,
+                repository: None,
+            };
+            let own = grounds.stands(Some(&place)).own;
+            assert_eq!(own.is_some(), is_read, "the files of {at}");
+            let types = grounds.types(Some(&place), Some(&config));
+            assert_eq!(types.unread() == 0, is_read, "the types of {at}");
+        }
+        let asked = places.asked();
+        assert!(!asked.iter().any(|at| at.contains("cedar")), "{asked:?}");
+    }
+
+    /// A session that makes a repository of its own out of its worktree takes no limit off the next one that
+    /// starts there: git's word of the first start stands, also where that session called no worker.
+    #[test]
+    fn a_worktree_that_a_session_started_in_stays_one_for_the_next_session_there() {
+        let home = TestHome::new("worktree-of-a-start").expect("a home of the test");
+        let (main, tree) = (home.folder().join("main"), home.folder().join("tree"));
+        let admin = main.join(".git/worktrees/tree");
+        write(&admin, "commondir", "../..\n");
+        write(&tree, ".git", &format!("gitdir: {}\n", admin.display()));
+        for (checkout, n) in [(&main, 2), (&tree, 3)] {
+            let text = format!("id = \"{}\"\nname = \"shop-{n}\"\n", project_id(n));
+            write(checkout, ".hive/project.toml", &text);
+        }
+        let clock = Arc::new(SimulatedClock::new(start()));
+        let watching = watching(&home.folder().join("hive-home"), &clock);
+        let folder = Folder::new(tree.display().to_string()).expect("a folder");
+        let recorded = || {
+            let found = Disk.resolve(&folder);
+            Place {
+                node: ids().node,
+                key: folder.as_str().to_owned(),
+                workspace: folder.workspace(ids().node),
+                folder: folder.clone(),
+                resolved: found.resolved.is_some(),
+                checkout: found.checkout,
+                repository: found.repository,
+            }
+        };
+        let grounds = watching.grounds(std::env::home_dir());
+        grounds.met(&recorded());
+
+        std::fs::remove_file(tree.join(".git")).expect("a file of a test goes");
+        std::fs::create_dir_all(tree.join(".git")).expect("a folder of git");
+        let place = recorded();
+        grounds.met(&place);
+        let stands = grounds.stands(Some(&place));
+        let declared: Vec<_> = (stands.mains.iter())
+            .filter_map(|main| project::project_of(&stands.snapshot, main))
+            .map(|project| project.to_string())
+            .collect();
+        assert_eq!(declared, [project_id(2)], "the main checkout holds it");
     }
 
     #[test]

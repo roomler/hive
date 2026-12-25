@@ -523,8 +523,11 @@ use super::logs::{Rotating, Rotation, Stamped, says};
 use super::memory::GivesBack;
 use super::parts::{self, Part, Stands, With};
 use super::paths::Own;
+use super::placing::desk::Desk;
+use super::placing::laid::{self, Call, Laid, SoFar};
+use super::placing::step::holds_from;
 use super::readings;
-use super::ruled::Since;
+use super::ruled::{AskedBefore, Since};
 use super::served::{Aside, Beside, Flight, Reading, Through, Write};
 use super::sources::{Deadline, created, pause, proof_bytes, token_bytes};
 use super::spool::{self, Cut, Drained, SPOOL, Spooled, UNREAD};
@@ -534,6 +537,7 @@ use super::taken::Taken;
 use super::telemetry::{GIVES_WAY_MOST, TELEMETRY_MOST};
 use super::through::{AsRead, Doors};
 use super::ui;
+use crate::enforce::Spawns;
 use crate::rules::daemon::Rules;
 use crate::rules::file::Unread;
 use crate::rules::making::{Definitions, HomeProfiles};
@@ -932,10 +936,16 @@ fn start_from(
         },
         opens_after,
     )?;
+    // The rule of the router asks the desk, on which the hub lays the facts of a spawn.
+    let desk = Arc::new(Desk::default());
     // The daemon takes the person's answers where its door says that the setting steer is on, and
     // the list of rules then keeps them the person's (`crate::rules::order`).
     let rules = match file_of_rules {
-        Some(read) => Some(rules_kept(&config.home, read, door.steer, &diagnostics)?),
+        Some(read) => {
+            let spawns = Arc::clone(&desk) as Arc<dyn Spawns>;
+            let kept = rules_kept(&config.home, read, door.steer, spawns, &diagnostics)?;
+            Some(kept)
+        }
         None => beside.rules.clone(),
     };
     // The vault is read before the first job of the hub, whose texts would pass unchecked without.
@@ -998,6 +1008,7 @@ fn start_from(
     // filed (`defined.rs`, A checkout that a session starts in).
     if let Some(watching) = &watching {
         hub.watch_checkouts(watching.checkouts(std::env::home_dir()));
+        hub.place_workers(desk, watching.grounds(std::env::home_dir()));
     }
     // The writer thread of the store takes the store from the hub, which writes through it from
     // here on (`keep.rs`).
@@ -1064,15 +1075,17 @@ fn start_from(
 /// The rules that the daemon keeps, their list in force made of `read`, what the registry read of
 /// the file of rules at the start of the daemon of `home`, and its table published for the shim
 /// (`crate::rules::daemon`). `takes_answers` says whether the daemon takes the person's answers to
-/// the items of the inbox. What came of it is said.
+/// the items of the inbox, and `spawns` what becomes of a worker that a session is about to spawn.
+/// What came of it is said.
 fn rules_kept(
     home: &Path,
     read: Result<Definitions, Unread>,
     takes_answers: bool,
+    spawns: Arc<dyn Spawns>,
     diagnostics: &Diagnostics,
 ) -> io::Result<Arc<Rules>> {
     let profiles = Arc::new(HomeProfiles(home.to_owned()));
-    let (rules, said) = Rules::start(home, read, profiles, takes_answers)?;
+    let (rules, said) = Rules::start_with(home, read, profiles, takes_answers, spawns)?;
     for line in said {
         diagnostics.say(line);
     }
@@ -1966,6 +1979,7 @@ impl Drain {
         let bearer = format!("Bearer {}", self.token.as_str());
         let stamp = hook.stamp.text();
         let path = format!("/hooks/{}", hook.harness);
+        let laid = self.reads_ahead(hook, body);
         #[cfg(test)]
         seam::hands(&self.home);
         // The sanitizer reads the hook with no lock held (`through.rs`).
@@ -2002,6 +2016,7 @@ impl Drain {
             },
             &hook.note,
             Some(&reading),
+            laid.as_ref(),
         );
         let_go(hub);
         match served {
@@ -2025,6 +2040,27 @@ impl Drain {
                 "the hub answered a hook with neither a job nor an answer",
             )),
         }
+    }
+
+    /// What the files say for a hook of the spool by which a worker started not long ago, whose price is held
+    /// (`hub/spawned.rs`): read on this thread and with nothing held, as [`read_ahead`] does for a hook that
+    /// was posted.
+    fn reads_ahead(&self, hook: &Spooled, body: &[u8]) -> Option<Arc<Laid>> {
+        if hook.note.closed.is_some() {
+            return None;
+        }
+        let call = Call::of(body)?;
+        let ahead = with_the_turn(&self.hub, Hub::asks_the_router, |hub| {
+            let since = Since {
+                at: hub.now(),
+                most: Duration::ZERO,
+            };
+            let holds = holds_from(hook.stamp.at, since.at);
+            holds.then(|| hub.reads_ahead(&hook.harness, call, since))?
+        })?;
+        let read = |reading: laid::Reading| reading.read(&SoFar::default());
+        let laid = ahead.reading.map_or(Laid::Late, read);
+        Some(Arc::new(laid))
     }
 
     /// Gives one hook of the spool to the hub in a pass: keeps its session ([`Drain::learned`]) and
@@ -2999,7 +3035,9 @@ async fn asked(hub: Arc<Mutex<Hub<SqliteStore>>>, firing: Outside, seams: Arc<dy
 /// The scans of the definition files: when the registry names its next scan, by the clock of the
 /// daemon, the files are scanned on a thread that may block, and where anything changed the hub
 /// takes what they define now, and the daemon says how many files changed (the module doc, The
-/// serving). `rules` take their file again on the same thread, with no lock of the hub held, as
+/// serving). Before each scan the places of the runs are read that nobody asked yet, where the list in force
+/// holds the rule of the router (`placing/learning.rs`).
+/// `rules` take their file again on the same thread, with no lock of the hub held, as
 /// they write their table, and what they say of it is said ([`scanned`]). It runs until the runtime
 /// of the serving ends; a scan that panicked ends it, and the
 /// panic is said as every panic is.
@@ -3010,6 +3048,12 @@ async fn scan_on_the_clock(
     diagnostics: Diagnostics,
 ) {
     loop {
+        // Also after a scan, since the list may hold the router from then on.
+        let learns = |hub: &mut Hub<SqliteStore>| hub.learns_ahead();
+        let learning = on_the_hub_where(&hub, Hub::asks_the_router, learns).await;
+        if let Some(learning) = learning.flatten() {
+            let _ = tokio::task::spawn_blocking(move || learning.learns()).await;
+        }
         Deadline::after(watching.due_in()).await;
         let rules = rules.clone();
         let Ok((back, defined, said)) = tokio::task::spawn_blocking(move || {
@@ -3602,6 +3646,88 @@ where
     }
 }
 
+/// A hook as its request brought it, for each time that it is handed to the hub.
+#[derive(Clone)]
+struct Posted {
+    owned: Arc<Owned>,
+    body: Arc<Vec<u8>>,
+    since: Since,
+    /// Its input as the sanitizer read it, once that was done (`through.rs`).
+    reading: Option<AsRead>,
+    /// What was read of the disk for it.
+    laid: Option<Arc<Laid>>,
+}
+
+impl Posted {
+    /// Whether serving it needs the projections.
+    fn needs_projections<S>(&self, hub: &Hub<S>) -> bool
+    where
+        S: Store + Send + 'static,
+        S::Reader: Reader + Send + Sync,
+    {
+        hub.needs_projections(&Asked {
+            method: &self.owned.method,
+            path: &self.owned.path,
+            headers: &self.owned.headers(),
+        })
+    }
+
+    /// Serves it on `hub`, about which the list was asked `asks` times before, with the rows that were read
+    /// before the call, or gives which are to be read.
+    fn served<S>(
+        &self,
+        hub: &mut Hub<S>,
+        asks: AskedBefore,
+        ready: Ready,
+    ) -> Result<Served, Box<Wanted>>
+    where
+        S: Store + Send + 'static,
+        S::Reader: Reader + Send + Sync,
+    {
+        let headers = self.owned.headers();
+        let request = Request {
+            method: &self.owned.method,
+            path: &self.owned.path,
+            query: &self.owned.query,
+            headers: &headers,
+            body: &self.body,
+        };
+        let (reading, laid) = (self.reading.as_ref(), self.laid.as_ref());
+        hub.serve_laid(&request, self.since, reading, (laid, asks), ready)
+    }
+
+    /// What became of the job of this hook, for which `waiting` waits. Where the list gave no answer to a call
+    /// that starts workers, the hook is handed in again after the pause that its job names, in which the writer
+    /// has other hooks (`ruled.rs`). The answer alone where the hub hands no job over for it then.
+    async fn kept<S>(
+        self,
+        hub: &Arc<Mutex<Hub<S>>>,
+        waiting: Waiting,
+    ) -> Result<JobKept, Option<Answer>>
+    where
+        S: Store + Send + 'static,
+        S::Reader: Reader + Send + Sync,
+    {
+        let mut kept = waiting.kept().await;
+        let mut asks = AskedBefore::default();
+        while let Some(pause) = kept.again() {
+            Deadline::after(pause).await;
+            asks = asks.next();
+            let (asking, handed) = (self.clone(), self.clone());
+            let needs = move |hub: &Hub<S>| asking.needs_projections(hub);
+            // A hook wants no rows.
+            let serves = move |hub: &mut Hub<S>| handed.served(hub, asks, Ready::default());
+            let served = on_the_hub_where(hub, needs, serves).await;
+            kept = match served {
+                Some(Ok(Served::Waits(waiting))) => waiting.kept().await,
+                Some(Ok(Served::Whole(answer))) => return Err(Some(answer)),
+                _ => return Err(None),
+            };
+        }
+        Ok(kept)
+    }
+}
+
 /// The answer to a hook whose job the hub queued, once its job and those of the hooks handed
 /// ahead of it ended (the module doc, The serving): the answer of the hub, or `503 busy` where a
 /// hook handed ahead of it stays for a later pass, or a hook of its session that another hands is
@@ -3612,7 +3738,7 @@ where
 /// sync of its decision while anything is left of the time of the answer by `ruled`.
 async fn answered_after<S>(
     hub: Arc<Mutex<Hub<S>>>,
-    waiting: Waiting,
+    (posted, waiting): (Posted, Waiting),
     ahead: Option<Ahead>,
     within: Option<Deadline>,
     ruled: Ruling,
@@ -3625,7 +3751,15 @@ where
         Some(ahead) => Some(ahead.kept(&hub).await),
         None => None,
     };
-    let kept = waiting.kept().await;
+    let kept = match posted.kept(&hub, waiting).await {
+        Ok(kept) => kept,
+        Err(answer) => {
+            if let Some(settling) = settling {
+                tokio::spawn(settling.settled());
+            }
+            return answer;
+        }
+    };
     let (waits, decided) = kept.ruled().map_or((false, false), |answer| {
         (
             answer.waits_for_the_sync(),
@@ -3709,6 +3843,41 @@ enum Again {
     Room(Box<(Option<Ahead>, Option<Deadline>, Answer)>),
 }
 
+/// What the files of the place say for the hook `body` to `path`, where it is of a call of a worker about
+/// which the rules ask the router: read before the hub takes the hook, on a thread that may block and
+/// with no lock held (`placing/laid.rs`). What is not read in the time that the hook has, which came at `since`,
+/// is late: the rules answer without it. The hub reads no file by itself.
+async fn read_ahead<S>(
+    hub: &Arc<Mutex<Hub<S>>>,
+    path: &str,
+    body: &[u8],
+    since: Since,
+) -> Option<Arc<Laid>>
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync,
+{
+    let Some(Own::Hook { harness }) = Own::of(path) else {
+        return None;
+    };
+    let (call, harness) = (Call::of(body)?, harness.to_owned());
+    let reads = move |hub: &mut Hub<S>| hub.reads_ahead(&harness, call, since);
+    let ahead = on_the_hub_where(hub, Hub::asks_the_router, reads).await??;
+    let deadline = ahead.deadline();
+    let Some(reading) = ahead.reading else {
+        return Some(Arc::new(Laid::Late));
+    };
+    let so_far = SoFar::default();
+    let told = so_far.clone();
+    let read = tokio::task::spawn_blocking(move || reading.read(&told));
+    let laid = tokio::select! {
+        biased;
+        read = read => read.unwrap_or(Laid::Late),
+        () = deadline => so_far.taken(),
+    };
+    Some(Arc::new(laid))
+}
+
 /// Serves the request `owned` with its body `body` on the hub: what the hub served, or the task
 /// that waits for its job and answers it, spawned as the job is handed over. Where the request is
 /// a hook that ends a turn or a session, `ending` hands the hooks of the spool of its session from
@@ -3747,46 +3916,39 @@ where
     // request and not the task, so the views catch up and the live streams wake after every kept
     // job (the module doc).
     let body = Arc::new(body);
+    let laid = read_ahead(&hub, &owned.path, &body, since).await;
+    let posted = Posted {
+        owned,
+        body,
+        since,
+        reading: None,
+        laid,
+    };
     let mut ready = Ready::default();
     loop {
         let read = core::mem::take(&mut ready);
-        let (owned, body, spawning, after) = (
-            Arc::clone(&owned),
-            Arc::clone(&body),
-            runtime.clone(),
-            Arc::clone(&hub),
-        );
+        let (asking, posted) = (posted.clone(), posted.clone());
+        let (spawning, after) = (runtime.clone(), Arc::clone(&hub));
         let (handing, budget) = (ahead.take(), within.take());
         // A request that brings a text waits for the matcher of the values, which may ask a store of
         // the system, before it takes the lock, and the sanitizer reads the input of a hook then.
-        let (doors, asking, input) = (ruled.doors.clone(), Arc::clone(&owned), Arc::clone(&body));
-        let first = move || before_the_lock(&doors, &asking, &input);
+        let (doors, brings) = (ruled.doors.clone(), posted.clone());
+        let first = move || before_the_lock(&doors, &brings.owned, &brings.body);
         let ruled = ruled.clone();
-        let asking = Arc::clone(&owned);
-        let needs = move |hub: &Hub<S>| {
-            hub.needs_projections(&Asked {
-                method: &asking.method,
-                path: &asking.path,
-                headers: &asking.headers(),
-            })
-        };
+        let needs = move |hub: &Hub<S>| asking.needs_projections(hub);
         let served = on_the_hub_after(&hub, first, needs, move |hub, reading| {
-            let headers = owned.headers();
-            let request = Request {
-                method: &owned.method,
-                path: &owned.path,
-                query: &owned.query,
-                headers: &headers,
-                body: &body,
-            };
-            let served = match hub.serve_ready(&request, since, reading.as_ref(), read) {
+            let posted = Posted { reading, ..posted };
+            let served = match posted.served(hub, AskedBefore::default(), read) {
                 Ok(served) => served,
                 Err(wanted) => return Err(Again::Rows(wanted)),
             };
             match served {
-                Served::Waits(waiting) => Ok(Handed::Answering(
-                    spawning.spawn(answered_after(after, waiting, handing, budget, ruled)),
-                )),
+                Served::Waits(waiting) => {
+                    let hook = (posted, waiting);
+                    Ok(Handed::Answering(spawning.spawn(answered_after(
+                        after, hook, handing, budget, ruled,
+                    ))))
+                }
                 // A body of telemetry is taken in its parts by a task of its own, as the job of a
                 // hook is waited for.
                 Served::Telemetry(telemetering) => {
@@ -5178,6 +5340,7 @@ mod tests {
     use crate::daemon::telemetry::{NotReceived, Received, Receiver, Signal};
 
     mod aside;
+    mod came;
 
     /// The wait of each step of a request of a test, a socket timeout: far past what a step takes.
     const WAIT: Duration = Duration::from_secs(30);
@@ -8116,7 +8279,8 @@ mod tests {
             at: at(Duration::ZERO),
             most: Bounds::DAEMON.ruled,
         };
-        let due = super::super::ruled::Due::of(since, HARNESS, Point::ToolAboutToRun, false);
+        let point = (Point::ToolAboutToRun, false);
+        let due = super::super::ruled::Due::of(since, HARNESS, point, false);
         assert!(
             due.left(at(Bounds::DAEMON.ruled)).is_zero(),
             "no ask begins"
@@ -9678,12 +9842,21 @@ mod tests {
 
     /// The drain of a started daemon of a test, as `serve_within` makes it.
     fn drain_of(home: &TestHome, started: &Started) -> Arc<Drain> {
-        let doors = (started.hub.lock().unwrap_or_else(PoisonError::into_inner)).doors();
+        drain_over(home, &started.hub, (started.port, &started.token))
+    }
+
+    /// A drain over the hub `hub` of a daemon of a test at `port`, which takes `token`.
+    fn drain_over(
+        home: &TestHome,
+        hub: &Arc<Mutex<Hub<SqliteStore>>>,
+        (port, token): (u16, &Token),
+    ) -> Arc<Drain> {
+        let doors = (hub.lock().unwrap_or_else(PoisonError::into_inner)).doors();
         Arc::new(Drain {
             home: home.folder().to_owned(),
-            hub: Arc::clone(&started.hub),
-            port: started.port,
-            token: started.token.clone(),
+            hub: Arc::clone(hub),
+            port,
+            token: token.clone(),
             diagnostics: Diagnostics::new().0,
             doors,
             stopping: Arc::default(),
@@ -12502,6 +12675,8 @@ mod tests {
         token: Token,
         key: Token,
         places: Places,
+        /// What the daemon said.
+        said: crate::daemon::diagnostics::Queue,
         stop: oneshot::Sender<()>,
         served: mpsc::Receiver<io::Result<()>>,
     }
@@ -12514,7 +12689,8 @@ mod tests {
             let home = TestHome::new(word).expect("a home of the test");
             let at = Timestamp::from_unix_millis(FIRED).expect("a time");
             let clock = Arc::new(SimulatedClock::new(at));
-            let started = started_at(&home, Diagnostics::new().0, 7, Arc::clone(&clock));
+            let (diagnostics, said) = Diagnostics::new();
+            let started = started_at(&home, diagnostics, 7, Arc::clone(&clock));
             let places = started.places.clone();
             let (hub, port, token) = (
                 Arc::clone(&started.hub),
@@ -12532,6 +12708,7 @@ mod tests {
                 token,
                 key,
                 places,
+                said,
                 stop,
                 served,
             }
@@ -12739,6 +12916,388 @@ mod tests {
             "the rule answers a hook that did not wait: {answer}"
         );
         assert_eq!(count("rule.decided"), 1, "{:?}", over.log());
+        stop_serving(over.stop, &over.served);
+    }
+
+    /// The files of a place, whose read waits until the test lets it go.
+    struct SlowGrounds {
+        snapshot: Arc<hive_registry::registry::Snapshot>,
+        /// Told `true` as a read begins, and `false` where nothing let it go in time.
+        began: Mutex<mpsc::Sender<bool>>,
+        goes: Mutex<mpsc::Receiver<()>>,
+        /// The end of a folder whose read does not wait.
+        passes: Arc<Mutex<Option<&'static str>>>,
+    }
+
+    impl crate::daemon::placing::files::Grounds for SlowGrounds {
+        fn stands(
+            &self,
+            place: Option<&hive_store::projections::tree::places::Place>,
+        ) -> crate::daemon::placing::files::Stands {
+            let folder = place.map(|place| place.folder.as_str().replace('\\', "/"));
+            let passes = *lock(&self.passes);
+            // For no place the disk is not asked.
+            if folder.is_some_and(|folder| !passes.is_some_and(|end| folder.ends_with(end))) {
+                let began = lock(&self.began);
+                let _ = began.send(true);
+                if lock(&self.goes).recv_timeout(WAIT).is_err() {
+                    let _ = began.send(false);
+                }
+            }
+            crate::daemon::placing::files::Stands {
+                snapshot: Arc::clone(&self.snapshot),
+                own: None,
+                mains: Vec::new(),
+                alone: true,
+                is_nowhere: false,
+            }
+        }
+
+        fn types(
+            &self,
+            _: Option<&hive_store::projections::tree::places::Place>,
+            _: Option<&Path>,
+        ) -> crate::daemon::placing::types::Types {
+            crate::daemon::placing::types::Types::default()
+        }
+    }
+
+    /// No first call of a worker waits for the places of the runs that the log holds, and none passes for it:
+    /// a daemon reads them as it begins to serve, and once its list takes the router while it runs.
+    #[test]
+    fn the_places_of_the_runs_are_read_before_a_worker_is_asked_for() {
+        for while_it_runs in [false, true] {
+            let over = OverHttp::started("places-ahead");
+            let asked = over.hook(&over.token, &session_start("s1"), "");
+            rest_of(&asked).expect("the start of a session is taken");
+            let OverHttp {
+                home,
+                clock,
+                stop,
+                served,
+                ..
+            } = over;
+            stop_serving(stop, &served);
+            let switches_on = || {
+                let on = "[router]\nlevel = \"enforce\"\n";
+                fs::write(home.folder().join("rules.toml"), on).expect("the rules are written");
+            };
+            if !while_it_runs {
+                switches_on();
+            }
+            let started = started_at(&home, Diagnostics::new().0, 8, Arc::clone(&clock));
+            let hub = Arc::clone(&started.hub);
+            let has_left = || lock(&hub).learns_ahead().is_some();
+            assert_eq!(has_left(), !while_it_runs, "before it serves");
+            if while_it_runs {
+                // The scan that is due as the serving begins finds the file.
+                switches_on();
+                clock.advance(hive_core::time::Duration::from_millis(3_600_000).expect("an hour"));
+            }
+            let (stop, served) = serving(started);
+            let is_ready = || lock(&hub).asks_the_router() && !has_left();
+            assert!(
+                comes(is_ready),
+                "switched on while it runs: {while_it_runs}"
+            );
+            stop_serving(stop, &served);
+        }
+    }
+
+    /// The files by which the router judges the call of a worker are read once, before the hub takes the
+    /// hook: while they are read, the hub and the writer of the log take another hook. So it is for a hook
+    /// with the token and for one with the key, and a call of another tool reads none. A read that does not
+    /// end takes no answer of the person's rules away at advise: the call is answered once the time for the read is
+    /// over.
+    /// For a hook of the spool the drain reads them.
+    #[test]
+    fn the_files_of_a_call_of_a_worker_are_read_once_and_hold_up_no_other_hook() {
+        use super::super::hub::asked::{Launched, WITHIN};
+        use super::super::hub::first_world;
+        use crate::cli::hook::HARNESS_VERSION;
+        use crate::daemon::placing::world::{World as Homely, model, tree_of_projects};
+        use crate::rules::making::{Definitions, NoProfiles};
+        use crate::rules::order::Settings;
+        use hive_api::server::read::World;
+        use hive_core::event::placement::Level;
+        use hive_rules::contract::Unreachable;
+        use hive_rules::list::defined::{Act, Definition, When};
+
+        let over = OverHttp::started("http-files");
+        let files = Homely::new("http-files-of");
+        let desk = Arc::new(Desk::default());
+        let ahead = super::super::sources::Hand::default();
+        let settings = Settings {
+            router: Some(Level::Advise),
+            ..Settings::default()
+        };
+        let denies = Definition {
+            name: "not-that".parse().expect("a name"),
+            at: vec![Point::ToolAboutToRun],
+            when: When {
+                input: vec!["what no worker does".to_owned()],
+                ..When::default()
+            },
+            act: Act::Deny {
+                reason: "it is denied".to_owned(),
+            },
+            unreachable: Unreachable::Open,
+            reports: false,
+        };
+        let definitions = Definitions {
+            settings,
+            rules: vec![denies],
+        };
+        let (rules, _) = Rules::start_with(
+            over.home.folder(),
+            Ok(definitions),
+            Arc::new(NoProfiles),
+            false,
+            Arc::clone(&desk) as Arc<dyn crate::enforce::Spawns>,
+        )
+        .expect("the asker of the test starts");
+        let (tested, _) = hive_claude::versions::TESTED[0];
+        let (began, begins) = mpsc::channel();
+        let (go, goes) = mpsc::channel();
+        let passes = Arc::default();
+        {
+            let mut hub = lock(&over.hub);
+            hub.ruled_by(Arc::new(rules), WITHIN);
+            hub.launched_by(Launched::with("s", tested));
+            let world = World {
+                projects: vec![(None, tree_of_projects())],
+                accounts: Homely::accounts(),
+                ..first_world()
+            };
+            hub.define(world, Some(files.prices()));
+            let slow = SlowGrounds {
+                snapshot: files.registry().current(),
+                began: Mutex::new(began),
+                goes: Mutex::new(goes),
+                passes: Arc::clone(&passes),
+            };
+            hub.place_workers(Arc::clone(&desk), Arc::new(slow));
+            hub.reads_ahead_until(ahead.clone());
+        }
+        let starts = |session: &str, folder: &str| {
+            let start = serde_json::json!({
+                "hook_event_name": "SessionStart",
+                "session_id": session,
+                "cwd": folder,
+                "source": "startup",
+                "model": model("opus").as_str(),
+            });
+            let start = over.hook(&over.token, &start.to_string(), "");
+            rest_of(&start).expect("the start of the session is answered");
+        };
+        starts("s", "/work/shop");
+        let version = format!("{HARNESS_VERSION}: {tested}\r\n");
+        let asks = |tool: &str, id: &str, prompt: &str| {
+            serde_json::json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": "s",
+                "prompt_id": "p1",
+                "cwd": "/work/shop",
+                "tool_name": tool,
+                "tool_use_id": id,
+                "tool_input": { "subagent_type": "reviewer", "prompt": prompt, "model": "opus" },
+            })
+            .to_string()
+        };
+        let call = |tool: &str, id: &str| asks(tool, id, "read it");
+        let command = over.hook(&over.token, &call("Bash", "t0"), &version);
+        rest_of(&command).expect("a call of another tool is answered");
+        for (n, bearer) in [&over.token, &over.key].into_iter().enumerate() {
+            let id = format!("t{}", n + 1);
+            let asked = over.hook(bearer, &call("Agent", &id), &version);
+            assert_eq!(begins.recv_timeout(WAIT), Ok(true), "{id}: a read begins");
+            let beside = over.hook(&over.token, &session_start(&format!("beside-{id}")), "");
+            rest_of(&beside).expect("another hook is answered meanwhile");
+            go.send(()).expect("the read waits");
+            rest_of(&asked).expect("the call is answered");
+            assert_eq!(desk.stands().0, n + 1, "{id}: the router was asked of it");
+            let more = begins.try_iter().count();
+            assert_eq!(more, 0, "{id}: no second read, none that held up the other");
+        }
+        ahead.pass();
+        let late = "were not read in time";
+        for (id, prompt, words, started) in [
+            ("t3", "do what no worker does", "it is denied", 2),
+            ("t4", "read it", late, 3),
+        ] {
+            let asked = over.hook(&over.token, &asks("Agent", id, prompt), &version);
+            assert_eq!(begins.recv_timeout(WAIT), Ok(true), "{id}: a read begins");
+            let answer = rest_of(&asked).expect("the call is answered while its files are read");
+            let answer = String::from_utf8_lossy(&answer).into_owned();
+            assert!(answer.contains(words), "{id}: {answer}");
+            assert_eq!(desk.stands().0, started, "{id}: the workers that started");
+            go.send(()).expect("the read still waits");
+        }
+        assert!(over.said.taken().contains(late), "the daemon says it too");
+        // Its own files were read by then, and the place of another run was not: the router is asked.
+        starts("elsewhere", "/work/till");
+        *lock(&passes) = Some("/work/shop");
+        let ahead = super::super::sources::Hand::default();
+        lock(&over.hub).reads_ahead_until(ahead.clone());
+        let asked = over.hook(&over.token, &call("Agent", "t7"), &version);
+        assert_eq!(
+            begins.recv_timeout(WAIT),
+            Ok(true),
+            "the other place is read"
+        );
+        ahead.pass();
+        let answer = rest_of(&asked).expect("the call is answered meanwhile");
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        assert!(!answer.contains(late), "it is judged: {answer}");
+        assert_eq!(desk.stands().0, 4, "it started");
+        go.send(()).expect("the read of the other place waits");
+        assert!(
+            comes(|| lock(&over.hub).learns_ahead().is_none()),
+            "it is known"
+        );
+        // As many readings are under way as may be, as on a disk that hangs: the next call has none, and its
+        // answer says so. Once they ended a call is judged again.
+        lock(&over.hub).reads_ahead_until(super::super::sources::Hand::default());
+        let mut under_way: Vec<_> = (0..laid::MOST_UNDER_WAY)
+            .map(|n| {
+                let hub = lock(&over.hub);
+                let since = Since {
+                    at: hub.now(),
+                    most: WITHIN,
+                };
+                let input = call("Agent", &format!("hangs-{n}"));
+                let input = Call::of(input.as_bytes()).expect("the call of a worker");
+                let ahead = hub.reads_ahead("claude-code", input, since);
+                let reading = ahead.expect("the router is asked").reading;
+                reading.expect("so many may be under way")
+            })
+            .collect();
+        for (id, is_late, started) in [("t8", true, 5), ("t9", false, 6)] {
+            if !is_late {
+                under_way.drain(..);
+            }
+            let asked = over.hook(&over.token, &call("Agent", id), &version);
+            let answer = rest_of(&asked).expect("the call is answered");
+            let answer = String::from_utf8_lossy(&answer).into_owned();
+            assert_eq!(answer.contains(late), is_late, "{id}: {answer}");
+            assert_eq!(desk.stands().0, started, "{id}: it started");
+        }
+        *lock(&passes) = None;
+        // The worker of a call that no daemon answered started as well, and the drain reads for it. A line
+        // of the daemon is said again after a minute.
+        let minutes = hive_core::time::Duration::from_millis(120_000).expect("two minutes");
+        over.clock.advance(minutes);
+        let stamp = Stamp {
+            at: lock(&over.hub).now(),
+            seed: [0x55; 16],
+        };
+        let note = spool::Note {
+            stated: Some(tested.to_owned()),
+            ..spool::Note::default()
+        };
+        let (home, input) = (over.home.folder(), call("Agent", "t5"));
+        go.send(()).expect("the read of the drain finds it");
+        spool::keep_noted(
+            home,
+            "claude-code",
+            &stamp,
+            &note,
+            input.as_bytes(),
+            &spool::BOUND,
+        )
+        .expect("the hook is kept");
+        let drain = drain_over(&over.home, &over.hub, (over.port, &over.token));
+        assert!(drain.pass().is_ok(), "the drain passes");
+        assert!(comes(|| desk.stands().0 == 7), "its worker is known");
+        let said = over.said.taken();
+        assert!(!said.contains(late), "the job has what was read: {said}");
+        assert_eq!(begins.try_iter().count(), 1, "its files are read once");
+        stop_serving(over.stop, &over.served);
+    }
+
+    /// The rule of the router gives no answer in time to the call of a worker, as where the machine gives its
+    /// thread no time. The hook waits for it with the writer free, so that another one is taken meanwhile, and
+    /// its harness reads what the rule says in the end.
+    #[test]
+    fn a_call_of_a_worker_waits_for_a_late_rule_and_holds_up_no_other_hook() {
+        use super::super::hub::asked::{Launched, WITHIN};
+        use crate::cli::hook::HARNESS_VERSION;
+        use crate::enforce::{Becomes, Spawn, Spawns};
+        use crate::rules::making::{Definitions, NoProfiles};
+        use crate::rules::order::Settings;
+        use hive_core::event::placement::Level;
+
+        struct Late {
+            began: Mutex<mpsc::Sender<()>>,
+            goes: Mutex<mpsc::Receiver<()>>,
+        }
+        impl Spawns for Late {
+            fn becomes(&self, _: &Spawn) -> Option<Becomes> {
+                let _ = lock(&self.began).send(());
+                let _ = lock(&self.goes).recv();
+                Some(Becomes::Refused("the budget is reached".to_owned()))
+            }
+        }
+
+        let over = OverHttp::started("http-again");
+        let ((began, begins), (go, goes)) = (mpsc::channel(), mpsc::channel());
+        let definitions = Definitions {
+            settings: Settings {
+                router: Some(Level::Enforce),
+                ..Settings::default()
+            },
+            rules: Vec::new(),
+        };
+        let late = Late {
+            began: Mutex::new(began),
+            goes: Mutex::new(goes),
+        };
+        let started = Rules::start_with(
+            over.home.folder(),
+            Ok(definitions),
+            Arc::new(NoProfiles),
+            false,
+            Arc::new(late),
+        );
+        let (rules, _) = started.expect("the asker of the test starts");
+        let rules = Arc::new(rules);
+        let (tested, _) = hive_claude::versions::TESTED[0];
+        {
+            let mut hub = lock(&over.hub);
+            hub.ruled_by(Arc::clone(&rules), Duration::from_millis(1));
+            hub.launched_by(Launched::with("s", tested));
+        }
+        let takes = |session: &str| {
+            let start = over.hook(&over.token, &session_start(session), "");
+            rest_of(&start).expect("the start of a session is answered");
+        };
+        takes("s");
+        let called = || {
+            let log = over.log();
+            log.iter()
+                .filter(|(kind, ..)| kind == "tool.called")
+                .count()
+        };
+        let call = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "s",
+            "prompt_id": "p1",
+            "cwd": "/work/shop",
+            "tool_name": "Agent",
+            "tool_use_id": "t1",
+            "tool_input": { "subagent_type": "reviewer", "prompt": "read it" },
+        });
+        let version = format!("{HARNESS_VERSION}: {tested}\r\n");
+        let asked = over.hook(&over.token, &call.to_string(), &version);
+        assert_eq!(begins.recv_timeout(WAIT), Ok(()), "the rule is asked");
+        takes("beside");
+        assert_eq!(called(), 0, "nothing is written of the call yet");
+        lock(&over.hub).ruled_by(rules, WITHIN);
+        drop(go);
+        let answer = rest_of(&asked).expect("the call is answered");
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        assert!(answer.contains("the budget is reached"), "{answer}");
+        assert_eq!(called(), 1, "it is taken once");
         stop_serving(over.stop, &over.served);
     }
 
