@@ -1617,13 +1617,15 @@ fn every_line_of_every_recording_is_known_and_says_what_its_type_can_say() {
 }
 
 /// The importer's table names each shape that a release wrote. One that it gains is read here, or
-/// it is passed over for a reason that is written down.
+/// it is passed over for a reason that is written down. This list may name a kind before that table
+/// does, since each is the list of a block of its own and changes in a change of its own.
 #[test]
 fn every_shape_that_the_importer_knows_has_a_reading_here() {
     const READ: [&str; 4] = ["assistant", "attachment", "system", "user"];
     let shapes: BTreeSet<&str> = SHAPES.iter().map(|(kind, _, _)| *kind).collect();
     let here: BTreeSet<&str> = PASSED.iter().map(|(kind, _)| *kind).chain(READ).collect();
-    assert_eq!(shapes, here);
+    let missing: Vec<&&str> = shapes.difference(&here).collect();
+    assert!(missing.is_empty(), "no reading here of {missing:?}");
     assert_eq!(here.len(), PASSED.len() + READ.len(), "each stands once");
 }
 
