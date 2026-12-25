@@ -12,6 +12,7 @@
 //! |---|---|
 //! | [`install`] | `binary`, `marks`, `logon` |
 //! | [`store`] | `home`, `database`, `bodies` |
+//! | [`vault`] | `vault` |
 //! | [`daemon`] | `daemon`, `web`, `harness.claude-code.roundtrip` |
 //! | [`harness`] | `harness.claude-code.version`, `harness.claude-code.hooks` |
 //! | [`super::leftover`] | `harness.claude-code.leftover` |
@@ -20,7 +21,7 @@
 //!
 //! | Check | Needs |
 //! |---|---|
-//! | `database`, `bodies`, `import` | `home` |
+//! | `database`, `bodies`, `vault`, `import` | `home` |
 //! | `web` | `daemon` |
 //! | `harness.claude-code.roundtrip` | `daemon`, `database` |
 
@@ -30,6 +31,7 @@ pub mod import;
 pub mod install;
 pub mod store;
 pub mod system;
+pub mod vault;
 
 use std::fs;
 use std::panic::{self, AssertUnwindSafe};
@@ -89,12 +91,13 @@ impl Given<'_> {
 pub type Run = fn(&Given<'_>, &[Check]) -> Check;
 
 /// The table, in order.
-pub const TABLE: [(Id, Run); 17] = [
+pub const TABLE: [(Id, Run); 18] = [
     (Id::Binary, install::binary),
     (Id::Marks, install::marks),
     (Id::Home, store::home),
     (Id::Database, store::database),
     (Id::Bodies, store::bodies),
+    (Id::Vault, vault::vault),
     (Id::Daemon, daemon::daemon),
     (Id::Logon, install::logon),
     (Id::Web, daemon::web),

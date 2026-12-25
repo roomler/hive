@@ -54,6 +54,7 @@ fn a_clean_home_is_green() {
         Id::Home,
         Id::Database,
         Id::Bodies,
+        Id::Vault,
         Id::Daemon,
         Id::Roundtrip,
         Id::Hooks,
