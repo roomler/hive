@@ -28,8 +28,11 @@
 //!   placement there is refused, and says so.
 //! - **A budget that nobody could weigh**, as one of an account while nobody knows which one the session
 //!   starts on, refuses a launch at `enforce`, with what helps, since the session could pass it and nobody
-//!   would hold it. Nothing is recorded of that. At `advise` the launch goes: the decision names the kind of
-//!   the budget, and the words say it ([`Launch::unasked`]).
+//!   would hold it. So does a run above the launch of whose project Hive could read no file, since that file
+//!   may give the run a cap ([`Known::uncapped`]). Where nobody knows the folder of that run for a value of the
+//!   vault in its path, no wait mends that, and the launch goes and says so. Nothing is recorded of any of
+//!   these. At `advise` the launch goes: the decision names the kind of the budget, and the words say it
+//!   ([`Launch::unasked`]).
 //! - **What the session is not held to** is never left unsaid ([`Launch::unasked`]): that no budget holds it,
 //!   and at `advise` that a budget which is not reached stops none of its workers.
 //! - **What the session may spend** goes with it ([`Left`]), so that its harness stops it there. What nobody
@@ -46,7 +49,7 @@ use std::collections::BTreeSet;
 use hive_core::cost::Money;
 use hive_core::event::budget::{BudgetWork, Reached};
 use hive_core::event::placement::{Decided, Level};
-use hive_core::id::PersonId;
+use hive_core::id::{PersonId, ProjectId};
 use hive_core::placement::{AccountRef, DialSetting, Placement, Tier, TierSource};
 use hive_core::time::Timestamp;
 use hive_registry::problem::Problem;
@@ -75,6 +78,9 @@ pub struct Known<'a> {
     pub request: &'a Request,
     /// Whether the launch opens its run, so that the log holds nothing of that run yet.
     pub opens: bool,
+    /// The budget that the launch gives its run, where it gives one. It is one of [`Limits::budgets`], and the
+    /// log does not hold it yet.
+    pub gives: Option<Budget>,
     /// The tier that the person named for the launch, and who that is.
     pub named: Option<(Tier, PersonId)>,
     /// The router of the project's policy, or why its files make a launch wait.
@@ -88,10 +94,78 @@ pub struct Known<'a> {
     pub limits: &'a Limits<'a>,
     /// What the project files say, so that a refusal names the file that refuses.
     pub files: &'a [Limited],
+    /// The projects of runs above the launch of which Hive could read no file. The words with a launch that goes
+    /// all the same say them beside [`Launch::unasked`].
+    pub uncapped: &'a [Uncapped],
     /// Whether an account is the one that the person's own profile holds, as far as anybody knows.
     pub own: &'a dyn Fn(&AccountRef) -> bool,
     /// The model whose price [`Limits::price`] says for one that has none of its own.
     pub price_by: &'a dyn Fn(&DialSetting) -> Option<DialSetting>,
+}
+
+/// A project of runs above a launch of which Hive could read no file, so that nobody knows whether one gives each
+/// of its runs a cap.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Uncapped {
+    /// The project.
+    pub project: ProjectId,
+    /// The folders of this node in which those runs work. Hive looked for a file of the project from there.
+    pub looked: BTreeSet<String>,
+    /// Whether one of the runs works in a folder that nobody knows, since its path holds a value of the vault. A
+    /// file may stand there, and the launch is not refused for it.
+    pub hidden: bool,
+    /// Whether one of the runs works on another node.
+    pub elsewhere: bool,
+}
+
+impl Uncapped {
+    /// The project, of whose runs above a launch nobody knows yet where they work.
+    pub fn of(project: ProjectId) -> Self {
+        Self {
+            project,
+            looked: BTreeSet::new(),
+            hidden: false,
+            elsewhere: false,
+        }
+    }
+
+    /// Why nobody knows whether such a run has a cap, and what helps.
+    fn why(&self) -> String {
+        let mut said = vec![format!(
+            "a run above this one is of the project {}, of which Hive could read no file, so nobody knows whether that run has a cap.",
+            self.project
+        )];
+        if !self.looked.is_empty() {
+            said.push(format!(
+                "Hive looked in {}, where it works, and above. Once a file .hive/project.toml there declares the project you can launch this again.",
+                folders(&self.looked)
+            ));
+        }
+        if self.elsewhere {
+            said.push(
+                "It works on another machine, whose files Hive does not read here.".to_owned(),
+            );
+        }
+        if said.len() == 1 {
+            said.push("Hive does not know in which folder it works.".to_owned());
+        }
+        said.push("You can launch this into a run of its own.".to_owned());
+        said.join(" ")
+    }
+}
+
+/// The most folders that are named in one sentence.
+const MOST_NAMED: usize = 3;
+
+/// Folders in words.
+fn folders(of: &BTreeSet<String>) -> String {
+    let named: Vec<&str> = of.iter().take(MOST_NAMED).map(String::as_str).collect();
+    let more = match of.len().saturating_sub(MOST_NAMED) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    let word = if of.len() == 1 { "folder" } else { "folders" };
+    format!("the {word} {}{more}", named.join(" and "))
 }
 
 /// A launch to make.
@@ -254,6 +328,7 @@ impl Asks<'_> {
             files: self.known.files,
             limits: self.known.limits,
             price_by: self.known.price_by,
+            gives: self.known.gives,
         }
     }
 
@@ -352,14 +427,18 @@ impl Asks<'_> {
         let mut why = Vec::new();
         if holding.account == OfAccount::Unknown {
             why.push(
-                "a budget stands on an account, and nobody knows on which account this session starts. You can take that budget away.",
+                "a budget stands on an account, and nobody knows on which account this session starts. You can take that budget away."
+                    .to_owned(),
             );
         }
         if holding.runs == OfRuns::Unknown {
             why.push(
-                "a run above this one is not known, so nobody knows whether it has a budget. You can launch this into a run of its own.",
+                "a run above this one is not known, so nobody knows whether it has a budget. You can launch this into a run of its own."
+                    .to_owned(),
             );
         }
+        let uncapped = self.known.uncapped.iter().filter(|one| !one.hidden);
+        why.extend(uncapped.map(Uncapped::why));
         (!why.is_empty()).then(|| {
             NoLaunch::saying(format!(
                 "Hive launches nothing here, since nobody could hold the session to each budget: {} Or you write the level advise into the file {FILE} in the home of Hive, where such a launch goes and says so.",
@@ -384,7 +463,7 @@ impl Asks<'_> {
             );
         }
         let budgets = self.budgets(holding);
-        if budgets.is_empty() && said.is_empty() {
+        if budgets.is_empty() && said.is_empty() && self.known.uncapped.is_empty() {
             said.push("No budget holds this session, so nothing stops what it spends.".to_owned());
         }
         // A reached budget refuses a worker at `advise` too (`super::worker`).
@@ -529,7 +608,9 @@ impl Asks<'_> {
     ) -> NoLaunch {
         let known = self.known;
         let of_run = known.request.run.map(Place::Run);
-        let is_written = !(known.opens && of_run == Some(bound.standing.budget.place));
+        let budget = bound.standing.budget;
+        let is_written =
+            !(known.opens && of_run == Some(budget.place)) && known.gives != Some(budget);
         let refusal = || Refusal::new(BudgetWork::Launch, tier, bound, left_out, known.limits.zone);
         NoLaunch {
             record: is_written.then(|| Box::new(refusal())),

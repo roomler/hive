@@ -147,6 +147,8 @@ struct Desk {
     folder: bool,
     /// Whether each run above the one of the launch is known.
     is_whole: bool,
+    /// The projects of the runs above of which no file was read.
+    uncapped: Vec<Uncapped>,
 }
 
 impl Desk {
@@ -173,6 +175,7 @@ impl Desk {
             waits: None,
             folder: true,
             is_whole: true,
+            uncapped: Vec::new(),
         }
     }
 
@@ -275,6 +278,7 @@ impl Desk {
             level: self.level,
             request: &request,
             opens: self.opens,
+            gives: None,
             named: self.named.map(|tier| (tier, person())),
             router: self.waits.as_ref().map_or(Ok(&rules), Err),
             state: &State::new(
@@ -304,6 +308,7 @@ impl Desk {
                 price: &price,
             },
             files: &files,
+            uncapped: &self.uncapped,
             own: &|account| {
                 let own = self.own.map(|n| accounts()[n]);
                 own.is_some_and(|own| *account == AccountRef::Listed { account: own })
@@ -905,6 +910,75 @@ fn at_enforce_a_budget_that_nobody_could_weigh_refuses_a_launch_with_what_helps(
             assert_eq!((no.record, no.since), (None, None), "{says}");
         }
     }
+}
+
+/// A run above the launch may have a cap that only a file says which Hive could not read.
+#[test]
+fn a_run_above_of_whose_project_no_file_was_read_refuses_a_launch_at_enforce_with_its_folder() {
+    let other = ProjectId::new(at(), [2; RANDOM_BYTES]);
+    let of = |looked: &[&str], elsewhere| Uncapped {
+        looked: looked.iter().map(|one| (*one).to_owned()).collect(),
+        elsewhere,
+        ..Uncapped::of(other)
+    };
+    let desk = |level, one: &Uncapped| Desk {
+        uncapped: vec![one.clone()],
+        ..Desk::new(level)
+    };
+    let own = "You can launch this into a run of its own.";
+    for (one, says) in [
+        (
+            of(&["/work/till"], false),
+            "Hive looked in the folder /work/till, where it works, and above. Once a file .hive/project.toml there declares the project you can launch this again.",
+        ),
+        (
+            of(&["/a", "/b", "/c", "/d", "/e"], false),
+            "Hive looked in the folders /a and /b and /c and 2 more, where it works",
+        ),
+        (
+            of(&[], true),
+            "It works on another machine, whose files Hive does not read here.",
+        ),
+        (
+            of(&[], false),
+            "Hive does not know in which folder it works.",
+        ),
+    ] {
+        let no = desk(Level::Enforce, &one).refused();
+        let why = format!("a run above this one is of the project {other}, of which Hive");
+        for says in [
+            why.as_str(),
+            says,
+            own,
+            "the level advise into the file rules.toml",
+        ] {
+            assert!(no.words.contains(says), "{says}: {}", no.words);
+        }
+        let is_nowhere = no.words.contains("Hive does not know");
+        assert_eq!(is_nowhere, one == Uncapped::of(other), "{}", no.words);
+        assert_eq!((no.record, no.since), (None, None), "{says}");
+        // At any other level it goes, and whoever adds the words of it says that nobody knows of a budget.
+        for level in [Level::Shadow, Level::Advise] {
+            let launch = desk(level, &one).launched();
+            assert_eq!(
+                (launch.unasked, launch.left),
+                (None, Left::Unheld),
+                "{says}"
+            );
+        }
+    }
+    // Where nobody knows the folder for a value in its path the launch goes, and says no more than is known.
+    let hidden = Uncapped {
+        hidden: true,
+        ..of(&["/work/till"], true)
+    };
+    assert_eq!(desk(Level::Enforce, &hidden).launched().unasked, None);
+    // A budget that is reached refuses it first, and the log has that.
+    let reached = Desk {
+        uncapped: vec![Uncapped::of(other)],
+        ..Desk::budget(Level::Enforce, 120, 0)
+    };
+    assert!(reached.refused().record.is_some());
 }
 
 /// Whoever launches reads what the session is not held to, and at `enforce` nothing where a budget holds it. There
