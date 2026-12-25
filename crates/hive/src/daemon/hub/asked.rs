@@ -522,7 +522,7 @@ fn two_hooks_of_one_firing_write_one_decision_and_both_get_its_answer() {
 }
 
 /// What a rule of a test does where a call is about to run.
-enum Does {
+pub(crate) enum Does {
     /// It never matches.
     Nothing,
     /// It says of which tool it is asked, and does not match.
@@ -639,7 +639,7 @@ fn a_call_that_the_list_does_not_answer_is_decided_as_its_rules_declare() {
 }
 
 /// A list whose first rule fails closed or open, and whose second does `does` at a call.
-fn first_and(home: &Home, first: Unreachable, does: Does) -> Arc<Rules> {
+pub(crate) fn first_and(home: &Home, first: Unreachable, does: Does) -> Arc<Rules> {
     let rules = ruled(home, Definitions::default());
     let toy = |name: &str, unreachable, does| -> Arc<dyn Rule> {
         Arc::new(Toy {

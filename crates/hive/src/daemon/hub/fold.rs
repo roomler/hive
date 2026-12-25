@@ -95,7 +95,8 @@
 //!   the lock of the projections (`fold/before.rs`), brings the group back into the projections
 //!   (`Followers::back`), removes its rows in the same job, takes the tree, what stands open, the inbox and the ledger
 //!   again from the projections and observes the input again, so that the ingest files it as it
-//!   would have before the fold and writes no second start. The hub keeps a screen of the hashes
+//!   would have before the fold and writes no second start. The job of a hook leaves the writer to others
+//!   while those events are read, and the later hooks of its run wait behind it (`fold/line.rs`). The hub keeps a screen of the hashes
 //!   of the keys of the folded groups ([`Hashes`]), read at the start in one pass
 //!   ([`Joined::know`]), changed by the count of each job of the writer that folds or brings back
 //!   once the store keeps it ([`Counted`], [`Counts`]), and read again after each rebuild that
@@ -134,6 +135,7 @@ use hive_api::server::rows::{EMPTY_SESSIONS, FORMAT, Making, Named, SESSIONS, of
 use hive_core::clock::Clock;
 use hive_core::event::Event;
 use hive_core::id::{AgentId, NodeId, RunId, SessionId};
+use hive_core::name::HarnessName;
 use hive_core::spine::Project;
 use hive_core::time::{Duration, Timestamp};
 use hive_orch::timers::book::Book;
@@ -149,10 +151,13 @@ use hive_store::sqlite::SqliteStore;
 use sha2::{Digest as _, Sha256};
 
 use self::before::Before;
+use self::line::{Asks, Cell, Gives, Line, Look, Reads};
 pub(super) use self::ready::{Call, RowsOfCall};
 pub use self::ready::{Ready, Wanted, lend};
 use super::turn::{Apart, with_the_turn_kept};
-use super::{Beside, Given, Hub, Parts, Seed, Took, Viewed, Viewing, Waiting, lock, projected};
+use super::{
+    Beside, Given, Hub, Parts, Seed, Took, Viewed, Viewing, Waiting, Writes, lock, projected,
+};
 use crate::daemon::listen::CLOSE_EVERY;
 use crate::daemon::memory::GivesBack;
 use crate::daemon::placing::kept::Moved;
@@ -162,6 +167,7 @@ use crate::daemon::taken::HOLD_MS;
 use crate::scheduler::Scheduler;
 
 mod before;
+pub(super) mod line;
 mod ready;
 
 /// The most groups whose rows one job of the writer removes, so that a rebuild that brings back
@@ -252,6 +258,8 @@ pub(super) struct Fold<S> {
     /// The log as it was last committed, on a connection of its own, from which the jobs read the
     /// events of the groups that they bring back (`fold/before.rs`).
     pub(super) log: Arc<dyn Reader + Send + Sync>,
+    /// The hooks that wait for the events of a session that comes back (`fold/line.rs`).
+    line: Arc<Line<S>>,
     /// Where the tick of the ends stands.
     pub(super) ticks: Ticks,
     /// What a test does at each place of a step at which something may come ([`Between`]).
@@ -281,6 +289,8 @@ pub(super) enum Place {
     Follows,
     /// Of such a catch up: the projections took the log.
     Followed,
+    /// Of a session that comes back (`fold/line.rs`): its events are read, and its hooks go next.
+    Read,
 }
 
 /// Where the search of a round of steps of the fold stands: the groups that
@@ -330,6 +340,7 @@ impl<S> Fold<S> {
             search: Arc::default(),
             seed,
             log,
+            line: Arc::default(),
             ticks: Ticks::default(),
             #[cfg(test)]
             between: None,
@@ -1784,7 +1795,73 @@ where
             rows_of: fold.rows_of,
             mark: fold.mark,
             counts: Counts::of(&fold.joined),
+            read: Arc::default(),
         })
+    }
+
+    /// The look of the job of a hook of `harness` with the input `body`, which `gives` anything or not, at its
+    /// session, with the way back of the job: the job then waits for the events of a session that folded
+    /// while the writer goes on (`fold/line.rs`).
+    pub(super) fn look_at(
+        &self,
+        back: &Back<S>,
+        harness: &HarnessName,
+        body: &Arc<Vec<u8>>,
+        gives: Gives,
+    ) -> Option<Look<S>> {
+        let fold = self.fold.as_ref()?;
+        let reads = Reads {
+            projections: back.projections.clone(),
+            log: Arc::clone(&back.log),
+            joined: Arc::clone(&back.joined),
+            mark: back.mark,
+            #[cfg(test)]
+            between: fold.between.clone(),
+        };
+        Some(Look {
+            harness: harness.clone(),
+            body: Arc::clone(body),
+            line: Arc::clone(&fold.line),
+            asks: Asks {
+                gives,
+                viewed: Arc::clone(&self.viewed),
+                reads,
+                cell: Arc::clone(&back.read),
+            },
+        })
+    }
+
+    /// What the stop calls before the writer of the store ends, without the lock of the hub: the hooks that
+    /// wait for the events of a folded session go to the writer, and it returns once the writer took them
+    /// (`fold/line.rs`).
+    pub fn lets_its_line_go(&self) -> impl FnOnce() + Send + use<S> {
+        let line = self.fold.as_ref().map(|fold| Arc::clone(&fold.line));
+        let keeper = match &self.writes {
+            Writes::Kept(keeper) => Some(Arc::clone(keeper)),
+            Writes::Own(_) | Writes::Gone => None,
+        };
+        move || {
+            if let Some((line, keeper)) = line.zip(keeper) {
+                line.let_go(&keeper);
+            }
+        }
+    }
+
+    /// Has a test do `read` each time the events of a folded session are read, before its hooks go on.
+    #[cfg(test)]
+    pub(crate) fn once_read(&mut self, read: impl Fn() + Send + Sync + 'static) {
+        let fold = self.fold.as_mut().expect("the hub folds");
+        fold.between = Some(Arc::new(move |place| {
+            if place == Place::Read {
+                read();
+            }
+        }));
+    }
+
+    /// How many hooks wait in the line of those whose session comes back.
+    #[cfg(test)]
+    pub(crate) fn its_line(&self) -> usize {
+        (self.fold.as_ref()).map_or(0, |fold| fold.line.waiting())
     }
 
     /// Whether the last step of the fold left groups that ended past the hold to the next step, or
@@ -1936,6 +2013,8 @@ pub(super) struct Back<S> {
     /// What the job's removals change of the keys of the store, which the settle of the job hands
     /// to the screen ([`Back::settle`]).
     pub(super) counts: Counts,
+    /// What was read before the job began, where it waited for it (`fold/line.rs`).
+    read: Cell,
 }
 
 impl<S> Back<S> {
@@ -2021,7 +2100,11 @@ impl<S> Back<S> {
             found.extend(self.joined.found(key)?.into_iter().map(|at| at.group));
         }
         let rows = self.joined.as_ref();
-        let mut before = Before::new();
+        let read = lock(&self.read).take();
+        let mut before = match read {
+            Some(read) => read.still(self.log.as_ref())?,
+            None => Before::new(),
+        };
         let mut projections = before.read_for(
             &self.projections,
             self.log.as_ref(),
