@@ -982,10 +982,7 @@ fn every_payload_shape_maps_to_its_events() {
         (
             subagent_stop(),
             vec![(
-                Data::AgentFinished(agent::Finished {
-                    outcome: AgentOutcome::Done,
-                    worker: Some(the_worker()),
-                }),
+                Data::AgentFinished(agent::Finished::of(AgentOutcome::Done, Some(the_worker()))),
                 Id::Keyed(WORKER),
             )],
         ),

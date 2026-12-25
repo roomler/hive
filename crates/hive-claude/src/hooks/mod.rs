@@ -1396,10 +1396,7 @@ impl Place<'_> {
             return;
         };
         let id = self.keyed::<agent::Finished>(&worker.harness_id);
-        let finished = agent::Finished {
-            outcome: AgentOutcome::Done,
-            worker: Some(worker),
-        };
+        let finished = agent::Finished::of(AgentOutcome::Done, Some(worker));
         write(observed, self.of_worker(id, finished.into(), agent));
     }
 

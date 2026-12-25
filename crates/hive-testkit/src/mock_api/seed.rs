@@ -702,10 +702,7 @@ pub fn events() -> Vec<String> {
                 session: None,
                 ..s3.clone()
             },
-            agent::Finished {
-                outcome: AgentOutcome::Done,
-                worker: None,
-            },
+            agent::Finished::of(AgentOutcome::Done, None),
         ),
         made(
             next(43),
@@ -875,10 +872,7 @@ pub fn events() -> Vec<String> {
             next(50),
             50,
             lead,
-            agent::Finished {
-                outcome: AgentOutcome::Done,
-                worker: None,
-            },
+            agent::Finished::of(AgentOutcome::Done, None),
         ),
         made(
             next(54),
