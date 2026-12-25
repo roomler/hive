@@ -32,6 +32,9 @@
 //! from the log; `hive import check <dir>` reads a corpus without the daemon and prints, for each
 //! shape of line, how many lines the importer read, passed over or did not know ([`command`]).
 //!
+//! The archives of the tools that Hive replaces are read by [`archive`], which gives what they hold
+//! and appends nothing yet.
+//!
 //! Before the watch of processes takes a session of Claude Code as lost, the daemon asks the list
 //! of background sessions of the harness whether its supervisor holds it ([`background`]).
 //!
@@ -41,6 +44,7 @@
 
 #[cfg(test)]
 mod against;
+pub mod archive;
 pub mod background;
 pub mod command;
 pub mod find;
