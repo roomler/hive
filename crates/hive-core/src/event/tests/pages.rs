@@ -504,6 +504,25 @@ const LISTS: &[List] = &[
     },
     List {
         page: "docs/concepts/event.md",
+        place: "the row of turn, column Carries",
+        form: Form::Text(
+            "how much work goes on in the `background` of the session by its kind, a `command`, a `worker`, a `monitor`, a `workflow`, a `teammate`, a `cloud_session`, a `tool_task` or an `other`, and how many `timed_prompts` wait in it",
+        ),
+        words: &[
+            ("`command`", "command"),
+            ("`worker`", "worker"),
+            ("`monitor`", "monitor"),
+            ("`workflow`", "workflow"),
+            ("`teammate`", "teammate"),
+            ("`cloud_session`", "cloud_session"),
+            ("`tool_task`", "tool_task"),
+            ("`other`", "other"),
+        ],
+        of: "BackgroundKind",
+        values: values::<crate::event::turn::BackgroundKind>,
+    },
+    List {
+        page: "docs/concepts/event.md",
         place: "the row of rule, column Carries",
         form: Form::Text(
             "what the rule `asked`: `allow`, `deny`, `hold`, `rewrite`, `raise`, `add_context` or `template`",

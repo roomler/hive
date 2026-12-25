@@ -450,7 +450,7 @@
           "$ref": "#/$defs/AgentId"
         },
         "data": {
-          "$ref": "#/$defs/turn.ended"
+          "$ref": "#/$defs/turn.ended.v1"
         },
         "kind": {
           "const": "turn.ended"
@@ -466,6 +466,40 @@
         },
         "version": {
           "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "run",
+        "agent",
+        "session",
+        "turn"
+      ]
+    },
+    {
+      "properties": {
+        "agent": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "data": {
+          "$ref": "#/$defs/turn.ended"
+        },
+        "kind": {
+          "const": "turn.ended"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "turn": {
+          "$ref": "#/$defs/TurnId"
+        },
+        "version": {
+          "const": 2
         }
       },
       "required": [
@@ -3608,6 +3642,51 @@
         }
       ]
     },
+    "BackgroundKind": {
+      "description": "What a harness runs in the background of a session.\n\nSerialised as `\"command\"`, `\"worker\"`, `\"monitor\"`, `\"workflow\"`, `\"teammate\"`, `\"cloud_session\"`,\n`\"tool_task\"` or `\"other\"`.",
+      "oneOf": [
+        {
+          "description": "A command of a shell.",
+          "type": "string",
+          "const": "command"
+        },
+        {
+          "description": "A worker of the agent.",
+          "type": "string",
+          "const": "worker"
+        },
+        {
+          "description": "Something that is watched, whose news wake the agent.",
+          "type": "string",
+          "const": "monitor"
+        },
+        {
+          "description": "A workflow of the harness's own.",
+          "type": "string",
+          "const": "workflow"
+        },
+        {
+          "description": "An agent beside this one, in a team of the harness's own.",
+          "type": "string",
+          "const": "teammate"
+        },
+        {
+          "description": "A session on a machine of the provider.",
+          "type": "string",
+          "const": "cloud_session"
+        },
+        {
+          "description": "Work that a tool of a server began and that goes on after its call.",
+          "type": "string",
+          "const": "tool_task"
+        },
+        {
+          "description": "Work of a kind that the adapter does not know.",
+          "type": "string",
+          "const": "other"
+        }
+      ]
+    },
     "Billing": {
       "description": "What one request was billed under, beside its counts of tokens: the conditions that the vendor\nprices it by, its uses that are no tokens, and whether those uses are reported. A leaf type,\nwhich the model-request event carries beside [`TokenCounts`](super::TokenCounts).\n\nA vendor prices one model differently by speed, by where the inference ran and by batch, and\ncharges for uses such as a web search, which it counts per request beside the tokens. A\ncondition is a name and a setting, such as `speed` and `fast` or `inference_geo` and `us`. A\nuse is a unit and a count above zero, such as `web_search_requests` and `2`. Each is named as\nthe harness reports it, in printable text without spaces, as an [`ExternalId`] is. The adapter\nwrites what the harness reported and judges nothing, so a standard setting is written like any\nother. The price table decides what each one costs.\n\nA source that sees a request but not its uses says that its uses are not reported\n([`Billing::with_uses_unreported`]), as telemetry does for a side request of the harness whose\nfee stands on no line it reads. The uses it lists are then not all the uses of the request, and\nits cost is unknown ([`CostError::UsesUnreported`]): never a known cost from uses that nobody\ncounted. A billing made by [`Billing::new`] reports its uses, as every billing did before the\nmember was added.\n\nConditions are sorted by name with each name once, and uses by unit with each unit once, so\nthat one billing has one spelling. A condition or a unit that a vendor adds later is one more\nvalue, and no new version of any kind. Serialised as\n`{\"conditions\":[{\"name\":\"speed\",\"setting\":\"fast\"}],\"uses\":[{\"unit\":\"web_search_requests\",\"count\":2}]}`,\nand with `\"uses_unreported\":true` after the uses where they are not reported. A billing whose\nuses are reported is written without the member, as it was before.",
       "type": "object",
@@ -5508,6 +5587,29 @@
       "minLength": 1,
       "pattern": "^[^\\u{0}]+$"
     },
+    "GoesOn": {
+      "description": "What goes on or waits in a session after a turn of it, as the harness counted it at the end of that\nturn. A leaf type.\n\nIt holds counts and the words of a closed list alone: no command, no description, no prompt, no name and\nno id of the harness. Serialised as\n`{\"background\":[{\"kind\":\"command\",\"count\":1},{\"kind\":\"worker\",\"count\":2}],\"timed_prompts\":0}`.",
+      "type": "object",
+      "properties": {
+        "background": {
+          "description": "The work in the background of the session that the harness counts, each kind once and in the order of\nthe kinds. An empty list says that it counted none.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/InBackground"
+          },
+          "uniqueItems": true
+        },
+        "timed_prompts": {
+          "description": "How many prompts wait in the session for their time, those that come once and those that come again.",
+          "$ref": "#/$defs/Count"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "background",
+        "timed_prompts"
+      ]
+    },
     "GrantDenyReason": {
       "description": "The schema of the reason of the second version of `secret.denied`, which this build writes for\na reason of a grant alone: a grant that was revoked, or one that does not name the handle.",
       "oneOf": [
@@ -5756,6 +5858,25 @@
           "type": "string",
           "const": "own_session"
         }
+      ]
+    },
+    "InBackground": {
+      "description": "How much work of one kind goes on in the background of a session. Serialised as\n`{\"kind\":\"command\",\"count\":1}`.",
+      "type": "object",
+      "properties": {
+        "count": {
+          "description": "How much of it there is.",
+          "$ref": "#/$defs/CountFrom1"
+        },
+        "kind": {
+          "description": "The kind of the work.",
+          "$ref": "#/$defs/BackgroundKind"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "count"
       ]
     },
     "Input": {
@@ -12326,7 +12447,26 @@
       ]
     },
     "turn.ended": {
-      "description": "`turn.ended`: a turn finished, was interrupted, or its session ended under it.\n\nThe actor is none, a person, an agent, a schedule or a rule. Where its `cause` is `finished` or\n`session_ended`, the actor is none. Where its `cause` is `interrupted`, the actor is none, a\nperson, an agent, a schedule or a rule: who interrupted it, where the harness says. The kind has\nno key: one source writes it for its occurrence, the one that the adapter of the harness names.\nSerialised as `{\"cause\":{\"kind\":\"interrupted\"}}`.",
+      "description": "`turn.ended`: a turn finished, was interrupted, or its session ended under it.\n\nThe actor is none, a person, an agent, a schedule or a rule. Where its `cause` is `finished` or\n`session_ended`, the actor is none. Where its `cause` is `interrupted`, the actor is none, a\nperson, an agent, a schedule or a rule: who interrupted it, where the harness says. The kind has\nno key: one source writes it for its occurrence, the one that the adapter of the harness names.\n\nThe second version says what the harness counted at the end of a turn that finished: the work that\ngoes on in the background of the session, and the prompts that wait in it for their time\n([`GoesOn`]). An end is written in the lowest version that holds it, so one that does not say it is\nwritten in the first, byte for byte as before the second. That it is not said never means that\nnothing goes on. Serialised as `{\"cause\":{\"kind\":\"interrupted\"}}`, and in the second version as\n`{\"cause\":{\"kind\":\"finished\"},\"goes_on\":{\"background\":[{\"kind\":\"command\",\"count\":1}],\"timed_prompts\":0}}`.",
+      "type": "object",
+      "properties": {
+        "cause": {
+          "description": "Why the turn ended.",
+          "$ref": "#/$defs/TurnEndCause"
+        },
+        "goes_on": {
+          "description": "What goes on or waits in the session after the turn, or `None` where the harness did not say. It\nstands only in the second version, which this build writes for an end that has it alone.",
+          "$ref": "#/$defs/GoesOn"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "cause",
+        "goes_on"
+      ]
+    },
+    "turn.ended.v1": {
+      "description": "The first version of `turn.ended`, which this build writes for every end that does not say what goes on\nafter it and reads through the upcast of the second. Serialised as `{\"cause\":{\"kind\":\"interrupted\"}}`.",
       "type": "object",
       "properties": {
         "cause": {
