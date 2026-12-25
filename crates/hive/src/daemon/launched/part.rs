@@ -39,8 +39,10 @@
 //! found it. Where an end of the session stands already, by the rule of the tree, the part writes none. One that
 //! stands no more, since the session went on after it, counts for nothing, but where it was a stop that no
 //! person prompted the session after: a line that came after the record of the stop takes that back, and the
-//! session then ends `stopped` once more, by who stopped it. The part lets go of no session that ended or was
-//! stopped before an end of it stands in the log, and an end that the log does not take holds up no other. A
+//! session then ends `stopped` once more, by who stopped it. So it does while the part stops it, or a stop of it
+//! is kept that no person took back, whatever came after the record of that stop: the first hook of a session
+//! that was stopped as it started, or the end that a hook of the stopped harness told, which then counts for
+//! nothing. The part lets go of no session that ended or was stopped before an end of it stands in the log, and an end that the log does not take holds up no other. A
 //! session that somebody resumed by hand in a terminal runs in a process that no keeper holds: the part writes
 //! no loss of it, and the daemon's watch of the processes that the hooks name says when it ends.
 //!
@@ -1814,6 +1816,19 @@ fn not_begun_in(folder: &Path, sessions: &Path, diagnostics: &Diagnostics) -> Ve
     acts
 }
 
+/// The event that records the last stop kept in `folder` ([`PENDING`]) which no later prompt of a person took back:
+/// the end of the session is what that stop meant, until it is done or given up.
+fn stop_meant(folder: &Path) -> Option<EventId> {
+    places_in(&folder.join(PENDING))
+        .iter()
+        .filter_map(|(_, path)| pending_at(path).ok())
+        .fold(None, |meant, pending| match pending {
+            Pending::Stop { event } => Some(event),
+            Pending::Prompt { person: true, .. } => None,
+            Pending::Prompt { .. } => meant,
+        })
+}
+
 /// Whether a stop ended the session in `folder` before the part started: a stop of it is kept, and
 /// its keeper, which wrote the stream, is gone.
 fn ended_by_a_stop(folder: &Path) -> bool {
@@ -2581,11 +2596,17 @@ impl Hands {
     }
 
     /// Whether an ended thread of `session` left a stop to the next one that no later prompt of a person
-    /// took back.
+    /// took back. A prompt that is recorded and not yet given to a thread counts too, by its file.
     fn stop_left(&self, session: SessionId) -> bool {
-        let left = self.left_in(session);
-        last_stop(&left).is_some_and(|stop| {
-            !left[stop..]
+        let Some(left) = self.left.get(&session) else {
+            return false;
+        };
+        let kept = self.worker.kept_in(session);
+        let stop = kept
+            .iter()
+            .rposition(|act| matches!(act.what, What::Stop(_)) && left.contains(&act.record.event));
+        stop.is_some_and(|stop| {
+            !kept[stop..]
                 .iter()
                 .any(|act| matches!(act.what, What::Prompt(.., true)))
         })
@@ -2947,20 +2968,13 @@ impl Worker {
                 }
             }
             What::Interrupt(_) => {
-                // Who interrupts the turn wants none of what the ended threads left to begin.
-                let left = std::mem::take(&mut queue.left);
-                for other in self.kept_of(session, &left.twice) {
-                    self.interrupted(session, &other);
-                }
-                queue.acts.retain(|other| {
-                    !left.again.contains(&other.record.event) || !self.interrupted(session, other)
-                });
+                self.let_go_of_left(session, queue);
                 self.interrupt(session)
             }
             What::Answer(_, answer) => self.answer(session, answer, act.record.event, queue),
             What::Stop(_) => {
                 let before = queue.ended;
-                let tried = self.stop(session, &mut queue.ended);
+                let tried = self.stop(session, act.record.event, &mut queue.ended);
                 if queue.ended && !before {
                     // Only the stream is waited for from now on.
                     queue.again.pause = LOOK_FIRST;
@@ -3041,25 +3055,47 @@ impl Worker {
         }
     }
 
-    /// Tries each interrupt of `queue`, whose first command waits, once and ahead of it.
+    /// Lets go of each prompt that the ended threads of the session `session` left, as its turn is interrupted:
+    /// who interrupts it wants none of them to begin.
+    fn let_go_of_left(&self, session: SessionId, queue: &mut Queue) {
+        let left = std::mem::take(&mut queue.left);
+        for act in self.kept_of(session, &left.twice) {
+            self.interrupted(session, &act);
+        }
+        queue.acts.retain(|act| {
+            !left.again.contains(&act.record.event) || !self.interrupted(session, act)
+        });
+    }
+
+    /// Tries each interrupt of `queue`, whose first command waits, once and ahead of it, and lets go of what
+    /// was left as an interrupt that is first does. Where that takes the command that waits, nothing is counted
+    /// yet of the one that is first then.
     fn interrupt_ahead(&self, session: SessionId, queue: &mut Queue) {
+        let first = |queue: &Queue| queue.acts.front().map(|act| act.record.event);
+        let waits = first(queue);
         let stopped = queue
             .acts
             .iter()
             .any(|act| matches!(act.what, What::Stop(_)));
-        queue.acts.retain(|act| {
-            if !matches!(act.what, What::Interrupt(_)) {
-                return true;
-            }
+        let (interrupts, others): (VecDeque<Act>, VecDeque<Act>) = std::mem::take(&mut queue.acts)
+            .into_iter()
+            .partition(|act| matches!(act.what, What::Interrupt(_)));
+        queue.acts = others;
+        for act in &interrupts {
             if stopped {
                 self.not_done(session, act, "the session is stopped first");
             } else if self.kept(act.record.event) != Some(true) {
                 self.not_done(session, act, "its record is not known to be kept");
-            } else if let Tried::GivenUp(words) = self.interrupt(session) {
-                self.diagnostics.say(words);
+            } else {
+                self.let_go_of_left(session, queue);
+                if let Tried::GivenUp(words) = self.interrupt(session) {
+                    self.diagnostics.say(words);
+                }
             }
-            false
-        });
+        }
+        if first(queue) != waits {
+            queue.next(queue.again.at);
+        }
     }
 
     /// The command `act` of the session `session`, which a stop goes ahead of, is not done, for this
@@ -3082,12 +3118,17 @@ impl Worker {
         if events.is_empty() {
             return Vec::new();
         }
-        let Some(holding) = holding(&self.shared, session) else {
-            return Vec::new();
-        };
-        let mut kept = pending_in(&holding.folder, session, &self.diagnostics);
+        let mut kept = self.kept_in(session);
         kept.retain(|act| events.contains(&act.record.event));
         kept
+    }
+
+    /// Every command that is kept in the folder of the session `session`, in the order in which they were
+    /// recorded.
+    fn kept_in(&self, session: SessionId) -> Vec<Act> {
+        holding(&self.shared, session).map_or_else(Vec::new, |held| {
+            pending_in(&held.folder, session, &self.diagnostics)
+        })
     }
 
     /// Lets go of the command `act`, which an ended thread of the session `session` left, as the turn of the
@@ -3658,12 +3699,12 @@ impl Worker {
         }
     }
 
-    /// Stops the session `session`, takes its stream to its end, and holds it no more once an end of it
-    /// stands in the log. `ended` says whether an earlier try stopped it. A session whose version the declaration does not test, as
+    /// Stops the session `session`, as the event `by` records it, takes its stream to its end, and holds it no
+    /// more once that stop stands in the log as its end. `ended` says whether an earlier try stopped it. A session whose version the declaration does not test, as
     /// after an update of the harness, is ended through the spawn: its keeper ends its tree whatever
     /// the harness's version. A session that the part no longer holds was given to its end and
     /// forgotten, and nothing of it is left to stop.
-    fn stop(&self, session: SessionId, ended: &mut bool) -> Tried {
+    fn stop(&self, session: SessionId, by: EventId, ended: &mut bool) -> Tried {
         let holding = match self.held(session) {
             Ok(Some(holding)) => holding,
             Ok(None) => return Tried::Done,
@@ -3741,8 +3782,10 @@ impl Worker {
                 }
             }
         }
-        // What the session did after the record of the stop took the end of that record back.
-        if let Err(why) = self.ender.end(&holding.kept, None, self.clock.now()) {
+        // What the session did after the record of the stop took the end of that record back, or a hook of its
+        // harness told another.
+        let now = self.clock.now();
+        if let Err(why) = self.ender.end_of(&holding.kept, None, now, Some(by)) {
             return Tried::Unanswered(format!(
                 "launched: the session {session} is stopped, and its end is not recorded yet: {why}"
             ));
@@ -4103,7 +4146,11 @@ impl Ender {
     /// Writes the end of the session of `kept`, whose harness ended with this exit code, where it gave one. It
     /// writes none where an end of the session stands, which the job looks for itself: the stop of the person,
     /// the end that a hook told, or the one of an earlier try. Where the last of them is a stop that stands no
-    /// more and no person prompted the session after it, the end is that stop again. Where the session was
+    /// more and no person prompted the session after it, the end is that stop again. So it is while a stop is
+    /// kept that nobody took back ([`stop_meant`]), also where the session was resumed since: the hook of a
+    /// session that was stopped as it started comes as a resume. An end of another cause does not stand then,
+    /// since the harness that Hive stops tells one by its hook, and the stop is written after it. Where no stop
+    /// is meant, the session was
     /// resumed since its last end and nothing says how it ended, it writes none: the session runs in a process
     /// of the person, whose end the watch of the processes sees. The end is at `seen`, when the
     /// part saw it, and a loss at the last time that the session showed life: that of its launch, where the log
@@ -4112,6 +4159,19 @@ impl Ender {
     /// The job reads the whole session while it holds the writer, once for each end and once more at each start
     /// of the part that still holds the session: 35 ms with 5,000 events, on the store in memory.
     fn end(&self, kept: &Kept, code: Option<i32>, seen: Timestamp) -> Result<(), String> {
+        let meant = holding(&self.shared, kept.session).and_then(|held| stop_meant(&held.folder));
+        self.end_of(kept, code, seen, meant)
+    }
+
+    /// Writes the end of a session as [`Ender::end`] does, where `meant` is the event of the stop that its end
+    /// is meant to be, if one is.
+    fn end_of(
+        &self,
+        kept: &Kept,
+        code: Option<i32>,
+        seen: Timestamp,
+        meant: Option<EventId>,
+    ) -> Result<(), String> {
         let cause = match code {
             Some(0) => EndCause::Closed {},
             Some(..0) if cfg!(unix) => EndCause::Killed {},
@@ -4129,10 +4189,14 @@ impl Ender {
         let written = self.writer.write(Box::new(move |writing| {
             let (mut launch, mut ended, mut read) = (None, false, Ok(()));
             let (mut stopped, mut resumed) = (None, false);
+            let mut meant_by = None;
             let mut tree = hive_store::projections::tree::Tree::default();
             writing.view(&mut |reader| {
                 read = each_stored(reader, &Scope::Session(session), &mut |stored| {
                     if let ReadEvent::Read(event) = &stored.event {
+                        if meant == Some(event.id) {
+                            meant_by.clone_from(&event.actor);
+                        }
                         match &event.data {
                             Data::SessionLaunched(_) => launch = Some((event.node, event.at)),
                             Data::SessionEnded(end) => {
@@ -4158,8 +4222,13 @@ impl Ender {
             // nothing went on in such a one.
             let of_agent = tree.sessions(agent);
             let record = of_agent.iter().find(|record| record.id == session);
-            let stands = record.map_or(ended, |record| record.end.is_some());
-            if resumed && cause == (EndCause::Lost {}) {
+            let told = record.and_then(|record| record.end.as_ref());
+            let told = told
+                .filter(|end| meant_by.is_some() && end.cause != EndCause::Stopped {})
+                .map(|end| end.at);
+            let stands = told.is_none() && record.map_or(ended, |record| record.end.is_some());
+            let stopped = meant_by.or(stopped);
+            if resumed && stopped.is_none() && cause == (EndCause::Lost {}) {
                 return Ok(());
             }
             // A session whose launch the log does not hold has no node to name, and no end to get.
@@ -4170,6 +4239,12 @@ impl Ender {
                 EndCause::Lost {} => tree.lost_at(session).unwrap_or(launched).min(seen),
                 _ => seen,
             };
+            // Of two ends at one time the one of the later id stands, so the stop comes after the end told.
+            let after = |told: Timestamp| {
+                let least = hive_core::time::Duration::from_millis(1).ok()?;
+                told.checked_add(least)
+            };
+            let at = told.and_then(after).map_or(at, |after| at.max(after));
             let cause = match &stopped {
                 Some(_) => EndCause::Stopped {},
                 None => cause,
@@ -4482,6 +4557,49 @@ mod tests {
         let mut value: serde_json::Value = serde_json::from_str(&text).expect("JSON");
         value["more"] = serde_json::json!(1);
         assert!(serde_json::from_value::<Kept>(value).is_err());
+    }
+
+    /// The end of a session is the last stop that is kept, but where a person prompted it after that stop. The
+    /// prompt of a rule takes no stop back.
+    #[test]
+    fn a_stop_is_meant_until_a_person_prompts_the_session_after_it() {
+        let at = Timestamp::from_unix_millis(1_790_000_000_000).expect("a time");
+        let event = |number: u8| EventId::new(at, [number; hive_core::id::RANDOM_BYTES]);
+        let stop = |number| Pending::Stop {
+            event: event(number),
+        };
+        let prompt = |number, person| Pending::Prompt {
+            event: event(number),
+            text: "Go on.".into(),
+            prompt: ExternalId::from_reported("p1").expect("an id"),
+            person,
+        };
+        for (case, kept, meant) in [
+            ("nothing", vec![], None),
+            ("a prompt alone", vec![prompt(1, true)], None),
+            ("a prompt before", vec![prompt(1, true), stop(2)], Some(2)),
+            ("a person's after", vec![stop(1), prompt(2, true)], None),
+            ("a rule's after", vec![stop(1), prompt(2, false)], Some(1)),
+            ("two stops", vec![stop(1), stop(2)], Some(2)),
+            (
+                "a stop after the person's",
+                vec![stop(1), prompt(2, true), stop(3)],
+                Some(3),
+            ),
+        ] {
+            let home =
+                hive_testkit::runner::home::Home::new("launched-stop-meant").expect("a folder");
+            let folder = home.folder().join(PENDING);
+            fs::create_dir_all(&folder).expect("the folder of the commands");
+            for pending in &kept {
+                keep_pending(&folder, pending).expect("the command is kept");
+            }
+            assert_eq!(
+                stop_meant(home.folder()),
+                meant.map(event),
+                "{case}: look at stop_meant in crates/hive/src/daemon/launched/part.rs"
+            );
+        }
     }
 
     /// The thread of a session that says that it has nothing left stays where it was given a command
