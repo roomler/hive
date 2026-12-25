@@ -72,6 +72,8 @@ fn a_clean_home_is_green() {
 /// Whether a path is one that the daemon of the install writes in its home `home` while it runs,
 /// which the doctor does not: its database; the files of its standard output and error; the file that keeps its
 /// port (`daemon.json`), which it writes once it listens, after the test may have listed the home;
+/// the file that keeps the checkouts (`checkouts.json`), which a scan writes, the first one also after the test
+/// may have listed the home, with the names beside it under which it is written (`.new`) and set aside (`.broken`);
 /// its record of the hooks that it took (`taken`), which the probe of the roundtrip adds a line to;
 /// and the spool of the hooks, where the shim keeps the probe as it keeps a hook that the daemon
 /// did not answer within its wait, which a loaded machine makes, and which the daemon drains.
@@ -83,6 +85,7 @@ fn the_daemons_own(home: &Path, path: &Path) -> bool {
             .is_some_and(|name| {
                 name.starts_with(hive_store::sqlite::FILE)
                     || name.starts_with(hive::daemon::kept::KEPT_FILE)
+                    || name.starts_with(hive::daemon::defined::CHECKOUTS_FILE)
                     || name == "daemon.out"
                     || name == "daemon.err"
                     || name == hive::daemon::taken::TAKEN
