@@ -37,6 +37,7 @@ use crate::event::{
 use crate::id::{AccountId, AgentId, LoopId, NodeId, RunId, SessionId, TurnId, WorkspaceId};
 use crate::name::HarnessName;
 use crate::needs::NeedsYouId;
+use crate::spine::TurnEndCause;
 use crate::time::Duration;
 
 /// A count of tokens in a context, as a harness reports one.
@@ -124,13 +125,26 @@ fn spine_kinds() -> Vec<Generator> {
         kind(
             proptest::option::of(external_id()).prop_map(|harness_id| turn::Started { harness_id }),
         ),
-        kind(every().prop_map(turn::Ended::of)),
+        kind(turn_ended()),
         kind(event_id().prop_map(|about| turn::Reported {
             about,
             on: turn::ReportOn::Started {},
         })),
         kind(placement_decided()),
     ]
+}
+
+/// The end of a turn: now and then one that says what goes on after it, each kind once and in its order.
+fn turn_ended() -> impl Strategy<Value = turn::Ended> {
+    let said = (
+        proptest::collection::vec(every::<turn::BackgroundKind>(), 0..6),
+        0..4_u64,
+    )
+        .prop_map(|(work, timed_prompts)| {
+            turn::Ended::of(TurnEndCause::Finished {})
+                .with(turn::GoesOn::counted(work, count(timed_prompts)))
+        });
+    prop_oneof![every().prop_map(turn::Ended::of), said]
 }
 
 /// What a session was given: a report on a start, with lists that name each thing once, or that

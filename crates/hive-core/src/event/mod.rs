@@ -949,6 +949,9 @@ pub enum EventError {
     /// A turn of the setting steer from a source other than Hive, or one that turns it on and names no
     /// home.
     Steer,
+    /// What goes on after a turn that did not finish, or that names its kinds out of their order or one
+    /// twice.
+    GoesOn,
 }
 
 impl fmt::Display for EventError {
@@ -997,6 +1000,9 @@ impl fmt::Display for EventError {
             ),
             Self::Steer => f.write_str(
                 "only Hive says that steer was turned, and one that turns it on names its home",
+            ),
+            Self::GoesOn => f.write_str(
+                "what goes on after a turn is said of one that finished, each kind of work once and in the order of the kinds",
             ),
             Self::Message => f.write_str("an agent sends a message to another agent"),
             Self::Iteration => f.write_str(
@@ -1174,6 +1180,9 @@ impl EventError {
             ),
             Self::Steer => Across(
                 "only Hive says that steer was turned, and one that turns it on names its home, a rule across the source and the data",
+            ),
+            Self::GoesOn => Across(
+                "what goes on after a turn is said of one that finished, each kind of work once and in the order of the kinds, a rule across two fields and an order across the items of a list",
             ),
             Self::Defined => Across(
                 "only Hive records the definitions of a run, and names them in the order of their kind, their origin, the name of a role and their version, each once, a rule across the source and the data and an order across the items of a list",

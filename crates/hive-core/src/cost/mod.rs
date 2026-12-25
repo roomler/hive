@@ -214,6 +214,11 @@ impl Count {
     pub const ZERO: Self = Self(0);
 }
 
+impl Count<1> {
+    /// One of what is counted, from which a count of what is there starts.
+    pub const ONE: Self = Self(1);
+}
+
 impl Default for Count {
     fn default() -> Self {
         Self::ZERO
