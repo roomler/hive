@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use super::confirmed::{confirmed, elsewhere, lapsed, own, taken_out};
 use super::ends::{finished, of_worker, resumed};
+use super::exposed::{HANDLE, handle, in_a_result, passed, raised_for};
 use super::fold::{answered_at, ended, started};
 use super::*;
 use crate::inbox::confirm::given;
@@ -229,6 +230,12 @@ fn events() -> Vec<Value> {
     let of_the_worker = requested(10, 11, (2, 3), Some("call-11"), "Bash");
     texts.push(of_worker(&of_the_worker, 2, "a1"));
     texts.push(finished(11, 2, "a1"));
+    // A secret that has its item in the one session, and has none in the other.
+    let secret = handle(HANDLE);
+    texts.push(in_a_result(10, 70, 1, &secret));
+    texts.push(raised_for(10, 71, 1, &secret));
+    let typed = passed(10, 72, At::Turn(2, 3), "typed_prompt", Some(&secret));
+    texts.push(typed);
     texts.push(turn_ended(11, (2, 3)));
     texts.push(resumed(11, 2));
     texts.extend(ended(11, 2));

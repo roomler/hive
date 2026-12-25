@@ -20,6 +20,7 @@
 pub mod answer;
 pub mod confirm;
 pub mod due;
+pub mod exposed;
 pub mod facts;
 pub mod give;
 pub mod item;

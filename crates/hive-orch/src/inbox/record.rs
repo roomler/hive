@@ -25,6 +25,9 @@
 //! log before the harness of the session starts, so no request of it is read as one of a session that
 //! the person started.
 //!
+//! What the sanitizer found is kept for as long as the session that it was found in, and an item about it
+//! is raised once ([`super::exposed`]).
+//!
 //! The confirmations of the standing rules sit at the installation and in no group, so the fold leaves
 //! them ([`Confirmations`]).
 //!
@@ -67,7 +70,7 @@
 //! where it kept it: the calls of a turn, the decisions of a session, the reports on its requests,
 //! its turns and its ends. What waits is read from those as before. So does a confirmation of the standing
 //! rules or a lapse, by its id alone where all its texts are of one kind, since each leans on no other event
-//! ([`Confirmations::take_again`]). An event of an item, which Hive writes, a report that turns from a
+//! ([`Confirmations::take_again`]). An event of an item or of a secret, which Hive writes, a report that turns from a
 //! request to a decision or back, and any other one that this build no longer reads, have the group of the
 //! event taken from the log again
 //! ([`Parted::step_back`]): the inbox forgets every event of the group, those of items that wait
@@ -94,6 +97,7 @@ use hive_store::log::fold::{Before, Group, Key as GroupKey, Parted};
 use uuid::Uuid;
 
 use super::confirm::given::{Confirmation, Confirmations, Counts};
+use super::exposed::{Exposure, Exposures};
 use super::item::{Deferral, Entry, Given, Number, Outcome, State};
 
 /// The kinds the inbox reads.
@@ -115,6 +119,8 @@ pub const READS: &[&str] = &[
     "session.launched",
     "session.resumed",
     "session.ended",
+    "secret.exposed",
+    "secret.passed",
 ];
 
 /// The kind of a raise.
@@ -259,6 +265,7 @@ impl Parts {
                 .deferrals
                 .last_key_value()
                 .map(|(&(at, event), &until)| Deferral { event, at, until }),
+            found: 0,
         })
     }
 }
@@ -276,6 +283,8 @@ struct OfSession {
     workers: BTreeSet<AgentId>,
     /// The items raised at it.
     items: BTreeSet<NeedsYouId>,
+    /// The items about the secrets that were found in it, raised or not.
+    secrets: BTreeSet<NeedsYouId>,
 }
 
 /// The projection of the inbox.
@@ -318,6 +327,8 @@ pub struct Inbox {
     sessions_ended: BTreeMap<SessionId, BTreeSet<Key>>,
     launched: BTreeSet<SessionId>,
     confirmations: Confirmations,
+    /// The secrets that were found in the sessions.
+    exposures: Exposures,
     /// Whether a raise may have come again that it does not hold, until the rebuild that follows.
     unplaced: bool,
 }
@@ -327,7 +338,7 @@ impl Inbox {
     pub const NAME: &'static str = "inbox";
 
     /// The version of what it computes.
-    pub const VERSION: u32 = 9;
+    pub const VERSION: u32 = 10;
 
     /// An empty inbox.
     pub fn new() -> Self {
@@ -336,7 +347,15 @@ impl Inbox {
 
     /// The item of an id, once an event raised it.
     pub fn entry(&self, item: NeedsYouId) -> Option<Entry> {
-        self.items.get(&item)?.entry()
+        let entry = self.items.get(&item)?.entry()?;
+        let found = self.exposures.times(item);
+        Some(Entry { found, ..entry })
+    }
+
+    /// The first time of each secret in each session that no item is about yet, with the id of the item to
+    /// raise, in the order of those times: what [`super::source::secrets`] raises items for.
+    pub fn exposed(&self) -> Vec<(NeedsYouId, &Exposure)> {
+        self.exposures.unraised()
     }
 
     /// Every raise of an item, in the order of time and then of id: one, as Hive writes them.
@@ -602,6 +621,16 @@ impl Inbox {
             }
             Data::NeedsYouRulesConfirmed(_) | Data::NeedsYouRulesLapsed(_) => {
                 self.confirmations.take(event);
+            }
+            Data::SecretExposed(_) | Data::SecretPassed(_) => {
+                if let Some((session, about)) = self.exposures.take(event) {
+                    self.of_session
+                        .entry(session)
+                        .or_default()
+                        .secrets
+                        .insert(about);
+                    self.reexposed(about);
+                }
             }
             Data::PermissionRequested(requested) => {
                 if let (Some(session), Some(turn)) = (event.session, event.turn) {
@@ -981,6 +1010,7 @@ impl Inbox {
     /// Puts an item in the index of what waits and in that of what was answered, or takes it out, as
     /// where it stands says.
     fn rewait(&mut self, item: NeedsYouId) {
+        self.reexposed(item);
         let Some(parts) = self.items.get(&item) else {
             return;
         };
@@ -999,6 +1029,12 @@ impl Inbox {
         } else {
             self.answered.remove(&(at, item));
         }
+    }
+
+    /// Says to the secrets that were found whether an event raised the item that is about one.
+    fn reexposed(&mut self, item: NeedsYouId) {
+        let raised = (self.items.get(&item)).is_some_and(|parts| !parts.raises.is_empty());
+        self.exposures.is_raised(item, raised);
     }
 
     /// Whether an item is a permission with an answer in force, whose request has not ended.
@@ -1092,9 +1128,13 @@ impl Inbox {
             turns,
             workers,
             items: of_items,
+            secrets,
         } = of;
         for item in &of_items {
             self.forget_item(*item);
+        }
+        for about in &secrets {
+            self.exposures.forget(*about);
         }
         // By name, as in `step_back`, so that a new table does not compile until it is said here
         // what a session leaves of it.
@@ -1112,6 +1152,8 @@ impl Inbox {
             sessions_resumed,
             sessions_ended,
             launched,
+            // Went above.
+            exposures: _,
             // Of the items, which went above. The order of the numbers is kept.
             items: _,
             order: _,
@@ -1175,6 +1217,7 @@ impl Inbox {
         }
         for item in closed {
             self.forget_item(item);
+            self.exposures.forget(item);
         }
         self.kept.insert(session);
     }
@@ -1336,6 +1379,7 @@ impl Parted for Inbox {
             sessions_resumed: _,
             sessions_ended: _,
             launched: _,
+            exposures: _,
             // Of no group: each that comes again is taken in place.
             confirmations: _,
             // Asked above: a rebuild clears it.
