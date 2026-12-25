@@ -10,7 +10,7 @@
 //! ```json
 //! {"selftest":1,"version":"0.1.0","identity":"user","outcome":"passed",
 //!  "checks":[{"check":"setup","outcome":"passed","took_ms":3120,"said":null}, ...],
-//!  "hooks":{"p99_ms":41,"budget_ms":50, ...},"left":[], ...}
+//!  "hooks":{"p99_ms":41,"share_p99_ms":12,"budget_ms":50, ...},"left":[], ...}
 //! ```
 
 use serde_json::Value;
@@ -71,6 +71,58 @@ pub struct CheckRead {
     pub said: Option<String>,
 }
 
+/// The times of one kind of call or start, in milliseconds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Times {
+    /// The 50th percentile.
+    pub p50: u64,
+    /// The 95th percentile.
+    pub p95: u64,
+}
+
+/// What `hooks` timed, one beside the other. A report of a build from before the check timed both
+/// forms of a hook holds none of it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HooksRead {
+    /// The calls made of the form `command`.
+    pub calls: u64,
+    /// The hook of the form `command`.
+    pub command: Times,
+    /// The empty process of the system.
+    pub empty: Times,
+    /// The start of the program with `--version`.
+    pub start: Times,
+    /// The hook of the form `http`.
+    pub http: Times,
+    /// The price of a start: that start less the empty process, at the 50th percentile.
+    pub start_share_p50_ms: u64,
+    /// Whether the check failed by the start of the program, as the selftest judges it. A report
+    /// that does not say it does not name the start.
+    pub by_the_start: bool,
+}
+
+impl HooksRead {
+    /// The times in the object `hooks` of a report, where it holds all of them.
+    fn of(hooks: &Value) -> Option<Self> {
+        let number = |key: &str| hooks.get(key)?.as_u64();
+        let times = |p50: &str, p95: &str| {
+            Some(Times {
+                p50: number(p50)?,
+                p95: number(p95)?,
+            })
+        };
+        Some(HooksRead {
+            calls: number("calls")?,
+            command: times("p50_ms", "p95_ms")?,
+            empty: times("empty_p50_ms", "empty_p95_ms")?,
+            start: times("start_p50_ms", "start_p95_ms")?,
+            http: times("http_p50_ms", "http_p95_ms")?,
+            start_share_p50_ms: number("start_share_p50_ms")?,
+            by_the_start: hooks.get("by_the_start").and_then(Value::as_bool) == Some(true),
+        })
+    }
+}
+
 /// A report, read.
 #[derive(Clone, PartialEq, Debug)]
 pub struct ReportRead {
@@ -86,8 +138,12 @@ pub struct ReportRead {
     pub checks: Vec<CheckRead>,
     /// The 99th percentile of the hundred calls of a hook, where `hooks` ran.
     pub hook_p99_ms: Option<u64>,
-    /// The budget of that percentile, where `hooks` ran.
+    /// Hive's share of such a call at the 99th percentile, which the budget holds, where `hooks` ran.
+    pub hook_share_p99_ms: Option<u64>,
+    /// The budget of a hook, where `hooks` ran.
     pub hook_budget_ms: Option<u64>,
+    /// What `hooks` timed, where it ran and the report holds it.
+    pub hooks: Option<HooksRead>,
     /// What it left behind, by place relative to its prefix: nothing where it cleaned up.
     pub left: Vec<String>,
     /// The whole object, as it came.
@@ -160,7 +216,9 @@ impl ReportRead {
             outcome: outcome_of(whole.get("outcome"), "the run")?,
             checks,
             hook_p99_ms: hooks.and_then(|hooks| hooks.get("p99_ms")?.as_u64()),
+            hook_share_p99_ms: hooks.and_then(|hooks| hooks.get("share_p99_ms")?.as_u64()),
             hook_budget_ms: hooks.and_then(|hooks| hooks.get("budget_ms")?.as_u64()),
+            hooks: hooks.and_then(HooksRead::of),
             left,
             whole,
         })

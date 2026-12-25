@@ -48,7 +48,8 @@
 //! command line ([`crate::cli::client::Client`]): the newest run, its tree, and what each of its
 //! agents used. The daemon folds what a hook wrote a little after the hook is answered, so a check
 //! reads the tree again, [`FOLD_PAUSE`] apart, until it holds what the check made or the time of the
-//! check is gone.
+//! check is gone. `hooks` reads the log beside it, for the ends of its calls ([`seen`]), and waits
+//! for them by a bound of its own ([`LATE_MOST`]).
 //!
 //! **The start at logon** of the system is touched by `logon` alone, which runs only where it is
 //! named: every child of a check passes [`may_ask`], which refuses `hive daemon install` and
@@ -56,19 +57,24 @@
 //! `undo` start and stop the daemon of the prefix's home and nothing more, but that `undo` takes
 //! back an entry that `logon` left.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use hive_api::contract::live::{EventItem, EventPage};
 use hive_api::contract::views::{One, RunPage, RunTree, Uses};
 use hive_core::clock::{Clock, Entropy};
+use hive_core::event::tool::ToolOutcome;
+use hive_core::event::{Data, ReadEvent};
 use hive_core::place::System;
 use hive_core::time::Timestamp;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use super::check::Check;
+use super::load::{self, Kept, Post as _};
 use super::prefix::Prefix;
 use super::process::{self, Child, Children, Ran};
 use super::report::{CheckReport, Hooks, Load, Outcome, Percentiles, Plain, Restart, Tree};
@@ -76,6 +82,7 @@ use super::session::{self, Played, Settings, Shell};
 use super::watch::{self, List};
 use super::{Env, timing};
 use crate::cli::client::Client;
+use crate::daemon::paths::HOOK_KEY;
 use crate::doctor::report::{FORMAT as DOCTOR_FORMAT, Id};
 use crate::setup::steps::{FORMAT as SETUP_FORMAT, Outcome as SetupOutcome, State};
 
@@ -102,8 +109,14 @@ pub const NOT_ASKED: Id = Id::Harness;
 /// milliseconds: its round trip less the start of an empty process (block B12).
 pub const HOOK_BUDGET_MS: u64 = 50;
 
-/// The calls of a tool that `hooks` makes and times.
+/// The calls of a tool that `hooks` makes and times in each form of a hook.
 pub const HOOK_CALLS: u32 = 100;
+
+/// The most events of one page of the log, which holds the ends of both forms.
+pub const EVENTS_MOST: u32 = 1000;
+
+/// The least calls from which `hooks` judges a budget, where the time of the check cut the rest.
+pub const HOOK_LEAST: u32 = 30;
 
 /// The calls of a tool that `restart` makes while no daemon runs.
 pub const DOWN_CALLS: u32 = 10;
@@ -114,10 +127,25 @@ pub const STATUS_DOWN: i32 = 3;
 /// The most that the empty process of [`hooks`] may take before it is ended.
 pub const EMPTY_BOUND: Duration = Duration::from_secs(10);
 
-/// The time that `hooks` keeps, out of its own, for the tree to come to hold the calls made: its
-/// calls stop that long before its deadline, so that the tree is read for that long also where the
-/// calls were cut.
+/// The time that `hooks` keeps, out of its own, for the daemon to come to hold the calls made: its
+/// rounds end that long before its deadline, so that the tree and the log are read for that long
+/// also where the calls were cut.
 pub const TREE_SETTLE: Duration = Duration::from_secs(5);
+
+/// The most that `hooks` waits, after its last call, for the daemon to hold the calls made. A hook
+/// that delivers later than that fails the check as one that delivers nothing.
+///
+/// The daemon has written a call to its log when it answers the hook, and folds it into the tree a
+/// little later, so the usual wait is that of a fold. The bound is far over it on purpose: a whole
+/// selftest, its hundred rounds included, took under 15 s on a hosted runner of Windows that
+/// measured coverage, and a run that was cut has about [`TREE_SETTLE`] here alone. So a machine does
+/// not fail by it for being slow.
+pub const LATE_MOST: Duration = Duration::from_secs(30);
+
+/// The empty process at the 99th percentile, in milliseconds, from which `hooks` says it beside a
+/// call over http that is over [`HOOK_BUDGET_MS`]. A call over http takes some 10 ms, so with
+/// such an empty process beside it the machine has used up nearly the whole budget by itself.
+pub const NEAR_BUDGET_MS: u64 = 40;
 
 /// The words of `hive daemon` that register or remove the start at logon, which only `logon` asks.
 pub const LOGON_WORDS: &[&str] = &["install", "uninstall"];
@@ -741,13 +769,30 @@ fn harness_ids_hold<'a>(mut ids: impl Iterator<Item = Option<&'a str>>, session:
 /// `session` names a session of the harness that the newest run does not hold.
 fn tree(context: &Context<'_>, session: Option<&str>) -> io::Result<Option<Tree>> {
     let client = Client::find(&context.prefix.home())?;
-    let page: RunPage = asked(context, &client, "/v1/runs?limit=1")?;
+    let Some(item) = newest_run(context, &client)? else {
+        return Ok(None);
+    };
+    tree_in(context, &client, &item, session)
+}
+
+/// The newest run with its tree, or `None` where there is no run yet.
+fn newest_run(context: &Context<'_>, client: &Client) -> io::Result<Option<RunTree>> {
+    let page: RunPage = asked(context, client, "/v1/runs?limit=1")?;
     let Some(newest) = page.items.first() else {
         return Ok(None);
     };
     let run = newest.run.id;
-    let tree: One<RunTree> = asked(context, &client, &format!("/v1/runs/{run}/tree"))?;
-    let item = &tree.item;
+    let tree: One<RunTree> = asked(context, client, &format!("/v1/runs/{run}/tree"))?;
+    Ok(Some(tree.item))
+}
+
+/// What the tree `item` holds, or `None` as [`tree`] says it.
+fn tree_in(
+    context: &Context<'_>,
+    client: &Client,
+    item: &RunTree,
+    session: Option<&str>,
+) -> io::Result<Option<Tree>> {
     tree_of(
         item.sessions
             .iter()
@@ -757,7 +802,7 @@ fn tree(context: &Context<'_>, session: Option<&str>) -> io::Result<Option<Tree>
         session,
         |agent| {
             let agent = agent.agent.id;
-            let uses: One<Uses> = asked(context, &client, &format!("/v1/agents/{agent}/uses"))?;
+            let uses: One<Uses> = asked(context, client, &format!("/v1/agents/{agent}/uses"))?;
             Ok(uses
                 .item
                 .tools
@@ -766,6 +811,87 @@ fn tree(context: &Context<'_>, session: Option<&str>) -> io::Result<Option<Tree>
                 .sum::<u64>())
         },
     )
+}
+
+/// What the daemon holds of the session that `hooks` played.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+struct Seen {
+    /// The calls that the tree of its run holds, of both forms.
+    calls: u32,
+    /// The calls of the form `command` whose end the log holds.
+    command: u32,
+    /// The calls of the form `http` whose end the log holds.
+    http: u32,
+}
+
+/// What the daemon holds of the session that the harness names `session`, or `None` where the
+/// newest run does not hold it. The tree counts a call from its `PreToolUse` on, which `hooks` posts
+/// for both forms, so the tree alone does not say whether a hook delivered anything: the log does,
+/// by the ends of the calls `made`, of the form `command` and of the form `http`.
+fn seen(context: &Context<'_>, session: &str, made: (u32, u32)) -> io::Result<Option<Seen>> {
+    let client = Client::find(&context.prefix.home())?;
+    let Some(item) = newest_run(context, &client)? else {
+        return Ok(None);
+    };
+    let Some(tree) = tree_in(context, &client, &item, Some(session))? else {
+        return Ok(None);
+    };
+    let Some(played) = item.sessions.iter().find(|view| {
+        let id = view.session.harness_id.as_ref().map(|id| id.as_str());
+        harness_ids_hold(std::iter::once(id), session)
+    }) else {
+        return Ok(None);
+    };
+    let target = format!(
+        "/v1/events?session={}&kind=tool.finished&limit={EVENTS_MOST}",
+        played.session.id
+    );
+    let page: EventPage = asked(context, &client, &target)?;
+    let (command, http) = ends_of(&page.items, made);
+    Ok(Some(Seen {
+        calls: tree.calls,
+        command,
+        http,
+    }))
+}
+
+/// How many of the calls `made` of each form ended by the events `items` of the session of `hooks`:
+/// of the form `command`, whose calls are numbered from 1, and of the form `http`, whose calls are
+/// numbered after the [`HOOK_CALLS`] of those ([`over_http`]). A call counts once, by its own id, where its tool
+/// returned its result, as the input of [`session::TIMED_POINT`] says it. A call that the end of the
+/// rounds cut may have delivered all the same: it is none of those made, so it does not count, and
+/// does not stand in for one that is missing.
+fn ends_of(items: &[EventItem], made: (u32, u32)) -> (u32, u32) {
+    let ended: BTreeSet<String> = items
+        .iter()
+        .filter_map(|item| match item {
+            EventItem::Read { event, .. } => event.read().ok(),
+            _ => None,
+        })
+        .filter_map(|event| {
+            let ReadEvent::Read(event) = event else {
+                return None;
+            };
+            match &event.data {
+                Data::ToolFinished(end) if end.outcome == ToolOutcome::Ok => {
+                    end.harness_id.as_ref().map(|id| id.as_str().to_owned())
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    let count = |made: u32, call_of: &dyn Fn(u32) -> u32| {
+        (1..=made).fold(0, |held, round| {
+            held + u32::from(ended.contains(&session::tool_use(call_of(round))))
+        })
+    };
+    (count(made.0, &|round| round), count(made.1, &over_http))
+}
+
+/// The call of the form `http` of the round `round`, beside that of the form `command`, which bears
+/// the number of its round.
+fn over_http(round: u32) -> u32 {
+    HOOK_CALLS + round
 }
 
 /// What the tree of one run holds, from the harness's ids of its sessions (`ids`, `sessions` of
@@ -822,7 +948,7 @@ fn tree_until(
     session: Option<&str>,
     enough: impl Fn(&Tree) -> bool,
 ) -> (Option<Tree>, Option<String>) {
-    last_tree(
+    last_read(
         &mut || tree(context, session),
         enough,
         &mut || context.left(),
@@ -830,18 +956,18 @@ fn tree_until(
     )
 }
 
-/// The reads of [`tree_until`]: `read` until a tree holds what `enough` asks, with `pause` between
-/// two reads, while `left` says that more than [`FOLD_PAUSE`] is left. The last tree that read is
-/// kept across a later read that gave none: the last read has next to no time for its answer, so
-/// its failure says nothing of the calls that the tree before it held.
-fn last_tree(
-    read: &mut dyn FnMut() -> io::Result<Option<Tree>>,
-    enough: impl Fn(&Tree) -> bool,
+/// The reads of [`tree_until`] and of `hooks`: `read` until what it gives holds what `enough` asks,
+/// with `pause` between two reads, while `left` says that more than [`FOLD_PAUSE`] is left. The last
+/// one that read is kept across a later read that gave none: the last read has next to no time for
+/// its answer, so its failure says nothing of the calls that the one before it held.
+fn last_read<T>(
+    read: &mut dyn FnMut() -> io::Result<Option<T>>,
+    enough: impl Fn(&T) -> bool,
     left: &mut dyn FnMut() -> Duration,
     pause: &mut dyn FnMut(),
-) -> (Option<Tree>, Option<String>) {
-    const SHORT: &str = "the tree did not come to hold what the check made";
-    let mut last: Option<Tree> = None;
+) -> (Option<T>, Option<String>) {
+    const SHORT: &str = "the daemon did not come to hold what the check made";
+    let mut last: Option<T> = None;
     loop {
         let none = match read() {
             Ok(Some(tree)) if enough(&tree) => return (Some(tree), None),
@@ -864,18 +990,35 @@ fn last_tree(
     }
 }
 
-/// `hooks`: a hundred calls of a hook, each timed against the budget of a hook, and the hundred
-/// calls in the tree.
+/// `hooks`: a hundred calls of a hook in each of its two forms, each timed against the budget of
+/// that form, and the calls in the tree and their ends in the log.
 ///
-/// It plays a session of its own: `SessionStart`, then for each of [`HOOK_CALLS`] calls of a tool
-/// `PreToolUse` and the timed `PostToolUse` ([`session::TIMED_POINT`]), each with the call's own
-/// id. After each timed call it times the empty process of the system (`cmd /d /c rem` on
-/// Windows, `true` elsewhere) the same way, before the call in every other call, so that Hive's
-/// share is the round trip less that start, measured in turn with it as block B12 asks for a hook
-/// of the form `command`, and reckoned as its test of the budget reckons it: the 99th percentile of
-/// the round trips less that of the empty process. It passes where every call was made and ended
-/// with 0 within its bound, Hive's share is not over [`HOOK_BUDGET_MS`], and the tree of the
-/// session's run holds the calls.
+/// It plays a session of its own: `SessionStart`, then [`HOOK_CALLS`] rounds. Each round times, one
+/// after the other ([`Kind`]):
+///
+/// - the empty process of the system, `cmd /d /c rem` on Windows and `true` elsewhere;
+/// - in every other round, the installed program with `--version`, which does nothing else: what a
+///   start of Hive costs before a hook does any work;
+/// - the hook of the form `command`, the handler of [`session::TIMED_POINT`] that setup wrote;
+/// - the hook of the form `http`: the same input of another call, posted to the daemon with the key
+///   of the hooks as the harness posts it, over a connection of its own.
+///
+/// Each round begins with another of them, so that what slows the machine for a while slows all
+/// alike, as block B12 asks. Before each of the two hooks its `PreToolUse` goes to the daemon, not
+/// timed and posted as well: a start more in each round would not leave a hundred rounds the time on
+/// a node where a start takes half a second.
+///
+/// Hive's share of the form `command` is reckoned as block B12's test of the budget reckons it: the
+/// 99th percentile of the round trips less that of the empty process. The round trip of the form
+/// `http` is its own budget. It passes where every call was made and ended within its bound, neither
+/// is over [`HOOK_BUDGET_MS`], the tree of the session's run holds the calls, and the log holds the
+/// end of each, which its timed hook alone delivers ([`seen`]): a hook that ends with 0 and delivers
+/// nothing within [`LATE_MOST`] of the last call fails the check, in either form. The start of the
+/// program is held to nothing itself: it is named as the cause where it is most of a share over the
+/// budget ([`hooks_held`]).
+///
+/// The rounds end [`TREE_SETTLE`] before the deadline ([`rounds_end`]), and what they have not
+/// measured by then is left out: a call or a start that this end cuts is no failure of its own.
 pub fn hooks(context: &Context<'_>) -> (CheckReport, Option<Hooks>) {
     let check = Check::Hooks;
     let playing = match Playing::of(context, check) {
@@ -885,168 +1028,484 @@ pub fn hooks(context: &Context<'_>) -> (CheckReport, Option<Hooks>) {
     if let Err(failure) = playing.held(context, check, "SessionStart", 0) {
         return (failure, None);
     }
+    let door = match HookDoor::of(context) {
+        Ok(door) => door,
+        Err(error) => {
+            return (
+                failed(
+                    check,
+                    format!("the daemon gave no key of the hooks of the form http: {error}"),
+                ),
+                None,
+            );
+        }
+    };
+    let rounds = Context {
+        deadline: rounds_end(context.clock, context.deadline),
+        ..*context
+    };
+    let posted = |point: &str, call: u32| {
+        door.post(&rounds, point, &playing.played, call)
+            .map_err(|why| failed(check, why))
+    };
     let timed = timed_calls(
-        context.clock,
-        context.deadline,
-        TREE_SETTLE,
-        &mut || floor(context),
-        &mut |call| {
-            playing
-                .held(context, check, "PreToolUse", call)
-                .and_then(|_| playing.held(context, check, session::TIMED_POINT, call))
+        rounds.clock,
+        rounds.deadline,
+        &mut |kind, round| match kind {
+            Kind::Empty => started(&rounds, &empty(&rounds), "the empty process of the system"),
+            Kind::Program => started(&rounds, &version(&rounds), "hive --version"),
+            Kind::Command => posted("PreToolUse", round)
+                .and_then(|_| playing.held(&rounds, check, session::TIMED_POINT, round)),
+            Kind::Http => {
+                let call = over_http(round);
+                posted("PreToolUse", call).and_then(|_| posted(session::TIMED_POINT, call))
+            }
         },
     );
     let timed = match timed {
         Ok(timed) => timed,
         Err(failure) => return (failure, None),
     };
-    let (in_tree, why) =
-        timed.in_tree(|enough| tree_until(context, Some(&playing.played.session), enough));
-    let hooks = timed.judged(session::TIMED_POINT, in_tree);
-    (hooks_held(&hooks, timed.first, why), Some(hooks))
+    let made = (timed.command.made, timed.http.made);
+    let (seen, why) = timed.seen(|enough| {
+        held_in_time(
+            context.clock,
+            context.deadline,
+            &mut |deadline| {
+                let late = Context {
+                    deadline,
+                    ..*context
+                };
+                seen(&late, &playing.played.session, made)
+            },
+            enough,
+            &mut || process::pause(FOLD_PAUSE),
+        )
+    });
+    let hooks = timed.judged(session::TIMED_POINT, &seen);
+    let report = hooks_held(&hooks, timed.command.first, timed.http.first, why);
+    (report, Some(hooks))
 }
 
-/// The [`HOOK_CALLS`] timed calls of `hooks`, while `clock` says that more than `keep` is left
-/// before `deadline`, the deadline of the check, as [`Context::left`] reads it: each `call` timed in
-/// turn with an empty process, `floor`, which goes first in every other call, so that what slows
-/// the machine for a while slows both alike, as the test of the budget of block B12 times them. A
-/// call that fails is counted and not timed; an empty process that fails fails the check.
+/// The end of the rounds of `hooks`: [`TREE_SETTLE`] before `deadline`, the end of the check.
+fn rounds_end(clock: &dyn Clock, deadline: Timestamp) -> Timestamp {
+    let now = clock.now();
+    timing::after(
+        now,
+        timing::between(now, deadline).saturating_sub(TREE_SETTLE),
+    )
+}
+
+/// The reads of `hooks` after its last call: `read`, which is given the time by which it has to
+/// answer, until what it gives holds what `enough` asks ([`last_read`]), for [`LATE_MOST`] at most
+/// and not past `deadline`. Where it does not come to hold it, the reason names that wait,
+/// since what comes after it is not told from what never comes.
+fn held_in_time<T>(
+    clock: &dyn Clock,
+    deadline: Timestamp,
+    read: &mut dyn FnMut(Timestamp) -> io::Result<Option<T>>,
+    enough: impl Fn(&T) -> bool,
+    pause: &mut dyn FnMut(),
+) -> (Option<T>, Option<String>) {
+    let now = clock.now();
+    let most = LATE_MOST.min(timing::between(now, deadline));
+    let end = timing::after(now, most);
+    let (held, why) = last_read(
+        &mut || read(end),
+        enough,
+        &mut || timing::between(clock.now(), end),
+        pause,
+    );
+    let why = why.map(|why| format!("in the {} s after the last call, {why}", most.as_secs()));
+    (held, why)
+}
+
+/// The way of the hooks of the form `http`: the port of the daemon of the prefix and the key that it
+/// gives for them, which its home holds until undo removes it.
+struct HookDoor {
+    /// The port.
+    port: u16,
+    /// The key.
+    key: String,
+}
+
+impl HookDoor {
+    /// Asks the daemon of the prefix for the key, as `hive setup claude --http` does. The selftest
+    /// does not run that command: it refuses a home whose daemon does not start at logon, and the
+    /// selftest leaves the start at logon of the node alone.
+    fn of(context: &Context<'_>) -> io::Result<Self> {
+        let client = Client::find(&context.prefix.home())?;
+        let answer = client.ask("POST", HOOK_KEY, b"{}", ASK_WAIT.min(context.left()))?;
+        if answer.status != 200 {
+            return Err(io::Error::other(format!("it answered {}", answer.status)));
+        }
+        Ok(Self {
+            port: client.port(),
+            key: key_of(&answer.body)?,
+        })
+    }
+
+    /// Posts the input of `point` of the call `call`: the time in milliseconds from before the
+    /// connect to after the answer, where that is `200`, or what was met.
+    fn post(
+        &self,
+        context: &Context<'_>,
+        point: &str,
+        played: &Played,
+        call: u32,
+    ) -> Result<u64, String> {
+        let body = serde_json::to_vec(&session::input(point, played, call)).unwrap_or_default();
+        let start = context.clock.now();
+        let by = timing::after(start, load::CALL_BOUND.min(context.left()));
+        let answer = Kept::open(self.port, &self.key, context.clock, by)
+            .and_then(|mut kept| kept.post(&body, context.clock, by));
+        let took = timing::between(start, context.clock.now());
+        match answer {
+            Ok(200) => Ok(u64::try_from(took.as_millis()).unwrap_or(u64::MAX)),
+            Ok(status) => Err(format!("{point} over http was answered {status}")),
+            Err(error) => Err(format!("{point} over http was not answered: {error}")),
+        }
+    }
+}
+
+/// The key in the answer of the daemon to [`HOOK_KEY`].
+fn key_of(body: &[u8]) -> io::Result<String> {
+    /// The part of the answer that is read.
+    #[derive(Deserialize)]
+    struct Given {
+        /// The key that stands.
+        key: Option<String>,
+    }
+    let given: Given = serde_json::from_slice(body).map_err(io::Error::other)?;
+    given
+        .key
+        .ok_or_else(|| io::Error::other("its answer holds no key"))
+}
+
+/// What a round of `hooks` times.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    /// The empty process of the system.
+    Empty,
+    /// The installed program with `--version`.
+    Program,
+    /// The hook of the form `command`.
+    Command,
+    /// The hook of the form `http`.
+    Http,
+}
+
+impl Kind {
+    /// Each kind, in the order of the first round. Each later round begins one further.
+    const ALL: [Kind; 4] = [Kind::Command, Kind::Empty, Kind::Http, Kind::Program];
+
+    /// The kinds of the round `round`, counted from 1, in its order: every second round leaves the
+    /// start of the program out.
+    fn of_round(round: u32) -> impl Iterator<Item = Kind> {
+        let first = usize::try_from(round - 1).unwrap_or(0);
+        (0..Self::ALL.len())
+            .map(move |at| Self::ALL[(first + at) % Self::ALL.len()])
+            .filter(move |kind| *kind != Kind::Program || round % 2 == 1)
+    }
+}
+
+/// The [`HOOK_CALLS`] rounds of `hooks`, while `clock` says that time is left before `deadline`, the
+/// end of the rounds: each `one` of the kinds of the round, which gives its time. A call of a hook
+/// that fails is counted and not timed. An empty process or a start of the program that fails fails
+/// the check. What fails once no time is left was cut by the end of the rounds, which bounds each of
+/// them, and says nothing of itself: it is left out, and what was measured before it stands.
 fn timed_calls(
     clock: &dyn Clock,
     deadline: Timestamp,
-    keep: Duration,
-    floor: &mut dyn FnMut() -> Result<u64, CheckReport>,
-    call: &mut dyn FnMut(u32) -> Result<u64, CheckReport>,
+    one: &mut dyn FnMut(Kind, u32) -> Result<u64, CheckReport>,
 ) -> Result<Timed, CheckReport> {
+    let over = || timing::between(clock.now(), deadline).is_zero();
     let mut timed = Timed::default();
-    for number in 1..=HOOK_CALLS {
-        if timing::between(clock.now(), deadline) <= keep {
-            break;
+    for round in 1..=HOOK_CALLS {
+        for kind in Kind::of_round(round) {
+            if over() {
+                return Ok(timed);
+            }
+            let took = one(kind, round);
+            if took.is_err() && over() {
+                return Ok(timed);
+            }
+            match kind {
+                Kind::Empty => timed.empties.push(took?),
+                Kind::Program => timed.starts.push(took?),
+                Kind::Command => timed.command.add(took),
+                Kind::Http => timed.http.add(took),
+            }
         }
-        timed.calls += 1;
-        let before = if number % 2 == 0 {
-            Some(floor()?)
-        } else {
-            None
-        };
-        let trip = match call(number) {
-            Ok(trip) => {
-                timed.ended += 1;
-                trip
-            }
-            Err(failure) => {
-                timed.first = timed.first.or(failure.said);
-                continue;
-            }
-        };
-        let empty = match before {
-            Some(took) => took,
-            None => floor()?,
-        };
-        timed.trips.push(trip);
-        timed.empties.push(empty);
     }
     Ok(timed)
 }
 
-/// What the calls of `hooks` measured, in milliseconds.
+/// The calls of a hook in one of its forms.
 #[derive(Default)]
-struct Timed {
-    /// The calls made, and those of them that ended with 0 within their bound.
-    calls: u32,
-    /// See [`Timed::calls`].
+struct Calls {
+    /// The calls made, and those of them that ended as they should within their bound.
+    made: u32,
+    /// See [`Calls::made`].
     ended: u32,
-    /// The round trip of each call that ended, and the empty process timed after it, in turn.
+    /// The round trip of each call that ended, in milliseconds.
     trips: Vec<u64>,
-    /// See [`Timed::trips`].
-    empties: Vec<u64>,
     /// What the first call that did not end said.
     first: Option<String>,
 }
 
-impl Timed {
-    /// How many calls the tree holds that `until` read, which reads until the tree holds the calls
-    /// that were made, and why it does not hold them where it does not. The calls made are fewer
-    /// than [`HOOK_CALLS`] where the time of the check cut them, and a tree of those never comes to
-    /// hold [`HOOK_CALLS`].
-    fn in_tree(
-        &self,
-        until: impl FnOnce(&dyn Fn(&Tree) -> bool) -> (Option<Tree>, Option<String>),
-    ) -> (u32, Option<String>) {
-        let (tree, why) = until(&|tree| tree.calls >= self.calls);
-        (tree.map_or(0, |tree| tree.calls), why)
-    }
-
-    /// The report of the calls of `point`, `in_tree` of which the tree holds.
-    fn judged(&self, point: &str, in_tree: u32) -> Hooks {
-        let trips = Percentiles::of(&self.trips);
-        let empty = Percentiles::of(&self.empties).p99;
-        let share = trips.p99.saturating_sub(empty);
-        Hooks {
-            point: point.to_owned(),
-            calls: self.calls,
-            ended: self.ended,
-            p50_ms: trips.p50,
-            p90_ms: trips.p90,
-            p99_ms: trips.p99,
-            max_ms: trips.max,
-            empty_p99_ms: empty,
-            share_p99_ms: share,
-            budget_ms: HOOK_BUDGET_MS,
-            within: !self.trips.is_empty() && share <= HOOK_BUDGET_MS,
-            in_tree,
+impl Calls {
+    /// Counts one call, which took `took` or failed.
+    fn add(&mut self, took: Result<u64, CheckReport>) {
+        self.made += 1;
+        match took {
+            Ok(trip) => {
+                self.ended += 1;
+                self.trips.push(trip);
+            }
+            Err(failure) => self.first = self.first.take().or(failure.said),
         }
     }
 }
 
-/// Whether the calls of `hooks` held: each made ended, the tree holds each, the calls were all
-/// made, and Hive's share is within the budget. `first` is what the first call that did not end
-/// said, and `unread` why the tree did not come to hold them. A call that did not end and a tree
-/// that misses a call are said before the calls cut by the time of the check and a share over
-/// the budget, so that a failure by the time of the machine alone says only that.
-fn hooks_held(hooks: &Hooks, first: Option<String>, unread: Option<String>) -> CheckReport {
-    let check = Check::Hooks;
-    if hooks.ended < hooks.calls {
-        return failed(
-            check,
-            format!(
-                "{} of {} calls did not end with 0 within their bound: {}",
-                hooks.calls - hooks.ended,
-                hooks.calls,
-                first.unwrap_or_else(|| "nothing".to_owned())
-            ),
-        );
+/// What the rounds of `hooks` measured, in milliseconds.
+#[derive(Default)]
+struct Timed {
+    /// The calls of the form `command`.
+    command: Calls,
+    /// The calls of the form `http`.
+    http: Calls,
+    /// The empty process of each round.
+    empties: Vec<u64>,
+    /// The start of the program of every other round.
+    starts: Vec<u64>,
+}
+
+impl Timed {
+    /// What the daemon holds by `until`, which reads until the tree holds the calls made in both
+    /// forms and the log the end of each that ended, and why it does not hold them where it does
+    /// not. The calls made are fewer than [`HOOK_CALLS`] where the time of the check cut them, and
+    /// the daemon never comes to hold [`HOOK_CALLS`] of those.
+    fn seen(
+        &self,
+        until: impl FnOnce(&dyn Fn(&Seen) -> bool) -> (Option<Seen>, Option<String>),
+    ) -> (Seen, Option<String>) {
+        let (seen, why) = until(&|seen| {
+            seen.calls >= self.command.made + self.http.ended
+                && seen.command >= self.command.ended
+                && seen.http >= self.http.ended
+        });
+        (seen.unwrap_or_default(), why)
     }
-    if hooks.in_tree < hooks.calls {
-        return failed(
-            check,
-            format!(
-                "the tree holds {} of the {} calls: {}",
-                hooks.in_tree,
-                hooks.calls,
-                unread.unwrap_or_else(|| "it was not read".to_owned())
-            ),
-        );
+
+    /// The report of the calls of `point`, of which the daemon holds `seen`.
+    fn judged(&self, point: &str, seen: &Seen) -> Hooks {
+        let trips = Percentiles::of(&self.command.trips);
+        let empty = Percentiles::of(&self.empties);
+        let start = Percentiles::of(&self.starts);
+        let http = Percentiles::of(&self.http.trips);
+        let share = trips.p99.saturating_sub(empty.p99);
+        let mut hooks = Hooks {
+            point: point.to_owned(),
+            calls: self.command.made,
+            ended: self.command.ended,
+            p50_ms: trips.p50,
+            p90_ms: trips.p90,
+            p95_ms: trips.p95,
+            p99_ms: trips.p99,
+            max_ms: trips.max,
+            empty_p50_ms: empty.p50,
+            empty_p95_ms: empty.p95,
+            empty_p99_ms: empty.p99,
+            starts: u32::try_from(self.starts.len()).unwrap_or(u32::MAX),
+            start_p50_ms: start.p50,
+            start_p95_ms: start.p95,
+            start_share_p50_ms: start.p50.saturating_sub(empty.p50),
+            share_p99_ms: share,
+            budget_ms: HOOK_BUDGET_MS,
+            within: !self.command.trips.is_empty() && share <= HOOK_BUDGET_MS,
+            http_calls: self.http.made,
+            http_ended: self.http.ended,
+            http_p50_ms: http.p50,
+            http_p95_ms: http.p95,
+            http_p99_ms: http.p99,
+            http_within: !self.http.trips.is_empty() && http.p99 <= HOOK_BUDGET_MS,
+            in_tree: seen
+                .calls
+                .saturating_sub(self.http.ended)
+                .min(self.command.made),
+            delivered: seen.command,
+            http_delivered: seen.http,
+            by_the_start: false,
+        };
+        hooks.by_the_start = !lost(&hooks)
+            && share_is_over(&hooks)
+            && !http_is_over(&hooks)
+            && most_of_the_share(&hooks) == Most::Start;
+        hooks
     }
-    if hooks.calls < HOOK_CALLS {
-        return failed(
-            check,
-            format!(
-                "{} of {HOOK_CALLS} calls were made within the time of the check",
-                hooks.calls
-            ),
-        );
+}
+
+/// Whether a call of either form did not end, or the daemon does not hold a call or its end.
+fn lost(hooks: &Hooks) -> bool {
+    hooks.ended < hooks.calls
+        || hooks.http_ended < hooks.http_calls
+        || hooks.delivered < hooks.calls
+        || hooks.http_delivered < hooks.http_calls
+        || hooks.in_tree < hooks.calls
+}
+
+/// Whether enough calls of the form `command` were made to judge it, and its share is over the
+/// budget.
+fn share_is_over(hooks: &Hooks) -> bool {
+    hooks.calls >= HOOK_LEAST && !hooks.within
+}
+
+/// Whether enough calls of the form `http` were made to judge it, and it is over the budget.
+fn http_is_over(hooks: &Hooks) -> bool {
+    hooks.http_calls >= HOOK_LEAST && !hooks.http_within
+}
+
+/// What most of Hive's share of a call is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Most {
+    /// The start of the program, before the hook does any work.
+    Start,
+    /// What the hook does after that start.
+    Own,
+    /// Neither by itself, and the two together.
+    Both,
+    /// None of that: the usual call is not slow, and single ones are, whose cause nothing measured.
+    Single,
+}
+
+/// What most of Hive's share is, by what was measured of the usual call. The share is held at the
+/// 99th percentile, and its parts are measured at the 50th: the price of a start, and Hive's own
+/// work, which is the hook less that start. The larger of the two is named where it is more than half
+/// of the share, and both where only the two together are. Where they are not, the share is that of
+/// single calls, as on a node whose protection looks at some starts, or on a busy one. This is the
+/// one rule that names a cause of a share over the budget, in what the check says and in the table
+/// of the node runner, which reads [`Hooks::by_the_start`].
+fn most_of_the_share(hooks: &Hooks) -> Most {
+    let start = hooks.start_share_p50_ms;
+    let own = hooks.p50_ms.saturating_sub(hooks.start_p50_ms);
+    let half = hooks.share_p99_ms / 2;
+    if start > half && start >= own {
+        Most::Start
+    } else if own > half {
+        Most::Own
+    } else if start.saturating_add(own) > half {
+        Most::Both
+    } else {
+        Most::Single
     }
-    if !hooks.within {
-        return failed(
-            check,
-            format!(
-                "Hive's share of a call of {} was {} ms at the 99th percentile, over its budget of {} ms",
-                hooks.point, hooks.share_p99_ms, hooks.budget_ms
+}
+
+/// Whether the calls of `hooks` held: each made ended, the log holds the end of each and the tree
+/// each call, each form is within its budget, and the calls were all made. `first` and `first_http`
+/// are what the first call of each form that did not end said, and `unread` why the daemon did not
+/// come to hold them.
+///
+/// A call that did not end and one that the daemon does not hold are said before anything of time,
+/// so that a failure by the time of the machine alone says only that. A budget is judged from
+/// [`HOOK_LEAST`] calls on, so that a node too slow for a hundred says what is slow and not only
+/// that the time was cut; the check still asks for the hundred, and says in how many it judged.
+/// Each form over its budget is said, and of the share what most of it is ([`most_of_the_share`]).
+/// Beside a call over http stands the empty process where that is near the budget itself
+/// ([`NEAR_BUDGET_MS`]): a machine that stalls so stalls the call too.
+fn hooks_held(
+    hooks: &Hooks,
+    first: Option<String>,
+    first_http: Option<String>,
+    unread: Option<String>,
+) -> CheckReport {
+    let nothing = || "nothing".to_owned();
+    let not_read = |why: &Option<String>| why.clone().unwrap_or_else(|| "it was not read".into());
+    let budget = hooks.budget_ms;
+    let made = hooks.calls.min(hooks.http_calls);
+    let mut over = Vec::new();
+    if share_is_over(hooks) {
+        let start = hooks.start_share_p50_ms;
+        let own = hooks.p50_ms.saturating_sub(hooks.start_p50_ms);
+        let cause = match most_of_the_share(hooks) {
+            Most::Start => format!("most of it the start of the program ({start} ms at p50)"),
+            Most::Own => format!("most of it Hive's own work (the start {start} ms at p50)"),
+            Most::Both => {
+                format!("by the start and Hive's work ({start} and {own} ms at p50)")
+            }
+            Most::Single => format!(
+                "by single slow calls (a start {} ms at p50, {} at p95)",
+                hooks.start_p50_ms, hooks.start_p95_ms
             ),
-        );
+        };
+        over.push(format!(
+            "Hive's share of a call, {} ms, {cause}",
+            hooks.share_p99_ms
+        ));
     }
-    passed(check)
+    if http_is_over(hooks) {
+        let empty = hooks.empty_p99_ms;
+        let beside = if empty >= NEAR_BUDGET_MS {
+            format!(" (an empty process {empty} ms)")
+        } else {
+            String::new()
+        };
+        over.push(format!(
+            "a call over http, {} ms{beside}",
+            hooks.http_p99_ms
+        ));
+    }
+    let said = if hooks.ended < hooks.calls {
+        format!(
+            "{} of {} calls did not end with 0 within their bound: {}",
+            hooks.calls - hooks.ended,
+            hooks.calls,
+            first.unwrap_or_else(nothing)
+        )
+    } else if hooks.http_ended < hooks.http_calls {
+        format!(
+            "{} of {} calls over http were not answered 200 within their bound: {}",
+            hooks.http_calls - hooks.http_ended,
+            hooks.http_calls,
+            first_http.unwrap_or_else(nothing)
+        )
+    } else if hooks.delivered < hooks.calls {
+        format!(
+            "{} of the {} calls of the form command delivered nothing: {}",
+            hooks.calls - hooks.delivered,
+            hooks.calls,
+            not_read(&unread)
+        )
+    } else if hooks.http_delivered < hooks.http_calls {
+        format!(
+            "{} of the {} calls over http delivered nothing: {}",
+            hooks.http_calls - hooks.http_delivered,
+            hooks.http_calls,
+            not_read(&unread)
+        )
+    } else if hooks.in_tree < hooks.calls {
+        format!(
+            "the tree holds {} of the {} calls: {}",
+            hooks.in_tree,
+            hooks.calls,
+            not_read(&unread)
+        )
+    } else if !over.is_empty() {
+        let cut = if made < HOOK_CALLS {
+            format!(", in {made} of {HOOK_CALLS} calls")
+        } else {
+            String::new()
+        };
+        format!(
+            "over the budget of {budget} ms at p99{cut}: {}",
+            over.join("; ")
+        )
+    } else if made < HOOK_CALLS {
+        format!("{made} of {HOOK_CALLS} calls were made within the time of the check")
+    } else {
+        return passed(Check::Hooks);
+    };
+    failed(Check::Hooks, said)
 }
 
 /// The empty process of the system, which ends with 0 and does nothing else: `cmd /d /c rem` of
@@ -1069,22 +1528,27 @@ fn empty(context: &Context<'_>) -> Child {
     }
 }
 
-/// The start of the empty process of the system, in milliseconds, or the failure of `hooks`.
-fn floor(context: &Context<'_>) -> Result<u64, CheckReport> {
+/// The installed program with `--version`, bounded as the empty process is.
+fn version(context: &Context<'_>) -> Child {
+    Child {
+        program: process::in_prefix(context.prefix, context.env.system),
+        args: process::words(&["--version"]),
+        folder: context.prefix.work(),
+        input: Vec::new(),
+        bound: EMPTY_BOUND.min(context.left()),
+    }
+}
+
+/// The time of `child`, which the report calls `what`, in milliseconds, or the failure of `hooks`.
+fn started(context: &Context<'_>, child: &Child, what: &str) -> Result<u64, CheckReport> {
     let check = Check::Hooks;
-    match process::run(&empty(context), context.children, context.clock) {
+    match process::run(child, context.children, context.clock) {
         Ok(ran) if ran.passed() => Ok(ran.took_ms),
         Ok(ran) => Err(failed(
             check,
-            format!(
-                "the empty process of the system ended with {}",
-                code_of(&ran)
-            ),
+            format!("{what} ended with {}", code_of(&ran)),
         )),
-        Err(error) => Err(failed(
-            check,
-            format!("the empty process of the system did not start: {error}"),
-        )),
+        Err(error) => Err(failed(check, format!("{what} did not start: {error}"))),
     }
 }
 
@@ -1471,6 +1935,7 @@ mod tests {
     use hive_testkit::runner::home::Home;
 
     use super::super::process::tests::{LEAVES, env_with, leaves_a_file, prefix};
+    use super::super::report::SAID_MOST;
     use super::*;
     use crate::doctor::report::{Check as DoctorCheck, Report as DoctorReport};
     use crate::setup::command::Asked as SetupAsked;
@@ -1655,14 +2120,41 @@ mod tests {
         );
     }
 
-    fn timed(trips: &[u64], empties: &[u64]) -> Timed {
-        Timed {
-            calls: HOOK_CALLS,
-            ended: HOOK_CALLS,
+    /// The calls of a hook that all ended, after `trips` milliseconds each.
+    fn calls(trips: &[u64]) -> Calls {
+        let made = u32::try_from(trips.len()).expect("few");
+        Calls {
+            made,
+            ended: made,
             trips: trips.to_vec(),
-            empties: empties.to_vec(),
             first: None,
         }
+    }
+
+    /// As many rounds as `trips` names, whose hook of the form `http` took 2 ms and whose start of
+    /// the program took as long as the empty process.
+    fn timed(trips: &[u64], empties: &[u64]) -> Timed {
+        Timed {
+            command: calls(trips),
+            http: calls(&vec![2; trips.len()]),
+            empties: empties.to_vec(),
+            starts: empties.to_vec(),
+        }
+    }
+
+    /// A daemon whose tree holds `in_tree` calls of the form `command` beside [`HOOK_CALLS`] of the
+    /// form `http`, and whose log holds the end of each call.
+    fn held_by(in_tree: u32) -> Seen {
+        Seen {
+            calls: in_tree + HOOK_CALLS,
+            command: HOOK_CALLS,
+            http: HOOK_CALLS,
+        }
+    }
+
+    /// What `hooks` says of `hooks`, whose calls all ended, or `None` where it passes.
+    fn held_as(hooks: &Hooks) -> Option<String> {
+        hooks_held(hooks, None, None, None).said
     }
 
     #[test]
@@ -1670,91 +2162,515 @@ mod tests {
         // A slow start of every process, as under endpoint protection, is no share of Hive's.
         let trips: Vec<u64> = (0..100).map(|call| 200 + call % 40).collect();
         let empties: Vec<u64> = (0..100).map(|call| 180 + call % 40).collect();
-        let hooks = timed(&trips, &empties).judged("PostToolUse", 100);
+        let hooks = timed(&trips, &empties).judged("PostToolUse", &held_by(100));
         assert_eq!(
             (hooks.p99_ms, hooks.empty_p99_ms, hooks.share_p99_ms),
             (239, 219, 20)
         );
         assert!(hooks.within, "{hooks:?}");
-        assert_eq!(hooks_held(&hooks, None, None).outcome, Outcome::Passed);
+        assert_eq!(held_as(&hooks), None);
 
         // A hook that is slow twice in a hundred calls is over the budget at the 99th percentile.
         let mut trips = trips;
         trips[0] = 300;
         trips[1] = 300;
-        let hooks = timed(&trips, &empties).judged("PostToolUse", 100);
+        let hooks = timed(&trips, &empties).judged("PostToolUse", &held_by(100));
         assert_eq!(hooks.share_p99_ms, 81);
         assert!(!hooks.within);
         assert_eq!(
-            said(&hooks_held(&hooks, None, None)),
-            "Hive's share of a call of PostToolUse was 81 ms at the 99th percentile, over its budget of 50 ms"
+            said(&hooks_held(&hooks, None, None, None)),
+            "over the budget of 50 ms at p99: Hive's share of a call, 81 ms, by single slow calls (a start 196 ms at p50, 217 at p95)"
         );
 
         // A share of the budget itself keeps it, as B12's test of the budget reckons it, and no
         // call measured keeps nothing.
-        let hooks = timed(&[70; 100], &[20; 100]).judged("PostToolUse", 100);
+        let hooks = timed(&[70; 100], &[20; 100]).judged("PostToolUse", &held_by(100));
         assert_eq!(hooks.share_p99_ms, HOOK_BUDGET_MS);
         assert!(hooks.within);
-        let hooks = timed(&[71; 100], &[20; 100]).judged("PostToolUse", 100);
+        let hooks = timed(&[71; 100], &[20; 100]).judged("PostToolUse", &held_by(100));
         assert!(!hooks.within);
-        assert!(!timed(&[], &[]).judged("PostToolUse", 0).within);
+        assert!(!timed(&[], &[]).judged("PostToolUse", &held_by(0)).within);
+    }
+
+    /// The numbers of a locked-down laptop: the start of the program is the share, and is named. The
+    /// usual call and the empty process stand in the report at the 50th and the 95th percentile.
+    #[test]
+    fn a_share_that_is_the_start_of_the_program_says_so() {
+        let mut slow = timed(&[581; 100], &[70; 100]);
+        slow.starts = vec![564; 50];
+        let hooks = slow.judged("PostToolUse", &held_by(100));
+        assert_eq!(
+            (
+                hooks.p50_ms,
+                hooks.p95_ms,
+                hooks.empty_p50_ms,
+                hooks.empty_p95_ms
+            ),
+            (581, 581, 70, 70)
+        );
+        assert_eq!(
+            (
+                hooks.starts,
+                hooks.start_p50_ms,
+                hooks.start_p95_ms,
+                hooks.start_share_p50_ms
+            ),
+            (50, 564, 564, 494)
+        );
+        assert!(!hooks.within, "no budget is loosened: {hooks:?}");
+        assert!(hooks.by_the_start);
+        assert_eq!(
+            held_as(&hooks).as_deref(),
+            Some(
+                "over the budget of 50 ms at p99: Hive's share of a call, 511 ms, most of it the start of the program (494 ms at p50)"
+            )
+        );
+
+        // The start is named by its part of the share, and not by being over the budget itself: a
+        // start of 60 ms is no cause of a share of 460 ms, whose rest is Hive's own work.
+        let mut own = timed(&[530; 100], &[70; 100]);
+        own.starts = vec![130; 50];
+        let hooks = own.judged("PostToolUse", &held_by(100));
+        assert!(!hooks.by_the_start);
+        assert_eq!(
+            held_as(&hooks).as_deref(),
+            Some(
+                "over the budget of 50 ms at p99: Hive's share of a call, 460 ms, most of it Hive's own work (the start 60 ms at p50)"
+            )
+        );
+        // The bound of the rule: a half of the share is not its larger part, and a little more is.
+        own.starts = vec![300; 50];
+        assert!(!own.judged("PostToolUse", &held_by(100)).by_the_start);
+        own.starts = vec![301; 50];
+        assert!(own.judged("PostToolUse", &held_by(100)).by_the_start);
+
+        // A slow start fails nothing by itself.
+        let mut fine = timed(&[120; 100], &[70; 100]);
+        fine.starts = vec![564; 50];
+        let hooks = fine.judged("PostToolUse", &held_by(100));
+        assert_eq!((held_as(&hooks), hooks.by_the_start), (None, false));
+    }
+
+    /// Times that are slow in single calls alone, as measured on a machine where one start in 13
+    /// took 400 ms: neither the start nor Hive's own work is the cause at the usual call, so neither
+    /// is named, and the start stands there at both percentiles.
+    #[test]
+    fn a_share_of_single_slow_calls_names_neither_the_start_nor_hives_own_work() {
+        let tail = |usual: u64, slow: u64, of: u64| {
+            let one = |call: u64| if call % 13 == 12 { slow } else { usual };
+            (0..of).map(one).collect::<Vec<u64>>()
+        };
+        let mut single = timed(&tail(10, 423, 100), &[2; 100]);
+        single.starts = tail(4, 406, 50);
+        let hooks = single.judged("PostToolUse", &held_by(100));
+        assert_eq!(
+            (hooks.p50_ms, hooks.start_share_p50_ms, hooks.share_p99_ms),
+            (10, 2, 421)
+        );
+        assert!(!hooks.within && !hooks.by_the_start, "{hooks:?}");
+        assert_eq!(
+            held_as(&hooks).as_deref(),
+            Some(
+                "over the budget of 50 ms at p99: Hive's share of a call, 421 ms, by single slow calls (a start 4 ms at p50, 406 at p95)"
+            )
+        );
+
+        // Hive's own work is named by the same measure as the start: more than half of the share,
+        // which is 100 ms here, at the usual call.
+        let most = |usual: u64, start: u64| {
+            let mut trips = vec![usual; 98];
+            trips.extend([120; 2]);
+            let mut timed = timed(&trips, &[20; 100]);
+            timed.starts = vec![start; 50];
+            let hooks = timed.judged("PostToolUse", &held_by(100));
+            assert_eq!(hooks.share_p99_ms, 100);
+            (
+                most_of_the_share(&hooks),
+                held_as(&hooks).unwrap_or_default(),
+            )
+        };
+        assert_eq!(most(70, 20).0, Most::Single, "50 of 100 ms, all its own");
+        assert_eq!(most(71, 20).0, Most::Own, "51 of 100 ms");
+        assert_eq!(most(70, 70).0, Most::Single, "50 of 100 ms, all the start");
+        assert_eq!(most(71, 71).0, Most::Start, "51 of 100 ms");
+
+        // The usual call is most of the share by the two together, and no single call is blamed.
+        let (which, says) = most(100, 65);
+        assert_eq!(which, Most::Both);
+        assert!(
+            says.ends_with("100 ms, by the start and Hive's work (45 and 35 ms at p50)"),
+            "{says}"
+        );
+        assert_eq!(most(71, 50).0, Most::Both, "30 and 21 of 100 ms");
+        assert_eq!(most(70, 50).0, Most::Single, "30 and 20 of 100 ms");
+
+        // An empty process that is slow at its 99th percentile alone makes the share small, so that
+        // both parts are more than half of it: the larger one is named.
+        let both = |start: u64| {
+            let mut timed = timed(&[300; 100], &[20; 100]);
+            timed.empties[98] = 100;
+            timed.empties[99] = 100;
+            timed.starts = vec![start; 50];
+            let hooks = timed.judged("PostToolUse", &held_by(100));
+            assert_eq!(hooks.share_p99_ms, 200);
+            (most_of_the_share(&hooks), hooks.by_the_start)
+        };
+        assert_eq!(both(150), (Most::Own, false));
+        assert_eq!(both(170), (Most::Start, true));
+    }
+
+    /// The report names the start as the cause only of a check that failed by it: not where a call
+    /// is lost, where the form `http` is over its budget too, or on fewer calls than are judged.
+    #[test]
+    fn the_start_is_the_cause_only_where_nothing_else_failed() {
+        let slow = |rounds: usize| {
+            let mut slow = timed(&vec![581; rounds], &vec![70; rounds]);
+            slow.starts = vec![564; rounds];
+            slow
+        };
+        let by = |timed: &Timed, seen: &Seen| timed.judged("PostToolUse", seen).by_the_start;
+        let whole = held_by(100);
+        assert!(by(&slow(100), &whole));
+        assert!(by(&slow(97), &whole), "cut, by the same start");
+        assert!(!by(&slow(29), &whole));
+        assert!(!by(&slow(100), &held_by(99)));
+        for lost in [
+            Seen {
+                command: 99,
+                ..whole.clone()
+            },
+            Seen {
+                http: 99,
+                ..whole.clone()
+            },
+        ] {
+            assert!(!by(&slow(100), &lost), "{lost:?}");
+        }
+        let mut broken = slow(100);
+        broken.command.ended = 99;
+        assert!(!by(&broken, &whole));
+        broken.command.ended = 100;
+        broken.http.ended = 99;
+        assert!(!by(&broken, &whole));
+        broken.http = calls(&[51; 100]);
+        assert!(!by(&broken, &whole), "http is over its budget too");
+    }
+
+    /// Times that differ, so that no percentile stands for another: each key of the report holds
+    /// its own, the form `http` is held at its 99th, and the price of a start is taken at the 50th.
+    #[test]
+    fn each_percentile_of_the_report_is_its_own() {
+        // 1 to 100 ms, 101 to 200 ms, and so on: the 50th, 95th and 99th percentile are the 50th,
+        // 95th and 99th of the hundred.
+        let from = |least: u64| (least..least + 100).collect::<Vec<u64>>();
+        let mut uneven = timed(&from(1_001), &from(101));
+        uneven.http = calls(&(0..100).map(|call| 2 + call / 98 * 49).collect::<Vec<_>>());
+        uneven.starts = (0..50).map(|start| 200 + start * 10).collect();
+        let hooks = uneven.judged("PostToolUse", &held_by(100));
+        assert_eq!(
+            (
+                hooks.p50_ms,
+                hooks.p90_ms,
+                hooks.p95_ms,
+                hooks.p99_ms,
+                hooks.max_ms
+            ),
+            (1_050, 1_090, 1_095, 1_099, 1_100)
+        );
+        assert_eq!(
+            (hooks.empty_p50_ms, hooks.empty_p95_ms, hooks.empty_p99_ms),
+            (150, 195, 199)
+        );
+        assert_eq!(
+            (
+                hooks.start_p50_ms,
+                hooks.start_p95_ms,
+                hooks.start_share_p50_ms
+            ),
+            (440, 670, 290)
+        );
+        assert_eq!(hooks.share_p99_ms, 900);
+        assert_eq!(
+            (hooks.http_p50_ms, hooks.http_p95_ms, hooks.http_p99_ms),
+            (2, 2, 51),
+            "two slow calls in a hundred"
+        );
+        assert!(!hooks.http_within, "held at the 99th percentile");
+        uneven.http = calls(&(1..=100).collect::<Vec<_>>());
+        let hooks = uneven.judged("PostToolUse", &held_by(100));
+        assert_eq!(
+            (hooks.http_p50_ms, hooks.http_p95_ms, hooks.http_p99_ms),
+            (50, 95, 99)
+        );
+    }
+
+    /// The form `http` is held by its round trip, on its own.
+    #[test]
+    fn the_form_http_is_held_by_its_round_trip() {
+        let mut slow = timed(&[30; 100], &[20; 100]);
+        slow.http = calls(&[50; 100]);
+        let hooks = slow.judged("PostToolUse", &held_by(100));
+        assert_eq!(
+            (
+                hooks.http_calls,
+                hooks.http_ended,
+                hooks.http_p50_ms,
+                hooks.http_p95_ms
+            ),
+            (100, 100, 50, 50)
+        );
+        assert!(hooks.http_within, "the budget itself keeps it");
+        assert_eq!(held_as(&hooks), None);
+        slow.http = calls(&[51; 100]);
+        let hooks = slow.judged("PostToolUse", &held_by(100));
+        assert!(hooks.within && !hooks.http_within, "{hooks:?}");
+        assert_eq!(
+            held_as(&hooks).as_deref(),
+            Some("over the budget of 50 ms at p99: a call over http, 51 ms")
+        );
+        // A machine that stalls so that an empty process alone is near the budget is said beside it.
+        let stalled = |empty: u64| {
+            let mut slow = timed(&[60; 100], &[empty; 100]);
+            slow.http = calls(&[57; 100]);
+            held_as(&slow.judged("PostToolUse", &held_by(100))).unwrap_or_default()
+        };
+        assert!(stalled(39).ends_with(": a call over http, 57 ms"));
+        assert_eq!(
+            stalled(40),
+            "over the budget of 50 ms at p99: a call over http, 57 ms (an empty process 40 ms)"
+        );
+
+        slow.http.ended = 99;
+        let hooks = slow.judged("PostToolUse", &held_by(100));
+        let refused = Some("PostToolUse over http was answered 401".to_owned());
+        assert_eq!(
+            said(&hooks_held(&hooks, None, refused, None)),
+            "1 of 100 calls over http were not answered 200 within their bound: PostToolUse over http was answered 401"
+        );
+        slow.http = Calls::default();
+        assert!(
+            !slow.judged("PostToolUse", &held_by(100)).http_within,
+            "no call keeps nothing"
+        );
+    }
+
+    /// A node too slow for a hundred rounds: from [`HOOK_LEAST`] calls on the check says which form
+    /// is over its budget, and below it only that the time was cut. It never passes on fewer.
+    #[test]
+    fn a_budget_is_judged_from_thirty_calls_on() {
+        let slow = |calls: usize| {
+            held_as(
+                &timed(&vec![300; calls], &vec![20; calls])
+                    .judged("PostToolUse", &held_by(u32::try_from(calls).expect("few"))),
+            )
+        };
+        assert_eq!(
+            slow(30).as_deref(),
+            Some(
+                "over the budget of 50 ms at p99, in 30 of 100 calls: Hive's share of a call, 280 ms, most of it Hive's own work (the start 0 ms at p50)"
+            )
+        );
+        assert_eq!(
+            slow(29).as_deref(),
+            Some("29 of 100 calls were made within the time of the check")
+        );
+    }
+
+    /// Both forms over the budget are both said, with the calls of a run that was cut, and no part
+    /// of the sentence is cut away, also where a call takes a minute and a start nearly all of
+    /// [`EMPTY_BOUND`].
+    #[test]
+    fn both_forms_over_the_budget_are_said_and_the_sentence_is_whole() {
+        let both = |command: u64, start: u64, http: u64| {
+            let mut slow = timed(&[command + 20; 97], &[20; 97]);
+            slow.starts = vec![start + 20; 48];
+            slow.http = calls(&[http; 97]);
+            held_as(&slow.judged("PostToolUse", &held_by(97))).unwrap_or_default()
+        };
+        assert_eq!(
+            both(752, 730, 212),
+            "over the budget of 50 ms at p99, in 97 of 100 calls: Hive's share of a call, 752 ms, most of it the start of the program (730 ms at p50); a call over http, 212 ms"
+        );
+        // The usual call, its start and the empty process, with two calls of a minute among them.
+        let longest = |usual: u64, start: u64| {
+            let mut trips = vec![usual; 97];
+            trips[95..].fill(69_999);
+            let mut slow = timed(&trips, &[9_999; 97]);
+            slow.starts = vec![start; 48];
+            slow.http = calls(&[60_000; 97]);
+            held_as(&slow.judged("PostToolUse", &held_by(97))).unwrap_or_default()
+        };
+        for (usual, start, says) in [
+            (69_999, 9_999, "most of it Hive's own work"),
+            (69_999, 65_000, "most of it the start of the program"),
+            (49_998, 19_998, "by the start and Hive's work"),
+            (10_000, 9_999, "by single slow calls"),
+        ] {
+            let said = longest(usual, start);
+            assert!(said.contains(says), "{said}");
+            assert!(
+                said.ends_with("; a call over http, 60000 ms (an empty process 9999 ms)"),
+                "{said}"
+            );
+            assert!(said.chars().count() <= SAID_MOST, "{said}");
+        }
+
+        // The form `http` may be one call short of the other where the rounds were cut.
+        let mut short = timed(&[30; 100], &[20; 100]);
+        short.http = calls(&[2; 99]);
+        assert_eq!(
+            held_as(&short.judged("PostToolUse", &held_by(100))).as_deref(),
+            Some("99 of 100 calls were made within the time of the check")
+        );
+    }
+
+    /// A hook that ends with 0 and delivers nothing fails the check, in either form by itself,
+    /// though the tree holds every call by the `PreToolUse` that was posted for it.
+    #[test]
+    fn a_form_that_delivers_nothing_fails_the_check() {
+        let fine = timed(&[30; 100], &[20; 100]);
+        let said_of = |command: u32, http: u32| {
+            let (seen, why) = fine.seen(|enough| {
+                last_of(
+                    vec![Ok(Some(Seen {
+                        calls: 200,
+                        command,
+                        http,
+                    }))],
+                    enough,
+                )
+                .0
+            });
+            let hooks = fine.judged("PostToolUse", &seen);
+            assert_eq!(
+                (hooks.in_tree, hooks.delivered, hooks.http_delivered),
+                (100, command, http)
+            );
+            hooks_held(&hooks, None, None, why).said
+        };
+        assert_eq!(said_of(100, 100), None);
+        for (command, http, says) in [
+            (
+                0,
+                100,
+                "100 of the 100 calls of the form command delivered nothing",
+            ),
+            (
+                99,
+                100,
+                "1 of the 100 calls of the form command delivered nothing",
+            ),
+            (100, 0, "100 of the 100 calls over http delivered nothing"),
+            (100, 99, "1 of the 100 calls over http delivered nothing"),
+        ] {
+            assert_eq!(
+                said_of(command, http),
+                Some(format!(
+                    "{says}: the daemon did not come to hold what the check made"
+                ))
+            );
+        }
+    }
+
+    /// The ends of the two forms are told apart by the ids of their calls. An end counts once, and
+    /// neither an end of another call nor one without a result is an end that the hook delivered.
+    #[test]
+    fn the_ends_of_each_form_are_counted_by_their_own_calls() {
+        let end = |call: &str, outcome: &str| -> EventItem {
+            let text = include_str!("../../../hive-core/golden/tool.finished/v1.jsonl");
+            let mut event: serde_json::Value =
+                serde_json::from_str(text.lines().next().expect("a line")).expect("an event");
+            event["data"] =
+                serde_json::json!({"harness_id": call, "tool": "Bash", "outcome": outcome});
+            serde_json::from_value(serde_json::json!({
+                "state": "read", "cursor": "c1", "again": false, "event": event,
+                "stored_version": 1,
+            }))
+            .expect("an item")
+        };
+        let of = |call: u32| end(&session::tool_use(call), "ok");
+        let all = (HOOK_CALLS, HOOK_CALLS);
+        assert_eq!(ends_of(&[], all), (0, 0));
+        let ends = [of(1), of(1), of(100), of(101), of(150), of(200)];
+        assert_eq!(ends_of(&ends, all), (2, 3));
+
+        // The end of the rounds cut the call after the last one made, which had delivered already:
+        // it is not counted, and does not hide that a call made before it is missing.
+        let cut = [of(1), of(3), of(4), of(101), of(103), of(104)];
+        assert_eq!(ends_of(&cut, (3, 3)), (2, 2));
+        assert_eq!(ends_of(&cut, (4, 3)), (3, 2), "each form by its own calls");
+        assert_eq!(
+            ends_of(
+                &[
+                    of(0),
+                    of(201),
+                    end("toolu_other", "ok"),
+                    end(&session::tool_use(2), "interrupted"),
+                    end(&session::tool_use(3), "refused"),
+                ],
+                all
+            ),
+            (0, 0)
+        );
+        assert_eq!((over_http(1), over_http(HOOK_CALLS)), (101, 200));
     }
 
     #[test]
     fn the_hooks_hold_only_with_every_call_made_ended_and_in_the_tree() {
         let fine = timed(&[30; 100], &[20; 100]);
-        let mut few = timed(&[30; 60], &[20; 60]);
-        few.calls = 60;
-        few.ended = 60;
+        let few = timed(&[30; 60], &[20; 60]);
         assert_eq!(
-            said(&hooks_held(&few.judged("PostToolUse", 60), None, None)),
-            "60 of 100 calls were made within the time of the check"
+            held_as(&few.judged("PostToolUse", &held_by(60))).as_deref(),
+            Some("60 of 100 calls were made within the time of the check")
         );
-        let mut broken = timed(&[30; 99], &[20; 99]);
-        broken.ended = 99;
+        let mut broken = timed(&[30; 100], &[20; 100]);
+        broken.command.ended = 99;
         assert_eq!(
             said(&hooks_held(
-                &broken.judged("PostToolUse", 99),
+                &broken.judged("PostToolUse", &held_by(99)),
                 Some("the handler of PostToolUse ended with 1: no".to_owned()),
+                None,
                 None
             )),
             "1 of 100 calls did not end with 0 within their bound: the handler of PostToolUse ended with 1: no"
         );
         assert_eq!(
             said(&hooks_held(
-                &fine.judged("PostToolUse", 98),
+                &fine.judged("PostToolUse", &held_by(98)),
                 None,
-                Some("the tree did not come to hold what the check made".to_owned())
+                None,
+                Some("the daemon did not come to hold what the check made".to_owned())
             )),
-            "the tree holds 98 of the 100 calls: the tree did not come to hold what the check made"
+            "the tree holds 98 of the 100 calls: the daemon did not come to hold what the check made"
         );
-        assert_eq!(
-            hooks_held(&fine.judged("PostToolUse", 100), None, None).outcome,
-            Outcome::Passed
-        );
+        assert_eq!(held_as(&fine.judged("PostToolUse", &held_by(100))), None);
 
         // What is not about time is said before the time: a call that did not end, then a tree
         // that misses a call, before calls cut by the time of the check or a share over budget.
-        let mut cut_and_broken = timed(&[30; 54], &[20; 54]);
-        cut_and_broken.calls = 55;
-        cut_and_broken.ended = 54;
+        let mut cut_and_broken = timed(&[30; 55], &[20; 55]);
+        cut_and_broken.command.ended = 54;
         assert_eq!(
             said(&hooks_held(
-                &cut_and_broken.judged("PostToolUse", 54),
+                &cut_and_broken.judged("PostToolUse", &held_by(54)),
                 Some("a call broke".to_owned()),
+                None,
                 None
             )),
             "1 of 55 calls did not end with 0 within their bound: a call broke"
         );
+        let none = Seen {
+            calls: 60,
+            ..held_by(0)
+        };
         assert_eq!(
-            said(&hooks_held(&few.judged("PostToolUse", 0), None, None)),
-            "the tree holds 0 of the 60 calls: it was not read"
+            held_as(&few.judged("PostToolUse", &none)).as_deref(),
+            Some("the tree holds 0 of the 60 calls: it was not read")
         );
-        let slow = timed(&[300; 100], &[20; 100]).judged("PostToolUse", 99);
+        let slow = timed(&[300; 100], &[20; 100]).judged("PostToolUse", &held_by(99));
         assert!(!slow.within);
         assert_eq!(
-            said(&hooks_held(&slow, None, None)),
-            "the tree holds 99 of the 100 calls: it was not read"
+            held_as(&slow).as_deref(),
+            Some("the tree holds 99 of the 100 calls: it was not read")
         );
     }
 
@@ -2269,86 +3185,156 @@ mod tests {
         );
     }
 
-    /// The hundred calls of `hooks`, driven by a clock that the test moves by hand: the empty
-    /// process goes first in every other call, and the calls stop once no time is left.
+    /// The rounds of `hooks`, driven by a clock that the test moves by hand: each round begins with
+    /// another kind, every second one leaves the start of the program out, and the rounds stop once
+    /// no time is left.
     #[test]
-    fn hooks_times_each_call_in_turn_with_the_empty_process_while_time_is_left() {
+    fn hooks_times_each_kind_in_turn_while_time_is_left() {
+        use Kind::{Command, Empty, Http, Program};
         use hive_core::clock::SimulatedClock;
         let clock = SimulatedClock::new(Timestamp::from_unix_millis(1_000).expect("a time"));
-        let deadline = Timestamp::from_unix_millis(1_000 + 5 * 300).expect("a time");
-        let order = std::cell::RefCell::new(Vec::new());
         let step = |millis: u64| {
             clock.advance(hive_core::time::Duration::from_millis(millis).expect("a length"));
         };
-        let timed = timed_calls(
-            &clock,
-            deadline,
-            Duration::ZERO,
-            &mut || {
-                order.borrow_mut().push("empty".to_owned());
-                step(100);
-                Ok(3)
-            },
-            &mut |call| {
-                order.borrow_mut().push(format!("call {call}"));
-                step(200);
-                Ok(40)
-            },
-        )
+        // A round takes 300 ms, or 400 ms with the start of the program. The fifth is cut after its
+        // first call.
+        let deadline = Timestamp::from_unix_millis(1_000 + 1_401).expect("a time");
+        let mut order = Vec::new();
+        let timed = timed_calls(&clock, deadline, &mut |kind, round| {
+            order.push((round, kind));
+            step(100);
+            Ok(match kind {
+                Empty => 3,
+                Program => 4,
+                Command => 40,
+                Http => 1,
+            })
+        })
         .unwrap_or_else(|failure| panic!("{failure:?}"));
-        assert_eq!(timed.calls, 5, "five calls fit the time");
-        assert_eq!(
-            order.into_inner(),
-            [
-                "call 1", "empty", "empty", "call 2", "call 3", "empty", "empty", "call 4",
-                "call 5", "empty"
-            ]
-        );
-        assert_eq!((timed.trips.len(), timed.empties.len()), (5, 5));
+        let expected = [
+            (1, vec![Command, Empty, Http, Program]),
+            (2, vec![Empty, Http, Command]),
+            (3, vec![Http, Program, Command, Empty]),
+            (4, vec![Command, Empty, Http]),
+            (5, vec![Command]),
+        ];
+        let expected: Vec<(u32, Kind)> = expected
+            .into_iter()
+            .flat_map(|(round, kinds)| kinds.into_iter().map(move |kind| (round, kind)))
+            .collect();
+        assert_eq!(order, expected);
+        assert_eq!((timed.command.made, timed.command.trips), (5, vec![40; 5]));
+        assert_eq!((timed.http.made, timed.http.trips), (4, vec![1; 4]));
+        assert_eq!(timed.empties, [3; 4]);
+        assert_eq!(timed.starts, [4; 2], "every other round");
+
         let mut none = 0;
-        let late = timed_calls(&clock, deadline, Duration::ZERO, &mut || Ok(1), &mut |_| {
+        let late = timed_calls(&clock, deadline, &mut |_, _| {
             none += 1;
             Ok(2)
         })
         .unwrap_or_else(|failure| panic!("{failure:?}"));
         assert_eq!(
-            (late.calls, none),
+            (late.command.made, none),
             (0, 0),
             "at the deadline no call is made"
         );
-        let kept = timed_calls(
-            &clock,
-            timing::after(clock.now(), Duration::from_millis(1_000)),
-            Duration::from_millis(400),
-            &mut || Ok(1),
-            &mut |_| {
-                step(200);
-                Ok(2)
-            },
-        )
-        .unwrap_or_else(|failure| panic!("{failure:?}"));
-        assert_eq!(
-            kept.calls, 3,
-            "the calls stop once no more than the time kept for the tree is left"
-        );
-        let failing = timed_calls(
-            &clock,
-            Timestamp::from_unix_millis(4_000_000_000_000).expect("a time"),
-            Duration::ZERO,
-            &mut || Ok(1),
-            &mut |call| {
-                if call == 3 {
-                    Err(failed(Check::Hooks, "call 3 broke".to_owned()))
+    }
+
+    /// What the end of the rounds cuts is no failure: neither an empty process, whose own failure
+    /// would fail the check and lose what was measured, nor a call, which would count as one that
+    /// did not end. The same failure with time left is one.
+    #[test]
+    fn what_the_end_of_the_rounds_cuts_is_left_out() {
+        use hive_core::clock::SimulatedClock;
+        let run = |cut: Kind, late: bool| {
+            let clock = SimulatedClock::new(Timestamp::from_unix_millis(1_000).expect("a time"));
+            let deadline = timing::after(clock.now(), Duration::from_secs(60));
+            timed_calls(&clock, deadline, &mut |kind, round| {
+                if round < 41 || kind != cut {
+                    return Ok(2);
+                }
+                if late {
+                    let minute = hive_core::time::Duration::from_millis(60_000).expect("a length");
+                    clock.advance(minute);
+                }
+                Err(failed(
+                    Check::Hooks,
+                    "ended at its bound of 1 ms".to_owned(),
+                ))
+            })
+        };
+        for kind in Kind::ALL {
+            let timed = run(kind, true).unwrap_or_else(|failure| panic!("{kind:?}: {failure:?}"));
+            for calls in [&timed.command, &timed.http] {
+                assert_eq!(calls.made, calls.ended, "{kind:?}");
+                assert!((40..=41).contains(&calls.made), "{kind:?}: {}", calls.made);
+                assert_eq!(calls.first, None);
+            }
+        }
+        assert!(run(Kind::Empty, false).is_err());
+        let timed = run(Kind::Http, false).unwrap_or_else(|failure| panic!("{failure:?}"));
+        assert_eq!((timed.http.made, timed.http.ended), (100, 40));
+    }
+
+    /// A call of a hook that fails is counted and not timed, in its own form, with what the first
+    /// one said. An empty process or a start of the program that fails fails the check.
+    #[test]
+    fn a_call_that_fails_is_counted_and_a_floor_that_fails_fails_the_check() {
+        use hive_core::clock::SimulatedClock;
+        let clock = SimulatedClock::new(Timestamp::from_unix_millis(1_000).expect("a time"));
+        let far = Timestamp::from_unix_millis(4_000_000_000_000).expect("a time");
+        let run = |broken: Kind| {
+            timed_calls(&clock, far, &mut |kind, round| {
+                if kind == broken && (round == 3 || round == 7) {
+                    Err(failed(Check::Hooks, format!("round {round} broke")))
                 } else {
                     Ok(2)
                 }
-            },
-        )
-        .unwrap_or_else(|failure| panic!("{failure:?}"));
-        assert_eq!(
-            (failing.calls, failing.ended, failing.first.as_deref()),
-            (HOOK_CALLS, HOOK_CALLS - 1, Some("call 3 broke"))
+            })
+        };
+        let of = |calls: &Calls| {
+            (
+                calls.made,
+                calls.ended,
+                calls.trips.len(),
+                calls.first.clone(),
+            )
+        };
+        let whole = (HOOK_CALLS, HOOK_CALLS, 100, None);
+        let two_less = (
+            HOOK_CALLS,
+            HOOK_CALLS - 2,
+            98,
+            Some("round 3 broke".to_owned()),
         );
+        let timed = run(Kind::Command).unwrap_or_else(|failure| panic!("{failure:?}"));
+        assert_eq!(
+            (of(&timed.command), of(&timed.http)),
+            (two_less.clone(), whole.clone())
+        );
+        let timed = run(Kind::Http).unwrap_or_else(|failure| panic!("{failure:?}"));
+        assert_eq!((of(&timed.command), of(&timed.http)), (whole, two_less));
+        for floor in [Kind::Empty, Kind::Program] {
+            let failure = run(floor).err().expect("the check fails");
+            assert_eq!(said(&failure), "round 3 broke");
+        }
+    }
+
+    #[test]
+    fn the_key_of_the_hooks_is_read_from_the_answer_of_the_daemon() {
+        let key = |body: &str| key_of(body.as_bytes()).map_err(|error| error.to_string());
+        assert_eq!(
+            key(r#"{"key":"an-invented-key","port":1}"#).as_deref(),
+            Ok("an-invented-key")
+        );
+        assert_eq!(
+            key(r#"{"key":null,"port":1}"#)
+                .as_ref()
+                .map_err(String::as_str),
+            Err("its answer holds no key")
+        );
+        assert!(key("no JSON").is_err());
     }
 
     /// A tree of one run with `calls` calls.
@@ -2361,16 +3347,16 @@ mod tests {
         }
     }
 
-    /// Runs [`last_tree`] over `reads`, the last of which has no time left after it, and gives with
+    /// Runs [`last_read`] over `reads`, the last of which has no time left after it, and gives with
     /// its answer how many of them it made.
-    fn last_of(
-        reads: Vec<io::Result<Option<Tree>>>,
-        enough: &dyn Fn(&Tree) -> bool,
-    ) -> ((Option<Tree>, Option<String>), usize) {
+    fn last_of<T>(
+        reads: Vec<io::Result<Option<T>>>,
+        enough: &dyn Fn(&T) -> bool,
+    ) -> ((Option<T>, Option<String>), usize) {
         let all = reads.len();
         let made = std::cell::Cell::new(0);
         let mut reads = reads.into_iter();
-        let given = last_tree(
+        let given = last_read(
             &mut || {
                 made.set(made.get() + 1);
                 reads.next().expect("no read once the time is gone")
@@ -2392,25 +3378,108 @@ mod tests {
     /// not for the hundred that it would have made, which its tree can never come to hold.
     #[test]
     fn the_tree_is_read_until_it_holds_the_calls_that_were_made() {
-        let cut = Timed {
-            calls: 94,
-            ended: 94,
-            ..Timed::default()
-        };
+        let cut = timed(&[30; 94], &[20; 94]);
         let mut made = 0;
-        let given = cut.in_tree(|enough| {
-            let reads = [90, 94, 94].map(|calls| Ok(Some(tree_with(calls))));
+        let given = cut.seen(|enough| {
+            let reads = [
+                (94, 94, 94),
+                (187, 94, 94),
+                (188, 93, 94),
+                (188, 94, 93),
+                (188, 94, 94),
+                (188, 94, 94),
+            ];
+            let reads = reads.map(|(calls, command, http)| {
+                Ok(Some(Seen {
+                    calls,
+                    command,
+                    http,
+                }))
+            });
             let (given, reads) = last_of(reads.into(), enough);
             made = reads;
             given
         });
-        assert_eq!(given, (94, None), "the tree holds every call made");
-        assert_eq!(made, 2, "no read follows the one that held them");
-        let report = hooks_held(&cut.judged(session::TIMED_POINT, given.0), None, given.1);
+        assert_eq!(given.1, None, "the daemon holds every call made");
+        assert_eq!(
+            made, 5,
+            "the calls of both forms and their ends are waited for, and no read follows the one that held them"
+        );
+        let report = hooks_held(
+            &cut.judged(session::TIMED_POINT, &given.0),
+            None,
+            None,
+            given.1,
+        );
         assert_eq!(
             said(&report),
             "94 of 100 calls were made within the time of the check",
             "the check fails by its time, and says no call lost"
+        );
+    }
+
+    /// The rounds leave [`TREE_SETTLE`] of the time of the check to the daemon, also where they were
+    /// cut, and end at once where no more than that is left.
+    #[test]
+    fn the_rounds_end_before_the_check_does() {
+        use hive_core::clock::SimulatedClock;
+        let at = |millis: i64| Timestamp::from_unix_millis(millis).expect("a time");
+        let clock = SimulatedClock::new(at(1_000));
+        assert_eq!(rounds_end(&clock, at(121_000)), at(116_000));
+        assert_eq!(rounds_end(&clock, at(5_000)), at(1_000));
+    }
+
+    /// A daemon that comes to hold the calls late is waited for by [`LATE_MOST`] and no longer, and
+    /// by less where the check has less left. What fails then names the wait.
+    #[test]
+    fn a_late_delivery_is_waited_for_by_a_bound_that_the_check_names() {
+        use hive_core::clock::SimulatedClock;
+        let at = |millis: i64| Timestamp::from_unix_millis(millis).expect("a time");
+        // The daemon holds the last call `late` ms after it. Gives whether the check saw it, what
+        // it said and how long it waited.
+        let run = |late: i64, left: i64| {
+            let clock = SimulatedClock::new(at(1_000));
+            let mut ends = BTreeSet::new();
+            let (held, why) = held_in_time(
+                &clock,
+                at(1_000 + left),
+                &mut |end| {
+                    ends.insert(end);
+                    Ok(Some(clock.now() >= at(1_000 + late)))
+                },
+                |all| *all,
+                &mut || {
+                    let pause = hive_core::time::Duration::from_millis(250).expect("a length");
+                    clock.advance(pause);
+                },
+            );
+            let waited = timing::between(at(1_000), clock.now());
+            assert_eq!(ends.len(), 1, "every read has the end of the wait");
+            assert_eq!(ends.first(), Some(&at(1_000 + left.min(30_000))));
+            (held, why, waited)
+        };
+        assert_eq!(
+            run(0, 100_000),
+            (Some(true), None, Duration::ZERO),
+            "nothing is waited for that is there"
+        );
+        assert_eq!(
+            run(29_000, 100_000),
+            (Some(true), None, Duration::from_secs(29))
+        );
+        let said = |secs: u64| {
+            format!(
+                "in the {secs} s after the last call, the daemon did not come to hold what the check made"
+            )
+        };
+        assert_eq!(
+            run(31_000, 100_000),
+            (Some(false), Some(said(30)), Duration::from_millis(29_750))
+        );
+        assert_eq!(
+            run(6_000, 5_000),
+            (Some(false), Some(said(5)), Duration::from_millis(4_750)),
+            "the rounds were cut"
         );
     }
 
@@ -2425,7 +3494,7 @@ mod tests {
         assert_eq!(
             why.as_deref(),
             Some(
-                "the tree did not come to hold what the check made, and at the last read the tree did not read: no answer within 0 s"
+                "the daemon did not come to hold what the check made, and at the last read the tree did not read: no answer within 0 s"
             )
         );
         let ((tree, why), _) = last_of(vec![Ok(Some(tree_with(97))), Ok(None)], &enough);
@@ -2435,7 +3504,7 @@ mod tests {
         assert_eq!(tree, Some(tree_with(98)), "the newest tree counts");
         assert_eq!(
             why.as_deref(),
-            Some("the tree did not come to hold what the check made")
+            Some("the daemon did not come to hold what the check made")
         );
         let ((tree, why), _) = last_of(vec![Ok(None), late()], &enough);
         assert_eq!(tree, None);

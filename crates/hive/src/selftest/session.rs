@@ -375,6 +375,11 @@ impl Played {
     }
 }
 
+/// The harness's own id of the tool call `call` of a session, as the inputs of its points name it.
+pub fn tool_use(call: u32) -> String {
+    format!("toolu_selftest_{call:06}")
+}
+
 /// The input of `point` in the session `played`; `call` names the tool call where the point has
 /// one, as the hundred calls of `hooks` each name their own.
 pub fn input(point: &str, played: &Played, call: u32) -> Value {
@@ -384,7 +389,6 @@ pub fn input(point: &str, played: &Played, call: u32) -> Value {
         "cwd": played.cwd(),
         "hook_event_name": point,
     });
-    let tool_use = format!("toolu_selftest_{call:06}");
     let prompt = format!("{}-prompt", played.session);
     let tooled = json!({
         "prompt_id": prompt,
@@ -396,7 +400,7 @@ pub fn input(point: &str, played: &Played, call: u32) -> Value {
     let call = json!({
         "tool_name": "Bash",
         "tool_input": {"command": "true", "description": "run true"},
-        "tool_use_id": tool_use,
+        "tool_use_id": tool_use(call),
     });
     let extra = match point {
         "SessionStart" => vec![json!({"source": "startup"})],

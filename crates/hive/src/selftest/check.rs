@@ -5,7 +5,7 @@
 //! | `setup` | `hive setup` into the prefix, without the path of the user and without the start at logon, which starts the daemon of the prefix's home once | nothing | 60 s |
 //! | `doctor` | `hive doctor --json`: every check of the doctor but the one that starts the harness of the person is asked, and none fails | `setup` | 60 s |
 //! | `session` | one session played through the hooks and the status line that setup wrote, then the tree of its run read through the API | `setup` | 60 s |
-//! | `hooks` | a hundred calls of one hook, each timed from its start to its end in turn with an empty process of the system, timed alike: Hive's share, the round trip less the empty process at the 99th percentile, against the budget of block B12 for a hook of the form `command` | `setup` | 120 s |
+//! | `hooks` | a hundred calls of one hook in each of its two forms, each timed in turn with an empty process of the system, against the budgets of block B12: of the form `command` Hive's share, the round trip less the empty process at the 99th percentile, and of the form `http` the round trip. The start of this program is timed beside them, so that a share over the budget names it where it is the cause | `setup` | 120 s |
 //! | `load` | a thousand calls of hooks a second for ten seconds, over kept connections to the daemon of the prefix, each timed, against the budget of the daemon under load (the load test of block B14) | `setup` | 60 s |
 //! | `restart` | `hive daemon stop`, ten calls of the hook with no daemon, `hive daemon start`, and the ten in the tree | `setup` | 60 s |
 //! | `logon` | `hive daemon install` of the prefix's home, the daemon answering through the entry, and `hive daemon uninstall` | `setup` | 60 s |

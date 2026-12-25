@@ -19,14 +19,14 @@
 //! Everywhere else it makes no command, says that it is left out and passes.
 //!
 //! **The time of a hook.** The check `hooks` holds Hive's share of a call within its budget, and a
-//! hundred calls within its bound of 120 s. Both are times of the machine: a runner that GitHub
-//! hosts starts a process slower than a node (B12's test of the budget holds no share there), and a
-//! machine that other work loads may not fit the calls in the bound (on a machine of 32 threads at a
-//! load of about 25, 76 calls fit). The budget is held by B12's test of it and on the real nodes. So
-//! here `hooks` may fail by time alone, the share over its budget or the calls cut at its bound,
-//! where every call made ended with 0 and, for the share, the tree holds every call
-//! ([`failed_by_time_alone`]), and the test says so with the numbers; any other failure of it fails
-//! the test, and every other check must pass and nothing may be left.
+//! hundred calls of each form of a hook within its bound of 120 s. Both are times of the machine: a
+//! runner that GitHub hosts starts a process slower than a node (B12's test of the budget holds no
+//! share there), and a machine that other work loads may not fit the calls in the bound (on a
+//! machine of 32 threads at a load of about 25, 76 calls fit). The budget is held by B12's test
+//! of it and on the real nodes. So here `hooks` may fail by time alone, a form over its budget or the
+//! calls cut at its bound, where every call made ended with 0, the log holds its end and the tree
+//! holds it ([`failed_by_time_alone`]), and the test says so with the numbers; any other failure of it
+//! fails the test, and every other check must pass and nothing may be left.
 //!
 //! **Its bound.** A run of the default checks may take up to its `--within` of 240 s: `hooks` has
 //! 120 s and `restart` 60 s, and each starts only where that much is left. A profile of nextest
@@ -471,9 +471,10 @@ fn wait_until_held(child: &mut Child) {
 }
 
 /// Whether the check `hooks` of `report` failed by the time of the machine alone: every call made
-/// ended with 0, and either fewer calls were made than asked within its bound, or Hive's share was
-/// over its budget while the tree held every call. A call that did not end, or a tree that misses
-/// a call, is no failure of time, and neither is any other failure of the check.
+/// ended with 0, the log holds the end of each and the tree each call, and either fewer calls were
+/// made than asked within its bound, or a form was over its budget. A call that did not end, and one
+/// that the daemon does not hold, are no failure of time, and neither is any other failure of the
+/// check.
 fn failed_by_time_alone(report: &Value) -> bool {
     let check = report["checks"]
         .as_array()
@@ -483,14 +484,14 @@ fn failed_by_time_alone(report: &Value) -> bool {
         .and_then(|hooks| hooks["said"].as_str())
         .unwrap_or_default();
     let count = |name: &str| report["hooks"][name].as_u64();
-    let calls = count("calls");
-    let all_ended = calls.is_some() && count("ended") == calls;
-    let all_in_tree = calls.is_some() && count("in_tree") == calls;
+    let whole = |calls: &str, held: &[&str]| {
+        count(calls).is_some() && held.iter().all(|name| count(name) == count(calls))
+    };
+    let all_held = whole("calls", &["ended", "delivered", "in_tree"])
+        && whole("http_calls", &["http_ended", "http_delivered"]);
     let cut = said.ends_with(" calls were made within the time of the check");
-    let share = said.starts_with("Hive's share of a call")
-        && said.ends_with(" ms")
-        && said.contains(", over its budget of ");
-    outcome == Some("failed") && all_ended && (cut || (share && all_in_tree))
+    let over = said.starts_with("over the budget of ");
+    outcome == Some("failed") && all_held && (cut || over)
 }
 
 /// The acceptance of a failure of `hooks` by time alone, over fixed lines of a report.
@@ -502,11 +503,18 @@ fn hooks_may_fail_by_the_time_of_the_machine_alone_and_by_nothing_else() {
                 { "check": "session", "outcome": "passed" },
                 { "check": "hooks", "outcome": "failed", "said": said },
             ],
-            "hooks": { "calls": calls, "ended": ended, "in_tree": in_tree },
+            "hooks": {
+                "calls": calls, "ended": ended, "in_tree": in_tree, "delivered": calls,
+                "http_calls": calls, "http_ended": calls, "http_delivered": calls,
+            },
         })
     };
     let cut = "62 of 100 calls were made within the time of the check";
-    let share = "Hive's share of a call of PostToolUse was 81 ms at the 99th percentile, over its budget of 50 ms";
+    let share = "over the budget of 50 ms at p99: Hive's share of a call, 81 ms, by single slow calls (a start 4 ms at p50, 60 at p95)";
+    let start = "over the budget of 50 ms at p99, in 62 of 100 calls: Hive's share of a call, 518 ms, most of it the start of the program (494 ms at p50)";
+    let http = "over the budget of 50 ms at p99: a call over http, 61 ms (an empty process 56 ms)";
+    let nothing = "100 of the 100 calls of the form command delivered nothing: in the 30 s after the last call, the daemon did not come to hold what the check made";
+    let not_answered = "1 of 100 calls over http were not answered 200 within their bound: PostToolUse over http was answered 401";
     let not_ended = "1 of 55 calls did not end with 0 within their bound: the handler ended with 1";
     let tree = "the tree holds 0 of the 62 calls: it was not read";
     for (said, calls, ended, in_tree, by_time) in [
@@ -516,6 +524,12 @@ fn hooks_may_fail_by_the_time_of_the_machine_alone_and_by_nothing_else() {
         (cut, 62, 61, 62, false),
         (share, 100, 99, 99, false),
         (share, 100, 100, 99, false),
+        (start, 62, 62, 62, true),
+        (start, 62, 62, 61, false),
+        (nothing, 100, 100, 100, false),
+        (http, 100, 100, 100, true),
+        (http, 100, 100, 99, false),
+        (not_answered, 100, 100, 100, false),
         (not_ended, 55, 54, 0, false),
         (tree, 62, 62, 0, false),
         ("the session cannot be played: no handler", 0, 0, 0, false),
@@ -532,6 +546,12 @@ fn hooks_may_fail_by_the_time_of_the_machine_alone_and_by_nothing_else() {
         !failed_by_time_alone(&passed),
         "a check that passed did not fail"
     );
+    for lost in ["delivered", "http_ended", "http_delivered"] {
+        let mut report = report(share, 100, 100, 100);
+        assert!(failed_by_time_alone(&report));
+        report["hooks"][lost] = Value::from(99);
+        assert!(!failed_by_time_alone(&report), "{lost}");
+    }
     let mut bare = report(share, 100, 100, 100);
     bare["hooks"] = Value::Null;
     assert!(

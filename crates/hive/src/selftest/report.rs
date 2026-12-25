@@ -123,11 +123,14 @@ pub struct Tree {
     pub calls: u32,
 }
 
-/// The timings of the hundred calls of one hook.
+/// The timings of the hundred calls of one hook in each of its two forms.
 ///
 /// A hook of the form `command` starts a process for each call, so its budget is Hive's share
 /// (block B12): the round trip less the start of an empty process of the system timed in turn with
-/// it, at the 99th percentile, not over the budget.
+/// it, at the 99th percentile, not over the budget. A hook of the form `http` starts none, and its
+/// round trip is its budget. The start of this program with `--version`, timed in turn with them,
+/// tells what a hook of the form `command` pays before it does anything: on a node whose protection
+/// looks at each start, nearly the whole of the share is that start.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Hooks {
     /// The point.
@@ -144,8 +147,40 @@ pub struct Hooks {
     pub p99_ms: u64,
     /// See [`Hooks::p50_ms`].
     pub max_ms: u64,
-    /// The empty process at the 99th percentile, in milliseconds.
+    /// The round trip at the 95th percentile, in milliseconds.
+    pub p95_ms: u64,
+    /// The empty process at the 50th, 95th and 99th percentile, in milliseconds.
+    pub empty_p50_ms: u64,
+    /// See [`Hooks::empty_p50_ms`].
+    pub empty_p95_ms: u64,
+    /// See [`Hooks::empty_p50_ms`].
     pub empty_p99_ms: u64,
+    /// The starts of this program with `--version` that were timed, in every other round.
+    pub starts: u32,
+    /// Such a start at the 50th and 95th percentile, in milliseconds.
+    pub start_p50_ms: u64,
+    /// See [`Hooks::start_p50_ms`].
+    pub start_p95_ms: u64,
+    /// The price of a start: that start at the 50th percentile less the empty process there. It is
+    /// held to nothing itself.
+    pub start_share_p50_ms: u64,
+    /// Whether the check failed by the start of the program: every call ended and is held by the
+    /// daemon, the form `http` kept its budget, and Hive's share is over it with that start as its
+    /// larger part.
+    pub by_the_start: bool,
+    /// The calls of the form `http`, and those of them answered `200` within their bound.
+    pub http_calls: u32,
+    /// See [`Hooks::http_calls`].
+    pub http_ended: u32,
+    /// The round trip of the form `http` at the 50th, 95th and 99th percentile, its connection
+    /// included, in milliseconds.
+    pub http_p50_ms: u64,
+    /// See [`Hooks::http_p50_ms`].
+    pub http_p95_ms: u64,
+    /// See [`Hooks::http_p50_ms`].
+    pub http_p99_ms: u64,
+    /// Whether [`Hooks::http_p99_ms`] is not over [`Hooks::budget_ms`].
+    pub http_within: bool,
     /// Hive's share at the 99th percentile, in milliseconds: the round trip at the 99th percentile
     /// less the empty process at the 99th percentile, as the test of the budget of block B12
     /// reckons it.
@@ -155,8 +190,15 @@ pub struct Hooks {
     pub budget_ms: u64,
     /// See [`Hooks::budget_ms`].
     pub within: bool,
-    /// The calls that the tree holds after them.
+    /// The calls of the form `command` that the tree holds after them: all that it holds, less those
+    /// of the form `http` that were answered. It holds a call from its `PreToolUse` on, which is
+    /// posted, so this alone does not say that a hook of the form `command` delivered anything.
     pub in_tree: u32,
+    /// Those of the calls made of the form `command` and of the form `http` whose end the log holds,
+    /// which the timed hook of the call delivers and nothing else.
+    pub delivered: u32,
+    /// See [`Hooks::delivered`].
+    pub http_delivered: u32,
 }
 
 /// What the check `load` timed: the round trip of its calls at the 99th percentile, and the budget
@@ -202,10 +244,12 @@ pub struct Watched {
 /// The percentiles of a set of times: nearest rank, so that each is a time that was measured.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Percentiles {
-    /// The 50th, 90th and 99th percentile, and the longest.
+    /// The 50th, 90th, 95th and 99th percentile, and the longest.
     pub p50: u64,
     /// See [`Percentiles::p50`].
     pub p90: u64,
+    /// See [`Percentiles::p50`].
+    pub p95: u64,
     /// See [`Percentiles::p50`].
     pub p99: u64,
     /// See [`Percentiles::p50`].
@@ -226,6 +270,7 @@ impl Percentiles {
         Self {
             p50: at(50),
             p90: at(90),
+            p95: at(95),
             p99: at(99),
             max: sorted.last().copied().unwrap_or(0),
         }
@@ -430,19 +475,43 @@ impl Report {
         if let Some(hooks) = &bounded.hooks {
             let _ = writeln!(
                 table,
-                "hooks: {} of {} calls of {} ended; p50 {} ms, p90 {} ms, p99 {} ms, longest {} ms; an empty process p99 {} ms; Hive's share p99 {} ms, budget {} ms, {}; {} in the tree",
+                "hooks: {} of {} calls of {} ended; p50 {} ms, p95 {} ms, p99 {} ms, longest {} ms; an empty process p50 {} ms, p95 {} ms, p99 {} ms; Hive's share p99 {} ms, budget {} ms, {}; {} in the tree, {} delivered",
                 hooks.ended,
                 hooks.calls,
                 hooks.point,
                 hooks.p50_ms,
-                hooks.p90_ms,
+                hooks.p95_ms,
                 hooks.p99_ms,
                 hooks.max_ms,
+                hooks.empty_p50_ms,
+                hooks.empty_p95_ms,
                 hooks.empty_p99_ms,
                 hooks.share_p99_ms,
                 hooks.budget_ms,
                 if hooks.within { "kept" } else { "not kept" },
-                hooks.in_tree
+                hooks.in_tree,
+                hooks.delivered
+            );
+            let _ = writeln!(
+                table,
+                "a start of hive: {} timed; p50 {} ms, p95 {} ms, {} ms above an empty process at p50",
+                hooks.starts, hooks.start_p50_ms, hooks.start_p95_ms, hooks.start_share_p50_ms
+            );
+            let _ = writeln!(
+                table,
+                "hooks over http: {} of {} calls answered, {} delivered; p50 {} ms, p95 {} ms, p99 {} ms, budget {} ms, {}",
+                hooks.http_ended,
+                hooks.http_calls,
+                hooks.http_delivered,
+                hooks.http_p50_ms,
+                hooks.http_p95_ms,
+                hooks.http_p99_ms,
+                hooks.budget_ms,
+                if hooks.http_within {
+                    "kept"
+                } else {
+                    "not kept"
+                }
             );
         }
         if let (Some(p99), Some(budget)) = (self.load_p99_ms, self.load_budget_ms) {
@@ -861,6 +930,75 @@ mod tests {
         }
     }
 
+    /// The longest numbers that a run of `hooks` on `point` can give, neither form within its budget.
+    fn longest_hooks(point: &str) -> Hooks {
+        Hooks {
+            point: point.to_owned(),
+            calls: 100,
+            ended: 100,
+            p50_ms: u64::MAX,
+            p90_ms: u64::MAX,
+            p99_ms: u64::MAX,
+            max_ms: u64::MAX,
+            p95_ms: u64::MAX,
+            empty_p50_ms: u64::MAX,
+            empty_p95_ms: u64::MAX,
+            empty_p99_ms: u64::MAX,
+            starts: u32::MAX,
+            start_p50_ms: u64::MAX,
+            start_p95_ms: u64::MAX,
+            start_share_p50_ms: u64::MAX,
+            http_calls: u32::MAX,
+            http_ended: u32::MAX,
+            http_p50_ms: u64::MAX,
+            http_p95_ms: u64::MAX,
+            http_p99_ms: u64::MAX,
+            http_within: false,
+            share_p99_ms: u64::MAX,
+            budget_ms: 50,
+            within: false,
+            in_tree: 100,
+            delivered: u32::MAX,
+            http_delivered: u32::MAX,
+            by_the_start: false,
+        }
+    }
+
+    /// The table says of each form by itself whether it kept its budget.
+    #[test]
+    fn the_table_says_of_each_form_of_a_hook_whether_it_kept_its_budget() {
+        for (within, http_within) in [(true, false), (false, true)] {
+            let mut report = Report::begun(&asked(), &env(&[], System::Linux));
+            report.hooks = Some(Hooks {
+                within,
+                http_within,
+                ..longest_hooks("PostToolUse")
+            });
+            let table = report.table();
+            let line = |begin: &str| {
+                table
+                    .lines()
+                    .find(|line| line.starts_with(begin))
+                    .unwrap_or_else(|| panic!("no line of {begin}: {table}"))
+            };
+            assert_eq!(
+                line("hooks: ").contains("budget 50 ms, kept; "),
+                within,
+                "{table}"
+            );
+            assert_eq!(
+                line("hooks: ").contains("budget 50 ms, not kept; "),
+                !within,
+                "{table}"
+            );
+            let says = if http_within { "kept" } else { "not kept" };
+            assert!(
+                line("hooks over http: ").ends_with(&format!("budget 50 ms, {says}")),
+                "{table}"
+            );
+        }
+    }
+
     #[test]
     fn the_report_line_stays_under_64_kib() {
         // The longest sentence a run can give: characters of four bytes and quotes, which JSON
@@ -878,20 +1016,7 @@ mod tests {
         // A word of one line longer than a line may be, which only the cut keeps under it.
         report.version = "\u{1F41D}".repeat(LINE_MOST / 2);
         report.identity = long.clone();
-        report.hooks = Some(Hooks {
-            point: long.clone(),
-            calls: 100,
-            ended: 100,
-            p50_ms: u64::MAX,
-            p90_ms: u64::MAX,
-            p99_ms: u64::MAX,
-            max_ms: u64::MAX,
-            empty_p99_ms: u64::MAX,
-            share_p99_ms: u64::MAX,
-            budget_ms: 50,
-            within: false,
-            in_tree: 100,
-        });
+        report.hooks = Some(longest_hooks(&long));
         report.tree = Some(Tree {
             runs: u32::MAX,
             agents: u32::MAX,
@@ -954,6 +1079,7 @@ mod tests {
             Percentiles {
                 p50: 50,
                 p90: 90,
+                p95: 95,
                 p99: 99,
                 max: 100
             },
@@ -978,6 +1104,7 @@ mod tests {
             Percentiles {
                 p50: 7,
                 p90: 7,
+                p95: 7,
                 p99: 7,
                 max: 7
             }
@@ -988,6 +1115,7 @@ mod tests {
             Percentiles {
                 p50: 5,
                 p90: 9,
+                p95: 10,
                 p99: 10,
                 max: 10
             },

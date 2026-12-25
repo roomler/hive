@@ -248,7 +248,8 @@ fn report(failed: bool) -> String {
     json!({
         "selftest": 1, "version": "0.0.9", "identity": "user",
         "outcome": if failed { "failed" } else { "passed" },
-        "checks": checks, "hooks": { "p99_ms": 41, "budget_ms": 50 }, "left": [],
+        "checks": checks,
+        "hooks": { "p99_ms": 141, "share_p99_ms": 41, "budget_ms": 50 }, "left": [],
     })
     .to_string()
 }
@@ -645,7 +646,14 @@ fn a_report_of_a_form_the_runner_reads_reads_and_another_is_refused() {
         ReportRead::read(&format!("a line of the shell\n{}\n", report(false))).expect("it reads");
     assert_eq!(read.form, 1);
     assert_eq!(read.checks.len(), DAILY_ONE.len());
-    assert_eq!(read.hook_p99_ms, Some(41));
+    assert_eq!(
+        (read.hook_p99_ms, read.hook_share_p99_ms),
+        (Some(141), Some(41))
+    );
+    assert_eq!(
+        read.hooks, None,
+        "a report from before the times of the hooks"
+    );
     for (text, says) in [
         ("no JSON at all", "printed no report"),
         ("{\"selftest\":2}", "of the form 2"),
@@ -1143,6 +1151,76 @@ fn the_table_says_where_in_the_runner_s_words_alone() {
     assert!(
         text.contains(&format!("| {linux} (2) | failed | probe |")),
         "{text}"
+    );
+}
+
+/// The times of the hooks stand in a part of their own, and a check that failed by the start of the
+/// program says so where the node failed.
+#[test]
+fn the_table_sets_the_times_of_the_hooks_beside_each_other() {
+    let timed = |start_share: u64, by_the_start: Option<bool>| {
+        let mut said: serde_json::Value =
+            serde_json::from_str(&report(true)).expect("the report is JSON");
+        said["hooks"] = json!({
+            "calls": 100, "p50_ms": 581, "p95_ms": 612, "p99_ms": 640, "share_p99_ms": 518,
+            "empty_p50_ms": 70, "empty_p95_ms": 95, "start_p50_ms": 70 + start_share,
+            "start_p95_ms": 602, "start_share_p50_ms": start_share, "http_p50_ms": 7,
+            "http_p95_ms": 11, "budget_ms": 50,
+        });
+        if let Some(by) = by_the_start {
+            said["hooks"]["by_the_start"] = json!(by);
+        }
+        said.to_string()
+    };
+    // The report judges the cause, and the table reads no numbers for it.
+    let read = |by| ReportRead::read(&timed(494, by)).expect("it reads");
+    assert_eq!(
+        [Some(true), Some(false), None].map(|by| read(by).hooks.map(|hooks| hooks.by_the_start)),
+        [Some(true), Some(false), Some(false)]
+    );
+    let mut stand = Stand::new(None);
+    stand.said = vec![
+        ("quillon-7", "selftest", timed(494, Some(true))),
+        ("quillon-8", "selftest", timed(60, Some(false))),
+    ];
+    let asked = asked(8);
+    let results = run(&stand, &asked, &no_pause).expect("the check runs");
+    let text = table(&results, &asked.cells);
+    let linux = "linux x86_64 desktop open unmanaged daily";
+    for row in [
+        format!(
+            "| {linux} (1) | failed | selftest: hooks (the start of the program) | 518 of 50 ms |"
+        ),
+        format!("| {linux} (2) | failed | selftest: hooks | 518 of 50 ms |"),
+        format!("| {linux} (1) | 100 | 581, 612 | 70, 95 | 564, 602 | 494 | 7, 11 |"),
+        format!("| {linux} (2) | 100 | 581, 612 | 70, 95 | 130, 602 | 60 | 7, 11 |"),
+    ] {
+        assert!(text.contains(&row), "{row}\n{text}");
+    }
+    assert_eq!(
+        text.matches("\n## The hooks\n").count(),
+        1,
+        "one part for the nodes that timed them: {text}"
+    );
+    // The start is named beside `hooks` alone, also where another check failed with it.
+    let mut two: serde_json::Value =
+        serde_json::from_str(&timed(494, Some(true))).expect("the report is JSON");
+    for check in two["checks"].as_array_mut().expect("a list") {
+        if check["check"] == "restart" {
+            check["outcome"] = json!("failed");
+        }
+    }
+    stand.said = vec![("quillon-7", "selftest", two.to_string())];
+    let results = run(&stand, &asked, &no_pause).expect("the check runs");
+    let text = table(&results, &asked.cells);
+    let row = format!(
+        "| {linux} (1) | failed | selftest: hooks (the start of the program), restart | 518 of 50 ms |"
+    );
+    assert!(text.contains(&row), "{row}\n{text}");
+    let none = run(&Stand::new(None), &asked, &no_pause).expect("the check runs");
+    assert!(
+        !table(&none, &asked.cells).contains("## The hooks"),
+        "no part where no report holds them"
     );
 }
 

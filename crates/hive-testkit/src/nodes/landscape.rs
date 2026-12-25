@@ -10,7 +10,7 @@
 //! limit_s = 300             # the carrier's longest time for one command
 //!
 //! [[node]]
-//! name = "laptop-a"         # the name the carrier knows the node by
+//! name = "laptop-a"         # the name the carrier knows the node by, or its id where two have it
 //! kind = "execution"
 //! tags = ["hive-test", "system:windows", "arch:x86_64", "session:desktop",
 //!         "network:proxy", "managed:yes", "use:daily"]
