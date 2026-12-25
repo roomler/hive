@@ -2909,6 +2909,40 @@
         "agent",
         "session"
       ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "$ref": "#/$defs/Actor"
+        },
+        "agent": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/template.confirmed"
+        },
+        "kind": {
+          "const": "template.confirmed"
+        },
+        "run": {
+          "type": "null"
+        },
+        "session": {
+          "type": "null"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "actor"
+      ]
     }
   ],
   "required": [
@@ -11933,6 +11967,20 @@
       "required": [
         "task",
         "status"
+      ]
+    },
+    "template.confirmed": {
+      "description": "`template.confirmed`: a person confirmed the templates that the definition files declare, all of\nthem.\n\nA template runs a script as the person, outside of the permissions of a harness, and starts\nagents that cost money, and the file that declares it lies where a session can write it. So a\ntemplate of a file acts only as a person confirmed it, and until then what it would replace\nstays in force. What they confirm is the whole list with the text of each file. `templates`\nrefers to the body that spells it, and a reference is the hash of its body, so what was read and\nwhat was confirmed cannot differ. What ships with Hive is not in the list and needs no yes.\n\nThe body names the projects of the templates too, with their folders, since a session can write what\nmakes a folder one of a project: a template of a project acts only in the folders that were confirmed\nfor it. The yes is to the words of the files and to those places, and not to what a command runs, as\na script of the repository that is changed later. Nor is it to the words of a role that the body\ndoes not hold: an agent whose role is not confirmed does not start. A body that spells no template\ntakes back every yes before it.\n\nWho confirmed and when are the envelope's actor and time. The actor is a person: a rule, a\nschedule or an agent never confirms a template. Hive alone writes it, so its source is `hive`: the\nevent gives a right, and no hook and no transcript may bring one. It sits at the installation\nand in no run. A writer refuses a reference that is no SHA-256 of a body, as one that stands for\nwords that were not kept. A reader keeps it, as it keeps every reference of a scheme that it does\nnot know.\n\nHow a reader counts the confirmations:\n\n- The last one stands: the one with the later `at`, and of two at one time the one with the\n  later id. It replaces those before it as a whole.\n- Only one whose `node` is the reader's own counts, since the scripts run on the node whose files\n  declare them.\n- One whose body is gone, does not read, or spells something that the reader does not know\n  confirms nothing, and the one before it does not come back. Then no template of a file acts.\n- After an event of this kind that a build cannot read in full, as one of a later version, no\n  template of a file acts until a confirmation that it reads.\n\nSerialised as `{\"templates\":\"sha256:...\"}`.",
+      "type": "object",
+      "properties": {
+        "templates": {
+          "description": "The templates, spelled in one body.",
+          "$ref": "#/$defs/BodyRef"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "templates"
       ]
     },
     "template.ran": {

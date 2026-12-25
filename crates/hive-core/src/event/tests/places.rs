@@ -617,6 +617,7 @@ pub(in crate::event) const NAMED: &[(&str, &str, What)] = &[
         Definition("an output of the step"),
     ),
     ("workflow.step_finished", "/step", STEP),
+    ("template.confirmed", "/templates", Label),
     ("template.ran", "/at(step)/step/step", STEP),
     ("template.ran", "/outputs/#/body", Label),
     (

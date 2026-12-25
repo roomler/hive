@@ -653,7 +653,13 @@ fn loop_kinds() -> Vec<Generator> {
                 stopped: if held { None } else { stopped },
             }
         });
-    vec![kind(finished), kind(iteration), kind(template_ran())]
+    let confirmed = body_ref().prop_map(|templates| template::Confirmed { templates });
+    vec![
+        kind(finished),
+        kind(iteration),
+        kind(template_ran()),
+        kind(confirmed),
+    ]
 }
 
 /// The generators of the data of a message between agents and of an artifact. An artifact says
@@ -808,9 +814,9 @@ pub const ALSO_HIVE: [&str; 3] = ["agent.started", "agent.finished", "session.en
 /// say: the one place that names them. Such a kind has no key, and its events name the source
 /// `hive`. This is no check on a source when an event is made, since a source is an open name: the
 /// record of a workspace, the progress of an import, the events of a timer, the record of the
-/// definitions of a run, the confirmation and the lapse of standing rules, and the turn of the
-/// setting steer alone hold their source in their own checks.
-pub const ONLY_HIVE: [&str; 52] = [
+/// definitions of a run, the confirmation and the lapse of standing rules, the confirmation of the
+/// templates, and the turn of the setting steer alone hold their source in their own checks.
+pub const ONLY_HIVE: [&str; 53] = [
     "session.launched",
     "placement.decided",
     "schedule.fired",
@@ -863,6 +869,7 @@ pub const ONLY_HIVE: [&str; 52] = [
     "secret.allowed",
     "task.retitled",
     "task.item_unchecked",
+    "template.confirmed",
 ];
 
 /// The named sources of a harness: every named source but Hive.

@@ -83,6 +83,9 @@ pub enum Resource {
     /// served by a server that keeps the places of the projects.
     #[serde(rename = "project-moves")]
     ProjectMoves,
+    /// The templates that the definition files declare and those that Hive ships, with the
+    /// confirmation of the person (phase 3): built, and served by a server that carries them out.
+    Templates,
     /// A resource that this build does not know, from a later revision. It has no path, and a
     /// server never names it.
     #[serde(other)]
@@ -92,7 +95,7 @@ pub enum Resource {
 impl Resource {
     /// Every resource that this build knows, served and reserved. [`Resource::Other`] is none of
     /// them.
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 26] = [
         Self::Installation,
         Self::Actor,
         Self::Projects,
@@ -118,6 +121,7 @@ impl Resource {
         Self::Budgets,
         Self::Titles,
         Self::ProjectMoves,
+        Self::Templates,
     ];
 
     /// The name of the resource in the path, which is also its name on the wire.
@@ -148,6 +152,7 @@ impl Resource {
             Self::Budgets => "budgets",
             Self::Titles => "titles",
             Self::ProjectMoves => "project-moves",
+            Self::Templates => "templates",
             Self::Other => "other",
         }
     }
@@ -162,7 +167,7 @@ impl Resource {
             | Self::Budgets
             | Self::Titles
             | Self::ProjectMoves => Some(2),
-            Self::Schedules => Some(3),
+            Self::Schedules | Self::Templates => Some(3),
             Self::Search => Some(5),
             Self::Other => None,
             _ => Some(1),
@@ -171,7 +176,7 @@ impl Resource {
 
     /// Whether this build holds the routes of the resource: every resource of phase 1, and those of
     /// later phases that are built, `inbox`, `secrets`, `transcripts`, `budgets`,
-    /// `titles` and `project-moves` of phase 2.
+    /// `titles` and `project-moves` of phase 2, and `templates` of phase 3.
     pub fn built(self) -> bool {
         self.phase() == Some(1)
             || matches!(
@@ -182,6 +187,7 @@ impl Resource {
                     | Self::Budgets
                     | Self::Titles
                     | Self::ProjectMoves
+                    | Self::Templates
             )
     }
 
@@ -232,7 +238,8 @@ mod tests {
             | Resource::Transcripts
             | Resource::Budgets
             | Resource::Titles
-            | Resource::ProjectMoves => true,
+            | Resource::ProjectMoves
+            | Resource::Templates => true,
             Resource::Other => false,
         }
     }
@@ -304,7 +311,8 @@ mod tests {
                 "transcripts",
                 "budgets",
                 "titles",
-                "project-moves"
+                "project-moves",
+                "templates"
             ]
         );
         assert!(

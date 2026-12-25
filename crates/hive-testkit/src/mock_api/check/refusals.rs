@@ -46,6 +46,7 @@ fn fitting(route: &str) -> String {
         "project-moves.confirm" => {
             r#"{"project":"019af463-8f9b-7abc-8abc-0123456789ab","shown":"sha256:0000000000000000000000000000000000000000000000000000000000000000","said":"gone"}"#
         }
+        "templates.confirm" => OTHER_TEMPLATES,
         "secrets.rotated" => r#"{"guard":"guarded"}"#,
         "secrets.scope" => {
             r#"{"scope":{"projects":{"kind":"every"},"roles":{"kind":"every"},"nodes":{"kind":"every"}}}"#
@@ -58,6 +59,9 @@ fn fitting(route: &str) -> String {
 
 /// A confirmation of standing rules that no file declares.
 const OTHER_RULES: &str = r#"{"rules":"sha256:0000000000000000000000000000000000000000000000000000000000000000","seen":null}"#;
+
+/// A confirmation of templates that no file declares.
+const OTHER_TEMPLATES: &str = r#"{"templates":"sha256:0000000000000000000000000000000000000000000000000000000000000000","seen":null}"#;
 
 /// An id of the form of every id of the API that the seed log holds nowhere.
 const UNKNOWN_ID: &str = "019af463-8f9b-7abc-8abc-0123456789ab";

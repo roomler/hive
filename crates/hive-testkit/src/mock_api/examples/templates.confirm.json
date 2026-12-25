@@ -1,0 +1,21 @@
+{
+  "route": "templates.confirm",
+  "log": "seed",
+  "request": {
+    "method": "POST",
+    "target": "/v1/templates/confirm",
+    "body": {
+      "seen": null,
+      "templates": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "answer": {
+    "status": 501,
+    "body": {
+      "cursor": null,
+      "error": "not_built",
+      "message": "This server does not serve the resource templates yet: GET /v1/installation names those that it serves.",
+      "parameter": null
+    }
+  }
+}

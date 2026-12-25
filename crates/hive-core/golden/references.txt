@@ -415,3 +415,4 @@ account.skip_set /account AccountId
 account.reordered /before/# AccountId
 account.reordered /order/# AccountId
 session.prompt_reached /harness_id ExternalId join session.prompted /prompt
+template.confirmed /templates BodyRef label

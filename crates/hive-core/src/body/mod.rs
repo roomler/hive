@@ -13,10 +13,11 @@
 //! a body that retention removed leaves the record whole. The hash is computed by the store when
 //! it writes the body, and not here.
 //!
-//! One kind of event asks more of the scheme than [`BodyRef`] says: a writer makes no
-//! `needs_you.rules_confirmed` with another one than `sha256`, since the person confirms the rules
-//! by the hash of their text (`event::needs::RulesConfirmed`). It stands here and not in the doc of
-//! the type, which is a part of the document of the API.
+//! Two kinds of event ask more of the scheme than [`BodyRef`] says: a writer makes no
+//! `needs_you.rules_confirmed` and no `template.confirmed` with another one than `sha256`, since the
+//! person confirms the rules and the templates by the hash of their text
+//! (`event::needs::RulesConfirmed`, `event::template::Confirmed`). It stands here and not in the doc
+//! of the type, which is a part of the document of the API.
 
 use core::fmt;
 

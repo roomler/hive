@@ -253,9 +253,9 @@ impl Kind for RulesConfirmed {
     }
 }
 
-/// Only Hive writes the events that say which standing rules a person confirmed and which lapsed
+/// Only Hive writes the events that say what a person confirmed and which standing rules lapsed
 /// ([`NeedsError::NotHive`]).
-fn by_hive(event: &EventFields) -> Result<(), EventError> {
+pub(super) fn by_hive(event: &EventFields) -> Result<(), EventError> {
     if event.source == Source::Hive {
         Ok(())
     } else {
