@@ -49,11 +49,13 @@ use serde::de::{Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 
+mod handed;
 mod title;
 
 #[cfg(test)]
 mod tests;
 
+pub use handed::handed;
 pub use title::{Title, title};
 
 /// The types of the harness's own records, each with the reason why it is passed over: nobody said
@@ -186,6 +188,7 @@ const READ: &[&str] = &[
     "requestId",
     "role",
     "source",
+    "source_uuid",
     "stopReason",
     "subtype",
     "text",
