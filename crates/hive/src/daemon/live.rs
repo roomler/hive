@@ -1383,11 +1383,14 @@ mod tests {
 
     /// The work of a request that waits, in `room`: what became of it, once it did, and what lets it
     /// end where it runs. It counts in `ran` as it begins.
-    fn waiting(room: &Room, ran: &Arc<AtomicUsize>) -> (JoinHandle<Ran>, mpsc::Sender<()>) {
+    fn waiting(
+        room: &Room,
+        ran: &Arc<watch::Sender<usize>>,
+    ) -> (JoinHandle<Ran>, mpsc::Sender<()>) {
         let (release, released) = mpsc::channel::<()>();
         let (room, ran) = (room.clone(), Arc::clone(ran));
         let work = Aside::new(move || {
-            ran.fetch_add(1, Ordering::SeqCst);
+            ran.send_modify(|ran| *ran += 1);
             let _ = released.recv_timeout(WAIT);
             Beside::Whole(hive_api::server::json(200, &"read"))
         });
@@ -1401,9 +1404,12 @@ mod tests {
     fn work_past_the_bound_and_work_that_waits_too_long_are_busy() {
         paused(async {
             let room = Room::new(Growth::new(None).ending(), Diagnostics::new().0);
-            let ran = Arc::new(AtomicUsize::new(0));
+            let ran = Arc::new(watch::Sender::new(0));
             let mut run: Vec<_> = (0..ASIDE_MOST).map(|_| waiting(&room, &ran)).collect();
-            settled().await;
+            // Each says so on a thread of its own, which may be late.
+            let mut counted = ran.subscribe();
+            let began = counted.wait_for(|ran| *ran == ASIDE_MOST).await.is_ok();
+            assert!(began, "as much work as may run begins");
             let wait: Vec<_> = (ASIDE_MOST..WORKS_MOST)
                 .map(|_| waiting(&room, &ran))
                 .collect();
@@ -1435,7 +1441,7 @@ mod tests {
             drop(release);
             assert!(matches!(next.await.expect("the next"), Ran::Gave(_)));
             assert_eq!(
-                ran.load(Ordering::SeqCst),
+                *ran.borrow(),
                 ASIDE_MOST + 1,
                 "work whose request was busy never runs"
             );
@@ -1450,7 +1456,7 @@ mod tests {
         paused(async {
             let (diagnostics, queue) = Diagnostics::new();
             let room = Room::new(Growth::new(None).ending(), diagnostics);
-            let ran = Arc::new(AtomicUsize::new(0));
+            let ran = Arc::new(watch::Sender::new(0));
             let (stays, stays_held) = waiting(&room.of("a.page"), &ran);
             let (goes, goes_held) = waiting(&room.of("a.part"), &ran);
             settled().await;

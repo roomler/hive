@@ -284,10 +284,42 @@ pub(crate) fn has_the_turn<S: Store, T>(hub: &Mutex<Hub<S>>, call: impl FnOnce()
     call()
 }
 
+/// Who waits for the turn at the projections, for a test of the calls ([`while_a_job_has_them`]).
+#[cfg(test)]
+pub struct Waiting(Arc<Turn>);
+
+#[cfg(test)]
+impl Waiting {
+    /// How many wait for the turn behind the one that has it.
+    pub fn count(&self) -> u64 {
+        let line = lock(&self.0.line);
+        (line.next - line.now).saturating_sub(1)
+    }
+}
+
+/// Runs `meanwhile` while this thread has the projections of `hub` as a job of the writer has them,
+/// for a test of the calls that come meanwhile.
+#[cfg(test)]
+pub fn while_a_job_has_them<S: Store, T>(
+    hub: &Mutex<Hub<S>>,
+    meanwhile: impl FnOnce(&Waiting) -> T,
+) -> T
+where
+    S::Reader: Send + Sync,
+{
+    let (apart, turn) = {
+        let hub = lock(hub);
+        (hub.projections_apart(), Arc::clone(&hub.turn))
+    };
+    let _projections = apart.lock();
+    meanwhile(&Waiting(turn))
+}
+
 #[cfg(test)]
 mod tests {
     use core::ops::ControlFlow;
     use core::time::Duration;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
@@ -600,6 +632,78 @@ mod tests {
         for thread in threads {
             thread.join().expect("the thread ends");
         }
+    }
+
+    /// A call that panics, in what it does or in whether it needs the projections, and a job that
+    /// panics let the turn go, and the next call and the next job have it. A turn that stayed with
+    /// one that panicked would keep every later call and every job waiting for ever.
+    #[test]
+    fn whoever_panics_lets_the_turn_go() {
+        let (hub, _) = served();
+        let apart = lock(&hub).projections_apart();
+        let panics: [(&str, &dyn Fn()); 4] = [
+            ("a call with the turn", &|| {
+                with_the_turn::<_, ()>(&hub, |_| true, |_| panic!("the call"));
+            }),
+            ("a call without it", &|| {
+                with_the_turn::<_, ()>(&hub, |_| false, |_| panic!("the call"));
+            }),
+            ("the question of a call", &|| {
+                with_the_turn::<_, ()>(&hub, |_| panic!("the question"), |_| ());
+            }),
+            ("a job", &|| {
+                let _projections = apart.lock();
+                panic!("the job");
+            }),
+        ];
+        for (who, panics) in panics {
+            assert!(catch_unwind(AssertUnwindSafe(panics)).is_err(), "{who}");
+            assert!(lock(&hub).turn.free().is_some(), "{who} let the turn go");
+            with_the_turn(
+                &hub,
+                |_| true,
+                |hub| {
+                    let _ = hub.projections().at();
+                },
+            );
+            let _ = apart.lock().at();
+        }
+    }
+
+    /// Whoever has the turn finds the projections free: a job lets them go before the turn. The other
+    /// way round a call that took the turn waited for them with the hub in its hand.
+    #[test]
+    fn a_job_lets_the_projections_go_before_the_turn() {
+        /// How often a job comes and goes: far more than it takes to meet one between the two.
+        const JOBS: usize = 20_000;
+        let (hub, _) = served();
+        let (turn, projections, apart) = {
+            let hub = lock(&hub);
+            (
+                Arc::clone(&hub.turn),
+                Arc::clone(&hub.followers),
+                hub.projections_apart(),
+            )
+        };
+        let ended = Arc::new(AtomicBool::new(false));
+        let jobs = {
+            let ended = Arc::clone(&ended);
+            thread::spawn(move || {
+                for _ in 0..JOBS {
+                    drop(apart.lock());
+                }
+                ended.store(true, Ordering::SeqCst);
+            })
+        };
+        let (mut had, mut held) = (0_u32, 0_u32);
+        while !ended.load(Ordering::SeqCst) {
+            if let Some(_has) = turn.free() {
+                had += 1;
+                held += u32::from(projections.try_lock().is_err());
+            }
+        }
+        jobs.join().expect("the jobs end");
+        assert_eq!(held, 0, "of {had} turns, those with the projections held");
     }
 
     /// Where the hub writes its store itself, a job runs inside the call that handed it, which has
