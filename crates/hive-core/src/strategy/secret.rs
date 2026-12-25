@@ -3,6 +3,7 @@
 use proptest::option::of;
 use proptest::prelude::*;
 
+use super::cost::any_count;
 use super::event::{Generator, kind};
 use super::{every, external_id, handle, id, name, secret_ref};
 use crate::event::EventId;
@@ -132,6 +133,8 @@ pub(super) fn secret_kinds() -> Vec<Generator> {
             project,
             within,
         });
+    let searched = (id(EventId::new), any_count())
+        .prop_map(|(passed, found)| secret::Searched { passed, found });
     vec![
         kind(used),
         kind(denied),
@@ -143,6 +146,7 @@ pub(super) fn secret_kinds() -> Vec<Generator> {
         kind(removed),
         kind(passed),
         kind(allowed),
+        kind(searched),
     ]
 }
 

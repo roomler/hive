@@ -460,6 +460,8 @@ kinds! {
     SessionPromptReached(session::PromptReached),
     /// `template.confirmed`
     TemplateConfirmed(template::Confirmed),
+    /// `secret.searched`
+    SecretSearched(secret::Searched),
     ; tests:
     /// `probe.made`, in its second version, which the tests read from its first by its upcast.
     Probe(tests::Probe),

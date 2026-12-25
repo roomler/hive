@@ -3028,6 +3028,39 @@
         "data",
         "actor"
       ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "type": "null"
+        },
+        "agent": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/secret.searched"
+        },
+        "kind": {
+          "const": "secret.searched"
+        },
+        "run": {
+          "type": "null"
+        },
+        "session": {
+          "type": "null"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data"
+      ]
     }
   ],
   "required": [
@@ -11471,6 +11504,25 @@
       "required": [
         "handle",
         "scope"
+      ]
+    },
+    "secret.searched": {
+      "description": "`secret.searched`: the sanitizer opened again, and what Hive had stored unchecked was searched\n(`docs/concepts/sanitizer.md`, the rules).\n\nIt ends what an event `secret.passed` without a secret began, and names that event. What the log\ntook from there on up to this event was held against the values of the vault, and so was the text\nthat brought that event with it, so a daemon that starts again searches none of it a second time\nand leaves none out. Each secret whose value was found has an event `secret.passed` of its own\nbefore this one, which names it and the first event that holds the value. The sanitizer is code\nand names no actor. Serialised as `{\"passed\":\"01890a5d-ac96-774b-bcce-b302099a8057\",\"found\":0}`.",
+      "type": "object",
+      "properties": {
+        "found": {
+          "description": "How many secrets had their value in what passed, each counted once.",
+          "$ref": "#/$defs/Count"
+        },
+        "passed": {
+          "description": "The event `secret.passed` from which on texts passed unchecked.",
+          "$ref": "#/$defs/EventId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "passed",
+        "found"
       ]
     },
     "secret.stored": {
