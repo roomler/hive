@@ -80,23 +80,25 @@
    }
   },
   {
-   "asked": "/v1/runs?ended=false",
+   "asked": "/v1/runs?ended=false&empty=false",
    "answer": {
     "cursor": "m1-7d7b556f2aa61d66.0",
     "at": "2030-01-08T02:00:00.000Z",
     "narrowed": null,
     "items": [],
-    "next": null
+    "next": null,
+    "left_out": 0
    }
   },
   {
-   "asked": "/v1/runs?ended=true&ended_since=2030-01-08T00%3A00%3A00.000Z&limit=50",
+   "asked": "/v1/runs?ended=true&ended_since=2030-01-08T00%3A00%3A00.000Z&limit=50&empty=false",
    "answer": {
     "cursor": "m1-7d7b556f2aa61d66.0",
     "at": "2030-01-08T02:00:00.000Z",
     "narrowed": null,
     "items": [],
-    "next": null
+    "next": null,
+    "left_out": 0
    }
   },
   {

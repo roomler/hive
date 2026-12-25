@@ -268,6 +268,8 @@ export interface More {
   /** More runs ended today than Runs shows: the API cut the list of the runs that ended since the
    * start of today. */
   ended: boolean;
+  /** How many empty runs, in which nothing was asked, the lists of the runs left out. */
+  empty: number;
 }
 
 /** What the foot of Needs you says where the API cut the list of the sessions. */
@@ -311,12 +313,22 @@ export const MORE_LIVE = "More runs are live than are shown here.";
  * of today: each run of that list ended today, so more ended today than are shown. The terminal
  * cockpit says the same (B16's D42). */
 export const MORE_ENDED = "More runs ended today than are shown here.";
+/** What the foot of Runs says of the empty runs that were left out, in which nothing was asked, and
+ * how they are seen; `null` where none was. */
+export function emptySaid(count: number): string | null {
+  if (count === 0) return null;
+  const [runs, are] = count === 1 ? ["run", "is"] : ["runs", "are"];
+  return `${count} ${runs} in which nothing was asked ${are} left out here: hive runs --empty shows them too.`;
+}
 /** What Runs says in the place of its rows where it shows no run, and read the list of the runs
  * that ended today whole. */
 export const NO_RUN_TODAY = "No run is live, and none ended today.";
 /** What Runs says in the place of its rows where it shows no run, and the API cut the list of the
  * runs that ended today: more ended today than the page holds, which its foot says. */
 export const NO_RUN_LIVE = "No run is live.";
+/** What Runs says in the place of its rows where it shows no run and empty ones were left out, which
+ * its foot counts: one of them may live, or have ended today. */
+export const NO_RUN_SHOWN = "No run to show.";
 
 /** What Runs says of the runs that ended today beside its rows. */
 export interface EndedSaid {

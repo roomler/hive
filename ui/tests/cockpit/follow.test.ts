@@ -10,6 +10,7 @@ import { test } from "node:test";
 import { computed, ref } from "vue";
 
 import { Api, type Send } from "../../src/api/client.ts";
+import { EMPTY_FROM } from "../../src/api/empty.ts";
 import type { Cursor, Installation, ProjectId, ProjectView, ProjectViewPage } from "../../src/api/generated.ts";
 import type { Frame } from "../../src/api/stream.ts";
 import type { Mark } from "../../src/shell/live/marks.ts";
@@ -21,7 +22,7 @@ import { RETRY_MS } from "../../src/shell/live/store.ts";
 import { SLEEP_MS } from "../../src/shell/clock.ts";
 import { follow, pageNow } from "../../src/tabs/cockpit/follow.ts";
 import { HandClock } from "../kit/clock.ts";
-import { chosen as chosenOf, fixtures, type Recorded, replay } from "../kit/record.ts";
+import { chosen as chosenOf, fixtures, ofRevision, type Recorded, replay } from "../kit/record.ts";
 
 const MINUTE = 60_000;
 
@@ -487,6 +488,33 @@ test("an ended run that the person opens has its tree asked", async () => {
   await settle();
   assert.equal(asked.at(-1), `/v1/runs/${run}/tree`);
   assert.ok(followed.loaded.value?.trees.has(run));
+  followed.stop();
+  shell.live.stop();
+});
+
+test("a daemon of an earlier revision that takes the place of the one that the page was opened over is asked for the whole lists", async () => {
+  const recorded = fixtures("export-214", 4332);
+  const { shell, clock, send, asked } = rig(ofRevision(recorded, EMPTY_FROM));
+  let mark: (stale: Mark) => void = () => {};
+  const subscribe = shell.live.subscribe.bind(shell.live);
+  shell.live.subscribe = (told) => {
+    mark = told;
+    return subscribe(told);
+  };
+  const followed = follow(shell);
+  clock.move(0);
+  await settle();
+  const lists = (): string[] => asked.filter((target) => target.startsWith("/v1/runs?"));
+  assert.ok(lists().length === 2 && lists().every((target) => target.includes("empty=false")), asked.join("\n"));
+  asked.length = 0;
+  // An earlier build answers from here on, which refuses the parameter. The shell asks the
+  // installation once, when the door opens, and still holds the answer of the later one.
+  send.now = replay(ofRevision(recorded, EMPTY_FROM - 1), false, asked);
+  mark({ all: false, lists: true, runs: new Set() });
+  clock.move(RELOAD_GAP_MS);
+  await settle();
+  assert.ok(lists().length === 2 && !lists().some((target) => target.includes("empty=")), asked.join("\n"));
+  assert.equal(followed.problem.value, null);
   followed.stop();
   shell.live.stop();
 });

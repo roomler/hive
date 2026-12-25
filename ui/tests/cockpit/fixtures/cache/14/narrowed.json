@@ -150,7 +150,7 @@
    }
   },
   {
-   "asked": "/v1/runs?project=01b9061d-e500-701e-a78f-aa015dc5616f&ended=false",
+   "asked": "/v1/runs?project=01b9061d-e500-701e-a78f-aa015dc5616f&ended=false&empty=false",
    "answer": {
     "cursor": "m1-d933a0f14d53638e.14",
     "at": "2030-01-09T10:10:00.000Z",
@@ -190,11 +190,12 @@
       "tasks": null
      }
     ],
-    "next": null
+    "next": null,
+    "left_out": 0
    }
   },
   {
-   "asked": "/v1/runs?project=01b9061d-e500-701e-a78f-aa015dc5616f&ended=true&ended_since=2030-01-09T00%3A00%3A00.000Z&limit=50",
+   "asked": "/v1/runs?project=01b9061d-e500-701e-a78f-aa015dc5616f&ended=true&ended_since=2030-01-09T00%3A00%3A00.000Z&limit=50&empty=false",
    "answer": {
     "cursor": "m1-d933a0f14d53638e.14",
     "at": "2030-01-09T10:10:00.000Z",
@@ -202,7 +203,8 @@
      "01b9061d-e500-701e-a78f-aa015dc5616f"
     ],
     "items": [],
-    "next": null
+    "next": null,
+    "left_out": 0
    }
   },
   {

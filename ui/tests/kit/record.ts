@@ -41,8 +41,9 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 import { Api, type Send } from "../../src/api/client.ts";
+import { EMPTY_FROM } from "../../src/api/empty.ts";
 import { DOCUMENT } from "../../src/api/generate/paths.ts";
-import type { ProjectId } from "../../src/api/generated.ts";
+import type { Installation, ProjectId } from "../../src/api/generated.ts";
 import { all } from "../../src/shell/live/marks.ts";
 import { load } from "../../src/tabs/cockpit/load.ts";
 
@@ -259,6 +260,18 @@ export function replay(recorded: Recorded[], narrowed: boolean, asked?: string[]
     }
     return new Response(JSON.stringify(found.answer), { status: 200, headers: { "Content-Type": "application/json" } });
   };
+}
+
+/** The answers as a daemon of this revision of the API gives them: its installation names it, and
+ * before the parameter `empty` the lists of the runs answer without it alone. */
+export function ofRevision(recorded: Recorded[], revision: number): Recorded[] {
+  return recorded.map((one) => {
+    if (one.asked === INSTALLATION) {
+      const installation = one.answer as Installation;
+      return { ...one, answer: { ...installation, api: { ...installation.api, revision } } };
+    }
+    return revision < EMPTY_FROM ? { ...one, asked: one.asked.replace("&empty=false", "") } : one;
+  });
 }
 
 /** The mock on one golden log, holding it until a release. */

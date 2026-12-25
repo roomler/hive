@@ -85,7 +85,7 @@
    }
   },
   {
-   "asked": "/v1/runs?ended=false",
+   "asked": "/v1/runs?ended=false&empty=false",
    "answer": {
     "cursor": "m1-2f39a380217bbcdf.6386",
     "at": "2030-01-07T16:42:00.000Z",
@@ -126,17 +126,19 @@
       }
      }
     ],
-    "next": null
+    "next": null,
+    "left_out": 0
    }
   },
   {
-   "asked": "/v1/runs?ended=true&ended_since=2030-01-07T00%3A00%3A00.000Z&limit=50",
+   "asked": "/v1/runs?ended=true&ended_since=2030-01-07T00%3A00%3A00.000Z&limit=50&empty=false",
    "answer": {
     "cursor": "m1-2f39a380217bbcdf.6386",
     "at": "2030-01-07T16:42:00.000Z",
     "narrowed": null,
     "items": [],
-    "next": null
+    "next": null,
+    "left_out": 0
    }
   },
   {
