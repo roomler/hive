@@ -49,7 +49,7 @@ const draft = computed(() => (props.whose.agent === null ? prompts.draft(session
 /** The last command on the session beside its prompts, from here or from the Cockpit. */
 const command = computed(() => (props.whose.agent === null ? (commands.held.value.get(session.value) ?? null) : null));
 /** Whether the session goes on after an interrupt, with a prompt that waited behind the turn. */
-const goesOn = computed(() => command.value?.action === "interrupt" && command.value.stand.at === "taken" && prompts.sent(session.value).length > 0);
+const goesOn = computed(() => command.value?.action === "interrupt" && command.value.stand.at === "taken" && prompts.sent(session.value).some((one) => one.stand.at !== "taken"));
 const busy = computed(() => prompts.sending(session.value) || command.value?.stand.at === "sending");
 const waits = computed(() => waitsOf(draft.value, busy.value));
 const refused = computed(() => prompts.refused(session.value));

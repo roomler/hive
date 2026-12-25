@@ -3,7 +3,7 @@ where it stands (`words.ts`) and its words as text alone. As soon as the convers
 stands alone (`prompts.ts`). A prompt that was not sent, or of which that is not known, stands until the person takes
 its words back into the field or puts it away. A reader of the screen is told each change once. -->
 <script setup lang="ts">
-import { computed, watch } from "vue";
+import { computed, onScopeDispose, watch } from "vue";
 
 import { useShell } from "../../../../shell/context.ts";
 import Said from "../../../../transcript/list/Said.vue";
@@ -12,11 +12,13 @@ import type { Known } from "../../../../transcript/now/follow.ts";
 import type { TalkGiven } from "../../../../transcript/parts.ts";
 import type { Whose } from "../../../../transcript/place.ts";
 import { promptsOf } from "./prompts.ts";
+import { Taken } from "./taken.ts";
 import { isOver } from "./takes.ts";
 import { saidOfPrompt } from "./words.ts";
 
 const props = defineProps<{ whose: Whose; known: Known | null; behind: boolean; talk: TalkGiven["talk"] }>();
-const prompts = promptsOf(useShell());
+const shell = useShell();
+const prompts = promptsOf(shell);
 /** The prompts of the session. A worker in it takes none, so its conversation shows none. */
 const sent = computed(() => (props.whose.agent === null ? prompts.sent(props.whose.session) : []));
 const view = computed(() => props.known?.session ?? null);
@@ -27,7 +29,7 @@ const rows = computed(() =>
     words: saidOfPrompt(one.stand, view.value),
     alarm: one.stand.at === "refused" || one.stand.at === "unknown",
     /** Whether it moves on by itself, so that nothing is left to the person. */
-    waits: one.stand.at === "sending" || (one.stand.at === "sent" && !(view.value !== null && isOver(view.value))),
+    waits: one.stand.at === "sending" || ((one.stand.at === "sent" || one.stand.at === "taken") && !(view.value !== null && isOver(view.value))),
     part: { of: "what you sent", text: { text: one.text, bytes: 0, cut: false, masked: 0 }, fields: null, folds: false, mono: false } satisfies Part,
   })),
 );
@@ -40,6 +42,14 @@ watch(
   },
   { immediate: true },
 );
+
+const taken = new Taken(shell, prompts, () => props.whose.session);
+watch(
+  () => [props.whose.session, ...sent.value.filter((one) => one.stand.at === "sent").map((one) => one.nth)].join(" "),
+  () => (props.whose.agent === null ? taken.changed() : taken.ends()),
+  { immediate: true },
+);
+onScopeDispose(() => taken.ends());
 </script>
 
 <template>

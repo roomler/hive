@@ -12,10 +12,13 @@
 //   conversation, and go once it holds them. Whether they are sent again is the person's choice.
 // - **Sent.** The daemon recorded it. That is no sign that the session has it: the words stand as sent until the
 //   conversation holds them (`held.ts`), and are then shown once, as its line.
+// - **Taken up.** The harness said by the id of the prompt that it takes it up (`taken.ts`). The words stand until
+//   the conversation holds them, as before.
 
 import { type ShallowRef, shallowRef } from "vue";
 
 import { type Api, Unreached } from "../../../../api/client.ts";
+import type { Accepted } from "../../../../api/generated.ts";
 import type { Press } from "../../../../api/press.ts";
 import type { Shell } from "../../../../shell/context.ts";
 import type { Held } from "../../../../transcript/read/held.ts";
@@ -29,6 +32,8 @@ export type PromptStand =
   | { at: "sending" }
   /** The daemon recorded it. */
   | { at: "sent" }
+  /** The harness said that it takes it up. */
+  | { at: "taken" }
   | Failed;
 
 /** A prompt that the person sent and that the conversation does not hold yet. */
@@ -39,12 +44,18 @@ export interface Sent {
   readonly stand: PromptStand;
 }
 
+/** A prompt that the daemon recorded and of which the harness has not said that it takes it up: its number on the
+ * page, the event that records it and the cursor of that event. */
+export type Waiting = Pick<Sent, "nth"> & Pick<Accepted, "event" | "cursor">;
+
 /** What the page keeps of a prompt beside what it shows. */
 interface Mark {
   /** When it was sent, by the daemon's time. */
   at: number;
   /** The items of the conversation that held the same words before. */
   before: ReadonlySet<string>;
+  /** What the daemon answered. */
+  answer?: Accepted;
 }
 
 /** The items of a conversation that the page holds. */
@@ -119,13 +130,28 @@ export class Prompts {
     });
     let stand: PromptStand;
     try {
-      await api.command(press, "sessions.prompt", { session }, { text });
+      const answer = await api.command(press, "sessions.prompt", { session }, { text });
+      const mark = this.#marks.get(nth);
+      if (mark !== undefined) mark.answer = answer;
       stand = { at: "sent" };
     } catch (error) {
       stand = standOf(error);
     }
     cancel();
     this.#stands(session, nth, stand);
+  }
+
+  /** The prompts of the session that stand as sent, in the order in which they were sent. */
+  waiting(session: string): Waiting[] {
+    return this.sent(session).flatMap(({ nth, stand }) => {
+      const answer = stand.at === "sent" ? this.#marks.get(nth)?.answer : undefined;
+      return answer === undefined ? [] : [{ nth, event: answer.event, cursor: answer.cursor }];
+    });
+  }
+
+  /** The harness said that it takes the prompt up. */
+  tookUp(session: string, nth: number): void {
+    this.#stands(session, nth, { at: "taken" });
   }
 
   /** Takes the words of a prompt that was not sent, or of which it is not known, back into the field, before what

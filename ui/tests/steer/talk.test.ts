@@ -14,7 +14,7 @@ import { isPrompt, sameWords } from "../../src/tabs/cockpit/actions/talk/held.ts
 import { doesOf } from "../../src/tabs/cockpit/actions/talk/keys.ts";
 import { type Items, Prompts } from "../../src/tabs/cockpit/actions/talk/prompts.ts";
 import { BY_HAND, closedOf, ENDED, LOST, NOT_KNOWN, startedBy, WORKER } from "../../src/tabs/cockpit/actions/talk/takes.ts";
-import { BUSY, EMPTY, saidOfPrompt, TOO_LONG, waitsOf } from "../../src/tabs/cockpit/actions/talk/words.ts";
+import { BUSY, EMPTY, saidOfPrompt, STILL_RUNS, TOO_LONG, waitsOf } from "../../src/tabs/cockpit/actions/talk/words.ts";
 import { standOf, TEXT_MOST } from "../../src/tabs/cockpit/actions/words.ts";
 import type { Known } from "../../src/transcript/now/follow.ts";
 import { drawn } from "../actions/within.ts";
@@ -220,10 +220,11 @@ test("an answer that does not come in time is not known, and one that comes late
   assert.deepEqual(stands(), []);
 });
 
-test("what is said of a prompt never says that the session has it", () => {
+test("what is said of a prompt says that the agent has it only where the harness said so", () => {
   const all = [
     saidOfPrompt({ at: "sending" }, null),
     ...["running", "waiting", "compacting", "idle", "ended"].map((state) => saidOfPrompt({ at: "sent" }, view(state))),
+    ...["running", "idle", "ended"].map((state) => saidOfPrompt({ at: "taken" }, view(state))),
     saidOfPrompt({ at: "refused", why: OFF }, null),
     saidOfPrompt({ at: "unknown", why: "The daemon did not answer." }, null),
   ];
@@ -232,6 +233,8 @@ test("what is said of a prompt never says that the session has it", () => {
     ...Array<string>(3).fill("Sent. The session is in a turn, and takes it up when it gets to it. It stands here until the conversation holds it."),
     "Sent. It stands here until the conversation holds it.",
     "Sent, and the session ended before the conversation showed it.",
+    ...Array<string>(2).fill("Taken up. The agent has it. It stands here until the conversation holds it."),
+    "Taken up, and the session ended before the conversation showed it.",
     `Not sent. ${OFF}`,
     "It is not known whether the prompt was sent. The daemon did not answer. Look whether the conversation shows it before you send it again.",
   ]);
@@ -296,5 +299,29 @@ test("a prompt on its way is drawn as text, with what the person may do where it
     assert.ok(html.includes("&lt;b&gt;go&lt;/b&gt;\\u{1b}[31m\\u{202e}") && !html.includes("\u{1b}") && !html.includes("\u{202e}"), html);
     assert.equal(html.split("<button").length - 1, buttons, html);
     assert.ok(!(await drawn(renderer, WAY, given("idle", "a2"), api)).includes("<article"), "the conversation of a worker shows none");
+    if (answer instanceof Error) continue;
+    prompts.tookUp("s1", prompts.sent("s1")[0]!.nth);
+    const taken = await drawn(renderer, WAY, given("running"), api);
+    assert.ok(taken.includes('data-sent="taken"') && taken.includes("Taken up. The agent has it.") && !taken.includes("<button"), taken);
+    assert.ok((await drawn(renderer, WAY, given("ended"), api)).includes("<button"), "where the session ended its words can be taken back");
+    prompts.saw("s1", items(said("1", "<b>go</b>\u{1b}[31m\u{202e}")));
+    assert.deepEqual(prompts.sent("s1"), [], "the line of the conversation stands alone");
   }
+});
+
+test("an interrupt says that a prompt begins after it only where one waits that is not taken up", async () => {
+  const { promptsOf } = await renderer.module<typeof import("../../src/tabs/cockpit/actions/talk/prompts.ts")>("/src/tabs/cockpit/actions/talk/prompts.ts");
+  const { commandsOf } = await renderer.module<typeof import("../../src/tabs/cockpit/actions/commands.ts")>("/src/tabs/cockpit/actions/commands.ts");
+  const clock = new HandClock();
+  const api = { command: async () => TAKEN };
+  const shell = { api, clock, live: { subscribe: () => () => undefined } } as never;
+  const prompts = promptsOf(shell);
+  commandsOf(shell).held.value = new Map([["s1", { action: "interrupt", stand: { at: "taken" } }]]) as never;
+  const says = async (): Promise<boolean> => (await drawn(renderer, FIELD, given("running"), api)).includes(STILL_RUNS);
+  assert.equal(await says(), false);
+  prompts.writes("s1", "go on");
+  await prompts.send(press(), "s1", NONE, SENT);
+  assert.equal(await says(), true);
+  prompts.tookUp("s1", prompts.sent("s1")[0]!.nth);
+  assert.equal(await says(), false);
 });
