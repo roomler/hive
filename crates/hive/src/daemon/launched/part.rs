@@ -471,6 +471,8 @@ pub struct Launched {
 pub(super) struct Shared {
     pub(super) given: Given,
     pub(super) running: Mutex<Option<Running>>,
+    /// Whether the part may hold a session, read without the lock of `running` ([`Sessions`]).
+    any: Arc<AtomicBool>,
     /// The sessions of which a reading of the stream left a line that the intake did not keep, and
     /// no reading since gave each line: none of them is let go.
     short: Mutex<BTreeSet<SessionId>>,
@@ -515,6 +517,43 @@ impl Shared {
     }
 }
 
+/// The sessions that the part holds, by Hive's id, with a flag that says whether there is any. The flag
+/// is set before the first is held and taken back after the last is gone, so one that reads it without
+/// a lock may take a lock in vain and never misses a session.
+pub(super) struct Sessions {
+    held: BTreeMap<SessionId, Holding>,
+    any: Arc<AtomicBool>,
+}
+
+impl Sessions {
+    fn new(held: BTreeMap<SessionId, Holding>, any: Arc<AtomicBool>) -> Self {
+        any.store(!held.is_empty(), Ordering::SeqCst);
+        Self { held, any }
+    }
+
+    fn insert(&mut self, session: SessionId, holding: Holding) {
+        self.any.store(true, Ordering::SeqCst);
+        self.held.insert(session, holding);
+    }
+
+    fn remove(&mut self, session: SessionId) {
+        self.held.remove(&session);
+        self.any.store(!self.held.is_empty(), Ordering::SeqCst);
+    }
+
+    fn get_mut(&mut self, session: SessionId) -> Option<&mut Holding> {
+        self.held.get_mut(&session)
+    }
+}
+
+impl std::ops::Deref for Sessions {
+    type Target = BTreeMap<SessionId, Holding>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.held
+    }
+}
+
 /// What came of the looks at what is kept of the limits of a session, where it does not read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Unread {
@@ -527,7 +566,7 @@ enum Unread {
 /// The part while it runs.
 pub(super) struct Running {
     /// The sessions that the part holds, by Hive's id.
-    pub(super) held: BTreeMap<SessionId, Holding>,
+    pub(super) held: Sessions,
     /// Where the commands hand what they ask of a session.
     acts: Sender<Word>,
     /// Where a stream says that a request waits of which nobody is told ([`Listener`]).
@@ -637,11 +676,17 @@ pub struct Versions {
 }
 
 impl Versions {
+    /// Whether the part may hold a session, read without a lock: false only where it holds none. It is
+    /// true from before the keeper of a session starts, so no hook of a launched session comes before it.
+    pub fn any(&self) -> bool {
+        self.shared.any.load(Ordering::SeqCst)
+    }
+
     /// The version with which the part launched the session that the harness `harness` names
     /// `session`, while it holds that session, from before its first line to the end of its stream.
     /// `None` for every other session, and where the part does not run. It answers from memory.
     pub fn of(&self, harness: &str, session: &str) -> Option<HarnessVersion> {
-        if harness != self.shared.given.declaration.harness.as_str() {
+        if !self.any() || harness != self.shared.given.declaration.harness.as_str() {
             return None;
         }
         let (holding, ..) = named(&self.shared, session)?;
@@ -652,7 +697,7 @@ impl Versions {
     /// The run, the agent and the session of the session that the harness `harness` names
     /// `session`, for as long as [`Versions::of`] gives its version.
     pub fn tree(&self, harness: &str, session: &str) -> Option<Tree> {
-        if harness != self.shared.given.declaration.harness.as_str() {
+        if !self.any() || harness != self.shared.given.declaration.harness.as_str() {
             return None;
         }
         let (holding, ..) = named(&self.shared, session)?;
@@ -867,6 +912,7 @@ impl Launched {
             shared: Arc::new(Shared {
                 given,
                 running: Mutex::new(None),
+                any: Arc::default(),
                 short: Mutex::default(),
                 unasked: Mutex::default(),
                 limits: Mutex::default(),
@@ -1574,7 +1620,7 @@ impl Part for Launched {
                 }
             })?;
         *running = Some(Running {
-            held,
+            held: Sessions::new(held, Arc::clone(&self.shared.any)),
             acts,
             unheard,
             open: Arc::clone(&open),
@@ -3106,8 +3152,8 @@ impl Worker {
         {
             match holding {
                 Some(holding) => running.held.insert(session, holding),
-                None => running.held.remove(&session),
-            };
+                None => running.held.remove(session),
+            }
         }
     }
 
@@ -3396,7 +3442,7 @@ impl Worker {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .as_mut()
-                && let Some(holding) = running.held.get_mut(&session)
+                && let Some(holding) = running.held.get_mut(session)
             {
                 holding.stopped = true;
             }
@@ -3453,7 +3499,7 @@ impl Worker {
         }
         forget(&holding.folder);
         if let Some(running) = running.as_mut() {
-            running.held.remove(&session);
+            running.held.remove(session);
         }
         self.answered
             .lock()
@@ -3926,7 +3972,7 @@ impl Attacher {
         }
         forget(folder);
         if let Some(running) = running.as_mut() {
-            running.held.remove(&session);
+            running.held.remove(session);
         }
         true
     }
@@ -4152,6 +4198,39 @@ mod tests {
         for what in [What::Stop(session), What::Interrupt(session)] {
             assert!(act(what).left().is_err());
         }
+    }
+
+    /// The flag of the sessions stands while any is held, and goes with the last.
+    #[test]
+    fn the_flag_of_the_sessions_stands_until_the_last_is_gone() {
+        let at = Timestamp::from_unix_millis(1_790_000_000_000).expect("a time");
+        let id = |n| SessionId::new(at, [n; hive_core::id::RANDOM_BYTES]);
+        let kept = Kept {
+            session: id(1),
+            run: RunId::new(at, [3; hive_core::id::RANDOM_BYTES]),
+            agent: AgentId::new(at, [4; hive_core::id::RANDOM_BYTES]),
+            reach: "{}".into(),
+        };
+        let holding = || Holding {
+            kept: kept.clone(),
+            folder: PathBuf::new(),
+            account: None,
+            tested: None,
+            stopped: false,
+        };
+        let any = Arc::new(AtomicBool::new(true));
+        let stands = || any.load(Ordering::SeqCst);
+        let mut sessions = Sessions::new(BTreeMap::new(), Arc::clone(&any));
+        assert!(!stands(), "none is held at a start");
+        sessions.insert(id(1), holding());
+        sessions.insert(id(2), holding());
+        sessions.remove(id(1));
+        assert!(stands(), "one is held still");
+        sessions.remove(id(2));
+        assert!(!stands(), "the last is gone");
+        let one = BTreeMap::from([(id(1), holding())]);
+        let _sessions = Sessions::new(one, Arc::clone(&any));
+        assert!(stands(), "one was kept from an earlier daemon");
     }
 
     /// A part that is given nothing.

@@ -27,7 +27,7 @@ use hive::daemon::launched::keeper::{
 };
 use hive::daemon::launched::part::{
     ACT_MOST, Answers, Given, Intake, KEPT, Keeper, LAUNCHING, LIMITS, Launched, Launching, Lets,
-    NotHeld, Outcome, PENDING, Pending, SESSIONS,
+    NotHeld, Outcome, PENDING, Pending, SESSIONS, Versions,
 };
 use hive::daemon::launched::spawn::{AGAIN_MOST, KeeperSpawn};
 use hive::daemon::live::{Growth, Watch};
@@ -5111,6 +5111,73 @@ fn the_part_says_the_version_and_the_tree_of_the_sessions_that_it_holds_alone() 
         again.held().is_empty()
     });
     assert_eq!(again.versions().of(HARNESS, named), None, "it ended");
+}
+
+/// An intake that asks the part at each line whether it may hold a session, as the daemon asks at each
+/// hook.
+#[derive(Default)]
+struct Asks {
+    versions: std::sync::OnceLock<Versions>,
+    told: Mutex<Vec<bool>>,
+}
+
+impl Intake for Asks {
+    fn take(&self, _: SessionId, _: Observed) -> io::Result<()> {
+        let any = self.versions.get().is_some_and(Versions::any);
+        self.told
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(any);
+        Ok(())
+    }
+}
+
+/// The part says without a lock that it holds no session, before the first is launched and once the
+/// last has ended, and never while one runs: from its first line on it says that it may hold one.
+#[test]
+fn the_part_says_that_it_holds_no_session_only_while_it_holds_none() {
+    let home = Home::new("launched-part-any").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let daemon = Daemon::new(home.folder()).with_kit(&kit, turns(1));
+    let asks = Arc::new(Asks::default());
+    let mut launched = part_observing(
+        HeldLater::default(),
+        every_seam(home.folder()),
+        Arc::clone(&asks) as Arc<dyn Intake>,
+        helper(&kit, AGAIN_MOST),
+        &[],
+    );
+    let versions = launched.versions();
+    assert!(asks.versions.set(versions.clone()).is_ok());
+    daemon.start(&mut launched);
+    assert!(!versions.any(), "no session was launched");
+    let body = launch_body("Pick the apples.");
+    let session = daemon
+        .ask(&launched, "sessions.launch", None, &body)
+        .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status))
+        .expect("a launch names its session");
+    let told = || {
+        asks.told
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    };
+    daemon.within("the session writes its first lines", || !told().is_empty());
+    assert!(versions.any());
+    daemon
+        .ask(
+            &launched,
+            "sessions.stop",
+            Some(session),
+            &serde_json::json!({}),
+        )
+        .unwrap_or_else(|answer| panic!("the stop is refused: {}", answer.status));
+    daemon.within("the part holds the stopped session no more", || {
+        launched.held().is_empty()
+    });
+    assert!(!versions.any(), "the last session ended");
+    assert!(!told().contains(&false), "{:?}", told());
 }
 
 /// A limit in the stream of a launched session is of the account under which Hive placed it, also
