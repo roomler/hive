@@ -1,6 +1,7 @@
 //! What goes into the sessions that asked: the answer to its own request alone, by the call of that
 //! request.
 
+use hive_core::body::BodyRef;
 use hive_core::event::permission::PermissionVerdict::{self, Allow, Deny};
 use hive_store::log::fold::{Group, Parted as _};
 use serde_json::{Value, json};
@@ -13,16 +14,32 @@ use super::*;
 /// The call of the request of most tests.
 const CALL: &str = "toolu-1";
 
-/// The raise of item 1 for the request `request` at `place`, with `options` options, whose words are
-/// the bodies from 10 on, and with the body 9 as its question.
-fn asks(request: EventId, place: At, options: u8) -> String {
+/// The bodies of Hive's own words for the options of a permission, by the hash of the words.
+const ALLOW: &str = "sha256:410083735735a10e658a19edd1704e606c9dd112e225825b63fafeded766c8b9";
+const DENY: &str = "sha256:3026a0ca485e5831657ba0120fa8dd66b3425427bfb0a2be0db743e2305cc7c5";
+
+/// A body by its text.
+fn named(body: &str) -> BodyRef {
+    BodyRef::try_from(body.to_owned()).expect("a reference")
+}
+
+/// The raise of item 1 for the request `request` at `place`, as Hive writes one with `options` options:
+/// the refusal alone, or the yes before it. A third has the words of the body 12.
+fn asks(request: EventId, place: At, options: usize) -> String {
     asks_at(2, request, place, options)
 }
 
 /// The same raise in the minute `minute`.
-fn asks_at(minute: i64, request: EventId, place: At, options: u8) -> String {
-    let options: Vec<Value> = (0..options)
-        .map(|n| json!({"text": body(10 + n), "then": body(20 + n)}))
+fn asks_at(minute: i64, request: EventId, place: At, options: usize) -> String {
+    let words = [named(ALLOW), named(DENY), body(12)];
+    let from = usize::from(options == 1);
+    asks_with(minute, request, place, &words[from..from + options])
+}
+
+/// The same raise with an option for each of `words`, and with the body 9 as its question.
+fn asks_with(minute: i64, request: EventId, place: At, words: &[BodyRef]) -> String {
+    let options: Vec<Value> = (words.iter().zip(20..))
+        .map(|(words, then)| json!({"text": words, "then": body(then)}))
         .collect();
     text(
         event_id(minute, 1),
@@ -37,7 +54,7 @@ fn asks_at(minute: i64, request: EventId, place: At, options: u8) -> String {
 
 /// Session 1, which Hive launched, asks for a permission on its stream, and an item with `options`
 /// options is raised about it.
-fn asked(options: u8) -> Vec<String> {
+fn asked(options: usize) -> Vec<String> {
     vec![
         launched(0, 1),
         by_stream(&requested(1, 1, (1, 1), Some(CALL), "Bash")),
@@ -62,14 +79,14 @@ fn an_answer_goes_to_its_own_request_with_what_the_item_showed() {
         tool: external("Bash"),
         verdict: Allow,
         question: body(9),
-        chosen: body(10),
+        chosen: named(ALLOW),
     };
     assert_eq!(gives(&inbox), std::slice::from_ref(&given));
 
     let inbox = inbox_of(&with(&asked(2), &[answered(3, 1, person(), 1)]));
     let refused = Give {
         verdict: Deny,
-        chosen: body(11),
+        chosen: named(DENY),
         ..given
     };
     assert_eq!(gives(&inbox), [refused]);
@@ -255,6 +272,30 @@ fn what_was_answered_goes_with_the_session_that_asked() {
     group.sessions.insert(session(1));
     inbox.forget(&group);
     assert_eq!(inbox.answered_held(), 0);
+}
+
+/// A yes stands on Hive's own word for it, at its place in every raise of the item. An answer to a raise
+/// with the refusal alone chose the first option, and so it does not turn into a yes where an earlier
+/// raise with both options comes late.
+#[test]
+fn a_yes_stands_on_the_word_for_it_in_every_raise() {
+    let request = request_id(1, 1, 1, Some(CALL));
+    let raise = |minute, options| asks_at(minute, request, At::Turn(1, 1), options);
+    let of = |raises: &[String], choice| {
+        let log = with(
+            &with(&asked(2)[..2], raises),
+            &[answered(5, 1, person(), choice)],
+        );
+        check_order_of_arrival(store, Inbox::new, Clone::clone, &log);
+        verdicts(&log)
+    };
+    assert_eq!(of(&[raise(3, 1)], 0), [Deny]);
+    assert_eq!(of(&[raise(3, 1), raise(2, 2)], 0), [], "no word of it");
+    assert_eq!(of(&[raise(3, 1), raise(2, 2)], 1), [Deny]);
+    assert_eq!(of(&[raise(3, 2), raise(2, 2)], 0), [Allow], "said twice");
+    let turned = [named(DENY), named(ALLOW)];
+    let turned = asks_with(2, request, At::Turn(1, 1), &turned);
+    assert_eq!(of(&[turned], 0), [], "the other way round");
 }
 
 /// The index of what was answered depends only on the set of events, also where the request comes after

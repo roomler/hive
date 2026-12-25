@@ -339,6 +339,12 @@ impl Inbox {
         self.items.get(&item)?.entry()
     }
 
+    /// Every raise of an item, in the order of time and then of id: one, as Hive writes them.
+    pub(super) fn raises(&self, item: NeedsYouId) -> impl Iterator<Item = &RaisedItem> {
+        let raises = self.items.get(&item).map(|parts| parts.raises.values());
+        raises.into_iter().flatten().map(|raise| &raise.item)
+    }
+
     /// The last confirmation of the standing rules of `node` by the person, with what lapsed from
     /// it.
     pub fn confirmed(&self, node: NodeId) -> Option<Confirmation> {
