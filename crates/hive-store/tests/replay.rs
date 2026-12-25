@@ -530,10 +530,7 @@ fn turn_started() -> Data {
 }
 
 fn turn_finished() -> Data {
-    turn::Ended {
-        cause: TurnEndCause::Finished {},
-    }
-    .into()
+    turn::Ended::of(TurnEndCause::Finished {}).into()
 }
 
 fn requested() -> Data {
@@ -611,14 +608,7 @@ fn events_of_one_time_move_a_state_in_the_order_of_their_kinds() {
     log.hook(10, 2, question(2));
     log.answered(10, 1);
     // A request in the turn that starts at its time.
-    log.hook(
-        9,
-        3,
-        turn::Ended {
-            cause: TurnEndCause::Interrupted {},
-        }
-        .into(),
-    );
+    log.hook(9, 3, turn::Ended::of(TurnEndCause::Interrupted {}).into());
     log.hook(10, 3, requested());
     log.hook(10, 3, turn_started());
     // A question raised in the turn that ends at its time.
