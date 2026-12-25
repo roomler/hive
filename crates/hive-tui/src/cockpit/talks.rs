@@ -7,11 +7,16 @@ use serde_json::json;
 
 use super::*;
 use crate::draw::TextScreen;
+use crate::draw::colour::Ink;
+use crate::draw::paint::Piece as Row;
+use crate::extend::{Panel, PanelStep, Reply};
 use crate::load::load;
 use crate::page::sample::Table;
+use crate::transcript::field::{Does, Field};
 use crate::transcript::hand::Places;
 use crate::transcript::pages::{Piece, Whose};
 use crate::transcript::view::Came;
+use crate::view::keys::Binding;
 use crate::view::{Marked, NO_CONVERSATION, Selected};
 
 /// The cockpit over the page of the sample, whose installation gives conversations where `serves`
@@ -230,4 +235,272 @@ fn what_the_log_knows_is_asked_again_after_each_load() {
     mark_card(&mut cockpit, "reviewer");
     opened(&mut cockpit, at);
     assert_eq!(again(&mut cockpit), [Talk::State]);
+}
+
+/// A part of another block that gives each conversation a field.
+struct Fields;
+
+impl Extension for Fields {
+    fn bindings(&self) -> &'static [Binding] {
+        &[]
+    }
+
+    fn on_key(&self, _: Key, _: Option<&Selected>, _: &Page) -> Option<Reply> {
+        None
+    }
+
+    fn field(&self, _: Whose) -> Option<Box<dyn Field>> {
+        Some(Box::new(Written::default()))
+    }
+}
+
+/// A field that writes after `w`, sends on Enter, and opens a question on `s`. It shows its words and how its
+/// last call ended.
+#[derive(Default)]
+struct Written {
+    typing: bool,
+    words: String,
+    ended: String,
+    heard: usize,
+}
+
+impl Field for Written {
+    fn rows(&self, _: u16, _: u16) -> Vec<Vec<Row>> {
+        let said = format!(
+            "words [{}] ended [{}] heard {}",
+            self.words, self.ended, self.heard
+        );
+        vec![vec![(said, Ink::Text)]]
+    }
+
+    fn typing(&self) -> bool {
+        self.typing
+    }
+
+    fn on_key(&mut self, key: Key, _: Timestamp) -> Does {
+        match key {
+            Key::Char('w') if !self.typing => self.typing = true,
+            Key::Char('s') if !self.typing => return Does::Open(Box::new(Sure)),
+            Key::Esc => self.typing = false,
+            Key::Enter => return Does::Send(call("a prompt")),
+            Key::Ctrl('c') => return Does::Quit,
+            Key::Backspace => {
+                self.words.pop();
+            }
+            Key::Char(letter) => self.words.push(letter),
+            _ => return Does::Say("no such key".to_owned()),
+        }
+        Does::Redraw
+    }
+
+    fn on_paste(&mut self, text: &str) -> Does {
+        self.words.push_str(text);
+        Does::Redraw
+    }
+
+    fn hears(&mut self, _: &Page) -> bool {
+        self.heard += 1;
+        true
+    }
+
+    fn answered(&mut self, what: &str, answer: &Result<(), Undone>) {
+        self.ended = format!("{what} {}", answer.is_ok());
+    }
+
+    fn holds_words(&self) -> bool {
+        !self.words.is_empty()
+    }
+}
+
+fn call(what: &str) -> Ask {
+    Ask {
+        what: what.to_owned(),
+        method: "POST",
+        target: "/v1/x".to_owned(),
+        body: Vec::new(),
+    }
+}
+
+/// A question that a yes answers.
+struct Sure;
+
+impl Panel for Sure {
+    fn title(&self) -> String {
+        "sure?".to_owned()
+    }
+
+    fn lines(&self, _: u16) -> Vec<String> {
+        vec!["y".to_owned()]
+    }
+
+    fn on_key(&mut self, key: Key) -> PanelStep {
+        match key {
+            Key::Char('y') => PanelStep::Ask(call("a stop")),
+            Key::Char('s') => PanelStep::Send(call("a stop")),
+            _ => PanelStep::Close,
+        }
+    }
+}
+
+/// The cockpit with the conversation of the agent `reviewer` open, which has a field.
+fn written() -> (Cockpit, Timestamp, Number) {
+    let (mut cockpit, at) = cockpit(true);
+    cockpit.extensions = &[&Fields];
+    mark_card(&mut cockpit, "reviewer");
+    let (number, _) = opened(&mut cockpit, at).expect("it opens");
+    (cockpit, at, number)
+}
+
+/// Presses keys, a second apart, each before a frame. Gives what the last one did.
+fn keys(cockpit: &mut Cockpit, now: &mut Timestamp, keys: &[Key]) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    for key in keys {
+        let second = hive_core::time::Duration::from_millis(1_000).expect("a second");
+        *now = now.checked_add(second).expect("a time");
+        effects = cockpit.on(Input::Key(*key, *now), *now);
+        let drawn = Drawn {
+            page: true,
+            open: true,
+            completes: false,
+        };
+        cockpit.drawn(*now, drawn);
+    }
+    effects
+}
+
+fn ended(cockpit: &mut Cockpit, at: Timestamp, what: &str, answer: Result<(), Undone>) {
+    let what = what.to_owned();
+    cockpit.on(Input::Answered { what, answer }, at);
+}
+
+fn refused() -> Result<(), Undone> {
+    Err(Undone::Refused(422, "it is off".to_owned()))
+}
+
+#[test]
+fn a_field_takes_keys_and_pastes_and_says_itself_how_its_calls_ended() {
+    let (mut cockpit, mut at, _) = written();
+    let write = [
+        Key::Char('w'),
+        Key::Char('q'),
+        Key::Char('x'),
+        Key::Backspace,
+    ];
+    keys(&mut cockpit, &mut at, &write);
+    cockpit.on(Input::Paste("z".to_owned()), at);
+    let shown = screen(&cockpit);
+    assert!(shown.contains("words [qz]"), "{shown}");
+    // The key line names no key of the page, since each is a letter now.
+    assert!(
+        !shown.contains("q quit") && shown.contains("each key is a letter"),
+        "{shown}"
+    );
+    let effects = keys(&mut cockpit, &mut at, &[Key::Enter]);
+    assert_eq!(effects, [Effect::Draw, Effect::Ask(call("a prompt"))]);
+    assert_eq!(cockpit.unanswered(), ["a prompt"]);
+    assert_eq!(cockpit.outcome, None, "the field says it");
+    // Another of the same name gets a name of its own, and the field hears its own name of both.
+    let effects = keys(&mut cockpit, &mut at, &[Key::Enter]);
+    assert_eq!(effects, [Effect::Draw, Effect::Ask(call("a prompt (2)"))]);
+    ended(&mut cockpit, at, "a prompt (2)", refused());
+    assert!(screen(&cockpit).contains("ended [a prompt false]"));
+    ended(&mut cockpit, at, "a prompt", Ok(()));
+    assert!(screen(&cockpit).contains("ended [a prompt true]"));
+    assert_eq!(cockpit.outcome, None);
+    assert_eq!(cockpit.unanswered(), [""; 0]);
+}
+
+#[test]
+fn keys_of_a_text_do_nothing_where_nobody_types() {
+    let (mut cockpit, mut at, _) = written();
+    for key in [Key::Backspace, Key::Delete, Key::Line, Key::Other] {
+        assert_eq!(keys(&mut cockpit, &mut at, &[key]), [], "{key:?}");
+    }
+    keys(&mut cockpit, &mut at, &[Key::Char('x')]);
+    for key in [Key::Backspace, Key::Delete, Key::Line, Key::Other] {
+        assert_eq!(keys(&mut cockpit, &mut at, &[key]), [], "{key:?}");
+    }
+}
+
+#[test]
+fn a_field_of_a_closed_conversation_is_kept_and_an_end_that_is_bad_is_said_for_it() {
+    let (mut cockpit, mut at, _) = written();
+    let write = [
+        Key::Char('w'),
+        Key::Char('a'),
+        Key::Enter,
+        Key::Esc,
+        Key::Char('x'),
+    ];
+    let effects = keys(&mut cockpit, &mut at, &write);
+    assert_eq!(talks(effects), [Talk::Close]);
+    ended(&mut cockpit, at, "a prompt", refused());
+    assert!(screen(&cockpit).contains("Refused. it is off"));
+    keys(&mut cockpit, &mut at, &[Key::Char('j'), Key::Char('k')]);
+    mark_card(&mut cockpit, "reviewer");
+    opened(&mut cockpit, at);
+    let shown = screen(&cockpit);
+    assert!(
+        shown.contains("words [a] ended [a prompt false]"),
+        "{shown}"
+    );
+    // One without words is not kept.
+    let empties = [Key::Char('w'), Key::Backspace, Key::Esc, Key::Char('x')];
+    keys(&mut cockpit, &mut at, &empties);
+    mark_card(&mut cockpit, "reviewer");
+    opened(&mut cockpit, at);
+    assert!(screen(&cockpit).contains("words [] ended []"));
+}
+
+#[test]
+fn a_panel_of_a_field_closes_to_the_conversation_which_goes_on_beneath_it() {
+    let (mut cockpit, mut at, number) = written();
+    let effects = keys(&mut cockpit, &mut at, &[Key::Char('s')]);
+    assert_eq!(talks(effects), [], "the conversation goes on");
+    assert!(cockpit.asks() && cockpit.talks_now());
+    cockpit.on(came(number, end("beneath")), at);
+    // Each way to leave it leads back: Esc, a key that closes it, its answer, and the end of its call.
+    for leaves in [Key::Esc, Key::Char('n'), Key::Char('y')] {
+        assert_eq!(talks(keys(&mut cockpit, &mut at, &[leaves])), []);
+        assert!(!cockpit.asks());
+        assert!(screen(&cockpit).contains("beneath"), "{leaves:?}");
+        keys(&mut cockpit, &mut at, &[Key::Char('s')]);
+    }
+    keys(&mut cockpit, &mut at, &[Key::Char('s')]);
+    let sent = cockpit.unanswered().last().cloned().expect("a call");
+    ended(&mut cockpit, at, &sent, Ok(()));
+    assert!(!cockpit.asks() && cockpit.talks_now());
+    assert_eq!(cockpit.rest, Rest::NotAsked);
+}
+
+#[test]
+fn a_person_who_quits_with_words_that_were_not_sent_is_asked_once_more() {
+    let (mut cockpit, mut at, _) = written();
+    let write = [Key::Char('w'), Key::Char('a'), Key::Ctrl('c')];
+    let effects = keys(&mut cockpit, &mut at, &write);
+    assert!(!effects.contains(&Effect::Quit));
+    assert!(screen(&cockpit).contains("What you wrote in a conversation was not sent"));
+    let effects = keys(&mut cockpit, &mut at, &[Key::Ctrl('c')]);
+    assert!(effects.contains(&Effect::Quit));
+}
+
+#[test]
+fn a_person_who_quits_with_words_and_a_call_is_told_of_both() {
+    let (mut cockpit, mut at, _) = written();
+    let write = [Key::Char('w'), Key::Enter, Key::Char('a'), Key::Ctrl('c')];
+    let effects = keys(&mut cockpit, &mut at, &write);
+    assert!(!effects.contains(&Effect::Quit));
+    let said = cockpit.outcome.clone().expect("it is said");
+    assert_eq!(
+        (said.what.as_str(), said.said),
+        ("a prompt", leaving_words(0))
+    );
+    // Once the call has its answer the words are lost all the same, so the cockpit stays with them.
+    let what = "a prompt".to_owned();
+    let answer = Ok(());
+    let effects = cockpit.on(Input::Answered { what, answer }, at);
+    assert!(!effects.contains(&Effect::Quit));
+    let said = cockpit.outcome.clone().expect("it is said");
+    assert_eq!(said.said, UNSENT);
+    assert!(keys(&mut cockpit, &mut at, &[Key::Ctrl('c')]).contains(&Effect::Quit));
 }

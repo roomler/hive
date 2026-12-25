@@ -149,13 +149,13 @@ fn last_mode(output: &[u8], start: &[u8]) -> Option<u8> {
 /// well and which would act a second time. Control with a letter is [`Key::Ctrl`]; Control with
 /// Alt is AltGr on Windows, which types a character; Alt alone binds nothing.
 ///
-/// Enter confirms, so it is Enter only where nothing is held with it. Off Windows an Esc and the key
+/// Enter confirms, so it is Enter only where nothing is held with it, and [`Key::Line`] else. Off Windows an Esc and the key
 /// after it that arrive in one read, as over a slow remote shell, are one key with Alt: a person who
 /// left a question and pressed Enter would else confirm it. For the same reason Control with Alt types
 /// a character on Windows alone, and is Control elsewhere, so that Ctrl+C leaves after an Esc too.
 ///
 /// A press that the cockpit has no name for is [`Key::Other`] and is not dropped: a person who chose an
-/// answer and pressed Backspace believes to have taken it back, so the panel has to hear of the key. Only
+/// answer and pressed another key believes to have taken it back, so the panel has to hear of the key. Only
 /// Shift, Control and their like alone are no key. The codes stand here one by one, so that a new one of
 /// crossterm does not compile before it has its place.
 pub fn key(event: &KeyEvent) -> Option<Key> {
@@ -172,6 +172,9 @@ pub fn key(event: &KeyEvent) -> Option<Key> {
         KeyCode::Left => Key::Left,
         KeyCode::Right => Key::Right,
         KeyCode::Enter if event.modifiers.is_empty() => Key::Enter,
+        KeyCode::Enter => Key::Line,
+        KeyCode::Backspace => Key::Backspace,
+        KeyCode::Delete => Key::Delete,
         KeyCode::Esc => Key::Esc,
         KeyCode::Tab => Key::Tab,
         KeyCode::BackTab => Key::BackTab,
@@ -183,10 +186,7 @@ pub fn key(event: &KeyEvent) -> Option<Key> {
         KeyCode::Char(letter) if control && !types => Key::Ctrl(letter.to_ascii_lowercase()),
         KeyCode::Char(' ') => Key::Space,
         KeyCode::Char(letter) => Key::Char(letter),
-        KeyCode::Enter
-        | KeyCode::Backspace
-        | KeyCode::Delete
-        | KeyCode::Insert
+        KeyCode::Insert
         | KeyCode::F(_)
         | KeyCode::Null
         | KeyCode::CapsLock

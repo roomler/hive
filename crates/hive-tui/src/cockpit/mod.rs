@@ -73,6 +73,10 @@
 //!   the panel hears of it ([`crate::extend::Panel::passed`]), as it may correct a choice, and
 //!   it hears of a paste that it does not take as text in the same way. A key that has no name
 //!   ([`Key::Other`]) is a key to a panel as any other is, and does nothing on the page.
+//! - **A field of a conversation says itself what becomes of its calls**, so they have no place of their own on
+//!   the screen. Of one that was closed meanwhile an end that the person has to see to is said as of every
+//!   call. Words that were typed and not sent stay with the conversation until the cockpit is left, and a
+//!   person who quits while there are such is told so once ([`UNSENT`]).
 //! - **The narrowing.** A new choice makes everything stale, connects the stream again after the
 //!   load of the new choice, and is remembered by the binary for the next start. A load that was
 //!   under way for the choice before is passed over.
@@ -96,7 +100,7 @@ use crate::page::Page;
 use crate::page::words::since;
 use crate::page::zone::{Zone, next_tick};
 use crate::transcript::hand::{Handed, Number, Talk};
-use crate::transcript::view::Conversation;
+use crate::transcript::pages::Whose;
 use crate::view::keys::{self, Command, Key};
 use crate::view::{Overlay, Step, View};
 
@@ -430,6 +434,9 @@ pub struct Cockpit {
     reading: Option<Reading>,
     /// The name of the call for whose end the open panel stays.
     held: Option<String>,
+    /// The calls of the fields of conversations that got no answer yet: the name by which each ends, whose
+    /// field asked, and the name that it gave.
+    told: Vec<(String, Whose, String)>,
     /// The extensions that a key reaches.
     extensions: &'static [&'static dyn Extension],
 }
@@ -471,6 +478,7 @@ impl Cockpit {
             readings: Reading::default(),
             reading: None,
             held: None,
+            told: Vec::new(),
             extensions: crate::EXTENSIONS,
         };
         let first = Effect::Load {
@@ -492,6 +500,10 @@ impl Cockpit {
                     draw(&mut effects);
                 }
                 Step::Redraw => draw(&mut effects),
+                Step::Say(said) => {
+                    self.note = Some(Outcome::of("", &said, false));
+                    self.says(&mut effects);
+                }
                 _ => {}
             },
             Input::Resize { .. } => {
@@ -507,7 +519,7 @@ impl Cockpit {
                 // What waited for the cockpit gives its place free, also where the view is closed.
                 let came = handed.take();
                 if number == self.talks
-                    && let Some(Overlay::Conversation(view, _)) = &mut self.view.overlay
+                    && let Some(view) = self.view.conversation()
                     && view.take(came)
                 {
                     draw(&mut effects);
@@ -556,6 +568,13 @@ impl Cockpit {
         if let Some(at) = self.unanswered.iter().position(|call| *call == what) {
             self.unanswered.remove(at);
         }
+        // A field that is in sight says itself how its call ended, and one that was closed cannot.
+        let mut is_said = false;
+        if let Some(at) = self.told.iter().position(|(call, ..)| *call == what) {
+            let (_, whose, named) = self.told.remove(at);
+            is_said = self.view.answered(whose, &named, answer) || answer.is_ok();
+            draw(effects);
+        }
         let pending = |outcome: &Outcome| outcome.what == what && outcome.pends();
         if let Some(at) = self.outcomes.iter().position(pending) {
             self.outcomes.remove(at);
@@ -584,7 +603,7 @@ impl Cockpit {
                 return;
             }
             // What became of the call stands where the panel stood.
-            self.view.overlay = None;
+            self.view.close_panel();
             self.reading = None;
             self.rest = Rest::NotAsked;
             draw(effects);
@@ -607,8 +626,10 @@ impl Cockpit {
             Err(Undone::NotKnown(why)) => format!("{UNKNOWN} {why}"),
             Err(Undone::NotSent(why)) => format!("Not sent: {why}."),
         };
-        self.outcomes
-            .push(Outcome::of(&what, &said, answer.is_err()));
+        if !is_said {
+            self.outcomes
+                .push(Outcome::of(&what, &said, answer.is_err()));
+        }
         self.says(effects);
         if answer.is_ok() {
             self.stale.lists = true;
@@ -631,14 +652,19 @@ impl Cockpit {
     }
 
     /// What is said to a person who quits while calls have no answer: under the name of the first of
-    /// them, with how many more there are.
-    fn waits_to_leave(&self) -> Option<Outcome> {
-        let first = self.unanswered.first()?;
-        Some(Outcome::of(
-            first,
-            &leaving(self.unanswered.len() - 1),
-            true,
-        ))
+    /// them, with how many more there are, and that words were not sent, where some were not.
+    fn waits_to_leave(&mut self) -> Option<Outcome> {
+        let holds = self.view.holds_words();
+        let Some(first) = self.unanswered.first() else {
+            return holds.then(|| Outcome::of("", UNSENT, true));
+        };
+        let more = self.unanswered.len() - 1;
+        let said = if holds {
+            leaving_words(more)
+        } else {
+            leaving(more)
+        };
+        Some(Outcome::of(first, &said, true))
     }
 
     /// The place of the words of a call that stand on the frame, where no note does.
@@ -799,7 +825,14 @@ impl Cockpit {
     /// Makes the call of an extension, and gives the name by which it ends. A call is known by its name, so
     /// one that has the name of another that got no answer yet gets a number: the end of the one is never
     /// taken for that of the other.
-    fn calls(&mut self, mut ask: Ask, effects: &mut Vec<Effect>) -> String {
+    fn calls(&mut self, ask: Ask, effects: &mut Vec<Effect>) -> String {
+        let what = self.sends(ask, effects);
+        self.outcomes.push(Outcome::of(&what, WAITING, false));
+        what
+    }
+
+    /// Makes a call, and says nothing of it.
+    fn sends(&mut self, mut ask: Ask, effects: &mut Vec<Effect>) -> String {
         let what = ask.what.clone();
         for n in 2.. {
             if !self.unanswered.contains(&ask.what) {
@@ -808,7 +841,6 @@ impl Cockpit {
             ask.what = format!("{what} ({n})");
         }
         let what = ask.what.clone();
-        self.outcomes.push(Outcome::of(&ask.what, WAITING, false));
         self.unanswered.push(ask.what.clone());
         draw(effects);
         effects.push(Effect::Ask(ask));
@@ -835,7 +867,7 @@ impl Cockpit {
     /// has no name does nothing on the page, not even to the words that stand there, and only a panel
     /// hears of it.
     fn key(&mut self, key: Key, read: Timestamp, now: Timestamp, effects: &mut Vec<Effect>) {
-        if key == Key::Other && !self.asks() {
+        if key.is_for_text() && !self.asks() && !self.view.is_typing() {
             return;
         }
         if self.page.is_none() {
@@ -878,7 +910,7 @@ impl Cockpit {
             .map(|loaded| loaded.projects.as_slice())
             .unwrap_or_default();
         let talked = self.talks_now();
-        let step = self.view.on_key(key, page, projects, self.extensions);
+        let step = (self.view).on_key_read((key, read), page, projects, self.extensions);
         if talked && !self.talks_now() {
             effects.push(Effect::Talk(Talk::Close));
         }
@@ -909,8 +941,11 @@ impl Cockpit {
             Step::Narrow(set) => self.narrow(set, now, effects),
             Step::Converse(whose, name, under) => {
                 self.talks = Number(self.talks.0 + 1);
-                let view = Conversation::new(whose, &name, self.zone.clone());
-                self.view.overlay = Some(Overlay::Conversation(Box::new(view), under));
+                let zone = self.zone.clone();
+                let opens = (whose, name.as_str(), under);
+                if let Some(page) = &self.page {
+                    (self.view).converse(opens, zone, page, self.extensions);
+                }
                 draw(effects);
                 effects.push(Effect::Talk(Talk::Open(self.talks, whose)));
                 effects.push(Effect::Talk(Talk::State));
@@ -923,10 +958,15 @@ impl Cockpit {
                 self.calls(ask, effects);
             }
             Step::Send(ask) => self.held = Some(self.calls(ask, effects)),
+            Step::Tell(whose, ask) => {
+                let named = ask.what.clone();
+                let what = self.sends(ask, effects);
+                self.told.push((what, whose, named));
+            }
             Step::Say(said) => {
                 self.note = Some(Outcome::of("", &said, false));
             }
-            Step::Quit if !leaving && (!self.unanswered.is_empty() || self.has_unseen()) => {
+            Step::Quit if !leaving && self.has_what_would_be_lost() => {
                 self.leaving = true;
                 self.note = self.waits_to_leave();
                 // The view closed what was open, so what is said stands where that stood.
@@ -937,9 +977,15 @@ impl Cockpit {
         self.says(effects);
     }
 
-    /// Whether a conversation is open.
+    /// Whether a conversation is open, also under a panel.
     fn talks_now(&self) -> bool {
-        matches!(self.view.overlay, Some(Overlay::Conversation(..)))
+        self.view.converses()
+    }
+
+    /// Whether a cockpit that is left now leaves something that the person does not know: a call with no
+    /// answer, words of one that they did not see, or words that were not sent.
+    fn has_what_would_be_lost(&mut self) -> bool {
+        !self.unanswered.is_empty() || self.has_unseen() || self.view.holds_words()
     }
 
     /// A new choice of projects.
@@ -1138,6 +1184,9 @@ impl Cockpit {
         {
             self.rest = Rest::Undrawn;
         }
+        if let Some(view) = self.view.conversation() {
+            view.hears(&page);
+        }
         self.panel_reads(effects);
         self.page = Some(page);
         draw(effects);
@@ -1201,6 +1250,22 @@ pub fn leaving(more: usize) -> String {
     };
     format!(
         "No answer came yet{calls}. Hive leaves once the daemon took {them}. The same key once more leaves now, and what became of {them} is then not known."
+    )
+}
+
+/// What is said to a person who quits while words that they typed were not sent.
+pub const UNSENT: &str = "What you wrote in a conversation was not sent, and it is lost when Hive leaves. The same key once more leaves now.";
+
+/// What is said to a person who quits while words that they typed were not sent, and a call has no answer and
+/// `more` calls have none either.
+pub fn leaving_words(more: usize) -> String {
+    let (calls, them) = match more {
+        0 => ("this call".to_owned(), "it"),
+        1 => ("this call and one more".to_owned(), "them"),
+        more => (format!("this call and {more} more"), "them"),
+    };
+    format!(
+        "No answer came yet to {calls}, and what you wrote in a conversation was not sent. The same key once more leaves now: what became of {them} is then not known, and your words are lost."
     )
 }
 

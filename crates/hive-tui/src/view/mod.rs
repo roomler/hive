@@ -26,13 +26,17 @@ use hive_api::contract::cursor::TranscriptCursor;
 use hive_api::contract::query::ProjectSet;
 use hive_api::contract::views::ProjectView;
 use hive_core::id::{AgentId, ProjectId, RunId};
+use hive_core::time::Timestamp;
 
+use crate::cockpit::Undone;
 use crate::draw::layout::NEEDS_MOST;
 use crate::extend::{Ask, Extension, Panel, PanelStep, Reply};
 use crate::load::Stale;
+use crate::page::zone::Zone;
 use crate::page::{Need, NeedsRow, Page, RunBlock};
+use crate::transcript::field::Field;
 use crate::transcript::pages::Whose;
-use crate::transcript::view::{Conversation, Turn};
+use crate::transcript::view::{Conversation, Pressed, Turn};
 use keys::{Command, Key};
 
 /// How many rows a key of a page moves the selection.
@@ -139,6 +143,8 @@ pub enum Step {
     Ask(Ask),
     /// The open panel asks the API and stays until the call ends.
     Send(Ask),
+    /// The field of this conversation asks the API, and says itself what becomes of the call.
+    Tell(Whose, Ask),
     /// Draw the screen again, and pass the keys over until they rest: the open panel asks another
     /// question.
     Settle,
@@ -195,6 +201,12 @@ pub struct View {
     pub overlay: Option<Overlay>,
     /// The mark of the inbox from which the open panel of an extension was opened, to which it closes.
     from: Option<Marked>,
+    /// The conversation from whose field the open panel was opened, to which it closes, and the mark of the
+    /// inbox under it.
+    beneath: Option<(Box<Conversation>, Option<Marked>)>,
+    /// The fields of the conversations that were closed while the person had written something there, or
+    /// while a call of theirs had no end.
+    fields: Vec<(Whose, Box<dyn Field>)>,
     /// Where each scrolled list starts on the screen.
     pub scroll: Scroll,
     /// The projects that the person chose, none for all, from which the picker opens. The cockpit
@@ -265,7 +277,10 @@ impl View {
             .retain(|row, _| row.run().is_none_or(|run| runs.contains(&run)));
         let shown = match &mut self.overlay {
             Some(Overlay::Inbox(mark) | Overlay::Conversation(_, Some(mark))) => Some(mark),
-            _ => self.from.as_mut(),
+            _ => match &mut self.beneath {
+                Some((_, mark)) => mark.as_mut(),
+                None => self.from.as_mut(),
+            },
         };
         if let Some(mark) = shown {
             let at = inbox(page).position(|item| Some(item) == mark.item);
@@ -278,7 +293,8 @@ impl View {
 
     /// A pasted text. It is no key: a panel of an extension takes it as text where it has a field
     /// for it. Where it has none, the panel hears of it as of another key that came too soon, so that no
-    /// choice outlives it, and the keys rest anew. Nothing else does anything with it.
+    /// choice outlives it, and the keys rest anew. The field of a conversation takes it as text too. Nothing
+    /// else does anything with it.
     pub fn on_paste(&mut self, text: &str) -> Step {
         match &mut self.overlay {
             Some(Overlay::Panel(panel)) => {
@@ -288,15 +304,108 @@ impl View {
                 panel.passed(Key::Other);
                 Step::Settle
             }
+            Some(Overlay::Conversation(view, _)) => match view.paste(text) {
+                Pressed::Turn(Turn::Redraw) => Step::Redraw,
+                Pressed::Say(why) => Step::Say(why),
+                // A paste is no key, so it neither sends nor leaves anything.
+                _ => Step::Nothing,
+            },
             _ => Step::Nothing,
         }
     }
 
-    /// What a key does. A key that the view does not bind goes to each extension in turn, and the
-    /// first that takes it decides.
+    /// The open conversation, also where a panel stands over it.
+    pub fn conversation(&mut self) -> Option<&mut Conversation> {
+        match &mut self.overlay {
+            Some(Overlay::Conversation(view, _)) => Some(view),
+            _ => self.beneath.as_mut().map(|(view, _)| &mut **view),
+        }
+    }
+
+    /// Whether a conversation is open, also where a panel stands over it.
+    pub fn converses(&self) -> bool {
+        self.beneath.is_some() || matches!(self.overlay, Some(Overlay::Conversation(..)))
+    }
+
+    /// Whether the person types into the field of the conversation.
+    pub fn is_typing(&self) -> bool {
+        matches!(&self.overlay, Some(Overlay::Conversation(view, _)) if view.is_typing())
+    }
+
+    /// Opens the conversation of `whose` under this name, over the inbox with the mark `under`, with the
+    /// field that it had when it was closed, else the one that an extension gives it.
+    pub fn converse(
+        &mut self,
+        (whose, name, under): (Whose, &str, Option<Marked>),
+        zone: Zone,
+        page: &Page,
+        extensions: &[&dyn Extension],
+    ) {
+        let kept = self.fields.iter().position(|(of, _)| *of == whose);
+        let field = match kept {
+            Some(at) => Some(self.fields.remove(at).1),
+            None => extensions.iter().find_map(|one| one.field(whose)),
+        };
+        let mut view = Conversation::new(whose, name, zone).with_field(field);
+        view.hears(page);
+        self.overlay = Some(Overlay::Conversation(Box::new(view), under));
+    }
+
+    /// Tells the field of the conversation of `whose` how its call ended. Whether it is in sight, so that it
+    /// says so itself.
+    pub fn answered(&mut self, whose: Whose, what: &str, answer: &Result<(), Undone>) -> bool {
+        if let Some(view) = self.conversation()
+            && view.whose() == whose
+        {
+            if let Some(field) = view.field() {
+                field.answered(what, answer);
+            }
+            return true;
+        }
+        if let Some(at) = self.fields.iter().position(|(of, _)| *of == whose) {
+            self.fields[at].1.answered(what, answer);
+            if self.fields[at].1.is_idle() {
+                self.fields.remove(at);
+            }
+        }
+        false
+    }
+
+    /// Whether a field holds words that the person wrote and that were not sent.
+    pub fn holds_words(&mut self) -> bool {
+        let open = self.conversation().and_then(Conversation::field);
+        open.is_some_and(|field| field.holds_words())
+            || self.fields.iter().any(|(_, field)| field.holds_words())
+    }
+
+    /// Closes the open panel, whose call ended: to the conversation from whose field it was opened, else to
+    /// the page.
+    pub fn close_panel(&mut self) {
+        self.overlay = self.uncovers();
+    }
+
+    /// What stands under a panel that was opened from the field of a conversation.
+    fn uncovers(&mut self) -> Option<Overlay> {
+        let (view, under) = self.beneath.take()?;
+        Some(Overlay::Conversation(view, under))
+    }
+
+    /// What a key does that was read at the time of the page.
     pub fn on_key(
         &mut self,
         key: Key,
+        page: &Page,
+        projects: &[ProjectView],
+        extensions: &[&dyn Extension],
+    ) -> Step {
+        self.on_key_read((key, page.now), page, projects, extensions)
+    }
+
+    /// What a key does, with the time at which it was read from the terminal. A key that the view does not
+    /// bind goes to each extension in turn, and the first that takes it decides.
+    pub fn on_key_read(
+        &mut self,
+        key: (Key, Timestamp),
         page: &Page,
         projects: &[ProjectView],
         extensions: &[&dyn Extension],
@@ -313,7 +422,7 @@ impl View {
     /// What a key does, with what is open over the page.
     fn on_key_now(
         &mut self,
-        key: Key,
+        (key, read): (Key, Timestamp),
         page: &Page,
         projects: &[ProjectView],
         extensions: &[&dyn Extension],
@@ -322,7 +431,9 @@ impl View {
             Some(Overlay::Panel(panel)) => self.on_panel(panel, key),
             Some(Overlay::Projects(picker)) => self.on_picker(picker, key),
             Some(Overlay::Inbox(mark)) => self.on_inbox(mark, key, page, extensions),
-            Some(Overlay::Conversation(view, under)) => self.on_conversation(view, under, key),
+            Some(Overlay::Conversation(view, under)) => {
+                self.on_conversation(view, under, key, read)
+            }
             Some(Overlay::Keys) => match keys::command(key, false) {
                 Some(Command::Quit) => Step::Quit,
                 Some(Command::Back | Command::Keys) => Step::Redraw,
@@ -575,10 +686,31 @@ impl View {
         mut view: Box<Conversation>,
         under: Option<Marked>,
         key: Key,
+        read: Timestamp,
     ) -> Step {
-        let turn = view.on_key(key);
+        let turn = match view.press(key, read) {
+            Pressed::Turn(turn) => turn,
+            Pressed::Open(panel) => {
+                self.beneath = Some((view, under));
+                self.overlay = Some(Overlay::Panel(panel));
+                return Step::Redraw;
+            }
+            Pressed::Send(ask) => {
+                let whose = view.whose();
+                self.overlay = Some(Overlay::Conversation(view, under));
+                return Step::Tell(whose, ask);
+            }
+            Pressed::Say(why) => {
+                self.overlay = Some(Overlay::Conversation(view, under));
+                return Step::Say(why);
+            }
+        };
         if turn == Turn::Close {
             self.overlay = under.map(Overlay::Inbox);
+            let whose = view.whose();
+            if let Some(field) = view.into_field().filter(|field| !field.is_idle()) {
+                self.fields.push((whose, field));
+            }
             return Step::Redraw;
         }
         self.overlay = Some(Overlay::Conversation(view, under));
@@ -636,7 +768,7 @@ impl View {
 
     /// A key in a panel of an extension: Esc closes it, Ctrl+C quits, and the panel takes the
     /// rest. A panel that was opened from the inbox closes to it, with its item marked, so that the
-    /// next key acts on no other one.
+    /// next key acts on no other one, and one that was opened from a conversation to that.
     fn on_panel(&mut self, mut panel: Box<dyn Panel>, key: Key) -> Step {
         let step = match key {
             Key::Esc => Step::Redraw,
@@ -658,6 +790,9 @@ impl View {
                 }
             },
         };
+        if self.overlay.is_none() {
+            self.overlay = self.uncovers();
+        }
         if self.overlay.is_none() {
             self.overlay = self.from.take().map(Overlay::Inbox);
         }

@@ -186,8 +186,8 @@ const CODES: [(KeyCode, bool); 28] = [
     (KeyCode::PageDown, true),
     (KeyCode::Home, true),
     (KeyCode::End, true),
-    (KeyCode::Backspace, false),
-    (KeyCode::Delete, false),
+    (KeyCode::Backspace, true),
+    (KeyCode::Delete, true),
     (KeyCode::Insert, false),
     (KeyCode::F(1), false),
     (KeyCode::F(12), false),
@@ -223,7 +223,6 @@ fn no_press_of_a_key_is_dropped_without_a_word() {
             let beside = KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META;
             let named = named
                 && match code {
-                    KeyCode::Enter => modifiers.is_empty(),
                     KeyCode::Char(_) => !modifiers.intersects(beside) && (!alt || control),
                     _ => true,
                 };
@@ -231,6 +230,11 @@ fn no_press_of_a_key_is_dropped_without_a_word() {
                 let read = key(&event(code, modifiers, kind))
                     .unwrap_or_else(|| panic!("{code:?} with {modifiers:?} is dropped"));
                 assert_eq!(read != Key::Other, named, "{code:?} {modifiers:?}");
+                if code == KeyCode::Enter {
+                    // It confirms only where nothing is held with it.
+                    let bare = modifiers.is_empty();
+                    assert_eq!(read, if bare { Key::Enter } else { Key::Line });
+                }
             }
             assert_eq!(key(&event(code, modifiers, KeyEventKind::Release)), None);
         }
