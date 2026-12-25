@@ -748,6 +748,16 @@ pub fn holds(home: &Path, program: &Path) -> Holds {
     }
 }
 
+/// Whether `home` holds the record of setup and nothing else, or nothing at all.
+pub fn holds_the_record_alone(home: &Path) -> bool {
+    let record = record::file(home);
+    let holds = |folder: &Path, alone: &Path| {
+        names(folder).is_ok_and(|names| names.iter().all(|name| folder.join(name) == alone))
+    };
+    let folder = record.parent().unwrap_or(home);
+    holds(home, folder) && (!folder.exists() || holds(folder, &record))
+}
+
 /// Whether something in `home` shows that Hive made it: its database, its ids, the record of setup, or a
 /// file that is Hive's by what it holds. An empty folder shows nothing.
 pub fn shows_hive(home: &Path) -> bool {

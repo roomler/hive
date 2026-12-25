@@ -587,6 +587,8 @@ impl Clean {
         }
         command
             .env("HIVE_HOME", self.home())
+            // An agent may run the tests, and the command may start a daemon in its shell.
+            .env(hive::daemon::command::START_IN_SESSION, "1")
             .env("HOME", &self.machine.user)
             .env("USERPROFILE", &self.machine.user);
         if let Some(profile) = profile {

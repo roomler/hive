@@ -1442,3 +1442,20 @@ fn an_empty_folder_shows_no_hive() {
     fill(&home, &["setup/install.json"]);
     assert!(shows_hive(&home), "by the bytes of the record");
 }
+
+/// Once undo took what setup keeps, a rest of the writing of its record shows no home of Hive beside a
+/// file of the person. The installed program in the home, as under a prefix, is no such file.
+#[test]
+fn what_setup_keeps_shows_no_home_once_undo_took_it() {
+    let (_test, home) = home_of("setup-made-after", &["setup/install.json.new"]);
+    assert!(holds_hive_without_setup(&home, elsewhere()));
+    let program = home.join("bin").join("hive");
+    fs::create_dir_all(program.parent().expect("a folder")).expect("a folder");
+    fs::write(&program, "a program").expect("a program");
+    assert!(holds_hive_without_setup(&home, &program));
+    assert!(!holds_hive_without_setup(&home, elsewhere()), "a stranger");
+    fs::remove_dir_all(home.join("bin")).expect("it goes");
+    fs::write(home.join("notes.txt"), "mine").expect("a file of the person");
+    assert!(holds_hive(&home), "the rest of the record still stands");
+    assert!(!holds_hive_without_setup(&home, elsewhere()));
+}
