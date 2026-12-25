@@ -5,10 +5,11 @@
 //! message: of the content of a `user` line it reads the `tool_use_id` of each `tool_result`, the
 //! `permissionDecision` that the line or the result holds, and the worker that the result of a call
 //! of `Agent` names, and of an `assistant` line its usage and the id and the tool of each
-//! `tool_use`, with the type of worker that a call of `Agent` asks for, never what the model wrote. A key of a type
-//! other than the one that the reader takes reads as absent, and a usage with a count that is no
-//! count reads as no usage, so that the importer skips its request and says so. A reader never
-//! panics, whatever the bytes: [`read`] is what the nightly fuzzing lane of block B23 runs.
+//! `tool_use`, with the type of worker that a call of `Agent` asks for and the type of the worker that
+//! made the request, never what the model wrote. A key of a type other than the one that the reader
+//! takes reads as absent, and a usage with a count that is no count reads as no usage, so that the
+//! importer skips its request and says so. A reader never panics, whatever the bytes: [`read`] is
+//! what the nightly fuzzing lane of block B23 runs.
 
 use serde_json::{Map, Value};
 
@@ -33,6 +34,7 @@ pub const READ: &[(&str, &str)] = &[
     ("requestId", "id"),
     ("requestedModel", "model"),
     ("effort", "keep"),
+    ("attributionAgent", "person"),
     ("thinkingDurationMs", "keep"),
     ("permissionMode", "keep"),
     ("isMeta", "keep"),
@@ -197,6 +199,8 @@ pub struct Assistant {
     pub asked: Option<String>,
     /// `effort`.
     pub effort: Option<String>,
+    /// `attributionAgent`: the type of the worker that made the request, in a worker's file.
+    pub kind: Option<String>,
     /// `thinkingDurationMs`.
     pub thinking_ms: Option<u64>,
     /// The calls of tools that the line holds, each `tool_use` of `message.content` with its `id`
@@ -415,6 +419,7 @@ fn assistant(fields: &Map<String, Value>, envelope: Envelope) -> Assistant {
             .and_then(usage),
         asked: text(fields, "requestedModel"),
         effort: text(fields, "effort"),
+        kind: text(fields, "attributionAgent"),
         thinking_ms: fields.get("thinkingDurationMs").and_then(Value::as_u64),
         calls,
     }

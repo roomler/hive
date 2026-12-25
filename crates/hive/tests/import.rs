@@ -2922,6 +2922,292 @@ impl Daemon {
     }
 }
 
+/// The type of the worker as the recorded call names it, and as a hook and the file of the worker
+/// name it in a [`Sitting`].
+const CALLED: &str = "dev";
+const HOOKED: &str = "named-by-the-hook";
+const FILED: &str = "named-by-the-file";
+
+/// The start of a worker as an event tells it: the source, the time, the agent, its parent, its
+/// name and its role.
+type Told = (
+    Source,
+    Timestamp,
+    Option<hive_core::id::AgentId>,
+    Option<hive_core::id::AgentId>,
+    String,
+    String,
+);
+
+/// What an event tells of the start of a worker, or nothing where it is no such start.
+fn told(event: &hive_core::event::Event) -> Option<Told> {
+    let Data::AgentStarted(started) = &event.data else {
+        return None;
+    };
+    started.worker.as_ref()?;
+    Some((
+        event.source.clone(),
+        event.at,
+        event.agent,
+        started.parent,
+        started.name.to_string(),
+        format!("{:?}", started.role),
+    ))
+}
+
+/// The recorded sitting of a session and the file of its worker, as an import reads them, with the
+/// hook `SubagentStart` of the worker.
+struct Sitting {
+    session: Vec<u8>,
+    worker: Vec<u8>,
+    hook: Vec<u8>,
+}
+
+impl Sitting {
+    /// The recording. Where `called` is false the transcript of the session is without the call of
+    /// `Agent` and its result, as that of a session that takes up again a worker which an earlier
+    /// session started.
+    fn recorded(called: bool) -> Self {
+        let release = "release-2.1.354";
+        let worker = recording(&[release, "i1-sitting-worker", "transcript.jsonl"]);
+        let named = worker_of(&worker);
+        let whole = recording(&[release, "i1-sitting", "transcript.jsonl"]);
+        let of_call = |line: &serde_json::Value| {
+            line["toolUseResult"]["agentId"] == named.as_str()
+                || line["message"]["content"]
+                    .as_array()
+                    .is_some_and(|blocks| blocks.iter().any(|block| block["name"] == "Agent"))
+        };
+        let mut session = Vec::new();
+        let mut left_out = 0;
+        for line in whole.split_inclusive(|byte| *byte == b'\n') {
+            if !called && of_call(&serde_json::from_slice(line).unwrap()) {
+                left_out += 1;
+            } else {
+                session.extend_from_slice(line);
+            }
+        }
+        assert_eq!(
+            left_out,
+            if called { 0 } else { 2 },
+            "the call and its result"
+        );
+        let hooks = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../hive-claude/fixtures/hooks")
+            .join(release)
+            .join("i1-sitting/hooks.jsonl");
+        let hook = std::fs::read_to_string(hooks)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|line| line["point"] == "SubagentStart")
+            .expect("the recording starts a worker by hook");
+        assert_eq!(hook["input"]["agent_id"], named.as_str());
+        // The three name one type in the recording. Here the hook and the worker's own file name
+        // another each, so that a start shows which of them it came from.
+        let mut hook = hook["input"].clone();
+        assert_eq!(hook["agent_type"], CALLED);
+        hook["agent_type"] = HOOKED.into();
+        let written = std::str::from_utf8(&worker).unwrap();
+        let mut worker = Vec::new();
+        for line in written.lines() {
+            let mut line: serde_json::Value = serde_json::from_str(line).unwrap();
+            if let Some(named) = line.get_mut("attributionAgent") {
+                assert_eq!(*named, CALLED);
+                *named = FILED.into();
+            }
+            serde_json::to_writer(&mut worker, &line).unwrap();
+            worker.push(b'\n');
+        }
+        Self {
+            session,
+            worker,
+            hook: serde_json::to_vec(&hook).unwrap(),
+        }
+    }
+
+    /// The requests of the worker's own file, each once.
+    fn requests(&self) -> u64 {
+        let requests: std::collections::BTreeSet<String> = self
+            .worker
+            .split(|byte| *byte == b'\n')
+            .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
+            .filter_map(|line| line["requestId"].as_str().map(str::to_owned))
+            .collect();
+        requests.len() as u64
+    }
+}
+
+/// The harness's id of the worker of a worker's file.
+fn worker_of(file: &[u8]) -> String {
+    let first = file.split(|byte| *byte == b'\n').next().unwrap();
+    let first: serde_json::Value = serde_json::from_slice(first).unwrap();
+    first["agentId"].as_str().unwrap().to_owned()
+}
+
+/// What the adapter makes of an input of a source, at `at` where the input states no time.
+fn made_of(source: &Source, bytes: &[u8], at: Timestamp) -> Observed {
+    let clock = SimulatedClock::new(at);
+    let entropy = SeededEntropy::new(7);
+    let node = NodeId::new(
+        Timestamp::from_unix_millis(1_893_456_000_000).unwrap(),
+        [7; RANDOM_BYTES],
+    );
+    let cx = Cx::new(node, &clock, &entropy, &Nothing);
+    ClaudeCode::observing()
+        .observe(Input::new(source, bytes), &cx)
+        .unwrap()
+}
+
+impl Daemon {
+    /// The requests that the cost counts under each agent, by the agent's id.
+    fn requests_by_agent(&self) -> BTreeMap<hive_core::id::AgentId, u64> {
+        use hive_store::projections::cost::{Cost, day::Zone, spine::Spine};
+        let mut cost = Cost::new(
+            hive_testkit::runner::bench::prices(Timestamp::MIN),
+            Zone::utc(),
+        );
+        hive_store::contract::rebuild(&mut cost, &self.store.reader()).unwrap();
+        let lines = cost.lines(&Spine::of(&self.tree), &[]);
+        assert_eq!(lines.waiting.requests, 0, "every request counts");
+        let mut by_agent = BTreeMap::new();
+        for line in lines.lines {
+            *by_agent.entry(line.agent).or_default() += line.amounts.requests;
+        }
+        by_agent
+    }
+
+    /// The starts of workers that the store holds.
+    fn held_starts(&self) -> Vec<Told> {
+        let page = self
+            .store
+            .reader()
+            .read(&Scope::All, None, core::num::NonZeroUsize::MAX)
+            .unwrap();
+        page.entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Event(stored) => match &stored.event {
+                    ReadEvent::Read(event) => told(event),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// Every order of the numbers below `count`.
+fn orders(count: usize) -> Vec<Vec<usize>> {
+    if count == 0 {
+        return vec![Vec::new()];
+    }
+    let last = count - 1;
+    orders(last)
+        .into_iter()
+        .flat_map(|order| {
+            (0..count).map(move |at| {
+                let mut order = order.clone();
+                order.insert(at, last);
+                order
+            })
+        })
+        .collect()
+}
+
+/// A worker is one agent with its own requests, whatever wrote its start and in whatever order: the
+/// file of the session, the worker's own and the hook in each of their orders, and the two files
+/// alone in both; where a call of the session names the worker, and where none does, as for a
+/// worker that an earlier session started. The store holds one start, whole as its source wrote
+/// it: the hook's where there is one, else the call's, else that of the worker's own file.
+#[test]
+fn a_worker_is_one_agent_with_its_own_requests_whatever_starts_it() {
+    for called in [true, false] {
+        let sitting = Sitting::recorded(called);
+        let clock = Timestamp::from_unix_millis(1_893_456_000_000).unwrap();
+        let start = |observed: &Observed| {
+            let starts: Vec<Told> = observed.events.iter().filter_map(told).collect();
+            assert!(starts.len() < 2, "one source, one start");
+            starts.into_iter().next()
+        };
+        let read = |number: usize| match number {
+            0 => made_of(&Source::TranscriptImport, &sitting.session, clock),
+            1 => made_of(&Source::TranscriptImport, &sitting.worker, clock),
+            // The hook is taken a moment after the first line of the worker's file.
+            _ => {
+                let first = start(&made_of(&Source::TranscriptImport, &sitting.worker, clock))
+                    .unwrap()
+                    .1;
+                let taken = Timestamp::from_unix_millis(first.unix_millis() + 7).unwrap();
+                made_of(&Source::Hook, &sitting.hook, taken)
+            }
+        };
+        let [of_the_call, of_the_file, of_the_hook] = [0, 1, 2].map(|number| start(&read(number)));
+        let names = [&of_the_call, &of_the_file, &of_the_hook]
+            .map(|start| start.as_ref().map(|start| start.4.as_str()));
+        assert_eq!(names, [called.then_some(CALLED), Some(FILED), Some(HOOKED)]);
+        if let (Some(call), Some(file)) = (&of_the_call, &of_the_file) {
+            assert!(call.1 < file.1, "the harness writes the call first");
+        }
+
+        let mut rows = None;
+        for with_hook in [false, true] {
+            let held = if with_hook {
+                &of_the_hook
+            } else {
+                of_the_call.as_ref().map_or(&of_the_file, |_| &of_the_call)
+            };
+            let held = held.clone().unwrap();
+            let mut shown = None;
+            for order in orders(if with_hook { 3 } else { 2 }) {
+                let mut daemon = Daemon::new();
+                // The second round is an import, and a hook, that comes again.
+                for round in ["once", "twice"] {
+                    let said = format!("called {called}, the order {order:?}, {round}");
+                    for number in &order {
+                        daemon.take(read(*number));
+                    }
+                    assert_eq!(daemon.held_starts(), std::slice::from_ref(&held), "{said}");
+                    let agents = daemon.agents();
+                    let root = agents
+                        .iter()
+                        .find(|agent| agent.parent.is_none())
+                        .unwrap()
+                        .id;
+                    let workers: Vec<_> = agents.iter().filter(|agent| agent.id != root).collect();
+                    assert_eq!(workers.len(), 1, "{said}: one worker");
+                    assert_eq!(
+                        (
+                            Some(workers[0].id),
+                            workers[0].parent,
+                            workers[0].name.as_str()
+                        ),
+                        (held.2, held.3, held.4.as_str()),
+                        "{said}: the tree shows the start that is held"
+                    );
+                    assert_eq!(held.3, Some(root), "{said}");
+                    let requests = daemon.requests_by_agent();
+                    assert_eq!(
+                        requests.get(&workers[0].id),
+                        Some(&sitting.requests()),
+                        "{said}: the worker's requests are its own"
+                    );
+                    assert_eq!(
+                        rows.get_or_insert_with(|| requests.clone()),
+                        &requests,
+                        "{said}: the same rows by agent"
+                    );
+                    assert_eq!(
+                        shown.get_or_insert_with(|| agents.clone()),
+                        &agents,
+                        "{said}: the same agents"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Gap recovery for the workers of Claude Code: the first recording, whose hooks and transcript
 /// are of one session, read through the ingest into the tree. The reference is the hook
 /// `SubagentStart` of each worker, each at a time just after the call that started it, and then

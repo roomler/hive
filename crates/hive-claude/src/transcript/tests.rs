@@ -678,6 +678,131 @@ fn the_result_of_a_call_of_agent_starts_its_worker_as_the_hook_does_and_ends_it_
     );
 }
 
+/// An answer in the file of a worker of the type `kind`, or of none that the line names.
+fn answer_of(kind: Option<&str>, request: &str, seconds: i64) -> Value {
+    let mut line = of_worker(answer(request, None, seconds));
+    if let Some(kind) = kind {
+        line["attributionAgent"] = json!(kind);
+    }
+    line
+}
+
+/// The events of the starts and the ends of workers.
+fn of_workers(events: &[Event]) -> Vec<&Event> {
+    events
+        .iter()
+        .filter(|event| event.data.name().starts_with("agent."))
+        .collect()
+}
+
+#[test]
+fn the_file_of_a_worker_starts_it_as_the_hook_does_at_its_first_line_whatever_the_cuts() {
+    let time = |seconds| at(seconds).parse::<Timestamp>().unwrap();
+    // The last line names another type than the first: a reading goes forward, so the worker keeps
+    // the start that it has, and has no second one. No worker of a real session did so.
+    for last in ["Explore", "Plan"] {
+        let lines = [
+            of_worker(prompt(PROMPT, 3)),
+            answer_of(Some("Explore"), "req_1", 4),
+            answer_of(Some("Explore"), "req_1", 5),
+            answer_of(Some(last), "req_2", 6),
+        ];
+        for cuts in [&[][..], &[1], &[2], &[1, 2, 3]] {
+            let (events, skipped) = in_parts(&lines, cuts);
+            assert!(skipped.is_empty(), "cut at {cuts:?}: {skipped:?}");
+            let started = of_workers(&events);
+            assert_eq!(started.len(), 1, "{last}, cut at {cuts:?}: one start");
+            let started = started[0];
+            assert_eq!(
+                (
+                    started.id,
+                    started.at,
+                    started.agent,
+                    started.session,
+                    started.turn
+                ),
+                (
+                    keyed::<agent::Started>(WORKER),
+                    time(3),
+                    Some(AgentId::worker(tree().session, &external(WORKER))),
+                    None,
+                    None
+                ),
+                "cut at {cuts:?}: the id and the depth of the hook, at the first line of the file"
+            );
+            assert_eq!(
+                started.data,
+                Data::AgentStarted(started_as_the_hook(WORKER, Some("Explore"))),
+                "{last}, cut at {cuts:?}"
+            );
+            assert_eq!(
+                events[0].id, started.id,
+                "the start stands before the request"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_file_of_a_worker_that_names_no_type_or_the_empty_one_starts_none() {
+    for kind in [None, Some("")] {
+        let observed = observed(&[
+            of_worker(prompt(PROMPT, 1)),
+            answer_of(kind, "req_1", 2),
+            answer_of(kind, "req_2", 3),
+        ]);
+        assert!(of_workers(&observed.events).is_empty(), "{kind:?}");
+        assert!(observed.skipped.is_empty(), "{:?}", observed.skipped);
+        assert_eq!(
+            kinds(&observed),
+            [
+                "model_request.completed",
+                "model_request.reported",
+                "model_request.completed",
+                "model_request.reported"
+            ],
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn the_file_of_a_worker_with_no_answer_yet_starts_it_not() {
+    let observed = observed(&[of_worker(prompt(PROMPT, 1))]);
+    assert!(observed.events.is_empty(), "{:?}", kinds(&observed));
+}
+
+#[test]
+fn a_worker_that_two_sessions_held_is_an_agent_of_each() {
+    let later = "1f0e2d3c-4b5a-4968-8776-655443322110";
+    let first = [
+        of_worker(prompt(PROMPT, 1)),
+        answer_of(Some("Plan"), "req_1", 2),
+    ];
+    let again = first.clone().map(|mut line| {
+        line["sessionId"] = json!(later);
+        line
+    });
+    let starts: Vec<(EventId, Option<AgentId>, Option<AgentId>)> = [first, again]
+        .iter()
+        .map(|lines| {
+            let observed = observed(lines);
+            let started = of_workers(&observed.events)[0].clone();
+            let Data::AgentStarted(data) = &started.data else {
+                panic!("a start of a worker");
+            };
+            (started.id, started.agent, data.parent)
+        })
+        .collect();
+    assert_ne!(starts[0].0, starts[1].0, "two starts");
+    assert_ne!(starts[0].1, starts[1].1, "of two agents");
+    assert_eq!(starts[0].2, Some(tree().agent));
+    assert_ne!(
+        starts[0].2, starts[1].2,
+        "each under the agent of its session"
+    );
+}
+
 #[test]
 fn a_call_of_agent_that_a_fork_copied_or_whose_result_names_no_worker_starts_none() {
     let observed = observed(&[

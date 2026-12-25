@@ -720,7 +720,7 @@ fn a_clear_starts_its_session_afresh_and_a_compaction_names_none() {
 }
 
 #[test]
-fn the_file_of_a_worker_names_the_worker_and_starts_nothing() {
+fn the_file_of_a_worker_names_the_worker_and_starts_it_alone() {
     for release in OF_RUNS {
         let (worker, kinds) = kinds_of(&format!("{release}/i1-sitting-worker"));
         assert!(kinds["model_request.completed"] >= 1, "{kinds:?}");
@@ -741,19 +741,37 @@ fn the_file_of_a_worker_names_the_worker_and_starts_nothing() {
                 .all(|event| event.agent != main && event.agent.is_some())
         );
         let session = sitting.events[0].session;
-        assert!(worker.events.iter().all(|event| event.session == session));
-        // The worker's own file names no type of the worker and starts it not: the file of its
-        // session starts it, as the agent of the lines of the worker's file, under the session's agent.
-        assert!(!kinds.contains_key("agent.started"), "{kinds:?}");
-        let started: Vec<_> = sitting
-            .events
-            .iter()
-            .filter_map(|event| match &event.data {
-                Data::AgentStarted(started) => Some((event.agent, started.parent)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(started, [(worker.events[0].agent, main)]);
+        // The worker's own file and the file of its session, whose call names it, write one start of
+        // the worker, under the session's agent: alike but for their times, of which the call's is
+        // the earlier, so the store holds that one.
+        let started = |observed: &Observed| {
+            let found: Vec<_> = observed
+                .events
+                .iter()
+                .filter(|event| matches!(event.data, Data::AgentStarted(_)))
+                .cloned()
+                .collect();
+            assert_eq!(found.len(), 1, "one start of the worker");
+            found[0].clone()
+        };
+        let (own, called) = (started(&worker), started(&sitting));
+        assert_eq!(
+            (own.id, own.agent, &own.data),
+            (called.id, called.agent, &called.data)
+        );
+        assert!(called.at < own.at, "{} then {}", called.at, own.at);
+        assert_eq!(own.agent, worker.events[1].agent);
+        let Data::AgentStarted(data) = &own.data else {
+            unreachable!()
+        };
+        assert_eq!(data.parent, main);
+        assert!(
+            worker
+                .events
+                .iter()
+                .filter(|event| event.id != own.id)
+                .all(|event| event.session == session)
+        );
     }
 }
 
@@ -773,6 +791,7 @@ fn the_rules_of_each_recording_name_every_key_that_the_importer_reads() {
         // was scrubbed before them.
         let later = [
             "agentId",
+            "attributionAgent",
             "requestSessionId",
             "sessions[].type",
             "sessions[].id",
