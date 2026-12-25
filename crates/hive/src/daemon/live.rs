@@ -1353,7 +1353,9 @@ mod tests {
                 (call, release)
             };
             let (one, two) = (held("one"), held("two"));
-            let first = [begins.recv().await, begins.recv().await];
+            // Each runs on a thread of its own, so either may begin before the other.
+            let mut first = [begins.recv().await, begins.recv().await];
+            first.sort_unstable();
             assert_eq!(first, [Some("one"), Some("two")]);
             let (dropped, three) = (held("dropped"), held("three"));
             settled().await;
