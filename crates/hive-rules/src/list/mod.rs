@@ -12,8 +12,10 @@
 //! made with the list. A rule's verdict is applied by what the harness lets the answer do at the
 //! point and the most that the point lets an answer do (`ask.can.and(point.most())`). A verdict
 //! that cannot be applied is recorded as `Done::Unable`, and a rule that fails closed then
-//! refuses, where the point can refuse. A refusal or a hold ends the answer. The list reads no
-//! clock and catches no panic: whoever asks it does both ([`asker`]).
+//! refuses, where the point can refuse. A template is recorded as `Done::Starts` where whoever asks
+//! can start a use of it. A refusal or a hold ends the answer. The list reads no clock and catches no
+//! panic: who asks it bounds the time and catches the panic ([`asker`]). It runs no template either:
+//! whoever holds the state of the run starts the uses.
 //!
 //! What a point does when the list cannot be asked is made once with the list, as an
 //! [`Unreachables`]: for each point, the first rule that fails closed when the node is lost and
@@ -174,20 +176,19 @@ impl Ordered {
             let Some(verdict) = rule.evaluate(&ask) else {
                 continue;
             };
-            let end = apply(rule.as_ref(), &verdict, &mut ask, &mut answer);
-            let done = if end.is_ok() {
-                Done::Applied
-            } else {
-                Done::Unable
+            let (done, end) = match apply(rule.as_ref(), &verdict, &mut ask, &mut answer) {
+                Ok(applied) => applied,
+                Err(()) => {
+                    let closed = rule.unreachable() == Unreachable::Closed
+                        && ask.can.and(point.most()).refuse;
+                    let end = closed.then(|| Go::closed(rule.name().clone()));
+                    (Done::Unable, end)
+                }
             };
             answer.matched.push(Matched {
                 rule: rule.name().clone(),
                 verdict,
                 done,
-            });
-            let end = end.unwrap_or_else(|()| {
-                (rule.unreachable() == Unreachable::Closed && ask.can.and(point.most()).refuse)
-                    .then(|| Go::closed(rule.name().clone()))
             });
             if let Some(go) = end {
                 answer.go = go;
@@ -216,24 +217,28 @@ impl RuleList for Ordered {
     }
 }
 
-/// Applies a verdict: `Ok` with the end of the answer where it ends it, and `Err` where the point
-/// or the rule cannot take it. A template is run by block B46, so in this block a verdict that
-/// runs one cannot be applied.
+/// Applies a verdict: `Ok` with what became of it and the end of the answer where it ends it, and
+/// `Err` where the point, whoever asks or the rule cannot take it.
 fn apply(
     rule: &dyn Rule,
     verdict: &Verdict,
     ask: &mut Ask,
     answer: &mut Answer,
-) -> Result<Option<Go>, ()> {
-    let Verdict::Act(action) = verdict else {
-        return Err(());
-    };
-    if rule.reports_only() && *action != Action::Allow {
+) -> Result<(Done, Option<Go>), ()> {
+    if rule.reports_only() && *verdict != Verdict::Act(Action::Allow) {
         return Err(());
     }
-    let by = rule.name().clone();
     let can = ask.can.and(ask.point.most());
-    match action {
+    let action = match verdict {
+        Verdict::Act(action) => action,
+        Verdict::Run { .. } if can.start => {
+            let or = rule.unreachable();
+            return Ok((Done::Starts { or }, None));
+        }
+        Verdict::Run { .. } => return Err(()),
+    };
+    let by = rule.name().clone();
+    let end = match action {
         Action::Allow => Ok(None),
         Action::Deny { reason } if can.refuse => Ok(Some(Go::Refused {
             by,
@@ -261,7 +266,8 @@ fn apply(
             Ok(None)
         }
         _ => Err(()),
-    }
+    };
+    end.map(|end| (Done::Applied, end))
 }
 
 /// What each point does when the list cannot be asked: for each point, the first rule on it that

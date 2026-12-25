@@ -13,13 +13,15 @@ use proptest::sample::{Index, select, subsequence};
 use serde_json::value::RawValue;
 
 use super::defined::{Act, Defined, Definition, When};
+use super::record::{Outcome, decisions};
 use super::{Ordered, Origin, Unreachables, unreached_reason};
 use crate::contract::{
-    Action, Answer, Answered, Ask, Can, Go, ListError, Point, Rule, RuleList, Runner, SaidBy,
+    Action, Answer, Answered, Ask, Can, Done, Go, ListError, Point, Rule, RuleList, Runner, SaidBy,
     SanitizerRules, StartsOn, Subject, Through, Unreachable, Verdict,
 };
 
 crate::rules_suite!(Ordered);
+crate::rules_starting_suite!(Ordered);
 
 /// A rule of code that gives one verdict, or none, at every ask of its points.
 #[derive(Clone, Debug)]
@@ -275,6 +277,75 @@ fn a_rule_that_names_a_point_twice_is_asked_once() {
     assert_eq!(answer.context, ["once"]);
 }
 
+/// A template is recorded as one that starts where whoever asks can start it, with what its rule
+/// says for a use that cannot begin, and the decision for the record is `applied`. Where a later
+/// rule refuses none starts, and where one holds none has started, so the decision is `unable`, as it
+/// is where nobody can start one.
+#[test]
+fn a_template_that_starts_is_applied_unless_a_later_rule_refuses() {
+    let of = |name: &str, unreachable, verdict| {
+        arc(Fixed {
+            name: named(name),
+            points: vec![Point::AgentSaysDone],
+            unreachable,
+            answered: Answered::Home,
+            verdict: Some(verdict),
+        })
+    };
+    let review = |unreachable| {
+        let verdict = Verdict::Run {
+            template: "review".parse().unwrap_or_else(|_| panic!("a template")),
+            limit: hive_core::time::Duration::from_millis(1_000)
+                .unwrap_or_else(|error| panic!("{error:?}")),
+        };
+        of("review-when-done", unreachable, verdict)
+    };
+    let reason = || "not yet".to_owned();
+    let refuses = Action::Deny { reason: reason() };
+    let holds = Action::Hold { reason: reason() };
+    let refuses = || Some(refuses.clone());
+    let holds = || Some(holds.clone());
+    let hook = Can::new(true, true, true, true);
+    let (open, closed) = (Unreachable::Open, Unreachable::Closed);
+    let starts = |or| Done::Starts { or };
+    let (applied, unable) = (Outcome::Applied, Outcome::Unable);
+    for (or, can, later, done, outcome, goes_on) in [
+        (open, hook.starting(), None, starts(open), applied, true),
+        (closed, hook.starting(), None, starts(closed), applied, true),
+        (
+            closed,
+            hook.starting(),
+            refuses(),
+            starts(closed),
+            unable,
+            false,
+        ),
+        (
+            closed,
+            hook.starting(),
+            holds(),
+            starts(closed),
+            unable,
+            false,
+        ),
+        (open, hook, None, Done::Unable, unable, true),
+        (closed, hook, None, Done::Unable, unable, false),
+    ] {
+        let case = format!("{or:?}, {can:?}, then {later:?}");
+        let mut rules = vec![review(or)];
+        let ends = later.is_some();
+        rules.extend(later.map(|later| of("later", open, Verdict::Act(later))));
+        let list = Ordered::of(SanitizerRules::of_this_build(), vec![], rules)
+            .unwrap_or_else(|error| panic!("the list is made: {error}"));
+        let answer = list.answer(&ask_at(Point::AgentSaysDone, can));
+        assert_eq!(answer.go == Go::On, goes_on, "{case}: {answer:?}");
+        assert_eq!(answer.matched[0].done, done, "{case}");
+        let decisions = decisions(Point::AgentSaysDone, &answer);
+        assert_eq!(decisions[0].outcome, outcome, "{case}");
+        assert_eq!(decisions.len(), 1 + usize::from(ends), "{case}");
+    }
+}
+
 /// Any verdict of a rule of code: every action that a definition can give, and a template.
 fn verdict() -> BoxedStrategy<Verdict> {
     let text = generate::reported_text;
@@ -326,9 +397,11 @@ pub(super) fn rules() -> impl Strategy<Value = Vec<Fixed>> {
 
 /// Any ask of a point with nothing to say, and anything that the harness lets an answer do.
 pub(super) fn ask() -> impl Strategy<Value = Ask> {
-    (select(Point::ALL.to_vec()), any::<[bool; 4]>()).prop_map(
-        |(point, [refuse, hold, rewrite, add_context])| {
-            ask_at(point, Can::new(refuse, hold, rewrite, add_context))
+    (select(Point::ALL.to_vec()), any::<[bool; 5]>()).prop_map(
+        |(point, [refuse, hold, rewrite, add_context, start])| {
+            let mut can = Can::new(refuse, hold, rewrite, add_context);
+            can.start = start;
+            ask_at(point, can)
         },
     )
 }
