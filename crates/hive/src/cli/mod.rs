@@ -115,6 +115,7 @@ pub const COMMANDS: &[Command] = &[
     ROUTER,
     DETECT,
     rules::COMMAND,
+    project::COMMAND,
     CHECK,
     DB,
     crate::import::command::COMMAND,
