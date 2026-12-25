@@ -1,7 +1,8 @@
 //! Windows: the registry of the user, through the calls of the system, which the standard library
 //! does not give. Setup writes one value, `Path` of `HKCU\Environment`, and sends the notice of a
 //! change of the environment. `hive doctor` reads one more: `LongPathsEnabled` under
-//! `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem`, which every user may read.
+//! `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem`, which every user may read. A launch of a session that
+//! starts alone reads another, the policy that a harness takes from the keys of the user ([`user_text`]).
 //!
 //! No program is started for any of it: `reg.exe` and `setx` are not used, since `setx` cuts a
 //! value at 1024 characters and joins the machine's path into the user's.
@@ -59,6 +60,12 @@ pub struct Text {
 /// [`ENVIRONMENT`]; a test passes a key of its own.
 pub fn user_path(key: &str) -> io::Result<Option<Text>> {
     calls::read_text(USER, key, PATH)
+}
+
+/// The text value `name` of the key `key` under [`USER`], or `None` where there is none. A value of another
+/// type is an error, so whoever asks whether one is there is never told that none is.
+pub fn user_text(key: &str, name: &str) -> io::Result<Option<Text>> {
+    calls::read_text(USER, key, name)
 }
 
 /// Writes the value `Path` of the key `key` under [`USER`], or removes it where `value` is
@@ -386,6 +393,15 @@ impl Throwaway {
     pub(crate) fn key(&self) -> &str {
         &self.0
     }
+
+    /// Writes the text `text` into the value `name` of the key.
+    pub(crate) fn write(&self, name: &str, text: &str) {
+        let value = Text {
+            text: text.to_owned(),
+            expand: false,
+        };
+        calls::write_text(USER, &self.0, name, Some(&value)).expect("the value is written");
+    }
 }
 
 #[cfg(test)]
@@ -412,6 +428,21 @@ mod tests {
         );
         assert_eq!(expand("C:\\plain"), "C:\\plain");
         assert_eq!(expand(""), "");
+    }
+
+    /// A value of the user is read by its key and its name, one that is missing is none, and so is one of a key
+    /// that is missing. One that holds no text is an error and never none.
+    #[test]
+    fn a_text_of_the_user_is_read_by_its_key_and_its_name() {
+        let key = Throwaway::new("text");
+        let read = |name: &str| user_text(key.key(), name);
+        assert_eq!(read("Settings").expect("no key"), None);
+        key.write("Settings", "{}");
+        let value = read("Settings").expect("it reads").expect("a value");
+        assert_eq!((value.text.as_str(), value.expand), ("{}", false));
+        assert_eq!(read("Path").expect("no value"), None);
+        // A number of the system stands for a value that holds no text. Every Windows has this one.
+        assert!(calls::read_text(MACHINE, FILE_SYSTEM, "LongPathsEnabled").is_err());
     }
 
     #[test]
