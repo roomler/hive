@@ -251,7 +251,8 @@ impl Diff {
     }
 
     /// Reads a diff as its [`Display`](fmt::Display) writes it, and nothing else: `None` for any
-    /// other text, a diff of git with more in it included.
+    /// other text, a diff of git with more in it included, for a hunk that changes nothing or is not in
+    /// its place, and for a path that is not plain ([`is_plain`]).
     pub fn parse(text: &str) -> Option<Self> {
         let mut lines = text.split_inclusive('\n').peekable();
         let branch = match lines.peek()?.strip_prefix(BRANCH) {
@@ -327,8 +328,34 @@ impl Diff {
             objects,
             hunks,
         };
-        (read.to_string() == text).then_some(read)
+        (read.is_sound() && read.to_string() == text).then_some(read)
     }
+
+    /// Whether the path is plain, and each hunk stands behind the one before it, changes something and
+    /// has its new place where the hunks before it lead.
+    fn is_sound(&self) -> bool {
+        let (mut end, mut more, mut less) = (0, 0, 0);
+        let hunks = self.hunks.iter().all(|hunk| {
+            let (goes, comes) = (hunk.len(Sign::Comes), hunk.len(Sign::Goes));
+            let changes = hunk.lines.iter().any(|(sign, _)| *sign != Sign::Stays);
+            let sound = changes && hunk.old >= end && hunk.new + less == hunk.old + more;
+            end = hunk.old + goes;
+            more += comes;
+            less += goes;
+            sound
+        });
+        hunks && is_plain(&self.path)
+    }
+}
+
+/// Whether a path is one below the root of a repository, as git writes it: relative, with `/` between
+/// its names, none of them `.` or `..` or the folder of git, and without a sign that a diff or a
+/// drive of Windows gives a meaning.
+pub fn is_plain(path: &str) -> bool {
+    let odd = |sign: char| sign.is_control() || matches!(sign, '"' | '\\' | ':');
+    let mut names = path.split('/');
+    let plain = |name: &str| !matches!(name, "" | "." | "..") && !name.eq_ignore_ascii_case(".git");
+    names.all(plain) && !path.contains(odd)
 }
 
 impl fmt::Display for Diff {
@@ -412,6 +439,35 @@ mod tests {
         assert_eq!(Diff::parse(&shown).as_ref(), Some(&diff));
         let back = diff.reversed().objects.expect("the objects");
         assert_eq!((back.was, back.is), ("2".repeat(40), "1".repeat(40)));
+    }
+
+    #[test]
+    fn a_hunk_out_of_place_or_a_path_that_leads_out_is_not_read() {
+        let shown = |path: &str, hunks: &str| {
+            let text = format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{hunks}");
+            Diff::parse(&text).is_some()
+        };
+        let hunk = "@@ -1,2 +1,1 @@\n a\n-b\n";
+        assert!(shown("web/AGENTS.md", hunk));
+        for path in [
+            "../a.md",
+            "/a.md",
+            "C:/a.md",
+            "a//b.md",
+            ".git/config",
+            "a/./b.md",
+        ] {
+            assert!(!shown(path, hunk), "{path}");
+        }
+        assert!(shown("a.md", &format!("{hunk}@@ -9,1 +8,2 @@\n c\n+d\n")));
+        for other in [
+            "@@ -1,2 +5,1 @@\n a\n-b\n",
+            "@@ -1,1 +1,1 @@\n a\n",
+            &format!("{hunk}@@ -9,1 +9,2 @@\n c\n+d\n"),
+            &format!("{hunk}@@ -2,1 +1,2 @@\n b\n+d\n"),
+        ] {
+            assert!(!shown("a.md", other), "{other}");
+        }
     }
 
     #[test]
