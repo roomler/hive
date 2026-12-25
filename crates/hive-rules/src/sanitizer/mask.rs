@@ -79,6 +79,14 @@ pub trait Finder: Send + Sync {
     /// a text that writes it with escapes, which are more: [`mask()`] takes those out first. Hits that
     /// overlap can be given as one, which is longer.
     fn longest(&self) -> usize;
+
+    /// The one that finds the values with a handle alone, where this one finds others as well, such as
+    /// what the patterns find ([`super::patterns::Together`]). What stands beside a value in base64 is
+    /// told by asking for that value again, and only it is asked then: a pattern can reach a hundred
+    /// times as far.
+    fn known(&self) -> Option<&dyn Finder> {
+        None
+    }
 }
 
 /// Where a text holds a value, and of which secret.

@@ -1,5 +1,6 @@
 //! The sanitizer of a home: the one function that masks a text (`hive_rules::sanitizer`) over the
-//! values that the vault of the home guards (B30, `docs/concepts/sanitizer.md`).
+//! values that the vault of the home guards and over the patterns, the forms in which secrets come (B30,
+//! `docs/concepts/sanitizer.md`).
 //!
 //! It stands at two doors of what Hive stores. The store asks it for each body
 //! ([`hive_store::contract::Sanitizer`]). A job of the writer of the store takes the values once
@@ -28,7 +29,8 @@
 //! holds its files and lost the one with its id, the sanitizer is closed, and
 //! [`HomeSanitizer::closed`] says why. A body is then unchecked, and no store takes it. An event
 //! passes, since a run without its events is told wrong, checked against the values that were found
-//! last where there are any. It tries again once a file of the vault changes, and [`AGAIN_MS`] after
+//! last where there are any, and by the patterns, which need no vault. It tries again once a file of the
+//! vault changes, and [`AGAIN_MS`] after
 //! an answer, since a store that was locked says nothing when it opens. A store that gives no answer is
 //! not asked again before the vault changes: the reading that waits for it takes the answer whenever
 //! it comes.
@@ -47,7 +49,7 @@ use hive_core::clock::Clock;
 use hive_core::event::secret;
 use hive_core::handle::SecretRef;
 use hive_core::time::Timestamp;
-use hive_rules::sanitizer::{Finder, Hit, Input, Masked, input, mask};
+use hive_rules::sanitizer::{Finder, Hit, Input, Masked, Patterns, Together, input, mask};
 use hive_store::contract::{Checked, Sanitizer};
 use hive_vault::matcher::Matcher;
 use hive_vault::vault::Vault;
@@ -104,11 +106,47 @@ const FILES: [&str; 5] = [
 /// them comes with a change of a file, so only whether they are there counts.
 const FOLDERS: [&str; 2] = ["files", "grants"];
 
-/// The values of one matcher, as the functions that mask ask for them.
-#[derive(Debug)]
-pub struct Values(Matcher);
+/// What a text is searched by, as the functions that mask ask for it: the values of one matcher, and the
+/// patterns.
+#[derive(Clone, Debug)]
+pub struct Values {
+    known: OfVault,
+    patterns: Arc<Patterns>,
+}
+
+impl Values {
+    /// Whether the vault guards a value among them.
+    fn guards(&self) -> bool {
+        self.known.longest() > 0
+    }
+
+    fn both(&self) -> Together<'_> {
+        Together {
+            known: &self.known,
+            patterns: &self.patterns,
+        }
+    }
+}
 
 impl Finder for Values {
+    fn find(&self, text: &[u8]) -> Vec<Hit> {
+        self.both().find(text)
+    }
+
+    fn longest(&self) -> usize {
+        self.both().longest()
+    }
+
+    fn known(&self) -> Option<&dyn Finder> {
+        Some(&self.known)
+    }
+}
+
+/// The values that a vault guards.
+#[derive(Clone, Debug)]
+struct OfVault(Arc<Matcher>);
+
+impl Finder for OfVault {
     fn find(&self, text: &[u8]) -> Vec<Hit> {
         self.0
             .find(text)
@@ -138,8 +176,9 @@ pub enum Known {
     Now(Arc<Values>),
     /// The vault could not be asked.
     Before {
-        /// Those that were found last, or `None` where there are none, as where the vault is the first of
-        /// its home: an event then passes unchecked.
+        /// Those that were found last. Where there are none, as where the vault is the first of its home,
+        /// an event is checked by the patterns alone, which need no vault. `None` is for a sanitizer that
+        /// has no patterns either, and an event then passes unchecked.
         values: Option<Arc<Values>>,
         /// Why it could not be asked.
         why: Closed,
@@ -237,9 +276,9 @@ fn id(found: &Metadata) -> u64 {
 struct Held {
     mark: Mark,
     at: Timestamp,
-    values: Result<Arc<Values>, Closed>,
+    values: Result<OfVault, Closed>,
     /// The values of the last matcher that was made, which is that of `values` where it is open.
-    last: Option<Arc<Values>>,
+    last: Option<OfVault>,
 }
 
 /// The sanitizer of a home. A clone of it is the same one.
@@ -249,6 +288,11 @@ pub struct HomeSanitizer(Arc<Of>);
 /// What the clones of a sanitizer share.
 struct Of {
     guarded: Box<dyn Guarded>,
+    /// The patterns that ship with Hive.
+    patterns: Arc<Patterns>,
+    /// The values of a vault that was never read: none. It is one, so that a look that finds it again gives
+    /// the same values as the look before.
+    empty: OfVault,
     clock: Arc<dyn Clock>,
     /// How long one waits: [`WITHIN`].
     within: Duration,
@@ -259,6 +303,8 @@ struct Of {
     made: Condvar,
     /// Held only to read or to write what it holds, and taken after `making` where one holds both.
     held: Mutex<Option<Held>>,
+    /// The values that the last look gave ([`Of::joined`]). Taken after `held`.
+    joined: Mutex<Option<Arc<Values>>>,
     /// Why it was closed when the person was told last ([`HomeSanitizer::news`]), or `None` where it was
     /// open.
     told: Mutex<Option<Closed>>,
@@ -313,11 +359,14 @@ impl HomeSanitizer {
     fn waiting(guarded: Box<dyn Guarded>, clock: Arc<dyn Clock>, within: Duration) -> Self {
         Self(Arc::new(Of {
             guarded,
+            patterns: Arc::new(Patterns::new([])),
+            empty: OfVault(Arc::new(Matcher::empty())),
             clock,
             within,
             making: Mutex::default(),
             made: Condvar::new(),
             held: Mutex::new(None),
+            joined: Mutex::default(),
             told: Mutex::default(),
         }))
     }
@@ -376,7 +425,7 @@ impl HomeSanitizer {
         // A fault is held as any reason is, or each look would run into it again at once.
         let values = panic::catch_unwind(AssertUnwindSafe(|| self.0.guarded.matcher()))
             .unwrap_or_else(|_| Err(Closed(FAULT.to_owned())))
-            .map(|made| Arc::new(Values(made)));
+            .map(|made| OfVault(Arc::new(made)));
         // The time of the answer: a store can take longer to say no than a closed one waits.
         let at = self.0.clock.now();
         let mut making = lock(&self.0.making);
@@ -414,20 +463,22 @@ impl HomeSanitizer {
     /// A job takes them once, since a look at the vault costs more than the check of an event, and
     /// a job of an import holds thousands.
     pub fn known(&self) -> Known {
+        let of = |known: OfVault| self.0.joined(known);
         let behind = self.behind();
         let held = lock(&self.0.held);
         let why = match held.as_ref().map(|held| &held.values) {
             Some(Err(why)) => why.clone(),
             Some(Ok(values)) => match behind {
-                None => return Known::Now(Arc::clone(values)),
+                None => return Known::Now(of(values.clone())),
                 Some(why) => why,
             },
             None => behind.unwrap_or_else(|| Closed(READING.to_owned())),
         };
+        // Where no matcher was made yet, the patterns are left.
         let last = held.as_ref().and_then(|held| held.last.clone());
+        let last = last.unwrap_or_else(|| self.0.empty.clone());
         Known::Before {
-            // A matcher that guards nothing would say of every text that it holds no value.
-            values: last.filter(|last| last.longest() > 0),
+            values: Some(of(last)),
             why,
         }
     }
@@ -438,7 +489,9 @@ impl HomeSanitizer {
     pub fn news(&self, known: &Known) -> Option<String> {
         let (closed, checked) = match known {
             Known::Now(_) => (None, true),
-            Known::Before { values, why } => (Some(why), values.is_some()),
+            Known::Before { values, why } => {
+                (Some(why), values.as_ref().is_some_and(|last| last.guards()))
+            }
         };
         let mut told = lock(&self.0.told);
         if told.as_ref() == closed || closed.is_some_and(|why| why.0 == READING) {
@@ -448,7 +501,7 @@ impl HomeSanitizer {
         let names = if checked {
             "checked against the values that were known last"
         } else {
-            "not checked"
+            "checked by the patterns alone, and not against the values of the vault"
         };
         Some(match closed {
             Some(Closed(why)) => format!(
@@ -502,6 +555,21 @@ impl Of {
             held.mark == mark && (held.values.is_ok() || !waited(held.at, now))
         });
         (!fresh).then_some(mark)
+    }
+
+    /// The values `known` with the patterns. They are the same ones for as long as the vault is, so that
+    /// whoever looks twice sees that nothing changed and searches nothing again.
+    fn joined(&self, known: OfVault) -> Arc<Values> {
+        let mut joined = lock(&self.joined);
+        if let Some(last) = joined.as_ref()
+            && Arc::ptr_eq(&last.known.0, &known.0)
+        {
+            return Arc::clone(last);
+        }
+        let patterns = Arc::clone(&self.patterns);
+        let values = Arc::new(Values { known, patterns });
+        *joined = Some(Arc::clone(&values));
+        values
     }
 }
 
