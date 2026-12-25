@@ -480,7 +480,7 @@ B32 = [
   "crates/hive-claude/tests/suite.rs",
 ]
 
-B33 = ["crates/hive-orch/src/inbox/**", "crates/hive-registry/src/kinds/inbox/**", "crates/hive-registry/schemas/hive-inbox.schema.json", "crates/hive/src/cli/answer/**"]
+B33 = ["crates/hive-orch/src/inbox/**", "crates/hive-registry/src/kinds/inbox/**", "crates/hive-registry/schemas/hive-inbox.schema.json", "crates/hive/src/cli/answer/**", "crates/hive/tests/answered.rs"]
 
 B34 = ["crates/hive-orch/src/timers/**", "crates/hive-orch/src/jobs/**", "crates/hive/src/cli/jobs/**", "crates/hive/src/scheduler/**", "crates/hive/tests/scheduler.rs"]
 

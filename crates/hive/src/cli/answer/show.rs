@@ -258,7 +258,7 @@ fn stands(text: &mut String, item: &InboxItemView, at: Timestamp, fit: Fit) {
     }
     match &item.way {
         WayView::Attach { command, .. } => {
-            text.push_str("Its terminal alone takes the answer: one given here is recorded, and does not reach it.\n");
+            text.push_str("Its terminal alone takes the answer, as Hive did not launch the session. One given here is refused.\n");
             if let Some(command) = command {
                 text.push_str("To attach to it:\n");
                 let whole = Fit {

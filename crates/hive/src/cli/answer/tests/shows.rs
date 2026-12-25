@@ -91,7 +91,7 @@ fn the_answer_in_force_and_what_a_rule_will_do_are_said() {
     for line in [
         "Put aside until: 2030-01-07T08:20:00.000Z",
         "The rule take-recommendation takes the recommended option in 26m, unless you answer first.",
-        "Its terminal alone takes the answer: one given here is recorded, and does not reach it.",
+        "Its terminal alone takes the answer, as Hive did not launch the session. One given here is refused.",
         "| attach here",
     ] {
         assert!(shown.lines().any(|shown| shown == line), "{line}: {shown}");
