@@ -162,6 +162,17 @@ impl Table {
             .map(|(_, rule)| rule)
     }
 
+    /// The rule of the sanitizer that searches what passes at `point` and does not close it, if any
+    /// ([`Ordered::searched_at`]).
+    pub fn searched_at(&self, point: Point) -> Option<&RuleName> {
+        let searches = |row: &&Row| {
+            row.from == Origin::Sanitizer
+                && row.unreachable == Unreachable::Open
+                && row.at.contains(&point)
+        };
+        self.rules.iter().find(searches).map(|row| &row.name)
+    }
+
     /// The rule that refuses a call that starts workers where nobody can be asked about it, if any: the router at
     /// the level `enforce`.
     pub fn closes_workers(&self) -> Option<&RuleName> {

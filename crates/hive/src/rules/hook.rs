@@ -26,6 +26,9 @@
 //!   decision, that rule's, as unreached ([`by_the_shim`]), and none where the point cannot refuse:
 //!   the shim then let the harness go on, as the daemon does where it cannot reach the list. The drain records it, with the id of
 //!   the shim's decision (`ids.rs`), beside whatever a daemon that answered too late decided.
+//! - Where the frame names a rule of the sanitizer that searches a prompt or a result, the shim held the prompt or
+//!   put words in the place of the result, since the daemon that took the hook gave no answer in time. The decision
+//!   says so: that rule asked for a hold or a rewrite, unreached.
 //! - A decision at the point of a call names the call by the observed `tool.called` or
 //!   `tool.finished` of the same input, so that it joins its end.
 //! - `took` is the time of the whole ask on the daemon's clock, in whole milliseconds (B28 D7). In
@@ -33,17 +36,22 @@
 //!   says that the shim made it, so that a count takes that one as what was applied.
 //! - The record holds no reason and no text of what passed: the event says the rule, the point,
 //!   the call, what was asked and what was done.
+//! - A match of the sanitizer is no such event. It is `secret.caught`, one for each secret, with its door
+//!   and what was done, and with its handle or its pattern and never the value (`crate::sanitizer::guards`).
 
 use hive_core::clock::{Clock, Entropy, NoEntropy, draw};
 use hive_core::event::{Data, Event, EventError, EventFields, EventId, Source, rule};
+
 use hive_core::name::RuleName;
 use hive_core::time::{Duration, Timestamp};
-use hive_rules::contract::{Ask, Go, Point};
+use hive_rules::contract::{Answer, Ask, Go, Point};
 use hive_rules::list::asker::{Asked, Asker, Unreached};
 use hive_rules::list::record::{self, Decision, Outcome};
 use hive_rules::points;
+use hive_rules::sanitizer::rules::{PROMPT, RESULT};
 
 use super::fallback::Fallback;
+use crate::sanitizer::guards::caught;
 
 /// What the list decided for one ask, and when the ask began and ended on the daemon's clock.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -105,14 +113,32 @@ pub fn decide(asker: &Asker, ask: Ask, within: std::time::Duration, clock: &dyn 
 /// where the harness lets an answer refuse nothing there, so that the answer of the shim went on.
 /// The shim `waited` so long for the daemon before it answered, from the time of the ask on. The
 /// events of the decision say that the shim made it.
+///
+/// A rule of the sanitizer that searches a text closes no point. Where the frame names it, the shim put the text
+/// back, and the decision says what it did.
 pub fn by_the_shim(ask: Ask, closed: RuleName, waited: Duration) -> Decided {
+    let put_back = match (ask.point, closed.as_str()) {
+        (Point::PromptSubmitted, PROMPT) => Some(record::Asked::Hold),
+        (Point::ToolResultBack, RESULT) => Some(record::Asked::Rewrite),
+        _ => None,
+    };
+    let (answer, own) = match put_back {
+        Some(asked) => (
+            Answer::go_on(),
+            Some(Decision {
+                asked,
+                ..record::unreached(ask.point, closed)
+            }),
+        ),
+        None => (Fallback::Closed(closed).answer(ask.point, ask.can), None),
+    };
     let asked = Asked::Unreached {
         why: Unreached::Gone,
-        answer: Fallback::Closed(closed).answer(ask.point, ask.can),
+        answer,
     };
     let at = ask.at;
     Decided {
-        decisions: decisions(ask.point, &asked),
+        decisions: own.map_or_else(|| decisions(ask.point, &asked), |own| vec![own]),
         asked,
         ask,
         started: at,
@@ -126,6 +152,9 @@ pub fn by_the_shim(ask: Ask, closed: RuleName, waited: Duration) -> Decided {
 /// the source of the hook's stamp, where it has one (`ids.rs`). The call is the one that the
 /// events `observed` of the same input name, where the point is one of a call.
 ///
+/// A rule of the sanitizer that found secrets and was applied has one `secret.caught` for each of them
+/// in the place of `rule.decided` (`docs/concepts/interceptor.md`).
+///
 /// # Errors
 ///
 /// Where `entropy` gives no bytes, or an event does not hold together.
@@ -137,11 +166,17 @@ pub fn events(
 ) -> Result<Vec<Event>, NotRecorded> {
     let call = call_of(decided.ask.point, observed);
     let took = decided.took();
+    let ask = &decided.ask;
     decided
         .decisions
         .iter()
-        .map(|decision| {
-            let ask = &decided.ask;
+        .flat_map(|decision| {
+            if decision.outcome == Outcome::Applied {
+                let caught = caught(decision.rule.as_str(), call.as_ref(), &decision.found);
+                if !caught.is_empty() {
+                    return caught.into_iter().map(Data::SecretCaught).collect();
+                }
+            }
             let made = rule::Decided::by_the_daemon(
                 decision.rule.clone(),
                 None,
@@ -151,6 +186,12 @@ pub fn events(
                 done_of(decision.outcome),
                 took,
             );
+            vec![Data::RuleDecided(match decided.by {
+                None => made,
+                Some(rule::By::Shim) => made.made_by_the_shim(),
+            })]
+        })
+        .map(|data| {
             let id = draw(clock, entropy)
                 .map_err(NotRecorded::Entropy)?
                 .id(EventId::new);
@@ -164,10 +205,7 @@ pub fn events(
                 session: ask.session,
                 turn: ask.turn,
                 actor: None,
-                data: Data::RuleDecided(match decided.by {
-                    None => made,
-                    Some(rule::By::Shim) => made.made_by_the_shim(),
-                }),
+                data,
             })
             .map_err(NotRecorded::Event)
         })

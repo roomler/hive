@@ -570,6 +570,43 @@ fn an_ask_past_its_bound_is_unreached_and_refused_by_the_rule_that_closes_its_po
     );
 }
 
+/// Where the frame names the rule of the sanitizer that searches the text of its point, the shim held the prompt or
+/// gave words in the place of the result, and the decision says so. Any other rule at these points says no hold.
+#[test]
+fn the_shim_that_held_a_text_back_is_recorded_as_the_rule_that_searches_it() {
+    let envelope = envelope();
+    let waited = Duration::from_millis(1_000).unwrap_or_else(|error| panic!("{error:?}"));
+    let held = Some(record::Asked::Hold);
+    let rewritten = Some(record::Asked::Rewrite);
+    for (point, rule, asked) in [
+        (Point::PromptSubmitted, PROMPT, held),
+        (Point::ToolResultBack, RESULT, rewritten),
+        (Point::PromptSubmitted, RESULT, None),
+        (Point::ToolResultBack, PROMPT, None),
+        (Point::ToolAboutToRun, PROMPT, None),
+        (Point::PromptSubmitted, "no-force-push", None),
+    ] {
+        let mut ask = ask_of_a_call(&envelope);
+        ask.point = point;
+        ask.can = Can::new(true, true, true, true);
+        let shim = by_the_shim(ask, name(rule), waited);
+        assert_eq!((shim.took(), shim.by), (waited, Some(rule::By::Shim)));
+        let of_the_rule = |asked: record::Asked| Decision {
+            asked,
+            ..record::unreached(point, name(rule))
+        };
+        match asked {
+            Some(asked) => assert_eq!(shim.decisions, [of_the_rule(asked)], "{rule}"),
+            None => {
+                let holds = |decision: &Decision| Some(decision.asked) == held;
+                assert!(!shim.decisions.iter().any(holds), "{rule}: {shim:?}");
+                let puts_back = |decision: &Decision| Some(decision.asked) == rewritten;
+                assert!(!shim.decisions.iter().any(puts_back), "{rule}: {shim:?}");
+            }
+        }
+    }
+}
+
 /// What the shim decided where no daemon answered is recorded as the unreached decision of the
 /// rule that closed the point, on the call that the input names. Its answer is the refusal that
 /// the asker gives for a list that it cannot reach. Its id is drawn apart from those of the

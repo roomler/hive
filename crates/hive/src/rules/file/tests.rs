@@ -1,20 +1,25 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use hive_core::event::placement::Level;
 use hive_core::name::TemplateName;
 use hive_core::time::Duration;
 use hive_registry::file::{Files, Memory};
 use hive_registry::kinds::rules::{
-    ANSWERS_NAME, GUARD_NAME, NOTE_NAME, POINTS, ROUTER_NAME, UNREAD_NAME, Wait as KindWait,
+    ANSWERS_NAME, GUARD_NAME, NOTE_NAME, OF_THE_SANITIZER, POINTS, ROUTER_NAME, UNREAD_NAME,
+    Wait as KindWait,
 };
 use hive_rules::contract::{Point, Runner, Wait};
 use hive_rules::list::Origin;
 use hive_rules::points::NAMES;
+use hive_rules::sanitizer::rules::Guards;
 
 use super::*;
 use crate::rules::making::tests::{handles, name};
 use crate::rules::making::{Refused, make};
 use crate::rules::table::Table;
+use crate::sanitizer::guards::HomeGuards;
+use crate::sanitizer::tests::guarding;
 
 /// The home of the tests, in memory.
 fn home() -> &'static Path {
@@ -73,6 +78,17 @@ fn the_registry_knows_the_points_as_the_rules_do() {
         UNREAD_NAME,
         hive_rules::guard::unread::NAME,
         "the copy of the name of the rule of an unread part"
+    );
+    // The names of the rules of the sanitizer, which no rule of the file takes, in the order of the list.
+    let guards: Arc<dyn Guards> = Arc::new(HomeGuards::new(guarding().0));
+    let sanitizer = hive_rules::contract::SanitizerRules::asking(&guards);
+    let names: Vec<&str> = (sanitizer.rules().iter().chain(sanitizer.last()))
+        .map(|rule| rule.name().as_str())
+        .collect();
+    assert_eq!(
+        OF_THE_SANITIZER[..],
+        names,
+        "the copy of the names of the sanitizer's rules"
     );
     // What a template may run where is the same on both sides.
     for (point, _) in NAMES {
