@@ -39,11 +39,14 @@
 //!
 //! What came of a command is asked before the part that does it. A part that refuses one at once, as a stop
 //! of a session that is gone since, so does not hide that it was done. The door stands before both: with
-//! steer off it refuses each of the four, also one that was done while steer was on.
+//! steer off it refuses each of the four, also one that was done while steer was on. So does the question
+//! whose a launch is (`inbox/sender.rs`): while the daemon does not know which process runs a live session,
+//! as after a start, it refuses one that was done as well, and says to look at the sessions first.
 //!
 //! In what this file answers, that nothing was done is said only where the file proves it, with the code
 //! `command_refused`. Where nobody knows, the answer says so with the code `internal`, as it does after a
 //! write that failed. The door has the code `command_refused` too, and its words speak of steer alone.
+//! Those of the question whose a launch is speak of the session that is not known.
 //!
 //! # What the file no longer says
 //!
@@ -62,6 +65,18 @@
 //! the file said is lost: the commands of [`ACTS`] are for those sessions alone. The file is made anew and
 //! is not whole up to that start. Where the log holds no such session, there was no command to lose.
 //!
+//! The clock of the daemon may have been set back before that start. A command of before then has an id that
+//! was made after the start, and is not told from a new one until the clock has come there again. So the
+//! file is not whole up to the newest event by which the log records a command of [`ACTS`] ([`last_act`]),
+//! and until then no such command runs, a new one neither: the answer says until when, and that the clock
+//! may be wrong. That holds nobody up for longer than [`KEPT_HOURS`], for which a command is known at all.
+//! An event that lies further ahead stands in the file, and new commands run: one that was made after the
+//! time of the daemon and by the time of that event is then not said to be undone. A command of before then
+//! runs a second time only where it is sent again about a day after it was made, or later: the clock went back
+//! by more than a day, so the id of any other lies ahead by more than [`AHEAD`]. To hold new commands back
+//! until that event would close this too, and would shut the person out for as long as the clock had stood
+//! ahead, a year perhaps.
+//!
 //! One case is left, of [`AHEAD`] at the most: the line of a command does not read or the file is lost, the
 //! clock of its client stood ahead of the daemon's as it made the id, and the daemon starts again before its
 //! own clock is there. The command then counts as new. And one limit: a file from which another program took
@@ -73,11 +88,12 @@
 //! of the daemon itself was far ahead, the person removes the file while no daemon runs, and with it what it
 //! knew.
 //!
-//! Where the file is there and cannot be read at all, the daemon leaves it as it is and takes no
-//! command that acts, until a start reads it. It does the same where the file goes, or something else
-//! writes to it, while the daemon runs: it looks before each write and on the tick of the ends. One that is
-//! as long as a start reads takes no more commands until old ones are dropped from it, and the log of the
-//! daemon says it at half of that.
+//! Where the file is there and a start cannot read it, the daemon leaves it as it is and takes no command
+//! that acts until it reads: another program may have held it for a moment, so each tick of the ends reads
+//! it again. No command began meanwhile, so what it says then is what it said at the start. Where the file
+//! goes, or something else writes to it, while the daemon runs, it takes none until the next start: it looks
+//! before each write and on the tick of the ends. One that is as long as a start reads takes no more commands
+//! until old ones are dropped from it, and the log of the daemon says it at half of that.
 //!
 //! What the daemon holds may be ahead of the file, as where another program has the file open while the end
 //! of a command is written. The file is then made anew with all of it before the next line, and on the tick
@@ -93,11 +109,11 @@ use std::time::UNIX_EPOCH;
 
 use hive_api::contract::command::KEPT_HOURS;
 use hive_api::contract::cursor::AnyUuid;
-use hive_core::event::session::Launched;
-use hive_core::event::{EventId, KindName};
+use hive_core::event::session::{Ended, Interrupted, Launched, Prompted};
+use hive_core::event::{EventId, KindName, Source};
 use hive_core::id::RANDOM_BYTES;
 use hive_core::time::{Duration, Timestamp};
-use hive_store::contract::Reader;
+use hive_store::contract::{Entry, Reader};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -126,6 +142,9 @@ const FULL: u64 = 63 << 20;
 /// The length from which on the person is told how long the file is.
 pub const HALF: u64 = 32 << 20;
 
+/// For how long the file names a command, in milliseconds.
+const KEPT: u64 = KEPT_HOURS as u64 * 3_600_000;
+
 /// How far the clock of a client may stand before that of the daemon, in milliseconds.
 const AHEAD: u32 = 5 * 60_000;
 
@@ -137,10 +156,14 @@ pub const UNSAID: &str = "It is not known whether this was done: the command beg
 
 /// What the person reads of a command that the file does not name, and that was made by a time up to which
 /// it is not whole.
-pub const NOT_WHOLE: &str = "It is not known whether this was done: the file commands.jsonl of Hive's home no longer names each command that was made by the time below, and does not name this one. Look at the sessions, and send it as a new command where it was not done. The time is";
+pub const NOT_WHOLE: &str = "It is not known whether this was done: the file commands.jsonl of Hive's home no longer names each command that was made by the time below, and does not name this one. Look at the sessions, and send it as a new command where it was not done. A new one is taken where the clock of the device that sends it is past the time below too. The time is";
+
+/// What the person reads of such a command where that time is still to come, so that a new one does not run
+/// either.
+pub const NOT_YET: &str = "It is not known whether this was done, and Hive takes no command of a session before the time below: the file commands.jsonl of Hive's home, which says what was done, was lost or does not read whole, and the clock of the daemon stood later before than it does now. Where that clock is wrong now, set it right. Where it is right now, wait until then, or, where that is more than a day away, start Hive again without that file. Look at the sessions, and send it as a new command then where it was not done. The time is";
 
 /// What the person reads of a command where the file did not read at the start, or went since.
-pub const UNREAD: &str = "It is not known whether this was done: the file commands.jsonl of Hive's home, which says it, does not read or is gone, and Hive takes no command of a session until it is started again with a file that reads, or with none. The log of the daemon says why. Look at the sessions, and send it as a new command then where it was not done.";
+pub const UNREAD: &str = "It is not known whether this was done: the file commands.jsonl of Hive's home, which says it, does not read or is gone, and Hive takes no command of a session until it is started again with a file that reads, or with none. A file that did not read for a moment as Hive started is read again by itself. The log of the daemon says why. Look at the sessions, and send it as a new command then where it was not done.";
 
 /// What the person reads of a command that was made far ahead of the clock of the daemon.
 pub const MADE_AHEAD: &str = "Nothing was done: this command was made more than five minutes after the time of Hive's daemon, which tells by that time which commands it knows. Set the clock of the device that sent it, and send it as a new command. The time of the daemon is";
@@ -148,12 +171,21 @@ pub const MADE_AHEAD: &str = "Nothing was done: this command was made more than 
 /// What the person reads where the file does not take the command.
 pub const NOT_WRITTEN: &str = "Nothing was done: Hive keeps in the file commands.jsonl of its home which commands it took, so that a restart does none twice, and the file does not take this one. The log of the daemon says why.";
 
+/// What the person reads beside it of a stop, since a session that they mean to end goes on.
+pub const STOP_BY_HAND: &str = "To end the session all the same, end the process that keeps it: the file keeper.json in the folder of the session, under sessions in Hive's home, names it.";
+
 /// One line of the file.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Line {
     /// The file does not name every command whose id was made by this time.
     NotWhole {
+        /// The time.
+        to: Timestamp,
+    },
+    /// The file was lost, and the log records a command by this time, which was further ahead of the start
+    /// than the file names a command.
+    LostTo {
         /// The time.
         to: Timestamp,
     },
@@ -223,6 +255,9 @@ pub(crate) enum Before {
     Unsaid,
     /// The file does not name it, and it was made by this time, up to which the file is not whole.
     NotWhole(Timestamp),
+    /// The file was lost, and it was made more than [`AHEAD`] after now and by this time, by which the log
+    /// records a command.
+    Lost(Timestamp),
     /// The file did not read, or went since.
     Unread,
     /// Nothing was done under its id, and it was made more than [`AHEAD`] after now.
@@ -262,6 +297,8 @@ struct Held {
     known: BTreeMap<AnyUuid, Known>,
     /// The file does not name every command whose id was made by this time.
     not_whole_to: Option<Timestamp>,
+    /// The time of the newest command of a file that was lost, where it is further ahead than that.
+    lost_to: Option<Timestamp>,
     /// The lines of the file.
     lines: usize,
     /// Its length in bytes.
@@ -275,6 +312,8 @@ struct Held {
     replaced: Option<u64>,
     /// Why the file did not read, or that it went since.
     unread: Option<String>,
+    /// Whether it did not read at the start, so that the tick of the ends reads it again.
+    unread_at_start: bool,
     /// Whether it was said that the file is at half of its length.
     said_half: bool,
 }
@@ -315,6 +354,10 @@ impl Held {
                 self.not_whole_to = self.not_whole_to.max(Some(to));
                 return true;
             }
+            Line::LostTo { to } => {
+                self.lost_to = self.lost_to.max(Some(to));
+                return true;
+            }
             Line::Began {
                 command,
                 at,
@@ -340,14 +383,69 @@ impl Held {
         known.map(|known| known.became = became).is_some()
     }
 
+    /// Takes the `bytes` of the file at `place` in `home` as a daemon finds it at `now`, and gives what the log
+    /// of the daemon says where the file is not whole.
+    fn found(&mut self, home: &Path, bytes: &[u8], now: Timestamp) -> Option<String> {
+        let place = home.join(FILE);
+        let mut said = None;
+        let whole = self.read(bytes);
+        if !whole {
+            // The clock may have been set back since the line that does not read was written.
+            let came = self.known.values().map(|known| known.at).max();
+            let latest = self.known.keys().filter_map(|id| made(*id)).max().max(came);
+            let to = Some(now).max(written_at(&place)).max(latest);
+            self.not_whole_to = self.not_whole_to.max(to);
+            // The line may say that one of which nothing was done began again.
+            for known in self.known.values_mut() {
+                if known.became == Became::Nothing {
+                    known.became = Became::Unsaid;
+                }
+            }
+            said = Some(format!(
+                "hive daemon: a line of {} does not read. A command of a session that was sent before this start and does not stand there is refused, since it may have been done. The file may be removed while no daemon runs, and with it what it says",
+                place.display()
+            ));
+        }
+        // Where it is not made anew here, it is before the next line.
+        if self.drop_old(now) || !whole || self.torn {
+            let _ = self.rewrite(home);
+        }
+        said
+    }
+
+    /// Takes a start at `now` that finds no file in `home` or an empty one, though the log records commands,
+    /// the newest at `last`, and gives what the log of the daemon says of it.
+    fn lost(&mut self, home: &Path, last: Option<Timestamp>, now: Timestamp) -> String {
+        // A command that is made from now on is a new one.
+        let before = now.unix_millis().saturating_sub(1);
+        self.not_whole_to = Timestamp::from_unix_millis(before).ok().or(Some(now));
+        // Unless the clock was set back since the newest one.
+        let ahead = last.and_then(|last| Some((last, last.since(now)?)));
+        let mut until = String::new();
+        if let Some((last, ahead)) = ahead {
+            if ahead.as_millis() <= KEPT {
+                self.not_whole_to = Some(last);
+                until = format!(
+                    ". The clock stood later then than it does now, so no session is launched, prompted, interrupted or stopped before {last}"
+                );
+            } else {
+                self.lost_to = Some(last);
+            }
+        }
+        let _ = self.rewrite(home);
+        format!(
+            "hive daemon: {} is gone or empty, though Hive launched sessions here. Of a command of a session that was sent before this start it is not known whether it was done, and it is not done again{until}",
+            home.join(FILE).display()
+        )
+    }
+
     /// Drops each command that came longer ago than the ledger keeps one at `now`, also by the clock of
     /// the client that made its id, and says whether there was any. A client whose clock is ahead has its
     /// lines kept until then, so that no line that is dropped has others refused.
     fn drop_old(&mut self, now: Timestamp) -> bool {
-        let kept = u64::from(KEPT_HOURS) * 3_600_000;
         let old = |at: Timestamp| {
             now.since(at)
-                .is_some_and(|passed| passed.as_millis() > kept)
+                .is_some_and(|passed| passed.as_millis() > KEPT)
         };
         let mut dropped = None;
         self.known.retain(|id, known| {
@@ -357,6 +455,26 @@ impl Held {
         });
         self.not_whole_to = self.not_whole_to.max(dropped);
         dropped.is_some()
+    }
+
+    /// Reads the file of `home` again at `now`, where it did not read at the start, and gives what the log of the
+    /// daemon says once it reads. One that is gone or empty by now waits for the next start.
+    fn reads_again(&mut self, home: &Path, now: Timestamp) -> Option<String> {
+        let place = home.join(FILE);
+        // One that is too long is not read on each tick.
+        let fits = |there: std::fs::Metadata| there.len() > 0 && there.len() <= READ_MOST as u64;
+        if !self.unread_at_start || !std::fs::symlink_metadata(&place).is_ok_and(fits) {
+            return None;
+        }
+        let bytes = read_own(&place, READ_MOST).ok()?;
+        (self.unread, self.unread_at_start) = (None, false);
+        let said = self.found(home, &bytes, now);
+        Some(said.unwrap_or_else(|| {
+            format!(
+                "hive daemon: {} reads now, so sessions are launched, prompted, interrupted and stopped again",
+                place.display()
+            )
+        }))
     }
 
     /// Whether the file of `home` is still as it was left here. Where it is not, whoever took it away or
@@ -400,6 +518,9 @@ impl Held {
         };
         if let Some(to) = self.not_whole_to {
             put(Line::NotWhole { to })?;
+        }
+        if let Some(to) = self.lost_to {
+            put(Line::LostTo { to })?;
         }
         for (&command, known) in &self.known {
             put(Line::Began {
@@ -446,16 +567,50 @@ impl Held {
     }
 }
 
-/// Whether the log of `reader` holds a session that Hive launched. A log that does not read may hold one.
-pub(crate) fn launched(reader: &dyn Reader) -> bool {
-    let kind = KindName::of::<Launched>();
-    let mut after = None;
+/// What the log says of the commands of [`ACTS`], where the file that names them is lost.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Acted {
+    /// It holds no session that Hive launched, so there was no command.
+    Never,
+    /// There may have been some, and the newest event by which Hive records one is of this time, where the
+    /// log says it.
+    Last(Option<Timestamp>),
+}
+
+/// What the log of `reader` says of the commands of [`ACTS`]. A log that does not read may hold some.
+pub(crate) fn last_act(reader: &dyn Reader) -> Acted {
+    let launched = KindName::of::<Launched>();
+    let others = [
+        KindName::of::<Prompted>(),
+        KindName::of::<Interrupted>(),
+        KindName::of::<Ended>(),
+    ];
+    let (some, mut last) = newest(reader, &launched);
+    if !some {
+        return Acted::Never;
+    }
+    for kind in &others {
+        last = last.max(newest(reader, kind).1);
+    }
+    Acted::Last(last)
+}
+
+/// Whether the log of `reader` holds an event of `kind`, or does not read, and the time of the newest one that
+/// Hive wrote. A harness or a file that was imported may state any time.
+fn newest(reader: &dyn Reader, kind: &KindName) -> (bool, Option<Timestamp>) {
+    let (mut some, mut last, mut after) = (false, None, None);
     loop {
-        let Ok(page) = reader.of_kind(&kind, after.as_ref(), PAGE) else {
-            return true;
+        let Ok(page) = reader.of_kind(kind, after.as_ref(), PAGE) else {
+            return (true, last);
         };
-        if !page.entries.is_empty() || !page.more {
-            return !page.entries.is_empty();
+        for stored in page.entries.iter().filter_map(Entry::event) {
+            some = true;
+            if stored.stated.source == Some(Source::Hive) {
+                last = last.max(stored.stated.at);
+            }
+        }
+        if !page.more {
+            return (some, last);
         }
         after = page.until;
     }
@@ -470,66 +625,34 @@ fn text(line: &Line, bytes: &mut Vec<u8>) -> io::Result<()> {
 
 impl Once {
     /// The commands of the file of `home` at the start of a daemon at `now`, and what the log of the
-    /// daemon says where the file is not whole. `launched` says whether there was a command to lose
-    /// ([`launched`]), and is asked where there is no file or an empty one.
+    /// daemon says where the file is not whole. `acted` says whether there was a command to lose
+    /// ([`last_act`]), and is asked where there is no file or an empty one.
     pub(crate) fn open(
         home: &Path,
         now: Timestamp,
-        launched: impl FnOnce() -> bool,
+        acted: impl FnOnce() -> Acted,
     ) -> (Self, Option<String>) {
         let mut held = Held::default();
         let place = home.join(FILE);
-        let mut said = None;
         let read = match read_own(&place, READ_MOST) {
             Ok(bytes) => Ok(Some(bytes).filter(|bytes| !bytes.is_empty())),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         };
-        let lost = matches!(read, Ok(None)) && launched();
-        match read {
-            Ok(Some(bytes)) => {
-                let whole = held.read(&bytes);
-                if !whole {
-                    // The clock may have been set back since the line that does not read was written.
-                    let came = held.known.values().map(|known| known.at).max();
-                    let latest = held.known.keys().filter_map(|id| made(*id)).max().max(came);
-                    let to = Some(now).max(written_at(&place)).max(latest);
-                    held.not_whole_to = held.not_whole_to.max(to);
-                    // The line may say that one of which nothing was done began again.
-                    for known in held.known.values_mut() {
-                        if known.became == Became::Nothing {
-                            known.became = Became::Unsaid;
-                        }
-                    }
-                    said = Some(format!(
-                        "hive daemon: a line of {} does not read. A command of a session that was sent before this start and does not stand there is refused, since it may have been done. The file may be removed while no daemon runs, and with it what it says",
-                        place.display()
-                    ));
-                }
-                // Where it is not made anew here, it is before the next line.
-                if held.drop_old(now) || !whole || held.torn {
-                    let _ = held.rewrite(home);
-                }
-            }
-            Ok(None) if lost => {
-                // A command that is made from now on is a new one.
-                let before = now.unix_millis().saturating_sub(1);
-                held.not_whole_to = Timestamp::from_unix_millis(before).ok().or(Some(now));
-                said = Some(format!(
-                    "hive daemon: {} is gone or empty, though Hive launched sessions here. Of a command of a session that was sent before this start it is not known whether it was done, and it is not done again",
-                    place.display()
-                ));
-                let _ = held.rewrite(home);
-            }
-            Ok(None) => {}
+        let said = match read {
+            Ok(Some(bytes)) => held.found(home, &bytes, now),
+            Ok(None) => match acted() {
+                Acted::Never => None,
+                Acted::Last(last) => Some(held.lost(home, last, now)),
+            },
             Err(error) => {
-                said = Some(format!(
-                    "hive daemon: {} does not read, so no session is launched, prompted, interrupted or stopped: {error}",
+                (held.unread, held.unread_at_start) = (Some(error.to_string()), true);
+                Some(format!(
+                    "hive daemon: {} does not read, so until it does no session is launched, prompted, interrupted or stopped: {error}",
                     place.display()
-                ));
-                held.unread = Some(error.to_string());
+                ))
             }
-        }
+        };
         let once = Self {
             home: home.to_owned(),
             held: Mutex::new(held),
@@ -543,11 +666,12 @@ impl Once {
 
     /// Drops the commands of more than a day ago at `now`, on the tick of the ends, makes the file anew
     /// where it may lack something, and gives what the log of the daemon says where the file went or changed
-    /// since, or is at half of its length. Where it is not made anew here, it is before the next line.
+    /// since, or is at half of its length. Where it is not made anew here, it is before the next line. A file
+    /// that did not read at the start is read again, and the log says where it reads.
     pub(crate) fn tidies(&self, now: Timestamp) -> Option<String> {
         let mut held = self.held();
         if held.unread.is_some() {
-            return None;
+            return held.reads_again(&self.home, now);
         }
         if held.stands(&self.home).is_ok() && (held.drop_old(now) || held.behind) {
             let _ = held.rewrite(&self.home);
@@ -558,6 +682,12 @@ impl Once {
         };
         let place = self.home.join(FILE);
         Some(format!("hive daemon: {}: {why}", place.display()))
+    }
+
+    /// Whether the daemon writes again what the file did not take, with the next line or on the tick of the
+    /// ends. Where the file went or changed, nothing is written before the next start.
+    pub(crate) fn writes_again(&self) -> bool {
+        self.held().unread.is_none()
     }
 
     /// What the log of the daemon says once the file is at half of the length up to which it takes commands.
@@ -589,8 +719,10 @@ impl Once {
             }
             let most = Duration::from_millis(AHEAD.into()).ok();
             let most = most.and_then(|most| now.checked_add(most)).unwrap_or(now);
-            let ahead = made(id).is_some_and(|made| made > most);
-            return if ahead { Before::Ahead } else { Before::New };
+            if made(id).is_none_or(|made| made <= most) {
+                return Before::New;
+            }
+            return held.lost_to.filter(by).map_or(Before::Ahead, Before::Lost);
         };
         if digest(&known.drawn, sent) != known.sent {
             return Before::Conflict;
