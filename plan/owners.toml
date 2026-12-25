@@ -528,6 +528,7 @@ B43 = [
   "crates/hive-registry/src/kinds/swarm/**",
   "crates/hive/src/cli/run/**",
   "crates/hive-registry/schemas/hive-swarm.schema.json",
+  "crates/hive/src/daemon/runs/**",
 ]
 
 B44 = ["crates/hive-orch/src/workflow/**", "crates/hive-registry/src/kinds/workflow/**", "crates/hive/src/cli/workflow/**", "crates/hive-registry/schemas/hive-workflow.schema.json"]
