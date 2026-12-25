@@ -80,19 +80,19 @@
 |                                       | cache hit 0%  cold starts 2  $0.51   |
 +---------------------------------------+--------------------------------------+
  j k  l h  enter  g G  ctrl+u ctrl+d  i inbox  p projects  ? keys  x  q quit
-== after 57 ==
+== after 59 ==
  HIVE  laptop, 2 nodes online, projects: all                   Sun 6 Dec  10:00
-+- NEEDS YOU (2) --------------------------------------------------------------+
++- NEEDS YOU (3) --------------------------------------------------------------+
 |   1  editor-1     media/ep-7  permission 4m                 cold in 15m      |
+|   4  editor-1     media/ep-7  permission 1m                 cold in 15m      |
 |   3  coordinator  media/ep-7  done, awaiting you 2m, aside  cold in 5m       |
 +- RUNS (1 active) ------------------------------------------------------------+
 |   ep-7         needs you (2)  1h00m  $0.51              media  agents 1h46m  |
 |     coor~ator  WAITING 5m     58m    $0.42              g1  warm 5m   ctx 1% |
-|     ~editor-1  WAITING 40m    48m    $0.09              g1  warm 15m  ctx 3% |
+|     ~editor-1  WAITING 1m     48m    $0.09              g1  warm 15m  ctx 3% |
 |   promo-3      met            12m    $0.00              me~/clips  agents 6m |
 |   trailer-2    met            13m    $0.00 +1 unpriced  m~/clips  agents 10m |
 |   teaser-1     stopped        18m    $0.00              m~/clips  agents <1m |
-|                                                                              |
 |                                                                              |
 |                                                                              |
 |                                                                              |

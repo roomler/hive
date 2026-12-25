@@ -658,7 +658,7 @@
       }
     },
     {
-      "after": 57,
+      "after": 59,
       "at": "2026-12-06T10:00:00.000Z",
       "today": "2026-12-06",
       "views": {
@@ -1175,7 +1175,7 @@
             "run": "01a24a94-de80-7006-8001-000000000000",
             "project": "01a1b016-1680-7003-8001-000000000000",
             "state": "waiting",
-            "since": "2026-12-06T09:20:00.000Z",
+            "since": "2026-12-06T09:59:00.000Z",
             "idle_for": null,
             "cache": {
               "warm": true,
@@ -1502,7 +1502,7 @@
             "name": "laptop",
             "home": true,
             "state": "online",
-            "seen_at": "2026-12-06T09:55:00.000Z",
+            "seen_at": "2026-12-06T09:59:00.000Z",
             "live_sessions": 2,
             "narrowed_sessions": null,
             "harnesses": [

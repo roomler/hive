@@ -20,10 +20,11 @@
 //!   the second continuing the first under an id of its own, which no rotation started; each with
 //!   a `session.reported` of the source of its start right after the start, which states the
 //!   model and the account that its views show;
-//! - three needs-you items, raised after every other event: the permission that `editor-1` waits
-//!   for, which waits in the inbox; a used-up account of no run, which the person answered; and
+//! - four needs-you items, raised after every other event: the permission that `editor-1` waits
+//!   for, which waits in the inbox; a used-up account of no run, which the person answered;
 //!   `coordinator` of `ep-7`, done and awaiting the person, who put it aside until after the last
-//!   checkpoint;
+//!   checkpoint; and a question that `editor-1` asks with its choices beside its permission, which
+//!   Hive raises as the permission of the tool that asks it, and which the person answers in words;
 //! - two placements that the router decided: one at the level `shadow`, for `editor-1`, held to
 //!   nothing beside the router, and one at the level `advise`, for the second session of `promo-3`,
 //!   with its limits: a budget lowered its tier, and an account that is used up was left out;
@@ -47,6 +48,7 @@
 //! module, and the diff is what a review reads. The module doc of [`super`] names the commands that
 //! make everything again that follows from `hive-core`.
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use hive_api::contract::cost::{CostAmounts, CostLine};
@@ -85,6 +87,7 @@ use hive_core::spine::{
     Trigger, TurnEndCause,
 };
 use hive_core::time::{Duration, Timestamp};
+use sha2::{Digest as _, Sha256};
 
 use super::golden::{AgentUses, Checkpoint, FORMAT, GoldenViews, InstallationFacts, Views};
 
@@ -366,6 +369,38 @@ fn made(id: EventId, minute: i64, place: Place, data: impl Into<Data>) -> Event 
 /// A body of the seed log, named by a hexadecimal digit: its reference, which no store resolves.
 fn body(letter: char) -> BodyRef {
     BodyRef::try_from(format!("sha256:{}", letter.to_string().repeat(64))).expect("a body")
+}
+
+/// The words of the question of `editor-1`, as the daemon of Hive raises such a call of Claude Code: a
+/// sentence, and in the last line the call as it was asked, with each question and its choices.
+pub(super) const ASKED: &str = concat!(
+    "A session asks the person a question with the tool AskUserQuestion, for this call:\n",
+    r#"{"questions":[{"question":"Which voice reads the closing words?","header":"Voice","#,
+    r#""options":[{"label":"The narrator","description":"The voice of the rest of the film."},"#,
+    r#"{"label":"The guest","description":"A second voice, which needs a new recording."}],"#,
+    r#""multiSelect":false}]}"#,
+);
+
+/// The options of that question, each with what choosing it does. The first takes the words of the person,
+/// and a client knows a question by its one word.
+pub(super) const ASKED_OPTIONS: [(&str, &str); 2] = [
+    (
+        "answer",
+        "The words of the person go to the session as the answer to its question.",
+    ),
+    (
+        "deny",
+        "The question goes unanswered, and the session is told so.",
+    ),
+];
+
+/// The body whose bytes are `words`, by their hash, as a store names it.
+pub(super) fn words_body(words: &str) -> BodyRef {
+    let mut name = String::from("sha256:");
+    for byte in Sha256::digest(words) {
+        let _ = write!(name, "{byte:02x}");
+    }
+    BodyRef::try_from(name).expect("a hash names a body")
 }
 
 /// The model and the account that each session of the seed runs with, by the session: what a
@@ -890,7 +925,9 @@ pub fn events() -> Vec<String> {
     // id, so that every position before them stays: editor-1 asks for its permission to write,
     // which waits; an account of the installation is used up, outside any run, and the person
     // answers it; and coordinator of ep-7 is done and awaits the person, who puts it aside until
-    // after the last checkpoint. None is a question, so no session waits on one.
+    // after the last checkpoint. Then editor-1 asks a question with its choices, in a call beside the one
+    // that waits for its permission: a harness asks it as the permission of a tool, so its item is one, and
+    // no session waits on an item of the kind question.
     let asked = permission_asked.expect("the seed log asks for a permission");
     let ep7_place = |agent: AgentId, session: SessionId| {
         hive.clone().run(ids.ep7).agent(agent).session(session)
@@ -902,15 +939,16 @@ pub fn events() -> Vec<String> {
     let permission_item = NeedsYouId::new(at(56), random(10, 1));
     let limit_item = NeedsYouId::new(at(57), random(10, 2));
     let done_item = NeedsYouId::new(at(58), random(10, 3));
+    let question_item = NeedsYouId::new(at(59), random(10, 4));
     let raised = |id: NeedsYouId,
                   kind: NeedsYouKind,
-                  question: char,
+                  question: BodyRef,
                   options: Vec<NeedsYouOption>,
                   recommended: Option<u32>| {
         RaisedItem::new(RaisedItemFields {
             id,
             kind,
-            question: body(question),
+            question,
             options,
             recommended,
             deadline: None,
@@ -925,7 +963,7 @@ pub fn events() -> Vec<String> {
             raised(
                 permission_item,
                 NeedsYouKind::Permission { request: asked },
-                'a',
+                body('a'),
                 vec![option('b', 'c'), option('d', 'e')],
                 Some(0),
             ),
@@ -945,7 +983,7 @@ pub fn events() -> Vec<String> {
                     }),
                     window: Some(LimitWindow::FiveHour {}),
                 },
-                'f',
+                body('f'),
                 vec![option('b', '1')],
                 Some(0),
             ),
@@ -960,7 +998,13 @@ pub fn events() -> Vec<String> {
             next(58),
             58,
             ep7_place(ids.coordinator, ids.s1),
-            raised(done_item, NeedsYouKind::Done {}, '2', Vec::new(), None),
+            raised(
+                done_item,
+                NeedsYouKind::Done {},
+                body('2'),
+                Vec::new(),
+                None,
+            ),
         ),
         made(
             next(59),
@@ -984,6 +1028,41 @@ pub fn events() -> Vec<String> {
         advised(&ids),
     );
     events.push((advice.at, text(&advice)));
+    // The question of editor-1, drawn after every other id and the last of the log.
+    let asks = made(
+        next(59),
+        59,
+        at_laptop(Source::LaunchStream)
+            .run(ids.ep7)
+            .agent(ids.editor)
+            .session(ids.s2)
+            .turn(ids.t2),
+        permission::Requested {
+            harness_id: None,
+            tool: external("AskUserQuestion"),
+            class: None,
+        },
+    );
+    let question = made(
+        next(59),
+        59,
+        ep7_place(ids.editor, ids.s2).turn(ids.t2),
+        raised(
+            question_item,
+            NeedsYouKind::Permission { request: asks.id },
+            words_body(ASKED),
+            ASKED_OPTIONS
+                .map(|(text, then)| NeedsYouOption {
+                    text: words_body(text),
+                    then: words_body(then),
+                })
+                .to_vec(),
+            None,
+        ),
+    );
+    for event in [asks, question] {
+        events.push((event.at, text(&event)));
+    }
     events.sort_by_key(|(at, _)| *at);
     events.into_iter().map(|(_, text)| text).collect()
 }
@@ -1659,7 +1738,8 @@ fn sessions(ids: &Ids, stage: Stage) -> Vec<SessionView> {
         run: ids.ep7,
         project: ids.media,
         state: SessionState::Waiting,
-        since: at(20),
+        // The question that it asks at the end of the log waits as its permission does.
+        since: at(if stage == Stage::End { 59 } else { 20 }),
         idle_for: None,
         cache: Some(CacheView {
             warm: true,
@@ -1856,7 +1936,7 @@ fn nodes(ids: &Ids, stage: Stage) -> Vec<NodeView> {
     let (laptop, spare) = match stage {
         Stage::Empty => (seen(None, 0, false), seen(None, 0, false)),
         Stage::Middle => (seen(Some(at(22)), 2, true), seen(None, 0, false)),
-        Stage::End => (seen(Some(at(55)), 2, true), seen(Some(at(41)), 0, true)),
+        Stage::End => (seen(Some(at(59)), 2, true), seen(Some(at(41)), 0, true)),
     };
     let node = |node, text: &str, home, (state, seen_at, live_sessions, harnesses)| NodeView {
         node,

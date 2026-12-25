@@ -20,7 +20,7 @@ Nothing needs you.
 -- hive sessions (0)
 No session.
 -- hive events (0)
---after m1-121186367ddcf583.0 goes on from here.
+--after m1-49745e0a6b010cbf.0 goes on from here.
 -- hive cost (0)
         cost   requests  cold starts
  total  $0.00         0            0  $0.00
@@ -93,7 +93,7 @@ flowchart TB
 2026-12-06T09:20:00Z  permission.requested       run 01a24a94  session 01a24a9f
 2026-12-06T09:21:00Z  account.limit_observed
 2026-12-06T09:22:00Z  account.limit_observed
---after m1-121186367ddcf583.17 goes on from here.
+--after m1-49745e0a6b010cbf.17 goes on from here.
 -- hive cost (0)
         cost   requests  cold starts
  total  $0.51         2            2  $0.51
@@ -135,10 +135,10 @@ decided for its start 14m ago, at shadow: reported, and nothing changed
   node      laptop             as decided
 -- hive tasks (0)
 No task.
-== after 57 ==
+== after 59 ==
 -- hive status (0)
  HIVE  laptop, 2 nodes online, projects: all                    Sun 6 Dec  10:00
- needs you  1  editor-1     media/ep-7  waiting 40m      cold in 15m
+ needs you  1  editor-1     media/ep-7  waiting 1m       cold in 15m
             2  coordinator  media/ep-7  idle for you 5m  cold in 5m
  runs       1 live, 3 ended today
             ep-7  media  needs you (2)  1h00m  $0.51
@@ -154,6 +154,20 @@ No task.
        then | The agent takes option 1.
     2. | Option 2
        then | The agent takes option 2.
+    1 blocked
+ 4  editor-1     media/ep-7  permission          1m  cold in 15m
+    | A session asks the person a question with the tool AskUserQuestion, for
+    :  this call:
+    | {"questions":[{"question":"Which voice reads the closing
+    :  words?","header":"Voice","options":[{"label":"The
+    :  narrator","description":"The voice of the rest of the
+    :  film."},{"label":"The guest","description":"A second voice, which needs a
+    :  new recording."}],"multiSelect":false}]}
+    1. | answer
+       then | The words of the person go to the session as the answer to its
+            :  question.
+    2. | deny
+       then | The question goes unanswered, and the session is told so.
     1 blocked
  3  coordinator  media/ep-7  done, awaiting you  2m  cold in 5m
     | The agent finished its turn. What is next?
@@ -179,7 +193,7 @@ flowchart TB
  1  00000000  coordi~  promo-3   g2   laptop              $0.00  ended 11m
  2  00000000  coordi~  promo-3   g1   laptop              $0.00  ended 14m
  3  00000000  cutter   trailer~  g1   spare   $0.00 +1 unpriced  ended 19m
- 4  00000000  editor~  ep-7      g1   laptop              $0.09  waiting 40m
+ 4  00000000  editor~  ep-7      g1   laptop              $0.09  waiting 1m
  5  00000000  coordi~  ep-7      g1   laptop              $0.42  idle for you 5m
 -- hive events (0)
 2026-12-06T09:00:00Z  run.started                run 01a24a94
@@ -233,7 +247,9 @@ flowchart TB
 2026-12-06T09:58:00Z  needs_you.answered
 2026-12-06T09:58:00Z  needs_you.raised           run 01a24a94  session 01a24a96
 2026-12-06T09:59:00Z  needs_you.deferred         run 01a24a94
---after m1-121186367ddcf583.57 goes on from here.
+2026-12-06T09:59:00Z  permission.requested       run 01a24a94  session 01a24a9f
+2026-12-06T09:59:00Z  needs_you.raised           run 01a24a94  session 01a24a9f
+--after m1-49745e0a6b010cbf.59 goes on from here.
 -- hive cost (0)
         cost               requests  cold starts
  total  $0.51 +1 unpriced         3            2  $0.51
