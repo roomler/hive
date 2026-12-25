@@ -1753,7 +1753,7 @@ fn a_launch_an_interrupt_and_a_stop_of_a_process_of_a_session_are_refused() {
                     let (harnesses, refused) =
                         judged(&hubbed, credential, path, whose).expect("it is asked");
                     assert_eq!(harnesses, 1, "{case}");
-                    // A browser on another machine, which stops a session and launches none.
+                    // A browser on another machine, whose stop is taken and whose launch is not.
                     let says = match whose {
                         Whose::Untold(why) if by_a_page && *command != "launch" => match why {
                             Untold::Gone | Untold::Ended => Some("Send it again."),
@@ -2287,6 +2287,60 @@ fn a_launched_session_that_counts_as_ended_with_the_system_is_told_by_its_keeper
         (hubbed.hub).serving_in_place_of_the_server(Box::new(Asks));
         let harnesses = hubbed.hub.asks_whose(&asked, b"").expect("it is asked");
         let named: Vec<_> = harnesses.iter().map(|(session, _)| *session).collect();
+        assert_eq!(named, [session], "{path}: the climb looks for its process");
+    }
+}
+
+/// After a start of the daemon a session that Hive launched is told by the record of its keeper, whatever a
+/// request is for that only the person makes: what it left running gets no code, no page and no conversation, and
+/// answers for no other session. Each question is the first of its hub, as one look at the records is kept.
+#[test]
+fn every_question_of_whose_a_request_is_asks_the_records_of_the_keepers() {
+    use hive_api::contract::door::Asked;
+
+    let home = Home::new("asked-by-a-keeper").expect("a home of the test");
+    let another = SessionId::new(at(0), [7; RANDOM_BYTES]);
+    let record = crate::daemon::watch::record_of(41, Some(1));
+    for (method, path) in [
+        ("POST", "/v1/codes".to_owned()),
+        ("POST", "/v1/open".to_owned()),
+        ("GET", "/v1/titles".to_owned()),
+        ("GET", format!("/v1/transcripts/{another}")),
+        ("POST", "/v1/inbox/rules/confirm".to_owned()),
+        ("POST", "/v1/sessions".to_owned()),
+        ("POST", format!("/v1/sessions/{another}/interrupt")),
+        ("POST", format!("/v1/sessions/{another}/stop")),
+        ("POST", format!("/v1/sessions/{another}/prompt")),
+    ] {
+        let (mut hubbed, _) = hubbed(true, None);
+        let runs = Seen::Runs(Process { id: 41, made: 1 });
+        let system = SystemSays(std::sync::Mutex::new(runs), Shown::Open);
+        hubbed.hub.watch_with(Arc::new(system));
+        hubbed.hub.home = Some(home.folder().to_path_buf());
+        asks_by(&mut hubbed, None);
+        let session = of_kind(&hubbed, "session.started")[0]["session"].clone();
+        let session = serde_json::from_value(session).expect("the session");
+        crate::daemon::watch::write_record(home.folder(), session, &record);
+        let token = hubbed.token.clone();
+        let body = if path == "/v1/open" {
+            let made = hubbed.ask("POST", "/v1/codes", &token, &[], b"");
+            assert_eq!(made.status, 201, "a code of the person");
+            let made: Value = serde_json::from_slice(&made.body).expect("the code");
+            serde_json::json!({ "code": made["code"] })
+                .to_string()
+                .into_bytes()
+        } else {
+            Vec::new()
+        };
+        let host = format!("127.0.0.1:{PORT}");
+        let asked = Asked {
+            method,
+            path: &path,
+            headers: &[("Host", host.as_str()), ("Authorization", token.as_str())],
+        };
+        let against = hubbed.hub.asks_whose(&asked, &body);
+        let against = against.unwrap_or_else(|| panic!("{path}: it is asked"));
+        let named: Vec<_> = against.iter().map(|(session, _)| *session).collect();
         assert_eq!(named, [session], "{path}: the climb looks for its process");
     }
 }

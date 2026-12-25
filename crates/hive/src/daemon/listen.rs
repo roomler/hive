@@ -16103,7 +16103,8 @@ mod tests {
     /// read is not asked about. A launch, an interrupt and a stop are refused to a session with either
     /// credential. So a session
     /// may not make itself a page either: the making of a one-time code and its use are refused to
-    /// its processes and to nobody else, a code whose use was refused still opens the person's page,
+    /// its processes and to a sender that the system does not name, a code whose use was refused still
+    /// opens the person's page,
     /// and nothing is asked of a code that does not wait to be used. The way to a page is held so while
     /// steering is off too, since a page reads the conversations then as well.
     #[test]
@@ -16323,7 +16324,8 @@ mod tests {
                         }
                     }
                 }
-                // The way to a page is refused to a process of a session, and to nobody else.
+                // The way to a page is refused to a process of a session, and to a sender that nobody
+                // names, since a session may have left the connection to a child.
                 let code = |words: &str| -> Vec<u8> {
                     let made: serde_json::Value = serde_json::from_str(words).expect("a code");
                     serde_json::json!({ "code": made["code"] })
@@ -16331,30 +16333,38 @@ mod tests {
                         .into_bytes()
                 };
                 let (status, words) = ask("POST", "/v1/codes", &token, Vec::new(), known).await;
-                if of_a_session {
+                let no_way = if of_a_session {
+                    Some("Run hive open in a terminal")
+                } else {
+                    nobodys.then_some("Run hive open again")
+                };
+                if let Some(says) = no_way {
                     assert_eq!(status, 403, "a code, {case}: {words}");
-                    assert!(
-                        words.contains("Run hive open in a terminal"),
-                        "{case}: {words}"
-                    );
+                    assert!(words.contains(says), "a code, {case}: {words}");
                 } else {
                     assert_eq!(status, 201, "a code, {case}: {words}");
                 }
                 let (status, words) = ask("POST", "/v1/codes", &token, Vec::new(), false).await;
                 assert_eq!(
-                    status, 201,
+                    status, 403,
                     "a code of one that nobody names, {case}: {words}"
                 );
+                assert!(words.contains("Run hive open again"), "{case}: {words}");
+                let (status, words) = of_the_person(&hub, "/v1/codes", &token, b"");
+                assert_eq!(status, 201, "a code of the person, {case}: {words}");
                 let code = code(&words);
-                if of_a_session {
+                let nobody = Some("Run hive open again");
+                for (known, says) in [(false, nobody), (known, no_way)] {
+                    let Some(says) = says else { continue };
                     let (status, words) = ask("POST", "/v1/open", "", code.clone(), known).await;
                     assert_eq!(status, 403, "the use of a code, {case}: {words}");
-                    assert!(
-                        words.contains("Run hive open in a terminal"),
-                        "{case}: {words}"
-                    );
+                    assert!(words.contains(says), "the use of a code, {case}: {words}");
                 }
-                let (status, words) = ask("POST", "/v1/open", "", code.clone(), false).await;
+                let (status, words) = if no_way.is_some() {
+                    of_the_person(&hub, "/v1/open", "", &code)
+                } else {
+                    ask("POST", "/v1/open", "", code.clone(), known).await
+                };
                 assert_eq!(
                     status, 200,
                     "a code whose use was refused opens, {case}: {words}"
@@ -16398,6 +16408,8 @@ mod tests {
             assert_eq!(status, 403, "a code of a session, steering is off: {words}");
             assert!(words.contains("a process of a session"), "{words}");
             let (status, words) = ask("/v1/codes", &token, Vec::new(), false).await;
+            assert_eq!(status, 403, "a code of nobody, steering is off: {words}");
+            let (status, words) = of_the_person(&hub, "/v1/codes", &token, b"");
             assert_eq!(
                 status, 201,
                 "a code of the person, steering is off: {words}"
@@ -16409,7 +16421,7 @@ mod tests {
                 status, 403,
                 "the code in a session, steering is off: {words}"
             );
-            let (status, words) = ask("/v1/open", "", code.into_bytes(), false).await;
+            let (status, words) = of_the_person(&hub, "/v1/open", "", code.as_bytes());
             assert_eq!(
                 status, 200,
                 "the page of the person, steering is off: {words}"
@@ -16417,6 +16429,36 @@ mod tests {
             drop(client);
             drop(taken);
         });
+    }
+
+    /// What the hub says to a command with this path, credential and body that comes from the person, as
+    /// the listener hands it on once it judged the sender. It is asked on a thread of its own, since a call
+    /// of the hub may block and the caller stands in a runtime.
+    fn of_the_person<S>(hub: &Mutex<Hub<S>>, path: &str, bearer: &str, body: &[u8]) -> (u16, String)
+    where
+        S: OwnReader + Send + 'static,
+        S::Reader: Reader + Send + Sync + 'static,
+    {
+        let host = format!("127.0.0.1:{PORT}");
+        let mut headers = vec![("Host", host.as_str())];
+        if !bearer.is_empty() {
+            headers.push(("Authorization", bearer));
+        }
+        let request = Request {
+            method: "POST",
+            path,
+            query: "",
+            headers: &headers,
+            body,
+        };
+        let answer = thread::scope(|scope| {
+            let asked = scope.spawn(|| lock(hub).handle(&request));
+            asked.join().expect("the hub answers")
+        });
+        (
+            answer.status,
+            String::from_utf8_lossy(&answer.body).into_owned(),
+        )
     }
 
     /// The connection of a request on a connection that the listener took, as the handler finds
@@ -16430,7 +16472,8 @@ mod tests {
     }
 
     /// The daemon asks the system once whose a request is where it names the program that sent it, and once
-    /// more where it names nobody, as of a program that left its connection to a child under the look.
+    /// more where it names nobody, as of a program that left its connection to a child under the look. A
+    /// request for a page whose connection is gone at both looks is refused.
     #[test]
     fn a_request_that_nobody_is_seen_to_send_is_looked_at_twice() {
         let home = TestHome::new("looked-at-twice").expect("a home of the test");
@@ -16438,7 +16481,7 @@ mod tests {
         let runtime = runtime_of_the_test();
         for (goes, status, looks) in [
             (false, StatusCode::CREATED, 1),
-            (true, StatusCode::CREATED, 2),
+            (true, StatusCode::FORBIDDEN, 2),
         ] {
             let (client, taken) = runtime.block_on(async {
                 let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0));
