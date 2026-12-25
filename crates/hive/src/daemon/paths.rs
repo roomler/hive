@@ -12,6 +12,9 @@
 //!   the hooks of the type `http`, or forgets it (`hook_key.rs`).
 //! - `POST /daemon/code` takes the token of `api.json`, and says whether a page handed in a one-time
 //!   code (`opened.rs`).
+//! - `GET /daemon/steer` takes the token of `api.json`, and says how the setting steer stands.
+//!   `POST /daemon/steer/on` and `POST /daemon/steer/off` take it as well, from the person alone, and
+//!   turn it (`steered.rs`).
 //! - `GET /`, `GET /ui/<path>` and `GET /assets/<file>` take nothing, and the web UI answers them
 //!   (`ui.rs`).
 //!
@@ -71,6 +74,15 @@ pub const HOOK_KEY: &str = "/daemon/hook-key";
 /// The path that says whether a one-time code was used.
 pub const CODE: &str = "/daemon/code";
 
+/// The path that says how the setting steer stands.
+pub const STEER: &str = "/daemon/steer";
+
+/// The path that turns the setting steer on.
+pub const STEER_ON: &str = "/daemon/steer/on";
+
+/// The path that turns the setting steer off.
+pub const STEER_OFF: &str = "/daemon/steer/off";
+
 /// One request of each kind of path of the daemon's own, by its method and its path: what a test of
 /// the door asks beside every route of the document, so that the door holds every path that the
 /// daemon answers. A test holds the list to every kind of [`Own`].
@@ -81,6 +93,9 @@ pub const EXAMPLES: &[(&str, &str)] = &[
     ("POST", STOP),
     ("POST", HOOK_KEY),
     ("POST", CODE),
+    ("GET", STEER),
+    ("POST", STEER_ON),
+    ("POST", STEER_OFF),
     ("GET", "/"),
     ("GET", "/ui/runs"),
     ("GET", "/assets/index.js"),
@@ -112,6 +127,11 @@ pub enum Own<'a> {
     HookKey,
     /// Whether a one-time code was used.
     Code,
+    /// The setting steer.
+    Steer {
+        /// What the path turns it to, or `None` for the one that says how it stands.
+        turn: Option<bool>,
+    },
     /// A page of the web UI.
     Page {
         /// The path, as it came.
@@ -140,6 +160,15 @@ impl<'a> Own<'a> {
         }
         if path == CODE {
             return Some(Self::Code);
+        }
+        for (steer, turn) in [
+            (STEER, None),
+            (STEER_ON, Some(true)),
+            (STEER_OFF, Some(false)),
+        ] {
+            if path == steer {
+                return Some(Self::Steer { turn });
+            }
         }
         if path == "/" || path.starts_with("/ui/") || path.starts_with("/assets/") {
             return Some(Self::Page { path });
@@ -186,11 +215,14 @@ mod tests {
             Own::StatusLine { .. } => 4,
             Own::HookKey => 5,
             Own::Code => 6,
+            Own::Steer { turn: None } => 7,
+            Own::Steer { turn: Some(true) } => 8,
+            Own::Steer { turn: Some(false) } => 9,
         }
     }
 
     /// The kinds of [`kind`].
-    const KINDS: usize = 7;
+    const KINDS: usize = 10;
 
     #[test]
     fn every_kind_of_path_of_the_daemons_own_has_an_example() {
@@ -198,9 +230,10 @@ mod tests {
         for (method, path) in EXAMPLES {
             let own = Own::of(path).unwrap_or_else(|| panic!("{method} {path} is no own path"));
             seen[kind(own)] = true;
+            let reads = matches!(own, Own::Page { .. } | Own::Steer { turn: None });
             assert_eq!(
                 *method,
-                if own.takes_the_token() { "POST" } else { "GET" },
+                if reads { "GET" } else { "POST" },
                 "{path} is asked with the method that it takes"
             );
         }

@@ -105,9 +105,10 @@ use super::launched::part::KEEP;
 use super::listen::{self, Config, HomeHeld};
 use super::lock::HomeLock;
 use super::logs::{LOG_FILE, LOGS};
-use super::paths::STOP;
+use super::paths::{STEER, STOP};
 use super::sources::{SystemClock, SystemEntropy, pause};
 use super::starting::{self, Word};
+use super::steered::{self, Told};
 use crate::cli::client::{Client, NoPort, NotTheDaemon, Silent};
 
 /// What `hive daemon` prints where it does not know its words.
@@ -1466,15 +1467,23 @@ fn asked_to_stop(home: &Path) -> Option<NotAsked> {
 }
 
 /// `hive daemon status`: names the daemon of the home that answers, and ends with
-/// [`NOT_RUNNING`] where none does. It says of one that starts that it starts, and how far it is.
+/// [`NOT_RUNNING`] where none does. It says of one that starts that it starts, and how far it is, and
+/// how the setting steer stands where the person ever turned it.
 fn status(home: &Path, output: &mut dyn Write, errors: &mut dyn Write) -> ExitCode {
-    if let Some((_, installation)) = answering(home) {
+    if let Some((client, installation)) = answering(home) {
         let _ = writeln!(
             output,
             "hive daemon: runs in {}, {}",
             home.display(),
             named(home, &installation)
         );
+        if let Ok(answered) = client.ask("GET", STEER, b"", ASK_WAIT)
+            && answered.status == 200
+            && let Some(Told { says, advice }) = steered::told(&answered.body)
+        {
+            let advice = advice.map_or_else(String::new, |advice| format!(". {advice}"));
+            let _ = writeln!(output, "hive daemon: {says}{advice}");
+        }
         return ExitCode::SUCCESS;
     }
     let _ = match starting::word(home) {

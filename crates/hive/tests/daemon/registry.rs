@@ -163,13 +163,18 @@ impl Serving {
 
     /// The status and the body of the answer to `GET target`, read whole.
     fn get(&self, target: &str) -> (u16, Value) {
+        self.ask("GET", target)
+    }
+
+    /// The status and the body of the answer to `method target` with no body, read whole.
+    fn ask(&self, method: &str, target: &str) -> (u16, Value) {
         let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.file.port))
             .unwrap_or_else(|why| panic!("no connection to the daemon of the test: {why}"));
         stream.set_read_timeout(Some(WAIT)).expect("a timeout");
         stream.set_write_timeout(Some(WAIT)).expect("a timeout");
         write!(
             stream,
-            "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             self.file.port,
             self.file.token.as_str()
         )
@@ -1131,19 +1136,28 @@ fn a_table_of_rules_that_the_start_could_not_write_is_written_by_a_later_scan() 
 }
 
 /// The rule that keeps the answers to the items of the inbox with the person stands in the list
-/// of the daemon where the door says that the setting steer is on, which is where the daemon
-/// takes such answers, and nowhere else. So the setting cannot go on without the rule.
+/// of the daemon where its door says that the setting steer is on, which is where the daemon
+/// takes such answers, and nowhere else. So the setting does not go on without the rule: a turn
+/// on changes neither before the next start, and that start both. A turn off holds at once, and the
+/// rule, which only refuses, stays until the next start.
 #[test]
-fn the_rule_of_the_answers_is_in_force_where_the_door_says_that_steer_is_on() {
-    let serving = Serving::start(Home::new("registry-answers").expect("a home of the test"));
-    let steer = serving
-        .hub
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .door()
-        .steer;
+fn the_rule_of_the_answers_goes_on_with_steer_and_never_after_it() {
+    let mut serving = Serving::start(Home::new("registry-answers").expect("a home of the test"));
     let rule = hive_rules::guard::answers::NAME.to_owned();
-    assert_eq!(serving.in_force().contains(&rule), steer);
-    assert_eq!(serving.published().contains(&rule), steer);
+    let holds = |serving: &Serving| {
+        let hub = serving.hub.lock().unwrap_or_else(PoisonError::into_inner);
+        let steer = hub.door().steer;
+        drop(hub);
+        assert_eq!(serving.in_force().contains(&rule), steer, "the list");
+        assert_eq!(serving.published().contains(&rule), steer, "the table");
+        steer
+    };
+    for on in [false, true] {
+        assert_eq!(holds(&serving), on);
+        let (status, said) = serving.ask("POST", hive::daemon::paths::STEER_ON);
+        assert_eq!(status, 200, "steer is turned on: {said}");
+        assert_eq!(holds(&serving), on, "the daemon that runs holds it");
+        serving = serving.restarted();
+    }
     serving.stop();
 }

@@ -23,6 +23,7 @@ use crate::daemon::hub::testing::{Hubbed, code, hub_with};
 use crate::daemon::inbox::sender::{Learns, Unsure};
 use crate::daemon::live::{Place, WORKS_MOST};
 use crate::daemon::parts::Serve;
+use crate::daemon::paths;
 use crate::daemon::served::{Aside, Command, Decided, Frames, Next, Reply, Serving};
 use crate::daemon::sources::{Process, Seen, Shown, seen};
 use crate::daemon::watch::{HARNESS_PROCESS, Processes, Watched};
@@ -1663,7 +1664,7 @@ fn the_door_tells_by_the_route_what_only_the_person_does() {
                     headers: sent(route.id),
                 };
                 let passed = admit(hubbed.hub.door(), &asked);
-                passed.is_ok_and(|passed| hubbed.hub.for_the_person(&passed.reach()))
+                passed.is_ok_and(|passed| hubbed.hub.for_the_person(&passed))
             })
             .map(|route| route.id)
             .collect();
@@ -1967,4 +1968,41 @@ fn a_process_of_a_session_reads_no_conversation_over_its_connection() {
         let _ = child.wait();
     }
     assert!(ended, "the child ends once its connection closed");
+}
+
+/// The socket asks the system whose a turn of the setting steer is, on and off, while the setting is
+/// off: once this process is named as the harness of a session, its own connection turns nothing. Before
+/// that it is taken for the person's.
+#[test]
+fn a_process_of_a_session_turns_steer_over_no_connection() {
+    let daemon = Daemon::start(Bounds::DAEMON, false);
+    lock(&daemon.hub).watch_with(Arc::new(Mine(Shown::Open)));
+    let turns = [paths::STEER_ON, paths::STEER_OFF];
+    for path in turns {
+        let (status, body) = daemon.ask("POST", path, "", "");
+        assert_eq!(status, 200, "{path} of the person: {body}");
+    }
+    let mine = std::process::id();
+    let named = format!("{HARNESS_PROCESS}: {mine}\r\nContent-Type: application/json\r\n");
+    let start = session_start("mine");
+    let (status, body) = daemon.ask("POST", "/hooks/claude-code", &named, &start);
+    assert_eq!(status, 200, "{body}");
+    for path in turns {
+        let (status, body) = daemon.ask("POST", path, "", "");
+        assert_eq!(status, 422, "{path} of a session: {body}");
+        assert!(
+            body.contains("only the person turns steer"),
+            "{path}: {body}"
+        );
+        assert!(
+            body.contains(&format!("the process {mine}")),
+            "{path}: {body}"
+        );
+    }
+    let (status, body) = daemon.ask("GET", paths::STEER, "", "");
+    assert_eq!(
+        status, 200,
+        "how it stands is not the person's alone to ask: {body}"
+    );
+    daemon.stops();
 }

@@ -205,7 +205,7 @@ use hive_adapter::{
 use hive_api::contract::command::{Accepted, COMMAND, command_id};
 use hive_api::contract::cursor::{AnyUuid, Cursor};
 use hive_api::contract::door::{
-    Admitted, Asked, Door, OpenRequest, Reached, Token, admit, headers, read_body,
+    Admitted, Asked, Door, OpenRequest, Passed, Reached, Token, admit, headers, read_body,
 };
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::findings::FindingView;
@@ -314,6 +314,7 @@ use super::sources::Hand;
 use super::spool::{self, Note};
 use super::stamp::{SEED_BYTES, STAMP, Sources, Stamp, StampClock, StampEntropy};
 use super::starting::Starting;
+use super::steered::{self, NotTurned};
 use super::taken::Taken;
 use super::telemetry::{
     self, NotReceived, PART_RECORDS, Received, Receiver, Signal, TELEMETRY_MOST,
@@ -510,6 +511,11 @@ pub struct Hub<S: Store> {
     /// (those of [`launch::COMMANDS`] but [`launch::MESSAGE`]), once the part that holds those
     /// sessions gave it (`served.rs`, A part that controls sessions).
     steered: Option<Box<dyn Serve>>,
+    /// How long the start of the daemon took ([`Hub::started_in`]).
+    start_took: Option<Duration>,
+    /// Whether the person turned steer off in this daemon ([`Hub::steer`]). An answer of the person or of
+    /// a standing rule is written under its lock, so none is written after the turn.
+    withdrawn: Arc<Mutex<bool>>,
     /// The resources of the server of phase 1 whose routes go to the `Serve` that names them all
     /// the same: none but in a test of `served.rs`, where a route of phase 1 stands in for the
     /// route of a command, as the server serves every resource of phase 1.
@@ -1149,6 +1155,9 @@ enum Took {
     /// What the standing rules asked of the writer ([`Hub::settle_rules`]): the body of a
     /// confirmation with its text, where they asked for one.
     Rules(Option<(BodyRef, Option<String>)>),
+    /// How the setting steer stands, after its turn where the request was one, or why it was not turned
+    /// (`steered.rs`).
+    Steer(Result<steered::Stands, NotTurned>),
     /// A command by its id, and what its job decided, or what the ledger kept of it
     /// (`served.rs`).
     Command { id: AnyUuid, decided: Decided },
@@ -1237,6 +1246,8 @@ pub struct Waiting {
     answered: oneshot::Receiver<Result<Took, StoreError>>,
     /// The harness of a hook that the key of the hooks admitted.
     by_key: Option<String>,
+    /// Whether the job writes that the person turned steer off ([`Hub::steer`]).
+    turns_off: bool,
     /// The log, to read ahead of the lock of the hub once the job is kept (`ahead.rs`), where the
     /// store went to a keeper.
     ahead: Option<Arc<Ahead>>,
@@ -1254,6 +1265,8 @@ pub struct Kept(Result<Took, NotWritten>, Option<Along>);
 struct Along {
     /// The harness of a hook that the key of the hooks admitted.
     by_key: Option<String>,
+    /// Whether the job wrote that the person turned steer off.
+    turns_off: bool,
     /// The end of the log as it was read ahead of the lock of the hub since the job was kept, where
     /// it was (`ahead.rs`).
     through: Option<Position>,
@@ -1314,9 +1327,9 @@ impl Waiting {
                 .flatten(),
             None => None,
         };
-        let by_key = self.by_key;
         let along = Along {
-            by_key,
+            by_key: self.by_key,
+            turns_off: self.turns_off,
             through,
             followed: false,
         };
@@ -1330,6 +1343,7 @@ impl Waiting {
         let ahead = self.ahead.filter(|_| given.is_ok());
         let along = Along {
             by_key: self.by_key,
+            turns_off: self.turns_off,
             through: ahead.and_then(|ahead| ahead.read()),
             followed: false,
         };
@@ -1360,6 +1374,7 @@ impl std::fmt::Debug for Took {
             Self::Written => "Written",
             Self::Read(..) => "Read",
             Self::Rules(_) => "Rules",
+            Self::Steer(_) => "Steer",
             Self::Lost => "Lost",
             Self::Timers(_) => "Timers",
             Self::Fell => "Fell",
@@ -1547,6 +1562,7 @@ struct Switched {
     sanitizer: Arc<dyn Sanitizer>,
     standing: items::Standing,
     clock: Arc<dyn Clock>,
+    withdrawn: Arc<Mutex<bool>>,
 }
 
 /// Adds to the events of an observation the reports of what its requests for a permission would do,
@@ -1590,6 +1606,7 @@ fn inboxed<S: Store>(
         sanitizer,
         standing,
         clock,
+        withdrawn,
     }) = switched
     else {
         return Ok(Vec::new());
@@ -1667,6 +1684,11 @@ fn inboxed<S: Store>(
         viewed.catch_up(writer, view)?;
     }
     if !by_tick {
+        return Ok(appended);
+    }
+    // Held to the end, so that a turn off waits for the write and no rule answers after it.
+    let withdrawn = lock(withdrawn);
+    if *withdrawn {
         return Ok(appended);
     }
     let taken = items::rule_takes(&viewed.inbox, (standing, &viewed.tree), now, &words)
@@ -2102,6 +2124,8 @@ where
             opened: Used::default(),
             serves: parts::serves(),
             steered: None,
+            start_took: None,
+            withdrawn: Arc::default(),
             handed: Vec::new(),
             commands: Arc::default(),
             once,
@@ -2240,12 +2264,13 @@ where
 
     /// What a job of the writer needs for the inbox where the installation's setting steer is on
     /// ([`Door::steer`]), which switches on what the daemon does for the needs-you items of phase 2
-    /// (`inbox.rs`), and `None` where it is off, as no daemon of this build turns it on.
+    /// (`inbox.rs`), and `None` where it is off, as it is until the person turns it on (`steered.rs`).
     fn inbox(&self) -> Option<Switched> {
         self.door.steer.then(|| Switched {
             sanitizer: Arc::clone(&self.sanitizer),
             standing: self.standing.clone(),
             clock: Arc::clone(&self.clock),
+            withdrawn: Arc::clone(&self.withdrawn),
         })
     }
 
@@ -2522,6 +2547,7 @@ where
         Ok(Waiting {
             answered,
             by_key: None,
+            turns_off: false,
             ahead,
         })
     }
@@ -3636,6 +3662,9 @@ where
                     request.query,
                     request.body,
                 )),
+                Own::Steer { turn } => {
+                    self.steer(passed.method(), turn, request.query, request.body)
+                }
                 Own::Page { .. } => unreachable!("a page is served before the door's answer"),
             };
         }
@@ -3683,6 +3712,7 @@ where
             body: request.body,
         };
         if let Some((serve, route)) = self.served_by(&reached) {
+            let by_steer = !serve.stands(false);
             let actor = match &reached {
                 Reached::Credential { actor, .. } => Some(actor),
                 _ => None,
@@ -3725,10 +3755,15 @@ where
             return match reply {
                 Reply::Whole(answer) if once::ACTS.contains(&route.id) => {
                     let conflict = server::refuse(ErrorCode::CommandConflict);
-                    self.command(request, route.id, Command::refused(answer, conflict))
+                    self.command(
+                        request,
+                        route.id,
+                        Command::refused(answer, conflict),
+                        by_steer,
+                    )
                 }
                 Reply::Whole(answer) => Served::Whole(answer),
-                Reply::Command(command) => self.command(request, route.id, command),
+                Reply::Command(command) => self.command(request, route.id, command, by_steer),
                 Reply::Aside(aside) => Served::Aside(aside, self.room.of(route.id)),
                 Reply::Reading(reading) => Served::Reading(reading, self.room.of(route.id)),
             };
@@ -3809,8 +3844,15 @@ where
     /// commands by its id (`served.rs`, A command): the wait for what it decided, which
     /// [`Hub::answer_kept`] answers `202` once it is kept, or the answer at once to a command
     /// without its id, or whose job the keeper does not take. The command of a `route` that acts each
-    /// time that it runs is judged by the file of the home as well (`once.rs`).
-    fn command(&mut self, request: &Request<'_>, route: &str, command: Command) -> Served {
+    /// time that it runs is judged by the file of the home as well (`once.rs`). One that is taken
+    /// `by_steer` alone is refused where the person turned steer off before its job.
+    fn command(
+        &mut self,
+        request: &Request<'_>,
+        route: &str,
+        command: Command,
+        by_steer: bool,
+    ) -> Served {
         let Some(id) = request
             .headers
             .iter()
@@ -3842,11 +3884,18 @@ where
         let began: Arc<Mutex<Option<Option<EventId>>>> = Arc::default();
         let (ends, begins) = (once.clone(), Arc::clone(&began));
         let (unwritten, unended) = (self.diagnostics.clone(), self.diagnostics.clone());
+        let withdrawn = by_steer.then(|| Arc::clone(&self.withdrawn));
         let job = move |writer: &mut S, view: Viewing<S>| {
+            // Held to the end, so that a turn off waits for the write and nothing is answered after it.
+            let withdrawn = withdrawn.as_deref().map(lock);
             let found = lock(&ledger).find(id, sent, at);
             let decided = match found {
                 Found::Again(decided) => decided,
                 Found::Conflict => Decided::Refused(conflict),
+                Found::New if withdrawn.as_deref() == Some(&true) => Decided::Refused(refused(
+                    ErrorCode::CommandRefused,
+                    "Steer was turned off, so nothing goes through Hive into a session. hive steer on turns it on.",
+                )),
                 Found::New => {
                     if let Some((once, drawn)) = once.zip(drawn) {
                         // Where nobody knows, the code is that of a write whose end is not known.
@@ -4380,9 +4429,8 @@ where
     /// and hands what it said to [`Hub::not_the_persons`] and to [`Hub::sender`].
     pub fn asks_whose(&self, asked: &Asked<'_>, body: &[u8]) -> Option<Vec<(SessionId, Held)>> {
         let passed = admit(&self.door, asked).ok()?;
-        let reached = passed.reach();
-        let persons = self.persons(&reached);
-        let asks_sender = self.asks_sender(&reached);
+        let persons = self.persons(&passed);
+        let asks_sender = self.asks_sender(&passed.reach());
         if !asks_sender && !persons?.asked_of_a_page() {
             self.token_of_api_json(asked.headers).ok()?;
         }
@@ -4416,7 +4464,7 @@ where
     /// route then answers. Whose it is comes first, so a session is refused on an item that the view
     /// does not hold as well.
     pub fn not_the_persons(&self, asked: &Asked<'_>, whose: Whose) -> Option<Answer> {
-        let persons = self.persons(&admit(&self.door, asked).ok()?.reach())?;
+        let persons = self.persons(&admit(&self.door, asked).ok()?)?;
         let by_a_page = self.token_of_api_json(asked.headers).is_err();
         if by_a_page && !persons.asked_of_a_page() {
             // It is the person's by its credential, and was asked about for its sender alone.
@@ -4443,6 +4491,8 @@ where
                 NotThePersons::StartUnheld(command, _) => {
                     sender::start_unheld(command, &unheld, self.learns())
                 }
+                // The person sees to all of them at once, and is not sent back for the next one.
+                NotThePersons::SteerUnheld(_) => sender::steer_unheld(&unheld, self.learns()),
                 not => not.refuses(),
             };
             server::problem(&refusal, &[])
@@ -4529,12 +4579,13 @@ where
     /// The live sessions that `persons` is about: the one that asked the item, where the view holds
     /// the item and one asked it, the one that a prompt goes to, for a command that starts a session every
     /// one that may have sent it ([`Hub::may_have_started_one`]), and for a confirmation of the standing
-    /// rules every live one, since any of them may have written the file that declares them.
+    /// rules every live one, since any of them may have written the file that declares them. So it is for a
+    /// turn of the setting steer that turns it on, which any of them may have sent.
     fn about(&self, persons: Persons) -> Vec<SessionId> {
         if persons.starts_a_session() {
             return self.may_have_started_one();
         }
-        if persons == Persons::Rules {
+        if matches!(persons, Persons::Rules | Persons::Steer { on: true }) {
             return self.live();
         }
         let followers = self.projections();
@@ -4545,6 +4596,7 @@ where
             }
             Persons::Prompt(session) => Some(session),
             Persons::Rules
+            | Persons::Steer { .. }
             | Persons::Command(_)
             | Persons::Code
             | Persons::Page
@@ -4582,19 +4634,19 @@ where
             .collect()
     }
 
-    /// Whether `reached` is a command that starts a session, or a route that asks who sent it, which come
+    /// Whether `passed` is a command that starts a session, or a route that asks who sent it, which come
     /// after every hook that the spool holds (`listen.rs`, The serving): the question whose it is looks at
     /// the live sessions, and one whose start waits there is none of them.
-    pub fn comes_after_the_spool(&self, reached: &Reached<'_>) -> bool {
-        self.asks_sender(reached) || (self.persons(reached)).is_some_and(Persons::starts_a_session)
+    pub fn comes_after_the_spool(&self, passed: &Passed<'_>) -> bool {
+        self.asks_sender(&passed.clone().reach())
+            || (self.persons(passed)).is_some_and(Persons::starts_a_session)
     }
 
-    /// Whether the socket asks the system whose a request is that the door passed and that reached
-    /// `reached`: it is for what only the person does or reads. The socket asks this at the door of each
-    /// request and keeps no list of its own, so a route that is named in [`Hub::persons`] is asked about,
-    /// and no other.
-    pub fn for_the_person(&self, reached: &Reached<'_>) -> bool {
-        self.persons(reached).is_some()
+    /// Whether the socket asks the system whose a request is that the door passed as `passed`: it is for what
+    /// only the person does or reads. The socket asks this at the door of each request and keeps no list of
+    /// its own, so what is named in [`Hub::persons`] is asked about, and nothing else.
+    pub fn for_the_person(&self, passed: &Passed<'_>) -> bool {
+        self.persons(passed).is_some()
     }
 
     /// Whether `reached` is a route whose answer depends on who sent the request, by the word of the
@@ -4607,15 +4659,20 @@ where
                 .is_some_and(|(serve, route)| serve.asks_sender(route.id))
     }
 
-    /// What of that which only the person does or reads `reached` is, or `None` for any other route.
+    /// What of that which only the person does or reads `passed` asks for, or `None` for any other request.
     /// While the setting steer is off, an answer, a confirmation of the standing rules, a prompt and the
     /// other commands on a session do nothing, and nobody is asked about them. The way to a page and the
-    /// reading of a conversation stand without it, and so does the question.
+    /// reading of a conversation stand without it, and so does the question. So does the turn of the setting
+    /// itself, which is no command of the contract but a path of the daemon.
     ///
     /// A command that it does not name is let through as the person's. So a test reads the commands of the
     /// contract and is red for one that stands neither here nor in its list of those that nobody is asked about
     /// (`listen/tests/aside.rs`).
-    fn persons(&self, reached: &Reached<'_>) -> Option<Persons> {
+    fn persons(&self, passed: &Passed<'_>) -> Option<Persons> {
+        if let Some(Own::Steer { turn: Some(on) }) = Own::of(passed.path()) {
+            return Some(Persons::Steer { on });
+        }
+        let reached = &passed.clone().reach();
         if self.is_the_persons(reached) {
             return Some(Persons::Conversation);
         }
@@ -4745,6 +4802,129 @@ where
             }),
             Served::Whole(answer) => Served::Whole(self.hook_keys.answered(answer, harness)),
             served => served,
+        }
+    }
+
+    /// Takes how long the start of the daemon took, which the setting steer says beside itself: to turn it
+    /// takes a start.
+    pub fn started_in(&mut self, took: Option<Duration>) {
+        self.start_took = took;
+    }
+
+    /// A path of the setting steer, which passed the door with the token of `api.json`, and a turn of
+    /// which the socket found that it is the person's (`steered.rs`, How it is turned). The log is read,
+    /// and the turn written, by a job of the writer.
+    fn steer(&mut self, method: &str, turn: Option<bool>, query: &str, body: &[u8]) -> Served {
+        let (takes, says) = match turn {
+            Some(_) => (Method::Post, "Steer is turned with POST."),
+            None => (Method::Get, "How steer stands is asked with GET."),
+        };
+        if method != takes.name() {
+            return Served::Whole(server::problem(
+                &Problem::new(ErrorCode::MethodNotAllowed, says),
+                &[takes],
+            ));
+        }
+        if !query.is_empty() {
+            return Served::Whole(refused(
+                ErrorCode::BadParameter,
+                "The setting steer takes no query.",
+            ));
+        }
+        if !body.is_empty() {
+            return Served::Whole(refused(
+                ErrorCode::BadBody,
+                "The setting steer takes no body: its path says all of it.",
+            ));
+        }
+        // Off holds from here on, also where its event is not kept: nothing more is given by a right that
+        // the person takes away. An answer whose job writes now is waited for, and one whose job comes later
+        // is not written. On holds from the next start.
+        let turns_off = turn == Some(false);
+        if turns_off {
+            *lock(&self.withdrawn) = true;
+            self.door.steer = false;
+        }
+        let Some(home) = self.home.clone() else {
+            return Served::Whole(if turns_off {
+                off_not_written(ErrorCode::Internal)
+            } else {
+                server::refuse(ErrorCode::Internal)
+            });
+        };
+        let (node, person) = (self.installation.node, self.installation.person);
+        let (clock, entropy) = (Arc::clone(&self.clock), Arc::clone(&self.entropy));
+        let through = self.through();
+        let job = move |writer: &mut S, view: Viewing<S>| {
+            let here = steered::Here::of(&home);
+            let look = |writer: &S| {
+                let mut stands = Err(StoreError::new("the view of the writer read nothing"));
+                view(writer, &mut |reader| {
+                    stands = steered::stands(reader, node, &here).map_err(StoreError::new);
+                });
+                stands
+            };
+            let stands = look(writer)?;
+            let Some(on) = turn else {
+                return Ok(Took::Steer(Ok(stands)));
+            };
+            let turning = steered::Turning {
+                node,
+                person,
+                here: &here,
+                clock: clock.as_ref(),
+                entropy: entropy.as_ref(),
+            };
+            match steered::turn(on, &stands, &turning) {
+                Ok(None) => Ok(Took::Steer(Ok(stands))),
+                Ok(Some(event)) => {
+                    let text = serde_json::to_string(&event).map_err(StoreError::new)?;
+                    Appends::new(writer, &through).append(vec![text])?;
+                    Ok(Took::Steer(Ok(look(writer)?)))
+                }
+                Err(NotTurned::Store(error)) => Err(error),
+                Err(not) => Ok(Took::Steer(Err(not))),
+            }
+        };
+        match self.hand_off(job) {
+            Ok(waiting) => Served::Waits(Waiting {
+                turns_off,
+                ..waiting
+            }),
+            Err(not) if turns_off => Served::Whole(off_unwritten(&not)),
+            Err(not) => Served::Whole(not_written(&not)),
+        }
+    }
+
+    /// The answer to a request about the setting steer whose job is kept.
+    fn answer_steer(&self, took: Result<steered::Stands, NotTurned>) -> Answer {
+        match took {
+            Ok(stands) => {
+                let followers = self.projections();
+                let live = one_of::<Unended>(&followers).between(None, NonZeroU64::MAX);
+                let inbox = one_of::<Inbox>(&followers);
+                let launched: Vec<SessionId> = (live.into_iter())
+                    .filter(|session| inbox.launched(*session))
+                    .collect();
+                let mut headers = headers(200, &[]);
+                headers.push(("Content-Type", "application/json".to_owned()));
+                Answer {
+                    status: 200,
+                    headers,
+                    body: steered::said(self.door.steer, &stands, self.start_took, &launched)
+                        .to_string()
+                        .into_bytes(),
+                }
+            }
+            Err(NotTurned::NoPlace) => refused(
+                ErrorCode::CommandRefused,
+                "Steer is not turned on: the system does not say which machine this is, or where the home of Hive lies, and without that a copy of the home would be on as well.",
+            ),
+            Err(NotTurned::Unread) => refused(
+                ErrorCode::CommandRefused,
+                "Steer is not turned on: the log holds a turn of it that a later build of Hive wrote and that this one does not read. Update Hive.",
+            ),
+            Err(NotTurned::Store(_)) => server::refuse(ErrorCode::Internal),
         }
     }
 
@@ -6397,7 +6577,11 @@ where
     /// here (the module doc).
     pub fn answer_kept(&mut self, mut kept: Kept) -> Answer {
         let by_key = (kept.1.as_mut()).and_then(|along| along.by_key.take());
+        let turns_off = kept.1.as_ref().is_some_and(|along| along.turns_off);
         let took = self.follow_kept(kept);
+        if turns_off && let Err(not) = &took {
+            return off_unwritten(not);
+        }
         let answer = self.answer_took(took);
         match by_key {
             Some(harness) => self.hook_keys.answered(answer, &harness),
@@ -6556,6 +6740,7 @@ where
                 "What the standing rules asked of the writer answers no request.",
             ),
             Took::Folded => refused(ErrorCode::Internal, "A fold answers no request."),
+            Took::Steer(took) => self.answer_steer(took),
         }
     }
 
@@ -7048,6 +7233,20 @@ pub(super) fn not_written(not: &NotWritten) -> Answer {
         },
         NotWritten::Lost => refused(ErrorCode::Internal, "The log could not be written."),
     }
+}
+
+/// The answer to a turn off of steer that the log does not hold, since `not`.
+fn off_unwritten(not: &NotWritten) -> Answer {
+    off_not_written(match not {
+        NotWritten::Busy(_) => ErrorCode::Busy,
+        NotWritten::Store(_) | NotWritten::Lost => ErrorCode::Internal,
+    })
+}
+
+/// The answer to a turn off of steer that holds in this daemon and that the log does not hold, with the
+/// error `code`: the next start reads the turn before it.
+fn off_not_written(code: ErrorCode) -> Answer {
+    refused(code, steered::OFF_NOT_WRITTEN)
 }
 
 /// The rule of a path of the daemon's own under `own`, after `door` passed its request: the
@@ -8941,6 +9140,7 @@ mod tests {
             let kept = super::Waiting {
                 answered,
                 by_key: None,
+                turns_off: false,
                 ahead: Some(Arc::clone(&hub.ahead)),
             }
             .kept_now();
@@ -8978,6 +9178,7 @@ mod tests {
         let waiting = super::Waiting {
             answered,
             by_key: None,
+            turns_off: false,
             ahead: Some(Arc::clone(&hub.ahead)),
         };
         let runtime = tokio::runtime::Builder::new_current_thread()

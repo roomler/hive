@@ -1,0 +1,536 @@
+//! The setting steer of the installation: where it stands, how the daemon reads it at its start, and
+//! how the person turns it.
+//!
+//! With steer on, an answer that the person gives through Hive goes into a session that Hive
+//! launched (`inbox/send.rs`), and the commands of a session are served. It is off until the person
+//! turns it on, and no update and no file of the home does.
+//!
+//! # Where it stands
+//!
+//! In the log, as `steer.switched`, whose actor is the person and whose writer is this module alone.
+//! It stands in no file: a session runs as the person's user, and could write one unseen. The event
+//! names the node and, by a digest, the home and the machine for which it holds ([`Here::mark`]). A
+//! home that was copied or moved takes its log and the id of its node with it, and reads as off
+//! ([`Why::Elsewhere`]). A machine that was copied whole, as a virtual one, is not told from its
+//! copy.
+//!
+//! What the system says of the machine is the `MachineGuid` of Windows, `/etc/machine-id` of Linux
+//! and the host's UUID of macOS. It stays in the memory of the daemon. Where the system says none,
+//! steer cannot be turned on, and one that was on reads as off.
+//!
+//! # When the daemon reads it
+//!
+//! Once, at its start, before its door opens ([`stands`]), and it holds what it read to its end
+//! ([`Door::steer`](hive_api::contract::door::Door::steer)), but for a turn off, which holds from the
+//! request on: a right that the person takes away is not used once more, by a standing rule or by an
+//! answer whose job waits for the writer. That holds also where the writer takes no job or the log does not
+//! take the turn, and the answer then says that the next start is on again. So nothing that is written while
+//! it runs gives a right in it. The command that turns steer on starts the daemon again (`cli/steer`). A
+//! log that does not read leaves steer off.
+//!
+//! This is a guard and no wall. The log is a file of the home as well, and a process of the person's user
+//! that writes a store of SQLite can put a turn into it, which the next start reads.
+//!
+//! # How it is turned
+//!
+//! `POST /daemon/steer/on` and `POST /daemon/steer/off` take the token of `api.json` alone
+//! (`paths.rs`), no query and no body, and only from the person: the socket asks the system whose
+//! the connection is, as it does for an answer (`inbox/sender.rs`). That holds while steer is off
+//! as well. A process of a session is refused both, and so is a sender that the system does not
+//! name. To turn steer on is refused as well while the process of any live session is not known,
+//! since that session may be the one that asks. To turn it off is not: it takes a right away, and a
+//! person who cannot turn it off is the worse case.
+//!
+//! `GET /daemon/steer` says how it stands, to whoever holds the token.
+//!
+//! All three answer `200` with [`said`]: what this daemon holds, `holds`, and what its next start
+//! will hold, `next`, with `why` where that is off, `at`, the time of the last event, `by`, the person of
+//! it, `start_ms`, how long the start of this daemon took, and `launched`, the sessions that Hive launched and that have no
+//! end: with steer off nothing that is said through Hive reaches them.
+//!
+//! # The time of a turn
+//!
+//! The last event is the one with the latest time, and of two at one time the one that says off. So
+//! the writer gives a turn a time after that of the last one that it finds, also where the clock was
+//! set back ([`turn`]).
+
+use std::io;
+use std::num::NonZeroUsize;
+use std::path::Path;
+
+use hive_core::actor::Actor;
+use hive_core::clock::{Clock, Entropy, draw};
+use hive_core::event::steer::{HomeMark, Switched};
+use hive_core::event::{Data, Event, EventFields, EventId, KindName, ReadEvent, Source};
+use hive_core::id::{NodeId, PersonId, SessionId};
+use hive_core::time::{Duration, Timestamp};
+use hive_store::contract::{ReadError, Reader, StoreError};
+use serde_json::{Value, json};
+
+/// What the daemon answers to a turn off that holds in it and that its log does not hold: its next start reads
+/// the turn before. The command knows a daemon that says it (`cli/steer/switch.rs`).
+pub const OFF_NOT_WRITTEN: &str = "Steer is off in this daemon, and the log does not hold the turn: after a restart of the daemon steer is on again, where it was on. Turn it off once more to have it written.";
+
+/// The events that one look at the log takes at once.
+const PAGE: NonZeroUsize = NonZeroUsize::new(64).expect("a page holds an event");
+
+/// The home of a daemon and the machine that it runs on, as the system says them.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Here {
+    machine: Option<Vec<u8>>,
+    home: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for Here {
+    /// Neither value: both would tell of the person's machine in a log.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Here")
+            .field("machine", &self.machine.is_some())
+            .field("home", &self.home.is_some())
+            .finish()
+    }
+}
+
+impl Here {
+    /// The home `home` on this machine.
+    pub fn of(home: &Path) -> Self {
+        Self::on(machine().ok().filter(|said| !said.is_empty()), home)
+    }
+
+    /// The home `home` on the machine that the system names `machine`.
+    fn on(machine: Option<Vec<u8>>, home: &Path) -> Self {
+        // The place itself, whatever link or letter case named it.
+        let home = std::fs::canonicalize(home).ok();
+        Self {
+            machine,
+            home: home.map(|home| home.as_os_str().as_encoded_bytes().to_vec()),
+        }
+    }
+
+    /// The mark of this home in the event `event`, or `None` where the system does not say which
+    /// machine this is or where the home lies.
+    pub fn mark(&self, event: EventId) -> Option<HomeMark> {
+        Some(HomeMark::of(
+            event,
+            self.machine.as_deref()?,
+            self.home.as_deref()?,
+        ))
+    }
+}
+
+/// Why steer is off.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Why {
+    /// Nobody turned it on.
+    Never,
+    /// The person turned it off.
+    Off,
+    /// It was turned on for another home or on another machine, or the system does not say which
+    /// machine this is.
+    Elsewhere,
+    /// The log holds a turn that this build does not read and that no later one follows.
+    Unread,
+}
+
+impl Why {
+    /// The word of the answer.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Never => "never",
+            Self::Off => "off",
+            Self::Elsewhere => "elsewhere",
+            Self::Unread => "unread",
+        }
+    }
+}
+
+/// How steer stands by the log.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Stands {
+    /// Why it is off, or `None` where it is on.
+    pub off: Option<Why>,
+    /// The time of the last turn, where the log holds one that says it.
+    pub at: Option<Timestamp>,
+    /// Who made that turn, where this build reads it.
+    pub by: Option<PersonId>,
+}
+
+impl Stands {
+    /// Whether it is on.
+    pub fn on(&self) -> bool {
+        self.off.is_none()
+    }
+}
+
+/// The last turn that a look at the log found.
+#[derive(Default)]
+struct Last {
+    /// How steer stands by it: off, or on with whether it is on here.
+    read: Option<(Timestamp, Stands)>,
+    /// The time of the last one that this build does not read: `None` inside where it says none.
+    unread: Option<Option<Timestamp>>,
+}
+
+impl Last {
+    /// Takes a turn in.
+    fn take(&mut self, event: &ReadEvent, node: NodeId, here: &Here) {
+        match event {
+            ReadEvent::Read(event) => {
+                let Data::SteerSwitched(turned) = &event.data else {
+                    return;
+                };
+                if event.node != node {
+                    return;
+                }
+                let off = if !turned.on {
+                    Some(Why::Off)
+                } else if turned.place.is_some() && turned.place == here.mark(event.id) {
+                    None
+                } else {
+                    Some(Why::Elsewhere)
+                };
+                // Of two at one time the one that is off stands.
+                let later = self.read.is_none_or(|(at, held)| {
+                    event.at > at || (event.at == at && held.on() && off.is_some())
+                });
+                if later {
+                    let by = match event.actor {
+                        Some(Actor::Person { person }) => Some(person),
+                        _ => None,
+                    };
+                    let at = Some(event.at);
+                    self.read = Some((event.at, Stands { off, at, by }));
+                }
+            }
+            ReadEvent::Unread(unread) => {
+                // One that names no node may be of this one.
+                if unread.node().is_some_and(|named| named != node) {
+                    return;
+                }
+                self.unread = Some(match self.unread {
+                    // One without a time may be later than every other.
+                    Some(None) => None,
+                    Some(Some(held)) => unread.at().map(|at| at.max(held)),
+                    None => unread.at(),
+                });
+            }
+        }
+    }
+
+    /// How steer stands by what it took.
+    fn stands(&self) -> Stands {
+        let read = self.read;
+        match self.unread {
+            Some(None) => Stands {
+                off: Some(Why::Unread),
+                at: None,
+                by: None,
+            },
+            Some(Some(unread)) if read.is_none_or(|(at, _)| at <= unread) => Stands {
+                off: Some(Why::Unread),
+                at: Some(unread),
+                by: None,
+            },
+            _ => read.map_or(
+                Stands {
+                    off: Some(Why::Never),
+                    at: None,
+                    by: None,
+                },
+                |(_, stands)| stands,
+            ),
+        }
+    }
+}
+
+/// How steer stands for the node `node` in the home of `here`, by the log that `reader` reads.
+///
+/// # Errors
+///
+/// Why the log did not read. Steer is off then.
+pub fn stands(reader: &dyn Reader, node: NodeId, here: &Here) -> Result<Stands, ReadError> {
+    let kind = KindName::of::<Switched>();
+    let mut last = Last::default();
+    let mut after = None;
+    loop {
+        let page = reader.of_kind(&kind, after.as_ref(), PAGE)?;
+        for stored in page.entries.iter().filter_map(|entry| entry.event()) {
+            last.take(&stored.event, node, here);
+        }
+        if !page.more {
+            return Ok(last.stands());
+        }
+        after = page.until;
+    }
+}
+
+/// Whose turn it is, and with what the event of it is made.
+pub struct Turning<'a> {
+    /// The node of the daemon.
+    pub node: NodeId,
+    /// The person of the installation.
+    pub person: PersonId,
+    /// The home and the machine.
+    pub here: &'a Here,
+    /// The clock of the daemon.
+    pub clock: &'a dyn Clock,
+    /// Its randomness.
+    pub entropy: &'a dyn Entropy,
+}
+
+/// Why steer was not turned.
+#[derive(Debug)]
+pub enum NotTurned {
+    /// The system does not say which machine this is, or where the home lies.
+    NoPlace,
+    /// The log holds a turn that this build does not read and that says no time, so none that this
+    /// build writes comes after it.
+    Unread,
+    /// The store, or an event that could not be made.
+    Store(StoreError),
+}
+
+/// The event that turns steer `on` or off after `stands`, the last turn of the log, or `None` where
+/// steer stands so already: on by the last turn, or off by one or since nobody ever turned it.
+///
+/// Off is written wherever the last turn does not say it itself, also where steer reads as off for
+/// another reason: the home may go back to where it was on, and a later build may read what this one
+/// does not.
+///
+/// # Errors
+///
+/// Why there is no event ([`NotTurned`]).
+pub fn turn(on: bool, stands: &Stands, turning: &Turning<'_>) -> Result<Option<Event>, NotTurned> {
+    let stands_so = match stands.off {
+        None => on,
+        Some(Why::Off | Why::Never) => !on,
+        Some(Why::Elsewhere | Why::Unread) => false,
+    };
+    if stands_so {
+        return Ok(None);
+    }
+    if on && stands.off == Some(Why::Unread) && stands.at.is_none() {
+        return Err(NotTurned::Unread);
+    }
+    let drawn = draw(turning.clock, turning.entropy)
+        .map_err(|error| NotTurned::Store(StoreError::new(error)))?;
+    let id = drawn.id(EventId::new);
+    let place = turning.here.mark(id);
+    if on && place.is_none() {
+        return Err(NotTurned::NoPlace);
+    }
+    let now = turning.clock.now();
+    let after = stands.at.map(|last| {
+        let next = Duration::from_millis(1).ok();
+        next.and_then(|next| last.checked_add(next)).unwrap_or(last)
+    });
+    Event::new(EventFields {
+        id,
+        at: after.map_or(now, |after| after.max(now)),
+        node: turning.node,
+        source: Source::Hive,
+        run: None,
+        agent: None,
+        session: None,
+        turn: None,
+        actor: Some(Actor::Person {
+            person: turning.person,
+        }),
+        data: Data::SteerSwitched(Switched { on, place }),
+    })
+    .map(Some)
+    .map_err(|error| NotTurned::Store(StoreError::new(error)))
+}
+
+/// The body of an answer: `holds`, what the daemon holds, and `next`, what its next start reads, with
+/// `why`, `at` and `by`, `start_ms`, how long the start of the daemon took, and `launched`.
+pub fn said(holds: bool, stands: &Stands, took: Option<Duration>, launched: &[SessionId]) -> Value {
+    json!({
+        "holds": holds,
+        "next": stands.on(),
+        "why": stands.off.map(Why::as_str),
+        "at": stands.at.map(|at| at.to_string()),
+        "by": stands.by.map(|by| by.to_string()),
+        "start_ms": took.map(Duration::as_millis),
+        "launched": launched.iter().map(ToString::to_string).collect::<Vec<_>>(),
+    })
+}
+
+/// How a person reads the setting in a line of a command, from the body that [`said`] made.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Told {
+    /// How steer stands.
+    pub says: String,
+    /// What the person does where it does not stand as they turned it.
+    pub advice: Option<&'static str>,
+}
+
+/// Who turned steer on, and when, as far as it is known.
+fn by_whom(by: Option<&str>, at: Option<&str>) -> String {
+    let by = by.map_or_else(String::new, |by| format!(" by the person {by}"));
+    let at = at.map_or_else(String::new, |at| format!(" at {at}"));
+    if by.is_empty() && at.is_empty() {
+        return String::new();
+    }
+    format!(", turned on{by}{at}")
+}
+
+/// What `body` tells of the setting, or `None` where nobody ever turned it and it is off, or where the
+/// body does not say.
+pub fn told(body: &[u8]) -> Option<Told> {
+    let body: Value = serde_json::from_slice(body).ok()?;
+    let holds = body.get("holds")?.as_bool()?;
+    let next = body.get("next")?.as_bool()?;
+    let why = body.get("why").and_then(Value::as_str);
+    let told = |says: &str, advice| {
+        Some(Told {
+            says: says.to_owned(),
+            advice,
+        })
+    };
+    let turned = |name| body.get(name).and_then(Value::as_str);
+    match (holds, next) {
+        (true, true) => told(
+            &format!("steer is on{}", by_whom(turned("by"), turned("at"))),
+            None,
+        ),
+        (true, false) => told(
+            "steer is on in the daemon that runs, and off from its next start",
+            Some("hive daemon restart turns it off now"),
+        ),
+        (false, true) => told(
+            "steer is off in the daemon that runs, and on from its next start",
+            Some("hive daemon restart turns it on now, and hive steer off turns it off"),
+        ),
+        (false, false) if why == Some(Why::Never.as_str()) => None,
+        (false, false) if why == Some(Why::Elsewhere.as_str()) => told(
+            "steer is off, since it was turned on for another place or another machine",
+            Some("hive steer on turns it on here"),
+        ),
+        (false, false) if why == Some(Why::Unread.as_str()) => told(
+            "steer is off, since this build of Hive does not read how it was turned last",
+            Some("update Hive, or turn it on again with hive steer on"),
+        ),
+        (false, false) => told("steer is off", None),
+    }
+}
+
+/// What a start holds by what it read: whether steer is on, and what it says of it in the log of the
+/// daemon. A log that did not read leaves it off.
+pub fn at_start(read: &Result<Stands, ReadError>) -> (bool, Option<String>) {
+    match read {
+        Ok(stands) => (stands.on(), line(stands)),
+        Err(error) => (
+            false,
+            Some(format!(
+                "hive daemon: steer is off, as the log does not say whether the person turned it on: {error}"
+            )),
+        ),
+    }
+}
+
+/// What a start says of the setting in the log of the daemon, or `None` where nobody ever turned it.
+fn line(stands: &Stands) -> Option<String> {
+    let at = stands
+        .at
+        .map_or_else(String::new, |at| format!(", by the turn of {at}"));
+    let Some(why) = stands.off else {
+        let (by, at) = (
+            stands.by.map(|by| by.to_string()),
+            stands.at.map(|at| at.to_string()),
+        );
+        let turned = by_whom(by.as_deref(), at.as_deref());
+        return Some(format!(
+            "hive daemon: steer is on{turned}: an answer that is given through Hive goes into the session that asked, where Hive launched it"
+        ));
+    };
+    Some(match why {
+        Why::Never => return None,
+        Why::Off => format!("hive daemon: steer is off{at}"),
+        Why::Elsewhere => format!(
+            "hive daemon: steer is off{at}: it was turned on for another place or another machine, as this home was copied or moved, or the system does not say which machine this is. hive steer on turns it on here"
+        ),
+        Why::Unread => format!(
+            "hive daemon: steer is off{at}: this build of Hive does not read that turn. Update Hive, or turn it on with this build"
+        ),
+    })
+}
+
+/// What Windows says of the machine: the `MachineGuid` that its setup drew.
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "the call of Windows that reads a value of the registry, which the standard library does not give"
+)]
+fn machine() -> io::Result<Vec<u8>> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY, RegGetValueW,
+    };
+
+    let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain([0]).collect() };
+    let (key, value) = (
+        wide(r"SOFTWARE\Microsoft\Cryptography"),
+        wide("MachineGuid"),
+    );
+    // A UUID of 36 characters and its closing zero, with room.
+    let mut text = [0u16; 128];
+    let mut bytes = u32::try_from(size_of_val(&text)).map_err(io::Error::other)?;
+    // SAFETY: both names end in a zero, `bytes` holds the length of `text` in bytes, and the type of
+    // the value is not asked for.
+    let answered = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+            std::ptr::null_mut(),
+            text.as_mut_ptr().cast(),
+            &raw mut bytes,
+        )
+    };
+    if answered != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(
+            i32::try_from(answered).unwrap_or(i32::MAX),
+        ));
+    }
+    let told = text.iter().take_while(|unit| **unit != 0).copied();
+    Ok(String::from_utf16_lossy(&told.collect::<Vec<_>>()).into_bytes())
+}
+
+/// What Linux says of the machine: the id that its first start drew.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn machine() -> io::Result<Vec<u8>> {
+    let said = std::fs::read_to_string("/etc/machine-id")
+        .or_else(|_| std::fs::read_to_string("/var/lib/dbus/machine-id"))?;
+    let said = said.trim();
+    // `uninitialized` stands there before the first start is over.
+    let drawn = said.len() == 32 && said.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if !drawn {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(said.as_bytes().to_vec())
+}
+
+/// What macOS says of the machine: the UUID of the host.
+#[cfg(target_os = "macos")]
+#[allow(
+    unsafe_code,
+    reason = "the call of macOS that gives the UUID of the host, which the standard library does not give"
+)]
+fn machine() -> io::Result<Vec<u8>> {
+    let mut id = [0u8; 16];
+    let wait = libc::timespec {
+        tv_sec: 1,
+        tv_nsec: 0,
+    };
+    // SAFETY: `id` has the 16 bytes of a UUID, and `wait` outlives the call.
+    let answered = unsafe { libc::gethostuuid(id.as_mut_ptr(), &raw const wait) };
+    if answered != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(id.to_vec())
+}
+
+#[cfg(test)]
+mod tests;

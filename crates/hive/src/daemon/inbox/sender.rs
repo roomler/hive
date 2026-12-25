@@ -1,9 +1,9 @@
 //! Whose an answer to an item is: a command of the inbox is the person's, and never that of the
 //! processes of a session, and so are the confirmation of the standing rules, which answer for the
-//! person from then on, a prompt into a session, which answers "done, awaiting you" by another door,
-//! the other commands on a session that Hive launches, which are its launch, its interrupt, its stop,
-//! the rotation of its agent and the return to it, and the way to a page, which answers for the
-//! person (`docs/concepts/needs-you.md`).
+//! person from then on, the turn of the setting steer, a prompt into a session, which answers "done,
+//! awaiting you" by another door, the other commands on a session that Hive launches, which are its
+//! launch, its interrupt, its stop, the rotation of its agent and the return to it, and the way to a
+//! page, which answers for the person (`docs/concepts/needs-you.md`).
 //!
 //! An agent runs as the person's user, so it can read the token of `api.json` and send an answer to
 //! its own request as the person. So the socket asks the system, for each command of the inbox and
@@ -36,7 +36,8 @@
 //!   the person's user can end it without Hive: a stop is the brake of the person. A
 //!   confirmation of the standing rules is about no session either: every live one may have written the
 //!   file that declares them. So it is refused while the watch knows no process of any one of them, and the
-//!   two kinds that do not count for a launch count for it;
+//!   two kinds that do not count for a launch count for it. So is a turn of the setting steer that turns it
+//!   on. One that turns it off takes a right away and is not refused for that (`steered.rs`);
 //! - the climb from the sender broke off, the system does not give its environment, and a session
 //!   runs whose own process the system does not show the daemon either (`Watched::closed`), as one
 //!   that the person started in the terminal of an administrator. What such a session starts has more
@@ -211,6 +212,11 @@ pub enum Persons {
     Item(NeedsYouId),
     /// The confirmation of the standing rules of the inbox.
     Rules,
+    /// The turn of the setting steer, on or off (`steered.rs`).
+    Steer {
+        /// Whether it is turned on.
+        on: bool,
+    },
     /// A prompt into a session.
     Prompt(SessionId),
     /// Another command on a session that Hive launches.
@@ -235,7 +241,8 @@ impl Persons {
             | Self::Command(_)
             | Self::Code
             | Self::Page => true,
-            Self::Conversation => false,
+            // The turn of steer takes no such credential at all.
+            Self::Steer { .. } | Self::Conversation => false,
         }
     }
 
@@ -354,6 +361,16 @@ pub enum NotThePersons {
     /// It is a confirmation, and may come from the processes of a session whose harness runs as the
     /// process of this id with more rights than the daemon.
     RulesMayBeOfASession(SessionId, u32),
+    /// It turns the setting steer, and comes from the processes of this session.
+    SteerOfASession(SessionId, u32),
+    /// It turns the setting steer, and the system names no process that sent it.
+    SteerUntold,
+    /// It turns the setting steer on, and the watch knows no process of this live session, which may
+    /// have sent it.
+    SteerUnheld(SessionId),
+    /// It turns the setting steer, and may come from the processes of a session whose harness runs as
+    /// the process of this id with more rights than the daemon.
+    SteerMayBeOfASession(SessionId, u32),
     /// It is a prompt, and comes from the processes of this session, as an answer does.
     PromptOfASession(SessionId, u32),
     /// It is a prompt, and the system names no process that sent it.
@@ -384,6 +401,7 @@ fn sent(asked: Persons) -> &'static str {
     match asked {
         Persons::Item(_) => "answer",
         Persons::Rules => "confirmation",
+        Persons::Steer { .. } => "turn of steer",
         Persons::Prompt(_) => "prompt",
         Persons::Command(command) => command.name(),
         Persons::Code | Persons::Page | Persons::Conversation => "request",
@@ -398,7 +416,11 @@ fn where_the_terminal_is_refused(asked: Persons) -> &'static str {
         Persons::Item(_) | Persons::Rules | Persons::Prompt(_) => {
             " Where the terminal is refused too, since Hive does not know the process of a session yet, use that session once and send it again."
         }
-        Persons::Command(_) | Persons::Code | Persons::Page | Persons::Conversation => "",
+        Persons::Steer { .. }
+        | Persons::Command(_)
+        | Persons::Code
+        | Persons::Page
+        | Persons::Conversation => "",
     }
 }
 
@@ -432,6 +454,7 @@ fn bare(asked: Persons) -> Problem {
             "confirmation",
             format!("Confirm the rules {terminal}, or in the web UI, {OPENS} there"),
         ),
+        Persons::Steer { .. } => ("turn of steer", format!("Send it {terminal}")),
         Persons::Prompt(_) => (
             "prompt",
             format!("Send it {terminal}, or in the web UI, {OPENS} there"),
@@ -452,17 +475,20 @@ fn bare(asked: Persons) -> Problem {
             format!("Read it {terminal}, or in the web UI, {OPENS} there"),
         ),
     };
-    // No page starts a session, so a browser sends no such command.
+    // No page starts a session or turns steer, so a browser sends no such command.
     let tunnel = match asked {
+        Persons::Steer { .. } => "",
         Persons::Command(command) if command.starts() => "",
         _ => {
             " For a browser at the other end of a tunnel, open the tunnel with the ssh of Windows and not with that of Git Bash."
         }
     };
     let code = match asked {
-        Persons::Item(_) | Persons::Rules | Persons::Prompt(_) | Persons::Command(_) => {
-            ErrorCode::CommandRefused
-        }
+        Persons::Item(_)
+        | Persons::Rules
+        | Persons::Steer { .. }
+        | Persons::Prompt(_)
+        | Persons::Command(_) => ErrorCode::CommandRefused,
         Persons::Code | Persons::Page | Persons::Conversation => ErrorCode::OriginRefused,
     };
     Problem::new(
@@ -554,6 +580,23 @@ impl NotThePersons {
                     "The system does not say what started the program that sent the confirmation. It may be the session {session}, which runs as the process {process} with more rights than the daemon. Type the same command by itself in a terminal that no session started and that was not opened as administrator, with no other program around it, or confirm the rules in the web UI, which hive open opens there."
                 ),
             ),
+            Self::SteerOfASession(session, process) => (
+                ErrorCode::CommandRefused,
+                format!(
+                    "This comes from a process of a session, and only the person turns steer: it belongs to the process {process}, which runs the session {session}. Type it in a terminal that no session started, or end that session."
+                ),
+            ),
+            Self::SteerUntold => (
+                ErrorCode::CommandRefused,
+                "The system names no process that sent this, so it may be a session's, and only the person turns steer. Type it by itself in a terminal that no session started.".to_owned(),
+            ),
+            Self::SteerUnheld(session) => return steer_unheld(&[session], Learns::ByUse),
+            Self::SteerMayBeOfASession(session, process) => (
+                ErrorCode::CommandRefused,
+                format!(
+                    "The system does not say what started the program that sent this, and only the person turns steer. It may be the session {session}, which runs as the process {process} with more rights than the daemon. Type it by itself in a terminal that no session started, with no other program around it, or end that session."
+                ),
+            ),
             Self::PromptOfASession(session, process) => (
                 ErrorCode::CommandRefused,
                 format!(
@@ -643,26 +686,14 @@ pub enum Learns {
     ByUse,
 }
 
-/// The refusal of `command`, which starts a session, while the watch knows no process of any of `sessions`,
-/// which come to be known as `learns` says. It names every one of them, so that the person does what is to be done in one round, and says
-/// what helps in each case: use makes a session known that nobody used since the daemon started. It does not
+/// What a refusal says of `sessions` of which the watch knows no process, and which come to be known as
+/// `learns` says: which they are, what `hive sessions` shows by its id, and what helps, after which the person
+/// does `again` what was refused. It names every one of them, so that the person does what is to be done in one
+/// round, and says what helps in each case: use makes a session known that nobody used since the daemon started. It does not
 /// where a start of the session named no harness (`watch.rs`, A start that names no harness), or where the
 /// harness runs as a program that is none to Hive, and there the end of the session does. One whose harness is
 /// gone has nobody to use it or to end it, and goes as a quiet one, or once it is taken up again.
-pub fn start_unheld(command: Commanded, sessions: &[SessionId], learns: Learns) -> Problem {
-    let what = format!("the {}", command.name());
-    let more =
-        " Where you sent it before, look at the sessions first: what it starts may run already.";
-    unheld_in_the_way(sessions, learns, (&what, command.again(), more))
-}
-
-/// The words of [`start_unheld`] for a request that is called `what`, and that whoever sent it sends once
-/// more as `again` says, with `more` at their end.
-fn unheld_in_the_way(
-    sessions: &[SessionId],
-    learns: Learns,
-    (what, again, more): (&str, &str, &str),
-) -> Problem {
+fn unheld(sessions: &[SessionId], learns: Learns, again: &str) -> (String, &'static str, String) {
     let named: Vec<String> = sessions.iter().map(ToString::to_string).collect();
     let (which, shown) = if let [one] = named.as_slice() {
         (format!("the session {one}"), "it")
@@ -680,10 +711,43 @@ fn unheld_in_the_way(
             "A session makes itself known by its next hook: use it once, and then {again}. End one that is still named after that: it went on while the daemon was down, or it runs as a program that Hive does not know. One that is open nowhere any more goes by itself an hour, or at the latest a day, after its last event, and at once where you take it up again."
         ),
     };
+    (which, shown, helps)
+}
+
+/// The refusal of `command`, which starts a session, while the watch knows no process of any of `sessions`,
+/// which come to be known as `learns` says.
+pub fn start_unheld(command: Commanded, sessions: &[SessionId], learns: Learns) -> Problem {
+    let what = format!("the {}", command.name());
+    let more =
+        " Where you sent it before, look at the sessions first: what it starts may run already.";
+    unheld_in_the_way(sessions, learns, (&what, command.again(), more))
+}
+
+/// The words of [`start_unheld`] for a request that is called `what`, and that whoever sent it sends once
+/// more as `again` says, with `more` at their end.
+fn unheld_in_the_way(
+    sessions: &[SessionId],
+    learns: Learns,
+    (what, again, more): (&str, &str, &str),
+) -> Problem {
+    let (which, shown, helps) = unheld(sessions, learns, again);
     Problem::new(
         ErrorCode::CommandRefused,
         format!(
             "The daemon does not know which process runs {which}, so {what} may come from there. hive sessions shows {shown} by the last characters of its id. {helps}{more}"
+        ),
+    )
+}
+
+/// The refusal of a turn on of steer while the watch knows no process of any of `sessions`, the live
+/// sessions that are in the way and come to be known as `learns` says. One whose process is gone stands among
+/// them until the ticks end it, since it may go on in a process that no hook named yet (`Watched::knows`).
+pub fn steer_unheld(sessions: &[SessionId], learns: Learns) -> Problem {
+    let (which, shown, helps) = unheld(sessions, learns, "turn steer on again");
+    Problem::new(
+        ErrorCode::CommandRefused,
+        format!(
+            "Only the person turns steer on, and the daemon does not know which process runs {which}, so this may come from there. hive sessions shows {shown} by the last characters of its id. {helps} One that Hive knew and whose window was closed goes within about two minutes."
         ),
     )
 }
@@ -739,6 +803,15 @@ pub fn not_the_persons(
             .map(NotThePersons::RulesUnheld))
         .or_else(|| {
             closed.map(|(session, process)| NotThePersons::RulesMayBeOfASession(session, process))
+        }),
+        (Persons::Steer { .. }, Whose::Session(session, process)) => {
+            Some(NotThePersons::SteerOfASession(session, process))
+        }
+        (Persons::Steer { .. }, Whose::Untold(_)) => Some(NotThePersons::SteerUntold),
+        (Persons::Steer { .. }, Whose::NoSession | Whose::Unplaced(..)) => (unheld
+            .map(NotThePersons::SteerUnheld))
+        .or_else(|| {
+            closed.map(|(session, process)| NotThePersons::SteerMayBeOfASession(session, process))
         }),
         (Persons::Prompt(_), Whose::Session(session, process)) => {
             Some(NotThePersons::PromptOfASession(session, process))
@@ -963,6 +1036,12 @@ fn named(asked: Persons) -> Option<String> {
     Some(match asked {
         Persons::Item(item) => format!("a command on the item {item}"),
         Persons::Rules => "a confirmation of the standing rules".to_owned(),
+        Persons::Steer { on } => {
+            format!(
+                "a turn of the setting steer {}",
+                if on { "on" } else { "off" }
+            )
+        }
         Persons::Prompt(session) => format!("a prompt into the session {session}"),
         Persons::Command(Commanded::Launch) => "a launch of a session".to_owned(),
         Persons::Command(Commanded::Interrupt(session)) => {
@@ -1161,6 +1240,21 @@ mod tests {
                 None,
             ),
             (
+                NotThePersons::Bare(Persons::Steer { on: true }),
+                ErrorCode::CommandRefused,
+                &[
+                    "sent the turn of steer",
+                    "so it may be a session's. Send it with the command hive in a terminal that no session started.",
+                ],
+                Some("web UI"),
+            ),
+            (
+                NotThePersons::Bare(Persons::Steer { on: false }),
+                ErrorCode::CommandRefused,
+                &["sent the turn of steer"],
+                Some("tunnel"),
+            ),
+            (
                 NotThePersons::Bare(Persons::Command(Commanded::Launch)),
                 ErrorCode::CommandRefused,
                 &[
@@ -1286,6 +1380,50 @@ mod tests {
                     session(1).to_string().as_str(),
                 ],
                 None,
+            ),
+            (
+                NotThePersons::SteerOfASession(session(1), 41),
+                ErrorCode::CommandRefused,
+                &[
+                    "only the person turns steer",
+                    "a terminal that no session started",
+                    "or end that session",
+                    "the process 41, which runs the session ",
+                    session(1).to_string().as_str(),
+                ],
+                Some("web UI"),
+            ),
+            (
+                NotThePersons::SteerUntold,
+                ErrorCode::CommandRefused,
+                &[
+                    "only the person turns steer",
+                    "in a terminal that no session started",
+                ],
+                Some("web UI"),
+            ),
+            (
+                NotThePersons::SteerUnheld(session(1)),
+                ErrorCode::CommandRefused,
+                &[
+                    "Only the person turns steer on",
+                    "use it once, and then turn steer on again",
+                    "goes within about two minutes",
+                    session(1).to_string().as_str(),
+                ],
+                Some("web UI"),
+            ),
+            (
+                NotThePersons::SteerMayBeOfASession(session(1), 41),
+                ErrorCode::CommandRefused,
+                &[
+                    "only the person turns steer",
+                    "no other program around it",
+                    "or end that session",
+                    "the process 41 with more rights than the daemon",
+                    session(1).to_string().as_str(),
+                ],
+                Some("web UI"),
             ),
             (
                 NotThePersons::PromptOfASession(session(1), 41),
@@ -1462,6 +1600,12 @@ mod tests {
                 NotThePersons::RulesOfASession(session(1), 41),
                 NotThePersons::RulesUntold,
                 NotThePersons::RulesUnheld(session(2)),
+            ),
+            (
+                Persons::Steer { on: true },
+                NotThePersons::SteerOfASession(session(1), 41),
+                NotThePersons::SteerUntold,
+                NotThePersons::SteerUnheld(session(2)),
             ),
             (
                 Persons::Prompt(session(2)),
@@ -1709,6 +1853,10 @@ mod tests {
                 NotThePersons::RulesMayBeOfASession(session(1), 41),
             ),
             (
+                Persons::Steer { on: false },
+                NotThePersons::SteerMayBeOfASession(session(1), 41),
+            ),
+            (
                 Persons::Prompt(session(2)),
                 NotThePersons::PromptMayBeOfASession(session(1), 41),
             ),
@@ -1754,6 +1902,10 @@ mod tests {
             (item(), NotThePersons::AskerUnheld(session(2))),
             (Persons::Rules, NotThePersons::RulesUnheld(session(2))),
             (
+                Persons::Steer { on: true },
+                NotThePersons::SteerUnheld(session(2)),
+            ),
+            (
                 Persons::Prompt(session(2)),
                 NotThePersons::PromptedUnheld(session(2)),
             ),
@@ -1782,6 +1934,8 @@ mod tests {
         for (asked, ended) in [
             (item(), NotThePersons::Untold),
             (Persons::Rules, NotThePersons::RulesUntold),
+            (Persons::Steer { on: true }, NotThePersons::SteerUntold),
+            (Persons::Steer { on: false }, NotThePersons::SteerUntold),
             (Persons::Prompt(session(2)), NotThePersons::PromptUntold),
             (
                 Persons::Command(Commanded::Launch),
@@ -1797,7 +1951,10 @@ mod tests {
                 (Untold::Bare, NotThePersons::Bare(asked)),
             ] {
                 let sent_by_a_page = match asked {
-                    Persons::Code | Persons::Page | Persons::Conversation => false,
+                    Persons::Steer { .. }
+                    | Persons::Code
+                    | Persons::Page
+                    | Persons::Conversation => false,
                     Persons::Command(command) => !command.starts(),
                     Persons::Item(_) | Persons::Rules | Persons::Prompt(_) => true,
                 };

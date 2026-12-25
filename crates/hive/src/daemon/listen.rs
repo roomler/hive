@@ -552,6 +552,7 @@ use super::spool::aside::{Asides, Back};
 use super::spool::{self, Cut, Drained, SPOOL, Spooled, UNREAD};
 use super::stamp::{SEED_BYTES, STAMP, Stamp};
 use super::starting::{self, Starting, Step};
+use super::steered;
 use super::taken::Taken;
 use super::telemetry::{GIVES_WAY_MOST, TELEMETRY_MOST};
 use super::through::{AsRead, Doors};
@@ -845,6 +846,7 @@ fn start_from(
         &mut || command::answers(&config.home),
         &mut || pause(LOCK_PAUSE),
     )?;
+    let begins = clock.now();
     // From here on the start says how far it is, until it writes its api.json or fails
     // (`starting.rs`).
     let begun = Starting::begin(&config.home);
@@ -934,7 +936,17 @@ fn start_from(
         zone: "UTC".to_owned(),
     };
     let origins = config.dev.iter().cloned().collect();
-    let door = Door::new(port, token.clone(), Actor::Person { person }, origins);
+    let mut door = Door::new(port, token.clone(), Actor::Person { person }, origins);
+    // The setting steer, by the log alone and before the door opens. The daemon holds it to its end or
+    // until the person turns it off (`steered.rs`).
+    if let Some(store) = &closing.store {
+        let here = steered::Here::of(&config.home);
+        let (on, line) = steered::at_start(&steered::stands(&store.reader(), node, &here));
+        door.steer = on;
+        if let Some(line) = line {
+            diagnostics.say(line);
+        }
+    }
     let file = ApiFile {
         api: MAJOR,
         port,
@@ -1006,7 +1018,7 @@ fn start_from(
         ..beside
     };
     let started_at = clock.now();
-    let said = diagnostics.clone();
+    let (said, says_the_time) = (diagnostics.clone(), Arc::clone(&clock));
     let store = closing
         .store
         .take()
@@ -1065,6 +1077,7 @@ fn start_from(
     // The hub answers from here on: what comes before the daemon serves waits in the queue of the
     // listener. The word of the start goes then, and the api.json is written, again where the front
     // wrote it.
+    hub.started_in(says_the_time.now().since(begins));
     let listener = front.over()?;
     drop(begun);
     if let Err(error) = write_api_file(&config.home, &file) {
@@ -3811,13 +3824,14 @@ where
 /// The most bytes of a body that the daemon reads on the path of `own`, `None` for a route of the
 /// API (the module doc, The serving): the bound of a hook on the path of a hook or of a status
 /// line, which the hub takes as a hook; that of telemetry on a path of telemetry; and one byte past
-/// the bound of the API on the path of a route, of the stop or of a page, so that the hub refuses a
+/// the bound of the API on the path of a route, of the stop, of the setting steer or of a page, so that the hub refuses a
 /// longer body without waiting for the rest of it.
 fn body_most(own: Option<&Own<'_>>) -> usize {
     match own {
         Some(Own::Hook { .. } | Own::StatusLine { .. }) => HOOK_MOST,
         Some(Own::Telemetry { .. }) => TELEMETRY_MOST,
-        Some(Own::Stop | Own::HookKey | Own::Code | Own::Page { .. }) | None => BODY_MOST + 1,
+        Some(Own::Stop | Own::HookKey | Own::Code | Own::Steer { .. } | Own::Page { .. })
+        | None => BODY_MOST + 1,
     }
 }
 
@@ -4738,11 +4752,13 @@ where
         let kept = Admitted::default();
         match admit(hub.door(), &asked) {
             Ok(passed) => {
-                let reached = passed.reach();
+                let asks_whose =
+                    hub.for_the_person(&passed) || hub.asks_sender(&passed.clone().reach());
+                let needs_every_hook = hub.comes_after_the_spool(&passed);
                 Ok(Admitted {
-                    closes: matches!(reached, Reached::Code { .. }),
-                    asks_whose: hub.for_the_person(&reached) || hub.asks_sender(&reached),
-                    needs_every_hook: hub.comes_after_the_spool(&reached),
+                    closes: matches!(passed.reach(), Reached::Code { .. }),
+                    asks_whose,
+                    needs_every_hook,
                 })
             }
             Err(ErrorCode::TokenRefused)
@@ -5841,6 +5857,7 @@ mod tests {
     mod keyed;
     mod once;
     mod scans;
+    mod turned;
     mod unread;
 
     /// The wait of each step of a request of a test, a socket timeout: far past what a step takes.

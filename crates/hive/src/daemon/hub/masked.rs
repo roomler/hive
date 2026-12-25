@@ -698,7 +698,8 @@ fn what_a_command_and_a_timer_write_passes_the_door() {
                     headers: &[(COMMAND, "019af463-8f9b-7001-8203-040506070809")],
                     body: b"",
                 };
-                let Served::Waits(waiting) = hubbed.hub.command(&request, "budgets.set", writes)
+                let Served::Waits(waiting) =
+                    hubbed.hub.command(&request, "budgets.set", writes, false)
                 else {
                     panic!("a command is a job");
                 };
