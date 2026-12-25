@@ -1669,21 +1669,19 @@ fn folder_named((through, seen): SeenBy<'_>, session: SessionId, node: NodeId) -
 /// in which the session asks. A line of the stream names its session and no folder. The hook of the call that it
 /// asks about came before it, and named the folder in which the session worked as it made the call.
 ///
-/// That one is given where the session's own agent made the call, and where it is the folder in which a session
-/// that Hive launched started. In every other case the person is asked: where the session changed its folder
-/// since, where the hook of the call did not come, and where the log does not hold the launch or the start. So
-/// they are about a call of a worker in the session, which may work in a worktree of its own: nothing shows that
-/// the hook of its call names that one.
+/// That one is given where it is the folder in which a session that Hive launched started, and where the agent
+/// that made the call is the one that asks, the session's own or a worker in it. In every other case the person is
+/// asked: where the session changed its folder since, where a worker works in a worktree of its own, which the
+/// hook of its call names, where that hook did not come, and where the log does not hold the launch or the start.
 ///
 /// Who made the call is the word of its hook, also in `raised`, wherever Hive held the call: a worker that the
 /// line alone names is read only for a call that Hive did not hold (`observe_unheld` of `hive-claude`).
 fn folder_of_the_launch(viewed: &Viewed, raised: &Event, item: NeedsYouId) -> Option<PathBuf> {
-    let session = raised.session?;
-    let (_, own) = viewed.tree.run_and_agent(session)?;
-    if raised.agent != Some(own) || !viewed.tree.launched(session) {
+    let (session, agent) = raised.session.zip(raised.agent)?;
+    if !viewed.tree.launched(session) {
         return None;
     }
-    let (called_in, folder) = viewed.called.by(own, item)?;
+    let (called_in, folder) = viewed.called.by(agent, item)?;
     let (_, start) = viewed.tree.placements(session).into_iter().next()?;
     // The tree shows the workspaces of one folder as one.
     let place = viewed.tree.place(called_in);
