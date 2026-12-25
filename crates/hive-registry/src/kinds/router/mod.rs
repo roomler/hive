@@ -392,10 +392,25 @@ impl PathGlob {
     /// segment with `*` takes a segment of the other that has no `*` and fits it, or that is the
     /// same text; any other segment takes the same text alone.
     pub fn includes(&self, other: &Self) -> bool {
+        self.holds(&other.0, segment_includes)
+    }
+
+    /// Whether this pattern matches a path in a workspace, its segments joined by `/` as git spells them.
+    /// The path is read as it stands: a `*` in the name of a file, which Linux and macOS allow, is a
+    /// character like any other, and so is a `\`. `**` takes any run of segments, none among them, and
+    /// any other segment one that it fits. [`PathGlob::includes`] is no answer to this, since it reads
+    /// the other side as a pattern and says no where it is not certain.
+    pub fn takes(&self, path: &str) -> bool {
+        self.holds(path, segment_fits)
+    }
+
+    /// Whether the segments of this pattern lie over those of `other`, where `fits` says it of one
+    /// segment that is not `**` and one of the other.
+    fn holds(&self, other: &str, fits: fn(&str, &str) -> bool) -> bool {
         let wide: Vec<&str> = self.0.split('/').collect();
-        let narrow: Vec<&str> = other.0.split('/').collect();
-        // `held[i][j]`: this pattern from its segment `i` on includes the other from its segment
-        // `j` on.
+        let narrow: Vec<&str> = other.split('/').collect();
+        // `held[i][j]`: this pattern from its segment `i` on lies over the other from its segment `j`
+        // on.
         let mut held = vec![vec![false; narrow.len() + 1]; wide.len() + 1];
         held[wide.len()][narrow.len()] = true;
         for i in (0..wide.len()).rev() {
@@ -403,7 +418,7 @@ impl PathGlob {
                 held[i][j] = if wide[i] == "**" {
                     held[i + 1][j] || (j < narrow.len() && held[i][j + 1])
                 } else {
-                    j < narrow.len() && segment_includes(wide[i], narrow[j]) && held[i + 1][j + 1]
+                    j < narrow.len() && fits(wide[i], narrow[j]) && held[i + 1][j + 1]
                 };
             }
         }
@@ -709,6 +724,11 @@ pub fn tier_of(text: &str) -> Option<Tier> {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    use hive_core::strategy::config;
+    use proptest::collection::vec;
+    use proptest::prelude::*;
+    use proptest::sample::select;
 
     use super::*;
     use crate::file::{FilePath, Memory, Root};
@@ -1078,6 +1098,66 @@ mod tests {
                 expected,
                 "{wide} and {narrow}"
             );
+        }
+    }
+
+    #[test]
+    fn a_pattern_takes_the_paths_that_it_matches() {
+        for (pattern, path, expected) in [
+            ("**", "a/b/c", true),
+            ("**/b", "b", true),
+            ("**/b", "a/x/b", true),
+            ("**/b", "a/x/c", false),
+            ("a/**", "a", true),
+            ("a/**", "a/b/c", true),
+            ("a/**", "ab/c", false),
+            ("a/**/c", "a/c", true),
+            ("a/**/c", "a/x/y/c", true),
+            ("a/**/c", "a/x/y", false),
+            ("src/*.rs", "src/main.rs", true),
+            ("src/*.rs", "src/a/main.rs", false),
+            ("src/*.rs", "SRC/main.rs", false),
+            ("src/main.rs", "src/main.rs", true),
+            ("src/main.rs", "src/main.rsx", false),
+            // A sign in the name of a file is that sign, whatever it means in a pattern.
+            ("src/*.rs", "src/a*.rs", true),
+            ("crates/*/src/**", "crates/a*/src/x.rs", true),
+            ("crates/*/src/**", "crates/**/src/x.rs", true),
+            ("src/**", "**/x.rs", false),
+            ("src/main.rs", "src/*.rs", false),
+            ("src/main.rs", "src/**", false),
+            ("src/*.rs", "src/a?.rs", true),
+            ("src/ab.rs", "src/a?.rs", false),
+            ("src/*.rs", "src/[ab].rs", true),
+            ("src/a.rs", "src/[ab].rs", false),
+            ("src/[ab].rs", "src/[ab].rs", true),
+            ("src/*.rs", "src/a\\b.rs", true),
+            ("src/a/*.rs", "src/a\\b.rs", false),
+        ] {
+            assert_eq!(glob(pattern).takes(path), expected, "{pattern} and {path}");
+        }
+    }
+
+    /// A path of a few short segments, of which some are alike. With `stars` it is a pattern.
+    fn drawn(stars: bool) -> impl Strategy<Value = String> {
+        let plain = vec!["a", "b", "ab", "bb", "a.b"];
+        let wide = vec!["**", "*", "a*", "*b", "a*b"];
+        let segments = if stars { [plain, wide].concat() } else { plain };
+        vec(select(segments), 1..6).prop_map(|segments| segments.join("/"))
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 2_048, ..config() })]
+
+        /// Of a path without a star the pattern of its text matches that path alone, so the two
+        /// questions have one answer.
+        #[test]
+        fn a_pattern_takes_a_path_without_a_star_as_it_includes_it(
+            pattern in drawn(true),
+            path in drawn(false),
+        ) {
+            let includes = glob(&pattern).includes(&glob(&path));
+            prop_assert_eq!(glob(&pattern).takes(&path), includes);
         }
     }
 
