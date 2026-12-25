@@ -642,10 +642,7 @@ impl Recording {
                 .map_err(|error| StoreError::new(format!("the prompt is not kept: {error}")))
         };
         if let (Some(text), What::Prompt(_, _, prompt, _)) = (text, &what) {
-            fields.data = Data::SessionPrompted(Prompted {
-                prompt: Some(prompt.clone()),
-                body: body(&text)?,
-            });
+            fields.data = Prompted::new(Some(prompt.clone()), body(&text)?).into();
         }
         let mut texts = match (starts, &what) {
             (Some(starts), What::Launch(launch, _)) => {
