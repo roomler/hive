@@ -136,9 +136,10 @@ pub fn holds_from(fired: Timestamp, now: Timestamp) -> bool {
     now.unix_millis().abs_diff(fired.unix_millis()) < HELD_FOR
 }
 
-/// Whether a rule of `list` reads what a worker starts on.
-pub fn reads_the_start(list: &Ordered) -> bool {
-    list.read_starts_on(Point::ToolAboutToRun).next().is_some()
+/// Whether a rule of `list` may read what a worker starts on that a call of `tool` in `harness` starts. A
+/// rule for the calls of another tool reads nothing of a worker.
+pub fn reads_the_start(list: &Ordered, harness: &str, tool: &str) -> bool {
+    list.may_read_starts_on(Point::ToolAboutToRun, harness, tool)
 }
 
 /// What became of a call that spawns a worker, by what the whole list said, or `None` where the shim gave

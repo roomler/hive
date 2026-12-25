@@ -2637,6 +2637,52 @@ fn no_file_is_read_for_a_session_about_which_no_list_is_asked() {
     }
 }
 
+/// A rule for the calls of another tool reads nothing of a worker, whatever texts it looks for. So without the
+/// router no file is read for the call of a worker, and nobody says of such a rule that it reads the call alone.
+/// One for the tool of the call reads the worker, by its other name as well, and so does one for the harness.
+#[test]
+fn a_rule_for_another_tool_has_no_file_read_for_a_worker() {
+    for (tool, harness, called, reads) in [
+        ("Agent", None, "Agent", true),
+        ("Ag*", None, "Agent", true),
+        ("Bash", None, "Agent", false),
+        ("Task", None, "Task", true),
+        ("*", Some(HARNESS), "Agent", true),
+    ] {
+        let home = Homely::new("hub-another-tool");
+        home.defines("reviewer", "model: [opus]\n");
+        let rule = Definition {
+            name: "no-such-text".parse().expect("a name"),
+            at: vec![Point::ToolAboutToRun],
+            when: When {
+                harness: harness.map(|name| name.parse().expect("a harness")),
+                tool: vec![tool.to_owned()],
+                input: vec!["a text that no call holds".to_owned()],
+                ..When::default()
+            },
+            act: Act::Deny {
+                reason: "not with that text".to_owned(),
+            },
+            unreachable: Unreachable::Open,
+            reports: false,
+        };
+        let mut played = played_beside(VERSION, home, None, false, vec![rule]);
+        let before = played.asked.load(Ordering::SeqCst);
+        let mut hook = reviewer("toolu_1");
+        hook["tool_name"] = json!(called);
+        let call = Call::of(played.input(hook.clone()).to_string().as_bytes());
+        let reading = played.reads(HARNESS, call.expect("the call of a worker"));
+        assert_eq!(reading.is_some(), reads, "{tool}: {RULES}");
+        let told = played.posts(hook)["hookSpecificOutput"].take();
+        assert_ne!(told["permissionDecision"], "deny", "{tool}: {told}");
+        let asked = played.asked.load(Ordering::SeqCst) > before;
+        assert_eq!(asked, reads, "{tool}: {RULES}");
+        let said = played.said.taken();
+        let line = "so these rules of the file read its call alone: no-such-text";
+        assert_eq!(said.contains(line), reads, "{tool}: {said}");
+    }
+}
+
 #[test]
 fn the_job_of_a_call_takes_what_was_read_for_the_place_of_its_session() {
     let mut played = played(for_one("hub-ahead"), Some(Level::Enforce));
