@@ -918,6 +918,81 @@ fn a_session_below_a_checkout_is_decided_in_shadow_by_the_router_file_of_the_che
     serving.stop();
 }
 
+/// A checkout loses its project file while the daemon runs. After a restart of the daemon a session that starts
+/// there waits for the file, though the folder shows no checkout any more, since the home keeps which checkouts
+/// the daemon had read (`daemon/defined/kept.rs`).
+#[test]
+fn a_restart_ends_no_wait_for_a_checkout_that_lost_its_project_file() {
+    let work = Home::new("registry-kept-work").expect("a folder of the work of the test");
+    let projects = [
+        "019af463-8f9b-7005-8203-040506070809",
+        "019af463-8f9b-7006-8203-040506070809",
+    ];
+    let folders = ["stays", "loses"].map(|name| work.folder().join(name));
+    for (checkout, (id, name)) in folders.iter().zip(projects.iter().zip(["stays", "loses"])) {
+        let project = format!("id = \"{id}\"\nname = \"{name}\"\n");
+        write(checkout, ".hive/project.toml", &project);
+        // The log names the checkout of a session by its git folder.
+        std::fs::create_dir(checkout.join(".git")).expect("a git folder");
+    }
+    let [stays, loses] = &folders;
+    let starts = |serving: &Serving, session: &str, checkout: &Path| {
+        serving.hook(&serde_json::json!({
+            "hook_event_name": "SessionStart",
+            "session_id": session,
+            "cwd": checkout.display().to_string(),
+            "source": "startup",
+        }));
+    };
+    let serving = Serving::start(Home::new("registry-kept").expect("a home of the test"));
+    starts(&serving, "first", loses);
+    starts(&serving, "second", stays);
+    let bound = Deadline::after(WAIT);
+    let file = serving.home.folder().join("checkouts.json");
+    while !std::fs::read_to_string(&file)
+        .is_ok_and(|kept| ["stays", "loses"].iter().all(|name| kept.contains(name)))
+    {
+        assert!(
+            !bound.passed(),
+            "no scan kept both checkouts within {WAIT:?}"
+        );
+        serving.past_the_next_scan();
+        pause(Duration::from_millis(20));
+    }
+    std::fs::remove_file(loses.join(".hive").join("project.toml")).expect("the file goes");
+
+    let serving = serving.restarted();
+    // The session that starts last is decided by a pass that has asked the one before it.
+    starts(&serving, "third", loses);
+    starts(&serving, "fourth", stays);
+    let bound = Deadline::after(WAIT);
+    let of_the_other = loop {
+        let (status, page) = serving.get("/v1/router/sessions?limit=100");
+        assert_eq!(status, 200, "{page}");
+        let items = page["items"].as_array().expect("the items of a page");
+        let decided = |item: &&Value| {
+            item["project"] == projects[0] && item["decision"].to_string().contains("\"decided\"")
+        };
+        if items.iter().filter(decided).count() == 2 {
+            let other = |item: &&Value| projects.iter().all(|project| item["project"] != *project);
+            let other: Vec<String> = (items.iter().filter(other))
+                .map(|item| item["decision"].to_string())
+                .collect();
+            break other;
+        }
+        assert!(!bound.passed(), "no pass decided within {WAIT:?}: {page}");
+        pause(Duration::from_millis(20));
+    };
+    let [decision] = of_the_other.as_slice() else {
+        panic!("one session is filed as unfiled work: {of_the_other:?}");
+    };
+    assert!(
+        !decision.contains("\"decided\""),
+        "a session waits for the project file that its checkout lost: {decision}"
+    );
+    serving.stop();
+}
+
 /// A file of one rule, `name`, that refuses the call of a tool and closes its point while the
 /// daemon does not answer.
 fn a_rule(name: &str) -> String {

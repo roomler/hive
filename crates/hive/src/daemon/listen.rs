@@ -23,9 +23,10 @@
 //!    says once what the opening did: the migrations that ran, the check after a writer that did
 //!    not stop cleanly, and the events read again for a build that reads other kinds. A store that
 //!    another program writes ends the start with an error that names its file. It loads the
-//!    registry of the definition files over the home (`defined.rs`), and says how many problems
-//!    the files have where they have any. It makes the list of rules in force from the file of
-//!    rules, publishes its table for the shim, and says why where it refuses that file
+//!    registry of the definition files over the home (`defined.rs`), asks for the checkouts that the home
+//!    kept (`defined/kept.rs`), and binds the port of step 3 before it waits for them, for two seconds at the
+//!    most. It says how many problems the files have where they have any. It makes the list of rules in
+//!    force from the file of rules, publishes its table for the shim, and says why where it refuses that file
 //!    (`crate::rules::start`). The hub is built over the store with what the files
 //!    define, and its projections follow the log from its beginning. A fold of the log into them
 //!    that fails, as where a read of the store fails, is asked for again, `FOLDS` folds at most
@@ -846,9 +847,10 @@ fn start_from(
     for line in opened_lines(&opened) {
         diagnostics.say(line);
     }
-    // What the files of the home define, before the hub is made (the module doc, The start).
-    let (beside, watching, file_of_rules) = match beside {
-        Some(beside) => (beside, None, None),
+    // The files of the home, whose kept checkouts are asked for while the port is bound (the module doc, The
+    // start).
+    let (beside, mut watching) = match beside {
+        Some(beside) => (beside, None),
         None => {
             let watching = Watching::load(
                 &config.home,
@@ -857,20 +859,9 @@ fn start_from(
                 Arc::new(FilesOnDisk),
                 Arc::new(Disk),
                 std::env::home_dir(),
-            );
-            if let Some(line) = watching.said() {
-                diagnostics.say(line);
-            }
-            let defined = watching.defined();
-            let given = Given {
-                world: defined.world,
-                prices: defined.prices,
-                declarations: Some(defined.declarations),
-                policies: Some(defined.policies),
-                standing: defined.standing,
-                ..Given::default()
-            };
-            (given, Some(watching), Some(defined.rules))
+            )
+            .keeping(&diagnostics, || Box::new(opened.store.reader()));
+            (Given::default(), Some(watching))
         }
     };
     // From here on a start that fails closes its store as a stop does.
@@ -936,6 +927,27 @@ fn start_from(
         },
         opens_after,
     )?;
+    // What the files of the home define, once the kept checkouts answered or their time ran out, before the hub is
+    // made.
+    let (beside, file_of_rules) = match &mut watching {
+        None => (beside, None),
+        Some(watching) => {
+            watching.known();
+            if let Some(line) = watching.said() {
+                diagnostics.say(line);
+            }
+            let defined = watching.defined();
+            let given = Given {
+                world: defined.world,
+                prices: defined.prices,
+                declarations: Some(defined.declarations),
+                policies: Some(defined.policies),
+                standing: defined.standing,
+                ..beside
+            };
+            (given, Some(defined.rules))
+        }
+    };
     // The rule of the router asks the desk, on which the hub lays the facts of a spawn.
     let desk = Arc::new(Desk::default());
     // The daemon takes the person's answers where its door says that the setting steer is on, and
