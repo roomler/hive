@@ -4,7 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { plan, totals, schedule, gateOf, acceptAfter, money, hours, size, personTime, percent, LAYERS } from "./lib.mjs";
+import { plan, totals, schedule, current, postponedOn, insideOf, gateOf, acceptAfter, money, hours, size, personTime, percent, LAYERS } from "./lib.mjs";
 import { PHASES, WIDTHS, PROFILES, PROFILE, DAY_HOURS, RATES, TIERS, MIXES, CLASSES, UNIT_HOURS, FINDINGS_SHARE, REPO } from "./rates.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -12,6 +12,9 @@ const check = process.argv.includes("--check");
 const p = plan("ahead");
 const strict = plan("strict");
 const free = plan("free");
+const now = current(p); // the blocks of the phases that are not postponed
+const phasesNow = PHASES.filter((ph) => !ph.postponed);
+const phasesOff = PHASES.filter((ph) => ph.postponed);
 const statePath = path.join(root, "plan", "tickets.json");
 const state = fs.existsSync(statePath) ? JSON.parse(fs.readFileSync(statePath, "utf8")) : { tickets: {} };
 
@@ -24,10 +27,14 @@ const table = (head, rows) => [`| ${head.join(" | ")} |`, `|${head.map(() => "--
 function summary() {
   const rows = PHASES.map((ph) => {
     const t = totals(p.blocks.filter((b) => b.phase === ph.n));
-    return [`**${ph.n} · ${ph.name}**`, t.blocks, size(t.units), `${whole(t.hours)} (${range(t.hoursLow, t.hoursHigh, whole)})`, `${money(t.cost)} (${range(t.costLow, t.costHigh, money)})`, money(t.costAtMax), personTime(t.person)];
+    return [`**${ph.n} · ${ph.name}**${ph.postponed ? ", postponed" : ""}`, t.blocks, size(t.units), `${whole(t.hours)} (${range(t.hoursLow, t.hoursHigh, whole)})`, `${money(t.cost)} (${range(t.costLow, t.costHigh, money)})`, money(t.costAtMax), personTime(t.person)];
   });
-  const t = totals(p.blocks);
-  rows.push(["**All**", `**${t.blocks}**`, `**${size(t.units)}**`, `**${whole(t.hours)}** (${range(t.hoursLow, t.hoursHigh, whole)})`, `**${money(t.cost)}** (${range(t.costLow, t.costHigh, money)})`, `**${money(t.costAtMax)}**`, `**${personTime(t.person)}**`]);
+  const sum = (name, list) => {
+    const t = totals(list);
+    rows.push([`**${name}**`, `**${t.blocks}**`, `**${size(t.units)}**`, `**${whole(t.hours)}** (${range(t.hoursLow, t.hoursHigh, whole)})`, `**${money(t.cost)}** (${range(t.costLow, t.costHigh, money)})`, `**${money(t.costAtMax)}**`, `**${personTime(t.person)}**`]);
+  };
+  sum("All", p.blocks);
+  if (phasesOff.length) sum("All but the postponed", now);
   return table(["Phase", "Blocks", "Size", "Agent-hours (range)", "Cost by tier (range)", "Cost at `max` throughout", "The person"], rows);
 }
 
@@ -55,10 +62,11 @@ function blocks() {
     const list = p.blocks.filter((b) => b.phase === ph.n);
     const t = totals(list);
     out.push(`### ${ph.n} · ${ph.name}`, "");
+    if (ph.postponed) out.push(`Postponed on ${ph.postponed}, by a decision of the person. None of these blocks starts until the person takes the phase up again.`, "");
     out.push(table(["#", "Block", "Wave", "Starts after", "Not before", "Joins with", "Size", "Agent-hours", "Cost (range)", "Workers", "Class"], list.map((b) => [
       ref(b.id), b.title, b.wave,
       b.accept ? acceptAfter(p, b, (id) => id) : b.depsOwn.join(", ") || "nothing",
-      b.accept ? (p.accept[b.phase - 1] ? p.accept[b.phase - 1].id : "") : gateOf(p, b) || "",
+      b.accept ? (p.accept[b.phase - 1] && !insideOf(p, b) ? p.accept[b.phase - 1].id : "") : gateOf(p, b) || "",
       b.after.join(", ") || "",
       size(b.units), Math.round(b.hours), `${money(b.cost)} (${range(b.costLow, b.costHigh, money)})`, b.accept ? "" : b.lanes, b.klass,
     ])));
@@ -68,12 +76,14 @@ function blocks() {
 }
 
 function waves() {
-  const max = Math.max(...p.blocks.map((b) => b.wave));
+  const max = Math.max(...now.map((b) => b.wave));
   const rows = [];
   for (let w = 0; w <= max; w++) {
-    const list = p.blocks.filter((b) => b.wave === w);
+    const list = now.filter((b) => b.wave === w);
     rows.push([w, list.length, list.map((b) => ref(b.id)).join(" "), whole(list.reduce((s, b) => s + b.hours, 0))]);
   }
+  const off = p.blocks.filter(postponedOn);
+  if (off.length) rows.push(["none, postponed", off.length, off.map((b) => ref(b.id)).join(" "), whole(off.reduce((s, b) => s + b.hours, 0))]);
   return table(["Wave", "Blocks", "Which", "Agent-hours"], rows);
 }
 
@@ -96,7 +106,7 @@ function calendar() {
 // inside the stretch, and the person's time of the blocks that end in it.
 function workIn(s, from, to) {
   let agentHours = 0, personMinutes = 0, ended = 0;
-  for (const b of p.blocks) {
+  for (const b of now) {
     if (b.accept) continue;
     const a = s.start[b.id], z = s.end[b.id];
     if (z > a) agentHours += b.hours * (Math.max(0, Math.min(z, to) - Math.max(a, from)) / (z - a));
@@ -110,7 +120,7 @@ function phaseDays() {
   for (const [name, opts] of [[`With ${nameOf(PROFILE)}`, PROFILE], [`With ${WIDTHS[1]} agents throughout`, { width: WIDTHS[1] }]]) {
     const a = schedule(p, { ...opts, rule: "ahead" });
     out.push(`${name}:`, "");
-    out.push(table(["Phase", "Building starts on day", "Built on day", "In daily use on day"], PHASES.map((ph) => [
+    out.push(table(["Phase", "Building starts on day", "Built on day", "In daily use on day"], phasesNow.map((ph) => [
       `**${ph.n} · ${ph.name}**`, d1(a.phaseStart[ph.n]), d1(a.phaseBuilt[ph.n]), ph.n === 0 ? d1(a.phaseEnd[0]) + " (the freeze)" : d1(a.phaseEnd[ph.n]),
     ])), "");
   }
@@ -125,9 +135,8 @@ function reading() {
   const of = { ahead: p, strict, free };
   const run = (opts, rule = "ahead") => schedule(of[rule], { ...opts, rule });
   const at = (opts, rule = "ahead") => r1(run(opts, rule).hours);
-  const floors = Object.values(p.accept).reduce((s, x) => s + x.accept.days, 0);
   const mid = WIDTHS[1], top = WIDTHS[WIDTHS.length - 1];
-  const t = totals(p.blocks);
+  const t = totals(now);
   const rows = [...WIDTHS.map((width) => ({ width })), ...PROFILES];
   const prof = run(PROFILE), flat = run({ width: mid });
   const profDays = r1(prof.hours), flatDays = r1(flat.hours), noLimit = at({ width: 999 });
@@ -137,10 +146,10 @@ function reading() {
   const wide = workIn(prof, freeze, built);
   const wideDays = r1(built) - r1(freeze);
   const sizes = {};
-  for (const x of p.blocks) sizes[x.wave] = (sizes[x.wave] || 0) + 1;
+  for (const x of now) sizes[x.wave] = (sizes[x.wave] || 0) + 1;
   const widest = Object.keys(sizes).sort((x, y) => sizes[y] - sizes[x])[0];
   return [
-    `- **The calendar is mostly days of use.** ${floors} of the ${f1(profDays)} days are the phases in daily use before the next one is switched on. No number of agents and no order of building shortens them: with no limit on agents the calendar still takes ${f1(noLimit)} days.`,
+    `- **The calendar is mostly days of use.** On ${f1(r1(prof.use))} of the ${f1(profDays)} days a phase is in use and waits for its acceptance. No number of agents and no order of building shortens them: with no limit on agents the calendar still takes ${f1(noLimit)} days.`,
     `- **Width pays while phase 1 is built, and hardly after it.** Wave ${widest}, the first after the freeze, has ${sizes[widest]} blocks. With ${PROFILE.early} agents until phase 1 is built and ${PROFILE.width} after it, the calendar is ${f1(profDays)} days: ${f1(flatDays - profDays)} days less than with ${mid} agents throughout, and ${f1(profDays - at({ width: top }))} more than with ${top} throughout. More agents than that buy ${f1(Math.max(0, profDays - noLimit))} days at most.`,
     `- **Building one phase ahead saves ${f1(strictFlat - flatDays)} days** at ${mid} agents against one phase at a time, ${percent((strictFlat - flatDays) / strictFlat)} of that calendar.`,
     `- **Building further ahead gains nothing.** With no gate between the phases the recommended calendar takes ${f1(at(PROFILE, "free"))} days, against ${f1(profDays)} with the gate. In no row of the table is it more than ${f1(Math.max(0, bestOfFree))} days shorter. A block built two phases ahead holds agents that the next acceptance is waiting for, and its phase is switched on no earlier.`,
@@ -153,7 +162,7 @@ function longest() {
   const steps = a.path.map((id) => `${ref(id)} ${p.byId[id].accept ? "(" + p.byId[id].accept.days + " days of use)" : "(" + d1(a.end[id] - a.start[id]) + " d)"}`);
   const built = Math.max(...a.path.filter((id) => !p.byId[id].accept).map((id) => a.end[id]));
   const use = a.path.filter((id) => p.byId[id].accept).reduce((s, id) => s + p.byId[id].accept.days, 0);
-  return `${steps.join(", then ")}.\n\nThe building on this chain takes ${d1(built)} days. The ${use} days after it are days of use.`;
+  return `${steps.join(", then ")}.\n\nThe building on this chain takes ${d1(built)} days. The other ${use} days are days of use.`;
 }
 
 function labelled() {
@@ -228,15 +237,15 @@ function checkers() {
 }
 
 function facts() {
-  const t = totals(p.blocks);
+  const t = totals(now);
   const a10 = schedule(p, { width: WIDTHS[1], rule: "ahead" });
   const prof = schedule(p, { ...PROFILE, rule: "ahead" });
-  const floors = Object.values(p.accept).reduce((s, b) => s + b.accept.days, 0);
+  const off = p.blocks.filter(postponedOn).length;
   return [
-    `- **${t.blocks} blocks** in ${PHASES.length} phases, ${Math.max(...p.blocks.map((b) => b.wave)) + 1} waves. Size ${size(t.units)} units, of which ${size(p.blocks.reduce((s, b) => s + b.findings, 0))} are fixes that daily use is expected to turn up.`,
+    `- **${t.blocks} blocks** in ${phasesNow.length} phases, ${Math.max(...now.map((b) => b.wave)) + 1} waves.${off ? ` Another ${off} blocks, of ${phasesOff.length === 1 ? "phase" : "the phases"} ${phasesOff.map((ph) => ph.n).join(" and ")}, are [postponed](#postponed-phases) and in none of these figures.` : ""} Size ${size(t.units)} units, of which ${size(now.reduce((s, b) => s + b.findings, 0))} are fixes that daily use is expected to turn up.`,
     `- **${Math.round(t.hours).toLocaleString("en-US")} agent-hours**, with a range of ${Math.round(t.hoursLow).toLocaleString("en-US")} to ${Math.round(t.hoursHigh).toLocaleString("en-US")}.`,
     `- **${money(t.cost)} in API-equivalent money** with tiers chosen by route, range ${range(t.costLow, t.costHigh, money)}. With every hour at \`max\`, as the work is done today: ${money(t.costAtMax)}.`,
-    `- **${prof.days.toFixed(1)} build days** with ${PROFILE.early} agents at work while phase 1 is built and ${PROFILE.width} after it, ${a10.days.toFixed(1)} with ${WIDTHS[1]} throughout. ${floors} of those days are the phases in daily use before the next one is switched on.`,
+    `- **${prof.days.toFixed(1)} build days** with ${PROFILE.early} agents at work while phase 1 is built and ${PROFILE.width} after it, ${a10.days.toFixed(1)} with ${WIDTHS[1]} throughout. On ${d1(prof.use)} of those days a phase is in use and waits for its acceptance.`,
     `- **${personTime(t.person)} of the person's time**: gates, answers, sign-ins, and the acceptance of each phase.`,
   ].join("\n");
 }
