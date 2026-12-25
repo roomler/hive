@@ -862,6 +862,8 @@ fn the_daemon_and_the_shim_refuse_an_end_that_no_rule_answered_once() {
         let around = Around {
             stamp: Some(stamp(2)),
             stated: HarnessVersion::from_reported(tested).ok(),
+            // The process of the tests is older than a hook can be.
+            made: None,
             ..Around::here("claude-code", &[])
         };
         let delivered = deliver(
