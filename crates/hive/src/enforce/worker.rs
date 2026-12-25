@@ -107,7 +107,7 @@ use hive_core::id::ProjectId;
 use hive_core::placement::{AccountRef, DialSetting, Tier, TierSource};
 use hive_core::time::Timestamp;
 use hive_registry::problem::{Code, Problem};
-use hive_router::budget::{Holding, OfAccount, OfRuns, Place, Standing, Unpriced, Work};
+use hive_router::budget::{Budget, Holding, OfAccount, OfRuns, Place, Standing, Unpriced, Work};
 use hive_router::contract::{For, NoPlacement, Request, Router, State};
 use hive_router::enforce::accounts::Line;
 use hive_router::enforce::files::{Limited, of_cap, of_list};
@@ -165,6 +165,8 @@ pub(super) struct About<'a> {
     pub(super) limits: &'a Limits<'a>,
     /// Whose price is taken for a model ([`Known::price_by`]).
     pub(super) price_by: &'a dyn Fn(&DialSetting) -> Option<DialSetting>,
+    /// The budget that the launch itself gives its run, where it gives one. A worker gives none.
+    pub(super) gives: Option<Budget>,
 }
 
 /// The model and the effort that Hive wrote in the definition of a worker's type.
@@ -231,6 +233,7 @@ impl Known<'_> {
             files: self.files,
             limits: self.limits,
             price_by: self.price_by,
+            gives: None,
         }
     }
 
@@ -1077,9 +1080,14 @@ fn held(standing: &Standing) -> Money {
 }
 
 /// The budget that a sentence is about. That of another project than the one of the work, as of one above
-/// it, is named by a file of that project, or by its id where none is loaded.
+/// it, is named by a file of that project, or by its id where none is loaded. That which the launch gives its run
+/// is named as such, unless a file gives each run the same cap.
 pub(super) fn of(about: &About<'_>, standing: &Standing) -> String {
-    let project = match standing.budget.place {
+    let budget = &standing.budget;
+    let project = match budget.place {
+        Place::Run(_) if about.gives == Some(*budget) && of_cap(about.files, budget).is_empty() => {
+            return "the budget that this launch gives its run".to_owned();
+        }
         Place::Run(_) => return "the budget of the run".to_owned(),
         Place::Account(_) => return "the budget of the account's day".to_owned(),
         Place::Project(project) if project == about.project => {
