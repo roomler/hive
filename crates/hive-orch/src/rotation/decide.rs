@@ -8,10 +8,12 @@
 //!   is resumed in place, and a large context on a cold cache is not written again;
 //! - [`by_hand`], where a person rotates an agent and may name the way.
 //!
-//! Two facts stand beside the chart. A handoff takes one more turn, so a session whose account has
-//! no turn left counts as one that is gone. And where the session did nothing since its last
+//! Three facts stand beside the chart. A handoff takes one more turn, so a session whose account has
+//! no turn left counts as one that is gone. Where the session did nothing since its last
 //! handoff, that handoff is current: it takes the place of a pack and of a second turn that would
-//! ask for the same again.
+//! ask for the same again. And an agent that was asked for a handoff and wrote none is not asked again
+//! before the person prompts it: the work goes on from a pack, unless the person asks for a handoff by
+//! that word.
 
 use core::fmt;
 
@@ -56,16 +58,29 @@ pub struct Standing {
     /// Whether its cache is warm. A cache of which nothing is known is not.
     pub warm: bool,
     /// The tokens of its context: what its next request reads from a warm cache, and writes again
-    /// on a cold one. 0 for a session that made no request.
-    pub context: u64,
+    /// on a cold one. 0 for a session that made no request, and `None` where it made some and none is
+    /// known. One that is not known counts as large, so that nobody writes it again unseen.
+    pub context: Option<u64>,
     /// Its last handoff.
     pub handoff: Kept,
+    /// Whether the agent was asked for a handoff since the person prompted it last, and wrote none.
+    pub refused: bool,
 }
 
 impl Standing {
     /// Whether the session can be asked for a handoff: it lives, and it has a turn left.
     pub fn can_answer(&self) -> bool {
         self.end.is_none() && self.turn_left
+    }
+
+    /// Whether its context is large, where one of `large` tokens is.
+    pub fn is_large(&self, large: u64) -> bool {
+        self.context.is_none_or(|context| context >= large)
+    }
+
+    /// Whether the next request would write a large context again.
+    pub fn is_dear(&self, large: u64) -> bool {
+        !self.warm && self.is_large(large)
     }
 
     /// The same session as the next request sees it on another account or with another model: a
@@ -88,23 +103,37 @@ pub struct Decision {
     pub cause: Option<RotationCause>,
 }
 
-/// The chart of the page: how the work goes on after a cause fired.
-pub const fn chart(alive: bool, warm: bool, large: bool) -> Way {
-    match (alive, warm, large) {
+/// The chart of the page: how the work goes on after a cause fired. A cause that moves the work
+/// ([`moves`]) is not answered by a session that stays where it is.
+pub const fn chart(alive: bool, warm: bool, moves: bool, large: bool) -> Way {
+    match (alive, warm, moves || large) {
         (false, _, _) | (true, false, true) => Way::Pack,
         (true, true, _) => Way::Ask,
         (true, false, false) => Way::Resume,
     }
 }
 
+/// Whether a cause moves the work: to another account, another model or another place. A resume in place
+/// keeps all three.
+pub const fn moves(cause: RotationCause) -> bool {
+    matches!(
+        cause,
+        RotationCause::Account | RotationCause::Tier | RotationCause::Place
+    )
+}
+
 /// How the work of a session goes on after `cause` fired, where a context of `large` tokens is
 /// large.
 pub fn rotate(cause: RotationCause, standing: &Standing, large: u64) -> Decision {
-    let way = chart(
+    let way = match chart(
         standing.can_answer(),
         standing.warm,
-        standing.context >= large,
-    );
+        moves(cause),
+        standing.is_large(large),
+    ) {
+        Way::Ask if standing.refused => Way::Pack,
+        way => way,
+    };
     Decision {
         way: with_what_is_kept(way, standing.handoff),
         cause: Some(named(cause, standing.end)),
@@ -113,11 +142,14 @@ pub fn rotate(cause: RotationCause, standing: &Standing, large: u64) -> Decision
 
 /// How the work goes on where somebody continues a session that ended, whichever generation of its
 /// agent it is. The measure is what the next request would cost: a context that is small or whose
-/// cache is warm is resumed in place, and one that is large and cold starts a new generation. So does
-/// one that ended before its first request, as a launch that never began: the harness holds no
-/// conversation of it. A session that lives goes on.
+/// cache is warm is resumed in place, and one that is large and cold starts a new generation. A warm
+/// cache of an account that has no turn left reads nothing: the session is refused there, and on another
+/// account it is written again. One that ended before its first request, as a launch that never began,
+/// starts a new generation as well: the harness holds no conversation of it. A session that lives goes on.
 pub fn come_back(standing: &Standing, large: u64) -> Decision {
-    let cheap = standing.context > 0 && (standing.warm || standing.context < large);
+    let began = standing.context != Some(0);
+    let reads = standing.warm && standing.turn_left;
+    let cheap = began && (reads || !standing.is_large(large));
     if standing.end.is_none() || cheap {
         return Decision {
             way: Way::Resume,

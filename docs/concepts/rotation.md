@@ -39,7 +39,9 @@ flowchart TD
     A -- no --> P["Build a pack from the transcript"]
     A -- yes --> W{"Cache warm?"}
     W -- yes --> H["Ask the agent for a handoff"]
-    W -- no --> B{"Context large?"}
+    W -- no --> M{"Another account, tier or place?"}
+    M -- yes --> P
+    M -- no --> B{"Context large?"}
     B -- "small" --> R["Resume in place<br/>the rewrite is cheap"]
     B -- "large" --> P
     H --> N["Start generation n+1<br/>from the handoff"]
@@ -52,15 +54,17 @@ The router places the new session as it places any other. Each part that it keep
 
 The chart is about a session that a cause ends, and coming back to a session that was closed or stopped is the third case under [When it fires](#when-it-fires).
 
-Two facts stand beside the chart. A handoff takes one more turn, so a session whose account has no turn left is packed as one that is gone. And a handoff after which the session did nothing is current: the next generation starts from it, in the place of a pack and of a second turn that would ask for the same again.
+A cause that moves the work, to another account, another tier or another place, is never answered by a resume in place: the session would go on with the account, the model and the place that it has, and the same cause would hold a moment later.
 
-The thresholds ("large", "close to the limit") are policy, with defaults taken from measurement. A context is large from 100,000 tokens, where the settings name no other number. Hive shows the numbers behind each decision: what a cold resume would cost, what the rotation costs.
+Three facts stand beside the chart. A handoff takes one more turn, so a session whose account has no turn left is packed as one that is gone. A handoff after which the session did nothing is current: the next generation starts from it, in the place of a pack and of a second turn that would ask for the same again. And an agent that was asked for a handoff and wrote none is asked once more at the earliest after the next prompt of the person: until then a rotation takes a pack.
+
+The thresholds ("large", "close to the limit") are policy, with defaults taken from measurement. A context is large from 100,000 tokens, where the settings name no other number, and one that is not known counts as large. Hive shows the numbers behind each decision: what a cold resume would cost, what the rotation costs.
 
 ## When it fires
 
 - **By hand**: `hive rotate <agent>`, optionally with a target account, tier or node. Who asked for a rotation is the actor of the launch of the next session, and the end of the session that was rotated names the same actor, since one command writes both.
-- **By policy**: the context passes a share of the window. The session has been idle and its cache is about to expire. An account limit passes a threshold. A reboot is planned.
-- **On coming back**: a person continues a session that was closed or stopped. The measure is the tokens that the next request would cost. Where the cache is cold and the context is large, the session is packed and continued as generation n+1, with the cause `cache`. Where the context is small or the cache still warm, it is resumed in place, and that is the same session going on, not a new generation. A session that ended before its first request has nothing to resume, so the next generation starts from the handoff or the pack that this one was to start from. The same holds where the person picks an older generation of the agent. Both hold as long as the harness keeps its id of the conversation: a harness that gives the resumed conversation a new id of its own starts a new session, the next generation (see [Session](session.md)). No rotation started that generation, so it names no cause, and that holds after a crash, a kill or a loss as well. A generation that a rotation started names the cause, and after a crash, a kill or a loss that cause is `loss`.
+- **By policy**: the context is large and passes a share of the window. The session has been idle and its cache is about to expire. An account limit passes a threshold. A reboot is planned: then the agent is asked for a handoff that is kept, and nothing starts before the reboot is over. Policy is off until the person switches it on: the idle handoff is a job of `jobs.toml`, and the others stand in `rotation.toml`, both in Hive's home. It never touches a session that the person started by hand. Such a session is rotated, packed, ended or sent something on the person's own word alone. Policy ends nothing that works: it takes no session in the middle of a turn, while it waits for the person, or while a worker or a command runs on in its background, and what Hive cannot see there counts as running. An agent that is asked for its handoff has five minutes for it. Where its turn still runs then, the rotation is let go and Hive says so, and only a rotation that the person asked for goes on over it. Where the limit resets before the cache goes cold, the session waits for the reset and does not move.
+- **On coming back**: a person continues a session that was closed or stopped. The measure is the tokens that the next request would cost. Where the cache is cold and the context is large, the session is packed and continued as generation n+1, with the cause `cache`. Where the context is small or the cache still warm, it is resumed in place, and that is the same session going on, not a new generation. A warm cache counts for nothing where its account has no turn left. A session that ended before its first request has nothing to resume, so the next generation starts from the handoff or the pack that this one was to start from. The same holds where the person picks an older generation of the agent. Both hold as long as the harness keeps its id of the conversation: a harness that gives the resumed conversation a new id of its own starts a new session, the next generation (see [Session](session.md)). No rotation started that generation, so it names no cause, and that holds after a crash, a kill or a loss as well. A generation that a rotation started names the cause, and after a crash, a kill or a loss that cause is `loss`.
 - **By interception**: a prompt that nobody typed (a schedule, a message from another agent, a finished worker) is about to hit a cold, large context. Hive holds the prompt, rotates, and replays it in the new session.
 
 Idle handoffs have to be written unattended and while the cache is still warm. That makes rotation a job for the daemon's [scheduler](scheduler.md), not for a timer inside each session.

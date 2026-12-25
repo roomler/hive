@@ -1,6 +1,7 @@
 use hive_core::clock::Draw;
 use hive_core::event::{agent, run, session};
 use hive_core::id::{ExternalId, PersonId, ProjectId, RANDOM_BYTES, WorkspaceId};
+use hive_core::placement::PlacementFields;
 use hive_core::spine::{Hosting, Shape, Trigger};
 use hive_core::strategy::config;
 use hive_store::contract::{MemoryStore, Store as _, StoreId, Writer as _};
@@ -240,6 +241,50 @@ fn a_rotation_writes_one_end_and_one_launch() {
 }
 
 /// A session is no generation after itself.
+/// A resume in place is one event of the same session, which says what led to it, where the session runs
+/// from then on, and who asked.
+#[test]
+fn a_resume_in_place_says_why_where_and_who() {
+    let (_, before) = Log::new();
+    let placement = Placement::new(PlacementFields::Observed {
+        harness: "claude-code".parse().expect("a harness"),
+        node: before.node,
+        workspace: WorkspaceId::new(at(0), random(7, 0)),
+        model: None,
+        effort: None,
+        account: None,
+    })
+    .unwrap_or_else(|error| panic!("{error:?}"));
+    let [id, _] = ids();
+    for cause in [None, Some(RotationCause::Cache)] {
+        for placement in [None, Some(placement.clone())] {
+            for actor in [None, Some(person())] {
+                let event = resumed(
+                    &before,
+                    cause,
+                    placement.clone(),
+                    actor.as_ref(),
+                    at(100),
+                    id,
+                )
+                .expect("an event");
+                assert_eq!((event.id, event.at, event.node), (id, at(100), before.node));
+                assert_eq!(event.session, Some(before.session));
+                assert_eq!(
+                    (event.run, event.agent),
+                    (Some(before.run), Some(before.agent))
+                );
+                assert_eq!(event.actor, actor);
+                let expected = Resumed {
+                    rotation: cause,
+                    placement: placement.clone(),
+                };
+                assert_eq!(event.data, expected.into());
+            }
+        }
+    }
+}
+
 #[test]
 fn a_session_never_continues_itself() {
     let (_, first) = Log::new();
@@ -316,8 +361,9 @@ proptest! {
                 end: before.end,
                 turn_left: true,
                 warm,
-                context: if big { LARGE } else { LARGE - 1 },
+                context: Some(if big { LARGE } else { LARGE - 1 }),
                 handoff: Kept::None,
+                refused: false,
             };
             let decision = match (step, decision) {
                 (Step::Fires(cause), _) => rotate(cause, &standing, LARGE),
