@@ -452,10 +452,9 @@ impl Spawned {
         for line in lines {
             self.say(line);
         }
-        let (Some(Record::Refused(refusal)), Some(decided)) = (&outcome.record, decided) else {
+        let Some(ask) = decided.map(|decided| &decided.ask) else {
             return Ok(Vec::new());
         };
-        let ask = &decided.ask;
         let stood = Stood {
             node: ask.node,
             run: ask.run,
@@ -465,7 +464,13 @@ impl Spawned {
         };
         let zone: Zone = one_of::<Cost>(&self.taken.followers.lock()).zone().clone();
         let accounts: &[Account] = &self.taken.world.accounts;
-        step::of_refusal(refusal, stood, (told, &zone, accounts), made)
+        let around = (told, &zone, accounts);
+        if let Some(Record::Refused(refusal)) = &outcome.record {
+            return step::of_refusal(refusal, stood, around, made);
+        }
+        let reached = outcome.reached.as_ref();
+        let event = reached.map(|alone| step::of_reached(alone, stood.node, around, made));
+        Ok(event.transpose()?.flatten().into_iter().collect())
     }
 
     /// What the events `observed` of an input say of the calls that wait: the decision of a worker that
