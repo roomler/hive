@@ -16,7 +16,7 @@
 //! | `system`, `local_command` | what a command printed, of the harness, or the command as it was typed, of nobody named |
 //! | `system`, `stop_hook_summary` | what the hooks said at the end of a turn, or passed where they said nothing |
 //! | `system` of a subtype that no recording holds, with a text | the text, as words of the harness |
-//! | `attachment`, `queued_command` | the words that reached the agent while its turn ran |
+//! | `attachment`, `queued_command` | the prompt that reached the agent while its turn ran, of the one whom the attachment names; where it holds no prompt, what the harness told the agent, of nobody named |
 //! | `attachment` that somebody may have given, by the second rule below | what the harness told the agent of it, as words of the harness |
 //! | a record of [`PASSED`], [`PASSED_ATTACHMENTS`] or `system` `turn_duration` | passed |
 //! | a record that no recording holds, by the two rules below | passed |
@@ -176,6 +176,7 @@ const READ: &[&str] = &[
     "origin",
     "parentUuid",
     "preventedContinuation",
+    "prompt",
     "rendered",
     "requestId",
     "role",
@@ -474,6 +475,12 @@ fn giver(fields: &Fields<'_>, whose: Whose) -> By {
             By::Unstated
         };
     }
+    origin(fields)
+}
+
+/// Who gave what an object holds, by the kind of its origin and by nothing beside it. A prompt of another
+/// session (`peer`) and one of a kind that no recording holds are of nobody named, and never the person's.
+fn origin(fields: &Fields<'_>) -> By {
     let kind = object(fields, "origin").and_then(|origin| string(&origin, "kind"));
     match kind.as_deref() {
         Some("human") => By::Person,
@@ -605,15 +612,35 @@ fn system(fields: &Fields<'_>) -> Option<Line> {
     items(fields, said.into_iter().map(|what| (by, what)).collect())
 }
 
+/// The prompt of an attachment that came while a turn ran: its words and its images, of the one whom the
+/// attachment names. `None` where it holds no prompt, or one of which nothing is known.
+fn queued(fields: &Fields<'_>, attachment: &Fields<'_>) -> Option<Line> {
+    let by = origin(attachment);
+    let said: Vec<_> = blocks(attachment.get("prompt")?)?
+        .into_iter()
+        .map(|block| (by, block.read(given)))
+        .collect();
+    let empty = |what: &What| matches!(what, What::Words(words) if words.as_str().is_empty());
+    if said.iter().all(|(_, what)| empty(what)) {
+        return None;
+    }
+    items(fields, said)
+}
+
 fn attachment(fields: &Fields<'_>) -> Option<Line> {
-    let kind = string(&object(fields, "attachment")?, "type")?;
+    let attachment = object(fields, "attachment")?;
+    let kind = string(&attachment, "type")?;
     if PASSED_ATTACHMENTS.iter().any(|(passed, _)| *passed == kind) {
         return Some(Line::Passed);
     }
-    // A prompt that came while a turn ran has no `user` line: this one alone says it. It is given
-    // as the agent got it, and who gave it is not read. Of any other that somebody may have given it
-    // is the harness that tells the agent, in words of its own.
+    // A prompt that came while a turn ran has no `user` line: this one alone says it. The harness tells
+    // the agent of it in words of its own, with the prompt among them, so those stand for it only where
+    // the attachment does not hold the prompt itself, and are then of nobody named. Of any other that
+    // somebody may have given it is the harness that tells the agent.
     let by = if kind == "queued_command" {
+        if let Some(prompt) = queued(fields, &attachment) {
+            return Some(prompt);
+        }
         By::Unstated
     } else {
         let name = kind.to_ascii_lowercase();

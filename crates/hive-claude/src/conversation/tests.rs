@@ -556,6 +556,151 @@ fn a_prompt_that_came_while_a_turn_ran_is_given_and_never_passed_over() {
     }
 }
 
+/// A line of a prompt that came while a turn ran, as the harness tells the agent of it and with what the
+/// attachment itself holds.
+fn queued_line(prompt: &Value, origin: &Value) -> Value {
+    let told = "<system-reminder>\nThe user sent a new message while you were working:\nand the other file too\n\nIMPORTANT: Look at it first.\n</system-reminder>";
+    json!({
+        "type": "attachment",
+        "timestamp": AT,
+        "attachment": {
+            "type": "queued_command",
+            "prompt": prompt,
+            "commandMode": "prompt",
+            "origin": origin,
+            "humanTurn": true,
+        },
+        "rendered": [{"content": told}],
+    })
+}
+
+/// Who gave it is said by the kind of its origin alone: the mode of the command and the mark of a turn of a
+/// human stand beside a prompt of another session as well.
+#[test]
+fn a_prompt_that_came_while_a_turn_ran_is_its_own_words_of_whom_its_origin_names() {
+    let prompt = json!("and the other file too");
+    let peer = json!({
+        "kind": "peer",
+        "from": "a-session",
+        "name": "human",
+        "body": "and the other file too",
+    });
+    for (what, origin, by) in [
+        ("another session", peer, By::Unstated),
+        ("a human", json!({"kind": "human"}), By::Person),
+        (
+            "the notice of a task",
+            json!({"kind": "task-notification", "producer": "a-worker"}),
+            By::Harness,
+        ),
+        ("a kind of its own", json!({"kind": "errand"}), By::Unstated),
+        ("another case", json!({"kind": "Human"}), By::Unstated),
+        ("a list", json!({"kind": ["human"]}), By::Unstated),
+        ("a word", json!("human"), By::Unstated),
+        ("none", Value::Null, By::Unstated),
+    ] {
+        for whose in [Whose::Session, Whose::Worker] {
+            assert_eq!(
+                read_value(&queued_line(&prompt, &origin), whose),
+                items_by(by, [words("and the other file too")]),
+                "{what}"
+            );
+        }
+    }
+    // A mark of the line is none of the attachment.
+    let line = with(
+        queued_line(&prompt, &Value::Null),
+        "origin",
+        json!({"kind": "human"}),
+    );
+    assert_eq!(
+        read_value(&line, Whose::Session),
+        items_by(By::Unstated, [words("and the other file too")])
+    );
+    // A prompt of blocks reads as the content of a message.
+    let blocks = json!([{"type": "text", "text": "look"}, image_block()]);
+    assert_eq!(
+        read_value(
+            &queued_line(&blocks, &json!({"kind": "human"})),
+            Whose::Session
+        ),
+        items_by(By::Person, [words("look"), image_item()])
+    );
+}
+
+/// Where the attachment does not hold the prompt, what the harness told the agent stands for it, and it is
+/// the person's in no such line, since the harness's own words stand around it.
+#[test]
+fn a_prompt_that_the_attachment_does_not_hold_is_what_the_harness_told_the_agent() {
+    let human = json!({"kind": "human"});
+    let told = queued_line(&Value::Null, &human)["rendered"][0]["content"].clone();
+    let told = told.as_str().expect("the frame is a text");
+    for prompt in [
+        Value::Null,
+        json!(""),
+        json!(7),
+        json!([]),
+        json!([7]),
+        json!([{"type": "a-new-block"}]),
+        json!({"text": "and the other file too"}),
+    ] {
+        assert_eq!(
+            read_value(&queued_line(&prompt, &human), Whose::Session),
+            items_by(By::Unstated, [words(told)]),
+            "{prompt}"
+        );
+    }
+    let mut line = queued_line(&Value::Null, &human);
+    let attachment = line["attachment"].as_object_mut().expect("an object");
+    attachment.remove("prompt");
+    assert_eq!(
+        read_value(&line, Whose::Session),
+        items_by(By::Unstated, [words(told)])
+    );
+}
+
+/// The one line of the recordings, of release 2.1.354. The scrubber gave its keys invented words, since no
+/// rule named them, so the test gives two of them back the names that the harness has for them.
+#[test]
+fn the_recorded_prompt_that_came_while_a_turn_ran_is_the_persons_own_words() {
+    let is_queued = |line: &Value| line["attachment"]["type"] == "queued_command";
+    let mut queued: Vec<Value> = (RECORDINGS.values())
+        .flat_map(|transcript| lines(transcript))
+        .map(|line| serde_json::from_slice::<Value>(line).unwrap())
+        .filter(is_queued)
+        .collect();
+    assert_eq!(queued.len(), 1, "one line of the recordings is of the kind");
+    let mut line = queued.remove(0);
+    let told = |line: &Value| match read_value(line, Whose::Session) {
+        Line::Items(said) => match said.as_slice() {
+            [
+                Said {
+                    by,
+                    what: What::Words(words),
+                    ..
+                },
+            ] => (format!("{by:?}"), words.as_str().to_owned()),
+            _ => panic!("the line says one thing"),
+        },
+        _ => panic!("the line reads"),
+    };
+    let (by, frame) = told(&line);
+    assert_eq!(by, "Unstated");
+    assert!(
+        frame.lines().count() > 1,
+        "the words of the harness stand around it"
+    );
+
+    let attachment = line["attachment"].as_object_mut().expect("an object");
+    let prompt = attachment.remove("larch-3").expect("the prompt");
+    attachment.remove("moss-8").expect("the origin");
+    attachment.insert("prompt".to_owned(), prompt.clone());
+    attachment.insert("origin".to_owned(), json!({"kind": "human"}));
+    let prompt = prompt.as_str().expect("the prompt is a text");
+    assert_eq!(prompt.split(' ').count(), 8);
+    assert_eq!(told(&line), ("Person".to_owned(), prompt.to_owned()));
+}
+
 #[test]
 fn the_records_of_the_harness_are_passed_over_each_with_its_reason() {
     for (kind, reason) in PASSED {
