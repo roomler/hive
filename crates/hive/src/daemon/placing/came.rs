@@ -83,7 +83,7 @@ impl fmt::Debug for Came {
 }
 
 /// Whether `text`, a folder as the log holds it, holds what stands for a value.
-fn is_masked(text: &str) -> bool {
+pub fn is_masked(text: &str) -> bool {
     text.contains(HANDLE) || text.contains(WORDS) || text == WORD
 }
 
