@@ -1,19 +1,28 @@
 //! The person's order of accounts on the simulated clock: each row of the table of the account page
 //! ([`ROWS`]), the rule between two subscriptions, and the properties of the choice.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
+use hive_adapter::{AdapterLevel, Declaration, IdScope};
 use hive_core::account::{
     Account, AccountFields, AccountKind, LimitReading, LimitWindow, ProviderName, Share,
 };
 use hive_core::clock::{Clock, SimulatedClock};
-use hive_core::id::AccountId;
-use hive_core::placement::AccountSource;
+use hive_core::id::{AccountId, NodeId, ProjectId, WorkspaceId};
+use hive_core::name::HarnessName;
+use hive_core::needs::NeedsYouKind;
+use hive_core::placement::{AccountRef, AccountSource, DialSetting, Tier};
 use hive_core::time::{Duration, Timestamp};
 use hive_registry::kinds::accounts::{BetweenSubscriptions, Strategy, Using, WhenAllUsed};
 use hive_router::accounts::{
-    Answer, Asked, Candidate, Choice, Moving, Order, Question, Skip, Why, choose, moving,
+    Answer, Asked, Candidate, Choice, Moving, Order, Question, Skip, Why, asked, choose, moving,
+    resets, states,
 };
+use hive_router::contract::{
+    AccountState, Dial, For, Headroom, NoPlacement, NodeState, Policy, Request, Router as _, State,
+};
+use hive_router::rules::Rules;
 use proptest::prelude::{
     Just, TestCaseError, any, prop_assert, prop_assert_eq, prop_oneof, proptest,
 };
@@ -37,6 +46,14 @@ fn start() -> Timestamp {
 fn hour(hours: u64) -> Timestamp {
     let by = Duration::from_millis(hours * HOUR).expect("a duration");
     start().checked_add(by).expect("a time")
+}
+
+fn node() -> NodeId {
+    NodeId::new(start(), [9; 10])
+}
+
+fn harness() -> HarnessName {
+    "claude-code".parse().expect("a harness")
 }
 
 fn id(seed: u8) -> AccountId {
@@ -175,8 +192,54 @@ impl World {
         match self.choose() {
             Choice::Use(chosen) => Some(chosen.account),
             Choice::Ask { meanwhile, .. } => meanwhile.map(|chosen| chosen.account),
-            Choice::Hold { .. } | Choice::Nowhere { .. } => None,
+            Choice::Hold { .. } | Choice::Stop { .. } | Choice::Nowhere { .. } => None,
         }
+    }
+
+    /// The list that the router gets, with the profile of each account that has one.
+    fn list(&self) -> Vec<AccountState> {
+        let profiles = |of: AccountId| {
+            let one = self.accounts.iter().find(|one| one.account.id == of);
+            if one.expect("an account of the world").profiled {
+                vec![(node(), harness())]
+            } else {
+                Vec::new()
+            }
+        };
+        self.asks(|order, now| states(order, &profiles, now))
+    }
+
+    /// The accounts of the list with headroom now, in its order.
+    fn open_in_list(&self) -> Vec<AccountId> {
+        let now = self.clock.now();
+        let list = self.list().into_iter();
+        list.filter(|state| state.headroom.left_at(now))
+            .map(|state| state.account)
+            .collect()
+    }
+
+    /// What the router of the rules says of a launch on a list: the account that it names, or why it
+    /// places nothing. A launch that it places on no account runs on whatever login the harness has.
+    fn routes(&self, list: &[AccountState]) -> Result<Option<AccountId>, NoPlacement> {
+        let model = DialSetting::try_from("model-1".to_owned()).expect("a model");
+        let dial = Dial::new(harness(), Tier::Standard, model, None, 1);
+        let mut policy = Policy::new(Tier::Standard, vec![dial]);
+        policy.harness = Some(harness());
+        let levels = BTreeSet::from([AdapterLevel::Exec]);
+        let harnesses = [Declaration::new(harness(), levels, IdScope::Node)];
+        let space = WorkspaceId::new(start(), [4; 10]);
+        let mut on = NodeState::new(node());
+        on.harnesses.push(harness());
+        on.workspaces.push(space);
+        let nodes = [on];
+        let state = State::new(self.clock.now(), &harnesses, list, &nodes);
+        let mut request = Request::new(For::Launch, ProjectId::new(start(), [1; 10]));
+        request.workspaces.push(space);
+        let decision = Rules::new(policy).route(&request, &state)?;
+        Ok(match decision.chosen().account {
+            Some(AccountRef::Listed { account }) => Some(account),
+            _ => None,
+        })
     }
 
     /// The account that an agent on the account `on` is rotated to now.
@@ -405,8 +468,37 @@ fn a_used_up_order_waits_for_the_earliest_reset_or_asks() {
     assert_eq!(passed, [id(FIRST), id(SECOND)]);
     world.answer(Answer::Wait);
     assert_eq!(held(world.choose()), until);
-    world.clock.set(hour(3));
-    assert_eq!(world.starts_on(), Some(id(SECOND)));
+
+    // The answer to stop ends the work that asks, and what runs goes on where it is.
+    let mut stopped = world.clone();
+    stopped.answer(Answer::Stop);
+    let Choice::Stop { passed } = stopped.choose() else {
+        panic!("{:?}", stopped.choose());
+    };
+    assert_eq!(passed.len(), 2);
+    assert_eq!(stopped.held(FIRST), Some(until));
+    // A project that may not use the account of the question was not asked to stop.
+    let mut other = stopped.clone();
+    other.of(SECOND).allowed = false;
+    assert_eq!(other.raise().used_up, id(FIRST));
+    other.asked.pop();
+    other.using.when_all_used = WhenAllUsed::Wait;
+    assert_eq!(held(other.choose()), Some(hour(4)));
+    // Nor was the work of a node where that account is not signed in.
+    let mut elsewhere = stopped.clone();
+    elsewhere.of(SECOND).profiled = false;
+    elsewhere.using.when_all_used = WhenAllUsed::Wait;
+    assert_eq!(held(elsewhere.choose()), Some(hour(4)));
+
+    // Either answer is over at the reset.
+    for mut world in [world, stopped] {
+        world.clock.set(hour(3));
+        assert_eq!(world.starts_on(), Some(id(SECOND)));
+        // It says nothing of the next window, though that is used up at once.
+        world.reads(SECOND, &[five_hours(97, Some(hour(8)))]);
+        world.using.when_all_used = WhenAllUsed::Wait;
+        assert_eq!(held(world.choose()), Some(hour(4)));
+    }
 }
 
 #[test]
@@ -628,6 +720,167 @@ fn an_account_that_cannot_take_the_work_is_named_with_the_reason() {
     assert_eq!(world.moving(9), Moving::Stay, "an account of no list");
 }
 
+/// The item that a question raises is read back as that question, with the answer that its option gives.
+#[test]
+fn an_item_of_the_inbox_is_the_question_that_raised_it() {
+    let mut world = World::unpaid(BetweenSubscriptions::Ask);
+    world.reads(FIRST, &[five_hours(96, Some(hour(5)))]);
+    let name = |of: AccountId| if of == id(FIRST) { "first" } else { "second" }.to_owned();
+    let question = world.raise();
+    let item = question.item(&name);
+    assert_eq!(
+        item.question,
+        "The five-hour window of first is used up. Continue on second, or wait?"
+    );
+    let words: Vec<&str> = item
+        .options
+        .iter()
+        .map(|(words, _)| words.as_str())
+        .collect();
+    assert_eq!(words, ["continue on second", "wait"]);
+    assert_eq!(item.recommended, Some(1), "no move is recommended");
+    let follows: Vec<&str> = item.options.iter().map(|(_, then)| then.as_str()).collect();
+    assert_eq!(
+        follows,
+        [
+            "New sessions start on second, and the agents that have to leave first move there, until that window resets.",
+            "The work waits until the five-hour window of first resets."
+        ]
+    );
+    assert_eq!(item.deadline, Some(hour(5)));
+    for (option, answer) in [
+        (None, None),
+        (Some(0), Some(Answer::Continue)),
+        (Some(1), Some(Answer::Wait)),
+        (Some(2), None),
+    ] {
+        let read = Asked {
+            question: question.clone(),
+            answer,
+        };
+        assert_eq!(asked(&item.kind, option, item.deadline), Some(read));
+    }
+
+    // Where the order has nothing left there is nothing to continue on.
+    world.using.between = BetweenSubscriptions::Auto;
+    world.using.when_all_used = WhenAllUsed::Ask;
+    world.reads(SECOND, &[week(97, Some(hour(4)))]);
+    let question = world.raise();
+    let item = question.item(&name);
+    assert_eq!(
+        item.question,
+        "No account that this work may use can take it. The weekly window of second resets first. Wait for it, or stop? An API account placed last in the order, with a budget, turns waiting into paying."
+    );
+    let option = |words: &str, then: &str| (words.to_owned(), then.to_owned());
+    let stops = option(
+        "stop",
+        "The work that has no account ends, and does not start again at the reset. New work that has none ends the same way until then. A session that runs goes on.",
+    );
+    assert_eq!(
+        item.options,
+        [
+            option(
+                "wait",
+                "The work waits until the weekly window of second resets at the latest."
+            ),
+            stops.clone()
+        ]
+    );
+    assert_eq!(item.recommended, Some(0), "nothing ends by a rule");
+    for (option, answer) in [
+        (None, None),
+        (Some(0), Some(Answer::Wait)),
+        (Some(1), Some(Answer::Stop)),
+        (Some(2), None),
+    ] {
+        let read = Asked {
+            question: question.clone(),
+            answer,
+        };
+        assert_eq!(asked(&item.kind, option, item.deadline), Some(read));
+    }
+
+    // With no reset known none is said to come, and a window that a source reports has its name.
+    let reported = LimitWindow::Reported {
+        name: "monthly".to_owned().try_into().expect("a name"),
+    };
+    let unknown = Question {
+        window: reported,
+        until: None,
+        ..question
+    };
+    let item = unknown.item(&name);
+    assert_eq!(
+        item.question,
+        "No account that this work may use can take it. The window monthly of second is used up, and no reset is known. Wait for it, or stop? An API account placed last in the order, with a budget, turns waiting into paying."
+    );
+    let waits =
+        "The work waits until the window monthly of second is read with room again at the latest.";
+    assert_eq!(item.options, [option("wait", waits), stops]);
+    assert_eq!(item.deadline, None);
+
+    // An item of another kind is no question of the order, and neither is one that leads to an account
+    // that the person does not list.
+    assert_eq!(asked(&NeedsYouKind::Done {}, Some(0), None), None);
+    let mut unlisted = item.kind;
+    if let NeedsYouKind::Limit { move_to, .. } = &mut unlisted {
+        *move_to = Some(AccountRef::Fingerprint {
+            fingerprint: "0123456789abcdef"
+                .to_owned()
+                .try_into()
+                .expect("a fingerprint"),
+        });
+    }
+    assert_eq!(asked(&unlisted, Some(0), None), None);
+}
+
+/// An answer holds until the window resets, as the readings of that period name the reset.
+#[test]
+fn a_period_ends_at_the_reset_that_its_last_reading_names() {
+    let readings = [
+        (hour(0), Some(hour(5))),
+        (hour(2), None),
+        (hour(4), Some(hour(6))),
+        (hour(7), Some(hour(12))),
+    ];
+    for (at, end) in [(1, 6), (3, 6), (7, 12), (8, 12)] {
+        assert_eq!(resets(hour(at), readings), Some(hour(end)), "at {at}");
+    }
+    // A question that was raised where no reset was known gets the first one that is named.
+    let unnamed = [(hour(0), None), (hour(3), Some(hour(9)))];
+    assert_eq!(resets(hour(1), unnamed), Some(hour(9)));
+    assert_eq!(resets(hour(1), [(hour(0), None)]), None);
+    // A later reading that names none moves nothing.
+    let silent = [(hour(0), Some(hour(5))), (hour(2), None)];
+    assert_eq!(resets(hour(1), silent), Some(hour(5)));
+    // A reading just at the reset is of the next period, and so is a question that is put after it.
+    let next = [(hour(0), Some(hour(5))), (hour(5), Some(hour(10)))];
+    assert_eq!(resets(hour(1), next), Some(hour(5)));
+    assert_eq!(resets(hour(6), next), Some(hour(10)));
+    // The next period names no reset, so none is known of it.
+    let unread = [(hour(0), Some(hour(5))), (hour(6), None)];
+    assert_eq!(resets(hour(7), unread), None);
+}
+
+/// A question that is recorded at the reset of its window, or a moment after it, does not stand in the
+/// next one: a yes to it moves nothing there.
+#[test]
+fn a_question_that_is_recorded_after_the_reset_answers_nothing_in_the_next_window() {
+    let mut world = World::unpaid(BetweenSubscriptions::Ask);
+    world.reads(FIRST, &[five_hours(99, Some(hour(5)))]);
+    let item = world.raise().item(&|_| "an account".to_owned());
+    for late in [5, 6] {
+        let until = resets(hour(late), [(hour(0), Some(hour(5)))]);
+        assert_eq!(until, Some(hour(5)), "at {late}");
+        let mut world = world.clone();
+        world.asked = vec![asked(&item.kind, Some(0), until).expect("a question")];
+        world.clock.set(hour(9));
+        world.reads(FIRST, &[five_hours(99, Some(hour(10)))]);
+        assert_eq!(world.starts_on(), None);
+        assert_eq!(world.raise().until, Some(hour(10)));
+    }
+}
+
 /// Whether an account can take work at a time and each of its windows is below a share, by a
 /// reading of its own.
 fn has_room(one: &One, below: Share, now: Timestamp) -> bool {
@@ -719,7 +972,11 @@ fn some_using() -> impl proptest::strategy::Strategy<Value = Using> {
 type Step = (u64, usize, Vec<LimitReading>, Option<Answer>, Option<usize>);
 
 fn some_steps() -> impl proptest::strategy::Strategy<Value = Vec<Step>> {
-    let answer = proptest::option::of(prop_oneof![Just(Answer::Continue), Just(Answer::Wait)]);
+    let answer = proptest::option::of(prop_oneof![
+        2 => Just(Answer::Continue),
+        2 => Just(Answer::Wait),
+        1 => Just(Answer::Stop),
+    ]);
     let narrow = proptest::option::weighted(0.3, 0_usize..4);
     proptest::collection::vec(
         (0_u64..4, 0_usize..4, some_windows(), answer, narrow),
@@ -960,6 +1217,84 @@ fn an_answer_about_the_whole_order_is_none_about_a_step_nor_about_another_projec
     assert_eq!(world.raise().move_to, Some(id(SECOND)));
 }
 
+/// A question about a whole order was put for work that has no account. Open or answered, it holds none that
+/// has one: a project that may use an API account beside the used up one starts there, and so does the work
+/// itself once the person places such an account last, which is the way that the words of the item name.
+#[test]
+fn an_answer_about_a_whole_order_holds_no_work_that_has_an_account() {
+    for between in [BetweenSubscriptions::Ask, BetweenSubscriptions::Auto] {
+        for answer in [None, Some(Answer::Wait), Some(Answer::Stop)] {
+            let mut narrow = World::unpaid(between);
+            narrow.accounts.pop();
+            narrow.using.when_all_used = WhenAllUsed::Ask;
+            narrow.reads(FIRST, &[five_hours(99, Some(hour(5)))]);
+            assert_eq!(narrow.raise().move_to, None);
+            narrow.asked[0].answer = answer;
+            assert_eq!(narrow.starts_on(), None, "{between:?} {answer:?}");
+            let mut world = narrow.clone();
+            world.accounts.push(one(PAID, "maker", AccountKind::Api));
+            assert_eq!(world.starts_on(), Some(id(PAID)), "{between:?} {answer:?}");
+            assert_eq!(
+                world.goes_to(FIRST),
+                Some(id(PAID)),
+                "{between:?} {answer:?}"
+            );
+        }
+    }
+}
+
+/// The answer to wait about a step holds what comes after it too, though the person rules out that step
+/// later: a paid account, and what comes after that.
+#[test]
+fn the_answer_to_wait_about_a_step_holds_every_later_account() {
+    let mut world = World::new(BetweenSubscriptions::Ask);
+    world
+        .accounts
+        .push(one(THIRD, "rival", AccountKind::Subscription));
+    world.reads(FIRST, &[five_hours(99, Some(hour(5)))]);
+    assert_eq!(world.raise().move_to, Some(id(SECOND)));
+    world.answer(Answer::Wait);
+    world.using.between = BetweenSubscriptions::Never;
+    assert_eq!(world.starts_on(), None);
+    assert_eq!(world.open_in_list(), []);
+    world.asked.clear();
+    assert_eq!(world.starts_on(), Some(id(PAID)));
+}
+
+/// An end is never taken back, so the answer to stop of one project ends no work of another whose own
+/// question is open or was answered with wait.
+#[test]
+fn a_stop_ends_no_work_that_waits_by_its_own_question() {
+    let mut world = World::unpaid(BetweenSubscriptions::Ask);
+    world.using.when_all_used = WhenAllUsed::Ask;
+    world.reads(FIRST, &[five_hours(99, Some(hour(5)))]);
+    // A project of the first account alone is asked about its whole order, and stops.
+    let stop = |world: &mut World| {
+        let mut narrow = world.clone();
+        narrow.of(SECOND).allowed = false;
+        let question = narrow.raise();
+        assert_eq!((question.used_up, question.move_to), (id(FIRST), None));
+        let answer = Some(Answer::Stop);
+        world.asked.push(Asked { question, answer });
+    };
+    // The step to the second was asked about by the one that may use both.
+    let mut step = world.clone();
+    step.raise();
+    step.answer(Answer::Wait);
+    stop(&mut step);
+    assert!(matches!(step.choose(), Choice::Hold { .. }));
+
+    // The whole order of that one is used up as well, and its question names the second.
+    world.reads(SECOND, &[five_hours(99, Some(hour(3)))]);
+    assert_eq!(world.raise().used_up, id(SECOND));
+    stop(&mut world);
+    assert!(matches!(world.choose(), Choice::Hold { .. }));
+    world.asked[0].answer = Some(Answer::Wait);
+    assert!(matches!(world.choose(), Choice::Hold { .. }));
+    world.asked[0].answer = Some(Answer::Stop);
+    assert!(matches!(world.choose(), Choice::Stop { .. }));
+}
+
 /// The account that comes back first is one with a known reset.
 #[test]
 fn a_used_up_order_names_the_account_whose_reset_is_known() {
@@ -1015,6 +1350,194 @@ fn an_open_question_opens_no_account_that_the_person_ruled_out() {
     // Below `rotate_at` the first account has room, and it is no step to stay on it.
     world.reads(FIRST, &[five_hours(92, Some(hour(5)))]);
     assert_eq!(world.starts_on(), Some(id(FIRST)));
+}
+
+/// An account that takes the work without a question comes before the one that only has room left while
+/// a later step waits for the person.
+#[test]
+fn the_router_gets_room_that_is_left_after_an_account_that_takes_the_work() {
+    let mut world = World::unpaid(BetweenSubscriptions::Ask);
+    world
+        .accounts
+        .insert(1, one(PAID, "rival", AccountKind::Api));
+    world.reads(FIRST, &[five_hours(90, Some(hour(5)))]);
+    assert_eq!(world.starts_on(), Some(id(PAID)));
+    assert_eq!(world.open_in_list(), [id(PAID), id(FIRST)]);
+
+    // One that the project may not use keeps its headroom, for enforcement to leave out and to name.
+    world.of(PAID).allowed = false;
+    assert_eq!(world.open_in_list(), [id(PAID), id(FIRST)]);
+}
+
+/// Where the order starts the work nowhere, the router places nothing. A list without an account would
+/// say that no order is known, and the work would run on whatever login the harness has.
+#[test]
+fn an_order_that_holds_the_work_is_never_an_order_that_nobody_knows() {
+    let full = [five_hours(99, Some(hour(5)))];
+    let asked = |strategy| {
+        let mut world = World::unpaid(BetweenSubscriptions::Ask);
+        world.using.strategy = strategy;
+        world.reads(FIRST, &full);
+        world.raise();
+        world
+    };
+    let waits = |mut world: World| {
+        world.answer(Answer::Wait);
+        world
+    };
+    let skips = |mut world: World| {
+        world.of(FIRST).skip = Some(Skip { until: None });
+        world
+    };
+    let mut skipped = skips(World::unpaid(BetweenSubscriptions::Ask));
+    skipped.of(SECOND).skip = Some(Skip {
+        until: Some(hour(5)),
+    });
+    let mut signed_out = World::unpaid(BetweenSubscriptions::Ask);
+    for one in &mut signed_out.accounts {
+        one.profiled = false;
+    }
+    for (what, world) in [
+        ("each one is skipped", skipped),
+        ("none is signed in", signed_out),
+        ("a skip, then a question", skips(asked(Strategy::Priority))),
+        (
+            "a skip, then a wait",
+            skips(waits(asked(Strategy::Priority))),
+        ),
+        ("a question by headroom", asked(Strategy::MostHeadroom)),
+        ("a wait by headroom", waits(asked(Strategy::MostHeadroom))),
+    ] {
+        assert_eq!(world.starts_on(), None, "{what}");
+        let list = world.list();
+        assert_eq!(list.len(), 2, "{what}");
+        let placed = world.routes(&list);
+        assert!(placed.is_err(), "{what}: {placed:?}");
+    }
+    // An order of no account is one that nobody knows.
+    let mut none = World::unpaid(BetweenSubscriptions::Ask);
+    none.accounts.clear();
+    assert_eq!(none.list(), []);
+    assert_eq!(none.routes(&[]), Ok(None));
+}
+
+/// Each account in the list says what is left of its fullest window, or when that resets, and has its
+/// own profiles.
+#[test]
+fn the_list_says_what_is_left_of_each_account() {
+    let mut world = World::unpaid(BetweenSubscriptions::Auto);
+    for (seed, provider) in [(PAID, "rival"), (THIRD, "third"), (THIRD + 1, "fourth")] {
+        world
+            .accounts
+            .push(one(seed, provider, AccountKind::Subscription));
+    }
+    let parts = |parts| LimitReading {
+        used: Share::per_million(parts).expect("a share"),
+        ..five_hours(0, Some(hour(5)))
+    };
+    world.reads(FIRST, &[parts(300_001), week(10, None)]);
+    world.reads(
+        SECOND,
+        &[five_hours(97, Some(hour(3))), week(95, Some(hour(90)))],
+    );
+    world.reads(PAID, &[five_hours(97, None)]);
+    world.using.new_sessions_until = percent(100);
+    world.using.rotate_at = percent(100);
+    world.reads(THIRD, &[parts(999_999)]);
+    world.of(THIRD + 1).profiled = false;
+    let left = |list: &[AccountState]| -> Vec<Option<u8>> {
+        let share = |state: &AccountState| match state.headroom {
+            Headroom::Left(share) => Some(share.percent()),
+            Headroom::UsedUp { .. } => None,
+        };
+        list.iter().map(share).collect()
+    };
+    let list = world.list();
+    let named: Vec<AccountId> = list.iter().map(|state| state.account).collect();
+    let all = [FIRST, SECOND, PAID, THIRD, THIRD + 1];
+    assert_eq!(named, all.map(id));
+    // Less than a percent left is still something, and one without a profile has nothing for a session.
+    assert_eq!(left(&list), [Some(69), Some(3), Some(3), Some(1), Some(0)]);
+    let profiles: Vec<usize> = list.iter().map(|state| state.profiles.len()).collect();
+    assert_eq!(profiles, [1, 1, 1, 1, 0]);
+
+    // Past the threshold it is the reset that counts, of several the last, and nothing where none is known.
+    world.using = Using {
+        between: BetweenSubscriptions::Auto,
+        ..Using::default()
+    };
+    let list = world.list();
+    assert_eq!(left(&list), [Some(69), None, Some(0), None, Some(0)]);
+    let until = |hours| Headroom::UsedUp { until: hour(hours) };
+    assert_eq!(list[1].headroom, until(90));
+    assert_eq!(list[3].headroom, until(5));
+}
+
+/// Where a budget leaves out the first account of the list, the next one with headroom is that on which
+/// the order starts the work without it, also while the step to a later one waits for the person.
+#[test]
+fn the_list_goes_on_to_the_room_that_is_left() {
+    let mut world = World::unpaid(BetweenSubscriptions::Ask);
+    let rival = one(PAID, "rival", AccountKind::Subscription);
+    world.accounts.insert(0, rival);
+    world.reads(FIRST, &[five_hours(92, Some(hour(5)))]);
+    assert_eq!(world.open_in_list(), [id(PAID), id(FIRST)]);
+    world.of(PAID).allowed = false;
+    assert_eq!(world.starts_on(), Some(id(FIRST)));
+}
+
+/// Holds the list that the router gets to the choice, by the answer of the router itself: it places the
+/// work on the account on which a new session starts, and places none where that starts nowhere. An
+/// account that the project may not use stands in the list all the same, since enforcement leaves it
+/// out, and the next account with headroom is that of the order without the first.
+fn the_router_gets_the_choice(world: &World) -> Result<(), TestCaseError> {
+    let now = world.clock.now();
+    let list = world.list();
+    let named: BTreeSet<AccountId> = list.iter().map(|state| state.account).collect();
+    prop_assert_eq!(list.len(), world.accounts.len(), "each account once");
+    prop_assert_eq!(named.len(), list.len(), "each account once");
+    let mut used = list.clone();
+    used.retain(|state| world.accounts[world.place(state.account)].allowed);
+    let on = world.starts_on();
+    if used.is_empty() {
+        prop_assert_eq!(on, None);
+    } else {
+        match (world.routes(&used), on) {
+            (Ok(placed), Some(on)) => prop_assert_eq!(placed, Some(on)),
+            (Err(_), None) => {}
+            (placed, on) => prop_assert!(false, "{placed:?} and not {on:?}: {list:?}"),
+        }
+    }
+    for state in &list {
+        let at = world.place(state.account);
+        match state.headroom {
+            Headroom::UsedUp { until } => {
+                prop_assert!(until > now, "a reset that has come is no reset to wait for");
+                let last = world.last(at).map(|(_, reset)| reset);
+                prop_assert_eq!(last, Some(Some(until)));
+            }
+            Headroom::Left(share) if share.percent() > 0 => {
+                let windows = world.accounts[at].windows.iter();
+                let counts = windows.filter(|one| one.resets_at.is_none_or(|reset| reset > now));
+                let most = counts.map(|one| one.used.parts()).max().unwrap_or(0);
+                let left = u32::from(share.percent()) * 10_000;
+                let rest = 1_000_000 - most;
+                prop_assert!(left <= rest.max(10_000) && rest < left + 10_000);
+            }
+            Headroom::Left(_) => {}
+        }
+    }
+    // One that is used up itself is no measure: without it the question about it goes too.
+    let mut open = used.iter().filter(|state| state.headroom.left_at(now));
+    if let Some(first) = open.next().map(|state| world.place(state.account))
+        && world.open(first)
+    {
+        let next = open.next().map(|state| state.account);
+        let mut without = world.clone();
+        without.accounts[first].allowed = false;
+        prop_assert_eq!(next, without.starts_on(), "{:?}", list);
+    }
+    Ok(())
 }
 
 /// The rules of the page as a model of their own, in the words of the page and with nothing taken
@@ -1094,7 +1617,10 @@ impl World {
             && self.leaves(to, leaving).into_iter().all(|from| {
                 let about = self.about(from);
                 if next.kind == AccountKind::Api {
-                    return about.iter().all(|asked| asked.answer.is_some());
+                    let mut steps = about
+                        .iter()
+                        .filter(|asked| asked.question.move_to.is_some());
+                    return steps.all(|asked| asked.answer.is_some());
                 }
                 if self.accounts[from].account.provider != next.provider {
                     return true;
@@ -1110,18 +1636,17 @@ impl World {
             })
     }
 
-    /// Whether the answer to wait holds a step to an account: one about a step away from an account
-    /// that is left holds each, and one about the whole order holds those that are paid for.
+    /// Whether the answer to wait holds a step to an account: one about a step away from an account that
+    /// is left holds each while the rule is to ask, and those that are paid for under any rule. One about
+    /// the whole order holds none.
     fn waits(&self, to: usize, leaving: Option<usize>) -> bool {
         let paid = self.accounts[to].account.kind == AccountKind::Api;
         self.leaves(to, leaving).into_iter().any(|from| {
-            let of_a_step = |asked: &&Asked| {
-                asked.question.move_to.is_some() && self.rule(from) == BetweenSubscriptions::Ask
-            };
+            let asks = self.rule(from) == BetweenSubscriptions::Ask;
             self.about(from)
                 .into_iter()
                 .filter(|asked| asked.answer == Some(Answer::Wait))
-                .any(|asked| paid || of_a_step(&asked))
+                .any(|asked| asked.question.move_to.is_some() && (paid || asks))
         })
     }
 
@@ -1205,7 +1730,7 @@ fn held_to_the_page(world: &World) -> Result<(), TestCaseError> {
     let chosen = match &choice {
         Choice::Use(chosen) => Some(chosen),
         Choice::Ask { meanwhile, .. } => meanwhile.as_ref(),
-        Choice::Hold { .. } | Choice::Nowhere { .. } => None,
+        Choice::Hold { .. } | Choice::Stop { .. } | Choice::Nowhere { .. } => None,
     };
     if let Some(chosen) = chosen {
         let on = world.place(chosen.account);
@@ -1264,6 +1789,25 @@ fn held_to_the_page(world: &World) -> Result<(), TestCaseError> {
                 prop_assert_eq!(free, None);
             }
         }
+        Choice::Stop { .. } => {
+            // Only on a standing word to stop about an account of this work, and past none that it waits by.
+            let said = |answer: Option<Answer>| {
+                all.clone().any(|at| {
+                    let one = &world.accounts[at];
+                    let about = world.about(at);
+                    one.profiled && one.allowed && about.iter().any(|asked| asked.answer == answer)
+                })
+            };
+            prop_assert!(said(Some(Answer::Stop)), "nobody said to stop");
+            prop_assert!(!said(None), "its own question is open");
+            prop_assert!(!said(Some(Answer::Wait)), "the person said to wait");
+            // And it has no account that only the answers about a whole order would keep from it.
+            let mut without = world.clone();
+            without
+                .asked
+                .retain(|asked| asked.question.move_to.is_some());
+            prop_assert_eq!(without.starts_on(), None);
+        }
         Choice::Hold { until, .. } => {
             // Held for want of an account, or by the answer to wait.
             let waits = all
@@ -1282,6 +1826,7 @@ fn held_to_the_page(world: &World) -> Result<(), TestCaseError> {
     let until = match choice {
         Choice::Hold { until, .. } => until,
         Choice::Nowhere { .. } => None,
+        // Who said to stop waits for nothing, so the answer names no end.
         _ => return Ok(()),
     };
     let mut later = world.clone();
@@ -1290,7 +1835,10 @@ fn held_to_the_page(world: &World) -> Result<(), TestCaseError> {
         if hour(hours) <= now {
             continue;
         }
-        let holds = matches!(later.choose(), Choice::Hold { .. } | Choice::Nowhere { .. });
+        let holds = matches!(
+            later.choose(),
+            Choice::Hold { .. } | Choice::Stop { .. } | Choice::Nowhere { .. }
+        );
         let before = until.is_none_or(|until| hour(hours) < until);
         prop_assert!(
             !before || holds,
@@ -1364,6 +1912,7 @@ proptest! {
             let read = read % world.accounts.len();
             world.accounts[read].windows = windows;
             held_to_the_page(&world)?;
+            the_router_gets_the_choice(&world)?;
             // A new session asks, now and then one of a project that may use an account less, and then
             // an agent on each account.
             let mut asking = world.clone();
@@ -1383,9 +1932,15 @@ proptest! {
                 }
             }
             if let Some(open) = world.asked.iter_mut().find(|asked| asked.answer.is_none()) {
-                open.answer = answer;
+                // Each question takes its own two answers.
+                open.answer = match (answer, open.question.move_to) {
+                    (Some(Answer::Continue), None) => Some(Answer::Stop),
+                    (Some(Answer::Stop), Some(_)) => Some(Answer::Wait),
+                    (answer, _) => answer,
+                };
             }
             held_to_the_page(&world)?;
+            the_router_gets_the_choice(&world)?;
             for on in 0..world.accounts.len() {
                 moves_as_the_page_says(&world, on)?;
             }

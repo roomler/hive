@@ -22,7 +22,7 @@ A source that sees a session and not its account, as a status line does, cannot 
 - **Tracks each limit** and estimates when it will be reached at the current burn rate. See [The burn rate](#the-burn-rate).
 - **Chooses the account when a session starts or rotates.** This is part of [placement](router.md). The rule is the person's **order**: the first account that still has headroom.
 - **Prices a switch before it happens.** A prompt cache belongs to one organization. A session that continues under another account re-reads its whole context at the cache-write price. For a large context a [rotation](rotation.md) with a handoff or a pack is cheaper than a raw resume. Hive shows both numbers.
-- **Raises a [needs-you item](needs-you.md)** when the whole order is used up and no rule says whether to wait or to pay.
+- **Raises a [needs-you item](needs-you.md)** when the whole order is used up and `when_all_used` is `"ask"`.
 
 ## The burn rate
 
@@ -68,7 +68,7 @@ flowchart TD
     Q -- "no, and more accounts follow" --> O
     Q -- "no, and the order is used up" --> E{"when_all_used"}
     E -- wait --> W["Hold the work<br/>until the earliest reset"]
-    E -- ask --> A["Needs-you item:<br/>wait, pay or stop"]
+    E -- ask --> A["Needs-you item:<br/>wait, or stop"]
 ```
 
 "Runs out" needs exact rules, because moving a session has a price, and moving it at the wrong moment has a higher one.
@@ -82,6 +82,8 @@ flowchart TD
 | | leaves sessions on later accounts alone. They return at their next rotation | a reset is no reason to pay for a move |
 | an account's weekly window is used up | skips it until that window resets | |
 | the whole order is used up | waits for the earliest reset, or asks | an API account placed last in the order, with a [budget](cost.md), turns waiting into paying |
+
+Under `when_all_used = "ask"` the item offers two answers. **Wait** holds the work until the reset that comes first. **Stop** ends the work that has no account, and nothing of it starts again at the reset. Either answer holds until that reset for new work that has no account either, and a session that runs goes on under both. Work that has an account goes on: that of a project that may use another one, and work that waits too once the person adds one. A stop ends no work whose own question is open or was answered with wait. Paying is no option of the item: an API account placed last in the order, with a [budget](cost.md), says it once for every time, and the words of the item name that way.
 
 The gap between the two thresholds is the time short workers have to finish where they are. An account takes no new session past either of them, whichever is the lesser.
 
