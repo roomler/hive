@@ -133,6 +133,7 @@ use hive_store::projections::tree::Tree;
 use self::held::{Hold, Holds};
 use self::place::Folders;
 
+pub mod called;
 pub mod confirmed;
 pub mod held;
 pub mod place;
@@ -405,7 +406,7 @@ impl Standing {
         self.saw().get(&item).map(|raised| raised.at)
     }
 
-    /// The folder in which `item` was asked, where the job of a hook raised it and the hook named one.
+    /// The folder in which `item` was asked, where the daemon knows it.
     #[cfg(test)]
     pub(crate) fn saw_asked_in(&self, item: NeedsYouId) -> Option<PathBuf> {
         self.saw().get(&item)?.folder.clone()

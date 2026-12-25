@@ -1,6 +1,7 @@
 //! The words of an item: what reaches the store with a sanitizer and without one.
 
 use std::collections::BTreeMap;
+use std::slice::from_ref;
 
 use hive_adapter::Asked;
 use hive_core::body::BodyRef;
@@ -8,7 +9,9 @@ use hive_core::clock::{Draw, SeededEntropy, SimulatedClock};
 use hive_core::event::{
     Data, Event, EventFields, EventId, EventKey, KindName, ReportKey, Source, permission, tool,
 };
-use hive_core::id::{AgentId, ExternalId, NodeId, RANDOM_BYTES, RunId, SessionId, TurnId};
+use hive_core::id::{
+    AgentId, ExternalId, NodeId, RANDOM_BYTES, RunId, SessionId, TurnId, WorkspaceId,
+};
 use hive_core::needs::{NeedsYouId, NeedsYouKind};
 use hive_core::time::Timestamp;
 use hive_orch::inbox::record::Inbox;
@@ -20,6 +23,7 @@ use hive_store::contract::{
     Writer as _, catch_up,
 };
 
+use super::called::{self, Called};
 use super::held::{Hold, Holds, MOST};
 use super::refused::Settled;
 use super::{
@@ -343,24 +347,33 @@ fn two_withheld_references_differ_and_follow_the_entropy() {
     assert_ne!(one, two);
 }
 
+/// The harness's id of the call `n`.
+fn call(n: usize) -> ExternalId {
+    ExternalId::from_reported(&format!("toolu_{n}")).expect("an id")
+}
+
+/// The call `n` of the tool `Bash`.
+fn calls_bash(n: usize) -> Event {
+    let id = EventId::derived(&EventKey {
+        session: SessionId::new(at(0), [1; RANDOM_BYTES]),
+        kind: KindName::of::<tool::Called>(),
+        harness_id: call(n),
+    });
+    let called = tool::Called {
+        harness_id: Some(call(n)),
+        tool: ExternalId::from_reported("Bash").expect("a tool"),
+        class: None,
+    };
+    event(id, 0, Data::ToolCalled(called))
+}
+
 /// The holds of late are the last [`MOST`]: one more, and the oldest is gone, and no other.
 #[test]
 fn of_the_holds_the_oldest_goes_first() {
-    let call = |n: usize| ExternalId::from_reported(&format!("toolu_{n}")).expect("an id");
     let mut holds = Holds::default();
     let session = SessionId::new(at(0), [1; RANDOM_BYTES]);
     for n in 0..=MOST {
-        let id = EventId::derived(&EventKey {
-            session,
-            kind: KindName::of::<tool::Called>(),
-            harness_id: call(n),
-        });
-        let called = tool::Called {
-            harness_id: Some(call(n)),
-            tool: ExternalId::from_reported("Bash").expect("a tool"),
-            class: None,
-        };
-        let called = event(id, 0, Data::ToolCalled(called));
+        let called = calls_bash(n);
         assert_eq!(called.session, Some(session));
         let go = Go::Held {
             by: "ask-first".parse().expect("a name of a rule"),
@@ -389,4 +402,27 @@ fn of_the_holds_the_oldest_goes_first() {
     let said = [0, 1, MOST].map(reason);
     let of = |n: usize| Some(format!("the reason {n}"));
     assert_eq!(said, [None, of(1), of(MOST)]);
+}
+
+/// The calls of late are the last [`called::MOST`]. One that comes again takes no place of its own.
+#[test]
+fn of_the_calls_the_oldest_goes_first() {
+    let node = NodeId::new(at(0), [3; RANDOM_BYTES]);
+    let folder = std::path::PathBuf::from("/work/shop");
+    let named = (WorkspaceId::derived(node, "/work/shop"), folder.clone());
+    let mut calls = Called::default();
+    let mut knows = |n: usize| {
+        let called = calls_bash(n);
+        calls.take(from_ref(&called), |_| Some(named.clone()));
+        let (session, agent) = called.session.zip(called.agent).expect("its place");
+        [0, 1, n].map(|n| {
+            let made = calls.by(agent, NeedsYouId::derived(session, &call(n)));
+            made == Some((named.0, folder.as_path()))
+        })
+    };
+    for n in 0..called::MOST {
+        knows(n);
+    }
+    assert_eq!(knows(1), [true; 3], "it came again");
+    assert_eq!(knows(called::MOST), [false, true, true]);
 }
