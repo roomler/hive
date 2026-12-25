@@ -18,13 +18,14 @@
 //!   systems, which [`created`] reads as the time at which the system started, the real-time clock
 //!   less the clock since the start, both read in nanoseconds, plus the time of the tick: so two
 //!   processes made within one tick bear one time, and one made at a later tick a later time. The
-//!   two clocks are read one after the other: where the system sets the thread aside between the
-//!   two readings, the time that the question gives is later by as long.
+//!   two clocks are read one after the other, and where the system sets the thread aside between the
+//!   two readings, the start comes out later by as long. So the clock since the start is read before
+//!   and after the other one, some times over, and the readings that lie nearest to each other
+//!   count: what is left of that fault is less than a microsecond.
 //!
 //! So on each system a process made after another bears no earlier time, but where the clock of
-//! the node was set back between the two, on Linux between the two questions, and on Linux where
-//! the system set the thread aside within the question of the earlier process long enough to carry
-//! its time past that of the later.
+//! the node was set back between the two, on Linux between the two questions, and on Linux, by one
+//! millisecond, where the start of the system lies within that fault of a whole millisecond.
 //!
 //! A [`Process`] is the id of a process with its time of making, so that a later process that the
 //! system gives the same id is not taken for it.
@@ -858,10 +859,28 @@ mod system {
         if ticks <= 0 {
             return None;
         }
-        let since = nanos(libc::CLOCK_BOOTTIME)?;
-        let now = nanos(libc::CLOCK_REALTIME)?;
         let made = i128::from(made) * 1_000_000_000 / ticks;
-        i64::try_from((now - since + made).div_euclid(1_000_000)).ok()
+        i64::try_from((began(nanos)? + made).div_euclid(1_000_000)).ok()
+    }
+
+    /// How often the two clocks are read for one time. The system sets a thread aside for longer than a
+    /// reading takes, so of a few readings most lie close together under any load.
+    const READINGS: usize = 8;
+
+    /// The time at which the system started, in nanoseconds of Unix time, as `read` reads its clocks: from
+    /// the reading of the real-time clock that took the least, by the clock since the start before it and after
+    /// it (the module doc, A process).
+    pub(super) fn began(mut read: impl FnMut(libc::clockid_t) -> Option<i128>) -> Option<i128> {
+        let mut nearest = None;
+        for _ in 0..READINGS {
+            let before = read(libc::CLOCK_BOOTTIME)?;
+            let now = read(libc::CLOCK_REALTIME)?;
+            let took = read(libc::CLOCK_BOOTTIME)? - before;
+            if nearest.is_none_or(|(least, _)| took < least) {
+                nearest = Some((took, now - before));
+            }
+        }
+        nearest.map(|(_, began)| began)
     }
 
     /// The clock of the system since it started, which counts on while it sleeps.
@@ -1611,6 +1630,41 @@ mod tests {
         assert_eq!(seen(id), Seen::Gone);
         assert_eq!(process(id), None);
         assert_eq!(variable(running, "PATH"), Variable::Ended);
+    }
+
+    /// A pause of the thread between two readings of the clocks, however long and wherever it falls, moves the
+    /// start of the system by none of it: one reading without a pause is enough.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pause_between_two_readings_of_the_clocks_moves_no_time() {
+        const BEGAN: i128 = 1_893_456_000_123_999_950;
+        const STEP: i128 = 40;
+        for clear in 0..8 {
+            for pauses_at in 0..3 {
+                let (mut up, mut reading) = (5_000_000_000_i128, 0);
+                let read = |clock| {
+                    let (round, place) = (reading / 3, reading % 3);
+                    reading += 1;
+                    up += STEP;
+                    if round != clear && place == pauses_at {
+                        up += 700_000 + round * 1_000_000;
+                    }
+                    Some(if clock == libc::CLOCK_REALTIME {
+                        BEGAN + up
+                    } else {
+                        up
+                    })
+                };
+                let began = system::began(read).expect("the clocks are read");
+                // The first reading of a round is paused before it, which moves nothing.
+                assert_eq!(
+                    began,
+                    BEGAN + STEP,
+                    "clear in round {clear}, paused at {pauses_at}"
+                );
+            }
+        }
+        assert_eq!(system::began(|_| None), None, "a clock that does not read");
     }
 
     /// An id that names no process is gone, as the system says it, and not a question that failed:
