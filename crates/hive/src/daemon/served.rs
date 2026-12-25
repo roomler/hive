@@ -26,7 +26,8 @@
 //! (`409 command_conflict` of the contract), and runs nothing. An id whose job wrote and whose
 //! write was then not kept is forgotten, so that the client that sends it again is answered anew.
 //! The ledger is held in the memory of the daemon: a daemon that starts again knows no id from
-//! before its start. Of what a command sent it keeps only what it needs to tell the same command
+//! before its start, but for the commands that act each time that they run, as a launch does, which stand
+//! in a file of the home as well (`once.rs`). Of what a command sent it keeps only what it needs to tell the same command
 //! from another, the SHA-256 of its path and body ([`Sent`]), which the hub takes of the request
 //! in place, with no copy of the body: a body may hold a secret, as the token of a grant that a use
 //! of a secret sends, and no copy of it stays in memory for the hours of the ledger.
@@ -363,6 +364,8 @@ pub type Job = Box<dyn FnOnce(&mut dyn Deciding) -> Result<Decided, StoreError> 
 pub struct Command {
     pub(crate) job: Job,
     pub(crate) conflict: Answer,
+    /// Whether it was refused before any job, so that its job writes nothing.
+    pub(crate) refused: bool,
 }
 
 impl Command {
@@ -384,6 +387,16 @@ impl Command {
         Self {
             job: Box::new(job),
             conflict,
+            refused: false,
+        }
+    }
+
+    /// A command that its route refuses at once with `answer`. What came of it before is asked first
+    /// (`once.rs`, The same command after a restart).
+    pub(crate) fn refused(answer: Answer, conflict: Answer) -> Self {
+        Self {
+            refused: true,
+            ..Self::new(move |_| Ok(Decided::Refused(answer)), conflict)
         }
     }
 }
@@ -451,6 +464,11 @@ impl Sent {
         digest.update(b"\n");
         digest.update(body);
         Self(digest.finalize().into())
+    }
+
+    /// The bytes of the digest.
+    pub(crate) fn bytes(&self) -> &[u8; 32] {
+        &self.0
     }
 }
 

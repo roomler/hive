@@ -112,6 +112,7 @@ pub mod lock;
 pub mod logs;
 mod memory;
 pub mod messages;
+pub mod once;
 pub mod open;
 pub mod opened;
 pub mod parts;
