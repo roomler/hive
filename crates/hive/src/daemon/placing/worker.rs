@@ -73,7 +73,7 @@ use hive_router::rules::files::levels;
 use hive_router::shadow::kind;
 use hive_router::tiers::UNPRICED;
 use hive_rules::contract::{SaidBy, StartsOn};
-use hive_store::projections::cost::day::Zone;
+use hive_store::projections::cost::day::{Day, Zone};
 use hive_store::projections::cost::lines::listed;
 use hive_store::projections::tree::Tree;
 
@@ -303,6 +303,24 @@ pub struct Weighing {
     pub unplaced: BTreeSet<ProjectId>,
     /// Those of a run above the work, whose files may cap it.
     pub uncapped: BTreeSet<ProjectId>,
+}
+
+/// What of a budget at a place, over a run or on a day, is an estimate, where that is `money`: the models of its
+/// requests that have no price stand in `spends`. `None` where nothing of it is one.
+pub(super) fn estimated(
+    spends: &Spends,
+    (place, day): (Place, Option<Day>),
+    money: Money,
+) -> Option<Estimated> {
+    let weighed = Weighed {
+        spends,
+        holds: &Holds::default(),
+    };
+    let unpriced = weighed.unpriced(place, day).into_iter();
+    (money > Money::ZERO).then(|| Estimated {
+        money,
+        models: unpriced.filter_map(|one| one.model).collect(),
+    })
 }
 
 /// What holds work of the run `run` of `project`, whose line of runs is `runs`, that one first, at the time
@@ -693,15 +711,7 @@ impl Facts {
         let budget = stands(reached, run)?;
         let standing = holding.standing.iter().find(|one| one.budget == budget)?;
         let money = standing.spent.estimate;
-        let weighed = Weighed {
-            spends: &self.spends,
-            holds: &Holds::default(),
-        };
-        let unpriced = weighed.unpriced(budget.place, standing.day).into_iter();
-        (money > Money::ZERO).then(|| Estimated {
-            money,
-            models: unpriced.filter_map(|one| one.model).collect(),
-        })
+        estimated(&self.spends, (budget.place, standing.day), money)
     }
 
     /// How many definitions of types do not read, where a budget holds the work.

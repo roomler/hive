@@ -36,7 +36,9 @@
 //!   folder and what helps ([`Uncapped`]). At any other level it goes and says so.
 //! - **What the log gets** ([`events`]) is `placement.decided` in the envelope of the session, and of a
 //!   refusal by a budget what a worker's has (`super::step`). Where the launch would have opened its run, no
-//!   event names that run.
+//!   event names that run. A budget that is reached raises an item of the inbox behind them ([`Became::events`]).
+//! - **What a refusal says** names no folder, but for the place of a project file that is to be written
+//!   ([`Uncapped`]), since it is the answer to a command.
 
 use std::collections::BTreeSet;
 
@@ -46,6 +48,7 @@ use hive_api::contract::error::Problem;
 use hive_core::account::Account;
 use hive_core::clock::{Clock, Entropy};
 use hive_core::cost::{Money, PriceTable};
+use hive_core::event::budget::Reached;
 use hive_core::event::placement::Level;
 use hive_core::event::{Data, Event};
 use hive_core::id::{AgentId, NodeId, PersonId, ProjectId, RunId, SessionId, WorkspaceId};
@@ -54,7 +57,7 @@ use hive_core::place::Folder as Path;
 use hive_core::placement::{AccountRef, DialSetting, Placement, Tier};
 use hive_core::spine::AgentRole;
 use hive_core::time::Timestamp;
-use hive_router::budget::{Budget, Place, Work, line};
+use hive_router::budget::{Budget, Place, Spending, Work, line};
 use hive_router::contract::{AccountState, For, NodeState, Request, Router, State};
 use hive_router::enforce::accounts::{Line, through};
 use hive_router::enforce::files::steps;
@@ -69,13 +72,14 @@ use hive_store::projections::tree::places::Place as Folder;
 
 use super::budgets::Told;
 use super::came::is_masked;
+use super::item::Estimated;
 use super::laid::Said;
 use super::learning::places_of;
 use super::prices::Prices;
 use super::runs::Runs;
 use super::spent::{Holds, Weighed};
 use super::step;
-use super::worker::{Around, NoFacts, Weighing, places, weighing, without_a_place};
+use super::worker::{Around, NoFacts, Weighing, estimated, places, weighing, without_a_place};
 use crate::enforce::launch::{Known, Launch, Left, NoLaunch, Uncapped, outcome};
 use crate::enforce::record::ReachedBudget;
 use crate::rules::hook::NotRecorded;
@@ -130,6 +134,9 @@ pub struct ToPlace {
     pub session: SessionId,
 }
 
+/// Where the person finds the folders of a project, which a refusal does not name (the module doc).
+const DECLARED: &str = "The folders of a project are its checkouts that hold a .hive/project.toml, and those that a [[workspace]] of its project file names. The page docs/concepts/project.md of Hive describes both.";
+
 /// The folder in which a launch runs, of those that the files of its project declare on this node. `named`
 /// is the one that the person named, where they named one. One that is not there now counts as declared, so
 /// that no launch goes to another folder for it.
@@ -139,18 +146,15 @@ pub struct ToPlace {
 /// Why there is none, in words for the person.
 pub fn folder(declared: Vec<Folder>, named: Option<WorkspaceId>) -> Result<Folder, NoLaunch> {
     let no = |why: &str| NoLaunch::saying(format!("Hive launches nothing here: {why}"));
+    let of_the_declared = |why: &str| no(&format!("{why} {DECLARED}"));
     let there = |one: Folder| {
-        if one.resolved {
-            return Ok(one);
-        }
-        Err(no(&format!(
-            "the folder {}, which the files of its project declare, is not there now, or is on another machine. Once it is there you can launch this again.",
-            one.folder.as_str()
-        )))
+        one.resolved.then_some(one).ok_or_else(|| {
+            of_the_declared(
+                "the folder that the files of its project declare for it is not there now, or is on another machine. Once it is there you can launch this again.",
+            )
+        })
     };
-    let each: Vec<&str> = declared.iter().map(|one| one.folder.as_str()).collect();
-    let each = each.join(" and ");
-    if each.is_empty() {
+    if declared.is_empty() {
         return Err(no(
             "no project file that Hive has read declares a folder of this project on this node. A file .hive/project.toml in the folder declares it.",
         ));
@@ -160,17 +164,17 @@ pub fn folder(declared: Vec<Folder>, named: Option<WorkspaceId>) -> Result<Folde
         let named = declared.find(|one| one.workspace == named);
         return named
             .ok_or_else(|| {
-                no(&format!(
-                    "no project file declares the folder of this launch for its project on this node. You can name one that a file declares: {each}."
-                ))
+                of_the_declared(
+                    "no project file declares the folder of this launch for its project on this node. You can name one that a file declares.",
+                )
             })
             .and_then(there);
     }
     match (declared.next(), declared.next()) {
         (Some(one), None) => there(one),
-        _ => Err(no(&format!(
-            "the files of this project declare more than one folder on this node: {each}. You can name the one that the session is to run in."
-        ))),
+        _ => Err(of_the_declared(
+            "the files of this project declare more than one folder on this node. You can name the one that the session is to run in.",
+        )),
     }
 }
 
@@ -358,13 +362,30 @@ impl Facts {
         without_a_place("launch", unasked, (&self.of.unplaced, &self.of.uncapped))
     }
 
+    /// What of the budget that is `reached`, of the run `run` where it is one of a run, is an estimate, or `None`
+    /// where all that it spent is known.
+    pub fn estimated(&self, reached: &Reached, run: Option<RunId>) -> Option<Estimated> {
+        let place = step::stands(reached, run)?.place;
+        let day = reached.day.as_ref().map(|day| self.zone.day(day.from));
+        let weighed = Weighed {
+            spends: &self.of.spends,
+            holds: &Holds::default(),
+        };
+        let spent = match place {
+            Place::Run(run) => weighed.run(run),
+            Place::Project(project) => weighed.project(project, day?),
+            Place::Account(account) => weighed.account(account, day?),
+        };
+        estimated(&self.of.spends, (place, day), spent.estimate)
+    }
+
     /// Whether a budget holds the launch.
     fn has_budgets(&self) -> bool {
         !self.of.budgets.is_empty()
     }
 
     /// The facts by which the launch is judged at `level`, where the other places, of which `files` says what was
-    /// read, need no wait. `at` is the folder that is being read now, where one is.
+    /// read, need no wait. `at` is the place that is being read now, where one is.
     ///
     /// Those that are still being read may say more in a while: what a budget of the launch has spent, and which
     /// budgets hold the run that it joins. That a file of the project of a run above was read elsewhere says nothing
@@ -377,7 +398,7 @@ impl Facts {
     /// # Errors
     ///
     /// The refusal of a launch that is to be asked for again.
-    pub fn as_read(self, files: &Said, level: Level, at: Option<&Path>) -> Result<Self, NoLaunch> {
+    pub fn as_read(self, files: &Said, level: Level, at: Option<&Reads>) -> Result<Self, NoLaunch> {
         let is_enforced = level == Level::Enforce;
         let is_new = self.unread.iter().any(|run| !files.above.contains(run));
         let joins = files.late && !self.asked.opens;
@@ -390,10 +411,10 @@ impl Facts {
     }
 
     /// Why nothing is launched while the places of the other runs are still being read (`super::learning`): what was
-    /// spent there may count in a budget of this one, and a file there may cap a run above it. `at` is the folder
+    /// spent there may count in a budget of this one, and a file there may cap a run above it. `at` is the place
     /// that is being read, where one is: a disk that does not answer holds up each launch there, and the person has
-    /// to know which one it is.
-    fn unread_yet(&self, at: Option<&Path>) -> NoLaunch {
+    /// to know whose it is.
+    fn unread_yet(&self, at: Option<&Reads>) -> NoLaunch {
         let mut said = vec![
             "Hive launched nothing yet, since it still reads where each run works, so nobody knows which budgets hold this session and what they have spent."
                 .to_owned(),
@@ -402,13 +423,13 @@ impl Facts {
         said.push("You can ask again in some seconds.".to_owned());
         if at.is_some() {
             said.push(
-                "Where it still reads that one then, the disk of that folder may not answer."
+                "Where it still reads there then, the disk of that folder may not answer."
                     .to_owned(),
             );
         }
         // The folder of a run above is read anew for each launch below it, and where no budget holds the launch a run
         // of its own waits for no folder at all.
-        let is_above = at.is_some_and(|at| self.above.contains(at));
+        let is_above = at.is_some_and(|at| self.above.contains(&at.folder));
         if !self.asked.opens && (is_above || !self.has_budgets()) {
             said.push("You can launch this into a run of its own.".to_owned());
         }
@@ -586,8 +607,9 @@ pub struct Became {
     pub placed: Result<Placement, NoLaunch>,
     /// Which kind of reason refuses it, where one does.
     pub kind: Option<Kind>,
-    /// What the log gets of it ([`events`]). The job writes it in its own append: before
-    /// `session.launched` where the launch goes on, and alone where it is refused.
+    /// What the log gets of it ([`events`]), and behind that the item of the inbox for each budget that it says is
+    /// reached. The job writes it in its own append: before `session.launched` where the launch goes on, and alone
+    /// where it is refused.
     pub events: Vec<Event>,
     /// What the session is not held to, in whole sentences for whoever launches ([`Launch::unasked`]). They name
     /// projects by their ids, and the file of a project above the one of the launch.
@@ -642,14 +664,27 @@ pub fn unjudged(why: &NoFacts) -> NoLaunch {
     ))
 }
 
-/// Which folder is being read now, in words.
-fn reads_now(at: &Path) -> String {
-    format!("It reads the folder {} now.", at.as_str())
+/// The place of other runs that is being read now (`super::learning`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Reads {
+    /// Its folder.
+    pub folder: Path,
+    /// The projects of the runs there, by their names.
+    pub projects: Vec<String>,
+}
+
+/// What is being read now, in words. They name the project and not the folder (the module doc).
+fn reads_now(at: &Reads) -> String {
+    let of = match &at.projects[..] {
+        [one] => format!("the project {one}"),
+        each => format!("the projects {}", each.join(" and ")),
+    };
+    format!("It now reads a folder of {of}.")
 }
 
 /// What a launch into a run says that no budget holds as far as anybody knows, while the places of the other runs are
-/// still being read, the folder `at` now.
-fn still_reads(at: Option<&Path>) -> String {
+/// still being read, the place `at` now.
+fn still_reads(at: Option<&Reads>) -> String {
     let says = "Hive still reads where each run works, so nobody knows yet whether a budget holds this session.";
     let said: Vec<String> = [says.to_owned()]
         .into_iter()

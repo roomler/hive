@@ -8,6 +8,10 @@
 //! well where something is left of it, and too little for the worker that was refused. A cheaper one may
 //! start then, and the words say so. The item stays the only one of its budget and day once that is spent
 //! whole, so they say as well that no worker starts from then on.
+//!
+//! A worker or a launch meets a budget first ([`Met`]), and the other raises no second item. A launch that is
+//! refused says so to whoever asked for it, and a worker says it to its session alone. So the words that a
+//! launch raises are of the workers too, and those that a worker raises are of workers alone.
 
 use std::collections::BTreeSet;
 
@@ -25,6 +29,15 @@ use hive_store::projections::tree::Tree;
 use hive_tui::page::words;
 
 use super::line::Lines;
+
+/// What the budget stopped first, which raises its item.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Met {
+    /// A worker that a session was to start.
+    Worker,
+    /// A session that was to be launched.
+    Launch,
+}
 
 /// What the words are made of beside the event: the runs and the sessions, the project tree and the
 /// person's accounts.
@@ -50,10 +63,11 @@ pub struct Estimated {
     pub models: Vec<DialSetting>,
 }
 
-/// The words of the item for `reached`, whose envelope names `run` where it is the budget of one, and of
-/// which `estimated` is an estimate where any of it is. `untested` are the sessions in a version that
+/// The words of the item for `reached`, which `met` met first, whose envelope names `run` where it is the budget
+/// of one, and of which `estimated` is an estimate where any of it is. `untested` are the sessions in a version that
 /// Hive was not tested with.
 pub fn of(
+    met: Met,
     (reached, run): (&Reached, Option<RunId>),
     estimated: Option<&Estimated>,
     untested: impl IntoIterator<Item = SessionId>,
@@ -96,14 +110,19 @@ pub fn of(
     };
     let counted = estimated.map_or(0, |of| of.money.micros());
     let is_spent = reached.spent.micros().saturating_add(counted) >= reached.cap.micros();
-    let mut words = if is_spent {
-        format!(
+    let mut words = match (met, is_spent) {
+        (Met::Worker, true) => format!(
             "{place} is reached: {spent}. In the sessions that Hive launched, no new worker starts under it until {until}. The workers that have started go on."
-        )
-    } else {
-        format!(
+        ),
+        (Met::Worker, false) => format!(
             "{place} left too little for a worker that a session was to start when this item was raised: {spent}. In the sessions that Hive launched, a cheaper one may start under it as long as something is left, and none once it is spent whole, until {until}. The workers that have started go on."
-        )
+        ),
+        (Met::Launch, true) => format!(
+            "{place} is reached: {spent}. Hive launches no session under it, and no new worker starts under it in the sessions that Hive launched, until {until}. The sessions and the workers that have started go on."
+        ),
+        (Met::Launch, false) => format!(
+            "{place} left too little for a session that was to be launched when this item was raised: {spent}. A cheaper one may start under it as long as something is left, and so may a worker in the sessions that Hive launched. None does once it is spent whole, until {until}. The sessions and the workers that have started go on."
+        ),
     };
     let on: BTreeSet<String> = (untested.into_iter())
         .filter(|session| is_of(*session, &reached.budget, run, named))
@@ -237,11 +256,12 @@ mod tests {
         let account = AccountRef::Listed {
             account: account_id(1),
         };
-        said_on(account, (reached, run), estimated)
+        said_on(Met::Worker, account, (reached, run), estimated)
     }
 
-    /// [`said_with`], where the session runs on `account`.
+    /// [`said_with`], where `met` met the budget and the session runs on `account`.
     fn said_on(
+        met: Met,
         account: AccountRef,
         (reached, run): (&Reached, Option<RunId>),
         estimated: Option<&Estimated>,
@@ -258,7 +278,7 @@ mod tests {
             accounts: &accounts,
         };
         let untested = [session_id(31), session_id(39)];
-        of((reached, run), estimated, untested, named)
+        of(met, (reached, run), estimated, untested, named)
     }
 
     #[test]
@@ -371,6 +391,28 @@ mod tests {
         }
     }
 
+    /// No worker that the same budget refuses later raises an item, so the one of a launch says it of both.
+    #[test]
+    fn the_words_that_a_launch_raises_are_of_sessions_and_of_their_workers() {
+        let project = BudgetPlace::Project {
+            project: project_id(1),
+        };
+        let mut of_day = reached(project, 0);
+        let words = |reached: &Reached| {
+            let account = AccountRef::Listed {
+                account: account_id(1),
+            };
+            said_on(Met::Launch, account, (reached, None), None)
+        };
+        let whole = words(&of_day);
+        let starts = "The budget of the project shop for the day is reached: $12.00 of $10.00 spent. Hive launches no session under it, and no new worker starts under it in the sessions that Hive launched, until the next day begins or its cap is raised. The sessions and the workers that have started go on. These of them start workers all the same,";
+        assert!(whole.starts_with(starts), "{RULES}: {whole}");
+        of_day.spent = dollars(9);
+        let left = words(&of_day);
+        let starts = "The budget of the project shop for the day left too little for a session that was to be launched when this item was raised: $9.00 of $10.00 spent. A cheaper one may start under it as long as something is left, and so may a worker in the sessions that Hive launched. None does once it is spent whole, until the next day begins or its cap is raised. The sessions and the workers";
+        assert!(left.starts_with(starts), "{RULES}: {left}");
+    }
+
     /// A budget and a session may name one account in two ways: as the list of the person has it, and by the
     /// fingerprint of its credential.
     #[test]
@@ -385,7 +427,7 @@ mod tests {
         for (of_session, of_budget) in [(&by_print, &listed), (&listed, &by_print)] {
             let account = of_budget.clone();
             let reached = reached(BudgetPlace::Account { account }, 0);
-            let words = said_on(of_session.clone(), (&reached, None), None);
+            let words = said_on(Met::Worker, of_session.clone(), (&reached, None), None);
             let case = format!("{of_session:?} under {of_budget:?}: {RULES}: {words}");
             assert!(words.contains(&session), "{case}");
             assert!(

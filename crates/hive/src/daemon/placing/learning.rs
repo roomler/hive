@@ -17,7 +17,7 @@
 //!   some hundred of them. So a reading that finds another one at it asks none, and the call that it is for
 //!   is judged by what is known until then, while a launch is refused until then (`super::launch`). Otherwise each
 //!   call would begin all of them anew, and the disk would answer none. The place that it is at is known meanwhile
-//!   ([`Unlearned::reads`]), so that whoever is refused again and again hears which folder does not answer. Where the
+//!   ([`Unlearned::reads`]), so that whoever is refused again and again hears of which project it is. Where the
 //!   disk has to say first where a folder leads that a hook named (`super::came`), it is asked for that in the same
 //!   turn, each folder once. So a share that is away holds up one reading, and no lock of the daemon.
 //! - **The runs above a launch** are asked once more at each launch into a run below them, where no file of their
@@ -43,6 +43,9 @@ use super::files::{Grounds, Stands};
 use super::line::Lines;
 use crate::daemon::through::JobDoor;
 
+/// A folder that is being read, with the projects of the runs there.
+type At = (Folder, BTreeSet<ProjectId>);
+
 /// What the daemon has yet to ask (the module doc).
 #[derive(Default, Debug)]
 pub struct Unlearned {
@@ -54,13 +57,14 @@ pub struct Unlearned {
     unnamed: BTreeSet<WorkspaceId>,
     /// Held by the reading that asks them (the module doc).
     turn: Arc<Mutex<()>>,
-    /// The folder of the place that this reading is at.
-    at: Arc<Mutex<Option<Folder>>>,
+    /// The folder of the place that this reading is at, with the projects of the runs there.
+    at: Arc<Mutex<Option<At>>>,
 }
 
 impl Unlearned {
-    /// The folder that is being read now, as the log shows it, or `None` where none is.
-    pub fn reads(&self) -> Option<Folder> {
+    /// The folder that is being read now, as the log shows it, with the projects of the runs there, or `None` where
+    /// none is.
+    pub fn reads(&self) -> Option<At> {
         lock(&self.at).clone()
     }
 
@@ -147,7 +151,7 @@ pub struct Learning {
     unlearned: Arc<Mutex<Unlearned>>,
     held: Arc<Mutex<Lines>>,
     turn: Arc<Mutex<()>>,
-    at: Arc<Mutex<Option<Folder>>>,
+    at: Arc<Mutex<Option<At>>>,
     places: Vec<(Place, BTreeSet<(RunId, ProjectId)>)>,
 }
 
@@ -205,7 +209,8 @@ impl Learning {
             if is_asked {
                 continue;
             }
-            *lock(&self.at) = Some(place.folder.clone());
+            let projects = runs.iter().map(|(_, project)| *project).collect();
+            *lock(&self.at) = Some((place.folder.clone(), projects));
             match self.through.stood(place, None) {
                 Some(stood) => self.asked(place, runs, &self.grounds.stands(Some(&stood))),
                 None => {
