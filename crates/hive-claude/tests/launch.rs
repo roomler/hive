@@ -2054,6 +2054,67 @@ fn a_launch_of_another_version_or_a_refused_plan_starts_nothing() {
     );
 }
 
+/// The harness says of each command when it takes it up. Of a prompt that Hive gave, the brief among them,
+/// the sink hears that it reached its session, once, also where the harness says so before the sending
+/// returns. It hears nothing of a prompt that waits, of a command that the harness made by itself, and of a
+/// prompt whose session was stopped.
+#[test]
+fn a_prompt_that_the_harness_takes_up_is_heard_of_once_and_no_other_command_is() {
+    let scratch = Scratch::new("control-reached");
+    let spawn = Recorder::reporting(Some(VERSION));
+    let control = control(&scratch, Arc::clone(&spawn));
+    let tested = token(VERSION);
+    let sink = Arc::new(Kept::default());
+    let heard = {
+        let sink = Arc::clone(&sink);
+        move || -> Vec<String> {
+            let taken = std::mem::take(&mut *sink.0.lock().unwrap());
+            (taken.into_iter().flat_map(|observed| observed.events))
+                .filter_map(|event| match &event.data {
+                    Data::SessionPromptReached(reached) => Some(reached.harness_id.to_string()),
+                    _ => None,
+                })
+                .collect()
+        }
+    };
+    let says = |state: &str, id: &str| {
+        spawn.write(&json!({ "type": "command_lifecycle", "command_uuid": id, "state": state }));
+    };
+    let into: Arc<dyn Sink> = Arc::clone(&sink) as Arc<dyn Sink>;
+    let reach = control
+        .launch(launch_in(&scratch), &tested, into)
+        .unwrap()
+        .reach;
+    says("queued", OLD);
+    assert_eq!(heard(), Vec::<String>::new(), "the brief waits");
+    says("started", OLD);
+    assert_eq!(heard(), [OLD], "the brief");
+    says("started", OLD);
+    says("completed", OLD);
+    says("started", "made-by-the-harness");
+    assert_eq!(heard(), Vec::<String>::new(), "again, and another's");
+
+    let prompt = |prompt: &str| Steer::Prompt {
+        text: "Go on.".into(),
+        prompt: id(prompt),
+    };
+    let begins =
+        json!({ "type": "command_lifecycle", "command_uuid": "prompt-2", "state": "started" });
+    *spawn.refusing.lock().unwrap() = Some((None, Some(begins)));
+    control.steer(&reach, prompt("prompt-2"), &tested).unwrap();
+    assert_eq!(heard(), ["prompt-2"], "while it is sent");
+
+    control.steer(&reach, prompt("prompt-3"), &tested).unwrap();
+    control.steer(&reach, prompt("prompt-4"), &tested).unwrap();
+    says("started", "prompt-4");
+    assert_eq!(heard(), ["prompt-4"], "each by its own id");
+    says("started", "made-by-the-harness");
+    assert_eq!(heard(), Vec::<String>::new(), "another's, while one waits");
+    control.stop(&reach, &tested).unwrap();
+    says("started", "prompt-3");
+    assert_eq!(heard(), Vec::<String>::new(), "its session was stopped");
+}
+
 /// A follow-up is a prompt, a prompt under an id carries its id, and an interrupt is a control
 /// request: each one line. A steer of another version than the session's, one whose capability is
 /// not declared, one that waits for the fourth part, and one of a reach that does not read send
