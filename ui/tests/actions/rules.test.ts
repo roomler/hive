@@ -15,7 +15,7 @@ import { RELOAD_GAP_MS } from "../../src/shell/live/pacer.ts";
 import { SEND_MS } from "../../src/tabs/cockpit/actions/commands.ts";
 import { AGAIN_MOST_MS } from "../../src/tabs/cockpit/actions/follow.ts";
 import { CHANGED, Confirming, CONFLICT, MOVED, NOT_YET, TAKEN } from "../../src/tabs/cockpit/actions/rules/confirming.ts";
-import { formOf, hashOf } from "../../src/tabs/cockpit/actions/rules/known.ts";
+import { fallsOf, formOf, hashOf } from "../../src/tabs/cockpit/actions/rules/known.ts";
 import { answered, inSight, type Line, shownOf, UNSENT, type Yes } from "../../src/tabs/cockpit/actions/rules/says.ts";
 import { HandClock } from "../kit/clock.ts";
 import { Renderer } from "../kit/render.ts";
@@ -46,7 +46,8 @@ test("the page says of every answer what the terminal says, and confirms it wher
     const shown = await shownOf(item);
     assert.deepEqual(shown.lines, lines, name);
     assert.equal(shown.why, why, name);
-    assert.deepEqual(shown.command, why === null ? { rules: item.declared, seen: item.confirmed?.event ?? null } : null, name);
+    const falls = item.falls?.length ? { falls: await hashOf(fallsOf(item.falls)) } : {};
+    assert.deepEqual(shown.command, why === null ? { rules: item.declared, seen: item.confirmed?.event ?? null, ...falls } : null, name);
   }
 });
 
@@ -64,20 +65,40 @@ test("the foot and the question say of a yes what the model says", async () => {
     assert.equal(count(/(One|\d+) standing rules? waits? for your yes, and answers? nothing until then\./.exec(foot)), begins, foot);
     assert.equal(count(/(One|\d+) standing rules? answers? for you in more places after your yes\./.exec(foot)), more, foot);
     assert.equal(foot.endsWith("so after a yes a rule may answer more."), opens, foot);
-    assert.equal(count(/(One|\d+) folders? that you confirmed with a project, or beside one, (?:is|are) in the list no more, and after a yes a rule/.exec(foot)), falls, foot);
-    assert.equal(count(/(one|\d+) (?:folder is|folders are) taken out of what was confirmed/.exec(asked)), falls, asked);
+    assert.equal(count(/(One|\d+) folders? no longer stands? in the list as you confirmed (?:it|them)\. After a yes, a rule of the project to which (?:it|one of them) then belongs may answer there\./.exec(foot)), falls, foot);
+    assert.equal(count(/what you confirmed of (one|\d+) folders? ends/.exec(asked)), falls, asked);
     assert.equal(foot.endsWith("and a yes lets none of them answer more."), kind === "changes", foot);
     assert.equal(foot === "Your standing rules are as you confirmed them.", !changes, foot);
     assert.equal(count(/(one|\d+) rules? begins? to answer for you/.exec(asked)), begins, asked);
     assert.equal(count(/(one|\d+) rules? answers? for you in more places/.exec(asked)), more, asked);
     assert.equal(count(/what (one|\d+) rules? asks? you about ends or changes/.exec(asked)), asks, asked);
     assert.equal(asked.includes("the order of the rules changes"), order, asked);
-    const so = opens && falls > 0 ? "So a rule may answer for you what" : opens ? "So a rule that answers already may answer for you what" : "So a rule may answer for you there what";
+    const so = opens && falls > 0 ? "So a rule may answer for you what" : opens ? "So a rule that answers already may answer for you what" : `${falls > 1 ? "In at least one of them" : "There"} a rule may then answer for you what`;
     assert.equal(asked.endsWith(`${so} was kept from it until now.`), opens || falls > 0, asked);
     assert.doesNotMatch(foot + asked, /project around|apart/);
     assert.equal(asked.endsWith("No rule answers more for you by it."), begins + more === 0 && !opens && falls === 0, asked);
   }
   assert.equal(kinds.size, 6, `${drawn.length} answers of the model hold ${[...kinds].join(" ")}`);
+});
+
+test("a folder of two projects is opened where one of its two entries goes to a project", async () => {
+  const item = itemOf("a folder that goes to a project");
+  const [one] = item.falls!;
+  item.falls = [one!, { ...one!, to: null }];
+  const { lines, yes } = await shownOf(item);
+  assert.equal(yes.falls, 1);
+  assert.ok(lines.some((line) => line !== null && "says" in line && line.says.startsWith("A folder that was confirmed with it, or beside it,")));
+});
+
+test("a folder stays with its project by the id of it, also where the project has another path by now", async () => {
+  const item = itemOf("a folder that stays with its project");
+  const [one] = item.falls!;
+  assert.equal(one!.to!.project, one!.from.project);
+  item.falls = [{ ...one!, to: { ...one!.to!, path: "clients/renamed" } }];
+  const says = (await shownOf(item)).lines.map((line) => (line === null ? "" : "says" in line ? line.says : line.words));
+  const at = says.indexOf("These folders stand in the list no more, and they stay with the project with which they were confirmed:");
+  assert.deepEqual(says.slice(at + 1, at + 4), [one!.folder, "The rules of this project answer in them from then on:", "clients/renamed"]);
+  assert.ok(at > 0 && !says.some((line) => line.startsWith("It GIVES") || line.startsWith("Both stand at one path")));
 });
 
 test("the form and its hash are those of the example of the contract", async () => {
@@ -88,6 +109,13 @@ test("the form and its hash are those of the example of the contract", async () 
   assert.equal(formOf({ projects: projects.map((says: object) => ({ says })), rules: rules.map((says: object) => ({ says })) } as unknown as DeclaredRules), form);
 });
 
+test("the folders that fall and their hash are those of the example of the contract", async () => {
+  const contract = readFileSync(new URL("../../../crates/hive-api/src/contract/inbox.rs", import.meta.url), "utf8");
+  const [, hash, form] = /`(sha256:[0-9a-f]{64})`:\s+\/\/\/\s+\/\/\/ `(\[\{"folder".*\])`/.exec(contract)!;
+  assert.equal(fallsOf(JSON.parse(form!)), form);
+  assert.equal(await hashOf(form!), hash);
+});
+
 /** Every object in `value`. */
 function* objects(value: unknown): Generator<Record<string, unknown>> {
   if (typeof value !== "object" || value === null) return;
@@ -96,10 +124,12 @@ function* objects(value: unknown): Generator<Record<string, unknown>> {
 }
 
 test("nothing is confirmed where any part of the answer holds a member that the page does not know, or lacks one", async () => {
-  const count = [...objects(itemOf("changed"))].length;
+  const changed = (): DeclaredRules => ({ ...itemOf("changed"), falls: itemOf("a folder that goes to a project").falls });
+  assert.equal((await shownOf(changed())).why, null);
+  const count = [...objects(changed())].length;
   assert.ok(count > 25, `${count} objects`);
   for (let at = 0; at < count; at += 1) {
-    const more = itemOf("changed");
+    const more = changed();
     [...objects(more)][at]!.since = "a later revision";
     assert.equal((await shownOf(more)).why, UNSENT.unknown, `object ${at}`);
   }
@@ -119,29 +149,10 @@ test("nothing is confirmed where any part of the answer holds a member that the 
   const less = itemOf("as confirmed");
   delete less.projects[0]!.claimed_by;
   assert.equal((await shownOf(less)).why, UNSENT.unknown);
-});
-
-test("an empty list of the folders that fall to another project says nothing, and any other form of it takes no yes", async () => {
-  for (const name of ["the first time", "as confirmed", "changed"]) {
-    const [without, item] = [itemOf(name), itemOf(name)];
-    Object.assign(item, { falls: [] });
-    const shown = await shownOf(item);
-    assert.deepEqual(shown, await shownOf(without), name);
-    assert.deepEqual(shown.command, { rules: item.declared, seen: item.confirmed?.event ?? null }, name);
-    Object.assign(item, { since: "a later revision" });
-    assert.equal((await shownOf(item)).why, UNSENT.unknown, `${name}, with another member`);
-  }
-  const falls = { folder: "/srv/till", from: { project: "019af463-8f9b-700a-8203-040506070809", path: "clients/acme" }, to: null };
-  for (const other of [[falls], [null], [[]], null, {}, { length: 0 }, falls, "", 0, false]) {
-    const item = itemOf("as confirmed");
-    Object.assign(item, { falls: other });
-    const shown = await shownOf(item);
-    assert.equal(shown.why, UNSENT.unknown, JSON.stringify(other));
-    assert.equal(shown.command, null, JSON.stringify(other));
-  }
-  const deeper = itemOf("as confirmed");
-  Object.assign(deeper.projects[0]!, { falls: [] });
-  assert.equal((await shownOf(deeper)).why, UNSENT.unknown);
+  // As a daemon of a revision before the member gives it.
+  const earlier = itemOf("as confirmed");
+  delete earlier.falls;
+  assert.equal((await shownOf(earlier)).why, UNSENT.unknown);
 });
 
 test("a sign that a screen does not show is written as its escape", () => {
@@ -278,6 +289,41 @@ test("rules that change under the person stay as they were read, and take no yes
   assert.equal(confirming.waits(), null);
   await confirm();
   assert.deepEqual(sent, [{ rules: CONFIRMED.declared, seen: CONFIRMED.confirmed!.event }]);
+});
+
+test("a folder that falls to another project than was read takes the yes back, though the hash is the same", async () => {
+  const item = itemOf("a folder that goes to none");
+  const { confirming, daemon, sent, begins, marked, confirm } = page(item);
+  await begins();
+  confirming.read();
+  assert.equal(confirming.waits(), null);
+  const later = itemOf("a folder that goes to a project");
+  assert.equal(later.declared, item.declared);
+  daemon.item = later;
+  await marked();
+  assert.equal(confirming.waits(), CHANGED);
+  await confirm();
+  assert.deepEqual(sent, []);
+  // What was read is what is sent: the folders by their hash as well.
+  const [read, now] = [await shownOf(item), await shownOf(later)];
+  assert.equal(read.command?.rules, now.command?.rules);
+  assert.match(now.command?.falls ?? "", /^sha256:/);
+  assert.notEqual(read.command?.falls, now.command?.falls);
+});
+
+test("a claim that goes takes the yes back, though what is sent is the same", async () => {
+  const claimed = structuredClone(CONFIRMED);
+  claimed.projects[0]!.claimed_by = "/srv/work/elsewhere/.hive/project.toml";
+  const { confirming, daemon, sent, begins, marked, confirm } = page(claimed);
+  await begins();
+  confirming.read();
+  assert.equal(confirming.waits(), null);
+  daemon.item = CONFIRMED;
+  await marked();
+  assert.deepEqual((await shownOf(claimed)).command, (await shownOf(CONFIRMED)).command);
+  assert.equal(confirming.waits(), CHANGED);
+  await confirm();
+  assert.deepEqual(sent, []);
 });
 
 test("a look that fails leaves what was read, and a yes that was taken is followed by a look", async () => {
@@ -431,12 +477,34 @@ let renderer: Renderer;
 before(async () => (renderer = await Renderer.start()));
 after(() => renderer.close());
 
+test("each folder that a yes gives to another project is drawn with both projects before the question", async () => {
+  const item = itemOf("a folder that goes to a project");
+  const [one] = item.falls!;
+  const shown = await shownOf(item);
+  assert.notEqual(shown.command, null);
+  const html = await drawn(renderer, "/src/tabs/cockpit/actions/rules/List.vue", { shown, over: null, waits: null });
+  let at = html.indexOf("WHAT A YES DOES");
+  assert.ok(at > 0);
+  for (const said of ["It GIVES these folders to another project, whose rules answer in them from then on, also in one that is gone now once it is made again:", one!.folder, "They were confirmed with this project, which they leave:", one!.from.path, "The rules of this project answer in them from then on:", one!.to!.path, "Confirm…"]) {
+    at = html.indexOf(said, at + 1);
+    assert.ok(at > 0, `${said} stands in its place`);
+  }
+  assert.match(shown.asked, /By a yes what you confirmed of one folder ends, as you read\. There a rule may then answer/);
+  assert.match((await shownOf(itemOf("folders of two pairs of projects"))).asked, /what you confirmed of 3 folders ends, as you read\. In at least one of them a rule may then answer/);
+  const none = await shownOf(itemOf("a folder that goes to none"));
+  assert.ok(!none.asked.includes("folder"), none.asked);
+  assert.ok(none.lines.some((line) => line !== null && "says" in line && line.says === "It takes these folders out of what was confirmed, and as things stand now no rule answers in them after that:"));
+});
+
 test("the texts of a file are drawn as text behind a bar, and the way to a yes waits until all was seen", async () => {
   const item = structuredClone(FIRST);
   item.rules[2]!.says.does = { kind: "ask", classes: [], patterns: ["<img src=x onerror=alert(1)>"], consequences: [] };
   const html = await drawn(renderer, "/src/tabs/cockpit/actions/rules/List.vue", { shown: await shownOf(await hashed(item)), over: null, waits: null });
   assert.match(html, /<p class="line text" role="group" aria-label="A text of a file" dir="ltr"><bdi>&lt;img src=x onerror=alert\(1\)&gt;<\/bdi>/);
   assert.ok(!html.includes("<img"));
+  // How far a rule answers below a listed folder stands before the first of them.
+  const below = html.indexOf("Where a rule answers in a listed folder, it covers everything below it, but not a folder that is listed with another project. It covers a project down there that Hive has not read yet as well: once the project file there goes, the rule answers in it. Hive reads a project when a session first starts in it.");
+  assert.ok(html.indexOf("THE PROJECTS") < below && below < html.indexOf("Its folder:") && html.indexOf("THE PROJECTS") > 0, "it stands with the list of the folders");
   assert.match(html, /<button type="button" aria-describedby="rules-why" aria-disabled="true">Confirm…/);
   assert.match(html, /It waits until you have seen all of it\./);
   assert.ok(!html.includes("Confirm the standing rules"), "no control sends before the question stands");

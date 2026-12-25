@@ -6,10 +6,9 @@
 // answer is held against its own shape, with no member more and none less ([`knows`]), and the form is
 // built from the members one by one, in the order in which the contract writes them ([`formOf`]). A
 // member that the contract gains is no part of either until the page shows it, and the answer that
-// holds it then confirms nothing. One such member may stand there and say nothing: an empty list of what
-// falls to another project ([`noneFalls`]).
+// holds it then confirms nothing.
 
-import type { DeclaredRules, RuleDoes, RuleFolder, RuleProject, RuleReach, RuleRepository, SpelledRule } from "../../../../api/generated.ts";
+import type { DeclaredRules, FallingFolder, PlacedProject, RuleDoes, RuleFolder, RuleProject, RuleReach, RuleRepository, SpelledRule } from "../../../../api/generated.ts";
 
 /** The version of the canonical form that this page makes. */
 export const VERSION = 2;
@@ -67,6 +66,8 @@ const rule = only({
   }),
 });
 
+const placed = only({ project: text, path: text });
+
 const answer = only({
   declared: or(text),
   version: count,
@@ -87,19 +88,11 @@ const answer = only({
   ),
   gone_projects: list(only({ was: project, claimed_by: or(text), not_loaded: or(text) })),
   gone: list(rule),
+  falls: list(only({ folder: text, from: placed, to: or(placed) })),
 });
 
-/** `value` without its list `falls`, where that is empty. A later revision names there each folder that falls to
- * another project with the next confirmation, so an empty list says that none does, and there is nothing to
- * show of it. A list that names one stays, and so does whatever is no list: the page does not know those. */
-function noneFalls(value: unknown): unknown {
-  if (typeof value !== "object" || value === null) return value;
-  const { falls, ...known } = value as Record<string, unknown>;
-  return Array.isArray(falls) && falls.length === 0 ? known : value;
-}
-
 /** Whether this page knows every member of `item`, so that what it shows of it is the whole. */
-export const knows: Shape = (item) => answer(noneFalls(item));
+export const knows: Shape = answer;
 
 /** The order in which the form writes two texts: that of their characters, which is not that of the units of
  * a string where one of them needs two. */
@@ -157,6 +150,12 @@ export function formOf(item: DeclaredRules): string {
     rules: item.rules.map(({ says }) => ruleOf(says)),
   });
 }
+
+/** The folders that fall as the page showed them, written for their hash as the contract says it
+ * (`ConfirmRulesRequest.falls`). */
+export const fallsOf = (falls: readonly FallingFolder[]): string => JSON.stringify(falls.map(({ folder, from, to }) => ({ folder, from: placeOf(from), to: to == null ? null : placeOf(to) })));
+
+const placeOf = ({ project, path }: PlacedProject) => ({ project, path });
 
 const repositoryOf = (repository: RuleRepository | null | undefined) => (repository == null ? null : { common: repository.common, checkout: repository.checkout });
 

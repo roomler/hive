@@ -106,6 +106,35 @@ fn a_yes_waits_until_every_row_was_in_sight_and_sends_the_hash_of_what_was_read(
     }
 }
 
+/// The person reads how far a rule answers below a folder with the list of the folders, before the panel takes
+/// a yes: the rows of the sentence rest on the screen as every other row does.
+#[test]
+fn the_reach_of_a_rule_below_a_folder_is_read_before_the_question() {
+    const BELOW: &str = "Where a rule answers in a listed folder, it covers everything below it, but not a folder that is listed with another project. It covers a project down there that Hive has not read yet as well: once the project file there goes, the rule answers in it. Hive reads a project when a session first starts in it.";
+    let mut panel = over(&answer());
+    let said = text(&panel);
+    let at = said.find(BELOW).expect("the sentence");
+    assert!(said.find("THE PROJECTS").expect("the list") < at);
+    assert!(at < said.find("Its folder:").expect("a folder"));
+    assert!(at < said.find("WHAT A YES DOES").expect("the last lines"));
+    let (mut seen, mut whole) = (String::new(), false);
+    for _ in 0..200 {
+        let (rows, _) = frame(&panel, WIDTH, 12);
+        seen.push_str(&rows.join(" "));
+        seen.push(' ');
+        whole |= seen.contains("it covers everything below it");
+        panel.on_key(Key::Char('y'));
+        if asks(&panel) {
+            break;
+        }
+        panel.on_key(Key::Space);
+    }
+    assert!(
+        asks(&panel) && whole,
+        "the question stands after it: {seen}"
+    );
+}
+
 #[test]
 fn another_width_is_read_anew() {
     let mut same = 0;
@@ -177,6 +206,50 @@ fn rules_that_change_under_the_person_stand_until_they_open_the_new_ones() {
     panel.on_key(Key::Char('y'));
     assert!(!panel.read(body(&answer())) && !panel.read(Err(Asked::NoDaemon)));
     assert!(matches!(panel.on_key(Key::Enter), PanelStep::Send(_)));
+}
+
+/// The hash of the rules is the same where a folder falls to another project than was read. The yes names the folders as
+/// they were read, and is taken back where they change under it.
+#[test]
+fn a_change_of_where_a_folder_falls_takes_the_question_back() {
+    let mut item = taken_out();
+    let from = json!({"project": "019af463-8f9b-700a-8203-04050607080a", "path": "gone"});
+    let to = json!({"project": item["projects"][1]["says"]["project"], "path": "clients/acme"});
+    item["falls"] = json!([{"folder": "/srv/gone", "from": from, "to": null}]);
+    let mut later = item.clone();
+    later["falls"][0]["to"] = to;
+    let sends = |item: &Value| {
+        super::super::shown(item)
+            .expect("an answer")
+            .command
+            .expect("a command")
+    };
+    let (read, now) = (sends(&item), sends(&later));
+    assert_eq!(read.rules, now.rules);
+    assert!(
+        read.falls.is_some() && read.falls != now.falls,
+        "it says what was read"
+    );
+    let mut panel = over(&item);
+    reads(&mut panel, WIDTH, 40);
+    panel.on_key(Key::Char('y'));
+    assert!(asks(&panel));
+    assert!(panel.read(body(&later)), "the question went");
+    assert!(!asks(&panel) && !panel.takes());
+    assert!(text(&panel).starts_with(CHANGED));
+}
+
+/// What the person sends is the same where a file from elsewhere claims a project no more, and what they read is not.
+#[test]
+fn a_claim_that_goes_takes_the_question_back() {
+    let mut claimed = answer();
+    claimed["projects"][0]["claimed_by"] = json!("/srv/work/elsewhere/.hive/project.toml");
+    let mut panel = over(&claimed);
+    reads(&mut panel, WIDTH, 40);
+    panel.on_key(Key::Char('y'));
+    assert!(asks(&panel));
+    assert!(panel.read(body(&answer())), "the question went");
+    assert!(!asks(&panel) && !panel.takes());
 }
 
 #[test]
@@ -435,7 +508,33 @@ fn taken_out() -> Value {
     fell
 }
 
-const COUNT: &str = "By a yes 2 folders are taken out of what was confirmed, as you read. So a rule may answer for you there what was kept from it until now.";
+const COUNT: &str = "By a yes what you confirmed of 2 folders ends, as you read. In at least one of them a rule may then answer for you what was kept from it until now.";
+
+/// The person reads of each folder which project it leaves and whose rules answer in it then, before the panel
+/// takes a yes.
+#[test]
+fn where_each_folder_goes_is_read_before_the_question() {
+    let mut item = taken_out();
+    let from = json!({"project": "019af463-8f9b-700a-8203-04050607080a", "path": "gone"});
+    let to = json!({"project": item["projects"][1]["says"]["project"], "path": "clients/acme"});
+    item["falls"] = json!([
+        {"folder": "/srv/gone", "from": from, "to": to},
+        {"folder": "/srv/till", "from": from, "to": null},
+    ]);
+    let mut panel = over(&item);
+    assert!(matches!(panel.on_key(Key::Char('y')), PanelStep::Stay));
+    // Every row of it rested on the screen before the panel takes the key.
+    reads(&mut panel, WIDTH, 12);
+    let whole = panel.rows(WIDTH).join(" ");
+    for said in [
+        "It GIVES these folders to another project, whose rules answer in them from then on, also in one that is gone now once it is made again: | /srv/gone They were confirmed with this project, which they leave: | gone The rules of this project answer in them from then on: | clients/acme",
+        "It takes these folders out of what was confirmed, and as things stand now no rule answers in them after that: | /srv/till They were confirmed with this project, which they leave: | gone",
+    ] {
+        assert!(whole.contains(said), "{said}\nis not in\n{whole}");
+    }
+    assert!(matches!(panel.on_key(Key::Char('y')), PanelStep::Settle));
+    assert!(text(&panel).contains(COUNT));
+}
 
 /// A terminal that does not show the whole question, the count with it, takes no yes.
 #[test]

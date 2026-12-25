@@ -12,7 +12,9 @@
 //!
 //! The same holds of a folder that the confirmation names and the list does not: until the yes it is held
 //! against what was confirmed, and from then on a rule of the project to which it then belongs may answer in it
-//! ([`Places::falls`]).
+//! ([`Places::falls`]). The daemon alone reads to which one that is, so each folder that it names stands with the
+//! project that it leaves and the one whose rules answer in it then, and of any other one the lines say that it is
+//! not known.
 //!
 //! A rule stands here by its number in the list above, and its name in a line of its own as every other
 //! text of a file, since a name may read as a word of Hive's: a rule may be called `nothing`.
@@ -20,7 +22,8 @@
 use std::collections::BTreeSet;
 
 use hive_api::contract::inbox::{
-    DeclaredProject, DeclaredRule, DeclaredRules, RuleReach, SpelledRule,
+    DeclaredProject, DeclaredRule, DeclaredRules, FallingFolder, PlacedProject, RuleReach,
+    SpelledRule,
 };
 use hive_core::id::ProjectId;
 
@@ -33,18 +36,33 @@ pub(super) const NOTHING: &str = "It changes nothing: all of this was confirmed 
 /// What stands over the projects of [`Places::opened`].
 pub(super) const OPENS: &str = "By that, a rule that answers already may answer for you what was kept from it until now, in these projects:";
 
-/// What stands over the folders of [`Places::falls`].
-pub(super) const FALLS: &str = "These folders were confirmed with a project, or beside one, and stand in the list no more. From a yes on, a rule that answers in the project to which one then belongs may answer in it too:";
+/// What stands over the folders of [`Places::falls_unsaid`].
+pub(super) const FALLS: &str = "These folders were confirmed with a project, or beside one, and stand in the list no more. From a yes on, a rule that answers in the project to which one then belongs may answer in it too. Which project that is, the daemon does not say:";
 
-/// What the question says of `count` folders of [`Places::falls`], in the words of the web page.
+/// What stands over the folders that the daemon names, in which the rules of another project answer after a yes.
+pub(super) const GOES: &str = "It GIVES these folders to another project, whose rules answer in them from then on, also in one that is gone now once it is made again:";
+
+/// What stands over those in which no rule answers after a yes. A claim of a file from elsewhere may be why, and it
+/// may go without another yes, so this promises nothing for later.
+pub(super) const ENDS: &str = "It takes these folders out of what was confirmed, and as things stand now no rule answers in them after that:";
+
+/// What stands over those that the list names no more and that stay with their project all the same, as where that
+/// one has a folder around them, or the same place in another checkout.
+pub(super) const STAYS: &str = "These folders stand in the list no more, and they stay with the project with which they were confirmed:";
+
+/// What stands over the project that such folders leave, and over the one to which they go.
+pub(super) const LEAVES: &str = "They were confirmed with this project, which they leave:";
+pub(super) const JOINS: &str = "The rules of this project answer in them from then on:";
+
+/// What the question says of the `count` folders of [`Places::count_of_falls`], in the words of the web page.
 pub(super) fn count_of_falls(count: usize) -> Option<String> {
-    let goes = match count {
+    let (folders, there) = match count {
         0 => return None,
-        1 => "one folder is taken out of what was confirmed".to_owned(),
-        _ => format!("{count} folders are taken out of what was confirmed"),
+        1 => ("one folder".to_owned(), "There"),
+        _ => (format!("{count} folders"), "In at least one of them"),
     };
     Some(format!(
-        "By a yes {goes}, as you read. So a rule may answer for you there what was kept from it until now."
+        "By a yes what you confirmed of {folders} ends, as you read. {there} a rule may then answer for you what was kept from it until now."
     ))
 }
 
@@ -116,7 +134,8 @@ pub(super) fn what_a_yes_does(page: &mut Page, declared: &DeclaredRules, now: &P
         let gone = declared.gone_projects.iter();
         gone.for_each(|one| page.words(&one.was.path));
     }
-    let falls = of.places.falls(declared);
+    falling(page, &declared.falls);
+    let falls = of.places.falls_unsaid(declared);
     if !falls.is_empty() {
         page.says(FALLS);
         falls.iter().for_each(|folder| page.words(folder));
@@ -136,6 +155,41 @@ pub(super) fn what_a_yes_does(page: &mut Page, declared: &DeclaredRules, now: &P
     page.says(
         "To take a yes back, take the rule out of its file: it then answers nothing at once, and it waits for a new yes if it is written again. For one project alone, confirm the rules again once the project does not stand in their list.",
     );
+}
+
+/// The folders that the daemon names: those that leave one project for one other stand in one block, with both of
+/// them. Two projects at one path are told apart by their ids.
+fn falling(page: &mut Page, falls: &[FallingFolder]) {
+    let mut blocks: Vec<(&PlacedProject, Option<&PlacedProject>, Vec<&str>)> = Vec::new();
+    for FallingFolder { folder, from, to } in falls {
+        let to = to.as_ref();
+        match (blocks.iter_mut()).find(|(leaves, joins, _)| *leaves == from && *joins == to) {
+            Some((.., folders)) => folders.push(folder),
+            None => blocks.push((from, to, vec![folder])),
+        }
+    }
+    for (from, to, folders) in blocks {
+        let stays = to.is_some_and(|to| to.project == from.project);
+        page.says(match to {
+            Some(_) if stays => STAYS,
+            Some(_) => GOES,
+            None => ENDS,
+        });
+        page.looked_through(false, |page| {
+            folders.iter().for_each(|folder| page.words(folder));
+            if !stays {
+                page.with(LEAVES, &from.path);
+            }
+            let Some(to) = to else { return };
+            page.with(JOINS, &to.path);
+            if !stays && to.path == from.path {
+                page.says(format!(
+                    "Both stand at one path, and they are two projects: the folders leave the one of the id {}, and go to the one of the id {}.",
+                    from.project, to.project
+                ));
+            }
+        });
+    }
 }
 
 /// The names that more than one rule of the lists has.

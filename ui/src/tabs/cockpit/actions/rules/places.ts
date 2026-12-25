@@ -133,6 +133,29 @@ export class Places {
     return [...new Set(then.filter((folder) => !now.has(folder)))];
   }
 
+  /** Those of `falls` of which the daemon does not say to which project they fall (`DeclaredRules.falls`). */
+  fallsUnsaid(item: DeclaredRules): string[] {
+    const said = new Set((item.falls ?? []).map((one) => one.folder));
+    return this.falls(item).filter((folder) => !said.has(folder));
+  }
+
+  /** Those of `falls` in which a rule may answer after a yes: not one of which the daemon says that none does. */
+  openedByFalls(item: DeclaredRules): string[] {
+    const isClosed = (folder: string): boolean => {
+      const said = (item.falls ?? []).filter((one) => one.folder === folder);
+      return said.length > 0 && said.every((one) => one.to == null);
+    };
+    return this.falls(item).filter((folder) => !isClosed(folder));
+  }
+
+  /** How many folders a yes takes out of what was confirmed, those that the daemon names and the others, or none
+   * where no rule answers in any of them then. */
+  countOfFalls(item: DeclaredRules): number {
+    const said = item.falls ?? [];
+    const opens = said.some((one) => one.to != null) || this.fallsUnsaid(item).length > 0;
+    return opens ? new Set([...said.map((one) => one.folder), ...this.falls(item)]).size : 0;
+  }
+
   /** Whether one of the folders `falls` was confirmed with `project`. */
   isOf(project: string, falls: readonly string[]): boolean {
     return this.#confirmed(project).some((folder) => falls.includes(folder));

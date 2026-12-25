@@ -6,9 +6,9 @@
 // a text of a file stands in a line of its own, which the page draws as no word of Hive's, with every
 // sign that a screen does not show written as its escape.
 
-import type { ConfirmRulesRequest, DeclaredProject, DeclaredRule, DeclaredRules, Duration, GoneProject, RuleDoes, RuleFolder, RuleLapse, RuleOther, RuleProject, RulesRefused, SpelledRule } from "../../../../api/generated.ts";
+import type { ConfirmRulesRequest, DeclaredProject, DeclaredRule, DeclaredRules, Duration, FallingFolder, GoneProject, RuleDoes, RuleFolder, RuleLapse, RuleOther, RuleProject, RulesRefused, SpelledRule } from "../../../../api/generated.ts";
 import { visible } from "../../../../shell/visible.ts";
-import { formOf, hashOf, isWhole, knows, VERSION } from "./known.ts";
+import { fallsOf, formOf, hashOf, isWhole, knows, VERSION } from "./known.ts";
 import { answers, gained, isMore, lost, Places } from "./places.ts";
 
 /** A line: Hive's own words, a text of a file, or the gap between one thing and the next. */
@@ -24,7 +24,7 @@ export const UNSENT = {
   refused: "The rules cannot be confirmed as they stand: what is shown says why.",
   version: (version: number): string =>
     `These rules are written in version ${version} of their form, and this build knows version ${VERSION}: it is too old for them, so nothing can be confirmed here.`,
-  unknown: "The daemon says something of these rules that this build does not know and cannot show, so nothing can be confirmed here: use the hive of the daemon's version.",
+  unknown: "The daemon says something of these rules that this build does not know, or leaves out something that this build has to show, so nothing can be confirmed here: use the hive of the daemon's version.",
   hash: "The hash that the daemon gives is not that of the rules shown here, so nothing can be confirmed here: use the hive of the daemon's version.",
 };
 
@@ -59,7 +59,7 @@ const one = (count: number, single: string, several: string): string => (count =
  * sentence is made here, so none says something else than the rules do. What a rule asks about is kept from
  * those that answer, and the order says which rule is asked first. So where either changes, a rule can
  * answer what it does not answer now, although none begins to and none answers in more places. The same is so of
- * a folder that a yes takes out of what was confirmed: a rule of the project to which it then belongs may answer
+ * a folder of which a yes ends what was confirmed: a rule of the project to which it then belongs may answer
  * there. */
 function inShort(yes: Yes, why: string | null): Pick<Shown, "foot" | "asked"> {
   const { begins, more, asks, order, opens, falls } = yes;
@@ -68,12 +68,12 @@ function inShort(yes: Yes, why: string | null): Pick<Shown, "foot" | "asked"> {
     one(more, "one rule answers for you in more places", "# rules answer for you in more places"),
     one(asks, "what one rule asks you about ends or changes", "what # rules ask you about ends or changes"),
     order ? "the order of the rules changes" : "",
-    one(falls, "one folder is taken out of what was confirmed", "# folders are taken out of what was confirmed"),
+    one(falls, "what you confirmed of one folder ends", "what you confirmed of # folders ends"),
   ].filter((part) => part !== "");
   const listed = does.length > 1 ? `${does.slice(0, -1).join(", ")} and ${does.at(-1)}` : does[0];
   const asked = [
     listed === undefined ? "" : `By a yes ${listed}, as you read.`,
-    opens && falls > 0 ? "So a rule may answer for you what was kept from it until now." : opens ? "So a rule that answers already may answer for you what was kept from it until now." : falls > 0 ? "So a rule may answer for you there what was kept from it until now." : begins + more === 0 ? "No rule answers more for you by it." : "",
+    opens && falls > 0 ? "So a rule may answer for you what was kept from it until now." : opens ? "So a rule that answers already may answer for you what was kept from it until now." : falls > 0 ? `${falls > 1 ? "In at least one of them" : "There"} a rule may then answer for you what was kept from it until now.` : begins + more === 0 ? "No rule answers more for you by it." : "",
   ].filter((part) => part !== "");
   return { foot: footOf(yes, why), asked: `Confirm all of this? ${asked.join(" ")}` };
 }
@@ -84,7 +84,7 @@ function footOf({ begins, more, opens, falls, changes }: Yes, why: string | null
   const says = [
     one(begins, "One standing rule waits for your yes, and answers nothing until then.", "# standing rules wait for your yes, and answer nothing until then."),
     one(more, "One standing rule answers for you in more places after your yes.", "# standing rules answer for you in more places after your yes."),
-    one(falls, "One folder that you confirmed with a project, or beside one, is in the list no more, and after a yes a rule of the project to which it then belongs may answer there.", "# folders that you confirmed with a project, or beside one, are in the list no more, and after a yes a rule of the project to which one then belongs may answer there."),
+    one(falls, "One folder no longer stands in the list as you confirmed it. After a yes, a rule of the project to which it then belongs may answer there.", "# folders no longer stand in the list as you confirmed them. After a yes, a rule of the project to which one of them then belongs may answer there."),
     opens ? "What a rule asks you about, or the order of the rules, differs from what you confirmed, so after a yes a rule may answer more." : "",
   ].filter((part) => part !== "");
   return says.length > 0 ? says.join(" ") : "Your standing rules differ from what is confirmed, and a yes lets none of them answer more.";
@@ -109,7 +109,9 @@ export async function shownOf(item: DeclaredRules): Promise<Shown> {
   if (item.rules.length === 0 && item.gone.length === 0) return none(UNSENT.nothing);
   const rules = await hashOf(formOf(item));
   if (rules !== item.declared || !isWhole(item)) return none(UNSENT.hash);
-  return { ...shown, command: { rules, seen: item.confirmed?.event ?? null }, why: null };
+  const falls = item.falls ?? [];
+  const command = { rules, seen: item.confirmed?.event ?? null };
+  return { ...shown, command: falls.length > 0 ? { ...command, falls: await hashOf(fallsOf(falls)) } : command, why: null };
 }
 
 const escape = (one: string): string => `\\u{${one.codePointAt(0)!.toString(16)}}`;
@@ -192,7 +194,11 @@ class Page {
 
 type Paths = ReadonlyMap<string, string>;
 
-/** What a project says that was confirmed with one of the folders of `Places.falls`. */
+/** How far a rule answers in a listed folder, which stands before the first project. A project that a folder
+ * holds and that Hive has not read is in no list, so nothing else says that a yes covers it. */
+const BELOW = "Where a rule answers in a listed folder, it covers everything below it, but not a folder that is listed with another project. It covers a project down there that Hive has not read yet as well: once the project file there goes, the rule answers in it. Hive reads a project when a session first starts in it.";
+
+/** What a project says that was confirmed with one of the folders of `Places.openedByFalls`. */
 const FALLS_HERE = "A folder that was confirmed with it, or beside it, stands in the list no more. From a yes on, a rule that answers in the project to which that folder then belongs may answer there too.";
 
 function linesOf(item: DeclaredRules): Pick<Shown, "lines" | "yes"> {
@@ -229,8 +235,9 @@ function linesOf(item: DeclaredRules): Pick<Shown, "lines" | "yes"> {
   if (projects.length > 0) {
     page.gap();
     page.says("THE PROJECTS, in which alone a rule answers");
+    page.says(BELOW);
   }
-  const falls = places.falls(item);
+  const falls = places.openedByFalls(item);
   for (const project of projects) {
     page.gap();
     declaredProject(page, project, rules, then, places);
@@ -505,6 +512,33 @@ function spelledFolder(page: Page, { node, folder, stands, repository }: RuleFol
   }
 }
 
+/** The folders that the daemon names: those that leave one project for one other stand in one block, with both of them.
+ * Two projects at one path are told apart by their ids. */
+function falling(page: Page, falls: readonly FallingFolder[]): void {
+  const blocks = new Map<string, FallingFolder[]>();
+  for (const one of falls) {
+    const { from, to } = one;
+    const pair = JSON.stringify([from.project, from.path, to?.project, to?.path]);
+    blocks.set(pair, [...(blocks.get(pair) ?? []), one]);
+  }
+  for (const folders of blocks.values()) {
+    const { from, to } = folders[0]!;
+    const stays = to?.project === from.project;
+    page.says(
+      stays ? "These folders stand in the list no more, and they stay with the project with which they were confirmed:"
+      : to == null ? "It takes these folders out of what was confirmed, and as things stand now no rule answers in them after that:"
+      : "It GIVES these folders to another project, whose rules answer in them from then on, also in one that is gone now once it is made again:",
+    );
+    page.lookedThrough(false, (own) => {
+      folders.forEach((one) => own.words(one.folder));
+      if (!stays) own.with("They were confirmed with this project, which they leave:", from.path);
+      if (to == null) return;
+      own.with("The rules of this project answer in them from then on:", to.path);
+      if (!stays && to.path === from.path) own.says(`Both stand at one path, and they are two projects: the folders leave the one of the id ${from.project}, and go to the one of the id ${to.project}.`);
+    });
+  }
+}
+
 /** What a yes does, in the last lines that the person reads before they confirm: for each rule and each project,
  * what is so before the yes and is not after it, and the other way round. It is derived whole, from the two
  * states: every rule and every project that the confirmation does not hold as it stands now gets a line. A
@@ -548,9 +582,9 @@ class LastLines {
     confirms("It confirms these projects as they are shown above, in which a rule may answer more by what stands before this:", "may");
     confirms("It confirms these projects as they are shown above, and no rule begins to answer in a folder that is listed with one now:", "stays");
     this.#paths("It takes these projects out of what was confirmed. No rule answers in them already:", gone_projects.map((one) => one.was.path));
-    const falls = this.#places.falls(this.#item);
-    this.yes.falls = falls.length;
-    this.#paths("These folders were confirmed with a project, or beside one, and stand in the list no more. From a yes on, a rule that answers in the project to which one then belongs may answer in it too:", falls);
+    falling(page, this.#item.falls ?? []);
+    this.yes.falls = this.#places.countOfFalls(this.#item);
+    this.#paths("These folders were confirmed with a project, or beside one, and stand in the list no more. From a yes on, a rule that answers in the project to which one then belongs may answer in it too. Which project that is, the daemon does not say:", this.#places.fallsUnsaid(this.#item));
     this.yes.changes = page.lines.length > before;
     if (!this.yes.changes) page.says("It changes nothing: all of this was confirmed already.");
     this.#paths("After a yes, too, no rule answers in these projects or under them, since another file claims them:", projects.filter((one) => one.claimed_by != null).map((one) => one.says.path));

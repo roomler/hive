@@ -7,6 +7,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use hive_api::contract::inbox::DeclaredRules;
 use hive_core::clock::{Entropy, NoEntropy};
 use hive_core::id::RANDOM_BYTES;
 use hive_testkit::runner::home::Home;
@@ -21,7 +22,8 @@ use crate::cli::look::fake::{Fake, one};
 use crate::cli::out::{Out, Style};
 use crate::cli::steer::rules::ask::{MORE, question};
 use crate::cli::steer::rules::{
-    CHANGED, Here, MAY_STAND, NO_MORE, NOT_YET, REFUSED, act, digits_of,
+    ANEW, CHANGED, DIFFERS, GONE, Here, MAY_STAND, NO_MORE, NOT_NAMED, NOT_YET, REFUSED, UNREAD,
+    WHOLE, act, digits_of,
 };
 use crate::cli::steer::session::Daemon;
 use crate::cli::words::{Asked, Call, engine};
@@ -328,6 +330,26 @@ fn the_digits_of_the_question_confirm_what_was_shown() {
     );
 }
 
+/// The list of the folders says how far a rule answers below them, where the rules are shown and before the
+/// question.
+#[test]
+fn the_reach_of_a_rule_below_a_folder_stands_with_the_folders_and_before_the_question() {
+    const BELOW: &str = "THE PROJECTS, in which alone a rule answers Where a rule answers in a listed folder, it covers everything below it, but not a folder that is listed with another project. It covers a project down there that Hive has not read yet as well: once the project file there goes, the rule answers in it. Hive reads a project when a session first starts in it. Project";
+    let stub = Stub::new([declared()], took);
+    let (_, shown, _) = at(&Desk::script(""), &stub, &[]);
+    let (code, _, asked) = at(&Desk::new(LARGE, &["4827\n"]), &stub, &["--confirm"]);
+    assert_eq!(code, Code::Done, "{asked}");
+    for said in [shown, asked] {
+        let line = said.split_whitespace().collect::<Vec<_>>().join(" ");
+        let at = line.find(BELOW).expect("the sentence");
+        assert!(at < line.find("Its folder:").expect("a folder"), "{said}");
+        assert!(
+            at < line.find("WHAT A YES DOES").expect("the last lines"),
+            "{said}"
+        );
+    }
+}
+
 #[test]
 fn nothing_but_the_digits_confirms() {
     let long: &'static str = format!("{DIGITS}{}\n", " ".repeat(300)).leak();
@@ -505,9 +527,12 @@ fn nothing_is_sent_for_an_answer_that_this_build_does_not_show_whole() {
     };
     let mut later = declared();
     later["rules"][0]["says"]["until"] = json!("2031-01-01");
+    let mut earlier = declared();
+    earlier.as_object_mut().expect("an answer").remove("falls");
     for (item, said) in [
         (changed("/version", json!(3)), "it is too old for them"),
         (later, "that this build does not know"),
+        (earlier, "leaves out something that this build has to show"),
         (
             changed("/rules/0/says/does/patterns/0", json!("*")),
             "is not that of the rules shown here",
@@ -537,7 +562,7 @@ fn nothing_is_sent_for_an_answer_that_this_build_does_not_show_whole() {
 fn a_conflict_shows_the_new_rules_and_sends_nothing_by_itself() {
     let mut now = declared();
     now["rules"][0]["says"]["does"]["patterns"][0] = json!("cargo publish*");
-    let stub = Stub::new([declared(), now], || {
+    let stub = Stub::new([declared(), declared(), now], || {
         Ok(Commanded::Conflict(problem("command_conflict")))
     });
     let (code, output, errors) = at(
@@ -563,7 +588,7 @@ fn a_refusal_is_said_as_that_of_the_sender_only_where_the_rules_can_be_confirmed
     let mut unread = declared();
     unread["refused"] = json!({"kind": "unread", "files": ["/srv/hive/inbox.toml"]});
     unread["declared"] = Value::Null;
-    let stub = Stub::new([declared(), unread], || {
+    let stub = Stub::new([declared(), declared(), unread], || {
         Ok(Commanded::Refused(problem("command_refused")))
     });
     let (code, _, errors) = at(&Desk::new(LARGE, &["4827\n"]), &stub, &["--confirm"]);
@@ -582,7 +607,7 @@ fn a_refusal_whose_reason_cannot_be_told_is_said_as_neither() {
     unread["refused"] = json!({"kind": "unread", "files": ["/srv/hive/other.toml"]});
     unread["declared"] = Value::Null;
     for (then, breaks_at) in [(Value::Null, None), (unread, Some("/srv/hive/other.toml"))] {
-        let stub = Stub::new([declared(), then], || {
+        let stub = Stub::new([declared(), declared(), then], || {
             Ok(Commanded::Refused(problem("command_refused")))
         });
         let errors = Errors {
@@ -687,14 +712,227 @@ fn taken_out(gone: &[&str]) -> Value {
     item
 }
 
-/// The question counts the folders that a yes takes out of what was confirmed, and says nothing of none. The
+/// Each folder stands before the question with the project that it leaves and the one whose rules answer in it
+/// from the yes on, also where the rules are shown alone.
+#[test]
+fn where_each_folder_goes_stands_before_the_question() {
+    let mut item = taken_out(&["/srv/gone", "/srv/till"]);
+    let from = json!({"project": "019af463-8f9b-700a-8203-04050607080a", "path": "gone"});
+    let books = &item["projects"][0]["says"];
+    let to = json!({"project": books["project"], "path": books["path"]});
+    let goes = format!(
+        "It GIVES these folders to another project, whose rules answer in them from then on, also in one that is gone now once it is made again: | /srv/gone They were confirmed with this project, which they leave: | gone The rules of this project answer in them from then on: | {} It takes these folders out of what was confirmed, and as things stand now no rule answers in them after that: | /srv/till They were confirmed with this project, which they leave: | gone ",
+        to["path"].as_str().expect("a path")
+    );
+    item["falls"] = json!([
+        {"folder": "/srv/gone", "from": from, "to": to},
+        {"folder": "/srv/till", "from": from, "to": null},
+    ]);
+    let stub = Stub::new([item], took);
+    let (_, shown, _) = at(&Desk::script(""), &stub, &[]);
+    let (code, _, asked) = at(&Desk::new(LARGE, &["4827\n"]), &stub, &["--confirm"]);
+    assert_eq!(code, Code::Done, "{asked}");
+    let (before, _) = asked.split_once(&question(DIGITS)).expect("the question");
+    for said in [shown.as_str(), before] {
+        let line = said.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(line.contains(&goes), "{goes}\nis not in\n{said}");
+    }
+    assert!(
+        before.contains("By a yes what you confirmed of 2 folders ends"),
+        "{before}"
+    );
+}
+
+/// The hash of the rules is the same where a folder falls to another project. The command reads once more before it
+/// sends, shows what differs and then all of it, and asks again. What it sends names the folders as they were read.
+#[test]
+fn what_changed_while_the_question_stood_is_shown_and_asked_about_again() {
+    let mut item = taken_out(&["/srv/gone"]);
+    let books = &item["projects"][0]["says"];
+    let to = json!({"project": books["project"], "path": books["path"]});
+    let from = json!({"project": "019af463-8f9b-700a-8203-04050607080a", "path": "gone"});
+    item["falls"] = json!([{"folder": "/srv/gone", "from": from, "to": null}]);
+    let mut later = item.clone();
+    later["falls"][0]["to"] = to;
+    assert_eq!(item["declared"], later["declared"]);
+    let items = || [item.clone(), later.clone()];
+
+    let stub = Stub::new(items(), took);
+    let desk = Desk::new(LARGE, &["4827\n", "\n"]);
+    let (code, _, errors) = at(&desk, &stub, &["--confirm"]);
+    assert_eq!(code, Code::Failed, "{errors}");
+    assert!(stub.sent.borrow().is_empty(), "the yes was to the old ones");
+    let errors = errors.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (old, new) = errors.split_once(DIFFERS).expect("what differs");
+    assert!(old.contains("no rule answers in them after that") && !old.contains("GIVES"));
+    let heads = [
+        ANEW,
+        "GIVES",
+        GONE,
+        "no rule answers in them",
+        WHOLE,
+        "THE RULES",
+        "GIVES",
+    ];
+    let mut rest = new;
+    for head in heads {
+        rest = (rest.split_once(head))
+            .unwrap_or_else(|| panic!("{head}: {new}"))
+            .1;
+    }
+    assert!(rest.contains("By a yes what you confirmed of one folder ends"));
+    assert!(
+        !new.split(WHOLE)
+            .next()
+            .expect("a part")
+            .contains("THE RULES"),
+        "{new}"
+    );
+    assert_eq!(errors.matches(question(DIGITS).trim_end()).count(), 2);
+
+    // The second question is of the new ones, and its digits confirm them.
+    let stub = Stub::new(items(), took);
+    let desk = Desk::new(LARGE, &["4827\n", "4827\n"]);
+    let (code, _, errors) = at(&desk, &stub, &["--confirm"]);
+    assert_eq!(code, Code::Done, "{errors}");
+    let sent = stub.sent.borrow();
+    let read: DeclaredRules = serde_json::from_value(later.clone()).expect("an answer");
+    let falls = read.confirmation().and_then(|command| command.falls);
+    assert!(falls.is_some());
+    assert_eq!((sent.len(), &sent[0].1["falls"]), (1, &json!(falls)));
+}
+
+/// The two names of a script do not say where a folder goes, so it is sent to a terminal, also where the folder goes to
+/// no project or the daemon does not say to which.
+#[test]
+fn a_script_confirms_nothing_where_a_folder_falls() {
+    let mut item = taken_out(&["/srv/gone"]);
+    let hash = item["declared"].as_str().expect("a hash").to_owned();
+    let seen = item["confirmed"]["event"]
+        .as_str()
+        .unwrap_or("none")
+        .to_owned();
+    let unsaid = item.clone();
+    let from = json!({"project": "019af463-8f9b-700a-8203-04050607080a", "path": "gone"});
+    item["falls"] = json!([{"folder": "/srv/gone", "from": from, "to": null}]);
+    for item in [item, unsaid] {
+        let stub = Stub::new([item], took);
+        let words = ["--confirm", "--hash", &hash, "--seen", &seen];
+        let (code, _, errors) = at(&Desk::script(""), &stub, &words);
+        assert_eq!(code, Code::Failed, "{errors}");
+        assert!(errors.contains("| /srv/gone\n"), "it is shown: {errors}");
+        assert!(
+            errors.ends_with(&format!("Nothing was confirmed. {NOT_NAMED}\n")),
+            "{errors}"
+        );
+        assert!(stub.sent.borrow().is_empty());
+        let (_, shown, _) = at(&Desk::script(""), &stub, &[]);
+        assert!(
+            !shown.contains("--confirm --hash"),
+            "no command is offered: {shown}"
+        );
+        let shown = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(shown.contains(NOT_NAMED), "{shown}");
+    }
+}
+
+/// Where no script confirms the rules, the command does not send the person to one that it does not print.
+#[test]
+fn without_a_terminal_no_command_is_named_that_is_not_printed() {
+    let falls = taken_out(&["/srv/gone"]);
+    for (item, printed) in [(declared(), true), (falls, false)] {
+        let desk = Desk::script("4827\n");
+        let (code, _, errors) = at(&desk, &Stub::new([item.clone()], took), &["--confirm"]);
+        assert_eq!(code, Code::Failed);
+        assert_eq!(errors.contains("the whole command"), printed, "{errors}");
+        let (_, shown, _) = at(&Desk::script(""), &Stub::new([item], took), &[]);
+        assert_eq!(shown.contains("--confirm --hash"), printed, "{shown}");
+    }
+}
+
+/// The hash of the rules does not say that a file from elsewhere claims a project no more, and a rule answers there
+/// from then on. The digits of the first question do not answer the second.
+#[test]
+fn a_claim_that_goes_while_the_question_stands_is_read_and_asked_about_with_other_digits() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    struct Turns(AtomicU8);
+    impl Entropy for Turns {
+        fn draw(&self) -> Result<[u8; RANDOM_BYTES], NoEntropy> {
+            let turn = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+            Ok([0, 0, 0, turn, 9, 9, 9, 9, 9, 9])
+        }
+    }
+    let mut claimed = declared();
+    claimed["projects"][0]["claimed_by"] = json!("/srv/work/elsewhere/.hive/project.toml");
+    for (types, code) in [
+        (["0001\n", "0001\n"], Code::Failed),
+        (["0001\n", "0002\n"], Code::Done),
+    ] {
+        let stub = Stub::new([claimed.clone(), declared()], took);
+        let desk = Desk::new(LARGE, &types);
+        let turns = Turns(AtomicU8::new(0));
+        let (ended, _, errors) = of_home(
+            "home",
+            &desk,
+            &stub,
+            &["--confirm"],
+            Errors::default(),
+            &turns,
+        );
+        assert_eq!(ended, code, "{errors}");
+        assert!(errors.contains(DIFFERS), "{errors}");
+        assert_eq!(stub.sent.borrow().len(), usize::from(code == Code::Done));
+    }
+}
+
+/// Rules that cannot be confirmed any more, or not be read, once the digits are typed are not sent.
+#[test]
+fn nothing_is_sent_where_the_second_reading_gives_nothing_to_confirm() {
+    let mut unread = declared();
+    unread["refused"] = json!({"kind": "unread", "files": ["/srv/hive/other.toml"]});
+    unread["declared"] = Value::Null;
+    for (then, said) in [
+        (unread, "The rules cannot be confirmed as they stand"),
+        (Value::Null, UNREAD),
+    ] {
+        let stub = Stub::new([declared(), then], took);
+        let desk = Desk::new(LARGE, &["4827\n", "4827\n"]);
+        let (code, _, errors) = at(&desk, &stub, &["--confirm"]);
+        assert_ne!(code, Code::Done, "{errors}");
+        assert!(errors.contains(said), "{errors}");
+        assert!(stub.sent.borrow().is_empty(), "{said}");
+    }
+}
+
+/// A text of a file stands whole, however many rows it takes: what was cut off nobody read.
+#[test]
+fn a_long_text_of_a_file_is_shown_to_its_end() {
+    let long: String = (0..1500).map(|n| format!("/{n}")).collect();
+    let stub = Stub::new([taken_out(&[&long])], took);
+    let (_, shown, _) = at(&Desk::script(""), &stub, &[]);
+    let desk = Desk::new(LARGE, &["\n"; 50]);
+    let (_, _, asked) = at(&desk, &stub, &["--confirm"]);
+    for said in [shown, asked.replace(MORE, "")] {
+        let unmarked = |row: &str| {
+            let row = row.strip_prefix("| ").or_else(|| row.strip_prefix(": "));
+            row.unwrap_or_default().to_owned()
+        };
+        let whole: String = said.lines().map(unmarked).collect();
+        assert!(whole.contains(&long), "{said}");
+    }
+}
+
+/// The question counts the folders of which a yes ends what was confirmed, and says nothing of none. The
 /// count stands on the screen of the question, whatever its height.
 #[test]
 fn the_folders_that_a_yes_takes_out_are_counted_on_the_screen_of_the_question() {
     for (gone, says) in [
         (&[] as &[&str], None),
-        (&["/srv/gone"], Some("one folder is")),
-        (&["/srv/gone", "/srv/till"], Some("2 folders are")),
+        (&["/srv/gone"], Some(("one folder", "There"))),
+        (
+            &["/srv/gone", "/srv/till"],
+            Some(("2 folders", "In at least one of them")),
+        ),
     ] {
         for rows in 8..=60 {
             let size = Size { columns: 40, rows };
@@ -707,9 +945,9 @@ fn the_folders_that_a_yes_takes_out_are_counted_on_the_screen_of_the_question() 
                 shown.matches("By a yes ").count(),
                 usize::from(says.is_some())
             );
-            if let Some(says) = says {
+            if let Some((folders, there)) = says {
                 let says = format!(
-                    "By a yes {says} taken out of what was confirmed, as you read. So a rule may answer for you there what was kept from it until now."
+                    "By a yes what you confirmed of {folders} ends, as you read. {there} a rule may then answer for you what was kept from it until now."
                 );
                 assert!(last.ends_with(&says), "{rows} rows: {last}");
             }
@@ -735,7 +973,7 @@ fn rules_that_could_not_be_shown_after_a_conflict_are_not_said_to_stand_above() 
     let mut now = declared();
     now["rules"][0]["says"]["does"]["patterns"][0] = json!("cargo publish*");
     for (then, breaks_at) in [(now, Some("cargo publish*")), (Value::Null, None)] {
-        let stub = Stub::new([declared(), then], || {
+        let stub = Stub::new([declared(), declared(), then], || {
             Ok(Commanded::Conflict(problem("command_conflict")))
         });
         let errors = Errors {

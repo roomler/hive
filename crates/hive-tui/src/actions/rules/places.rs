@@ -196,6 +196,39 @@ impl<'a> Places<'a> {
             .collect()
     }
 
+    /// Those of [`Places::falls`] of which the daemon does not say to which project they fall
+    /// ([`DeclaredRules::falls`]).
+    pub(super) fn falls_unsaid(&self, declared: &'a DeclaredRules) -> Vec<&'a str> {
+        let said = |folder: &str| declared.falls.iter().any(|one| one.folder == folder);
+        let mut falls = self.falls(declared);
+        falls.retain(|folder| !said(folder));
+        falls
+    }
+
+    /// Those of [`Places::falls`] in which a rule may answer after a yes: not one of which the daemon says that
+    /// none does.
+    pub(super) fn opened_by_falls(&self, declared: &'a DeclaredRules) -> Vec<&'a str> {
+        let closed = |folder: &str| {
+            let mut said = (declared.falls.iter())
+                .filter(|one| one.folder == folder)
+                .peekable();
+            said.peek().is_some() && said.all(|one| one.to.is_none())
+        };
+        let mut falls = self.falls(declared);
+        falls.retain(|folder| !closed(folder));
+        falls
+    }
+
+    /// How many folders a yes takes out of what was confirmed, those that the daemon names and the others, or
+    /// none where no rule answers in any of them then.
+    pub(super) fn count_of_falls(&self, declared: &'a DeclaredRules) -> usize {
+        let opens = declared.falls.iter().any(|one| one.to.is_some())
+            || !self.falls_unsaid(declared).is_empty();
+        let said = declared.falls.iter().map(|one| one.folder.as_str());
+        let all: BTreeSet<&str> = said.chain(self.falls(declared)).collect();
+        if opens { all.len() } else { 0 }
+    }
+
     /// Whether one of the folders `falls` was confirmed with `project`.
     pub(super) fn is_of(&self, project: ProjectId, falls: &[&str]) -> bool {
         let then = self.then.get(&project).into_iter();

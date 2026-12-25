@@ -35,11 +35,17 @@
 //!    before the question stood answer nothing. Who copies the digits from the question itself
 //!    answers it, as who types them does.
 //!
+//! 4. **The rules are read once more before they are sent.** Where anything that is shown differs by then,
+//!    as the project to which a folder falls, the command shows what does and then all of it, and asks anew. What is
+//!    sent names the rules and the folders as they were read, so the daemon refuses what changed after that.
+//!
 //! `--confirm --hash <hash> --seen <event>` is the way of a script, which has no terminal, and nothing
 //! is asked. It names both things that the person read: the hash of the rules, and the event of the
 //! confirmation that stood then, or `none`. `hive steer rules` prints the whole command last. Where one
 //! of the two is another by then, nothing is sent: a hash that a script kept would else confirm again
-//! what the person took out since. The rules are shown all the same.
+//! what the person took out since. The rules are shown all the same. Neither of the two says where
+//! a folder goes that is listed no more as it was confirmed. Where there is one, a script is refused, and the person
+//! confirms at a terminal ([`NOT_NAMED`]).
 //!
 //! The words of the files stand behind `| `, as those of an agent do in `hive answer`
 //! ([`show`](crate::cli::answer::show)), so none of them looks like a line of Hive's.
@@ -94,7 +100,25 @@ pub const REFUSED: &str = "Nothing was confirmed. Only you confirm the standing 
 pub const NO_MORE: &str = "Nothing was confirmed: the rules cannot be confirmed any more as they stand now. They stand above, with the reason.";
 
 /// What the command says where a confirmation came too late.
-pub const CHANGED: &str = "Nothing was confirmed: the rules, or what was confirmed, changed since they were read. They stand above as they are now. Read them, and run the command again.";
+pub const CHANGED: &str = "Nothing was confirmed: the rules, what was confirmed, or where a folder goes, changed since they were read. They stand above as they are now. Read them, and run the command again.";
+
+/// What the command says where the rules changed while the question stood, over what differs, and over the whole of
+/// them, which is asked about anew.
+pub const DIFFERS: &str = "Nothing is confirmed yet: what you read has changed since.";
+pub const ANEW: &str = "THIS IS NEW, OR STANDS IN OTHER WORDS NOW";
+pub const GONE: &str = "THIS STOOD THERE BEFORE, AND NO LONGER DOES";
+pub const WHOLE: &str = "ALL OF IT, AS IT STANDS NOW";
+
+/// What the command says to a script where a folder is listed no more as it was confirmed.
+pub const NOT_NAMED: &str = "This yes ends what was confirmed of at least one folder, as you read above, and --hash and --seen do not name that. So no script confirms these rules: you do, at a terminal of your own.";
+
+/// What the command says where it cannot ask: where no script confirms the rules, and where the command that names
+/// them does.
+pub const NO_TERMINAL: &str = "Nothing was confirmed: it is asked for once more, and no terminal is here to ask on. Run it in a terminal of your own.";
+pub const NO_TERMINAL_NOR_NAMES: &str = "Nothing was confirmed: it is asked for once more, and no terminal is here to ask on. Run it in a terminal of your own, or run the whole command that hive steer rules prints last.";
+
+/// What the command says where the rules were not read once more after the question.
+pub const UNREAD: &str = "Nothing was confirmed: the rules are read once more before they are confirmed, and that failed.";
 
 /// What the command says where it does not know what became of the confirmation.
 pub const MAY_STAND: &str = "The confirmation may be recorded all the same: hive steer rules shows what was confirmed last.";
@@ -191,6 +215,13 @@ fn read(look: &Look<'_>) -> Result<(Shown, Value), Fault> {
     }
 }
 
+/// Whether a yes to `shown`, the answer `raw`, ends what was confirmed of a folder: of one that the daemon names, also
+/// where it goes to no project, or of another one.
+fn falls_in(shown: &Shown, raw: &Value) -> bool {
+    let named = raw["item"]["falls"].as_array();
+    shown.falls.is_some() || named.is_some_and(|falls| !falls.is_empty())
+}
+
 /// Whether `fault` is the answer of a daemon that does not serve the route: as one of today, or of a
 /// revision that did not have it.
 fn not_yet(fault: &Fault) -> bool {
@@ -256,11 +287,12 @@ pub fn act(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> Cod
     let size = here.terminal.size();
     let fit = Fit::of(Rows::All, size.map(|size| size.columns));
     let text = laid_out(&shown.lines, fit) + &of_home(call.home, here, fit);
+    let falls = falls_in(&shown, &raw);
     if !call.parsed.flag("--confirm") {
-        return call.show(&raw, |_| text + &closing(&shown, fit));
+        return call.show(&raw, |_| text + &closing(&shown, falls, fit));
     }
-    let command = match (&shown.command, named) {
-        (Ok(command), None) => command,
+    match (&shown.command, named) {
+        (Ok(_), None) => {}
         (Ok(command), Some(named)) => {
             if !tell(call, &text) {
                 return said(call, Code::Failed, ask::Not::Shown.sentence());
@@ -285,6 +317,10 @@ pub fn act(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> Cod
                     ),
                 );
             }
+            if falls {
+                let sentence = format!("Nothing was confirmed. {NOT_NAMED}");
+                return said(call, Code::Failed, &sentence);
+            }
             return send(call, daemon, &look, command, fit);
         }
         (Err(unsent), _) => {
@@ -295,13 +331,14 @@ pub fn act(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> Cod
                 &format!("Nothing was confirmed. {}", unsent.sentence()),
             );
         }
-    };
+    }
     if !(here.terminal.answers() && here.terminal.shows()) {
-        return said(
-            call,
-            Code::Failed,
-            "Nothing was confirmed: it is asked for once more, and no terminal is here to ask on. Run it in a terminal of your own, or run the whole command that hive steer rules prints last.",
-        );
+        let sentence = if falls {
+            NO_TERMINAL
+        } else {
+            NO_TERMINAL_NOR_NAMES
+        };
+        return said(call, Code::Failed, sentence);
     }
     let Some(screen) = size.filter(|size| size.columns >= LEAST.columns && size.rows >= LEAST.rows)
     else {
@@ -314,26 +351,92 @@ pub fn act(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> Cod
             ),
         );
     };
-    let Ok(drawn) = here.entropy.draw() else {
-        return said(
-            call,
-            Code::Failed,
-            "Nothing was confirmed: the system gives no random digits for the question.",
-        );
-    };
-    let mut beside = String::new();
-    if let Some(falls) = &shown.falls {
-        own(&mut beside, falls, fit);
+    asks(call, daemon, here, &look, shown, fit, screen.columns)
+}
+
+/// Shows `shown` on a terminal of `columns` and asks for its confirmation, until what the person read is what the
+/// daemon still gives, or they leave it.
+fn asks(
+    call: &mut Call<'_, '_>,
+    daemon: &dyn Daemon,
+    here: &Here<'_>,
+    look: &Look<'_>,
+    mut shown: Shown,
+    fit: Fit,
+    columns: usize,
+) -> Code {
+    let of_home = of_home(call.home, here, fit);
+    let mut text = laid_out(&shown.lines, fit) + &of_home;
+    loop {
+        let command = match &shown.command {
+            Ok(command) => command,
+            Err(unsent) => {
+                tell(call, &text);
+                return said(
+                    call,
+                    Code::Failed,
+                    &format!("Nothing was confirmed. {}", unsent.sentence()),
+                );
+            }
+        };
+        let Ok(drawn) = here.entropy.draw() else {
+            return said(
+                call,
+                Code::Failed,
+                "Nothing was confirmed: the system gives no random digits for the question.",
+            );
+        };
+        let mut beside = String::new();
+        if let Some(falls) = &shown.falls {
+            own(&mut beside, falls, fit);
+        }
+        let mut asking = Asking {
+            errors: &mut *call.errors,
+            input: &mut *call.input,
+            terminal: here.terminal,
+        };
+        if let Err(not) = asking.confirms(&text, &beside, &digits_of(drawn), columns) {
+            return said(call, Code::Failed, not.sentence());
+        }
+        let now = match read(look) {
+            Ok((now, _)) => now,
+            Err(fault) => {
+                let code = call.fault(&fault);
+                return said(call, code, UNREAD);
+            }
+        };
+        if now == shown {
+            return send(call, daemon, look, command, fit);
+        }
+        text = laid_out(&differs(&shown.lines, &now.lines), fit) + &of_home;
+        shown = now;
     }
-    let mut asking = Asking {
-        errors: &mut *call.errors,
-        input: &mut *call.input,
-        terminal: here.terminal,
-    };
-    if let Err(not) = asking.confirms(&text, &beside, &digits_of(drawn), screen.columns) {
-        return said(call, Code::Failed, not.sentence());
+}
+
+/// The lines `now` under those that say what differs between them and `before`, part by part: a rule, a project
+/// and what a yes does are each one.
+fn differs(before: &[Line], now: &[Line]) -> Vec<Line> {
+    fn parts(lines: &[Line]) -> Vec<&[Line]> {
+        (lines.split(|line| *line == Line::Gap)).collect()
     }
-    send(call, daemon, &look, command, fit)
+    let (then, since) = (parts(before), parts(now));
+    let mut lines = vec![Line::Gap, Line::Says(DIFFERS.into())];
+    for (says, these, others) in [(ANEW, &since, &then), (GONE, &then, &since)] {
+        let mut only = these
+            .iter()
+            .filter(|part| !others.contains(*part))
+            .peekable();
+        if only.peek().is_some() {
+            lines.extend([Line::Gap, Line::Says(says.into())]);
+        }
+        for part in only {
+            lines.push(Line::Gap);
+            lines.extend_from_slice(part);
+        }
+    }
+    lines.extend([Line::Gap, Line::Says(WHOLE.into()), Line::Gap]);
+    lines.extend_from_slice(now);
+    lines
 }
 
 /// The four digits that the question asks for, from the bytes `drawn` for it.
@@ -352,7 +455,7 @@ fn tell(call: &mut Call<'_, '_>, text: &str) -> bool {
 }
 
 /// What stands under the rules where nothing is confirmed yet: how they are, or why they cannot be.
-fn closing(shown: &Shown, fit: Fit) -> String {
+fn closing(shown: &Shown, falls: bool, fit: Fit) -> String {
     let mut text = "\n".to_owned();
     match &shown.command {
         Ok(command) => {
@@ -361,6 +464,10 @@ fn closing(shown: &Shown, fit: Fit) -> String {
                 "To confirm all of this as it stands: hive steer rules --confirm",
                 fit,
             );
+            if falls {
+                own(&mut text, NOT_NAMED, fit);
+                return text;
+            }
             own(
                 &mut text,
                 "For a script, which is not asked, the command that names what you read here:",
@@ -412,7 +519,7 @@ fn send(
                 Ok((now, _)) if tell(call, &laid_out(&now.lines, fit)) => (fault, CHANGED),
                 _ => (
                     fault,
-                    "Nothing was confirmed: the rules, or what was confirmed, changed since they were read. hive steer rules shows them.",
+                    "Nothing was confirmed: the rules, what was confirmed, or where a folder goes, changed since they were read. hive steer rules shows them.",
                 ),
             }
         }
