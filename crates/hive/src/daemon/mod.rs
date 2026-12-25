@@ -134,6 +134,7 @@ pub mod sources;
 pub mod spool;
 pub mod stamp;
 pub mod starting;
+pub mod steered;
 pub mod taken;
 pub mod tasks;
 pub mod telemetry;

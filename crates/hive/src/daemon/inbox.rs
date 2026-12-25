@@ -47,8 +47,8 @@
 //!
 //! # The switch
 //!
-//! It is off until phase 2: the installation's setting steer, which the door holds
-//! ([`Door::steer`]) and which no daemon of this build turns on. While it is off, nothing is raised
+//! It is off until the person turns it on: the installation's setting steer, which the door holds
+//! ([`Door::steer`]) as the start of the daemon read it (`steered.rs`). While it is off, nothing is raised
 //! and nothing falls due. The projection follows the log all the same, as it decides nothing.
 //!
 //! A budget that is reached raises an item in the job that writes `budget.reached` ([`of_budget`]). One
