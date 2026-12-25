@@ -682,7 +682,7 @@ fn a_list_is_short() {
     for text in [
         format!("at: [{points}]\n{code}"),
         format!("takes: [{}]\n{code}", names(MOST + 1)),
-        format!("gives: [{}]\n{code}", names(30_000)),
+        format!("gives: [{}]\n{code}", names(3_000)),
         format!("when: {{ paths: [{}] }}\n{code}", names(MOST + 1)),
         format!("ladder: [{rungs}]\n"),
         format!(
