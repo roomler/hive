@@ -909,10 +909,17 @@ fn the_door_tells_by_the_route_what_only_the_person_does() {
     // by a decision and not by its silence, or this test is red: `Hub::persons` lets one that it does not name
     // through as the person's. The first three are the person's, and a request that has a daemon serve one of them
     // moves it to the list above. The commands of the vault say what `hive secrets` did already, and a use of a
-    // secret is judged by its grant.
+    // secret is judged by its grant. The commands of the tasks that Hive keeps and that of a message are an agent's
+    // as well as the person's. No daemon serves them yet, so each is `501 not_built` and done in nobody's name. The
+    // request that has a daemon serve them has their routes ask who sent each (`Serve::asks_sender`), and says so here.
     let not_asked_about = [
         "budgets.set",
         "inbox.rules.confirm",
+        "kept-tasks.change",
+        "kept-tasks.create",
+        "kept-tasks.tick",
+        "kept-tasks.untick",
+        "messages.send",
         "project-moves.confirm",
         "secrets.remove",
         "secrets.rotated",
