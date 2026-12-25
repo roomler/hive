@@ -658,13 +658,13 @@ fn the_result_of_a_call_of_agent_starts_its_worker_as_the_hook_does_and_ends_it_
                 keyed::<agent::Finished>(WORKER),
                 Some(first),
                 time(5),
-                &Data::AgentFinished(agent::Finished {
-                    outcome: AgentOutcome::Done,
-                    worker: Some(agent::Worker {
+                &Data::AgentFinished(agent::Finished::of(
+                    AgentOutcome::Done,
+                    Some(agent::Worker {
                         session: tree().session,
                         harness_id: external(WORKER),
                     }),
-                }),
+                )),
             ),
             (
                 "agent.started",

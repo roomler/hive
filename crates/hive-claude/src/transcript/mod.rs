@@ -727,10 +727,7 @@ impl Reading<'_> {
         if launched.status.as_deref() != Some(COMPLETED) {
             return;
         }
-        let finished = agent::Finished {
-            outcome: AgentOutcome::Done,
-            worker: Some(worker),
-        };
+        let finished = agent::Finished::of(AgentOutcome::Done, Some(worker));
         let id = keyed::<agent::Finished>(place, &harness_id);
         self.write(EventFields {
             agent: Some(agent),
