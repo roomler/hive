@@ -5,11 +5,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use hive_core::event::placement::Level;
 use hive_core::event::tool::ToolClass;
 use hive_core::id::{ExternalId, NodeId, RANDOM_BYTES, SessionId};
-use hive_core::name::{RuleName, TemplateName};
+use hive_core::name::{HarnessName, RuleName, TemplateName};
 use hive_core::time::{Duration, Timestamp};
 use hive_rules::contract::{
-    Answered, Ask, Can, Go, ListError, Point, RuleList, Runner, Subject, Through, Unreachable,
-    Verdict, Wait,
+    Answered, Ask, Can, Go, ListError, Point, RuleList, Runner, Subject, Through, Typed,
+    Unreachable, Verdict, Wait,
 };
 use hive_rules::guard::{self, CacheClocks, CacheNow, GuardSettings, answers, unread};
 use hive_rules::list::Origin;
@@ -234,6 +234,78 @@ fn the_list_names_the_rules_of_the_file_that_read_what_a_worker_starts_on() {
         .unwrap_or_else(|error| panic!("the list is made: {error}"));
     let read = list.read_starts_on(Point::ToolAboutToRun);
     assert_eq!(read.collect::<Vec<_>>(), [&name("first"), &name("second")]);
+}
+
+/// What a test changes of the condition of a rule.
+type Change<'a> = &'a dyn Fn(&mut When);
+
+/// Of those rules only the ones count that can match the call: a rule for the calls of another tool, of
+/// another class or of another harness reads nothing of a worker, and neither does one for a prompt. Before
+/// there is an ask the class of the tool is not known, so a rule for another class may count by then.
+#[test]
+fn the_list_names_only_the_rules_that_can_match_the_call_of_a_worker() {
+    let of = |rule: &str, change: &dyn Fn(&mut When)| {
+        let mut definition = deny(rule, &[Point::ToolAboutToRun], Unreachable::Open);
+        definition.when.input = vec!["model-a".to_owned()];
+        change(&mut definition.when);
+        definition
+    };
+    let list = |rules: Vec<Definition>| {
+        let settings = Settings::default();
+        let definitions = Definitions { settings, rules };
+        make(SanitizerRules::of_this_build(), &definitions, &handles())
+            .unwrap_or_else(|error| panic!("the list is made: {error}"))
+    };
+    let mut worker = runs("say hello");
+    let input = r#"{"prompt":"x","subagent_type":"reviewer"}"#.to_owned();
+    worker.subject = Subject::ToolCall {
+        tool: ExternalId::from_reported("Agent").expect("a name of a tool"),
+        class: Some(ToolClass::Delegate),
+        input: RawValue::from_string(input).expect("a value of JSON"),
+    };
+    worker.harness = Some("claude-code".parse().expect("a name of a harness"));
+    let tool = |pattern: &str| {
+        let pattern = pattern.to_owned();
+        move |when: &mut When| when.tool = vec![pattern.clone()]
+    };
+    let class = |class: ToolClass| move |when: &mut When| when.class = vec![class.clone()];
+    let harness = |named: &str| {
+        let named = named.parse().expect("a name of a harness");
+        move |when: &mut When| when.harness = Some(HarnessName::clone(&named))
+    };
+    let typed = |when: &mut When| when.typed = Some(Typed::Person);
+    let rules: [(&str, Change<'_>, bool, bool); 9] = [
+        ("any-call", &|_| {}, true, true),
+        ("the-tool", &tool("Agent"), true, true),
+        ("a-pattern", &tool("A*t"), true, true),
+        ("another-tool", &tool("Bash"), false, false),
+        ("the-class", &class(ToolClass::Delegate), true, true),
+        ("another-class", &class(ToolClass::Execute), false, true),
+        ("the-harness", &harness("claude-code"), true, true),
+        ("another-harness", &harness("another"), false, false),
+        ("a-prompt", &typed, false, false),
+    ];
+    for (rule, change, reads, may) in rules {
+        let list = list(vec![of(rule, change)]);
+        let read = list.read_starts_on_of(&worker).map(RuleName::as_str);
+        let names = if reads { vec![rule] } else { vec![] };
+        assert_eq!(read.collect::<Vec<_>>(), names);
+        let at = Point::ToolAboutToRun;
+        assert_eq!(
+            list.may_read_starts_on(at, "claude-code", "Agent"),
+            may,
+            "{rule}"
+        );
+        let elsewhere = list.may_read_starts_on(Point::ToolResultBack, "claude-code", "Agent");
+        assert!(!elsewhere, "{rule}");
+    }
+    let all = list(rules.map(|(rule, change, ..)| of(rule, change)).to_vec());
+    let read = all.read_starts_on_of(&worker).map(RuleName::as_str);
+    let taken = rules.iter().filter(|(_, _, reads, _)| *reads);
+    assert_eq!(
+        read.collect::<Vec<_>>(),
+        taken.map(|(rule, ..)| *rule).collect::<Vec<_>>()
+    );
 }
 
 /// A call of which a part could not be read is asked of the person where no rule refused it: a rule

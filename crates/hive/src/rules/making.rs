@@ -137,11 +137,11 @@ pub fn make(
     let mut file: Vec<Arc<dyn Rule>> = Vec::with_capacity(definitions.rules.len());
     let mut read_starts_on = Vec::new();
     for definition in &definitions.rules {
-        let rule = Defined::new(definition.clone()).map_err(Refused::Definition)?;
+        let rule = Arc::new(Defined::new(definition.clone()).map_err(Refused::Definition)?);
         if rule.reads_starts_on() {
-            read_starts_on.push(rule.name().clone());
+            read_starts_on.push(Arc::clone(&rule));
         }
-        file.push(Arc::new(rule));
+        file.push(rule);
     }
     let last = order::at_the_end(&[&built_in, &file], handles);
     let list = Ordered::ending(sanitizer, built_in, file, last).map_err(Refused::List)?;
