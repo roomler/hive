@@ -126,9 +126,12 @@
 //! and the `Serve` is told who sent the request ([`Sender`]). It is judged by the rule of a launch
 //! ([`sender_of`]), so no process is the person on one route and an agent on another: the agent of a
 //! session, or the person, or nobody that the daemon can name, as while a live session is not known, but
-//! for the two kinds that hold up no launch (above). It is narrower than a launch in one thing: a process
-//! that was not placed and whose environment names a harness, which runs no session that Hive knows, is
-//! nobody, since a harness started it.
+//! for the two kinds that hold up no launch (above). It is narrower than a launch in one thing: what Claude Code
+//! started that runs no session which Hive knows is nobody's, by the tree or by its environment
+//! (`holder.rs`, A harness that no session names), also below the harness of a session, whose agent it
+//! would be otherwise. So is that of which nothing says what started it, whether Hive knows a session or none:
+//! on Windows a script of Git Bash whose starter ended, and a terminal that was opened as administrator. The
+//! person's own are among them, and the refusal sends them to an ordinary terminal or the web UI.
 //!
 //! A refusal may lay a request to any session that a process was ever named for. A name has to be the
 //! right one, since something is written under it. So a process of a session is an agent only where
@@ -154,15 +157,35 @@
 //! - a process of a session that holds the credential of a page is taken for the browser on another machine,
 //!   so for the person, where the system says of it what it says of the program that such a browser comes
 //!   through: it sends as another user, or conceals its connection without hiding itself
-//! - a harness of which no hook reached Hive is not known. So it is with a start whose hook is on its way,
-//!   as the harness waits for none, or was ended by the harness, with one that stands in a frame of the spool
-//!   that was left half written or that does not read, and in a profile without Hive's hooks. What it starts is
-//!   the person's, and below a harness that Hive knows it acts as the agent of the outer one
-//! - what a session leaves running after its harness ended is the person's where it is placed. Where the
-//!   system gives the id of that harness to the harness of another session, a program that the leftover
-//!   starts afterwards is the agent of that session, as the environment names the id alone
+//! - a Claude Code that the person runs without Hive's hooks makes what it starts nobody's, and
+//!   on Windows so does another program whose file has its name, as the desktop application, for a browser that
+//!   it started. The refusal says where to send the request instead
+//! - a program of macOS itself, `curl`, `sh` and `zsh` among them, that a shell of a session put into the
+//!   background before it ended is the person, while the harness runs and afterwards: macOS shows no
+//!   environment of its own programs, and its first process stands above what a shell left
+//! - on Linux a program that writes over the environment with which it was started, as Chromium does, is the
+//!   person where a shell of a session put it into the background: what it shows then names no harness
+//! - what Claude Code starts by itself, as a server of tools, has no variable that names it. Such a server is the
+//!   person once its harness ended, and so is what it starts that leaves the tree
+//! - what another harness than Claude Code starts, as Codex, OpenCode, pi or Gemini, is the person: Hive knows its
+//!   program only once it has an adapter for it (`harness.rs`)
+//! - a Claude Code that `node` runs is not told by its program on macOS and Windows. So its servers of tools, and on
+//!   macOS the system's own programs in its shell, are the person also while it runs, where no hook named it
+//! - a window that an agent opens in a terminal multiplexer whose server the person started, as in `tmux`, is the
+//!   person's: the server starts what runs in it
+//! - on Windows a harness that runs as another user, below a shell of the person, is not told by its program, so what
+//!   it starts is the person where that shell shows its environment
+//! - what comes through a service of the system is the person, whoever sent it there: a forwarder that runs as a
+//!   service of Windows, or the ssh server, holds the connection itself
+//! - a harness inside WSL without Hive's hooks that starts a program of Windows, as `hive.exe`, makes it the
+//!   person's: it stands below `wsl.exe`, and the variables of the harness do not come with it
+//! - what a session leaves running after its harness ended is nobody's by the variable that names the harness.
+//!   Where the system gives the id of that harness to the harness of another session, a program that the
+//!   leftover starts afterwards is the agent of that session, as the environment names the id alone
 //! - a program that the session before `/clear` left running is of the same harness, so it is told as the
 //!   agent of the next one
+//! - a script of Git Bash below a harness that no hook named, itself below the harness of a session, is told as the
+//!   agent of that session where the harness between them ends under the look
 //! - what the person types in a session after `!`, or in a terminal that a session opened, comes from a
 //!   process of that session, so it is its agent's
 //! - a program that left the tree of its session on purpose is the person where its environment names no
@@ -173,8 +196,8 @@
 //!   first the agent of the second, and those of the second nobody's until its next hook. A refusal is not
 //!   open to that, since the process that was named first still counts for it.
 //!
-//! The first and the last three are tricks, and this check is no wall (What it is, below). The second and the
-//! third have to be mended before a route may ask who sent a request (`parts::Serve::asks_sender`).
+//! The last three are tricks, and so is the first where a program conceals its connection: this check is no wall
+//! (What it is, below). The rest stands beside every name that a route is told (`parts::Serve::asks_sender`).
 //!
 //! # How the socket knows
 //!
@@ -212,7 +235,7 @@ use hive_core::id::{AgentId, SessionId};
 use hive_core::needs::NeedsYouId;
 
 use crate::daemon::harness::Around;
-use crate::daemon::holder::{REFUSED_MAY_BE_ELSEWHERE, Untold, Whose};
+use crate::daemon::holder::{Below, REFUSED_MAY_BE_ELSEWHERE, Told, Untold, Whose};
 
 /// What only the person does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -955,11 +978,15 @@ pub enum Unsure {
     /// The system names no process that sent it, or one that ended.
     Untold,
     /// It was sent by a program that does not say what started it, and neither does the system
-    /// (`Untold::Bare`).
+    /// (`Untold::Bare`, `Below::Unshown`).
     Bare,
-    /// The system does not place the process that sent it, and an environment on its climb names the process
-    /// of this id as the harness below which it was started, which runs no session that is known.
+    /// A harness that runs as the process of this id started the program that sent it, and runs no session that
+    /// is known.
     BelowAHarness(u32),
+    /// A program that hides its connections sent it (`Untold::Hidden`), and one that hides stands below a harness
+    /// that runs as the process of this id and runs no session that is known, or, with no id, nothing says of one
+    /// what started it.
+    Hides(Option<u32>),
     /// The watch knows no process of these live sessions, any of which may have sent it, and which come to
     /// be known so.
     Unheld(Vec<SessionId>, Learns),
@@ -989,10 +1016,20 @@ impl Unsure {
                 )
             }
             Self::Untold => "The system names no process that sent this, so it may be a session's: send it in the web UI, which hive open opens.".to_owned(),
-            Self::Bare => "Neither Windows nor the program that sent this says what started it, as with every script of Git Bash and every program of Cygwin, so the daemon cannot tell whether the person or an agent sent it. Send it with the command hive, and if you are the person, in a terminal that no session started, or send it in the web UI, which hive open opens there.".to_owned(),
+            Self::Bare => "Neither the system nor the program that sent this says what started it, as with every script of Git Bash, its ssh, every program of Cygwin, what runs in a terminal that was opened as administrator, a program that ended at once, one that was only just being started, and one that was given no environment at all, so the daemon cannot tell whether the person or an agent sent it. Send it again. Where that is refused too, send it with the command hive, and if you are the person, in a terminal that no session started and that was not opened as administrator, or send it in the web UI, which hive open opens there. For a browser at the other end of a tunnel, open the tunnel with the ssh of Windows and not with that of Git Bash.".to_owned(),
             Self::BelowAHarness(process) => format!(
                 "This comes from a program that a harness started, the process {process}, and the daemon knows no session that runs there, so it cannot tell whether the person or an agent sent it. If you are the person, send it in a terminal that no session started, or in the web UI, which hive open opens there, with a browser that no session started. A session makes itself known by its next hook, and its agent sends this again then."
             ),
+            Self::Hides(harness) => {
+                let below = harness.map_or_else(
+                    || "the system does not say what started a program of that kind".to_owned(),
+                    |process| format!("a program of that kind runs below a harness, the process {process}, of which the daemon knows no session"),
+                );
+                format!(
+                    "The program that sent this does not show its connections, and {below}. So the daemon cannot tell whether the person or an agent sent it. If you are the person, send it from a terminal that ssh opens on the machine of the daemon and that no session started{}. An agent sends it with the hive command, once a hook of its session came.",
+                    harness.map_or("", |_| ", or end that harness and send this again")
+                )
+            }
             Self::Unheld(sessions, learns) => {
                 return unheld_in_the_way(sessions, *learns, ("this", "send it again", ""));
             }
@@ -1018,21 +1055,33 @@ pub struct Sessions {
     pub closed: Option<(SessionId, u32)>,
 }
 
-/// Who sent a request: `whose` its connection is, whether it carries the credential of a page,
+/// Who sent a request: what the system says of its connection, `told`, whether it carries the credential of a page,
 /// `by_a_page`, and what the hub knows of the sessions, `known`.
 ///
 /// A process of a session is the agent of the one live session that its harness runs, and never by a
 /// page. A sender that no session holds is the person exactly where a launch would be taken as theirs.
 /// One that the system does not name is the person with the credential of a page alone, and only where it may
-/// be a browser on another machine ([`may_come_from_elsewhere`]). One that is not placed, and that an
-/// environment says a harness started, is nobody.
-pub fn sender_of(whose: Whose, by_a_page: bool, known: Sessions) -> Sender {
+/// be a browser on another machine ([`may_come_from_elsewhere`]). One that a harness started which runs no session that is known is nobody, and so is one of
+/// which nothing says what started it.
+pub fn sender_of(told: Told, by_a_page: bool, known: Sessions) -> Sender {
+    let whose = told.whose;
+    let below = match (told.below, whose) {
+        (Below::Harness(process), Whose::Untold(Untold::Hidden)) => {
+            Some(Unsure::Hides(Some(process)))
+        }
+        (Below::Unshown, Whose::Untold(Untold::Hidden)) => Some(Unsure::Hides(None)),
+        (Below::Harness(process), _) | (_, Whose::Unplaced(_, Around::Names(process))) => {
+            Some(Unsure::BelowAHarness(process))
+        }
+        (Below::Unshown, _) => Some(Unsure::Bare),
+        (Below::NoHarness, _) => None,
+    };
     match whose {
         Whose::Session(session, process) if by_a_page => {
             Sender::Unknown(Unsure::PageOfASession(session, process))
         }
         Whose::Session(named_for, process) => match *known.runs.as_slice() {
-            [session] => Sender::Agent { session },
+            [session] => below.map_or(Sender::Agent { session }, Sender::Unknown),
             _ => Sender::Unknown(Unsure::OfAProcess {
                 process,
                 named_for,
@@ -1046,19 +1095,14 @@ pub fn sender_of(whose: Whose, by_a_page: bool, known: Sessions) -> Sender {
                 Some((session, process)) => {
                     Sender::Unknown(Unsure::MayBeOfASession(session, process))
                 }
-                None => Sender::Person,
+                None => below.map_or(Sender::Person, Sender::Unknown),
             }
         }
         _ => {
             let launch = Persons::Command(Commanded::Launch);
             let unheld = known.unheld.first().copied();
             match not_the_persons(whose, launch, unheld, known.closed) {
-                None => match whose {
-                    Whose::Unplaced(_, Around::Names(process)) => {
-                        Sender::Unknown(Unsure::BelowAHarness(process))
-                    }
-                    _ => Sender::Person,
-                },
+                None => below.map_or(Sender::Person, Sender::Unknown),
                 Some(NotThePersons::Bare(_)) => Sender::Unknown(Unsure::Bare),
                 Some(NotThePersons::StartUnheld(..)) => {
                     Sender::Unknown(Unsure::Unheld(known.unheld, known.learns))
@@ -1067,7 +1111,7 @@ pub fn sender_of(whose: Whose, by_a_page: bool, known: Sessions) -> Sender {
                     Sender::Unknown(Unsure::MayBeOfASession(session, process))
                 }
                 // The system names no process, or one that ended: nothing else is left of a launch.
-                Some(_) => Sender::Unknown(Unsure::Untold),
+                Some(_) => Sender::Unknown(below.unwrap_or(Unsure::Untold)),
             }
         }
     }
@@ -2145,11 +2189,42 @@ mod tests {
                     closed,
                 };
                 for whose in &all {
-                    let of = |by_a_page| sender_of(*whose, by_a_page, known(&[session(4)]));
+                    let told = Told::from(*whose);
+                    let of = |by_a_page| sender_of(told, by_a_page, known(&[session(4)]));
                     let (sender, of_a_page) = (of(false), of(true));
                     let case = format!("{whose:?}, {unheld:?}, {closed:?}");
                     let theirs = not_the_persons(*whose, launch, unheld, closed).is_none();
                     let of_a_harness = matches!(whose, Whose::Unplaced(_, Around::Names(_)));
+                    // Below a harness that no session names it is neither an agent nor the person, and so it
+                    // is where nothing says what started it, with either credential.
+                    let hides = *whose == Whose::Untold(Untold::Hidden);
+                    let of = |shown, hidden| if hides { hidden } else { shown };
+                    for (below, unsure) in [
+                        (
+                            Below::Harness(9),
+                            of(Unsure::BelowAHarness(9), Unsure::Hides(Some(9))),
+                        ),
+                        (Below::Unshown, of(Unsure::Bare, Unsure::Hides(None))),
+                    ] {
+                        let told = Told { below, ..told };
+                        for (by_a_page, before) in [(false, &sender), (true, &of_a_page)] {
+                            let nobody = match before {
+                                Sender::Unknown(Unsure::BelowAHarness(_))
+                                    if below == Below::Unshown =>
+                                {
+                                    before.clone()
+                                }
+                                Sender::Person
+                                | Sender::Agent { .. }
+                                | Sender::Unknown(Unsure::BelowAHarness(_) | Unsure::Untold) => {
+                                    Sender::Unknown(unsure.clone())
+                                }
+                                Sender::Unknown(_) => before.clone(),
+                            };
+                            let sent = sender_of(told, by_a_page, known(&[session(4)]));
+                            assert_eq!(sent, nobody, "{case}, {below:?}, page {by_a_page}");
+                        }
+                    }
                     assert_eq!(sender == Sender::Person, theirs && !of_a_harness, "{case}");
                     match whose {
                         Whose::Session(..) => {
@@ -2166,7 +2241,7 @@ mod tests {
                                     named_for: session(1),
                                     runs: runs.to_vec(),
                                 };
-                                let sender = sender_of(*whose, false, known(runs));
+                                let sender = sender_of(told, false, known(runs));
                                 assert_eq!(sender, Sender::Unknown(unsure), "{case}");
                             }
                         }
@@ -2264,10 +2339,29 @@ mod tests {
             (
                 Unsure::Bare,
                 &[
-                    "every script of Git Bash",
-                    "Send it with the command hive",
-                    "a terminal that no session started",
+                    "every script of Git Bash, its ssh, every program of Cygwin",
+                    "a terminal that was opened as administrator",
+                    "open the tunnel with the ssh of Windows and not with that of Git Bash",
+                    "Send it again.",
+                    "send it with the command hive",
+                    "a terminal that no session started and that was not opened as administrator",
                     "the web UI",
+                ],
+            ),
+            (
+                Unsure::Hides(Some(41)),
+                &[
+                    "does not show its connections",
+                    "below a harness, the process 41",
+                    "a terminal that ssh opens on the machine of the daemon",
+                    "end that harness",
+                ],
+            ),
+            (
+                Unsure::Hides(None),
+                &[
+                    "the system does not say what started",
+                    "a terminal that ssh opens on the machine of the daemon",
                 ],
             ),
             (

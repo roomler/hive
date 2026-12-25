@@ -5,7 +5,7 @@
 //! the person. A request that comes from the process of a session's harness, or from a child of it
 //! at any depth, is that session's and never the person's (ticket #130). The daemon reads that from
 //! the system in two steps, each written once per system, and says so where the system does not
-//! tell it. It asks the system nothing of this until it is asked ([`whose`]), so a request that
+//! tell it. It asks the system nothing of this until it is asked ([`told`]), so a request that
 //! does not ask costs no more than the two ends that the listener keeps.
 //!
 //! # The holders
@@ -64,7 +64,7 @@
 //!
 //! The two ends name the connection only while it stands. A client that resets its end frees its
 //! port at once, and a later connection from that port to the daemon has the same two ends, so the
-//! system names the processes of the later one. So [`whose`] looks at the daemon's own end of the
+//! system names the processes of the later one. So [`told`] looks at the daemon's own end of the
 //! connection after it asked for the holders ([`OwnEnd::stands`], which the listener gives:
 //! `listen::connection`). While the daemon's end stands, its socket open and connected to the
 //! client's end, the system gives those two ends to no other connection, so the holders that it
@@ -180,6 +180,51 @@
 //! sender that does not read counts for while such a session runs is decided where the answer is
 //! judged (`inbox/sender.rs`).
 //!
+//! # A harness that no session names
+//!
+//! A route that asks who sent a request (`inbox/sender.rs`, Who sent it) writes a name under it, so there
+//! the look answers one question more ([`Told::below`]): whether a harness started the holder that is the
+//! harness of no session that the watch holds. So it is with one whose first hook is on its way, and in a
+//! profile without Hive's hooks. From each holder the daemon climbs to the first harness that the watch
+//! holds, or to the root, also past a process that was made before every harness that it holds. A process on
+//! that way that runs the program of a harness is one, and so is the process that an environment there names
+//! as the harness below which it was started, also where it runs no more: what a session leaves running
+//! still names it. `harness.rs` knows the program of Claude Code alone, so what another harness starts is told as
+//! what no harness started.
+//!
+//! Where that climb broke off and neither the holder nor anything that it passed shows an environment, nothing
+//! says whether a harness started it ([`Below::Unshown`]). So it is on Windows with a script of Git Bash, with
+//! what runs with more rights than the daemon and whose starter ended, and everywhere with a holder that ended
+//! before it was asked. That is said whether the watch holds a harness or none, where the climb of a refusal
+//! asks nothing.
+//!
+//! It is said as well of a holder whose own environment tells nothing, wherever its climb ends, but where that
+//! meets a harness or an environment above the holder names one. So it is with a holder that ended under the look,
+//! as a program that sends its request, leaves the connection to a child and ends, and with one whose environment
+//! is empty, as Linux still puts its program in place. What a harness started and left behind stands below another
+//! program by then, whose own environment says nothing of it. So the question is asked once more. Where Linux shows
+//! what a holder holds and not its environment, that is a holder on its way out as well ([`Tree::shows_both`]). A
+//! program that was started with nothing in its environment stays nobody's.
+//!
+//! A process above the holder that ended under the look can have been a harness, as below it a script of Git Bash
+//! can stand, which shows nothing. So it is the same with that one, where nothing below it showed an environment
+//! and the climb does not come to the harness of a session further up, which counts as anywhere. An empty
+//! environment above the holder counts as one that does not read.
+//!
+//! Of the processes that hide each is climbed from, as for a session, and a harness above one of them counts:
+//! it may be that one that holds the connection. A harness that hides itself shows no environment, but Linux
+//! gives its name to everyone, so one that runs as `claude` is found there and what it starts is nobody's.
+//!
+//! One end that breaks off on Windows is a root all the same: the process of the system that starts every service
+//! (`wininit.exe`), whose own starter ends as the system starts. The daemon may read neither its environment nor
+//! those of most services. A service that forwards a connection stands below it, as the ssh server at the
+//! near end of a tunnel to a page, so what comes through there is no harness's. The snapshot names that process
+//! by its name in the session 0, which holds no program of a desktop. Any process of which Windows tells neither the
+//! program nor the environment would be too much to take for a root: one of a harness that runs as another user
+//! is such a process. And a daemon of an administrator may read the program of the real one.
+//!
+//! No refusal goes by these answers, since the harness of the person's own is no session's.
+//!
 //! # The limits
 //!
 //! The tree is the system's record of who started whom, and an environment is what a process was
@@ -226,7 +271,7 @@
 //! connections (`listen::CONNECTIONS_MOST`), and each of them asks one question at a time, so that
 //! many wait at the most and no more. Nothing is kept from one look to the next.
 //!
-//! [`whose`] is called off the workers of the runtime, through `tokio::task::spawn_blocking`, and
+//! [`told`] is called off the workers of the runtime, through `tokio::task::spawn_blocking`, and
 //! outside the lock of the hub.
 
 #![warn(
@@ -405,6 +450,46 @@ impl Whose {
     }
 }
 
+/// What one look says of a connection.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Told {
+    /// Whose it is.
+    pub whose: Whose,
+    /// Whether a harness that is the harness of no session that the watch holds started it.
+    pub below: Below,
+}
+
+impl Told {
+    /// Whether the same question may get another answer ([`Whose::asks_again`]). A holder that went away
+    /// under the question shows nothing either, and where no harness is known the climb does not say that it
+    /// went.
+    pub fn asks_again(self) -> bool {
+        self.whose.asks_again() || self.below == Below::Unshown
+    }
+}
+
+impl From<Whose> for Told {
+    fn from(whose: Whose) -> Self {
+        Self {
+            whose,
+            below: Below::NoHarness,
+        }
+    }
+}
+
+/// Whether a harness that is the harness of no session that the watch holds started a process which holds a
+/// connection (the module doc, A harness that no session names).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Below {
+    /// None did, as far as the system says, or it was not asked.
+    NoHarness,
+    /// The one that runs, or ran, as the process of this id did.
+    Harness(u32),
+    /// Nothing says it: the climb broke off, and neither the holder nor anything that it passed shows an
+    /// environment, or that of the holder is empty or gone with it.
+    Unshown,
+}
+
 /// What the system says of the process of an id: one step of the climb.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Named {
@@ -435,6 +520,13 @@ pub trait Tree {
     /// Whether `process` can be the harness of a session.
     fn role(&mut self, process: Process) -> Role;
 
+    /// Whether the process of the id `id` is the one with which Windows starts every service, above which
+    /// nothing runs (the module doc, A harness that no session names).
+    fn starts_the_services(&mut self, id: u32) -> bool {
+        let _ = id;
+        false
+    }
+
     /// Whether the system shows the environment of a process to all to whom it shows its connections, so that
     /// a holder that does not give its own runs no more (the module doc, The environment). A tree that does not
     /// say so counts as one that does not show it, which refuses more.
@@ -459,6 +551,11 @@ impl Tree for OfTheSystem {
 
     fn role(&mut self, process: Process) -> Role {
         harness::of_the_system(process)
+    }
+
+    #[cfg(windows)]
+    fn starts_the_services(&mut self, id: u32) -> bool {
+        self.0.starts_the_services(id)
     }
 
     fn shows_both(&self) -> bool {
@@ -502,6 +599,11 @@ impl<T: Tree> Tree for Once<T> {
         *(self.roles.entry(process)).or_insert_with(|| tree.role(process))
     }
 
+    /// What the tree says of it, which asks the system nothing more.
+    fn starts_the_services(&mut self, id: u32) -> bool {
+        self.tree.starts_the_services(id)
+    }
+
     fn shows_both(&self) -> bool {
         self.tree.shows_both()
     }
@@ -515,11 +617,12 @@ pub fn holders(connection: Connection) -> Holders {
 }
 
 /// Whose the connection of `own` is, of the sessions whose harnesses `harnesses` names, as the
-/// watch holds them (`Watched::harnesses`). It asks the system of every process, in one look for all
+/// watch holds them (`Watched::harnesses`), and where it is asked `for_a_name`, whether a harness that none
+/// of them has started it. It asks the system of every process, in one look for all
 /// the questions that wait, so it is called off the workers of the runtime and outside the lock of
 /// the hub (the module doc, One look for all that wait).
-pub fn whose(own: &dyn OwnEnd, harnesses: Vec<(SessionId, Held)>) -> Whose {
-    LOOKS.whose(own, harnesses, |questions| {
+pub fn told(own: &dyn OwnEnd, harnesses: Vec<(SessionId, Held)>, for_a_name: bool) -> Told {
+    LOOKS.told(own, harnesses, for_a_name, |questions| {
         look(
             questions,
             system::holders,
@@ -528,10 +631,16 @@ pub fn whose(own: &dyn OwnEnd, harnesses: Vec<(SessionId, Held)>) -> Whose {
     })
 }
 
+/// Whose the connection of `own` is alone ([`told`]).
+#[cfg(test)]
+pub fn whose(own: &dyn OwnEnd, harnesses: Vec<(SessionId, Held)>) -> Whose {
+    told(own, harnesses, false).whose
+}
+
 /// The looks of the daemon.
 static LOOKS: Looks = Looks::new();
 
-/// The questions of [`whose`] that wait, and the look that is made now (the module doc, One look for
+/// The questions of [`told`] that wait, and the look that is made now (the module doc, One look for
 /// all that wait).
 struct Looks {
     waiting: Mutex<Waiting>,
@@ -550,20 +659,22 @@ struct Waiting {
 struct Question {
     connection: Connection,
     harnesses: Vec<(SessionId, Held)>,
-    answer: Arc<Mutex<Option<Whose>>>,
+    /// Whether the harness that no session names is asked for as well.
+    for_a_name: bool,
+    answer: Arc<Mutex<Option<Told>>>,
 }
 
 impl Question {
     /// Gives it its answer, the first that it is given.
-    fn answers(&self, whose: Whose) {
-        locked(&self.answer).get_or_insert(whose);
+    fn answers(&self, told: Told) {
+        locked(&self.answer).get_or_insert(told);
     }
 }
 
 impl Drop for Question {
     /// A look that ended without an answer, as by a panic, answered nothing.
     fn drop(&mut self) {
-        self.answers(Whose::Untold(Untold::Unanswered));
+        self.answers(Whose::Untold(Untold::Unanswered).into());
     }
 }
 
@@ -583,16 +694,17 @@ impl Looks {
         }
     }
 
-    /// Whose the connection of `own` is, as `look` answers it: the thread of a question that finds
+    /// What is said of the connection of `own`, as `look` answers it: the thread of a question that finds
     /// no look being made makes one, for every question that waits then, and the others wait for it.
     /// After the look the daemon's own end still has to stand, or the holders that the system named
     /// may be those of a later connection (the module doc, The daemon's own end).
-    fn whose(
+    fn told(
         &self,
         own: &dyn OwnEnd,
         harnesses: Vec<(SessionId, Held)>,
+        for_a_name: bool,
         look: impl FnOnce(&[Question]),
-    ) -> Whose {
+    ) -> Told {
         /// The end of a look, also by a panic.
         struct Ends<'looks>(&'looks Looks);
 
@@ -608,6 +720,7 @@ impl Looks {
         waiting.questions.push(Question {
             connection: own.connection(),
             harnesses,
+            for_a_name,
             answer: Arc::clone(&answer),
         });
         while waiting.looking {
@@ -627,11 +740,11 @@ impl Looks {
         } else {
             drop(waiting);
         }
-        let told = (*locked(&answer)).unwrap_or(Whose::Untold(Untold::Unanswered));
-        if own.stands() {
-            told
-        } else {
-            Whose::Untold(Untold::Gone)
+        let told = *locked(&answer);
+        match told {
+            _ if !own.stands() => Whose::Untold(Untold::Gone).into(),
+            Some(told) => told,
+            None => Whose::Untold(Untold::Unanswered).into(),
         }
     }
 }
@@ -648,7 +761,13 @@ fn look(
         .map(|question| question.connection)
         .collect();
     for (question, found) in questions.iter().zip(lookup(&connections)) {
-        question.answers(climbed(&found, &question.harnesses, tree));
+        question.answers(Told {
+            whose: climbed(&found, &question.harnesses, tree),
+            below: match question.for_a_name {
+                true => below(&found, &question.harnesses, tree),
+                false => Below::NoHarness,
+            },
+        });
     }
 }
 
@@ -762,7 +881,7 @@ fn placed(
 
 /// The id of the harness below which the process of the id `id` runs, as `tree` says, where one is found:
 /// for a command that has no daemon to ask, and so no session to ask about. It climbs, and reads the
-/// environments, as [`whose`] does, and any process that can be the harness of a session counts. Where
+/// environments, as [`told`] does, and any process that can be the harness of a session counts. Where
 /// the climb breaks off and no environment names one, none is found.
 pub fn harness_above(id: u32, tree: &mut dyn Tree) -> Option<u32> {
     // No process has this id, so the climb meets no session and passes every process up to the root.
@@ -782,6 +901,111 @@ pub fn harness_above(id: u32, tree: &mut dyn Tree) -> Option<u32> {
             _ => None,
         }
     })
+}
+
+/// Whether a harness that is none of `harnesses` started one of `holders`, by the climb through `tree` from
+/// each and the environments on it (the module doc, A harness that no session names).
+fn below(holders: &Holders, harnesses: &[(SessionId, Held)], tree: &mut dyn Tree) -> Below {
+    let (Holders::Held(held) | Holders::Hidden(held)) = holders else {
+        return Below::NoHarness;
+    };
+    // Of a process that hides the system does not show the environment either, as long as it runs.
+    let shown = matches!(holders, Holders::Held(_)) && tree.shows_both();
+    let mut told = Below::NoHarness;
+    for holder in held {
+        match started_below(*holder, shown, harnesses, tree) {
+            Below::NoHarness => {}
+            Below::Unshown => told = Below::Unshown,
+            harness @ Below::Harness(_) => return harness,
+        }
+    }
+    told
+}
+
+/// What [`below`] says of one holder. `shown` is whether the system shows its environment as long as it runs.
+fn started_below(
+    holder: Holder,
+    shown: bool,
+    harnesses: &[(SessionId, Held)],
+    tree: &mut dyn Tree,
+) -> Below {
+    let is_held = |process: Process| {
+        harnesses.iter().any(|(_, held)| match *held {
+            Held::Under(harness) => harness == process,
+            Held::Unanswered(id) => id == process.id,
+            Held::Gone(_) => false,
+        })
+    };
+    let mut met = BTreeSet::new();
+    // What a climb that breaks off here says, and one that ends at the root.
+    let (mut broken_off, mut at_the_root) = (Below::Unshown, Below::NoHarness);
+    // Whether a process that was passed showed its environment.
+    let mut said = false;
+    // The process to ask of next, and the time of making of the nearest one below it.
+    let mut next = Some((holder.id, holder.end_made));
+    while let Some((id, below)) = next.take() {
+        // Whoever runs the tests may do so in a session, which is nothing that a test says.
+        if cfg!(test) && id == std::process::id() {
+            return at_the_root;
+        }
+        if met.len() >= CLIMB_MOST || !met.insert(id) {
+            return broken_off;
+        }
+        let Named::Runs { made, parent } = tree.named(id) else {
+            return broken_off;
+        };
+        if made.zip(below).is_some_and(|(made, below)| made > below) {
+            return broken_off;
+        }
+        if let Some(process) = made.map(|made| Process { id, made }) {
+            if is_held(process) {
+                return Below::NoHarness;
+            }
+            if tree.role(process) == Role::Harness {
+                return Below::Harness(id);
+            }
+            let its_own = id == holder.id;
+            match tree.around(process) {
+                Around::Names(harness) if !names_one_held(harness, process, tree, is_held) => {
+                    return Below::Harness(harness);
+                }
+                Around::Names(_) => {
+                    (broken_off, at_the_root) = (Below::NoHarness, Below::NoHarness);
+                    said = true;
+                }
+                Around::Silent => {
+                    broken_off = at_the_root;
+                    said = true;
+                }
+                // It says no more, or not yet, below what it was started, and what stands above cannot say it.
+                Around::Ended if !said => at_the_root = Below::Unshown,
+                Around::Empty if its_own => at_the_root = Below::Unshown,
+                Around::Unread if its_own && shown => at_the_root = Below::Unshown,
+                Around::Bare | Around::Ended | Around::Empty | Around::Unread => {}
+            }
+        }
+        if tree.starts_the_services(id) {
+            broken_off = at_the_root;
+        }
+        next = parent.map(|parent| (parent, made.or(below)));
+    }
+    at_the_root
+}
+
+/// Whether the process of the id `id` that runs now was made no later than `by`, whose environment names it,
+/// and is one that `is_held` says is the harness of a session.
+fn names_one_held(
+    id: u32,
+    by: Process,
+    tree: &mut dyn Tree,
+    is_held: impl Fn(Process) -> bool,
+) -> bool {
+    match tree.named(id) {
+        Named::Runs {
+            made: Some(made), ..
+        } => made <= by.made && is_held(Process { id, made }),
+        _ => false,
+    }
 }
 
 /// Whether the process of the id `id`, which the environment of `by` names as the harness below which
@@ -933,6 +1157,7 @@ mod system {
     };
     use windows_sys::Win32::Foundation::{
         ERROR_INSUFFICIENT_BUFFER, NO_ERROR, STATUS_INFO_LENGTH_MISMATCH, STATUS_SUCCESS,
+        UNICODE_STRING,
     };
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, MIB_TCP_STATE_CLOSE_WAIT, MIB_TCP_STATE_ESTAB,
@@ -1227,15 +1452,20 @@ mod system {
             )
     }
 
-    /// What the snapshot says of a process: its parent, and the time at which Windows made it, in
-    /// hundreds of nanoseconds since 1601, as `sources` reads it.
+    /// What the snapshot says of a process: its parent, the time at which Windows made it, in
+    /// hundreds of nanoseconds since 1601, as `sources` reads it, and whether it starts the services.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub(super) struct Listed {
         /// The id of its parent, which Windows keeps after the parent ended.
         pub(super) parent: u32,
         /// The time at which Windows made it.
         pub(super) made: u64,
+        /// Whether it is the process with which Windows starts every service: [`SERVICES`], in the session 0.
+        pub(super) starts_the_services: bool,
     }
+
+    /// The name of the program with which Windows starts every service.
+    const SERVICES: &str = "wininit.exe";
 
     /// The tree of Windows: the parent and the time of each process as one snapshot names them,
     /// taken at the first question.
@@ -1253,6 +1483,11 @@ mod system {
                 made: (of.made != 0).then_some(of.made),
                 parent: parent_of(id, of.parent),
             })
+        }
+
+        pub(super) fn starts_the_services(&mut self, id: u32) -> bool {
+            let listed = self.0.get_or_insert_with(snapshot).as_ref();
+            (listed.and_then(|listed| listed.get(&id))).is_some_and(|of| of.starts_the_services)
         }
     }
 
@@ -1300,6 +1535,11 @@ mod system {
     pub(super) const PARENT: usize = core::mem::offset_of!(SYSTEM_PROCESS_INFORMATION, Reserved2);
     pub(super) const MADE: usize =
         core::mem::offset_of!(SYSTEM_PROCESS_INFORMATION, Reserved1) + 24;
+    // Where it holds the session of Windows in which the process runs, and its name: the count of the bytes
+    // of that, and the address of its first word, which lies in the same buffer.
+    pub(super) const SESSION: usize = core::mem::offset_of!(SYSTEM_PROCESS_INFORMATION, SessionId);
+    pub(super) const NAME: usize = core::mem::offset_of!(SYSTEM_PROCESS_INFORMATION, ImageName);
+    pub(super) const NAME_AT: usize = NAME + core::mem::offset_of!(UNICODE_STRING, Buffer);
 
     /// The processes of the records that Windows wrote to `buffer`, each of which gives in its
     /// first word of four bytes how far the next one lies, and the last one 0. `None` where a
@@ -1312,6 +1552,30 @@ mod system {
             let word = bytes.get(start..start + size_of::<u32>())?;
             Some(u32::from_ne_bytes(word.try_into().ok()?))
         };
+        // The word of two bytes at the byte `at`.
+        let two = |at: usize| -> Option<u16> {
+            let bytes = buffer.get(at / WORD)?.to_ne_bytes();
+            let start = at % WORD;
+            let word = bytes.get(start..start + size_of::<u16>())?;
+            Some(u16::from_ne_bytes(word.try_into().ok()?))
+        };
+        // Whether the record at the byte `at` names `SERVICES`. A name that lies elsewhere is none.
+        let is_named = |at: usize| -> Option<bool> {
+            if usize::from(two(at + NAME)?) != SERVICES.len() * size_of::<u16>() {
+                return Some(false);
+            }
+            let bytes = buffer.get((at + NAME_AT) / WORD)?.to_ne_bytes();
+            let start = (at + NAME_AT) % WORD;
+            let address = bytes.get(start..start + size_of::<usize>())?;
+            let address = usize::from_ne_bytes(address.try_into().ok()?);
+            let first = address.checked_sub(buffer.as_ptr().addr())?;
+            let mut said = SERVICES.bytes().enumerate();
+            Some(said.all(|(nth, letter)| {
+                let word = first.checked_add(nth * size_of::<u16>()).and_then(two);
+                (word.and_then(|word| u8::try_from(word).ok()))
+                    .is_some_and(|word| word.eq_ignore_ascii_case(&letter))
+            }))
+        };
         let mut listed = HashMap::new();
         let mut at = 0_usize;
         loop {
@@ -1322,6 +1586,7 @@ mod system {
                 Listed {
                     parent: four(at + PARENT)?,
                     made: u64::from(high) << u32::BITS | u64::from(low),
+                    starts_the_services: four(at + SESSION)? == 0 && is_named(at) == Some(true),
                 },
             );
             match four(at)? {

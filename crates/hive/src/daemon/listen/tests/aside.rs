@@ -18,7 +18,7 @@ use hive_store::projections::tasks::Narrowed;
 
 use super::*;
 use crate::daemon::harness::{Around, Role};
-use crate::daemon::holder::{Untold, Whose};
+use crate::daemon::holder::{self, Below, Untold, Whose};
 use crate::daemon::hub::testing::{Hubbed, code, hub_with};
 use crate::daemon::inbox::sender::{Learns, Unsure};
 use crate::daemon::live::{Place, WORKS_MOST};
@@ -1276,7 +1276,8 @@ fn what_the_system_said_before_a_hook_named_a_harness_makes_nobody_the_person() 
     let asked = AtomicUsize::new(0);
     let judges = |hooks: usize| {
         asked.store(0, Ordering::SeqCst);
-        runtime.block_on(judged(&daemon.hub, &owned, b"", |harnesses| {
+        runtime.block_on(judged(&daemon.hub, &owned, b"", |harnesses, for_a_name| {
+            assert!(for_a_name, "the route asks");
             let n = asked.fetch_add(1, Ordering::SeqCst);
             // No lock of the hub is held here, so the hook is taken.
             if n < hooks {
@@ -1284,7 +1285,8 @@ fn what_the_system_said_before_a_hook_named_a_harness_makes_nobody_the_person() 
             }
             let mine = harnesses.last().map(|(session, _)| *session);
             let id = std::process::id();
-            std::future::ready(mine.map_or(Whose::NoSession, |one| Whose::Session(one, id)))
+            let whose = mine.map_or(Whose::NoSession, |one| Whose::Session(one, id));
+            std::future::ready(whose.into())
         }))
     };
     let sent = judges(1).expect("it is judged");
@@ -1294,6 +1296,45 @@ fn what_the_system_said_before_a_hook_named_a_harness_makes_nobody_the_person() 
     let refused = judges(ASKS_MOST).expect_err("a hook at each question");
     assert_eq!(code(&refused), Some(ErrorCode::Busy));
     assert_eq!(asked.load(Ordering::SeqCst), ASKS_MOST);
+    daemon.stops();
+}
+
+/// A route that does not ask who sent a request is judged by whose the connection is alone. The system is not asked
+/// for it whether a harness that no session names started the program, and what a look says of that changes nothing.
+#[test]
+fn a_route_that_does_not_ask_is_judged_without_the_question_for_a_name() {
+    let daemon = of_harnesses(Box::<Tells>::default());
+    let headers: Vec<(String, String)> = (daemon.head.lines())
+        .filter_map(|line| line.split_once(": "))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime of the test");
+    for (path, asks) in [("/v1/codes", false), (COMMAND, true)] {
+        let owned = Arc::new(Owned {
+            method: "POST".to_owned(),
+            path: path.to_owned(),
+            query: String::new(),
+            headers: headers.clone(),
+        });
+        let asked = Mutex::new(Vec::new());
+        let sent = runtime.block_on(judged(&daemon.hub, &owned, b"{}", |_, for_a_name| {
+            lock(&asked).push(for_a_name);
+            std::future::ready(holder::Told {
+                whose: Whose::NoSession,
+                below: Below::Harness(9),
+            })
+        }));
+        assert_eq!(*lock(&asked), [asks], "{path}");
+        let expected = if asks {
+            Sender::Unknown(Unsure::BelowAHarness(9))
+        } else {
+            UNASKED.clone()
+        };
+        assert_eq!(sent.expect("nobody is refused by it"), expected, "{path}");
+    }
     daemon.stops();
 }
 
@@ -1724,7 +1765,7 @@ fn a_terminal_of_the_person_reads_a_conversation_over_the_socket() {
         let ((own, _), client) =
             tokio::join!(listening.accept(), tokio::net::TcpStream::connect(address));
         let client = client.expect("a connection of the test");
-        let mut child = child_that_connects(address.port());
+        let mut child = child_that_connects(address.port(), None);
         let (below, _) = listening.accept().await;
         for taken in [&own, &below] {
             lock(&replies).push_back(Reply::Aside(Aside::new(|| named("whole"))));
@@ -1867,10 +1908,12 @@ fn the_door_tells_by_the_route_what_only_the_person_does() {
     }
 }
 
-/// No part of a started daemon has a route that asks who sent a request, with the setting steer off and on,
-/// while a process of a session can be told as the person. The parts are started as the daemon starts them, as
-/// some hand the hub what serves their commands. The changes that close the gaps of `Serve::asks_sender` take
-/// this test out.
+/// No part of a started daemon has a route that asks who sent a request, with the setting steer off and on. The
+/// parts are started as the daemon starts them, as some hand the hub what serves their commands. What an agent sends
+/// can still be told as the person's: by deliberate tricks, by a Chromium on Linux and the programs of macOS itself
+/// that a session left in the background, by what another harness than Claude Code starts, and in the other ways that
+/// stand among the limits of a name (`inbox/sender.rs`, Who sent it). The first request that has a route ask takes this test out, once those limits
+/// are borne for it.
 #[test]
 fn no_route_asks_who_sent_a_request_while_a_session_can_be_told_as_the_person() {
     let home = TestHome::new("asks-nobody").expect("a home of the test");
@@ -1909,7 +1952,7 @@ fn no_route_asks_who_sent_a_request_while_a_session_can_be_told_as_the_person() 
             passed += 1;
             assert!(
                 !hub.asks_sender(&reached.reach()),
-                "{} asks who sent a request. No route may before a process of a session is never told as the person, as one is that a harness started which no hook named (`Serve::asks_sender`)",
+                "{} asks who sent a request. The first route that does takes this test out, once the limits of a name are borne for it (`Serve::asks_sender`)",
                 route.id
             );
         }
@@ -1923,14 +1966,17 @@ fn no_route_asks_who_sent_a_request_while_a_session_can_be_told_as_the_person() 
 }
 
 /// The program of the tests of `holder.rs` that connects to the port `port` of the loopback address,
-/// a child of this process, and holds the connection until it is closed.
-fn child_that_connects(port: u16) -> Child {
+/// a child of this process, and holds the connection until it is closed. Its environment names the harness
+/// `below` as the one below which it was started, or none.
+fn child_that_connects(port: u16, below: Option<u32>) -> Child {
+    let named = below.map(|id| ("CLAUDE_PID", id.to_string()));
     Program::new(std::env::current_exe().expect("the test knows its program"))
         .args(["daemon::holder::tests::system::helper", "--exact"])
         .args(["--ignored", "--nocapture", "--quiet"])
         .env("HIVE_HOLDER_HELPER", format!("connects:{port}"))
         // The tests may run below a harness themselves.
         .env_remove("CLAUDE_PID")
+        .envs(named)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1968,7 +2014,7 @@ fn a_program_of_a_session_that_sends_with_the_credential_of_a_page_and_ends_is_n
         let ((own, _), client) =
             tokio::join!(listening.accept(), tokio::net::TcpStream::connect(address));
         let client = client.expect("a connection of the test");
-        let sends = child.insert(child_that_connects(address.port()));
+        let sends = child.insert(child_that_connects(address.port(), None));
         let (below, _) = listening.accept().await;
         let (hubbed, item) = of_mine;
         let (page, mine) = (hubbed.page.clone(), Arc::new(Mutex::new(hubbed.hub)));
@@ -2062,7 +2108,7 @@ fn a_process_of_a_session_reads_no_conversation_over_its_connection() {
         let ((own, _), client) =
             tokio::join!(listening.accept(), tokio::net::TcpStream::connect(address));
         let client = client.expect("a connection of the test");
-        child = Some(child_that_connects(address.port()));
+        child = Some(child_that_connects(address.port(), None));
         let (below, _) = listening.accept().await;
         for (case, hubbed, replies, session, of_mine) in cases {
             let (token, page) = (hubbed.token.clone(), hubbed.page.clone());
@@ -2121,6 +2167,80 @@ fn a_process_of_a_session_reads_no_conversation_over_its_connection() {
         let _ = child.wait();
     }
     assert!(ended, "the child ends once its connection closed");
+}
+
+/// A request that a program sends which a harness started that no hook named is nobody's on a route that asks,
+/// over its connection, and one of a program that no harness started is the person's.
+#[test]
+fn a_program_of_a_harness_that_no_session_names_is_nobody_over_its_connection() {
+    let harness = crate::daemon::harness::testing::Claude::start();
+    // No session runs here. Beside one the climb goes on past this process, and whoever runs the tests may do so
+    // in a session of their own.
+    let mut hubbed = hub_with(7, |parts, token| {
+        Hub::with(
+            parts,
+            Given {
+                token: Some(token),
+                ..Given::default()
+            },
+        )
+    });
+    (hubbed.hub).serving_in_place_of_the_server(Box::<Tells>::default());
+    let token = hubbed.token.clone();
+    let hub = Arc::new(Mutex::new(hubbed.hub));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime of the test");
+    for (below, expected) in [
+        (None, Sender::Person),
+        (
+            Some(harness.id()),
+            Sender::Unknown(Unsure::BelowAHarness(harness.id())),
+        ),
+    ] {
+        let mut child = None;
+        runtime.block_on(async {
+            let mut listening = Listening {
+                listener: Some(
+                    tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                        .await
+                        .expect("a port that the system gives"),
+                ),
+                next: None,
+                bounds: Bounds::DAEMON,
+                connections: Arc::default(),
+            };
+            let address = listening.local_addr().expect("the address of the listener");
+            child = Some(child_that_connects(address.port(), below));
+            let (taken, _) = listening.accept().await;
+            let mut request = axum::http::Request::builder()
+                .method("GET")
+                .uri(ROUTE)
+                .header("Host", format!("127.0.0.1:{PORT}"))
+                .header("Authorization", &token)
+                .body(Body::empty())
+                .expect("a request");
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(taken.pace.clone()));
+            let proof = ProofKey::from_bytes([3; 32]);
+            let served = answer(&hub, &proof, &Stop::default(), &None, ruling(), request).await;
+            assert_eq!(served.status().as_u16(), 200, "{below:?}");
+            let words = axum::body::to_bytes(served.into_body(), usize::MAX)
+                .await
+                .expect("the body of the answer");
+            let words = String::from_utf8_lossy(&words).into_owned();
+            assert_eq!(words, told(&expected), "{below:?}");
+        });
+        let mut child = child.expect("the child started");
+        let ended = comes(|| !matches!(child.try_wait(), Ok(None)));
+        if !ended {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(ended, "the child ends once its connection closed");
+    }
 }
 
 /// The socket asks the system whose a turn of the setting steer is, on and off, while the setting is
