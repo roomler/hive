@@ -36,6 +36,9 @@
 //!   session runs or such a start stands. Without it the end of one earlier harness would take that start away
 //!   while another one runs.
 //!
+//! And it holds how often a hook said that its harness names no process, with the time of the last one
+//! (`watch.rs`, How often it happens), which `hive doctor` reads ([`nameless`]).
+//!
 //! A file of an earlier build says none of these, or not of a process whether a hook named it, which the next hook
 //! of that process says. The file is as long as the lists of the sessions that the
 //! harnesses on the node run, and ran in the processes that they still run in.
@@ -178,7 +181,7 @@ use hive_core::time::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{AskedOnce, Held, Hold, Naming, OfTheSystem, Processes, Unnamed, Watched};
+use super::{AskedOnce, Held, Hold, Nameless, Naming, OfTheSystem, Processes, Unnamed, Watched};
 use crate::daemon::diagnostics::Diagnostics;
 use crate::daemon::harness::Role;
 use crate::daemon::home::{NotOwn, create_own, held_by_none, read_own};
@@ -217,6 +220,9 @@ struct KeptWatch {
     /// The time of the last end of each session whose hook named a process.
     #[serde(default)]
     reported: BTreeMap<SessionId, Timestamp>,
+    /// How often a hook said that its harness names no process.
+    #[serde(default)]
+    nameless: Nameless,
 }
 
 /// One process of [`KeptWatch`] that was named as the harness of a session.
@@ -363,7 +369,12 @@ impl Watched {
         else {
             return;
         };
-        let kept = match read(&keeping.path) {
+        let read = read(&keeping.path);
+        // It names no process, so it holds in every boot of the system.
+        let nameless = (read.as_ref().ok())
+            .and_then(Option::as_ref)
+            .map_or_else(Nameless::default, |kept| kept.nameless);
+        let kept = match read {
             Ok(None) => None,
             Ok(Some(kept)) if in_this_boot(kept.boot, keeping.boot) => Some(kept),
             Ok(Some(_)) => {
@@ -391,6 +402,8 @@ impl Watched {
         };
         keeping.read = Reading::Done;
         let started = keeping.started;
+        self.nameless.hooks = self.nameless.hooks.saturating_add(nameless.hooks);
+        self.nameless.last = self.nameless.last.max(nameless.last);
         // What came before the file read is laid over what the file says, in the order of its times.
         let unjudged = std::mem::take(&mut self.unjudged);
         self.unnamed.clear();
@@ -563,6 +576,7 @@ impl Watched {
                 .map(|(&session, start)| (session, start.clone()))
                 .collect(),
             reported: self.reported.clone(),
+            nameless: self.nameless,
         };
         match write(&keeping.path, &kept) {
             Ok(()) => {
@@ -579,6 +593,13 @@ impl Watched {
             }
         }
     }
+}
+
+/// How often a hook said that its harness names no process, as the file of `home` keeps it, for `hive doctor`: none
+/// where the file is not there or does not read, which the daemon says at its start.
+pub fn nameless(home: &Path) -> Nameless {
+    let kept = read(&home.join(WATCH_FILE)).ok().flatten();
+    kept.map_or_else(Nameless::default, |kept| kept.nameless)
 }
 
 /// Whether what a file wrote in the boot `kept` names processes of the boot `now` (the module doc,

@@ -164,6 +164,14 @@
 //! before it. Open too is what a program does that it started before that start, and what it does where its
 //! hook waited in the spool.
 //!
+//! # How often it happens
+//!
+//! Each version of Claude Code that was tried names its process to every hook. One that does so no more would leave
+//! every session unknown, and the person refused in every terminal. So the watch counts the starts whose hook says
+//! that its harness names no process, or names one that can be no harness, and the first such act in each session of
+//! which a hook named a harness ([`Watched::none_named`]). The home keeps the count and the time of the last one
+//! ([`Nameless`]), over a restart of the system as well.
+//!
 //! # The records
 //!
 //! Claude Code keeps a record of each of its live processes in the profile, which names the
@@ -340,7 +348,7 @@ mod kept;
 
 #[cfg(test)]
 pub(crate) use keepers::tests::{record_of, write_record};
-pub use kept::WATCH_FILE;
+pub use kept::{WATCH_FILE, nameless};
 
 /// The header that names the process of the harness that ran a hook: its id on the node, in
 /// decimal digits without a sign or a leading zero.
@@ -521,6 +529,8 @@ pub struct Watched {
     /// The sessions whose last start named no harness. The watch holds none of them (the module doc, A
     /// start that names no harness).
     unnamed: BTreeMap<SessionId, Unnamed>,
+    /// How often a hook said that its harness names no process.
+    nameless: Nameless,
     /// When the last start of each session that it holds and that named its harness was fired.
     begun: BTreeMap<SessionId, Timestamp>,
     /// The last start of each session that named no harness and that came before the file of the home read, with
@@ -567,6 +577,15 @@ struct Naming {
     shown: Shown,
     /// Whether a hook named it, and not a record or a keeper alone.
     by_a_hook: bool,
+}
+
+/// How often a hook said that its harness names no process (the module doc, How often it happens).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Nameless {
+    /// How many such starts there were, with the first act of each session that says so.
+    pub hooks: u64,
+    /// When the last of them was fired.
+    pub last: Option<Timestamp>,
 }
 
 /// A start of a session that named no harness, the last of it.
@@ -630,6 +649,7 @@ impl Watched {
             sessions: BTreeMap::new(),
             spent: BTreeMap::new(),
             unnamed: BTreeMap::new(),
+            nameless: Nameless::default(),
             begun: BTreeMap::new(),
             unjudged: BTreeMap::new(),
             unjudged_acts: BTreeMap::new(),
@@ -721,9 +741,22 @@ impl Watched {
             }
         }
         if is_new {
+            self.none_named(fired);
             self.changed();
         }
         self.keep();
+    }
+
+    /// Counts a hook fired at `fired` that says that its harness names no process (the module doc, How often it
+    /// happens), and leaves the file to the call after it. Of one hook, which may say so by a start and by an act,
+    /// it takes the first word.
+    pub fn none_named(&mut self, fired: Timestamp) {
+        if self.nameless.last == Some(fired) {
+            return;
+        }
+        self.nameless.hooks = self.nameless.hooks.saturating_add(1);
+        self.nameless.last = self.nameless.last.max(Some(fired));
+        self.changed();
     }
 
     /// Takes each of `starts`, which a hook fired at `fired` reports and which names the process `id`, where
@@ -740,7 +773,10 @@ impl Watched {
             None => false,
             Some(Seen::Runs(process)) => match self.processes.role(process) {
                 Role::Harness => true,
-                Role::Other => false,
+                Role::Other => {
+                    self.none_named(fired);
+                    false
+                }
                 Role::Untold => return,
             },
             Some(Seen::Gone | Seen::Refused | Seen::Unanswered) => return,
@@ -2810,6 +2846,51 @@ mod tests {
         watched.started(&again, None, minute(11));
         watched.watch(&[session], 41, minute(12));
         assert!(!watched.knows(session), "a start after it");
+    }
+
+    /// Each start counts whose hook says that its harness names no process, or names one that is no harness, and so
+    /// does the first act that says so in a session of which a hook named a harness. What names no process
+    /// whichever harness it is counts for nothing, and neither does one that names its harness.
+    #[test]
+    fn the_starts_that_name_no_process_are_counted() {
+        for (hooks, count) in [
+            (
+                &[("startup", By::Nobody), ("PreToolUse", By::Nobody)][..],
+                1,
+            ),
+            (&[("startup", By::Process("44")), ("resume", By::Nobody)], 2),
+            (
+                &[
+                    ("startup", By::Process("41")),
+                    ("PreToolUse", By::Nobody),
+                    ("PreToolUse", By::Nobody),
+                ],
+                1,
+            ),
+            (&[("startup", By::Process("41")), ("resume", By::Nobody)], 1),
+            (
+                &[
+                    ("startup", By::Process("41")),
+                    ("PreToolUse", By::TheStatusLine),
+                    ("PreToolUse", By::TheKey),
+                    ("resume", By::TheSpool),
+                    ("PreToolUse", By::Process("41")),
+                ],
+                0,
+            ),
+        ] {
+            let mut story = Story::new();
+            let mut last = None;
+            for (at, (what, by)) in (1..).zip(hooks) {
+                let before = story.hubbed.hub.watched().nameless.hooks;
+                story.says(what, *by);
+                if story.hubbed.hub.watched().nameless.hooks > before {
+                    last = Some(minute(at));
+                }
+            }
+            let nameless = Nameless { hooks: count, last };
+            assert_eq!(story.hubbed.hub.watched().nameless, nameless, "{hooks:?}");
+        }
     }
 
     /// The times of the acts are held against those of the starts. A start that comes late and was fired between
