@@ -12,7 +12,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { scopeOf, decide, outputOf, macosOf, foundOnMacos, askQueue, pagesRead, sourcesIn, main as scopeMain, CI_WORKFLOW, MACOS_BUILDS, MACOS_UI, MACOS_PLAN, RESTORED_WHOLE, FORGE_LIMIT_MS } from "./scope.mjs";
 import { KEPT, profilesOf, prefixOf } from "./kept.mjs";
 import { affected, flagsOf, docFlagsOf, misplaced, PROGRAMS, PARTS, HIVE_PART, partOf, NONE } from "./crates.mjs";
-import { commands, nothingToMeasure, warnings, cover, told, annotation, read, testedOf } from "./cover.mjs";
+import { commands, nothingToMeasure, warnings, cover, told, annotation, read, testedOf, programs, PROGRAM_VARS } from "./cover.mjs";
 import { parseLcov, writeLcov, relative, byCrate, parseFloors, hold, outOfScope, untested } from "./coverage.mjs";
 import { APPROVED, MOVED, GONE, WRITERS, PERSON, FETCH_TRIES, NETWORK, namesOf, textOf, ticketFits, authorToAsk, fromHere, runOf, judgedLine, statusOf, onNetwork, fetchTried, unfetched } from "./gate.mjs";
 import { LEDGER, GOLDEN, SCHEMA, DOCUMENT, FORMATS } from "./frozen.mjs";
@@ -1519,6 +1519,42 @@ test("the tests and the report are two commands of cargo, each for the chosen cr
   assert.deepEqual(testedOf("1", "2", ["-p", "hive", "-p", "hive-vault"]), { slice: 1, slices: 2, crates: ["hive", "hive-vault"] });
   assert.deepEqual(testedOf("1", "1", []), { slice: 1, slices: 1, crates: [] });
   assert.deepEqual(testedOf("1", "1", ["--workspace"]), { slice: 1, slices: 1, crates: "all" });
+});
+
+test("a run that builds the tests of the kit tells every test where the programs of the kit are", () => {
+  const target = path.resolve("target");
+  const at = (name) => path.join(target, "llvm-cov-target", "debug", name);
+  const both = { HIVE_FAKE_HARNESS: at("hive-fake-harness"), HIVE_FAKE_CARRIER_PROGRAM: at("hive-fake-carrier") };
+  assert.deepEqual(programs(["--workspace"], target, {}, false), both);
+  assert.deepEqual(programs(["-p", "hive", "-p", "hive-testkit"], target, {}, false), both);
+  assert.equal(programs(["--workspace"], target, {}, true).HIVE_FAKE_HARNESS, at("hive-fake-harness.exe"));
+  // Cargo builds no program of the kit for the tests of the other crates.
+  assert.deepEqual(programs(["-p", "hive"], target, {}, false), {});
+  assert.deepEqual(programs([], target, {}, false), {});
+  // What the caller named stays as it is.
+  assert.deepEqual(programs(["--workspace"], target, { HIVE_FAKE_HARNESS: "/elsewhere/one" }, false), { HIVE_FAKE_CARRIER_PROGRAM: both.HIVE_FAKE_CARRIER_PROGRAM });
+  // Each variable is one that the kit reads, and each program one that it builds.
+  const kit = path.join(here, "../../crates/hive-testkit");
+  const manifest = fs.readFileSync(path.join(kit, "Cargo.toml"), "utf8");
+  const sources = ["src/fake/args.rs", "src/nodes/carrier/fake.rs"].map((file) => fs.readFileSync(path.join(kit, file), "utf8"));
+  assert.deepEqual(new Map(sources.map((text) => [text.match(/^pub const PROGRAM_VAR: &str = "(\w+)";$/m)[1], text.match(/^pub const PROGRAM: &str = "([\w-]+)";$/m)[1]])), PROGRAM_VARS);
+  for (const program of PROGRAM_VARS.values()) assert.ok(manifest.includes(`[[bin]]\nname = "${program}"\n`) || manifest.includes(`[[bin]]\r\nname = "${program}"\r\n`), program);
+});
+
+// The script starts `cargo` by its bare name, which on Windows finds a program alone and no script.
+test("the tests are started with the programs of the kit named, below the target folder that cargo says", { skip: process.platform === "win32" }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hive-cover-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(root, "cargo"), `#!/bin/sh\ncase "$1 $2" in\n"metadata --no-deps") echo '{"target_directory":"/away/target"}' ;;\n"llvm-cov nextest") echo "$HIVE_FAKE_HARNESS|$HIVE_FAKE_CARRIER_PROGRAM" > named ;;\nesac\n`, { mode: 0o755 });
+  const env = { ...process.env, PATH: `${root}${path.delimiter}${process.env.PATH}` };
+  for (const name of PROGRAM_VARS.keys()) delete env[name];
+  const named = (...tests) => {
+    const ran = spawnSync(process.execPath, [path.join(here, "cover.mjs"), "1", "1", "--workspace", "--tests", ...tests], { cwd: root, env, encoding: "utf8" });
+    assert.equal(ran.status, 0, ran.stderr);
+    return fs.readFileSync(path.join(root, "named"), "utf8").trim();
+  };
+  assert.equal(named("-p", "hive", "-p", "hive-testkit"), "/away/target/llvm-cov-target/debug/hive-fake-harness|/away/target/llvm-cov-target/debug/hive-fake-carrier");
+  assert.equal(named("-p", "hive-core"), "|");
 });
 
 test("a failing test fails the run, and a report with nothing to measure does not", () => {

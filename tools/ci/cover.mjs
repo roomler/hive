@@ -21,6 +21,13 @@
 // and the merge of the reports reads the crate as one with nothing to measure. Any other failure of
 // the report stays a failure.
 //
+// The tests of several crates run the programs of the test kit. Cargo builds them with the tests of
+// the kit, before the first test of the run starts, and the script tells the tests where they are
+// (`PROGRAM_VARS`). A test that is not told looks for the program itself, and takes the one that cargo
+// built only where no file under crates/ is newer. A measured process that a test starts without
+// LLVM_PROFILE_FILE writes its profile into the folder in which it runs, which may be there: every
+// later test then built the program anew, with all that it needs, until its bound ended the build.
+//
 // Every process of the shard that was built with coverage writes a profile as it ends, one file for
 // each process, and the report merges them all. A process that is killed while it writes its
 // profile, as a test that ends a process at its end can do, leaves a file that cannot be read: the
@@ -40,6 +47,20 @@ import { isMain } from "./main.mjs";
 
 export const REPORT = "target/lcov.info";
 export const TESTED = "target/tested.json";
+
+// The crate of the test kit, and the variables by which a test is told where a program of it is, each
+// with the program (crates/hive-testkit/src/fake/args.rs and src/nodes/carrier/fake.rs).
+const KIT = "hive-testkit";
+export const PROGRAM_VARS = new Map([["HIVE_FAKE_HARNESS", "hive-fake-harness"], ["HIVE_FAKE_CARRIER_PROGRAM", "hive-fake-carrier"]]);
+
+// Those variables, where the run builds the tests of the kit and so its programs, with cargo's target
+// folder `target`: cargo-llvm-cov builds into a folder of its own below it. A run without the kit is
+// told nothing, and neither is a variable set anew that the caller set.
+export function programs(tested, target, env = process.env, windows = process.platform === "win32") {
+  if (tested[0] !== "--workspace" && !tested.includes(KIT)) return {};
+  const at = (program) => path.join(target, "llvm-cov-target", "debug", `${program}${windows ? ".exe" : ""}`);
+  return Object.fromEntries([...PROGRAM_VARS].filter(([name]) => !env[name]).map(([name, program]) => [name, at(program)]));
+}
 
 // The words of the command line, read: `tested` is empty for the word `none` alone. Null where the
 // script was called wrongly.
@@ -120,14 +141,21 @@ if (isMain(import.meta.url)) {
   }
   const { shard, of, packages, tested } = asked;
   fs.rmSync(TESTED, { force: true });
-  const run = (argv, quiet) => {
-    const done = spawnSync("cargo", argv, { stdio: ["ignore", "inherit", quiet ? "pipe" : "inherit"], encoding: "utf8" });
+  const cargo = (argv, options) => {
+    const done = spawnSync("cargo", argv, { encoding: "utf8", ...options });
     if (done.error) {
       console.error(`cargo could not be started: ${done.error.message}`);
       process.exit(2);
     }
     return done;
   };
+  let named = {};
+  if (tested.length) {
+    const metadata = cargo(["metadata", "--no-deps", "--format-version", "1"], { stdio: ["ignore", "pipe", "inherit"], maxBuffer: 1 << 28 });
+    if (metadata.status !== 0) process.exit(metadata.status ?? 1);
+    named = programs(tested, JSON.parse(metadata.stdout).target_directory);
+  }
+  const run = (argv, quiet) => cargo(argv, { stdio: ["ignore", "inherit", quiet ? "pipe" : "inherit"], env: { ...process.env, ...named } });
   const { code, empty, stderr, warned } = cover(shard, of, packages, run, tested);
   if (stderr) process.stderr.write(stderr);
   if (warned) {
