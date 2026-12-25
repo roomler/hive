@@ -30,13 +30,15 @@ fn the_file_reads_as_it_is_shown() {
         })
     );
     assert_eq!(
-        Settings::read("large = 50000\n[policy]\ncontext = \"100%\""),
+        Settings::read("large = 1\n[policy]\ncontext = \"100%\""),
         Ok(Settings {
-            large: 50_000,
+            large: 1,
             on: false,
             context: Share::WHOLE,
         })
     );
+    let least = Settings::read("large = 50000\n[policy]\non = true");
+    assert_eq!(least.map(|settings| settings.large), Ok(LEAST));
 }
 
 /// A file that does not read leaves policy off, and says what is wrong with it.
@@ -44,6 +46,7 @@ fn the_file_reads_as_it_is_shown() {
 fn a_file_that_does_not_read_switches_nothing_on() {
     for (text, says) in [
         ("large = 0\n[policy]\non = true", "0 tokens"),
+        ("large = 49999\n[policy]\non = true", "50000 is the least"),
         ("[policy]\non = true\ncontext = \"0%\"", "\"0%\""),
         ("[policy]\non = true\ncontext = \"101%\"", "\"101%\""),
         ("[policy]\non = true\ncontext = \"60\"", "\"60\""),
