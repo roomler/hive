@@ -76,7 +76,9 @@
 //! `POST /daemon/stop` (`paths.rs`), so that it works alike on the three systems. A daemon that
 //! does not answer is not killed: the command says so and ends with 1. One that took the stop ends by
 //! itself once what it has under way is kept, which may take longer than the bound for a daemon that
-//! says nothing. So it is waited for up to a minute, and the command says so every ten seconds.
+//! says nothing. So it is waited for up to a minute, and the command says so every ten seconds. On
+//! Windows the starter of the home (`again.rs`) ends after its daemon, so it gets [`WAIT_MOST`] of its
+//! own from when the home is free, however long the daemon took.
 
 use std::fs;
 use std::io::{self, Write};
@@ -1092,7 +1094,8 @@ fn start_with(
 /// not answer is not killed: the command says so, and ends with 1. `pauses` waits between two looks.
 ///
 /// On Windows the starter of the home (`again.rs`) is told first, so that it starts no other daemon,
-/// whatever becomes of the stop. The stop is done once it has ended.
+/// whatever becomes of the stop. The stop is done once it has ended, for which it gets [`WAIT_MOST`]
+/// while the home is free.
 fn stop(
     home: &Path,
     pauses: &mut dyn FnMut(),
@@ -1107,7 +1110,8 @@ fn stop(
     };
     #[cfg(not(windows))]
     let mut starter = || None;
-    stop_beside(home, &mut starter, pauses, output, errors)
+    let mut seen = Watch::default();
+    stop_beside(home, &mut seen, &mut starter, pauses, output, errors)
 }
 
 /// What the look for the starter of a home found. Where the system does not let the command look, it says
@@ -1136,9 +1140,11 @@ pub struct Runs {
 /// `hive daemon stop` as [`stop`] says it. `starter` tells what starts the daemon again after a failure
 /// to start none any more, and says what runs while its process does: it ends once the daemon that it started
 /// has ended. Where the home is free and it runs still, its daemon may have been made just before it was
-/// told, and is asked to stop once it holds the home.
+/// told, and is asked to stop once it holds the home. `seen` is what the command saw of the daemon
+/// before, and takes what this wait sees.
 fn stop_beside(
     home: &Path,
+    seen: &mut Watch,
     starter: &mut dyn FnMut() -> Option<Runs>,
     pauses: &mut dyn FnMut(),
     output: &mut dyn Write,
@@ -1153,13 +1159,17 @@ fn stop_beside(
     let (mut left, mut young) = (None, false);
     let mut took = false;
     let mut why = asked_to_stop(home);
+    // The looks at a home that is held still by a daemon that took the stop, and those at one that is
+    // free while the starter runs still: it ends after its daemon, and gets a time of its own.
+    let (mut ending, mut going) = (0, 0);
     // A daemon that took the stop lets go of the lock of its home last. One that did not, and
     // holds the lock all the same, may be in its start or its stop: the wait gives it the time,
     // and a daemon in its start that writes its api.json meanwhile is asked then.
-    let mut seen = Watch::default();
-    // The looks at a home that is held still by a daemon that took the stop.
-    let mut ending = 0;
-    while seen.waits() || (why.is_none() && ending < looks_within(TOOK_MOST) && !seen.over()) {
+    while seen.waits()
+        || (!seen.over()
+            && ((why.is_none() && ending < looks_within(TOOK_MOST))
+                || (left.is_some() && going < looks_within(WAIT_MOST))))
+    {
         let stands = starting::word(home);
         let said = seen.takes(stands.as_ref(), 1);
         if let Some(word) = &stands {
@@ -1187,6 +1197,7 @@ fn stop_beside(
                     return ExitCode::SUCCESS;
                 }
                 young = true;
+                going += 1;
                 why = Some(NotAsked {
                     text: "it was only just started".to_owned(),
                     again: true,
@@ -1225,9 +1236,9 @@ fn stop_beside(
         });
         let _ = writeln!(
             errors,
-            "hive daemon stop: no daemon holds {}, and the process {starter}, which starts one again after a failure,{daemon} did not end within {} s. It starts none any more",
+            "hive daemon stop: no daemon holds {}, and the process {starter}, which starts one again after a failure,{daemon} did not end within {}. It starts none any more",
             home.display(),
-            WAIT_MOST.as_secs()
+            seen.within()
         );
         return ExitCode::FAILURE;
     }
@@ -1791,13 +1802,25 @@ mod tests {
         starter: &mut dyn FnMut() -> Option<Runs>,
         changes: &mut dyn FnMut(u128),
     ) -> (ExitCode, u128, String) {
+        stopped_after(&mut Watch::default(), home, starter, changes)
+    }
+
+    /// What a stop did as [`stopped_beside`] says it, by a command that saw `seen` before.
+    fn stopped_after(
+        seen: &mut Watch,
+        home: &Path,
+        starter: &mut dyn FnMut() -> Option<Runs>,
+        changes: &mut dyn FnMut(u128),
+    ) -> (ExitCode, u128, String) {
         let mut pauses = 0;
         let (mut output, mut errors) = (Vec::new(), Vec::new());
         let code = stop_beside(
             home,
+            seen,
             starter,
             &mut || {
                 pauses += 1;
+                assert!(pauses < 10_000, "the wait has no bound");
                 changes(pauses);
             },
             &mut output,
@@ -1836,6 +1859,98 @@ mod tests {
         let (code, pauses, said) = stopped_beside(home.folder(), &mut starter, &mut |_| ());
         assert_eq!((code, pauses), (ExitCode::SUCCESS, 2), "{said}");
         assert!(said.contains("no daemon runs in"), "{said}");
+    }
+
+    /// A starter ends after its daemon, so it gets the whole of its time once the home is free, also
+    /// where the daemon took longer to end than a silent one is waited for, or let go of the home at the
+    /// last look for one that did not take the stop. One that ends within that time leaves the stop done.
+    /// One that does not is said, after the time that the command names.
+    #[test]
+    fn a_starter_gets_its_time_after_a_daemon_that_was_slow_to_end() {
+        let took: &'static [&'static str] = &["202 Accepted"];
+        let refused: &'static [&'static str] = &["500 Internal Server Error"];
+        let (slow, last) = (2 * looks(), looks() - 1);
+        for (answers, frees, lasts, code, waited, says) in [
+            (took, slow, Some(5), ExitCode::SUCCESS, 5, "stopped in"),
+            (
+                took,
+                slow,
+                Some(looks() - 1),
+                ExitCode::SUCCESS,
+                looks() - 1,
+                "stopped in",
+            ),
+            (
+                took,
+                slow,
+                None,
+                ExitCode::FAILURE,
+                looks(),
+                "after a failure, did not end within 15 s. It starts none any more",
+            ),
+            (
+                refused,
+                last,
+                Some(5),
+                ExitCode::SUCCESS,
+                5,
+                "no daemon runs in",
+            ),
+            (
+                refused,
+                last,
+                None,
+                ExitCode::FAILURE,
+                looks(),
+                "after a failure, did not end within 15 s. It starts none any more",
+            ),
+        ] {
+            let home = Home::new("stop-slow").expect("a home of the test");
+            let mut lock = Some(HomeLock::take(home.folder()).expect("the lock of the home"));
+            let _took = answers_stops(home.folder(), answers);
+            let lives = std::cell::Cell::new(true);
+            let (ended, pauses, said) = stopped_beside(
+                home.folder(),
+                &mut || lives.get().then_some(runs(None)),
+                &mut |pause| {
+                    if pause == frees {
+                        drop(lock.take());
+                    }
+                    lives.set(lasts.is_none_or(|lasts| pause < frees + lasts));
+                },
+            );
+            assert_eq!((ended, pauses), (code, frees + waited), "{lasts:?}: {said}");
+            assert!(said.contains(says), "{lasts:?}: {said}");
+        }
+    }
+
+    /// The whole bound of a command ends the time of a starter too, and the command names that bound
+    /// then, and not a time that the starter did not get.
+    #[test]
+    fn a_starter_gets_no_time_beyond_the_whole_bound() {
+        let home = Home::new("stop-whole").expect("a home of the test");
+        let mut lock = Some(HomeLock::take(home.folder()).expect("the lock of the home"));
+        let _took = answers_stops(home.folder(), &["202 Accepted"]);
+        let left = 2 * looks() + 40;
+        let mut seen = Watch {
+            all: looks_within(WHOLE_MOST) - left,
+            ..Watch::default()
+        };
+        let (code, pauses, said) = stopped_after(
+            &mut seen,
+            home.folder(),
+            &mut || Some(runs(None)),
+            &mut |pause| {
+                if pause == 2 * looks() {
+                    drop(lock.take());
+                }
+            },
+        );
+        assert_eq!((code, pauses), (ExitCode::FAILURE, left), "{said}");
+        assert!(
+            said.contains("after a failure, did not end within 60 minutes."),
+            "{said}"
+        );
     }
 
     /// A stop that fails since a process holds the home has told the starter, and says so.
