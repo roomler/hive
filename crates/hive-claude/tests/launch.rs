@@ -44,6 +44,7 @@ use hive_claude::setup::launched::Launched;
 use hive_claude::setup::{Entries, Form, STATUS_WORDS};
 use hive_claude::steer::{DENIED, QUESTION_TOOL};
 use hive_core::clock::{SeededEntropy, SimulatedClock};
+use hive_core::cost::{MAX_EXACT, Money};
 use hive_core::event::permission::PermissionVerdict;
 use hive_core::event::session::CarryHow;
 use hive_core::event::{Data, EventId, EventKey, KindName, Source, permission};
@@ -115,6 +116,7 @@ fn palette() -> Vec<Arg> {
         | Arg::ForkSession
         | Arg::Model(_)
         | Arg::Effort(_)
+        | Arg::MaxBudget(_)
         | Arg::PermissionMode(_)
         | Arg::PermissionPromptStdio
         | Arg::Agents(_)
@@ -135,6 +137,7 @@ fn palette() -> Vec<Arg> {
         Arg::ForkSession,
         Arg::Model(dial("claude-opus-4-5")),
         Arg::Effort(dial("high")),
+        Arg::MaxBudget(Money::from_micros(2_500_000).unwrap()),
         Arg::PermissionPromptStdio,
         Arg::Agents(r#"{"reviewer":{"description":"Reviews"}}"#.into()),
         Arg::Agent(role("reviewer")),
@@ -331,6 +334,46 @@ fn the_effort_is_set_once_as_a_flag_and_by_no_variable() {
         [CONFIG_DIR, ANTHROPIC_CONFIG],
         "no variable is set but the profile and the folder of Anthropic profiles"
     );
+}
+
+/// However a session starts, the harness gets the whole cap once and as a plain number, a session without one
+/// gets no flag of it, and one that could spend nothing does not start.
+#[test]
+fn a_cap_is_given_to_the_harness_at_each_start_and_a_cap_of_nothing_starts_nothing() {
+    let definition = Definition::default();
+    let capped = |micros: Option<u64>| {
+        let mut launch = launch(Some("high"));
+        launch.cap = micros.map(|micros| Money::from_micros(micros).unwrap());
+        launch
+    };
+    for start in [
+        Start::New(id(NEW)),
+        Start::Resume(id(OLD)),
+        Start::Fork {
+            from: id(OLD),
+            id: id(NEW),
+        },
+    ] {
+        for (micros, said) in [
+            (1, "0.000001"),
+            (1_250_000, "1.250000"),
+            (2_000_000, "2.000000"),
+            (MAX_EXACT, "9007199254.740991"),
+        ] {
+            let words = planned(&capped(Some(micros)), &start, &definition).unwrap();
+            assert_eq!(values(&words, "--max-budget-usd"), [said], "{start:?}");
+        }
+        let words = planned(&capped(None), &start, &definition).unwrap();
+        assert!(
+            !words.iter().any(|word| word == "--max-budget-usd"),
+            "{words:?}"
+        );
+        assert_eq!(
+            planned(&capped(Some(0)), &start, &definition),
+            Err(Refused::NothingLeft),
+            "{start:?}"
+        );
+    }
 }
 
 #[test]
@@ -2181,6 +2224,45 @@ fn a_carry_over_resumes_forks_or_starts_fresh() {
             (NEW.to_owned(), String::new(), NEW.to_owned(), false),
         ]
     );
+}
+
+/// The process of a launch that names a cap is started with it in every way that a session starts: none runs
+/// without the cap that its launch names.
+#[test]
+fn no_session_whose_launch_names_a_cap_starts_without_it() {
+    let scratch = Scratch::new("control-cap");
+    let spawn = Recorder::reporting(Some(VERSION));
+    let control = control(&scratch, Arc::clone(&spawn));
+    let tested = token(VERSION);
+    let capped = || {
+        let mut launch = launch_in(&scratch);
+        launch.cap = Some(Money::from_micros(2_500_000).unwrap());
+        launch
+    };
+    let resumes = |fork| CarryOver::Resume {
+        launch: capped(),
+        from: id(OLD),
+        fork,
+    };
+    let fresh = CarryOver::Fresh {
+        launch: capped(),
+        how: CarryHow::Handoff,
+    };
+    control
+        .launch(capped(), &tested, Arc::new(Nowhere))
+        .unwrap();
+    for carry in [resumes(false), resumes(true), fresh] {
+        control.carry(carry, &tested, Arc::new(Nowhere)).unwrap();
+    }
+    let seen = spawn.seen();
+    let starts: Vec<&String> = (seen.iter())
+        .filter(|seen| seen.starts_with("start "))
+        .collect();
+    assert_eq!(starts.len(), 4, "{seen:#?}");
+    for start in starts {
+        let words: Vec<String> = start.split(' ').map(str::to_owned).collect();
+        assert_eq!(values(&words, "--max-budget-usd"), ["2.500000"], "{start}");
+    }
 }
 
 /// A brief that does not reach the process ends the process, and the launch fails.
@@ -4511,9 +4593,9 @@ fn a_launch_writes_its_connectors_for_its_user_alone_before_it_starts() {
     assert_eq!(fs::read_to_string(&file).unwrap(), other);
 }
 
-/// A fresh session whose brief is empty carries nothing over, and a fork that gives the new
-/// session the id of the one it forks would go on as that one: each is refused before the program
-/// is asked anything or a folder is made.
+/// A fresh session whose brief is empty carries nothing over, a fork that gives the new session the id of
+/// the one it forks would go on as that one, and a session with a cap of nothing could do nothing: each is
+/// refused before the program is asked anything or a folder is made.
 #[test]
 fn a_carry_over_that_carries_nothing_or_forks_itself_starts_nothing() {
     let scratch = Scratch::new("control-carry-refused");
@@ -4524,6 +4606,8 @@ fn a_carry_over_that_carries_nothing_or_forks_itself_starts_nothing() {
     empty.brief = String::new();
     let mut itself = launch_in(&scratch);
     itself.harness_id = Some(id(OLD));
+    let mut spent = launch_in(&scratch);
+    spent.cap = Some(Money::ZERO);
     for (carry, refused) in [
         (
             CarryOver::Fresh {
@@ -4539,6 +4623,14 @@ fn a_carry_over_that_carries_nothing_or_forks_itself_starts_nothing() {
                 fork: true,
             },
             Refused::ForkOfItself,
+        ),
+        (
+            CarryOver::Resume {
+                launch: spent,
+                from: id(OLD),
+                fork: false,
+            },
+            Refused::NothingLeft,
         ),
     ] {
         let error = control

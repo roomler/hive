@@ -7,6 +7,8 @@
 //! - the model and the effort of the placement, each set in one place, the flags `--model` and
 //!   `--effort`, and every variable that would override either removed from the environment of
 //!   the launched process only ([`env::OVERRIDES`]);
+//! - the most that the session may spend, where a budget holds it (`--max-budget-usd`): the harness
+//!   itself stops the session there, since no budget of Hive reaches into a turn that runs;
 //! - the login of the placement's account: the person's own login of the profile, or the key of an
 //!   API account in `ANTHROPIC_API_KEY` alone ([`env::Login`]);
 //! - the folder of Anthropic profiles (`ANTHROPIC_CONFIG_DIR`) set to the session's own, which holds
@@ -44,6 +46,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use hive_adapter::Launch;
+use hive_core::cost::Money;
 use hive_core::id::ExternalId;
 use hive_core::placement::{Placement, PlacementFields};
 
@@ -125,6 +128,8 @@ pub enum Refused {
     ForkOfItself,
     /// A fresh session carries its handoff or its pack as its brief, and the brief is empty.
     NoBrief,
+    /// The cap of the session is nothing, so it could start no request.
+    NothingLeft,
     /// The profile has not been set up for Hive (B12's setup), so its hooks would not report.
     NotSetUp,
     /// This settings file keeps Hive's hooks from running (`disableAllHooks`, or in the managed
@@ -184,6 +189,9 @@ impl fmt::Display for Refused {
             }
             Self::NoBrief => f.write_str(
                 "a fresh session carries its handoff or its pack as its brief, and the brief is empty",
+            ),
+            Self::NothingLeft => f.write_str(
+                "the budget that holds the session has nothing left, so the session could do nothing",
             ),
             Self::NotSetUp => {
                 f.write_str("the profile is not set up for Hive: run `hive setup claude` on it first")
@@ -353,8 +361,8 @@ pub fn native(program: &Path) -> Result<(), Refused> {
 ///
 /// It checks, in this order, and refuses at the first that fails: that the program is one
 /// that Hive starts ([`native`]); that every id is a UUID; that a fork gives a new id; that the
-/// definition renders the launch's role; that its connectors read as an MCP configuration; that
-/// the profile's settings are there, that every settings file that is there reads, that Hive's
+/// definition renders the launch's role; that its connectors read as an MCP configuration; that a
+/// cap leaves the session something to spend; that the profile's settings are there, that every settings file that is there reads, that Hive's
 /// setup stands in the profile's, that none sets an override, and that no settings file of the
 /// workspace sets `apiKeyHelper` ([`profile::check`]); that every flag renders
 /// ([`args::render`]); and that the command line stays within what Windows starts
@@ -387,6 +395,9 @@ pub fn plan(
     {
         return Err(Refused::Connectors);
     }
+    if launch.cap == Some(Money::ZERO) {
+        return Err(Refused::NothingLeft);
+    }
     profile::check(settings)?;
     let folder = folder(sessions, start.session());
     let mut args = vec![
@@ -398,6 +409,7 @@ pub fn plan(
     ];
     args.extend(start.args());
     args.extend(dials(&launch.placement));
+    args.extend(launch.cap.map(Arg::MaxBudget));
     args.push(Arg::PermissionMode(Mode::Default));
     args.push(Arg::PermissionPromptStdio);
     if let Some(role) = &definition.role {

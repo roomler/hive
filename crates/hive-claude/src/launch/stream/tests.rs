@@ -19,8 +19,8 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use super::{
-    ANOTHER_SESSION, NO_CALL, NO_SESSION, NO_TYPE, NOT_A_LINE, NOT_OPEN, Waiting, Waits,
-    init_version, limits, observe, observe_named, waits,
+    ANOTHER_SESSION, NO_CALL, NO_SESSION, NO_TYPE, NOT_A_LINE, NOT_OPEN, SPENT, Waiting, Waits,
+    init_version, limits, observe, observe_named, spent, waits,
 };
 use crate::adapter::{declaration, harness};
 
@@ -588,9 +588,18 @@ fn the_lines_that_the_hooks_say_give_no_event_and_are_named_as_not_read() {
             json!({ "type": "a_type_of_a_later_release" }),
             "a_type_of_a_later_release",
         ),
+        (
+            json!({ "type": "result", "subtype": "success", "session_id": SESSION }),
+            "result/success",
+        ),
+        (
+            json!({ "type": "result", "subtype": "error_max_budget_usd", "is_error": true, "session_id": SESSION }),
+            SPENT,
+        ),
     ] {
         let observed = observed(&line, &known);
         assert_eq!(observed.events, [], "{line}");
+        assert_eq!(spent(&observed), name == SPENT, "{line}");
         let point = ReportedName::from_reported(name).expect("a name");
         assert_eq!(
             observed.skipped,
