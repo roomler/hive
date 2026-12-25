@@ -490,6 +490,16 @@ const LISTS: &[List] = &[
     },
     List {
         page: "docs/concepts/event.md",
+        place: "the row of agent, column Carries",
+        form: Form::Text(
+            "A harness may say that its worker was stopped and not by whom: then `stopped_by` is `unknown` and the end names no actor",
+        ),
+        words: &[("`unknown`", "unknown")],
+        of: "StoppedBy",
+        values: values::<crate::event::agent::StoppedBy>,
+    },
+    List {
+        page: "docs/concepts/event.md",
         place: "the row of turn, column Carries",
         form: Form::Text(
             "why it ended, its `cause`: `finished`, `interrupted`, or its session ended under it, `session_ended`",

@@ -366,6 +366,49 @@ mod tests {
         assert_ne!(order(&no_time, &base), Ordering::Equal);
     }
 
+    /// The stop of a worker by nobody known, in the second version of `agent.finished`, is held before
+    /// every end of the worker in the first, whoever wrote it and whenever. So one that Hive wrote, and
+    /// that named who stopped the worker, would be lost to it, and the kind lets no writer make one.
+    #[test]
+    fn a_stop_by_nobody_known_is_held_before_every_earlier_version_of_the_end() {
+        let end = |source: &str, at: &str, version: u32, actor: Value, data: Value| {
+            let worker =
+                json!({"session": "019af81b-6c00-7707-8707-070707070710", "harness_id": "a11"});
+            let text = text(|e| {
+                e["kind"] = json!("agent.finished");
+                e["agent"] = json!("019af81b-6c00-7707-8707-070707070711");
+                e["source"] = json!(source);
+                e["at"] = json!(at);
+                e["version"] = json!(version);
+                e["actor"] = actor;
+                e["data"] = data;
+                e["data"]["worker"] = worker;
+            });
+            let read = ReadEvent::from_text(serde_json::from_str(&text).unwrap()).unwrap();
+            assert!(matches!(read, ReadEvent::Read(_)), "{text}");
+            text
+        };
+        let (before, after) = ("2026-12-07T09:00:00.000Z", "2026-12-07T11:00:00.000Z");
+        let rule = json!({"kind": "rule", "rule": "budget", "project": null});
+        for source in ["launch_stream", "transcript_import"] {
+            let unknown = json!({"outcome": "stopped", "stopped_by": "unknown"});
+            let unknown = end(source, after, 2, Value::Null, unknown);
+            for (from, actor, outcome) in [
+                ("hook", Value::Null, "done"),
+                ("launch_stream", Value::Null, "done"),
+                ("hive", rule.clone(), "stopped"),
+            ] {
+                let first = end(from, before, 1, actor, json!({"outcome": outcome}));
+                assert_eq!(order(&unknown, &first), Ordering::Less, "{source}, {from}");
+                assert_eq!(
+                    order(&first, &unknown),
+                    Ordering::Greater,
+                    "{source}, {from}"
+                );
+            }
+        }
+    }
+
     /// The six named sources come first, in their order, and every other source of the grammar
     /// after them by its name alone, a name that a later build may give a place of its own among
     /// them, such as `relay`, too. Whether this build reads a text changes nothing of it.

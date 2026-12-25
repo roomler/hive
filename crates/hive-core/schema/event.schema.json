@@ -180,7 +180,7 @@
           "$ref": "#/$defs/AgentId"
         },
         "data": {
-          "$ref": "#/$defs/agent.finished"
+          "$ref": "#/$defs/agent.finished.v1"
         },
         "kind": {
           "const": "agent.finished"
@@ -196,6 +196,38 @@
         },
         "version": {
           "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "run",
+        "agent"
+      ]
+    },
+    {
+      "properties": {
+        "agent": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "data": {
+          "$ref": "#/$defs/agent.finished"
+        },
+        "kind": {
+          "const": "agent.finished"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        },
+        "session": {
+          "type": "null"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 2
         }
       },
       "required": [
@@ -8860,6 +8892,16 @@
         }
       ]
     },
+    "StoppedBy": {
+      "description": "What a harness that says that its worker was stopped says of who did it. Serialised as\n`\"unknown\"`.",
+      "oneOf": [
+        {
+          "description": "The harness does not say who, so nobody knows.",
+          "type": "string",
+          "const": "unknown"
+        }
+      ]
+    },
     "SwarmName": {
       "description": "The name of a swarm: a team formation that a run can take, such as `feature-delivery`.",
       "type": "string",
@@ -9905,7 +9947,36 @@
       ]
     },
     "agent.finished": {
-      "description": "`agent.finished`: an agent ended, done, stopped or closed (`docs/concepts/agent.md`, the outer\nloop).\n\nAn agent that is done said so and the check behind it held. The actor is none, a person, an\nagent, a schedule or a rule. Where its `outcome` is `done`, the actor is none, a person, an\nagent, a schedule or a rule. Where its `outcome` is `stopped`, the actor is a person, an agent,\na schedule or a rule: who stopped it, such as a rule for a budget that ran out. Where its\n`outcome` is `closed`, the actor is none: its run closed while it was idle, and it ended by\nnobody's act.\n\nThe kind is keyed by its occurrence, as the start is. The end of a worker that a harness\nreported names the worker as the start does (`worker`), and its id is derived from that key, so\nthat a hook sent again writes nothing new. Hive writes the end of an agent that it started,\nwith no worker and a made id.\n\nNo event takes an end back on its own. A session of the agent that goes on, by\n`session.resumed` or by a later generation, takes back the agent's end and its run's, and only\nthe agent's where a template started the agent: the projection takes them back, and this event\nstays in the log as it was. Serialised as\n`{\"outcome\":\"done\",\"worker\":null}`.",
+      "description": "`agent.finished`: an agent ended, done, stopped or closed (`docs/concepts/agent.md`, the outer\nloop).\n\nAn agent that is done said so and the check behind it held. The actor is none, a person, an\nagent, a schedule or a rule. Where its `outcome` is `done`, the actor is none, a person, an\nagent, a schedule or a rule. Where its `outcome` is `stopped`, the actor is none, a person, an\nagent, a schedule or a rule: who stopped it, such as a rule for a budget that ran out, and none\nonly where its `stopped_by` says that nobody knows. Where its `outcome` is `closed`, the actor\nis none: its run closed while it was idle, and it ended by nobody's act.\n\nA harness can say that a worker of it was stopped and not by whom. The second version says that\n(`stopped_by`), of such a worker alone. Where its `stopped_by` is `unknown`, the actor is none:\nit may have been the person, a rule or an agent, and whoever shows the end says that nobody knows\nand puts nobody there. The end of an agent that Hive started always names who stopped it. Every\nother end is written in the first version, byte for byte as before the second.\n\nNo writer makes the end of a stopped worker of a harness that names its actor. Of the texts of one\nid the store holds the one of the latest version, before it asks the source, so the second version,\nwhich knows less, would take the place of such an end in the first, whoever wrote it. Who knows who\nstopped a worker writes it in a version after the second, which comes with its first writer, so that\nthe later version is always the one that knows more. Such an end in the first version is read as it\nstands.\n\nOne source can say that a worker is done and another that it was stopped, such as the hook and the\nstream of one session. Then the stop is held, by its version as by the order of those two sources,\nwhich is true of a worker that went on after it was done and was then stopped. A worker has one end\nunder its id, so the stop is held as well where the worker was stopped, went on under its id and was\nthen done. Whoever writes the second version has to settle that case.\n\nThe kind is keyed by its occurrence, as the start is. The end of a worker that a harness\nreported names the worker as the start does (`worker`), and its id is derived from that key, so\nthat a hook sent again writes nothing new. Hive writes the end of an agent that it started,\nwith no worker and a made id.\n\nNo event takes an end back on its own. A session of the agent that goes on, by\n`session.resumed` or by a later generation, takes back the agent's end and its run's, and only\nthe agent's where a template started the agent: the projection takes them back, and this event\nstays in the log as it was. Serialised as\n`{\"outcome\":\"done\",\"worker\":null}`, and in the second version as\n`{\"outcome\":\"stopped\",\"worker\":{\"session\":\"<id>\",\"harness_id\":\"a11\"},\"stopped_by\":\"unknown\"}`.",
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "description": "How the agent ended: it was stopped.",
+          "type": "string",
+          "const": "stopped"
+        },
+        "stopped_by": {
+          "description": "That nobody knows who stopped it, or `None` where the actor says who did, or where nobody\nstopped it. It stands only in the second version, which this build writes for an end that has\nit alone.",
+          "$ref": "#/$defs/StoppedBy"
+        },
+        "worker": {
+          "description": "The worker as the harness that started it names it, the key of this end, or `None` for an\nagent that Hive started.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Worker"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "outcome",
+        "worker",
+        "stopped_by"
+      ]
+    },
+    "agent.finished.v1": {
+      "description": "The first version of `agent.finished`, which this build writes for every end but that of a worker\nof which nobody knows who stopped it, and reads through the upcast of the second. Serialised as\n`{\"outcome\":\"done\",\"worker\":null}`.",
       "type": "object",
       "properties": {
         "outcome": {

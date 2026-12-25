@@ -14,7 +14,7 @@ Row `kind`. The current version of each kind of the ledger of kinds, by its gold
 | `account.profile_changed` | account, version 1 | [crates/hive-core/golden/account.profile_changed/v1.jsonl](../../crates/hive-core/golden/account.profile_changed/v1.jsonl) | tested |
 | `account.reordered` | account, version 1 | [crates/hive-core/golden/account.reordered/v1.jsonl](../../crates/hive-core/golden/account.reordered/v1.jsonl) | tested |
 | `account.skip_set` | account, version 1 | [crates/hive-core/golden/account.skip_set/v1.jsonl](../../crates/hive-core/golden/account.skip_set/v1.jsonl) | tested |
-| `agent.finished` | agent, version 1 | [crates/hive-core/golden/agent.finished/v1.jsonl](../../crates/hive-core/golden/agent.finished/v1.jsonl) | tested |
+| `agent.finished` | agent, version 2 | [crates/hive-core/golden/agent.finished/v2.jsonl](../../crates/hive-core/golden/agent.finished/v2.jsonl) | tested |
 | `agent.message_sent` | agent, version 1 | [crates/hive-core/golden/agent.message_sent/v1.jsonl](../../crates/hive-core/golden/agent.message_sent/v1.jsonl) | tested |
 | `agent.started` | agent, version 1 | [crates/hive-core/golden/agent.started/v1.jsonl](../../crates/hive-core/golden/agent.started/v1.jsonl) | tested |
 | `analysis.finding_recorded` | analysis, version 2 | [crates/hive-core/golden/analysis.finding_recorded/v2.jsonl](../../crates/hive-core/golden/analysis.finding_recorded/v2.jsonl) | tested |
