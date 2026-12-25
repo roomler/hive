@@ -27,7 +27,7 @@
 //! wrote. The text form is for the person and may change.
 //!
 //! The modules named below are folders that `plan/owners.toml` gives to blocks. Their lines stay.
-//! The module `leftover` is block B39's, whose check takes its line in the table of [`checks`].
+//! The module `leftover` is block B39's, whose check has its line in the table of [`checks`].
 
 pub mod leftover;
 
