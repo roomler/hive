@@ -1316,6 +1316,22 @@ pub(crate) const TABLE: &[Row] = &[
         Keying::Unkeyed,
         &[By::Person],
     ),
+    (
+        "account.skip_set",
+        Depth::Installation,
+        Depth::Installation,
+        Who::Needed,
+        Keying::Unkeyed,
+        &[By::Person],
+    ),
+    (
+        "account.reordered",
+        Depth::Installation,
+        Depth::Installation,
+        Who::Needed,
+        Keying::Unkeyed,
+        &[By::Person],
+    ),
 ];
 
 /// A case where a field of a kind's data narrows its actor: the kind, the field, the values it

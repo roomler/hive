@@ -12,6 +12,8 @@ Row `kind`. The current version of each kind of the ledger of kinds, by its gold
 |---|---|---|---|
 | `account.limit_observed` | account, version 1 | [crates/hive-core/golden/account.limit_observed/v1.jsonl](../../crates/hive-core/golden/account.limit_observed/v1.jsonl) | tested |
 | `account.profile_changed` | account, version 1 | [crates/hive-core/golden/account.profile_changed/v1.jsonl](../../crates/hive-core/golden/account.profile_changed/v1.jsonl) | tested |
+| `account.reordered` | account, version 1 | [crates/hive-core/golden/account.reordered/v1.jsonl](../../crates/hive-core/golden/account.reordered/v1.jsonl) | tested |
+| `account.skip_set` | account, version 1 | [crates/hive-core/golden/account.skip_set/v1.jsonl](../../crates/hive-core/golden/account.skip_set/v1.jsonl) | tested |
 | `agent.finished` | agent, version 1 | [crates/hive-core/golden/agent.finished/v1.jsonl](../../crates/hive-core/golden/agent.finished/v1.jsonl) | tested |
 | `agent.message_sent` | agent, version 1 | [crates/hive-core/golden/agent.message_sent/v1.jsonl](../../crates/hive-core/golden/agent.message_sent/v1.jsonl) | tested |
 | `agent.started` | agent, version 1 | [crates/hive-core/golden/agent.started/v1.jsonl](../../crates/hive-core/golden/agent.started/v1.jsonl) | tested |
@@ -180,7 +182,7 @@ Row `command`. Each command of the table of commands that is in the binary, by i
 | `preflight` | phase 3, B45 | none | none | waits for B45 |
 | `proposals` | phase 2, B37 | none | none | waits for B37 |
 | `related` | phase 5, B64 | none | none | waits for B64 |
-| `rotate` | phase 2, B35 | none | none | waits for B35 |
+| `rotate` | phase 2, B35 | none | [crates/hive/tests/canary.rs](../../crates/hive/tests/canary.rs) | waits for B35 |
 | `router` | phase 1, B19 | none | [crates/hive/src/cli/mod.rs](../../crates/hive/src/cli/mod.rs) | tested |
 | `rules` | phase 1, B28 | none | [crates/hive/src/cli/rules/tests.rs](../../crates/hive/src/cli/rules/tests.rs) | tested |
 | `run` | phase 3, B43 | none | [crates/hive/src/cli/status/mod.rs](../../crates/hive/src/cli/status/mod.rs) | waits for B43 |

@@ -2805,6 +2805,74 @@
         "data",
         "actor"
       ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "$ref": "#/$defs/Actor"
+        },
+        "agent": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/account.skip_set"
+        },
+        "kind": {
+          "const": "account.skip_set"
+        },
+        "run": {
+          "type": "null"
+        },
+        "session": {
+          "type": "null"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "actor"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "$ref": "#/$defs/Actor"
+        },
+        "agent": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/account.reordered"
+        },
+        "kind": {
+          "const": "account.reordered"
+        },
+        "run": {
+          "type": "null"
+        },
+        "session": {
+          "type": "null"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "actor"
+      ]
     }
   ],
   "required": [
@@ -9144,6 +9212,65 @@
       "additionalProperties": false,
       "required": [
         "harness"
+      ]
+    },
+    "account.reordered": {
+      "description": "`account.reordered`: the person changed the order of their accounts.\n\nThe order itself stands in the accounts file, which is where it is read. The event records who\nchanged it, when, and what it was. It is a command. The actor is a person: no agent, rule or\nschedule changes the order. The kind has no key: Hive writes it once, as it takes the command.\nSerialised as\n`{\"order\":[\"<id>\",\"<other id>\"],\"before\":[\"<other id>\",\"<id>\"]}`.",
+      "type": "object",
+      "properties": {
+        "before": {
+          "description": "The same accounts in the order before.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AccountId"
+          },
+          "minItems": 2,
+          "uniqueItems": true
+        },
+        "order": {
+          "description": "The accounts of the person's list in the new order, each once.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AccountId"
+          },
+          "minItems": 2,
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "order",
+        "before"
+      ]
+    },
+    "account.skip_set": {
+      "description": "`account.skip_set`: the person leaves an account of their list out for a while, or takes that back.\n\nThe newest one of an account holds. A skipped account takes no new session and no agent moves to it.\nIt is a command. The actor is a person: no agent, rule or schedule skips an account. The kind has no\nkey: Hive writes it once, as it takes the command. Serialised as `{\"account\":\"<id>\",\"skipped\":true,\"until\":\"...\"}`.",
+      "type": "object",
+      "properties": {
+        "account": {
+          "description": "The account, which is one of the person's list.",
+          "$ref": "#/$defs/AccountId"
+        },
+        "skipped": {
+          "description": "Whether it is skipped from here on. `false` takes a skip back, and changes nothing where the\naccount was not skipped.",
+          "type": "boolean"
+        },
+        "until": {
+          "description": "When the skip ends by itself, or `None` where it lasts until the person takes it back. A skip\nthat is taken back has no end.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "account",
+        "skipped"
       ]
     },
     "agent.finished": {
