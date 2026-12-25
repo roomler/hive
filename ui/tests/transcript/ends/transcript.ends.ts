@@ -118,6 +118,14 @@ const atEnd = (tab: Tab, id: string): Promise<void> =>
 /** Waits until the stream has caught up: what the mock gives to open streams alone reaches the page from then on. */
 const live = (tab: Tab): Promise<void> => tab.waitFor(() => document.querySelector(".conversation .stream")?.textContent === "New lines come by themselves.", null);
 
+/** Waits until what stands over the items has come: whose conversation it is and the title of the session, each
+ * of which comes in a request of its own. Between the coming of one and the next frame, in which the page makes
+ * up for it, a look finds each row lower. */
+const headed = async (tab: Tab): Promise<void> => {
+  await tab.wait(".conversation .about .of");
+  await tab.wait(".conversation .about .titled .text");
+};
+
 /** Scrolls by `by` pixels as a turn of the wheel does, whose frame is drawn before the next one, and waits
  * until rows are drawn from the top of the window to its foot. */
 async function scrollBy(tab: Tab, by: number): Promise<void> {
@@ -217,9 +225,7 @@ test("a person who scrolled up is not pulled down, is told of what came, and goe
   await within(400, async (running, tab) => {
     await open(running, tab);
     await atEnd(tab, await lastOf(running));
-    // The line that says whose conversation it is comes after the items. It stands above them, and between
-    // its coming and the next frame, in which the page makes up for it, a look finds each row lower.
-    await tab.wait(".conversation .about .of");
+    await headed(tab);
     await scrollBy(tab, -1_500);
     await scrollBy(tab, -40);
     const before = await seen(tab);
@@ -241,7 +247,7 @@ test("the key End goes to the end as the button does and the key Home to the top
   await within(400, async (running, tab) => {
     await open(running, tab);
     await atEnd(tab, await lastOf(running));
-    await tab.wait(".conversation .about .of");
+    await headed(tab);
     /** The key brings the end into sight, the count below is gone, and the page follows from there. */
     const end = async (key: string): Promise<void> => {
       await tab.press(key);
@@ -809,8 +815,6 @@ test("a line that comes to a conversation of thousands draws that line, and no m
     // From the end straight to the top, where what stands there stays: nothing comes above it by itself.
     const asked = (): number => tab.requests().filter((sent) => sent.target.includes("before=")).length;
     assert.equal(asked(), 0);
-    // Whose conversation it is comes in a request of its own, and stands above the list.
-    await tab.wait(".conversation .of");
     await scrollBy(tab, -1_000_000);
     assert.deepEqual([asked(), (await seen(tab)).scrolled], [0, 0]);
     // Up through the pages until the page holds thousands of items, and to the end again.
@@ -850,12 +854,40 @@ test("a line that comes to a conversation of thousands draws that line, and no m
   });
 });
 
+test("a page at its very top stays there while the title of the session comes, and shows it", async () => {
+  await within(400, async (running, tab) => {
+    await open(running, tab);
+    await atEnd(tab, await lastOf(running));
+    await headed(tab);
+    /** Takes the title out of the page or puts it there, as the answer that brings it does, and waits until the page made up for it. */
+    const titled = (shown: boolean): Promise<void> =>
+      tab.run(`new Promise((done) => {
+        document.querySelector(".conversation .titled").style.display = "${shown ? "" : "none"}";
+        requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => done(null))));
+      })`);
+    await titled(false);
+    await scrollBy(tab, -1_000_000);
+    const top = await seen(tab);
+    await titled(true);
+    const after = await seen(tab);
+    assert.deepEqual([top.scrolled, after.scrolled], [0, 0]);
+    assert.ok(after.at > top.at + 10, `the title stands over the rows: the first stood at ${top.at} and stands at ${after.at}`);
+    // A person who left the top by a little keeps the row where it is.
+    await titled(false);
+    await scrollBy(tab, 10);
+    const left = await seen(tab);
+    await titled(true);
+    const kept = await seen(tab);
+    assert.ok(kept.scrolled > 10 && Math.abs(kept.at - left.at) <= 1, `the row moved from ${left.at} to ${kept.at}`);
+  });
+});
+
 test("a person who reads further up loses no line however much comes, and the oldest go once they are at the end again", async () => {
   await within(60, async (running, tab) => {
     await open(running, tab);
     await atEnd(tab, await lastOf(running));
     await live(tab);
-    await tab.wait(".conversation .about .of");
+    await headed(tab);
     for (let step = 0; step < 3; step += 1) {
       await tell(running, "append 1500");
       await atEnd(tab, await lastOf(running));

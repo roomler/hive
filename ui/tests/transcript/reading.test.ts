@@ -140,6 +140,28 @@ test("the row under the eye stays where it is while older lines come above it an
   }
 });
 
+test("a page at its very top stays there while a line comes over the list, and older lines leave the row in sight where it was", () => {
+  const page = new Page(200);
+  page.scroll(-1_000_000);
+  assert.equal(page.y, 0);
+  for (const by of [25, 40, -25]) {
+    page.reshapes(by, 0);
+    page.draw();
+    assert.equal(page.y, 0, `${by} pixels over the list`);
+  }
+  // Where the first row stands in the window, with what stands over the list now.
+  const at = page.start() + page.reading.heights.top(0);
+  page.comes(50, 0);
+  assert.ok(Math.abs(page.start() + page.reading.heights.top(0) - at) < 1, "older lines come above the row in sight");
+  assert.ok(page.y > 1_000);
+  // A person who left the top, by however little, keeps the row where it is.
+  page.scroll(-1_000_000);
+  page.scroll(10);
+  page.reshapes(25, 0);
+  page.draw();
+  assert.equal(page.y, 35);
+});
+
 test("the row under the eye stays where it is while a row comes between two others, above it or below it", () => {
   const page = new Page(300);
   page.scroll(-6_000);

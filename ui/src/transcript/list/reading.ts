@@ -10,6 +10,9 @@
 // - **Elsewhere it stands still.** The row at the top of the window, and how far into it the window
 //   starts, is the place of the person. Whatever comes above or below it, and whatever turns out higher
 //   than it was taken to be, the page is moved so that this row stays where it was.
+// - **At the very top it stays at the top.** A person there reads what stands over the list. A line that comes
+//   there, as the title of the session, whose answer comes when it comes, pushes the list down, and hides nothing
+//   above the window. Older rows still come above the row in sight, and leave it where it was.
 //
 // - **A jump holds.** A key or the button goes to the start or the end at once, while a glide of the browser may
 //   still run from the key before, which nothing here can stop. So a step that leads away from there is not
@@ -133,7 +136,7 @@ export class Reading {
 
   /** Moves the page to where the person reads, after the rows were drawn or changed their heights. */
   settle(port: Port): void {
-    const atStart = this.#held === "start";
+    const atStart = this.#held === "start" || this.#atTop(port);
     const wanted = this.follows ? port.scrolled() + port.below() : atStart ? 0 : port.scrolled() + port.start() + this.#place();
     if (Math.abs(wanted - port.scrolled()) >= 1) port.to(wanted);
     this.#last = port.scrolled();
@@ -176,6 +179,11 @@ export class Reading {
   /** Goes to the start of a row, where it starts above the window: as one that was folded. */
   toRow(row: number): void {
     if (this.#at.row === row && this.#at.into > 0) this.#at = { row, into: 0 };
+  }
+
+  /** Whether the page stands at its very top, over the first row, and no row came before that one. */
+  #atTop(port: Port): boolean {
+    return port.scrolled() <= 0 && this.#at.into < 0 && this.#at.row === this.heights.first;
   }
 
   /** The place of the person, from the start of the list. The window may start above the list. */
