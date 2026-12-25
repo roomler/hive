@@ -353,7 +353,7 @@ timer.fired /timer TimerId
 timer.cancelled /job JobName definition of a job of Hive's own, which the build defines
 timer.cancelled /timer TimerId
 session.prompted /body BodyRef label
-session.prompted /prompt ExternalId join turn.started /harness_id
+session.prompted /prompt ExternalId join turn.started /harness_id, session.prompt_reached /harness_id
 session.given /about EventId
 session.given /on(started)/permission_mode ExternalId label
 session.given /on(started)/servers/# ExternalId label
@@ -414,3 +414,4 @@ task.item_unchecked /tick EventId
 account.skip_set /account AccountId
 account.reordered /before/# AccountId
 account.reordered /order/# AccountId
+session.prompt_reached /harness_id ExternalId join session.prompted /prompt

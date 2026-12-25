@@ -571,10 +571,11 @@ impl StatusRead {
 /// follow-up, before it sends it. The actor is none, a person, an agent, a schedule or a rule:
 /// who prompted, and none where a step of a workflow or the run itself gave the brief of a first
 /// generation. The prompt names the id that Hive gave the harness for it, where the harness takes
-/// one, and the harness reports the turn that the prompt starts under that id, so that a reader
-/// joins the turn to its prompt by id and never by its place. The text is a body, which passed the
-/// door of the sanitizer for what Hive sends into a harness, or the person typed it. The kind has
-/// no key and a made id. Serialised as `{"prompt":"prompt-01","body":"sha256:..."}`.
+/// one, by which a reader joins to it that it reached the session (`session.prompt_reached`), and
+/// the turn that it starts where the harness names the turn by that id, and never by its place. The
+/// text is a body, which passed the door of the sanitizer for what Hive sends into a harness, or
+/// the person typed it. The kind has no key and a made id. Serialised as
+/// `{"prompt":"prompt-01","body":"sha256:..."}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Prompted {
@@ -597,6 +598,38 @@ impl Prompted {
     /// A prompt with its text, under the id that Hive gave the harness for it.
     pub fn new(prompt: Option<ExternalId>, body: BodyRef) -> Self {
         Self { prompt, body }
+    }
+}
+
+/// `session.prompt_reached`: a prompt that Hive gave a live session reached it, as the harness
+/// itself said.
+///
+/// A harness that takes an id with a prompt gives the prompt back under that id when the agent
+/// takes it in, and this is that sign. It is written for a prompt that Hive gave the session, and
+/// for no other. The time is that at which it came back, and not that at which it was sent: a prompt
+/// that comes while a turn runs waits in the harness, the turn that runs takes it in, and no turn
+/// begins with it. So the envelope names the session and no turn, and no actor, since who prompted
+/// is on `session.prompted`, which a reader joins by the id in the same session. A prompt without
+/// this event was handed over and no more, and nothing says that it was lost. Its id is derived
+/// from the session and the id of the prompt, so a line that a source reads again gives the same
+/// event. Serialised as `{"harness_id":"prompt-01"}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PromptReached {
+    /// The id under which the harness gave the prompt back: the one that Hive gave it with the
+    /// prompt.
+    pub harness_id: ExternalId,
+}
+
+impl Kind for PromptReached {
+    const NAME: &'static str = "session.prompt_reached";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Session, Depth::Session);
+    const WHO: Who = Who::Absent;
+    const KEYING: Keying = Keying::Occurrence;
+
+    fn key(&self) -> Option<&ExternalId> {
+        Some(&self.harness_id)
     }
 }
 
@@ -815,6 +848,37 @@ mod tests {
             Depth::Session,
         ));
         assert_eq!(nobody.unwrap_err(), EventError::NoActor);
+    }
+
+    /// The sign that a prompt reached its session has the id of the session and of the prompt, so
+    /// that a line read again gives no second event, and names nobody and no turn.
+    #[test]
+    fn a_prompt_reaches_its_session_once() {
+        let reached = |id: &str, actor: &str, depth| {
+            let data = r#"{"harness_id":"prompt-01"}"#;
+            read(&text(id, "session.prompt_reached", data, actor, depth))
+        };
+        let read_back = reached(EVENT, "null", Depth::Session).unwrap();
+        let fields = read_back.into_fields();
+        let key = fields.key().expect("a prompt that reached has a key");
+        assert_eq!(Some(key.session), fields.session);
+        let made = |id| {
+            EventFields {
+                id,
+                ..fields.clone()
+            }
+            .check()
+        };
+        assert_eq!(made(EventId::derived(&key)), Ok(()));
+        assert_eq!(made(fields.id), Err(EventError::Id));
+        assert_eq!(
+            reached(EVENT, PERSON, Depth::Session).unwrap_err(),
+            EventError::Actor
+        );
+        assert_eq!(
+            reached(EVENT, "null", Depth::Turn).unwrap_err(),
+            EventError::TooDeep
+        );
     }
 
     /// What a session was given is a report on its start, by no actor, in which a list names each

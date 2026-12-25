@@ -72,6 +72,7 @@ Row `kind`. The current version of each kind of the ledger of kinds, by its gold
 | `session.interrupted` | session, version 1 | [crates/hive-core/golden/session.interrupted/v1.jsonl](../../crates/hive-core/golden/session.interrupted/v1.jsonl) | tested |
 | `session.launched` | session, version 1 | [crates/hive-core/golden/session.launched/v1.jsonl](../../crates/hive-core/golden/session.launched/v1.jsonl) | tested |
 | `session.met` | session, version 1 | [crates/hive-core/golden/session.met/v1.jsonl](../../crates/hive-core/golden/session.met/v1.jsonl) | tested |
+| `session.prompt_reached` | session, version 1 | [crates/hive-core/golden/session.prompt_reached/v1.jsonl](../../crates/hive-core/golden/session.prompt_reached/v1.jsonl) | tested |
 | `session.prompted` | session, version 1 | [crates/hive-core/golden/session.prompted/v1.jsonl](../../crates/hive-core/golden/session.prompted/v1.jsonl) | tested |
 | `session.reported` | session, version 1 | [crates/hive-core/golden/session.reported/v1.jsonl](../../crates/hive-core/golden/session.reported/v1.jsonl) | tested |
 | `session.resumed` | session, version 1 | [crates/hive-core/golden/session.resumed/v1.jsonl](../../crates/hive-core/golden/session.resumed/v1.jsonl) | tested |

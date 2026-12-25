@@ -454,6 +454,8 @@ kinds! {
     AccountSkipSet(account::SkipSet),
     /// `account.reordered`
     AccountReordered(account::Reordered),
+    /// `session.prompt_reached`
+    SessionPromptReached(session::PromptReached),
     ; tests:
     /// `probe.made`, in its second version, which the tests read from its first by its upcast.
     Probe(tests::Probe),

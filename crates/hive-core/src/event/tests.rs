@@ -1332,6 +1332,14 @@ pub(crate) const TABLE: &[Row] = &[
         Keying::Unkeyed,
         &[By::Person],
     ),
+    (
+        "session.prompt_reached",
+        Depth::Session,
+        Depth::Session,
+        Who::Absent,
+        Keying::Occurrence,
+        &[By::Nobody],
+    ),
 ];
 
 /// A case where a field of a kind's data narrows its actor: the kind, the field, the values it
@@ -1800,6 +1808,7 @@ const KEYED_FIELDS: &[(&str, &[&str])] = &[
     ("model_request.refused", &["harness_id"]),
     ("model_request.fell_back", &["harness_id", "from", "to"]),
     ("skill.loaded", &["harness_id", "skill"]),
+    ("session.prompt_reached", &["harness_id"]),
 ];
 
 #[test]

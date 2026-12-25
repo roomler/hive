@@ -1452,6 +1452,7 @@ fn subject(data: &Data) -> Option<Named> {
         | Data::SessionCompacted(_)
         | Data::SessionStatusRead(_)
         | Data::SessionPrompted(_)
+        | Data::SessionPromptReached(_)
         | Data::SessionInterrupted(_)
         | Data::TurnStarted(_)
         | Data::TurnEnded(_)

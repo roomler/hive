@@ -584,8 +584,11 @@ fn reported_name_schema(_: &mut SchemaGenerator) -> Schema {
     crate::schema::text(&format!("^{word}(?: {word})*$"), 1, ReportedName::MAX_LEN)
 }
 
-/// Whether a character is one of [`HIDDEN`].
-fn is_hidden(c: char) -> bool {
+/// Whether a character is one that no screen shows, or that moves the text around it: a control, a
+/// mark of direction, a joiner, a space other than the plain one, and the rest of the table by which
+/// a reported name is held. A text that somebody else wrote is shown with none of them, by this one
+/// table.
+pub fn is_hidden(c: char) -> bool {
     HIDDEN
         .binary_search_by(|&(first, last)| {
             if last < c {
