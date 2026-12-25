@@ -1992,6 +1992,409 @@ fn a_confirmation_is_refused_while_the_process_of_any_live_session_is_not_known(
     }
 }
 
+/// The processes of a system that started as long ago as the case says, whose harnesses all run.
+struct StartedAgo(std::sync::Mutex<Option<std::time::Duration>>);
+
+impl StartedAgo {
+    /// The system that started `ago` milliseconds ago, or that does not say.
+    fn of(ago: Option<u64>) -> Arc<Self> {
+        let system = Self(std::sync::Mutex::new(None));
+        system.now(ago);
+        Arc::new(system)
+    }
+
+    /// From now on it started `ago` milliseconds ago.
+    fn now(&self, ago: Option<u64>) {
+        *self.0.lock().expect("the time of the case") = ago.map(std::time::Duration::from_millis);
+    }
+}
+
+impl Processes for StartedAgo {
+    fn process(&self, id: u32) -> Seen {
+        Seen::Runs(Process { id, made: 1 })
+    }
+
+    fn role(&self, _: Process) -> Role {
+        Role::Harness
+    }
+
+    fn shown(&self, _: Process) -> Shown {
+        Shown::Open
+    }
+
+    fn up_for(&self) -> Option<std::time::Duration> {
+        *self.0.lock().expect("the time of the case")
+    }
+}
+
+/// The process of a harness of which the system says what the case says.
+struct SystemSays(std::sync::Mutex<Seen>, Shown);
+
+impl SystemSays {
+    /// From now on the system says `seen`.
+    fn now(&self, seen: Seen) {
+        *self.0.lock().expect("the word of the case") = seen;
+    }
+}
+
+impl Processes for SystemSays {
+    fn process(&self, _: u32) -> Seen {
+        *self.0.lock().expect("the word of the case")
+    }
+
+    fn role(&self, _: Process) -> Role {
+        Role::Harness
+    }
+
+    fn shown(&self, _: Process) -> Shown {
+        self.1
+    }
+}
+
+/// The time `ms` after the start of the case.
+fn at(ms: u64) -> Timestamp {
+    Timestamp::from_unix_millis((T0 + ms).try_into().expect("a time")).expect("a time")
+}
+
+/// Starts the daemon again: the watch of `hubbed` holds what the file of `home` says, and asks
+/// `system`.
+fn starts_again(
+    hubbed: &Hubbed,
+    home: &Home,
+    system: &Arc<impl Processes + 'static>,
+    clock: &SimulatedClock,
+) {
+    let (said, _lines) = crate::daemon::diagnostics::Diagnostics::new();
+    let system = (
+        Arc::clone(system) as Arc<dyn Processes>,
+        Some(uuid::Uuid::from_u128(0x5a)),
+    );
+    *hubbed.hub.watched() =
+        crate::daemon::watch::Watched::kept_in(home.folder(), system, clock, &said);
+}
+
+/// Whether a launch by a program that belongs to no session is refused now, and a prompt into the
+/// one session. A rotation and the return to a session start one as well, and are judged as a launch is.
+fn refused_to_nobody(hubbed: &Hubbed) -> (bool, bool) {
+    use crate::daemon::holder::Whose;
+    use crate::daemon::inbox::sender::{Commanded, Persons};
+    use hive_api::contract::door::Asked;
+    use hive_core::id::AgentId;
+
+    let started = of_kind(hubbed, "session.started");
+    let session = started[0]["session"].as_str().expect("the session");
+    let host = format!("127.0.0.1:{PORT}");
+    let headers = [("Host", host.as_str()), ("Authorization", &hubbed.token)];
+    let refused = |path: &str| {
+        let asked = Asked {
+            method: "POST",
+            path,
+            headers: &headers,
+        };
+        // As the socket does, which has the records of the keepers read.
+        hubbed.hub.asks_whose(&asked, b"").expect("it is asked");
+        let refused = hubbed.hub.not_the_persons(&asked, Whose::NoSession);
+        refused.is_some()
+    };
+    let launch = refused("/v1/sessions");
+    let one = session.parse().expect("an id");
+    let agent = AgentId::new(Timestamp::MIN, [8; RANDOM_BYTES]);
+    for command in [
+        Commanded::Launch,
+        Commanded::Rotate(agent),
+        Commanded::Continue(one),
+    ] {
+        let unheld = hubbed.hub.unheld(Persons::Command(command));
+        assert_eq!(!unheld.is_empty(), launch, "{command:?}");
+    }
+    (launch, refused(&format!("/v1/sessions/{session}/prompt")))
+}
+
+/// A session whose last event lies before the start of the system runs no more, so it holds up no
+/// launch, whatever nobody knows of its process. One of a later event does, and so does each where
+/// the system does not say when it started. A prompt into that session is refused in each case, as
+/// before.
+#[test]
+fn a_session_of_before_the_start_of_the_system_holds_up_no_launch() {
+    let (mut hubbed, clock) = hubbed(true, None);
+    // Its last event is 20 ms after the start of the case.
+    asks_by(&mut hubbed, None);
+    clock.set(at(600_000));
+    // The daemon started a moment ago, so its watch heard of no session yet.
+    let mut started = |ago: Option<u64>| {
+        hubbed.hub.watch_with(StartedAgo::of(ago));
+        refused_to_nobody(&hubbed)
+    };
+    assert_eq!(started(None), (true, true), "the system does not say");
+    assert_eq!(
+        started(Some(700_000)),
+        (true, true),
+        "long before the session"
+    );
+    assert_eq!(started(Some(599_980)), (true, true), "at its last event");
+    assert_eq!(
+        started(Some(599_979)),
+        (false, true),
+        "after its last event"
+    );
+    let call = r#","tool_name":"Bash","tool_use_id":"toolu_02","tool_input":{}"#;
+    post_by(&mut hubbed, 599_990, 4, "PreToolUse", call, None);
+    assert_eq!(refused_to_nobody(&hubbed), (true, true), "it went on since");
+}
+
+/// Some hooks write no event by which a session goes on, as the start of one under an id that the log
+/// holds. The session runs all the same, so from such a hook on it holds up a launch, also where the
+/// hook waited in the spool. One that was fired before the start of the system says nothing of now.
+#[test]
+fn a_session_that_a_hook_named_since_the_start_of_the_system_holds_up_a_launch() {
+    let worker = r#","agent_id":"w1","agent_type":"Explore""#;
+    for (point, more) in [
+        ("SessionStart", r#","source":"startup""#),
+        ("SessionStart", r#","source":"clear""#),
+        ("SessionStart", r#","source":"compact""#),
+        ("SubagentStart", worker),
+        ("SubagentStop", worker),
+    ] {
+        for (fired, spooled, counts) in [
+            (599_990, false, true),
+            (599_990, true, true),
+            (599_980, true, true),
+            (599_979, true, false),
+        ] {
+            let case = format!("{point}{more}, fired at {fired}, of the spool: {spooled}");
+            let (mut hubbed, clock) = hubbed(true, None);
+            asks_by(&mut hubbed, None);
+            clock.set(at(600_000));
+            hubbed.hub.watch_with(StartedAgo::of(Some(20)));
+            assert_eq!(refused_to_nobody(&hubbed), (false, true), "{case}: before");
+            if spooled {
+                spool(&mut hubbed, fired, 4, point, more, &Note::default());
+            } else {
+                post_by(&mut hubbed, fired, 4, point, more, None);
+            }
+            assert_eq!(refused_to_nobody(&hubbed), (counts, true), "{case}");
+        }
+    }
+}
+
+/// The start of the system that the daemon goes by is the earliest that it was told. A virtual machine
+/// that was paused says that it ran for less than it did, and so does a system whose clock was set
+/// forward. A session that ran before that and after it is none that ended with the system, so it holds
+/// up a launch still. The daemon asks as it starts. What it was not told is lost: a pause before it
+/// started leaves that session out until its next hook.
+#[test]
+fn a_pause_of_the_system_takes_no_session_for_one_that_ended_with_it() {
+    let home = Home::new("launch-after-a-pause").expect("a home of the test");
+    let (mut hubbed, clock) = hubbed(true, None);
+    asks_by(&mut hubbed, None);
+    clock.set(at(600_000));
+    let system = StartedAgo::of(Some(600_000));
+    starts_again(&hubbed, &home, &system, &clock);
+    // It stood still for ten minutes but for a second.
+    clock.set(at(1_200_000));
+    system.now(Some(601_000));
+    assert_eq!(refused_to_nobody(&hubbed), (true, true), "it runs still");
+    assert_eq!(
+        refused_to_nobody(&hubbed),
+        (true, true),
+        "at each question after it"
+    );
+    system.now(Some(1_300_000));
+    assert_eq!(refused_to_nobody(&hubbed), (true, true), "an earlier start");
+    system.now(Some(601_000));
+    starts_again(&hubbed, &home, &system, &clock);
+    assert_eq!(
+        refused_to_nobody(&hubbed),
+        (false, true),
+        "a daemon that started after the pause"
+    );
+}
+
+/// A session that Hive launched is told by the record of its keeper where the log takes it for one that
+/// ended with the system, as after a pause that the daemon was not told of: what comes from there is
+/// refused as the session's.
+#[test]
+fn a_launched_session_that_counts_as_ended_with_the_system_is_told_by_its_keeper() {
+    use hive_api::contract::door::Asked;
+
+    let (mut hubbed, clock) = hubbed(true, None);
+    let home = Home::new("launch-by-a-keeper").expect("a home of the test");
+    hubbed.hub.home = Some(home.folder().to_path_buf());
+    asks_by(&mut hubbed, None);
+    clock.set(at(600_000));
+    hubbed.hub.watch_with(StartedAgo::of(Some(10)));
+    let session = of_kind(&hubbed, "session.started")[0]["session"].clone();
+    let session = serde_json::from_value(session).expect("the session");
+    let record = crate::daemon::watch::record_of(41, Some(1));
+    crate::daemon::watch::write_record(home.folder(), session, &record);
+    let host = format!("127.0.0.1:{PORT}");
+    let headers = [("Host", host.as_str()), ("Authorization", &hubbed.token)];
+    let asked = Asked {
+        method: "POST",
+        path: "/v1/sessions",
+        headers: &headers,
+    };
+    let harnesses = hubbed.hub.asks_whose(&asked, b"").expect("it is asked");
+    let named: Vec<_> = harnesses.iter().map(|(session, _)| *session).collect();
+    assert_eq!(named, [session], "the climb looks for its process");
+}
+
+/// After a start of the daemon a session that the file of the home holds under a process that runs
+/// holds up no launch before its next hook, since a launch from there is found and refused. A
+/// prompt into it is refused until then. It holds up a launch where that process is gone, where its id
+/// names another one by now, and where the system does not say.
+#[test]
+fn a_session_that_the_home_holds_under_a_process_that_runs_holds_up_no_launch() {
+    let home = Home::new("launch-by-the-file").expect("a home of the test");
+    let (mut hubbed, clock) = hubbed(true, None);
+    let runs = |made| Seen::Runs(Process { id: 41, made });
+    let system = Arc::new(SystemSays(std::sync::Mutex::new(runs(1)), Shown::Open));
+    starts_again(&hubbed, &home, &system, &clock);
+    asks_by(&mut hubbed, Some("41"));
+    assert_eq!(
+        refused_to_nobody(&hubbed),
+        (false, false),
+        "a hook named it"
+    );
+    starts_again(&hubbed, &home, &system, &clock);
+    assert_eq!(refused_to_nobody(&hubbed), (false, true), "the file alone");
+    let held = hubbed.hub.watched().harnesses();
+    assert_eq!(held.len(), 1, "what comes from there is told: {held:?}");
+    for (case, seen) in [
+        ("its process is gone", Seen::Gone),
+        ("another process has its id", runs(2)),
+        ("the system does not answer", Seen::Unanswered),
+        ("the system refuses the question", Seen::Refused),
+    ] {
+        system.now(seen);
+        assert_eq!(refused_to_nobody(&hubbed), (true, true), "{case}");
+        system.now(runs(1));
+        assert_eq!(refused_to_nobody(&hubbed), (false, true), "{case}: before");
+    }
+}
+
+/// A confirmation of the standing rules waits for the two kinds of session that hold up no launch as well:
+/// one that the file of the home holds under a process that runs, and one whose last event lies before the
+/// start of the system. A launch goes through meanwhile, and is held up only by one that may have sent it.
+/// The confirmation is taken once a hook named the process of each, whichever comes first.
+#[test]
+fn a_confirmation_waits_for_the_sessions_that_hold_up_no_launch_too() {
+    use crate::daemon::holder::Whose;
+    use hive_api::contract::door::Asked;
+
+    let refused = |hubbed: &Hubbed, path: &str| {
+        let host = format!("127.0.0.1:{PORT}");
+        let headers = [("Host", host.as_str()), ("Authorization", &hubbed.token)];
+        let asked = Asked {
+            method: "POST",
+            path,
+            headers: &headers,
+        };
+        // As the socket does, which has the records of the keepers read.
+        hubbed.hub.asks_whose(&asked, b"").expect("it is asked");
+        let refused = hubbed.hub.not_the_persons(&asked, Whose::NoSession)?;
+        Some(String::from_utf8(refused.body).expect("a problem is text"))
+    };
+    let (launch, confirms) = ("/v1/sessions", "/v1/inbox/rules/confirm");
+    let start = r#","source":"startup""#;
+    let call = r#","tool_name":"Read","tool_use_id":"toolu_02","tool_input":{}"#;
+    for order in [[0, 1], [1, 0]] {
+        let home = Home::new("confirm-by-the-file").expect("a home of the test");
+        let (mut hubbed, clock) = hubbed(true, None);
+        let system = StartedAgo::of(None);
+        starts_again(&hubbed, &home, &system, &clock);
+        // No hook names a process of the first, and the file of the home holds the other.
+        post_of("s2", &mut hubbed, 0, 1, "SessionStart", start, None);
+        post_of("s1", &mut hubbed, 20, 2, "SessionStart", start, Some("41"));
+        let started = of_kind(&hubbed, "session.started");
+        let unknown = [0, 1].map(|n: usize| {
+            let session = started[n]["session"].as_str().expect("a session");
+            format!("does not know which process runs the session {session}")
+        });
+        let named = |said: Option<String>, of: &str| said.is_some_and(|said| said.contains(of));
+        // The daemon starts again. The system does not say when it started, and then that it started between
+        // the last events of the two.
+        clock.set(at(600_000));
+        starts_again(&hubbed, &home, &system, &clock);
+        assert!(
+            named(refused(&hubbed, launch), &unknown[0]),
+            "it may run still"
+        );
+        system.now(Some(599_990));
+        starts_again(&hubbed, &home, &system, &clock);
+        assert_eq!(refused(&hubbed, launch), None, "neither may have sent it");
+        assert!(refused(&hubbed, confirms).is_some(), "neither is known");
+
+        let hooks = [("s2", 3, "42"), ("s1", 4, "41")];
+        for n in order {
+            let (session, seed, process) = hooks[n];
+            let by = Some(process);
+            post_of(session, &mut hubbed, 599_995, seed, "PreToolUse", call, by);
+            let said = refused(&hubbed, confirms);
+            if n == order[0] {
+                assert!(named(said, &unknown[order[1]]), "{order:?}: one is left");
+            } else {
+                assert_eq!(said, None, "{order:?}: each is known");
+            }
+            assert_eq!(refused(&hubbed, launch), None, "{order:?}: a launch");
+        }
+    }
+}
+
+/// A session with more rights than the daemon, which the file of the home holds, launches nothing: what
+/// it sends reads as nobody's, and is refused as the session's as long as the watch says that one with
+/// more rights runs. The watch learns that from the answer of the system after a start. Where the
+/// system did not answer then, the session holds up the launch itself, until the next tick asked.
+#[test]
+fn a_session_with_more_rights_launches_nothing_while_the_system_did_not_answer_of_it() {
+    use crate::daemon::harness::Around;
+    use crate::daemon::holder::{Untold, Whose};
+    use hive_api::contract::door::Asked;
+
+    let home = Home::new("launch-with-more-rights").expect("a home of the test");
+    let (mut hubbed, clock) = hubbed(true, None);
+    let runs = Seen::Runs(Process { id: 41, made: 1 });
+    let system = Arc::new(SystemSays(std::sync::Mutex::new(runs), Shown::Closed));
+    starts_again(&hubbed, &home, &system, &clock);
+    asks_by(&mut hubbed, Some("41"));
+    let host = format!("127.0.0.1:{PORT}");
+    let token = hubbed.token.clone();
+    let refused = |hubbed: &Hubbed| {
+        let headers = [("Host", host.as_str()), ("Authorization", token.as_str())];
+        let asked = Asked {
+            method: "POST",
+            path: "/v1/sessions",
+            headers: &headers,
+        };
+        let whose = Whose::Unplaced(Untold::Gone, Around::Unread);
+        let refused = hubbed.hub.not_the_persons(&asked, whose);
+        refused.map(|answer| String::from_utf8(answer.body).expect("a problem is text"))
+    };
+    let not_known = |words: &str| words.contains("does not know which process runs the session");
+    assert!(
+        refused(&hubbed).is_some_and(|words| !not_known(&words)),
+        "a hook named it"
+    );
+    starts_again(&hubbed, &home, &system, &clock);
+    assert!(
+        refused(&hubbed).is_some_and(|words| !not_known(&words)),
+        "the system answered at the start"
+    );
+    system.now(Seen::Unanswered);
+    starts_again(&hubbed, &home, &system, &clock);
+    system.now(runs);
+    let words = refused(&hubbed);
+    assert!(
+        words.as_deref().is_some_and(not_known),
+        "it did not answer at the start: {words:?}"
+    );
+    hubbed.hub.watched().look(|_| false);
+    assert!(
+        refused(&hubbed).is_some_and(|words| !not_known(&words)),
+        "a tick asked"
+    );
+}
+
 /// The processes of a session that the person takes up again: the harness of the process 41 runs until
 /// the case says that it is gone, and every other process runs a program that is no harness.
 struct TakenUpAgain(Harness);

@@ -2174,6 +2174,12 @@ where
         *lock(&self.watch) = Watched::new(processes).saying(&self.diagnostics);
     }
 
+    /// Switches the setting steer on, for a daemon of a test that serves.
+    #[cfg(test)]
+    pub(crate) fn steers(&mut self) {
+        self.door.steer = true;
+    }
+
     /// The watch of the harnesses, under its lock.
     #[cfg(test)]
     pub(crate) fn watched(&self) -> MutexGuard<'_, Watched> {
@@ -4222,7 +4228,14 @@ where
             let mut waiting = self.door.codes.clone();
             waiting.redeem(&given.code, self.clock.now()).ok()?;
         }
-        let about = self.about(persons);
+        // The record of a keeper may name the process of any session that Hive launched, so for a
+        // command that starts one they are asked of every live session, also of one that counts as
+        // ended with the system: what comes from there is then found by the climb all the same.
+        let about = if persons.starts_a_session() {
+            self.live()
+        } else {
+            self.about(persons)
+        };
         let mut watch = lock(&self.watch);
         // One look at the records of the keepers tells of every session that Hive launched.
         let untold = about.into_iter().find(|about| !watch.told_of(*about));
@@ -4238,14 +4251,8 @@ where
     /// does not hold as well.
     pub fn not_the_persons(&self, asked: &Asked<'_>, whose: Whose) -> Option<Answer> {
         let persons = self.persons(&admit(&self.door, asked).ok()?.reach())?;
-        let about = self.about(persons);
-        let (unheld, closed) = {
-            let watch = lock(&self.watch);
-            let unheld: Vec<_> = (about.into_iter())
-                .filter(|about| !watch.knows(*about))
-                .collect();
-            (unheld, watch.closed())
-        };
+        let unheld = self.unheld(persons);
+        let closed = lock(&self.watch).closed();
         let first = unheld.first().copied();
         let by_a_page = persons.asked_of_a_page() && self.token_of_api_json(asked.headers).is_err();
         let not = if by_a_page {
@@ -4290,11 +4297,29 @@ where
         now.iter().any(|named| !against.contains(named))
     }
 
+    /// The live sessions that `persons` is about and of which the watch knows no process. For a command
+    /// that starts a session, one that the file of the home holds under a process that runs is none of
+    /// them: what comes from there is found by the climb.
+    fn unheld(&self, persons: Persons) -> Vec<SessionId> {
+        let about = self.about(persons);
+        let watch = lock(&self.watch);
+        let held = |about| {
+            watch.knows(about) || (persons.starts_a_session() && watch.runs_by_the_file(about))
+        };
+        about.into_iter().filter(|about| !held(*about)).collect()
+    }
+
     /// The live sessions that `persons` is about: the one that asked the item, where the view holds
-    /// the item and one asked it, the one that a prompt goes to, and every one for a command that starts a
-    /// session, since any of them may have sent it, and for a confirmation of the standing rules, since any
-    /// of them may have written the file that declares them.
+    /// the item and one asked it, the one that a prompt goes to, for a command that starts a session every
+    /// one that may have sent it ([`Hub::may_have_started_one`]), and for a confirmation of the standing
+    /// rules every live one, since any of them may have written the file that declares them.
     fn about(&self, persons: Persons) -> Vec<SessionId> {
+        if persons.starts_a_session() {
+            return self.may_have_started_one();
+        }
+        if persons == Persons::Rules {
+            return self.live();
+        }
         let followers = self.projections();
         let session = match persons {
             Persons::Item(item) => {
@@ -4302,14 +4327,49 @@ where
                 entry.and_then(|entry| entry.session)
             }
             Persons::Prompt(session) => Some(session),
-            Persons::Command(command) if !command.starts() => None,
-            Persons::Rules | Persons::Command(_) => {
-                return one_of::<Unended>(&followers).between(None, NonZeroU64::MAX);
-            }
-            Persons::Code | Persons::Page | Persons::Conversation => None,
+            Persons::Rules
+            | Persons::Command(_)
+            | Persons::Code
+            | Persons::Page
+            | Persons::Conversation => None,
         };
         let live = session.filter(|session| !done(tree_of(&followers), *session));
         live.into_iter().collect()
+    }
+
+    /// Every live session.
+    fn live(&self) -> Vec<SessionId> {
+        one_of::<Unended>(&self.projections()).between(None, NonZeroU64::MAX)
+    }
+
+    /// The live sessions but those that ended with the system: whose last event lies before its start,
+    /// and which no hook named since ([`Watched::heard_since_the_start`]). Nothing of them runs. Where the system was
+    /// paused or its clock set forward before the daemon started, a session that runs counts as one of
+    /// those until its next hook ([`Watched::system_started`]).
+    fn may_have_started_one(&self) -> Vec<SessionId> {
+        let live = self.live();
+        let last: Vec<Option<Timestamp>> = {
+            let followers = self.projections();
+            let tree = tree_of(&followers);
+            live.iter().map(|session| tree.lost_at(*session)).collect()
+        };
+        let mut watch = lock(&self.watch);
+        let started = watch.system_started(self.clock.now());
+        let ended = |last: Option<Timestamp>| {
+            last.zip(started)
+                .is_some_and(|(last, started)| last < started)
+        };
+        (live.into_iter().zip(last))
+            .filter(|(session, last)| watch.heard_since_the_start(*session) || !ended(*last))
+            .map(|(session, _)| session)
+            .collect()
+    }
+
+    /// Whether `reached` is a command that starts a session, which comes after every hook that the spool
+    /// holds (`listen.rs`, The serving): the question whose it is looks at the live sessions, and one whose
+    /// start waits there is none of them.
+    pub fn comes_after_the_spool(&self, reached: &Reached<'_>) -> bool {
+        self.persons(reached).is_some_and(Persons::starts_a_session)
     }
 
     /// Whether the socket asks the system whose a request is that the door passed and that reached
@@ -4798,6 +4858,8 @@ where
             {
                 spawned.untested(rules, (&harness, version), &events);
             }
+            // The sessions that the input came from, also where it writes no event of one.
+            let came_from: Vec<SessionId> = seen.iter().map(|seen| seen.session).collect();
             // The list in force answers before the batch is kept, and an input that it answered
             // before is answered as it was then (the module doc, The rules).
             let known = twin
@@ -4992,6 +5054,7 @@ where
                 .partition(|session| ended.iter().any(|(one, _)| one == session));
             let watched = || {
                 let mut watch = lock(&watch);
+                watch.hears(&came_from, (fired, is_live), hub_clock.now());
                 // An input that was taken before was told to the watch then, and the spool names no
                 // process of it.
                 if process.is_some() || !again {
