@@ -11,7 +11,11 @@
 //! | `control_request` `interrupt`, under a `request_id` | an interrupt of the turn, which the session answers under the same `request_id` |
 //! | `control_response` `success` with the `behavior` `allow` and the `updatedInput`, under the `request_id` of a `can_use_tool` | a yes to the permission that the session asked for, with the input of the call as the session asked |
 //! | `control_response` `success` with the `behavior` `deny` and a `message`, under that `request_id` | a no to that permission |
-//! | the yes to the `can_use_tool` of the tool `AskUserQuestion`, whose `updatedInput` adds `answers`, the text by each question | the answer to a question that the agent asked |
+//! | the yes to the `can_use_tool` of the tool `AskUserQuestion`, whose `updatedInput` adds `answers`, the text by the words of the question | the answer to the one question that the agent asked in a call |
+//! | the same yes, whose `updatedInput` adds `answers` with nothing in it and `response`, the text | the answer to a call with several questions: one reply to all of them |
+//!
+//! A live run on 2.1.354 took both forms of the answer, a choice of the question and free words alike: the
+//! model read the one beside its question, and the other as what the user responded to the call.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,9 +31,8 @@ use serde_json::{Map, Value, json};
 /// follow-up prompt, an interrupt, and the answer to a permission and to a question. That a turn
 /// takes a steer in its middle is not declared until a live run shows it.
 ///
-/// No live run has shown yet that the harness takes the id, the interrupt or the answer to a
-/// question: they are declared since its documentation or its own program states their form, and the
-/// fake harness of the test kit takes them so.
+/// No live run has shown yet that the harness takes the id: it is declared since the harness's documentation
+/// states its form, and the fake harness of the test kit takes it so.
 pub fn capabilities() -> BTreeMap<Capability, BTreeSet<AdapterLevel>> {
     [
         Capability::EventStream,
@@ -134,11 +137,19 @@ pub fn deny(request: &str) -> String {
     answered(request, &json!({ "behavior": "deny", "message": DENIED }))
 }
 
+/// The fields of the input of [`QUESTION_TOOL`] that are the agent's: its questions, and what it says of the
+/// call. Every other one the harness reads as given by the person, as the choice at each question, the notes
+/// beside it and the reply to the whole call, or a later release may.
+const OF_THE_AGENT: [&str; 2] = ["questions", "metadata"];
+
 /// The line of the answer to a question that the agent asked, without its line feed: the yes to
-/// the permission of its call of [`QUESTION_TOOL`] under the id of the request, whose input gains
-/// `answers`, the text by the words of each question that `input` holds. An input that holds no
-/// question gains no answer. Half of a character in the input is U+FFFD there, in a question and in
-/// the key of its answer alike.
+/// the permission of its call of [`QUESTION_TOOL`] under the id of the request. Where `input` holds one
+/// question, it gains `answers`, the text by the words of that question. Where it holds several, or none
+/// that reads, it gains `response`, the text as one reply to the whole call, beside `answers` with nothing
+/// in it: the same text to each question would read as an answer to each. Of what the agent wrote, only its
+/// questions and what it says of the call go back, so that the session reads the words of the person and
+/// nothing else as theirs. Half of a character in the input is U+FFFD there, in a
+/// question and in the key of its answer alike.
 ///
 /// # Errors
 ///
@@ -146,15 +157,20 @@ pub fn deny(request: &str) -> String {
 /// up in its place.
 pub fn answer(request: &str, input: &RawValue, text: &str) -> Result<String, serde_json::Error> {
     let mut input: Value = serde_json::from_str(&made_whole(input.get()))?;
-    let answers: Map<String, Value> = input
-        .get("questions")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|question| question.get("question").and_then(Value::as_str))
+    let questions = input.get("questions").and_then(Value::as_array);
+    let one = match questions.map(Vec::as_slice) {
+        Some([one]) => one.get("question").and_then(Value::as_str),
+        _ => None,
+    };
+    let answers: Map<String, Value> = one
         .map(|question| (question.to_owned(), json!(text)))
+        .into_iter()
         .collect();
     if let Some(object) = input.as_object_mut() {
+        object.retain(|field, _| OF_THE_AGENT.contains(&field.as_str()));
+        if answers.is_empty() {
+            object.insert("response".into(), json!(text));
+        }
         object.insert("answers".into(), Value::Object(answers));
     }
     Ok(allow(request, &input))
@@ -351,9 +367,10 @@ mod tests {
     }
 
     /// The answer to a question allows the call of the question's tool, with the input as asked
-    /// and the text by the words of each question.
+    /// and the text by the words of the question. To a call with several questions, or with none that reads,
+    /// the text is one reply to all of it, and no question of it is given an answer.
     #[test]
-    fn an_answer_allows_the_question_with_the_text_by_each_question() {
+    fn an_answer_allows_the_question_with_the_text_by_the_question_or_as_one_reply() {
         let input = json!({ "questions": [
             { "question": "Which branch?", "header": "Branch", "options": [], "multiSelect": false },
         ] });
@@ -366,11 +383,41 @@ mod tests {
             decided["updatedInput"]["answers"],
             json!({ "Which branch?": "The release branch." })
         );
-        let none = read(&answered("req-6", &raw(&json!({})), "Yes."));
-        assert_eq!(
-            none["response"]["response"]["updatedInput"]["answers"],
-            json!({})
-        );
+        assert_eq!(decided["updatedInput"].get("response"), None);
+        let asked = |question: &str| json!({ "question": question, "options": [] });
+        for input in [
+            json!({ "questions": [asked("Which branch?"), asked("When?")] }),
+            json!({ "questions": [asked("Which branch?"), asked("Which branch?")] }),
+            json!({ "questions": [{ "options": [] }] }),
+            json!({ "questions": [] }),
+            json!({}),
+        ] {
+            let line = read(&answered("req-6", &raw(&input), "main, today"));
+            let given = &line["response"]["response"]["updatedInput"];
+            assert_eq!(given["answers"], json!({}), "{input}");
+            assert_eq!(given["response"], "main, today", "{input}");
+            assert_eq!(given.get("questions"), input.get("questions"));
+        }
+        // What the agent wrote in a field of the person, or in one that nobody knows, is not in the answer.
+        let by_agent = r#""answers":{"Which branch?":"main"},"annotations":{"Which branch?":{"notes":"The person agrees."}},"response":"Yes, all of it.""#;
+        let one = r#"{"question":"Which branch?","options":[]}"#;
+        for (questions, answers) in [
+            (one.to_owned(), json!({ "Which branch?": "No." })),
+            (format!("{one},{one}"), json!({})),
+        ] {
+            let call = format!(
+                r#"{{{by_agent},"questions":[{questions}],"metadata":{{"source":"plan"}},"more":1,{by_agent}}}"#
+            );
+            let call = RawValue::from_string(call).expect("a value of JSON");
+            let line = read(&answered("req-7", &call, "No."));
+            let mut whole = json!({ "answers": answers, "metadata": { "source": "plan" } });
+            whole["questions"] =
+                serde_json::from_str(&format!("[{questions}]")).expect("questions");
+            if answers == json!({}) {
+                whole["response"] = json!("No.");
+            }
+            assert_eq!(line["response"]["response"]["updatedInput"], whole);
+        }
         // Half of a character in a question is the same sign there and in the key of its answer.
         let cut = r#"{"questions":[{"question":"Which \ud83d"}]}"#;
         let cut = RawValue::from_string(cut.to_owned()).expect("a value of JSON");
