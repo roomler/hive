@@ -593,6 +593,13 @@ impl Kind for Prompted {
     const KEYING: Keying = Keying::Unkeyed;
 }
 
+impl Prompted {
+    /// A prompt with its text, under the id that Hive gave the harness for it.
+    pub fn new(prompt: Option<ExternalId>, body: BodyRef) -> Self {
+        Self { prompt, body }
+    }
+}
+
 /// `session.interrupted`: Hive interrupted the turn of a live session, a kind that only Hive
 /// writes.
 ///
@@ -767,6 +774,18 @@ mod tests {
         format!(
             r#"{{"about":"{EVENT}","on":{{"kind":"started","model":"claude-opus-4-5","effort":null,"account":null,"derived_from":{derived}}}}}"#
         )
+    }
+
+    /// The constructor of a prompt gives the record that its two fields give, byte for byte.
+    #[test]
+    fn a_prompt_is_made_of_its_id_and_its_text() {
+        let body = "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+        let prompt = ExternalId::from_reported("prompt-01").unwrap();
+        for (prompt, id) in [(Some(prompt), r#""prompt-01""#), (None, "null")] {
+            let made = Prompted::new(prompt, BodyRef::try_from(body.to_owned()).unwrap());
+            let written = format!(r#"{{"prompt":{id},"body":"{body}"}}"#);
+            assert_eq!(serde_json::to_string(&made).unwrap(), written);
+        }
     }
 
     /// A prompt is written with its id or none, by whoever prompted or by nobody, and an interrupt
