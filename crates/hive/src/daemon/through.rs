@@ -18,7 +18,9 @@
 //! transcript, is masked before the hub is asked ([`AsRead`]), with no lock held and off the writer of
 //! the store, which takes one input after the other, so that a large one holds up no other. The events
 //! of an input, what the hub keeps of it and what it says of one that it cannot read come from the
-//! masked input. What decides reads the input as it came: an answer to other words is an answer to
+//! masked input. A line of the stream of a session that Hive launched is read so too, though its control
+//! observes it itself ([`AsRead::line`]): the door by which it was read goes with what was made of it
+//! into the job that takes that ([`LineRead`]). What decides reads the input as it came: an answer to other words is an answer to
 //! another call. So where a value was masked, the adapter reads the input twice, and
 //! [`JobDoor::as_it_came`] puts together what each reading is for:
 //!
@@ -44,7 +46,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use hive_adapter::Observed;
+use hive_adapter::{Observed, Seen, Skipped};
 use hive_core::actor::Actor;
 use hive_core::clock::{Clock, Entropy, draw};
 use hive_core::event::secret::{OpenDoor, Unchecked};
@@ -327,7 +329,13 @@ impl JobDoor {
         for (asked, came) in observed.asked.iter_mut().zip(came.asked) {
             asked.words = came.words;
         }
-        for (came, _) in came.seen.into_iter().filter_map(|seen| seen.folder) {
+        self.folders_of(came.seen);
+    }
+
+    /// Keeps the folder of each of `came`, the sessions as the input names them as it came, beside the folder
+    /// as the log holds it.
+    fn folders_of(&mut self, came: Vec<Seen>) {
+        for (came, _) in came.into_iter().filter_map(|seen| seen.folder) {
             if let Some(folder) = self.in_the_log(&came) {
                 self.names(&came);
                 self.folders.insert(folder, came);
@@ -587,6 +595,64 @@ impl AsRead {
     /// The door of the job, and the masked input where something was found in the input.
     pub(crate) fn into_parts(self) -> (JobDoor, Option<AsMasked>) {
         (self.through, self.masked)
+    }
+
+    /// What `observe` says of `line`, the line of a stream that this read: of it masked, where something was
+    /// found in it. The door keeps its folder as it came. The control of the stream reads by itself what
+    /// decides, and the words of a request, from the line as it came.
+    pub(crate) fn line(
+        self,
+        line: &[u8],
+        observe: &mut dyn FnMut(&[u8]) -> Observed,
+    ) -> (Observed, LineRead) {
+        let (mut through, masked) = self.into_parts();
+        let Some(masked) = masked else {
+            let withheld = None;
+            return (observe(line), LineRead { through, withheld });
+        };
+        let observed = observe(&masked.text);
+        let came = observe(line);
+        // The log takes nothing of such a line, as of what the agent says, so nothing of it is missing there.
+        let passed = (came.skipped.iter()).any(|not| matches!(not, Skipped::PointNotRead { .. }));
+        through.folders_of(came.seen);
+        let withheld = masked.withheld.filter(|_| !passed);
+        (observed, LineRead { through, withheld })
+    }
+
+    /// `text`, which this read as one text of JSON, as the log names it.
+    pub(crate) fn text(self, text: &str) -> String {
+        match self.masked {
+            Some(masked) => serde_json::from_slice(&masked.text).unwrap_or_default(),
+            None => text.to_owned(),
+        }
+    }
+}
+
+/// How a line of a stream was read, for the job that takes what was made of it.
+#[derive(Clone)]
+pub struct LineRead {
+    through: JobDoor,
+    /// What was withheld of it, until it is said.
+    withheld: Option<Arc<str>>,
+}
+
+impl LineRead {
+    /// This for one job. A later one, as where the first was not kept, says no more what was withheld.
+    pub(crate) fn once(&mut self) -> Self {
+        Self {
+            through: self.through.clone(),
+            withheld: self.withheld.take(),
+        }
+    }
+
+    /// Whether something was withheld of the line that nobody said yet.
+    pub(crate) fn withholds(&self) -> bool {
+        self.withheld.is_some()
+    }
+
+    /// The door of the job, and what was withheld of the line, to be said.
+    pub(crate) fn into_parts(self) -> (JobDoor, Option<Arc<str>>) {
+        (self.through, self.withheld)
     }
 }
 

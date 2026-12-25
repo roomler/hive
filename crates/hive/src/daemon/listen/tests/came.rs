@@ -6,9 +6,9 @@ use hive_core::event::secret::Delivery;
 use hive_vault::backends::Secret;
 use hive_vault::vault::Add;
 
-use super::super::super::hub::asked::Launched;
 use super::*;
 use crate::cli::hook::HARNESS_VERSION;
+use crate::daemon::launched::part::{KEPT, SESSIONS};
 use crate::daemon::placing::world::{World, declares, links, model};
 use crate::vault::tests::everywhere;
 use crate::vault::{self, By};
@@ -18,6 +18,10 @@ const RULES: &str = "the module doc of crates/hive/src/daemon/placing/came.rs";
 
 /// A value that the vault guards, which may stand in the name of a folder on every system.
 const HELD: &str = "planted-value-02";
+
+/// The harness's id of the session, invented. The home holds a record of its launch that does not read, so the
+/// rules are asked of it from the start of each daemon on (`launching.rs`).
+const SESSION: &str = "5b2d7e90-61c4-4f3a-b8e2-0c9a1d4f7e36";
 
 /// What the harness reads of a call that a budget refuses.
 const BY_THE_BUDGET: &str = "leaves too little for it";
@@ -56,6 +60,9 @@ impl Till {
         let person = vault::open(home, By::Person).expect("the vault of the person opens");
         let added = person.add(add, Secret::new(HELD.as_bytes().to_vec()));
         added.expect("the value is stored");
+        let record = home.join(SESSIONS).join(SESSION);
+        fs::create_dir_all(&record).expect("the folder of the session");
+        fs::write(record.join(KEPT), "cut").expect("its record");
         till
     }
 
@@ -65,12 +72,7 @@ impl Till {
         let (diagnostics, said) = Diagnostics::new();
         let clock = Arc::clone(&self.clock);
         let started = started_at(&self.files.home, diagnostics, self.starts, clock);
-        {
-            let mut hub = lock(&started.hub);
-            let (tested, _) = hive_claude::versions::TESTED[0];
-            hub.launched_by(Launched::with("s", tested));
-            hub.reads_ahead_until(Hand::default());
-        }
+        lock(&started.hub).reads_ahead_until(Hand::default());
         let (port, token) = (started.port, started.token.clone());
         let (stop, served) = serving(started);
         Serves {
@@ -115,7 +117,7 @@ struct Serves {
 impl Serves {
     /// What the harness reads of a hook of the session.
     fn hook(&self, mut hook: serde_json::Value) -> String {
-        hook["session_id"] = "s".into();
+        hook["session_id"] = SESSION.into();
         let (tested, _) = hive_claude::versions::TESTED[0];
         let version = format!("{HARNESS_VERSION}: {tested}\r\n");
         let path = ("POST", "/hooks/claude-code", &*hook.to_string());

@@ -4,10 +4,12 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use hive_adapter::{Input, Tree};
 use hive_claude::adapter::ClaudeCode;
 use hive_claude::hooks::payload::TASK_NOTIFICATION;
+use hive_claude::launch::stream;
 use hive_core::event::{Data, Source};
-use hive_core::id::{NodeId, ProjectId};
+use hive_core::id::{AgentId, ExternalId, NodeId, ProjectId, RunId, SessionId};
 use hive_core::place::{Folder, Spelling};
 use hive_orch::timers::write::Batch;
 use hive_rules::contract::Point;
@@ -366,6 +368,36 @@ fn a_run_is_filed_by_its_real_folder() {
     );
 }
 
+/// The run of a session that its stream tells first is filed by its real folder too.
+#[test]
+fn a_run_of_a_stream_is_filed_by_its_real_folder() {
+    let home = Home::new("masked-stream").expect("a home of the test");
+    let shop = home.folder().join(TOOL).join("shop");
+    std::fs::create_dir_all(&shop).expect("the folder of the session");
+    let mut hubbed = hubbed(Vec::new(), Some(guard()));
+    let project = ProjectId::new(hubbed.hub.clock.now(), [5; 10]);
+    hubbed.hub.declare(Arc::new(Real(project)));
+    let declaration = hive_claude::adapter::declaration();
+    let id = ExternalId::from_reported("s1").expect("an id");
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let init = json!({
+        "type": "system", "subtype": "init", "session_id": "s1", "model": "m-1", "cwd": shop,
+        "tools": [], "claude_code_version": tested,
+    });
+    let line = init.to_string();
+    let (hubbed, ()) = as_a_part(hubbed, |through| {
+        let read = through.reading(line.as_bytes(), &mut |cx, line| {
+            let input = Input::new(&Source::LaunchStream, line);
+            stream::observe(&declaration, input, &id, cx)
+        });
+        let (observed, read) = read.expect("the hub reads the line");
+        let kept = through.take(&declaration.harness, observed, Some(read));
+        assert!(kept.is_ok(), "the line is kept");
+    });
+    assert_eq!(filed(&hubbed), [project]);
+    assert!(hubbed.texts().iter().all(|text| !text.contains("planted")));
+}
+
 /// The checkouts of a test, which keep the folders that they are asked about.
 #[derive(Default)]
 struct Asked(Mutex<Vec<String>>);
@@ -427,8 +459,8 @@ fn the_rules_are_asked_of_the_input_as_it_came() {
 }
 
 /// The answer to the call of a tool under a rule that refuses each, in the session `session` and an input
-/// that holds `more`, what the daemon said, and the log.
-fn refused(name: &str, session: &str, more: Value) -> (String, String, Vec<String>) {
+/// that holds `more`, what the daemon said, the log, and the run in which Hive launched the session.
+fn refused(name: &str, session: &str, more: Value) -> (String, String, Vec<String>, RunId) {
     let home = Home::new(name).expect("a home of the test");
     let deny = Act::Deny {
         reason: "not that one".to_owned(),
@@ -443,7 +475,13 @@ fn refused(name: &str, session: &str, more: Value) -> (String, String, Vec<Strin
         .hub
         .ruled_by(rules, core::time::Duration::from_secs(60));
     let (tested, _) = hive_claude::versions::TESTED[0];
-    hubbed.hub.launched_by(Launched::with(session, tested));
+    let at = hubbed.hub.clock.now();
+    let tree = Tree::new(
+        RunId::new(at, [5; 10]),
+        AgentId::new(at, [6; 10]),
+        SessionId::new(at, [7; 10]),
+    );
+    (hubbed.hub).launched_by(Launched::within(session, tested, tree));
     let mut call = json!({
         "session_id": session,
         "tool_name": "Write",
@@ -454,12 +492,13 @@ fn refused(name: &str, session: &str, more: Value) -> (String, String, Vec<Strin
         call[key] = value.clone();
     }
     let answer = post(&mut hubbed, 2, "PreToolUse", call);
-    (answer, queue.taken(), hubbed.texts())
+    (answer, queue.taken(), hubbed.texts(), tree.run)
 }
 
 /// A call whose input cannot be read for the log at all, since a value stands in the marks of its JSON
 /// or an escape in it has too many layers, is asked of the rules as it came, and is refused. So is one
-/// whose worker or session was withheld, and the refusal is recorded where the log knows the call to be.
+/// whose worker or session was withheld, and the refusal is recorded where the log knows the call to be: in
+/// the run in which Hive launched the session, also where only the input as it came names it.
 #[test]
 fn a_call_that_the_log_cannot_take_is_still_refused() {
     let none: Vec<Value> = vec![json!({}); 7];
@@ -472,12 +511,14 @@ fn a_call_that_the_log_cannot_take_is_still_refused() {
         ("masked-worker", "s1", worker),
         ("masked-session", &*deep, json!({})),
     ] {
-        let (answer, said, texts) = refused(name, session, more);
+        let (answer, said, texts, run) = refused(name, session, more);
         assert!(answer.contains("not that one"), "{name}: {answer}");
         assert!(said.contains("was read in part"), "{name}: {said}");
         assert!(texts.iter().all(|text| !text.contains("withheld")));
         let decided = texts.iter().filter(|text| text.contains("rule.decided"));
-        assert_eq!(decided.count(), 1, "{name}: {texts:?}");
+        let decided: Vec<&String> = decided.collect();
+        assert_eq!(decided.len(), 1, "{name}: {texts:?}");
+        assert!(decided[0].contains(&run.to_string()), "{name}: {texts:?}");
     }
 }
 

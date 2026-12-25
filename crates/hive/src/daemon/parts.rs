@@ -144,6 +144,7 @@ pub fn parts() -> Vec<Box<dyn Part>> {
     vec![
         Box::new(super::export::Export::default()),
         Box::new(super::import::Import::default()),
+        Box::new(super::launching::Launching::default()),
         Box::new(crate::vault::serve::VaultPart::default()),
         Box::new(crate::transcript::serve::TranscriptPart::default()),
     ]

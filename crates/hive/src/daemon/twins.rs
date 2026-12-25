@@ -15,9 +15,8 @@
 //! rules answer one of the two. Where the first was asked of them, the second gets its answer, but
 //! only where both say the same of the call: its tool, its input and its result, byte for byte
 //! ([`Twin::same`]). An answer to one input says nothing of another under the same id. Where they
-//! differ, and where the first was not asked, since the harness posted it itself and states no
-//! version, the rules are asked of the second, and their decision alone is written (`hub.rs`, The
-//! rules). The record keeps a hash of what an input says under a key of the process, and not the
+//! differ, and where the first was not asked, the rules are asked of the second, and their decision
+//! alone is written (`hub.rs`, The rules). The record keeps a hash of what an input says under a key of the process, and not the
 //! input. No input is left
 //! aside for any other reason, and none waits for its twin. That Hive launched the session is none:
 //! a session that the person takes up again by hand has no hook of the launch any more, and each of

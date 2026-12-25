@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use hive_adapter::{
-    Adapter, Control, Cx, Declaration, HarnessVersion, Input, ObserveError, Observed, Tested,
+    Adapter, Control, Cx, Declaration, HarnessVersion, Input, ObserveError, Observed, Tested, Tree,
 };
 use hive_claude::adapter::ClaudeCode;
 use hive_core::clock::{Clock, SimulatedClock};
@@ -172,13 +172,26 @@ fn ruled(home: &Home, definitions: Definitions) -> Arc<Rules> {
 pub(crate) struct Launched {
     session: String,
     version: &'static str,
+    tree: Option<Tree>,
 }
 
 impl Launched {
     /// The launches of a home that launched `session` with `version`, and nothing else.
     pub(crate) fn with(session: &str, version: &'static str) -> Arc<dyn Launches> {
-        let session = session.to_owned();
-        Arc::new(Self { session, version })
+        Arc::new(Self {
+            session: session.to_owned(),
+            version,
+            tree: None,
+        })
+    }
+
+    /// As [`Launched::with`], of a session that stands in `tree`.
+    pub(crate) fn within(session: &str, version: &'static str, tree: Tree) -> Arc<dyn Launches> {
+        Arc::new(Self {
+            session: session.to_owned(),
+            version,
+            tree: Some(tree),
+        })
     }
 }
 
@@ -186,6 +199,10 @@ impl Launches for Launched {
     fn version(&self, harness: &str, session: &str) -> Option<HarnessVersion> {
         (harness == "claude-code" && session == self.session)
             .then(|| HarnessVersion::from_reported(self.version).expect("a version"))
+    }
+
+    fn tree(&self, harness: &str, session: &str) -> Option<Tree> {
+        self.version(harness, session).and(self.tree)
     }
 }
 
@@ -460,12 +477,12 @@ fn of_claude_code(call: &str, command: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-/// Of the two hooks of one firing (`twins.rs`), the one of setup states no version and is asked
-/// nothing, and the one of the launch is asked. Whichever comes first, the hook of the launch is
-/// refused, the log holds the call once and the decision once, naming the call, and an input that
-/// comes again is answered as before. Two hooks that both state a version get one answer.
+/// Of the two hooks of one firing of a launched session (`twins.rs`), the one of setup states no
+/// version and the one of the launch does. Whichever comes first, both get the one answer, the
+/// refusal, the log holds the call once and the decision once, naming the call, and an input that
+/// comes again is answered as before.
 #[test]
-fn two_hooks_of_one_firing_write_one_decision_and_the_one_that_asks_is_answered() {
+fn two_hooks_of_one_firing_write_one_decision_and_both_get_its_answer() {
     let (tested, _) = hive_claude::versions::TESTED[0];
     for states in [[false, true], [true, false], [true, true]] {
         let home = Home::new("asked-twins").expect("a home of the test");
@@ -486,8 +503,8 @@ fn two_hooks_of_one_firing_write_one_decision_and_the_one_that_asks_is_answered(
             String::from_utf8_lossy(&answer.body).contains(WHY)
         };
         for (n, states) in [(1, states[0]), (2, states[1])] {
-            assert_eq!(refused(n, states), states, "the hook {n} of {states:?}");
-            assert_eq!(refused(n, states), states, "the hook {n} again");
+            assert!(refused(n, states), "the hook {n}, which states: {states}");
+            assert!(refused(n, states), "the hook {n} again");
         }
         let events = hub.events();
         let calls = events
@@ -1055,20 +1072,18 @@ fn the_answer_to_a_second_hook_is_kept_with_the_position_of_its_decision() {
     let home = Home::new("asked-second").expect("a home of the test");
     let quiet = Home::new("asked-second-quiet").expect("a home of the test");
     let mut hub = hub(Arc::new(ClaudeCode::observing()), Some(no_bash(&home)));
-    hub.hub.launched_by(Launched::with("asked", tested));
     let token = hub.token.clone();
     let input = of_claude_code("toolu_1", "just test");
-    let refused = |hub: &mut Hubbed, n: u8, more: &[(&str, &str)]| {
+    let refused = |hub: &mut Hubbed, n: u8| {
         let stamp = stamp(n).text();
-        let mut headers = vec![(STAMP, stamp.as_str())];
-        headers.extend_from_slice(more);
+        let headers = [(STAMP, stamp.as_str())];
         let answer = hub.ask("POST", "/hooks/claude-code", &token, &headers, &input);
         assert_eq!(answer.status, 200, "{answer:?}");
         String::from_utf8_lossy(&answer.body).contains(WHY)
     };
-    let states = [(HARNESS_VERSION, tested)];
-    assert!(!refused(&mut hub, 1, &[]), "the first states no version");
-    assert!(refused(&mut hub, 2, &states), "the second is asked");
+    assert!(!refused(&mut hub, 1), "no launch of the session is known");
+    hub.hub.launched_by(Launched::with("asked", tested));
+    assert!(refused(&mut hub, 2), "the second is asked");
     let at_of = |hub: &Hubbed, n: u8| {
         super::lock(&hub.hub.taken)
             .at_of(&stamp(n))
@@ -1078,7 +1093,7 @@ fn the_answer_to_a_second_hook_is_kept_with_the_position_of_its_decision() {
     assert!(at_of(&hub, 1) < at_of(&hub, 2), "the decision comes after");
     let silent = ruled(&quiet, Definitions::default());
     hub.hub.ruled_by(silent, WITHIN);
-    assert!(refused(&mut hub, 2, &states), "the list of then");
+    assert!(refused(&mut hub, 2), "the list of then");
     assert_eq!(hub.decided().len(), 1);
 }
 
@@ -1144,12 +1159,14 @@ fn a_hook_that_a_full_queue_refuses_is_said_once_a_minute() {
     }
 }
 
-/// The header that states the version counts at the door of the key of the hooks as at that of the
-/// token: a sender that this home did not launch with that version gains nothing by either.
+/// A hook at the door of the key of the hooks, which the harness posts itself and which states no
+/// version, is answered as one at the door of the token: refused where this home launched its
+/// session, and by one decision with the hook of the launch, and asked nothing where it did not,
+/// whatever it states.
 #[test]
-fn a_version_counts_the_same_at_the_door_of_the_key() {
+fn a_launched_session_is_ruled_the_same_at_the_door_of_the_key() {
     let (tested, _) = hive_claude::versions::TESTED[0];
-    for launched in [true, false] {
+    for (launched, states) in [(true, None), (true, Some(tested)), (false, Some(tested))] {
         let home = Home::new("asked-key").expect("a home of the test");
         let mut hub = hub_with(7, |parts, token| {
             super::Hub::with(
@@ -1169,12 +1186,19 @@ fn a_version_counts_the_same_at_the_door_of_the_key() {
         let given: serde_json::Value = serde_json::from_slice(&given.body).expect("the key");
         let key = format!("Bearer {}", given["key"].as_str().expect("a key"));
         let input = of_claude_code("toolu_1", "just test");
-        let headers = [(HARNESS_VERSION, tested)];
-        let answer = hub.ask("POST", "/hooks/claude-code", &key, &headers, &input);
-        assert_eq!(answer.status, 200, "{answer:?}");
-        let refused = String::from_utf8_lossy(&answer.body).contains(WHY);
-        assert_eq!(refused, launched, "{answer:?}");
-        assert_eq!(hub.decided().len(), usize::from(launched));
+        let path = "/hooks/claude-code";
+        let of_the_key: Vec<_> = (states.iter())
+            .map(|states| (HARNESS_VERSION, *states))
+            .collect();
+        let stamp = stamp(1).text();
+        let of_the_launch = [(STAMP, stamp.as_str()), (HARNESS_VERSION, tested)];
+        for (door, headers) in [(&key, &of_the_key[..]), (&token, &of_the_launch[..])] {
+            let answer = hub.ask("POST", path, door, headers, &input);
+            assert_eq!(answer.status, 200, "{answer:?}");
+            let refused = String::from_utf8_lossy(&answer.body).contains(WHY);
+            assert_eq!(refused, launched, "{states:?}: {answer:?}");
+        }
+        assert_eq!(hub.decided().len(), usize::from(launched), "{states:?}");
     }
 }
 
@@ -1363,16 +1387,17 @@ fn a_refusal_of_another_rule_is_taken_back_before_the_one_of_the_shim() {
 #[test]
 fn a_hook_of_the_spool_takes_back_no_decision_of_the_other_hook_of_its_firing() {
     let (tested, _) = hive_claude::versions::TESTED[0];
-    for (first_states, back) in [(true, 0), (false, 1)] {
+    for (first_is_asked, back) in [(true, 0), (false, 1)] {
         let home = Home::new("asked-other").expect("a home of the test");
         let mut hub = hub(Arc::new(ClaudeCode::observing()), Some(no_bash(&home)));
-        hub.hub.launched_by(Launched::with("asked", tested));
         let input = of_claude_code("toolu_1", "just test");
         let token = hub.token.clone();
-        for (n, states) in [(1, first_states), (2, true)] {
+        for (n, is_asked) in [(1, first_is_asked), (2, true)] {
+            if is_asked {
+                hub.hub.launched_by(Launched::with("asked", tested));
+            }
             let stamp = stamp(n).text();
-            let mut headers = vec![(STAMP, stamp.as_str())];
-            headers.extend(states.then_some((HARNESS_VERSION, tested)));
+            let headers = [(STAMP, stamp.as_str()), (HARNESS_VERSION, tested)];
             let answer = hub.ask("POST", "/hooks/claude-code", &token, &headers, &input);
             assert_eq!(answer.status, 200, "{answer:?}");
         }
@@ -1383,7 +1408,7 @@ fn a_hook_of_the_spool_takes_back_no_decision_of_the_other_hook_of_its_firing() 
         hub.spooled_of("claude-code", 2, &note, &input);
         let done: Vec<Done> = hub.decided().into_iter().map(|(_, done)| done).collect();
         let unable = done.iter().filter(|done| **done == Done::Unable).count();
-        assert_eq!((done.len(), unable), (1 + back, back), "{first_states}");
+        assert_eq!((done.len(), unable), (1 + back, back), "{first_is_asked}");
     }
 }
 
@@ -1622,13 +1647,13 @@ impl Adapter for Noting {
     }
 }
 
-/// The version that a hook states counts only where this home launched the session of the hook with
-/// that version. The adapter is told it then, and the rule answers the call: from the header of a
-/// hook that is posted, and from the frame of one of the spool, which no rule answers. A session
-/// that was not launched, one that names another version than its launch, and one that states none
-/// are observed all the same, and the adapter is told no version, so no rule answers them.
+/// A hook of a session that this home launched is ruled by the version of the launch, whatever it
+/// states: none and another one take no session out of the rules, and a hook that nothing holds
+/// back gets no grant. A session that was not launched gains nothing by stating a version. Of the
+/// frames of the spool, which no rule answers, the adapter is told the version of the launch where
+/// the frame states that one. Every hook is recorded.
 #[test]
-fn a_version_counts_only_where_this_home_launched_the_session_with_it() {
+fn a_launched_session_is_ruled_by_the_version_of_its_launch_whatever_its_hooks_state() {
     let [(tested, _), (other, _), ..] = hive_claude::versions::TESTED else {
         panic!("two tested versions");
     };
@@ -1637,29 +1662,40 @@ fn a_version_counts_only_where_this_home_launched_the_session_with_it() {
             "launched with it",
             Some(("asked", *tested)),
             Some(*tested),
-            true,
+            Some(*tested),
+            Some(*tested),
         ),
         (
             "launched with another",
             Some(("asked", *other)),
             Some(*tested),
-            false,
+            Some(*other),
+            None,
         ),
         (
             "another session launched",
             Some(("else", *tested)),
             Some(*tested),
-            false,
+            None,
+            None,
         ),
-        ("no launch known", None, Some(*tested), false),
+        ("no launch known", None, Some(*tested), None, None),
         (
             "launched, and states none",
             Some(("asked", *tested)),
             None,
-            false,
+            Some(*tested),
+            None,
+        ),
+        (
+            "launched, and states no version that reads",
+            Some(("asked", *tested)),
+            Some("2.1 4"),
+            Some(*tested),
+            None,
         ),
     ];
-    for (case, launched, states, counts) in cases {
+    for (case, launched, states, posted, framed) in cases {
         let home = Home::new("asked-launched").expect("a home of the test");
         let stated = Arc::<Mutex<Vec<Option<String>>>>::default();
         let noting = Noting {
@@ -1670,12 +1706,11 @@ fn a_version_counts_only_where_this_home_launched_the_session_with_it() {
         if let Some((session, version)) = launched {
             hub.hub.launched_by(Launched::with(session, version));
         }
-        let expected = counts.then(|| (*tested).to_owned());
-        let told = || {
+        let told = |expected: Option<&str>| {
             let told = core::mem::take(&mut *stated.lock().unwrap_or_else(PoisonError::into_inner));
             assert!(!told.is_empty(), "{case}: the adapter observed the hook");
             assert!(
-                told.iter().all(|told| *told == expected),
+                told.iter().all(|told| told.as_deref() == expected),
                 "{case}: {told:?}"
             );
         };
@@ -1686,22 +1721,34 @@ fn a_version_counts_only_where_this_home_launched_the_session_with_it() {
         let answer = hub.ask("POST", "/hooks/claude-code", &token, &headers, &input);
         assert_eq!(answer.status, 200, "{case}: {answer:?}");
         let refused = String::from_utf8_lossy(&answer.body).contains(WHY);
-        assert_eq!(refused, counts, "{case}: {answer:?}");
-        told();
+        assert_eq!(refused, posted.is_some(), "{case}: {answer:?}");
+        told(posted);
+        let input = String::from_utf8(of_claude_code("toolu_3", "just test")).expect("a text");
+        let input = input.replace(r#""tool_name":"Bash""#, r#""tool_name":"Read""#);
+        let path = "/hooks/claude-code";
+        let answer = hub.ask("POST", path, &token, &headers, input.as_bytes());
+        assert_eq!(answer.status, 200, "{case}: {answer:?}");
+        let answered = String::from_utf8_lossy(&answer.body);
+        assert!(
+            !answered.contains("permissionDecision"),
+            "{case}: {answered}"
+        );
+        told(posted);
         let note = Note {
             stated: states.map(str::to_owned),
             ..Note::default()
         };
         let spooled = of_claude_code("toolu_2", "just test");
         assert!(!hub.spooled_of("claude-code", 2, &note, &spooled), "{case}");
-        told();
+        told(framed);
         let events = hub.events();
         let calls = events
             .iter()
             .filter(|event| matches!(event.data, Data::ToolCalled(_)))
             .count();
-        assert_eq!(calls, 2, "{case}: both calls are recorded");
-        assert_eq!(decisions(&events).len(), usize::from(counts), "{case}");
+        assert_eq!(calls, 3, "{case}: each call is recorded");
+        let decided = usize::from(posted.is_some());
+        assert_eq!(decisions(&events).len(), decided, "{case}");
     }
 }
 

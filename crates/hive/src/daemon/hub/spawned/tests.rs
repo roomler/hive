@@ -7,14 +7,15 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
-use hive_claude::adapter::HARNESS;
+use hive_adapter::Tree as SessionTree;
+use hive_claude::adapter::{HARNESS, declaration};
 use hive_core::clock::SimulatedClock;
 use hive_core::cost::Money;
 use hive_core::event::ReadEvent;
 use hive_core::event::placement::Level;
 use hive_core::event::rule::Done;
 use hive_core::event::tool::ToolOutcome;
-use hive_core::id::{AgentId, ExternalId, ProjectId};
+use hive_core::id::{AgentId, ExternalId, ProjectId, RANDOM_BYTES, RunId};
 use hive_core::place::{Folder, Spelling};
 use hive_core::time::Duration;
 use hive_registry::file::Disk;
@@ -42,6 +43,7 @@ use crate::daemon::placing::files::{self, Not, Stands, Worktrees};
 use crate::daemon::placing::laid::{Ahead, Call, Reading, SoFar};
 use crate::daemon::placing::types::{self, Types};
 use crate::daemon::placing::world::{self, World as Homely, model, project_id};
+use crate::daemon::ruled::stated_in;
 use crate::daemon::ruled::{AskedBefore, late};
 use crate::daemon::spool::Note;
 use crate::daemon::stamp::{STAMP, Stamp};
@@ -435,7 +437,8 @@ impl Played {
             at: Timestamp::from_unix_millis(came).expect("a time"),
             most: WITHIN,
         };
-        hub.reads_ahead(harness, call, since)
+        let framed = self.note.as_ref().map(stated_in);
+        hub.reads_ahead(harness, call, since, framed.as_ref())
     }
 
     /// Posts the next hook of the session, and gives what the harness reads.
@@ -961,10 +964,17 @@ fn a_value_in_what_is_decided_of_a_worker_stands_in_no_event_and_changes_no_answ
     assert!(is_masked, "{RULES}: {decided}");
 }
 
-/// Of the two hooks of one firing the first states no version, so it is asked nothing (`twins.rs`).
-/// The second is asked, and what came of the worker is written with it, once.
+/// Of the two hooks of one firing the first may come before the hub knows of the launch of their session, so it
+/// is asked nothing (`twins.rs`). The second is asked, and what came of the worker is written with it, once.
+/// Where both are asked they get one answer, for one worker.
 #[test]
-fn the_second_hook_of_one_firing_writes_what_the_first_could_not() {
+fn the_two_hooks_of_one_firing_hold_and_write_one_worker() {
+    for first_is_asked in [false, true] {
+        twins(first_is_asked);
+    }
+}
+
+fn twins(first_is_asked: bool) {
     let mut played = played(for_one("hub-twins"), Some(Level::Enforce));
     let ran = model("opus");
     let hooks = [
@@ -974,15 +984,25 @@ fn the_second_hook_of_one_firing_writes_what_the_first_could_not() {
     ];
     let mut n = played.next;
     for (hook, what) in hooks {
-        if what == "a refused call" {
+        // The projections take it with this hook, so the next call finds the budget spent.
+        if what == "a result" {
             played.requested("a1");
         }
+        let what = format!("{what}, the first is asked: {first_is_asked}");
+        let knows = if first_is_asked { "s1" } else { "another" };
+        played
+            .hubbed
+            .hub
+            .launched_by(Launched::with(knows, VERSION));
         n += 1;
-        let (status, told) = played.posted(n, false, hook.clone());
-        assert_eq!((status, told), (200, Value::Null), "{what} is not asked");
-        n += 1;
-        let (status, _) = played.posted(n, true, hook.clone());
+        let (status, first) = played.posted(n, false, hook.clone());
         assert_eq!(status, 200, "{what}");
+        played.hubbed.hub.launched_by(Launched::with("s1", VERSION));
+        n += 1;
+        let (status, second) = played.posted(n, true, hook.clone());
+        assert_eq!(status, 200, "{what}");
+        let expected = if first_is_asked { second } else { Value::Null };
+        assert_eq!(first, expected, "{what}");
         let (enforced, stands) = (played.enforced(), played.desk.stands());
         // The hook comes again under its stamp.
         let (status, _) = played.posted(n, true, hook);
@@ -2349,6 +2369,113 @@ fn a_worker_that_ended_with_no_request_counted_holds_nothing() {
     played.posts(of("SubagentStop"));
     let told = played.spawns("toolu_3");
     assert_eq!(told["updatedInput"]["model"], "opus", "{RULES}: {told}");
+}
+
+/// A session that Hive launched stands under the run and the agent of its launch and not under those of a
+/// session by hand. The files of its place are read ahead all the same, and its worker is judged and held in
+/// that run.
+#[test]
+fn a_worker_of_a_launched_session_is_judged_in_the_run_of_its_launch() {
+    let mut played = played(for_one("hub-launched"), Some(Level::Enforce));
+    let at = played.hubbed.hub.clock.now();
+    let node = played.hubbed.hub.installation.node;
+    let (of, id) = (
+        declaration(),
+        ExternalId::from_reported("s2").expect("an id"),
+    );
+    let by_hand = SessionTree::by_hand(&of.harness, of.session_ids, node, &id);
+    let tree = SessionTree::new(
+        RunId::new(at, [5; RANDOM_BYTES]),
+        AgentId::new(at, [6; RANDOM_BYTES]),
+        by_hand.session,
+    );
+    let read = |text: &String| -> Value { serde_json::from_str(text).expect("JSON") };
+    let texts = played.hubbed.texts();
+    for (n, kind) in [(3, "run.started"), (4, "agent.started")] {
+        let mut start = (texts.iter().map(read))
+            .find(|event| event["kind"] == kind)
+            .expect("the start of the first session");
+        start["id"] = json!(format!("01a24aff-0000-700e-80ff-00000000000{n}"));
+        start["run"] = json!(tree.run);
+        if kind == "agent.started" {
+            start["agent"] = json!(tree.agent);
+        }
+        played.keeps(&start);
+    }
+    let hub = &mut played.hubbed.hub;
+    hub.launched_by(Launched::within("s2", VERSION, tree));
+    played.session = "s2";
+    played.posts(json!({
+        "hook_event_name": "SessionStart",
+        "cwd": "/work/shop",
+        "source": "startup",
+        "model": model("opus").as_str(),
+    }));
+    let told = played.spawns("toolu_1");
+    assert_eq!(told["updatedInput"]["model"], "opus", "{RULES}: {told}");
+    assert_eq!(played.desk.stands(), (1, 1), "{RULES}");
+    let told = played.spawns("toolu_2");
+    let why = told["permissionDecisionReason"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        why.contains("the budget of the"),
+        "the first holds it: {told}"
+    );
+    played.posts(result("toolu_1", "a1", model("opus").as_str()));
+    let events = played.events();
+    let mut decided = (events.iter()).filter(
+        |event| matches!(&event.data, Data::PlacementDecided(of) if of.level == Level::Enforce),
+    );
+    let decided = decided.next().expect("the log holds the decision");
+    assert_eq!(
+        (decided.run, decided.session),
+        (Some(tree.run), Some(tree.session)),
+        "{RULES}"
+    );
+}
+
+/// The files are read ahead for the hooks about which the job asks the router, and for no other: a hook that is
+/// posted is of a session that goes on, and one of the spool may be of a session that ended since. The frame
+/// of the second states the version of the launch, or it was not the hook whose answer the harness waited for.
+#[test]
+fn files_are_read_ahead_for_a_hook_of_the_spool_of_a_session_that_ended() {
+    struct Ended;
+    impl crate::daemon::ruled::Launches for Ended {
+        fn version(&self, _: &str, _: &str) -> Option<HarnessVersion> {
+            None
+        }
+
+        fn launched_once(&self, _: &str, _: &str) -> Option<HarnessVersion> {
+            HarnessVersion::from_reported(VERSION).ok()
+        }
+    }
+    let mut played = played(for_one("hub-ended-since"), Some(Level::Enforce));
+    let input = played.input(reviewer("toolu_1")).to_string();
+    let call = || Call::of(input.as_bytes()).expect("the call of a worker");
+    let framed = |stated: Option<&str>| {
+        Some(Note {
+            stated: stated.map(str::to_owned),
+            ..Note::default()
+        })
+    };
+    let frames = [
+        (None, true, false),
+        (framed(Some(VERSION)), true, true),
+        (framed(Some("2.1.0")), false, false),
+        (framed(None), false, false),
+    ];
+    for has_ended in [false, true] {
+        if has_ended {
+            played.hubbed.hub.launched_by(Arc::new(Ended));
+        }
+        for (note, before, after) in frames.clone() {
+            let expected = if has_ended { after } else { before };
+            played.note = note;
+            let reads = played.ahead(HARNESS, call()).is_some();
+            assert_eq!(reads, expected, "ended: {has_ended}, {:?}", played.note);
+        }
+    }
 }
 
 /// No hook says that a session is lost. What its workers hold goes all the same, with the next ask of

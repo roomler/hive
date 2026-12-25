@@ -1,8 +1,8 @@
 //! The daemon over its socket, as its clients reach it: the examples of the contract, the door on
 //! every route, the live stream, the hooks, gap recovery under the fault proxy, the definition files
 //! of the home, a restart, the start at logon, the manifest of the program on Windows and what it
-//! does, the export of telemetry, the import of transcripts, the receiver of telemetry, the words of
-//! a sender that no line repeats, and load.
+//! does, the keeper of a launched session, the export of telemetry, the import of transcripts, the
+//! receiver of telemetry, the words of a sender that no line repeats, and load.
 //!
 //! Each test but that of the manifest starts a daemon of its own in a home of its own, on a port
 //! that the system picks, with the simulated clock of the test kit where the test reads what the
@@ -30,6 +30,7 @@ mod gaps;
 mod golden;
 mod hooks;
 mod import;
+mod keep;
 mod live;
 mod load;
 mod logon;

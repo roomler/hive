@@ -9,16 +9,16 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use hive_adapter::{Adapter, Asked};
+use hive_adapter::{Adapter, Asked, Cx, Input, Observed, Tree};
 use hive_claude::adapter::ClaudeCode;
 use hive_core::actor::Actor;
 use hive_core::body::BodyRef;
-use hive_core::clock::{Clock, SimulatedClock};
+use hive_core::clock::{Clock, SeededEntropy, SimulatedClock};
 use hive_core::event::needs::Answered;
 use hive_core::event::permission::Requested;
 use hive_core::event::tool::ToolClass;
 use hive_core::event::{Data, Event, EventFields, EventId, EventKey, KindName, Source};
-use hive_core::id::{ExternalId, ProjectId, RANDOM_BYTES, RunId};
+use hive_core::id::{AgentId, ExternalId, ProjectId, RANDOM_BYTES, RunId};
 use hive_core::needs::{NeedsYouId, NeedsYouKind, NeedsYouOption, RaisedItem, RaisedItemFields};
 use hive_core::spine::{Project, ProjectFields};
 use hive_core::time::{Duration, Timestamp};
@@ -2524,6 +2524,179 @@ fn asked_on_the_stream(hubbed: &mut Hubbed, of: usize, words: Option<&str>) {
         .map(|event| serde_json::to_string(event).expect("a text"));
     let grown = hubbed.hub.grow(texts.collect());
     grown.expect("the log grows");
+}
+
+/// The starts of the run and of the agent of `tree`, in the form of those that the ingest writes
+/// around a session that a person started by hand, which this starts beside it.
+fn starts_of(tree: Tree, hubbed: &mut Hubbed) -> Vec<String> {
+    let input = r#"{"hook_event_name":"SessionStart","session_id":"by-hand","cwd":"/work/shop","source":"startup"}"#;
+    let stamp = format!("{T0}.{}", "0b".repeat(16));
+    let token = hubbed.token.clone();
+    let path = "/hooks/claude-code";
+    let answer = hubbed.ask("POST", path, &token, &[(STAMP, &stamp)], input.as_bytes());
+    assert_eq!(answer.status, 200);
+    let mut texts = Vec::new();
+    for (kind, seed) in [("run.started", 11), ("agent.started", 12)] {
+        let mut start = of_kind(hubbed, kind).pop().expect("a start");
+        let at = tree.run.made_at().expect("a made id");
+        start["id"] = EventId::new(at, [seed; RANDOM_BYTES]).to_string().into();
+        start["run"] = tree.run.to_string().into();
+        if kind == "agent.started" {
+            start["agent"] = tree.agent.to_string().into();
+        }
+        texts.push(start.to_string());
+    }
+    texts
+}
+
+/// What the control makes of the line by which the session `s1`, launched in `tree`, asks for the
+/// permission of its call `toolu_01` of the tool `Bash` with `input`.
+fn streamed(hubbed: &Hubbed, clock: &Arc<SimulatedClock>, tree: Tree, input: &str) -> Observed {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let declaration = hive_claude::adapter::declaration();
+    let id = ExternalId::from_reported("s1").expect("an id");
+    let input: Value = serde_json::from_str(input).expect("an input");
+    let line = serde_json::json!({
+        "type": "control_request", "request_id": "r1",
+        "request": {
+            "subtype": "can_use_tool", "tool_name": "Bash", "input": input, "tool_use_id": "toolu_01",
+        },
+    })
+    .to_string();
+    let viewed = super::lock(&hubbed.hub.viewed);
+    let launches = Launched::within("s1", tested, tree);
+    let known = super::KnownSessions {
+        tree: &viewed.tree,
+        open: &viewed.open,
+        at: clock.now(),
+        hiding: None,
+        beside: None,
+        launched: Some(super::LaunchedOf::new(
+            &declaration.harness,
+            Some(launches.as_ref()),
+        )),
+    };
+    let entropy = SeededEntropy::new(3);
+    let node = hubbed.hub.installation.node;
+    let cx = Cx::new(node, clock.as_ref(), &entropy, &known);
+    let input = Input::new(&Source::LaunchStream, line.as_bytes());
+    hive_claude::launch::stream::observe(&declaration, input, &id, &cx)
+}
+
+/// Hands `observed` to the hub as the part of the launched sessions does, until it is kept.
+fn taken(hubbed: &mut Hubbed, observed: Observed) {
+    let harness = hive_claude::adapter::declaration().harness;
+    let waiting = hubbed.hub.take(&harness, observed, None);
+    let kept = waiting.expect("the keeper takes the job").kept_now();
+    hubbed.hub.written(kept).expect("the request is kept");
+}
+
+/// What a launched session asks to do reaches the person from its stream alone: the words that the
+/// control hands over beside the request stand in the item, which the same job raises, and the item
+/// offers to let the call run.
+#[test]
+fn the_words_of_a_request_of_the_stream_stand_in_the_item_that_it_raises() {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let declaration = hive_claude::adapter::declaration();
+    let id = ExternalId::from_reported("s1").expect("an id");
+    let (mut hubbed, clock) = hubbed_of(
+        Arc::new(ClaudeCode::observing()),
+        true,
+        Some(Arc::new(Clean)),
+    );
+    let node = hubbed.hub.installation.node;
+    let by_hand = Tree::by_hand(&declaration.harness, declaration.session_ids, node, &id);
+    let tree = Tree::new(
+        RunId::new(clock.now(), [5; RANDOM_BYTES]),
+        AgentId::new(clock.now(), [6; RANDOM_BYTES]),
+        by_hand.session,
+    );
+    hubbed.hub.launched_by(Launched::within("s1", tested, tree));
+    post(&mut hubbed, 0, 1, "SessionStart", r#","source":"startup""#);
+    let call = format!(r#","tool_name":"Bash","tool_use_id":"toolu_01","tool_input":{CALL}"#);
+    post(&mut hubbed, 10, 2, "PreToolUse", &call);
+    clock.advance(ms(20));
+    let mut observed = streamed(&hubbed, &clock, tree, CALL);
+    let request = observed.events[0].id;
+    observed.asked = vec![Asked::new(request, CALL.to_owned())];
+    taken(&mut hubbed, observed);
+    let reported = of_kind(&hubbed, "permission.reported");
+    let raised = of_kind(&hubbed, "needs_you.raised");
+    assert_eq!(
+        (reported.len(), raised.len()),
+        (1, 1),
+        "look at Hub::take in crates/hive/src/daemon/hub.rs"
+    );
+    assert_eq!(reported[0]["data"]["about"], request.to_string());
+    let shown = references(&raised[0]);
+    assert_eq!(shown.len(), 5, "the question, and both options");
+    let store = hubbed.hub.into_store().expect("the store");
+    let question = String::from_utf8(store.get(&shown[0]).expect("a body")).expect("words");
+    assert!(question.ends_with(CALL), "{question}");
+}
+
+/// One call of a launched session whose permission is asked is told by the hook and by the stream. It
+/// is one request and one item, whichever comes first, and stands under the run and the agent of the
+/// launch. The part knows the launch before the log holds its starts, and the log alone knows it
+/// once the part let the session go.
+#[test]
+fn a_call_that_the_hook_and_the_stream_of_a_launched_session_ask_of_is_one_item() {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let declaration = hive_claude::adapter::declaration();
+    let id = ExternalId::from_reported("s1").expect("an id");
+    for (by_the_log, stream_first) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("by the log: {by_the_log}, the stream first: {stream_first}");
+        let (mut hubbed, clock) = hubbed_of(Arc::new(ClaudeCode::observing()), true, None);
+        let node = hubbed.hub.installation.node;
+        let by_hand = Tree::by_hand(&declaration.harness, declaration.session_ids, node, &id);
+        let tree = Tree::new(
+            RunId::new(clock.now(), [5; RANDOM_BYTES]),
+            AgentId::new(clock.now(), [6; RANDOM_BYTES]),
+            by_hand.session,
+        );
+        hubbed.hub.launched_by(Launched::within("s1", tested, tree));
+        post(&mut hubbed, 0, 1, "SessionStart", r#","source":"startup""#);
+        if by_the_log {
+            let started = of_kind(&hubbed, "session.started").pop().expect("a start");
+            let mut texts = starts_of(tree, &mut hubbed);
+            texts.push(launch_of(&started, &hubbed, &clock));
+            hubbed.hub.grow(texts).expect("the log grows");
+            hubbed.hub.launched_by(Launched::with("another", tested));
+        }
+        let call = r#","tool_name":"Bash","tool_use_id":"toolu_01","tool_input":{}"#;
+        post(&mut hubbed, 10, 2, "PreToolUse", call);
+        clock.advance(ms(20));
+        for stream in [stream_first, !stream_first] {
+            if !stream {
+                let asks = r#","tool_name":"Bash","tool_input":{}"#;
+                post(&mut hubbed, 20, 3, "PermissionRequest", asks);
+                continue;
+            }
+            let observed = streamed(&hubbed, &clock, tree, "{}");
+            assert_eq!(observed.events.len(), 1, "{case}: {:?}", observed.skipped);
+            taken(&mut hubbed, observed);
+            let raised = of_kind(&hubbed, "needs_you.raised");
+            assert_eq!(
+                raised.len(),
+                1,
+                "{case}: no later hook raises it: {raised:?}"
+            );
+        }
+        let raised = of_kind(&hubbed, "needs_you.raised");
+        assert_eq!(raised.len(), 1, "{case}: {raised:?}");
+        let asked = of_kind(&hubbed, "permission.requested");
+        let ids: std::collections::BTreeSet<_> =
+            asked.iter().map(|event| event["id"].to_string()).collect();
+        assert_eq!(ids.len(), 1, "{case}: {asked:?}");
+        for text in hubbed.texts() {
+            let event: Value = serde_json::from_str(&text).expect("an event reads");
+            if event["session"] == tree.session.to_string() {
+                let of = (event["run"].clone(), event["agent"].clone());
+                let its = (tree.run.to_string().into(), tree.agent.to_string().into());
+                assert_eq!(of, its, "{case}: {event}");
+            }
+        }
+    }
 }
 
 /// Posts the hook as [`post`] does, stating the version `version` of its harness.

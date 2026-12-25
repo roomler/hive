@@ -3,24 +3,27 @@
 //! phase 1: the test hands it to its `Serve` in place of the server
 //! (`Hub::serving_in_place_of_the_server`), and the machinery does not look at its method.
 
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use hive_adapter::{Adapter as _, Input};
 use hive_api::contract::command::Accepted;
 use hive_api::contract::resource::Resource;
 use hive_api::server::{Answer, Asking};
 use hive_core::actor::Actor;
 use hive_core::body::BodyRef;
 use hive_core::clock::{Draw, SeededEntropy, SimulatedClock, draw};
-use hive_core::event::EventId;
-use hive_core::id::RANDOM_BYTES;
+use hive_core::event::{EventId, Source};
+use hive_core::id::{ExternalId, RANDOM_BYTES, SessionId};
+use hive_core::place::System;
 use hive_core::strategy::examples;
 use hive_core::time::Timestamp;
 use hive_store::blobs::clean::Clean;
 use hive_store::contract::MemoryStore;
 use hive_store::contract::{
-    Appended, Blobs as _, Passed, Position, Projection, Reads, Scope, Store, StoreError, StoreId,
-    Stored,
+    Appended, Blobs as _, Entry, Passed, Position, Projection, Reads, Scope, Store, StoreError,
+    StoreId, Stored,
 };
 use hive_testkit::mock_api::golden::GoldenLog;
 use sha2::{Digest as _, Sha256};
@@ -29,7 +32,7 @@ use super::{
     Command, Decided, Flight, Found, Ledger, OverStore, Own, Reading, Reply, Sent, Serving,
     Through, Write, Writing, step,
 };
-use crate::daemon::hub::testing::{Cutting, DROPPED, Hubbed, NOT_COMMITTED, hub_with};
+use crate::daemon::hub::testing::{Cutting, DROPPED, Hubbed, NOT_COMMITTED, Noted, hub_with};
 use crate::daemon::hub::{Hub, Request, Served};
 use crate::daemon::keep::{InMemory, QUEUE_OF_JOBS};
 use crate::daemon::parts::Serve;
@@ -518,6 +521,268 @@ fn a_part_writes_through_the_hub_and_the_projections_follow() {
     assert!(lock(&hub).knows(&at));
     let failed = writer.write(Box::new(|_| Err(StoreError::new("the part fails"))));
     assert!(failed.is_err());
+}
+
+/// The folder that a line of the stream reports is asked of the file system as that of a hook is: as it
+/// is, and once while it stays the same.
+#[test]
+fn the_folder_of_a_line_is_asked_for_as_that_of_a_hook() {
+    const SESSION: &str = "5b2d7e90-61c4-4f3a-b8e2-0c9a1d4f7e36";
+    for (system, cwd, other) in [
+        (System::Windows, r"\\cedar\work\shop", r"\\oak\work\shop"),
+        (
+            System::Windows,
+            r"C:\work\shop",
+            r"C:\work\shop\.claude\worktrees\a",
+        ),
+        (System::Linux, "/work/shop", "/net/cedar/shop"),
+    ] {
+        let places = Arc::new(Noted::new(system, &[]));
+        let given = Arc::clone(&places);
+        let hubbed = hub_with(7, move |parts, _| {
+            let mut hub = Hub::new(parts);
+            hub.resolve_on(given as _);
+            hub
+        });
+        let writer = Through(Arc::new(Mutex::new(hubbed.hub)));
+        let declaration = hive_claude::adapter::declaration();
+        let id = ExternalId::from_reported(SESSION).expect("an id");
+        let mut asked = Vec::new();
+        for folder in [cwd, cwd, other, other] {
+            let line = serde_json::json!({
+                "type": "system", "subtype": "init", "session_id": SESSION,
+                "cwd": folder, "model": "a-model",
+            })
+            .to_string();
+            let mut observed = None;
+            writer.observing(&mut |cx| {
+                let input = Input::new(&Source::LaunchStream, line.as_bytes());
+                observed = Some(hive_claude::launch::stream::observe(
+                    &declaration,
+                    input,
+                    &id,
+                    cx,
+                ));
+            });
+            let before = places.asked().len();
+            writer
+                .take(
+                    &declaration.harness,
+                    observed.expect("the line is observed"),
+                    None,
+                )
+                .unwrap_or_else(|not| panic!("the line is taken: {not}"));
+            asked.push(places.asked()[before..].to_vec());
+        }
+        assert_eq!(asked[0], [cwd], "the start asks for the folder as it is");
+        assert!(asked[1].is_empty(), "the same folder is asked for again");
+        assert!(asked[3].is_empty(), "the other folder is asked for again");
+    }
+}
+
+/// A hub whose door holds the setting steer as `on`.
+fn steering(on: bool) -> Hubbed {
+    hub_with(7, move |mut parts, _| {
+        parts.door.steer = on;
+        Hub::new(parts)
+    })
+}
+
+/// The commands of a session go to what the part that holds the sessions gave the hub, while the
+/// setting steer is on, and to nothing while it is off. The other routes of the sessions stay the
+/// server's.
+#[test]
+fn the_commands_of_a_session_go_to_the_part_that_holds_them_while_steer_is_on() {
+    let given = |hubbed: &mut Hubbed, texts: Vec<String>| {
+        let ran: Arc<AtomicUsize> = Arc::default();
+        hubbed.hub.steered_by(Box::new(Commands {
+            does: Does::Write,
+            texts: Arc::new(Mutex::new(texts)),
+            ran: Arc::clone(&ran),
+            actors: Arc::default(),
+            counts: Arc::default(),
+            own: Arc::default(),
+        }));
+        ran
+    };
+    let ask = |hubbed: &mut Hubbed, method: &str, path: &str| {
+        let token = hubbed.token.clone();
+        let more = [("Hive-Command", ID), ("Content-Type", "application/json")];
+        hubbed.ask(method, path, &token, &more, b"{}")
+    };
+    let texts = golden();
+    let session = "/v1/sessions/019af463-8f9b-7001-8203-04050607080a";
+    let mut on = steering(true);
+    let list = ask(&mut on, "GET", "/v1/sessions");
+    for path in [
+        "/v1/sessions".to_owned(),
+        format!("{session}/prompt"),
+        format!("{session}/interrupt"),
+        format!("{session}/stop"),
+    ] {
+        let mut on = steering(true);
+        let ran = given(&mut on, vec![texts[0].clone()]);
+        assert_eq!(
+            accepted(&ask(&mut on, "POST", &path)).event,
+            event_of(&texts[0])
+        );
+        assert_eq!(ran.load(Ordering::SeqCst), 1, "{path} reached another");
+        let mut off = steering(false);
+        let ran = given(&mut off, vec![texts[0].clone()]);
+        assert_eq!(
+            ask(&mut off, "POST", &path).status,
+            422,
+            "{path} while steer is off"
+        );
+        assert_eq!(
+            ran.load(Ordering::SeqCst),
+            0,
+            "{path} ran while steer is off"
+        );
+    }
+    let ran = given(&mut on, Vec::new());
+    assert_eq!(ask(&mut on, "GET", "/v1/sessions").status, list.status);
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        0,
+        "a read of the sessions reached the commands"
+    );
+}
+
+/// The texts of the log of a hub, which holds fewer than the bound of one read.
+fn texts_in(hub: &Mutex<Hub<MemoryStore>>) -> Vec<String> {
+    let reader = lock(hub).reader_apart();
+    let page = reader
+        .read(&Scope::All, None, NonZeroUsize::MIN.saturating_add(4095))
+        .expect("the store reads");
+    page.entries
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::Event(stored) => Some(stored.text.get().to_owned()),
+            Entry::Left { .. } => None,
+        })
+        .collect()
+}
+
+/// What a control of a part observed of a line is in the log once the call returned, and the next
+/// line is observed over it. The same line taken again, as after a start of the daemon that reads
+/// the stream from its first byte, writes nothing more.
+#[test]
+fn what_a_control_observed_is_kept_and_seen_by_the_next_line_once_it_is_taken() {
+    let hubbed = hub_with(7, |parts, _| Hub::new(parts));
+    let hub: Arc<Mutex<Hub<MemoryStore>>> = Arc::new(Mutex::new(hubbed.hub));
+    let writer: Arc<dyn Write> = Arc::new(Through(Arc::clone(&hub)));
+    let adapter = hive_claude::adapter::ClaudeCode::observing();
+    let line = br#"{"hook_event_name":"SessionStart","session_id":"5b2d7e90-61c4-4f3a-b8e2-0c9a1d4f7e36","cwd":"/work/shop","source":"startup","model":"a-model"}"#;
+    // The line's session is the one that its events name. A line whose events the log holds gives
+    // none, so the second look is told the session of the first.
+    let observe = |of: Option<SessionId>| {
+        let mut given = None;
+        writer.observing(&mut |cx| {
+            let observed = adapter
+                .observe(Input::new(&Source::Hook, line), cx)
+                .expect("the line is observed");
+            let session = of.or_else(|| observed.events.iter().find_map(|event| event.session));
+            let started = session.map(|session| cx.known.started(session));
+            given = Some((observed, started));
+        });
+        given.expect("the daemon gives the context of an observation")
+    };
+    let (first, started) = observe(None);
+    assert!(!first.events.is_empty(), "the line gives no event");
+    assert_eq!(started, Some(false));
+    let harness = &adapter.declaration().harness;
+    writer
+        .take(harness, first.clone(), None)
+        .unwrap_or_else(|not| panic!("the line is kept: {not}"));
+    let kept = texts_in(&hub);
+    assert!(
+        first
+            .events
+            .iter()
+            .all(|event| kept.iter().any(|text| event_of(text) == event.id)),
+        "the call returned before the store held the events of the line"
+    );
+    let session = first.events.iter().find_map(|event| event.session);
+    let (_, started) = observe(session);
+    assert_eq!(started, Some(true), "the next line is not observed over it");
+    writer
+        .take(harness, first, None)
+        .unwrap_or_else(|not| panic!("the line is taken again: {not}"));
+    assert_eq!(texts_in(&hub), kept, "a line was kept twice");
+}
+
+/// A line that a part hands, whose job is done while something else has the projections, waits for them with
+/// the hub free, so that the hooks and the other calls go on. An observation of a part has them here, for as
+/// long as the test likes.
+#[test]
+fn a_line_of_a_part_that_waits_for_the_projections_leaves_the_hub_free() {
+    let mut hubbed = hub_with(7, |parts, _| Hub::new(parts));
+    let _ = (hubbed.hub)
+        .hand_over(crate::daemon::keep::testing::Holding::start)
+        .expect("the keeper starts");
+    let hub: Arc<Mutex<Hub<MemoryStore>>> = Arc::new(Mutex::new(hubbed.hub));
+    let writer: Arc<dyn Write> = Arc::new(Through(Arc::clone(&hub)));
+    let adapter = hive_claude::adapter::ClaudeCode::observing();
+    let line = br#"{"hook_event_name":"SessionStart","session_id":"5b2d7e90-61c4-4f3a-b8e2-0c9a1d4f7e36","cwd":"/work/shop","source":"startup","model":"a-model"}"#;
+    let mut given = None;
+    writer.observing(&mut |cx| {
+        given = Some(adapter.observe(Input::new(&Source::Hook, line), cx));
+    });
+    let observed = given
+        .expect("the daemon gives the context of an observation")
+        .expect("the line is observed");
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (held, holds) = std::sync::mpsc::channel::<()>();
+    let observes = {
+        let writer = Arc::clone(&writer);
+        std::thread::spawn(move || {
+            writer.observing(&mut |_| {
+                let _ = held.send(());
+                let _ = released.recv();
+            });
+        })
+    };
+    (holds.recv_timeout(WAIT)).expect("the observation has the projections");
+    let (done, taken) = std::sync::mpsc::channel();
+    let takes = {
+        let harness = adapter.declaration().harness.clone();
+        std::thread::spawn(move || {
+            let took = writer.take(&harness, observed, None);
+            let _ = done.send(took.map_err(|not| not.to_string()));
+        })
+    };
+    // The hub is asked on, also after the store holds the line, when the call wants the projections.
+    let (asked, free) = std::sync::mpsc::channel::<()>();
+    let asks = {
+        let hub = Arc::clone(&hub);
+        std::thread::spawn(move || {
+            let (_open, pause) = std::sync::mpsc::channel::<()>();
+            let mut after = 0;
+            while after < 20 {
+                after += usize::from(!texts_in(&hub).is_empty());
+                let _ = pause.recv_timeout(std::time::Duration::from_millis(5));
+            }
+            let _ = asked.send(());
+        })
+    };
+    let was_free = free.recv_timeout(WAIT);
+    let early = taken.try_recv();
+    let _ = release.send(());
+    let took = taken.recv_timeout(WAIT);
+    for thread in [observes, takes, asks] {
+        thread.join().expect("a thread of the test ends");
+    }
+    assert_eq!(
+        was_free,
+        Ok(()),
+        "the call held the hub while it waited for the projections: look at take in crates/hive/src/daemon/served.rs"
+    );
+    assert!(
+        early.is_err(),
+        "the call returned before the projections took the line: {early:?}"
+    );
+    assert_eq!(took, Ok(Ok(())));
 }
 
 /// The ledger keeps of a command the SHA-256 of its path, a line feed and its body, and no byte

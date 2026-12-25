@@ -70,6 +70,8 @@
 //!   switches on.
 //! - [`import`]: the importer of transcripts, a part of the daemon that follows the folders on its
 //!   list and writes through the writer of the store.
+//! - [`launching`]: the part that holds the sessions that Hive launched (block B32), as the daemon
+//!   makes it, over the writer of the store and the hub.
 //! - [`inbox`]: what the jobs of the writer write for the needs-you items of the inbox, off until
 //!   phase 2, and the words of an item, which reach the store only where a sanitizer passed them.
 //!
@@ -106,6 +108,7 @@ pub mod install;
 pub mod keep;
 pub mod kept;
 pub mod launched;
+pub mod launching;
 pub mod listen;
 pub mod live;
 pub mod lock;
