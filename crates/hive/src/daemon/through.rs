@@ -64,7 +64,7 @@ use hive_core::id::{NodeId, ProjectId, RunId};
 use hive_core::name::RunName;
 use hive_core::place::{Folder, System};
 use hive_rules::contract::Ask;
-use hive_rules::sanitizer::{self, Masked, MaskedEvent, Stay};
+use hive_rules::sanitizer::{self, Finder as _, Masked, MaskedEvent, Stay};
 use hive_store::contract::{Appended, Claim, Sanitizer, StoreError, Writer};
 use hive_store::ingest::door::{Door, Passed};
 use hive_store::ingest::places::{Disk, Resolution, Resolve};
@@ -330,6 +330,20 @@ impl JobDoor {
         matches!(known, Some(Known::Before { .. }))
     }
 
+    /// Whether nobody can say of a folder which value of the vault it holds: there is no sanitizer, or the vault
+    /// cannot be asked and no value of it was found before. The patterns hold then all the same, but no folder is
+    /// known by what they find.
+    fn knows_no_value(&self) -> bool {
+        match self.now.get_or_init(|| self.looks()) {
+            None => true,
+            Some(Known::Now(_)) => false,
+            Some(Known::Before { values, .. }) => {
+                let of_vault = values.as_ref().and_then(|values| values.known());
+                of_vault.is_none_or(|of_vault| of_vault.longest() == 0)
+            }
+        }
+    }
+
     /// `text` with each value masked, or `or` where it cannot be searched to its end.
     fn said_or(&self, text: String, or: &str) -> String {
         let Some(values) = self.of_the_job() else {
@@ -477,7 +491,7 @@ impl JobDoor {
             sanitizer.ready();
         }
         // What the disk says could not be kept.
-        if self.of_the_job().is_none() {
+        if self.knows_no_value() {
             return;
         }
         for named in said.came.waits() {
@@ -492,7 +506,9 @@ impl JobDoor {
     fn led_to(&self, logged: &Folder, cwd: Option<&Folder>) -> Option<Folder> {
         let said = self.said.as_ref()?;
         // What the disk says could not be kept.
-        self.of_the_job()?;
+        if self.knows_no_value() {
+            return None;
+        }
         let others = std::iter::from_fn(|| said.came.to_ask());
         cwd.cloned().into_iter().chain(others).find_map(|named| {
             self.keeps_all(&self.places.resolve_named(&named, &named));

@@ -580,6 +580,55 @@ mod tests {
         assert_eq!(asked(), count, "it is known: {RULES}");
     }
 
+    /// The door that asks ahead of any call has the vault read first, and asks nothing while nobody knows the values:
+    /// what the disk says could not be kept. Neither does the door of a call. The folder waits on, and is asked for
+    /// once the vault can be.
+    #[test]
+    fn a_named_folder_waits_while_the_vault_is_closed_and_is_asked_for_as_it_opens() {
+        let (sanitizer, told, _) = guarding();
+        let values = [(HANDLE, "planted-value-02")];
+        told.guards(&values);
+        sanitizer.ready();
+        let world = World::new("laid-ahead");
+        let (up, srv) = LINKS[1];
+        let place = |value: &str| Place {
+            folder: spelled(format!("{srv}/{value}/till")),
+            checkout: None,
+            repository: None,
+            ..world.place()
+        };
+        let clock: Arc<dyn Clock> = Arc::new(SimulatedClock::new(world::at(0)));
+        let entropy: Arc<dyn Entropy> = Arc::new(SeededEntropy::new(1));
+        let says = Says::new(&Diagnostics::new().0, world.place().node, &clock, &entropy);
+        let node = Arc::new(Linked::default());
+        let door = || door_of(&sanitizer, &says, &node);
+        let asked = || node.0.lock().expect("what the node was asked").len();
+        door().names(&spelled(format!("{up}/planted-value-02/other")));
+
+        // The vault held no value for a time, so nobody knows one as it closes.
+        told.guards(&[]);
+        sanitizer.ready();
+        told.closes(Some("a test closed it"));
+        told.guards(&values);
+        let logged = place(&format!("[{HANDLE}]"));
+        for _ in 0..2 {
+            door().leads();
+            assert_eq!((asked(), door().has_to_ask()), (0, true), "{RULES}");
+            assert_eq!(door().stood(&logged, None), None, "of a call: {RULES}");
+            assert_eq!(
+                (asked(), door().has_to_ask()),
+                (0, true),
+                "of a call: {RULES}"
+            );
+        }
+        told.closes(None);
+        told.guards(&values);
+        door().leads();
+        assert_eq!((asked(), door().has_to_ask()), (1, false), "{RULES}");
+        let known = says.came().place(&logged);
+        assert_eq!(known, Some(place("planted-value-02")), "{RULES}");
+    }
+
     /// The input of a call of the tool `tool`.
     fn input(tool: &str) -> Value {
         json!({

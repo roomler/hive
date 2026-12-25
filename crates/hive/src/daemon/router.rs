@@ -50,7 +50,9 @@
 //! resolved when it was recorded, and on this node alone where it did not ([`Asks`]). The policies
 //! and the writer's memory are kept under one lock ([`Writing`]), so a new snapshot, which makes
 //! the writer forget its refusals and the sessions that waited (D16 of B19), cannot come
-//! between the policies by which a job decides and what it keeps. Where the ledger holds a subject
+//! between the policies by which a job decides and what it keeps. The log leaves a value of the vault out of a folder, so
+//! after a restart nobody knows such a folder until a hook names it: a pass decides nothing of a session there, and
+//! asks again once one more folder is known ([`decisions`]). Where the ledger holds a subject
 //! with more than one shadow decision, which no writer writes, the daemon says how many in its log
 //! ([`Ledger::twice`]), once each time the count rises.
 //! - **The drift** judges each request by the spellings of the models that the build ships
@@ -103,6 +105,7 @@ impl Routing {
             shadow: Arc::new(Mutex::new(Writing {
                 shadow: Shadow::new(),
                 policies,
+                unknown: None,
             })),
             spellings: files::spellings(),
         }
@@ -201,6 +204,9 @@ pub struct Writing {
     pub shadow: Shadow,
     /// The policies that the registry gave last (`Hub::define_policies`).
     pub policies: Arc<dyn Policies>,
+    /// How many folders were known as they came ([`Came::count`]) at the last pass that decided nothing of a subject
+    /// since nobody knew its folder, or `None` where there is no such subject.
+    unknown: Option<usize>,
 }
 
 impl fmt::Debug for Writing {
@@ -256,7 +262,9 @@ impl Asks<'_> {
 /// person (`checkouts`), the policies are those of the snapshot that stands, once the registry was
 /// asked for the checkout of each workspace not in `asked`, which then holds it (the module doc). One whose
 /// folder holds a value of the vault is asked for by the folder as a hook named it, and where nobody knows
-/// that, nobody has read its files, so it waits for the next change of a file.
+/// that, nobody has read its files, so nothing is decided of it. Once one more folder is known as it came, the writer
+/// forgets as after a change of a file, and asks again. So it does not matter whether the pass came before the hook
+/// that named the folder, or before the disk said where that one leads.
 ///
 /// It gives the texts with the decisions that they write, which the caller gives back to the writer
 /// where it does not write the texts (`Shadow::unwritten`).
@@ -274,7 +282,17 @@ pub fn decisions(
     node: NodeId,
     (clock, entropy): (&dyn Clock, &dyn Entropy),
 ) -> Result<(Vec<String>, Vec<ShadowEvent>), StoreError> {
-    let Writing { shadow, policies } = writing;
+    let Writing {
+        shadow,
+        policies,
+        unknown,
+    } = writing;
+    // The count is read before any folder is asked for: one that comes to be known meanwhile makes the next pass ask.
+    let known = checkouts.map_or(0, |recorded| recorded.came.count());
+    if unknown.is_some_and(|before| before != known) {
+        *unknown = None;
+        shadow.forget();
+    }
     let decided = shadow.decide(ledger, &mut |facts| {
         let workspace = facts.found.workspace();
         let place = tree.place(workspace).filter(|place| place.node == node);
@@ -284,6 +302,7 @@ pub fn decisions(
         };
         let came = place.as_ref().map(|place| recorded.came.place(place));
         let Some(place) = came.map_or(Some(None), |place| place.map(Some)) else {
+            *unknown = Some(known);
             return OfRoutes::NoRoutes;
         };
         if let Some(place) = &place

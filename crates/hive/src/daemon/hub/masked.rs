@@ -3,6 +3,7 @@
 //! run read the input as it came. The values are invented.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use hive_adapter::{Input, Tree};
@@ -14,6 +15,8 @@ use hive_core::event::{Data, Source};
 use hive_core::id::{AgentId, ExternalId, NodeId, ProjectId, RunId, SessionId};
 use hive_core::place::{Folder, Spelling};
 use hive_orch::timers::write::Batch;
+use hive_router::shadow::decide::Facts;
+use hive_router::shadow::writer::OfRoutes;
 use hive_rules::contract::Point;
 use hive_rules::list::defined::Act;
 use hive_store::contract::{Blobs as _, Checked, MemoryStore, Passed, Sanitizer, Writer as _};
@@ -460,6 +463,60 @@ fn the_checkouts_are_asked_about_the_real_folder() {
     post(&mut hubbed, 1, "SessionStart", started);
     let asked = asked.0.lock().unwrap_or_else(PoisonError::into_inner);
     assert_eq!(*asked, [format!("/srv/{VALUE}/shop")]);
+}
+
+/// The policies of a test, which give none and count how often one is asked for.
+#[derive(Default)]
+struct HowOften(AtomicUsize);
+
+impl Policies for HowOften {
+    fn policy(&self, _: &Facts, _: Option<&Folder>) -> OfRoutes {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        OfRoutes::NoRoutes
+    }
+}
+
+/// The checkouts of a test whose policies are [`HowOften`].
+struct By(Arc<HowOften>);
+
+impl Checkouts for By {
+    fn below(&self, _: &Folder) -> Option<Arc<dyn Declarations>> {
+        None
+    }
+
+    fn policies(&self) -> Arc<dyn Policies> {
+        Arc::clone(&self.0) as _
+    }
+}
+
+/// After a restart a pass of shadow mode knows no folder that holds a value, and asks for no policy of a session
+/// there. Once a hook named one it asks again, of every session that has none. A pass before which no folder came to be
+/// known asks nothing again, however long the first one waits.
+#[test]
+fn a_pass_asks_again_once_a_folder_is_known_and_not_before() {
+    let mut first = hubbed(Vec::new(), Some(guard()));
+    let started = json!({ "source": "startup" });
+    let plain = json!({ "source": "startup", "session_id": "s2", "cwd": "/srv/plain" });
+    post(&mut first, 1, "SessionStart", started);
+    post(&mut first, 2, "SessionStart", plain);
+
+    let mut again = hubbed(first.texts(), Some(guard()));
+    let counted = Arc::new(HowOften::default());
+    again
+        .hub
+        .watch_checkouts(Arc::new(By(Arc::clone(&counted))));
+    let two_passes = |of: &mut Hubbed| {
+        [(); 2].map(|()| {
+            let pass = of.hub.decide_shadow().expect("a pass");
+            let _ = of.hub.written(pass.kept_now());
+            counted.0.load(Ordering::Relaxed)
+        })
+    };
+    let look = "look at `decisions` in router.rs";
+    assert_eq!(two_passes(&mut again), [1, 1], "the plain folder: {look}");
+    let asked = json!({ "prompt": "go on" });
+    post(&mut again, 3, "UserPromptSubmit", asked);
+    assert_eq!(two_passes(&mut again), [3, 3], "both folders: {look}");
 }
 
 /// A rule reads the name of the tool as the harness said it, and the log holds it masked.

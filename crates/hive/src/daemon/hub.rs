@@ -11991,12 +11991,19 @@ mod tests {
         #[test]
         fn a_session_in_a_folder_that_holds_a_value_is_decided_by_its_files_after_a_restart() {
             for by_link in [false, true] {
-                decided_after_a_restart(by_link);
+                for overtakes in [false, true] {
+                    decided_after_a_restart(by_link, overtakes);
+                }
             }
         }
 
-        /// The session of the test above names its folder as it is, or by a link above it.
-        fn decided_after_a_restart(by_link: bool) {
+        /// The session of the test above names its folder as it is, or by a link above it. Where the pass `overtakes`,
+        /// it is handed over while the hook that names the folder still waits for the writer, so that nobody asked the
+        /// disk before it where the folder leads. No file changes meanwhile.
+        fn decided_after_a_restart(by_link: bool, overtakes: bool) {
+            use hive_store::ingest::places::{Disk, Resolve as _};
+
+            use crate::daemon::keep::testing::Holding;
             use crate::daemon::placing::world::links;
             use crate::sanitizer::tests::{HANDLE, guarding};
             let home = TestHome::new("shadow-came").expect("a home of the test");
@@ -12058,13 +12065,7 @@ mod tests {
 
             let (mut hub, bearer) = begun();
             hub.grow(before).unwrap_or_else(|_| panic!("the log grows"));
-            let tiers = |hub: &mut Hub<MemoryStore>| {
-                hub.define_policies(Arc::new(super::super::NoPolicies));
-                if let Some(door) = hub.leads_ahead() {
-                    door.leads();
-                }
-                let waiting = hub.decide_shadow().expect("a pass");
-                let _ = hub.written(waiting.kept_now());
+            let decided = |hub: &Hub<MemoryStore>| {
                 let texts = texts(hub);
                 let decided = texts
                     .iter()
@@ -12074,11 +12075,56 @@ mod tests {
                     .filter(|text| text.contains(r#""tier":"fast""#));
                 (decided.count(), fast.count())
             };
-            let look = "look at `decisions` in router.rs";
-            let nobody = "nobody named the folder";
-            assert_eq!(tiers(&mut hub), (0, 0), "{by_link}, {nobody}: {look}");
-            post(&mut hub, &bearer, &clock, &[hook("UserPromptSubmit")]);
-            assert_eq!(tiers(&mut hub), (1, 1), "{by_link}: {look}");
+            let passes = |hub: &mut Hub<MemoryStore>| {
+                if let Some(door) = hub.leads_ahead() {
+                    door.leads();
+                }
+                let waiting = hub.decide_shadow().expect("a pass");
+                let _ = hub.written(waiting.kept_now());
+                decided(hub)
+            };
+            let case = format!(
+                "by a link: {by_link}, overtakes: {overtakes}: look at `decisions` in router.rs"
+            );
+            assert_eq!(passes(&mut hub), (0, 0), "nobody named the folder, {case}");
+            let _running =
+                overtakes.then(|| hub.hand_over(Holding::start).expect("the writer starts"));
+            if overtakes {
+                let (release, released) = mpsc::channel::<()>();
+                let before = hub.write(Box::new(move |_| {
+                    let _ = released.recv();
+                    Ok(())
+                }));
+                let before = before.expect("the writer takes the job");
+                let (body, host) = (hook("UserPromptSubmit"), host());
+                let served = hub.serve(&Request {
+                    method: "POST",
+                    path: "/hooks/claude-code",
+                    query: "",
+                    headers: &[("Host", &host), ("Authorization", &bearer)],
+                    body: body.as_bytes(),
+                });
+                let Served::Waits(named) = served else {
+                    panic!("the hook is no job, {case}");
+                };
+                assert!(hub.leads_ahead().is_none(), "the hook ran, {case}");
+                let pass = hub.decide_shadow().expect("a pass");
+                drop(release);
+                let _ = hub.written(before.kept_now());
+                assert_eq!(hub.answer_kept(named.kept_now()).status, 200, "{case}");
+                let _ = hub.written(pass.kept_now());
+                // The folder of the test may lie behind a link itself, by the temp folder of the machine. Where no link
+                // is on its way, the text of the hook alone tells it.
+                let at = Folder::new(clone.display().to_string()).expect("a folder");
+                let is_itself = Disk.resolve(&at).resolved.as_ref() == Some(&at);
+                if by_link || is_itself {
+                    let of_the_pass = if by_link { (0, 0) } else { (1, 1) };
+                    assert_eq!(decided(&hub), of_the_pass, "{case}");
+                }
+            } else {
+                post(&mut hub, &bearer, &clock, &[hook("UserPromptSubmit")]);
+            }
+            assert_eq!(passes(&mut hub), (1, 1), "{case}");
         }
 
         /// A scan of the definition files whose listing is held, as on a share that does not

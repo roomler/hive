@@ -67,7 +67,7 @@ use crate::daemon::placing::laid::{Laid, Said};
 use crate::daemon::placing::learning::{Learning, Unlearned};
 use crate::daemon::placing::line::Lines;
 use crate::daemon::placing::runs::Runs;
-use crate::daemon::placing::step::{self, Stood, Unplaced, Untested};
+use crate::daemon::placing::step::{self, EndedBy, Stood, Unplaced, Untested};
 use crate::daemon::placing::types::Types;
 use crate::daemon::placing::worker::{Around, NoFacts, facts};
 use crate::daemon::ruled::NotReached;
@@ -512,7 +512,12 @@ impl Spawned {
         }
         for event in observed {
             if let Some((session, call)) = step::failed(event) {
-                steps.extend(desk.failed(session, call));
+                steps.extend(match step::ended_by(observed) {
+                    EndedBy::Result => desk.failed(session, call),
+                    EndedBy::Turn => desk.refused(session, call),
+                    // Its hook says that it went on, so what is held for it waits for its result.
+                    EndedBy::Call => None,
+                });
             }
             let ended = match &event.data {
                 Data::TurnEnded(_) => event.session.zip(Some(Ends::Agent(event.agent))),
