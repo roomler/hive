@@ -1468,11 +1468,15 @@ impl Watched {
     /// the climb and refused as the session's ([`Watched::harnesses`]). So a command that starts a session,
     /// which may come from any session, does not wait for this one to be named again
     /// (`inbox/sender.rs`), and what is about this session alone does. The system has to have
-    /// answered of that process since the daemon started: until then nobody asked whether it shows the
-    /// daemon its environment, so a session with more rights would not be told ([`Watched::closed`]).
+    /// answered of that process since the daemon started, and said whether it shows the daemon its
+    /// environment: until then a session with more rights would not be told ([`Watched::closed`]). The next
+    /// tick asks again.
     pub fn runs_by_the_file(&self, session: SessionId) -> bool {
-        let hold = self.sessions.get(&session);
-        hold.is_some_and(|hold| hold.by_the_file && !hold.untold && self.runs(hold.held))
+        let by_the_file = |hold: &&Hold| hold.by_the_file && !hold.untold && self.runs(hold.held);
+        let hold = self.sessions.get(&session).filter(by_the_file);
+        let naming = (hold.and_then(|hold| hold.held.process()))
+            .and_then(|process| self.named.get(&(session, process.id, process.made)));
+        naming.is_some_and(|naming| naming.shown != Shown::Unsaid)
             && !self.may_have_gone_on(session)
     }
 

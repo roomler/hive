@@ -1478,9 +1478,11 @@ fn a_conversation_is_refused_to_a_session_whatever_the_setting_says() {
         }
         for why in whys {
             assert_eq!(refused(Whose::Untold(why)), None, "{why:?}, {case}");
-            for around in [Around::Silent, Around::Names(7), Around::Unread] {
+            let names = Around::Names(7);
+            for around in [Around::Silent, names, Around::Empty, Around::Unread] {
                 let words = refused(Whose::Unplaced(why, around));
-                let may_be = around == Around::Unread && shown == Shown::Closed;
+                let unread = matches!(around, Around::Empty | Around::Unread);
+                let may_be = unread && shown == Shown::Closed;
                 assert_eq!(words.is_some(), may_be, "{why:?}, {around:?}, {case}");
                 if let Some(words) = words {
                     for says in ["the process 41 with more rights", "by itself in a terminal"] {
@@ -1562,7 +1564,18 @@ fn a_route_that_asks_is_told_the_person_from_an_agent_and_from_nobody() {
                     of_a_page.clone(),
                 ),
                 (Whose::NoSession, or(&person), or(&person)),
-                (Whose::Untold(why), untold.clone(), person.clone()),
+                // By a page alone a browser of another machine may have sent it, where the look says that much.
+                (Whose::Untold(why), untold.clone(), untold.clone()),
+                (
+                    Whose::Untold(Untold::Hidden),
+                    untold.clone(),
+                    person.clone(),
+                ),
+                (
+                    Whose::Untold(Untold::AnotherUsers),
+                    untold.clone(),
+                    may_be.clone(),
+                ),
                 (silent, or(&person), or(&person)),
                 (unread, or(&may_be), or(&may_be)),
             ];
@@ -1745,7 +1758,7 @@ fn no_route_asks_who_sent_a_request_while_a_session_can_be_told_as_the_person() 
             passed += 1;
             assert!(
                 !hub.asks_sender(&reached.reach()),
-                "{} asks who sent a request. No route may before a process of a session is never told as the person: where the system names no process for the connection of a page that it holds, and where a harness that no hook named started it (`Serve::asks_sender`)",
+                "{} asks who sent a request. No route may before a process of a session is never told as the person, as one is that a harness started which no hook named (`Serve::asks_sender`)",
                 route.id
             );
         }
@@ -1772,6 +1785,97 @@ fn child_that_connects(port: u16) -> Child {
         .stderr(Stdio::null())
         .spawn()
         .unwrap_or_else(|why| panic!("the helper does not start: {why}"))
+}
+
+/// A program of a session that sends an answer or a confirmation of the standing rules, which that session
+/// may have written, with the credential of a page is refused as that session's
+/// while it runs. Where it ends at once, the system names nobody that sent the answer, and it is refused all
+/// the same: the credential alone makes nobody the person. The person's own program is taken.
+#[test]
+fn a_program_of_a_session_that_sends_with_the_credential_of_a_page_and_ends_is_not_the_person() {
+    let mine = std::process::id().to_string();
+    let hub =
+        |process: &str| crate::daemon::hub::inboxed::asked_on_a_socket(Some(process), false, false);
+    let (of_mine, of_another) = (hub(&mine), hub("41"));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime of the test");
+    let mut child = None;
+    runtime.block_on(async {
+        let mut listening = Listening {
+            listener: Some(
+                tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                    .await
+                    .expect("a port that the system gives"),
+            ),
+            next: None,
+            bounds: Bounds::DAEMON,
+            connections: Arc::default(),
+        };
+        let address = listening.local_addr().expect("the address of the listener");
+        let ((own, _), client) =
+            tokio::join!(listening.accept(), tokio::net::TcpStream::connect(address));
+        let client = client.expect("a connection of the test");
+        let sends = child.insert(child_that_connects(address.port()));
+        let (below, _) = listening.accept().await;
+        let (hubbed, item) = of_mine;
+        let (page, mine) = (hubbed.page.clone(), Arc::new(Mutex::new(hubbed.hub)));
+        let answers = |item| (format!("/v1/inbox/{item}/answer"), r#"{"choice":0}"#);
+        let sent = [answers(item), ("/v1/inbox/rules/confirm".to_owned(), "{}")];
+        for sent in &sent {
+            let (status, words) = sends_with(&mine, &page, sent, &below).await;
+            assert_eq!(status, 422, "{sent:?} while it runs: {words}");
+            assert!(words.contains("a process of a session"), "{words}");
+        }
+        sends.kill().expect("the program ends");
+        sends.wait().expect("the program ended");
+        for sent in &sent {
+            let (status, words) = sends_with(&mine, &page, sent, &below).await;
+            assert_eq!(status, 422, "{sent:?} once it ended: {words}");
+            assert!(!words.contains("a process of a session"), "{words}");
+            assert!(
+                words.contains("which program sent"),
+                "{sent:?} is refused for its sender: {words}"
+            );
+        }
+        let (hubbed, item) = of_another;
+        let (page, another) = (hubbed.page.clone(), Arc::new(Mutex::new(hubbed.hub)));
+        let (status, words) = sends_with(&another, &page, &answers(item), &own).await;
+        assert_eq!(status, 202, "the person's own program: {words}");
+        drop((client, own, below));
+    });
+}
+
+/// What the daemon says to a command with this path and body and the credential `page` over the connection
+/// `taken`.
+async fn sends_with<S>(
+    hub: &Arc<Mutex<Hub<S>>>,
+    page: &str,
+    (path, body): &(String, &'static str),
+    taken: &Paced,
+) -> (u16, String)
+where
+    S: OwnReader + Send + 'static,
+    S::Reader: Reader + Send + Sync + 'static,
+{
+    let mut request = axum::http::Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("Host", format!("127.0.0.1:{PORT}"))
+        .header("Authorization", page)
+        .header("Hive-Command", "019af463-8f9b-7000-8000-0000000000a1")
+        .body(Body::from(*body))
+        .expect("a request");
+    let ends = ConnectInfo(taken.pace.clone());
+    request.extensions_mut().insert(ends);
+    let proof = ProofKey::from_bytes([3; 32]);
+    let served = answer(hub, &proof, &Stop::default(), &None, ruling(), request).await;
+    let status = served.status().as_u16();
+    let body = axum::body::to_bytes(served.into_body(), usize::MAX)
+        .await
+        .expect("the body of the answer");
+    (status, String::from_utf8_lossy(&body).into_owned())
 }
 
 /// A read of what the person alone reads that comes over a connection of a session's harness, or of a

@@ -4539,8 +4539,8 @@ where
 /// between the question and the judgement. After that the request is refused as one of a busy daemon.
 const ASKS_MOST: usize = 4;
 
-/// What `asks` says of whose a connection is, asked a second time at once where the first answer named nobody
-/// and another may do so (`Whose::asks_again`), so that a question that failed once refuses nobody. A program
+/// What `asks` says of whose a connection is, asked a second time at once where the first answer says nobody
+/// for certain and another may do so (`Whose::asks_again`), so that a question that failed once refuses nobody. A program
 /// that ended sent the request all the same where its connection is gone by the second.
 async fn asked_till_told(
     asks: impl Fn() -> holder::Whose + Send + Sync + 'static,
@@ -10213,9 +10213,10 @@ mod tests {
 
     /// A command that starts a session is answered `503 busy` and goes no further where the hub does not
     /// hold every hook of the spool: where its budget ran out while a job of one goes on, where the
-    /// handing ended before the last hook, where a hook stays for a pass, and where the spool does
-    /// not read. A read of the API is answered all the same. Once the hub holds them all, the
-    /// command goes on to the question whose it is.
+    /// handing ended before the last hook, where a hook stays for a pass, also one that another hands, and
+    /// where the spool does not read. A read of the API is answered all the same, and an interrupt and a stop,
+    /// the brake of the person, wait for none. Once the hub holds them all, the command goes on to the
+    /// question whose it is.
     #[test]
     fn a_command_that_starts_a_session_waits_for_no_less_than_every_hook_of_the_spool() {
         let home = TestHome::new("launch-past-budget").expect("a home of the test");
@@ -10238,19 +10239,22 @@ mod tests {
                 .expect("a request of the test");
             ruled_answer(&runtime, &started, before, ruling(), request)
         };
-        let given = |cut: bool, given: Vec<Answer>| -> Before {
-            let given = Mutex::new(given);
-            Some(Arc::new(move |_: &End, _: &mut Deadline| {
-                let mut given = given.lock().unwrap_or_else(PoisonError::into_inner);
-                Some(Ahead {
-                    given: given.drain(..).map(Served::Whole).collect(),
-                    cut,
-                    waits: Vec::new(),
-                    flying: Flying::default(),
-                    settle: Box::new(|_| {}),
-                })
-            }))
-        };
+        // The answers to what it handed, and what became of each hook that another hands.
+        let given_beside =
+            |cut: bool, given: Vec<Answer>, others: &'static [Option<bool>]| -> Before {
+                let given = Mutex::new(given);
+                Some(Arc::new(move |_: &End, _: &mut Deadline| {
+                    let mut given = given.lock().unwrap_or_else(PoisonError::into_inner);
+                    Some(Ahead {
+                        given: given.drain(..).map(Served::Whole).collect(),
+                        cut,
+                        waits: others.iter().map(|one| watch::channel(*one).1).collect(),
+                        flying: Flying::default(),
+                        settle: Box::new(|_| {}),
+                    })
+                }))
+            };
+        let given = |cut: bool, given: Vec<Answer>| given_beside(cut, given, &[]);
         let nothing: Before = Some(Arc::new(|_: &End, _: &mut Deadline| None));
         let unread = {
             let home = TestHome::new("launch-no-spool").expect("a home of the test");
@@ -10277,6 +10281,21 @@ mod tests {
                     given(false, vec![taken(), busy()]),
                     false,
                 ),
+                (
+                    "another hands one, and it is settled",
+                    given_beside(false, vec![taken()], &[Some(true)]),
+                    true,
+                ),
+                (
+                    "another hands one, and it stays for a pass",
+                    given_beside(false, vec![taken()], &[Some(true), Some(false)]),
+                    false,
+                ),
+                (
+                    "another handed one and went",
+                    given_beside(false, vec![taken()], &[None]),
+                    false,
+                ),
                 ("the spool does not read", unread.0.clone(), false),
             ] {
                 let (status, body) = ask("POST", path, &before)
@@ -10296,6 +10315,14 @@ mod tests {
             .recv_timeout(WAIT)
             .expect("the read is answered");
         assert_eq!(status, StatusCode::OK, "a read is answered with less");
+        for brake in ["interrupt", "stop"] {
+            let path = format!("/v1/sessions/0192f0c1-2d3e-7a4b-8c5d-6e7f80910a1b/{brake}");
+            let (status, body) = ask("POST", &path, &given(true, vec![busy()]))
+                .recv_timeout(WAIT)
+                .expect("the command is answered");
+            assert!(!body.contains("did not take every hook"), "{brake}: {body}");
+            assert_ne!(status, StatusCode::SERVICE_UNAVAILABLE, "{brake}: {body}");
+        }
         // The budget runs out while the job of a hook goes on.
         spooled_at(&home, &stamp_at(1), &session_start("long"));
         let budget = Hand::default();
@@ -15586,7 +15613,7 @@ mod tests {
     fn a_question_that_named_nobody_is_asked_once_more() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        use holder::Untold::{Bare, Ended, Gone, Refused, Unanswered};
+        use holder::Untold::{AnotherUsers, Bare, Ended, Gone, Hidden, Refused, Unanswered};
         use holder::Whose::{NoSession, Unplaced, Untold};
 
         use crate::daemon::harness::Around;
@@ -15595,6 +15622,7 @@ mod tests {
             .build()
             .expect("a runtime of the test");
         let unread = Unplaced(Gone, Around::Unread);
+        let empty = Unplaced(Unanswered, Around::Empty);
         for (answers, times, told) in [
             ([Untold(Gone), NoSession], 2, NoSession),
             ([Untold(Gone), Untold(Ended)], 2, Untold(Ended)),
@@ -15603,7 +15631,13 @@ mod tests {
             ([Untold(Ended), Untold(Ended)], 2, Untold(Ended)),
             ([Untold(Ended), Untold(Gone)], 2, Untold(Ended)),
             ([Untold(Unanswered), unread], 2, unread),
-            ([Untold(Refused), NoSession], 1, Untold(Refused)),
+            ([Untold(Refused), NoSession], 2, NoSession),
+            ([Untold(Refused), Untold(Refused)], 2, Untold(Refused)),
+            ([Untold(Hidden), NoSession], 2, NoSession),
+            ([empty, NoSession], 2, NoSession),
+            ([empty, empty], 2, empty),
+            ([Unplaced(Gone, Around::Empty), NoSession], 2, NoSession),
+            ([Untold(AnotherUsers), NoSession], 1, Untold(AnotherUsers)),
             ([Untold(Bare), NoSession], 1, Untold(Bare)),
             ([unread, NoSession], 1, unread),
             ([NoSession, unread], 1, NoSession),
@@ -15623,7 +15657,8 @@ mod tests {
     /// A prompt into a session gets the question that an answer to its item gets: with the token it
     /// is refused to the processes of a session, to nobody that the system names, and where the
     /// process of the session is not known. The record of its keeper makes that known, and so
-    /// makes what comes from that process the session's. An interrupt and a stop are refused to the same
+    /// makes what comes from that process the session's. With the credential of a page both are taken for
+    /// a session that is not known, and refused to the same senders otherwise. An interrupt and a stop are refused to the same
     /// senders, and not for a session whose process is not known.
     #[test]
     fn a_prompt_and_an_answer_are_refused_to_a_session_that_the_record_of_its_keeper_names() {
@@ -15737,7 +15772,9 @@ mod tests {
                         assert_eq!(status, passed, "{what}, {case}: {words}");
                     }
                     let (status, words) = ask(&path, &page, body).await;
+                    let of_a_page = says.filter(|says| !says.contains("does not know"));
                     let passed = match (what, says) {
+                        _ if of_a_page.is_some() => 422,
                         ("The answer", Some(_)) => 202,
                         // The one with the token was taken before, and an item is answered once.
                         ("The answer", None) => {
@@ -15747,6 +15784,12 @@ mod tests {
                         _ => PASSED,
                     };
                     assert_eq!(status, passed, "{what} of the page, {case}: {words}");
+                    let says = of_a_page.map(|says| {
+                        let nobodys = says.contains("names no process");
+                        if nobodys { "Send it again." } else { says }
+                    });
+                    let says = says.unwrap_or_default();
+                    assert!(words.contains(says), "{what} of the page, {case}: {words}");
                 }
                 for command in ["interrupt", "stop"] {
                     let (status, words) = ask(&to(command), &token, &serde_json::json!({})).await;
@@ -15770,9 +15813,10 @@ mod tests {
 
     /// A command of the inbox with the token of `api.json` is refused where it comes from the
     /// processes of a session, on whatever item, where the system names no process that sent it, and
-    /// where the watch knows no process of the live session that asked (`inbox/sender.rs`). A command
-    /// of it with the credential of a page of the person, and a read, are not asked about. A launch, an
-    /// interrupt and a stop are refused to a session with either credential. So a session
+    /// where the watch knows no process of the live session that asked (`inbox/sender.rs`). With the
+    /// credential of a page it is refused to the first two, and taken for a session that is not known. A
+    /// read is not asked about. A launch, an interrupt and a stop are refused to a session with either
+    /// credential. So a session
     /// may not make itself a page either: the making of a one-time code and its use are refused to
     /// its processes and to nobody else, a code whose use was refused still opens the person's page,
     /// and nothing is asked of a code that does not wait to be used. The way to a page is held so while
@@ -15901,6 +15945,8 @@ mod tests {
                 };
                 let (status, listed) = ask("GET", "/v1/inbox", &token, Vec::new(), known).await;
                 assert_eq!(status, 200, "a read, {case}: {listed}");
+                let of_a_session = says.is_some_and(|says| says.contains("a process of a session"));
+                let nobodys = says.is_some_and(|says| says.contains("names no process"));
                 for (command, body) in &commands {
                     let path = format!("/v1/inbox/{item}{command}");
                     let body = body.to_string().into_bytes();
@@ -15913,6 +15959,15 @@ mod tests {
                     assert_eq!(status, 422, "{command}, {case}: {words}");
                     assert!(words.contains(says), "{command}, {case}: {words}");
                     let (status, words) = ask("POST", &path, &page, body, known).await;
+                    if of_a_session || nobodys {
+                        assert_eq!(status, 422, "{command} of the page, {case}: {words}");
+                        let says = if nobodys { "Send it again." } else { says };
+                        assert!(
+                            words.contains(says),
+                            "{command} of the page, {case}: {words}"
+                        );
+                        continue;
+                    }
                     assert_eq!(status, passed, "{command} of the page, {case}: {words}");
                     assert_eq!(words.contains("was withdrawn"), went, "{case}: {words}");
                 }
@@ -15921,7 +15976,12 @@ mod tests {
                 // for the person's is refused for that.
                 let hash = format!("sha256:{}", "ab".repeat(32));
                 let body = serde_json::json!({ "rules": hash }).to_string();
-                for (bearer, says) in [(&token, says), (&page, None)] {
+                let of_a_page = if nobodys {
+                    Some("Send it again.")
+                } else {
+                    says.filter(|_| of_a_session)
+                };
+                for (bearer, says) in [(&token, says), (&page, of_a_page)] {
                     let path = "/v1/inbox/rules/confirm";
                     let body = body.clone().into_bytes();
                     let (status, words) = ask("POST", path, bearer, body, known).await;
@@ -15937,8 +15997,6 @@ mod tests {
                 );
                 let body = commands[1].1.to_string().into_bytes();
                 let (status, words) = ask("POST", &no_item, &token, body, known).await;
-                let of_a_session = says.is_some_and(|says| says.contains("a process of a session"));
-                let nobodys = says.is_some_and(|says| says.contains("names no process"));
                 let refused = if of_a_session || nobodys { 422 } else { 404 };
                 assert_eq!(status, refused, "no item, {case}: {words}");
                 // Whose a launch, an interrupt and a stop are is asked with the credential of a page as
@@ -15955,7 +16013,12 @@ mod tests {
                         let refused = if of_a_session {
                             Some("comes from a process of a session, and only the person")
                         } else if nobodys {
-                            (launch || bearer == &token).then_some("names no process that sent the")
+                            let by_a_page = !launch && bearer == &page;
+                            Some(if by_a_page {
+                                "Send it again."
+                            } else {
+                                "names no process that sent the"
+                            })
                         } else {
                             says.filter(|_| launch)
                         };

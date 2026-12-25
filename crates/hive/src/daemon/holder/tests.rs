@@ -36,6 +36,8 @@ struct Drawn {
     others: Vec<u32>,
     /// The processes whose programs were asked, in their order.
     asked_role: Vec<u32>,
+    /// Whether a holder of which it says nothing of the environment runs no more, as on Linux.
+    shows_both: bool,
 }
 
 impl Drawn {
@@ -88,6 +90,10 @@ impl Tree for Drawn {
             Role::Harness
         }
     }
+
+    fn shows_both(&self) -> bool {
+        self.shows_both
+    }
 }
 
 /// A tree that no climb may ask.
@@ -104,6 +110,10 @@ impl Tree for Unasked {
 
     fn role(&mut self, process: Process) -> Role {
         panic!("the climb asked of the program of {process:?}");
+    }
+
+    fn shows_both(&self) -> bool {
+        false
     }
 }
 
@@ -325,16 +335,18 @@ fn a_parent_made_after_its_child_is_a_later_process_and_the_connection_is_not_pl
 
 #[test]
 fn a_climb_that_breaks_off_above_the_holder_is_not_placed_and_at_the_holder_untold() {
-    for (named, why, of_the_holder) in [
-        (Named::Gone, Untold::Gone, Untold::Ended),
-        (Named::Refused, Untold::Refused, Untold::Refused),
-        (Named::Unanswered, Untold::Unanswered, Untold::Unanswered),
+    let not_placed = |why| Whose::Unplaced(why, Around::Silent);
+    let failed = Whose::Untold(Untold::Unanswered);
+    for (named, above, of_the_holder) in [
+        (Named::Gone, not_placed(Untold::Gone), Untold::Ended),
+        (Named::Refused, not_placed(Untold::Refused), Untold::Refused),
+        (Named::Unanswered, failed, Untold::Unanswered),
     ] {
         let mut tree = five();
         tree.says(4, named);
         assert_eq!(
             climbed(&held(&[5]), &[(session(1), under(3, 30))], &mut tree),
-            Whose::Unplaced(why, Around::Silent),
+            above,
             "a parent of which the system says {named:?}"
         );
         let mut tree = five();
@@ -347,11 +359,163 @@ fn a_climb_that_breaks_off_above_the_holder_is_not_placed_and_at_the_holder_unto
     }
 }
 
+/// Of processes that hide, one holds the connection and nobody says which: it may be a session's where
+/// one of them stands below that session, it is none's where every climb ends with no session, and a
+/// climb that breaks off is a doubt. Neither names anybody, so each is untold.
+#[test]
+fn a_connection_that_a_hidden_process_holds_is_judged_by_every_one_that_hides() {
+    let hidden = |ids: &[u32]| {
+        let holder = |id: &u32| Holder {
+            id: *id,
+            end_made: None,
+        };
+        Holders::Hidden(ids.iter().map(holder).collect())
+    };
+    let runs = |made, parent| Named::Runs {
+        made: Some(made),
+        parent,
+    };
+    // 5 stands below the harness 3. 20 is a program of the person's below 1, 21 is gone, what started 22
+    // is gone, and the system refuses to say anything of 23.
+    let tree = || {
+        let mut tree = five();
+        tree.says(20, runs(200, Some(1)));
+        tree.says(22, runs(220, Some(21)));
+        tree.says(23, Named::Refused);
+        tree
+    };
+    let below = Untold::HiddenBelow(session(1), 3);
+    for (ids, why) in [
+        (&[20][..], Untold::Hidden),
+        (&[5], below),
+        (&[20, 5], below),
+        (&[22, 5], below),
+        (&[23, 5], below),
+        (&[20, 21], Untold::Unanswered),
+        (&[22, 20], Untold::Unanswered),
+        (&[20, 23], Untold::Refused),
+        (&[21, 23], Untold::Refused),
+        (&[23, 22], Untold::Refused),
+    ] {
+        assert_eq!(
+            climbed(&hidden(ids), &[(session(1), under(3, 30))], &mut tree()),
+            Whose::Untold(why),
+            "{ids:?}"
+        );
+    }
+    assert_eq!(
+        climbed(&hidden(&[5]), &[], &mut tree()),
+        Whose::Untold(Untold::Hidden),
+        "no session runs"
+    );
+}
+
+/// A holder whose environment is empty runs a program that the system still puts in place, so where no climb
+/// finds a session nobody can tell yet below what it was started: it is not placed, and the question is asked
+/// again. The answer that comes then names its harness, or counts as it is. One whose environment does not
+/// read, and one that names none, are asked of once, and an empty one above the holder changes nothing.
+#[test]
+fn a_holder_whose_environment_is_empty_is_asked_of_once_more() {
+    let harnesses = [(session(1), under(3, 30))];
+    // 20 is a program whose starter ended, below the root now.
+    let told = |said: &[(u32, Around)]| {
+        let mut tree = five();
+        for (id, parent) in [(20, 1), (21, 20)] {
+            tree.says(
+                id,
+                Named::Runs {
+                    made: Some(u64::from(id) * 10),
+                    parent: Some(parent),
+                },
+            );
+        }
+        for (id, around) in said {
+            tree.says_around(*id, *around);
+        }
+        climbed(&held(&[21]), &harnesses, &mut tree)
+    };
+    let empty = told(&[(21, Around::Empty)]);
+    assert_eq!(empty, Whose::Unplaced(Untold::Unanswered, Around::Empty));
+    assert!(empty.asks_again());
+    assert_eq!(
+        told(&[(21, Around::Names(3))]),
+        Whose::Session(session(1), 3),
+        "once its program is in place"
+    );
+    assert_eq!(
+        told(&[(21, Around::Empty), (20, Around::Names(3))]),
+        Whose::Session(session(1), 3),
+        "what stands above it names a harness"
+    );
+    for said in [
+        &[(21, Around::Unread)][..],
+        &[(21, Around::Silent)],
+        &[(20, Around::Empty)],
+    ] {
+        assert_eq!(told(said), Whose::NoSession, "{said:?}");
+    }
+    assert!(!Whose::NoSession.asks_again());
+    assert!(!Whose::Unplaced(Untold::Gone, Around::Unread).asks_again());
+}
+
+/// Where the system shows the environment of a process to all to whom it shows its connections, a holder that
+/// does not give it ended, wherever the climb came to, but where the climb or an environment above it leads
+/// to a session. One made before every harness is not asked, one that hides shows neither, and what a process
+/// above the holder does not give says nothing.
+#[test]
+fn a_holder_that_shows_its_connection_and_not_its_environment_has_ended() {
+    let orphan = |shows_both, holders: &Holders, said: &[(u32, Around)]| {
+        let mut tree = five();
+        tree.shows_both = shows_both;
+        let runs = |made, parent| Named::Runs {
+            made: Some(made),
+            parent: Some(parent),
+        };
+        tree.says(20, runs(200, 1)).says(21, runs(210, 20));
+        tree.says(6, runs(15, 1));
+        for (id, around) in said {
+            tree.says_around(*id, *around);
+        }
+        climbed(holders, &[(session(1), under(3, 30))], &mut tree)
+    };
+    let unread = [(21, Around::Unread)];
+    let ended = Whose::Untold(Untold::Ended);
+    assert_eq!(orphan(true, &held(&[21]), &unread), ended);
+    assert!(ended.asks_again());
+    assert_eq!(orphan(false, &held(&[21]), &unread), Whose::NoSession);
+    let named = [(21, Around::Unread), (20, Around::Names(3))];
+    assert_eq!(
+        orphan(true, &held(&[21]), &named),
+        Whose::Session(session(1), 3)
+    );
+    for (holder, said) in [
+        (21, (20, Around::Unread)),
+        (6, (6, Around::Unread)),
+        (21, (21, Around::Silent)),
+    ] {
+        assert_eq!(
+            orphan(true, &held(&[holder]), &[said]),
+            Whose::NoSession,
+            "{holder}, {said:?}"
+        );
+    }
+    let hides = Holders::Hidden(vec![Holder {
+        id: 21,
+        end_made: None,
+    }]);
+    assert_eq!(orphan(true, &hides, &unread), Whose::Untold(Untold::Hidden));
+    assert_eq!(
+        OfTheSystem::default().shows_both(),
+        cfg!(target_os = "linux")
+    );
+}
+
 #[test]
 fn holders_that_the_system_does_not_tell_are_untold() {
     for (holders, why) in [
         (Holders::Gone, Untold::Gone),
         (Holders::Held(Vec::new()), Untold::Gone),
+        (Holders::AnotherUsers, Untold::AnotherUsers),
         (Holders::Refused, Untold::Refused),
         (Holders::Unanswered, Untold::Unanswered),
     ] {
@@ -390,17 +554,32 @@ fn answers_that_form_no_tree_place_nothing() {
         );
     assert_eq!(
         climbed(&held(&[5]), &[(session(1), under(3, 30))], &mut cycle),
-        Whose::Unplaced(Untold::Unanswered, Around::Silent),
+        Whose::Untold(Untold::Unanswered),
         "a climb that meets a process twice"
     );
-    let deep: Vec<(u32, u64)> = (1..=u32::try_from(CLIMB_MOST).expect("a count") + 1)
-        .map(|id| (id, 100))
-        .collect();
+    let most = u32::try_from(CLIMB_MOST).expect("a count");
+    // The shells of a session, one in the other, whose harness is the second of them.
+    let shells = |many: u32| {
+        let each: Vec<(u32, u64)> = (1..=many).map(|id| (id, 100 + u64::from(id))).collect();
+        climbed(
+            &held(&[many]),
+            &[(session(1), under(2, 102))],
+            &mut Drawn::chain(&each),
+        )
+    };
+    assert_eq!(shells(900), Whose::Session(session(1), 2));
+    assert_eq!(shells(most + 1), Whose::Session(session(1), 2));
+    for many in [most + 2, 1100] {
+        let told = shells(many);
+        assert_eq!(told, Whose::Untold(Untold::Unanswered), "{many} shells");
+        assert!(told.asks_again());
+    }
+    let deep: Vec<(u32, u64)> = (1..=most + 1).map(|id| (id, 100)).collect();
     let mut deep = Drawn::chain(&deep);
-    let bottom = u32::try_from(CLIMB_MOST).expect("a count") + 1;
+    let bottom = most + 1;
     assert_eq!(
         climbed(&held(&[bottom]), &[(session(1), under(0, 99))], &mut deep),
-        Whose::Unplaced(Untold::Unanswered, Around::Silent),
+        Whose::Untold(Untold::Unanswered),
         "a climb past the most"
     );
     assert_eq!(deep.asked.len(), CLIMB_MOST);
@@ -1072,6 +1251,10 @@ mod system {
                 Role::Other
             }
         }
+
+        fn shows_both(&self) -> bool {
+            self.0.shows_both()
+        }
     }
 
     /// The climb on the system leads from a process to the harness that started it. What a harness of
@@ -1133,7 +1316,7 @@ mod system {
     }
 
     /// The variable that tells [`helper`] what to do: `waits`, `connects:<port>`,
-    /// `starts:<port>`, `leaves:<port>`, `hands:<port>`, `holds:<socket>` or `daemon:<port>`.
+    /// `hides:<port>`, `starts:<port>`, `leaves:<port>`, `hands:<port>`, `holds:<socket>` or `daemon:<port>`.
     const ASKED: &str = "HIVE_HOLDER_HELPER";
 
     /// The variable that tells a helper that connects to show no memory first, as a process with
@@ -1151,7 +1334,8 @@ mod system {
     /// The program of the tests of this module, in a process of its own: it does nothing without
     /// its variable. Asked to wait, it waits until its input ends. Asked to connect, it connects to
     /// the port on the loopback address, writes its id and a new line, and holds the connection
-    /// until the test closes it. Asked to start, it starts a second that connects, and ends that
+    /// until the test closes it. Asked to hide, it does the same, and on Linux it hides its descriptors
+    /// first. Asked to start, it starts a second that connects, and ends that
     /// one once its own input ends. Asked to leave, it starts a second that connects and ends at
     /// once, so that the second outlives its parent. Asked to hand, it connects, writes its id, waits for
     /// a byte of the test, starts a second that has the same connection, and ends at once. Asked to hold, it
@@ -1174,7 +1358,11 @@ mod system {
             "waits" => {
                 let _ = io::stdin().read_to_end(&mut Vec::new());
             }
-            "connects" => {
+            "connects" | "hides" => {
+                #[cfg(target_os = "linux")]
+                if what == "hides" {
+                    hides_itself();
+                }
                 #[cfg(windows)]
                 if std::env::var_os(MORE_RIGHTS).is_some() {
                     crate::daemon::harness::testing::this_shows_no_memory();
@@ -1274,6 +1462,79 @@ mod system {
         // SAFETY: the process that started this one handed the socket on under this number, and nothing
         // else here has it.
         unsafe { TcpStream::from_raw_socket(socket) }
+    }
+
+    /// Has this process hide its descriptors from every other, as the `sshd` that carries a tunnel does.
+    #[cfg(target_os = "linux")]
+    #[allow(
+        unsafe_code,
+        reason = "the call of Linux by which a process hides what it holds, which the standard library does not give"
+    )]
+    fn hides_itself() {
+        let none: libc::c_ulong = 0;
+        // SAFETY: the call takes plain values and changes this process alone.
+        let done = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, none, none, none, none) };
+        assert_eq!(done, 0, "the process hides");
+    }
+
+    /// A process that hides its descriptors is named by nobody as the holder of its connection, and Linux
+    /// still says that the socket is this user's. So each process of this user that hides is climbed from: the
+    /// connection may be a session's where one stands below it, and is none's where none does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_connection_of_a_process_that_hides_is_told_by_where_it_stands() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let user = std::fs::metadata("/proc/self").expect("this process runs");
+        if user.uid() == 0 {
+            // Nothing hides from the first user of the system.
+            return;
+        }
+        let (listener, port) = listening();
+        let child = started(&format!("hides:{port}"));
+        let (stream, id) = taken(listener);
+        assert_eq!(id, child.id(), "the helper connects");
+        assert_eq!(held_by(connection(&stream)), None, "nobody shows it");
+        let own = own_end(&stream);
+        let told = |harness: u32| {
+            let harness = sources::process(harness).expect("it runs");
+            let ask = || whose(&own, vec![(session(1), Held::Under(harness))]);
+            // Another process of this machine that hides may end under the question.
+            let mut asked = std::iter::repeat_with(ask).take(20);
+            let went = Whose::Untold(Untold::Gone);
+            let failed = Whose::Untold(Untold::Unanswered);
+            asked.find(|told| ![went, failed].contains(told))
+        };
+        let me = std::process::id();
+        let below = Whose::Untold(Untold::HiddenBelow(session(1), me));
+        assert_eq!(told(me), Some(below), "it stands below this process");
+        let another = Claude::start();
+        // One that ended and that this process does not collect yet shows its descriptors to nobody either.
+        let mut left = started("waits");
+        let lines = format!("/proc/{}/status", left.id());
+        left.kill().expect("it ends");
+        within(
+            move || {
+                // Its first thread may end before the others.
+                let ended =
+                    |lines: String| lines.contains("\tZ") && lines.contains("\nThreads:\t1\n");
+                while !std::fs::read_to_string(&lines).is_ok_and(ended) {
+                    std::thread::yield_now();
+                }
+            },
+            "the end of the one that is left",
+        );
+        let hidden = Whose::Untold(Untold::Hidden);
+        assert_eq!(
+            told(another.id()),
+            Some(hidden),
+            "it stands below no session"
+        );
+        drop(another);
+        left.wait().expect("it is collected");
+        // The helper ends with its connection.
+        drop(stream);
+        ended(child);
     }
 
     /// This test executable, running [`helper`] alone, asked `asked`.
@@ -1639,6 +1900,10 @@ mod system {
 
         fn role(&mut self, process: Process) -> Role {
             self.0.role(process)
+        }
+
+        fn shows_both(&self) -> bool {
+            false
         }
     }
 
@@ -2374,7 +2639,12 @@ mod windows {
 mod linux {
     use std::io;
 
-    use super::super::system::{Walked, decided};
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+
+    use super::super::system::{
+        Descriptor, Hides, Walk, Walked, decided, descriptor, hides as by_its_lines, told_by,
+    };
     use super::*;
 
     /// The row of the client's end of a connection from `127.0.0.1:8080` to `127.0.0.1:50000`, of
@@ -2432,49 +2702,384 @@ mod linux {
         );
     }
 
-    /// What a walk found: the holders `held`, and whether a process refused, or a read failed.
-    fn walked(held: &[u32], refused: bool, failed: bool) -> Walked {
+    /// What a walk found: the holders `held`, the processes `refused` that hid, and whether a read
+    /// failed.
+    fn walked(held: &[u32], refused: &[u32], failed: bool) -> Walked {
         Walked {
             held: held.iter().copied().collect(),
-            refused,
+            refused: refused.iter().copied().collect(),
             failed,
         }
     }
 
     /// A row that is not read again.
     fn unread() -> io::Result<Option<(u32, u64)>> {
-        panic!(
-            "the row is read again only where no process holds the end, none refused, and no read failed"
-        )
+        panic!("the row is read again only where the socket is this user's and nobody shows it")
+    }
+
+    /// The row as it stood.
+    fn stands() -> io::Result<Option<(u32, u64)>> {
+        Ok(Some((1000, 12345)))
+    }
+
+    /// What a process is that is not asked for.
+    fn unasked(id: u32) -> Option<Hides> {
+        panic!("what {id} is is asked only where the socket is this user's and nobody shows it")
+    }
+
+    /// The processes of this user are 40 and 41 and one of its login, 45. The lines of 50 do not read, and 60
+    /// ended.
+    fn hides(id: u32) -> Option<Hides> {
+        match id {
+            40 | 41 => Some(Hides::Ours),
+            45 => Some(Hides::OfTheLogin),
+            50 => None,
+            60 => Some(Hides::Ended),
+            _ => Some(Hides::AnotherUsers),
+        }
     }
 
     #[test]
     fn the_processes_that_hold_the_end_are_its_holders_and_no_row_is_read_again() {
         assert_eq!(
-            decided(1000, 1000, &walked(&[7, 3], true, true), unread),
+            decided((1000, 1000), &walked(&[7, 3], &[1], true), unread, unasked),
             held(&[3, 7]),
             "the processes that showed their descriptors and hold the end"
         );
     }
 
+    /// Where nobody shows the socket, the table still names its user. One of another user is that user's.
+    /// One of this user is laid to a process of this user that hides, and each of them is named. That of the
+    /// login holds none, so it is named beside others alone. One that a process shows is that process's,
+    /// whoever made the socket.
     #[test]
-    fn a_socket_of_another_user_or_a_process_that_refused_is_refused() {
+    fn a_socket_that_nobody_shows_is_told_by_its_user() {
+        let hidden = |ids: &[u32]| {
+            let holder = |id: &u32| Holder {
+                id: *id,
+                end_made: None,
+            };
+            Holders::Hidden(ids.iter().map(holder).collect())
+        };
         assert_eq!(
-            decided(1001, 1000, &walked(&[], false, false), unread),
-            Holders::Refused,
-            "a socket of another user, whose processes show their descriptors to no other user"
+            decided((1001, 1000), &walked(&[], &[1, 40], false), unread, unasked),
+            Holders::AnotherUsers
         );
         assert_eq!(
-            decided(1000, 1000, &walked(&[], true, false), unread),
-            Holders::Refused,
-            "a process that did not show its descriptors"
+            decided(
+                (1001, 1000),
+                &walked(&[7], &[1, 40], false),
+                unread,
+                unasked
+            ),
+            held(&[7]),
+            "what another user made and a process of this one holds"
         );
+        for (refused, holders, why) in [
+            (&[1, 40, 41][..], hidden(&[40, 41]), "those of this user"),
+            (&[1], Holders::Refused, "none of this user hides"),
+            (
+                &[1, 45],
+                Holders::Refused,
+                "that of the login holds nothing",
+            ),
+            (&[45], Holders::Refused, "nor does it alone"),
+            (&[1, 40, 45], hidden(&[40, 45]), "its name may be another's"),
+            (&[40, 50], Holders::Unanswered, "one does not read"),
+            (&[1, 40, 60], hidden(&[40]), "one that ended holds nothing"),
+            (&[1, 60], Holders::Refused, "nor is it one that hides"),
+            (&[60], Holders::Unanswered, "nobody else hides"),
+            (&[], Holders::Unanswered, "nobody hides"),
+        ] {
+            assert_eq!(
+                decided((1000, 1000), &walked(&[], refused, false), stands, hides),
+                holders,
+                "{why}"
+            );
+        }
+        // One that held the end and ended under the question: its row went before the row is read again.
+        let ended = std::cell::Cell::new(false);
+        let ends = |id: u32| {
+            ended.set(ended.get() || id == 60);
+            hides(id)
+        };
+        let row = || Ok((!ended.get()).then_some((1000, 12345)));
+        assert_eq!(
+            decided((1000, 1000), &walked(&[], &[40, 60], false), row, ends),
+            Holders::Gone,
+            "the row is read after the processes"
+        );
+    }
+
+    /// Linux shows a process as ended once its first thread ended, though others run on and hold what it
+    /// opened. Such a one counts as one that hides, and one of which nothing runs holds nothing.
+    #[test]
+    fn a_process_that_ended_holds_nothing_and_one_that_runs_on_without_its_first_thread_may() {
+        let lines = |state: &str, users: &str, threads: u32| {
+            format!("Name:\tserve\nState:\t{state}\nPid:\t70\nUid:\t{users}\nThreads:\t{threads}\n")
+        };
+        let named =
+            |name: &str| lines("S (sleeping)", "1000\t1000\t1000\t1000", 1).replace("serve", name);
+        let own = "1000\t1000\t1000\t1000";
+        for (status, told) in [
+            (lines("S (sleeping)", own, 1), Some(Hides::Ours)),
+            (lines("S (sleeping)", "0\t0\t1000\t0", 1), Some(Hides::Ours)),
+            (
+                lines("S (sleeping)", "0\t0\t0\t0", 1),
+                Some(Hides::AnotherUsers),
+            ),
+            (named("(sd-pam)"), Some(Hides::OfTheLogin)),
+            (named("systemd"), Some(Hides::OfTheLogin)),
+            (
+                named("systemd").replace("1000", "0"),
+                Some(Hides::AnotherUsers),
+            ),
+            (named("systemd-x"), Some(Hides::Ours)),
+            (named("sd-pam"), Some(Hides::Ours)),
+            (named("(sd-pam) x"), Some(Hides::Ours)),
+            (
+                named("(sd-pam)").replace("1000", "0"),
+                Some(Hides::AnotherUsers),
+            ),
+            (lines("Z (zombie)", own, 1), Some(Hides::Ended)),
+            (lines("Z (zombie)", own, 2), Some(Hides::Ours)),
+            (lines("Z (zombie)", "0\t0\t0\t0", 1), Some(Hides::Ended)),
+            ("Name:\tserve\nUid:\t1000\n".to_owned(), None),
+        ] {
+            assert_eq!(told_by(&status, 1000), told, "{status}");
+        }
+    }
+
+    /// A process that refused its descriptors and is gone by the time its lines are read ended, as every program
+    /// that ends does under a look. It is passed over, and does not leave the whole look without an answer. One
+    /// whose lines Linux refuses, or whose lines do not read, may hold the connection.
+    #[test]
+    fn a_process_that_is_gone_before_its_lines_are_read_holds_nothing() {
+        let by = |error: io::Error| by_its_lines(Err(error), 1000);
+        let gone = [
+            io::Error::from(io::ErrorKind::NotFound),
+            io::Error::from_raw_os_error(libc::ENOENT),
+            io::Error::from_raw_os_error(libc::ESRCH),
+        ];
+        for error in gone {
+            let case = format!("{error:?}");
+            assert_eq!(by(error), Some(Hides::Ended), "{case}");
+        }
+        for error in [libc::EPERM, libc::EACCES, libc::EMFILE, libc::EIO] {
+            assert_eq!(by(io::Error::from_raw_os_error(error)), None, "{error}");
+        }
+        assert_eq!(by_its_lines(Ok(String::new()), 1000), None, "no lines");
+    }
+
+    /// Linux lists the descriptors of a process that holds a capability which the daemon does not, and refuses
+    /// what each of them is. That process hides as one does whose descriptors are not listed. A descriptor that
+    /// was closed since the list hides nothing, and neither does a process that ended.
+    #[test]
+    fn a_process_whose_descriptors_are_listed_and_not_told_hides() {
+        let error = |code: i32| io::Error::from_raw_os_error(code);
+        let link = |to: &str| descriptor(Ok(PathBuf::from(to)));
+        assert_eq!(link("socket:[12345]"), Descriptor::Socket(12345));
+        assert_eq!(link("/work/shop"), Descriptor::Other);
+        assert_eq!(descriptor(Err(error(libc::ENOENT))), Descriptor::Other);
+        for refused in [libc::EACCES, libc::EPERM] {
+            assert_eq!(descriptor(Err(error(refused))), Descriptor::Refused);
+        }
+        let inodes = BTreeSet::from([12345, 6]);
+        let mut walk = Walk::default();
+        let shows = |all: &[Descriptor]| Ok(Vec::from(all).into_iter().map(Ok));
+        let (ours, another) = (Descriptor::Socket(12345), Descriptor::Socket(7));
+        walk.takes(
+            40,
+            shows(&[Descriptor::Other, Descriptor::Refused, ours]),
+            &inodes,
+        );
+        walk.takes(41, shows(&[Descriptor::Other, another, ours]), &inodes);
+        for (id, code) in [(42, libc::EACCES), (43, libc::ENOENT), (44, libc::ESRCH)] {
+            let refused: io::Result<std::vec::IntoIter<_>> = Err(error(code));
+            walk.takes(id, refused, &inodes);
+        }
+        let found = |walk: &Walk, inode| {
+            let Walked {
+                held,
+                refused,
+                failed,
+            } = walk.of(inode);
+            let ids = |ids: BTreeSet<u32>| ids.into_iter().collect::<Vec<_>>();
+            (ids(held), ids(refused), failed)
+        };
+        assert_eq!(found(&walk, 12345), (vec![41], vec![40, 42], false));
+        assert_eq!(found(&walk, 6), (vec![], vec![40, 42], false));
+        walk.takes(45, Ok(std::iter::once(Err(error(libc::EMFILE)))), &inodes);
+        assert_eq!(
+            found(&walk, 6),
+            (vec![], vec![40, 42], true),
+            "a read failed"
+        );
+    }
+
+    /// Who sends, at which login: a node with systemd as Linux shows it to the daemon, which the manager of the
+    /// user started and which holds no capability.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Sends {
+        /// A program of the session, in its tree.
+        Sessions,
+        /// The browser of the person at the machine.
+        AtTheMachine,
+        /// The `sshd` that carries the tunnel of the person.
+        Tunnel,
+        /// A program that conceals its connection and does not hide.
+        Conceals,
+    }
+
+    /// A node that a test draws.
+    #[derive(Clone, Copy, Debug)]
+    struct Node {
+        /// Whether the login at the machine holds a capability that the daemon does not.
+        more: bool,
+        /// Whether an `ssh-agent` runs, which hides on every node.
+        agent: bool,
+        /// Whether the session runs at the machine, or in a terminal that `ssh` opened.
+        at_the_machine: bool,
+    }
+
+    impl Node {
+        /// What the daemon says of the connection of `sends`, by the real steps over what Linux says of each
+        /// process here.
+        fn told(self, sends: Sends) -> Whose {
+            // The ids: 1 the first process, 10 the manager of the user, 11 its `(sd-pam)`, 12 the agent, 20 the
+            // shell of the login at the machine and 21 the browser below it, 40 the `sshd` of a terminal and 41
+            // its shell, 50 that of the tunnel, 30 the harness of the session and 31 a program below it.
+            let shell = if self.at_the_machine { 20 } else { 41 };
+            let more = |id| {
+                self.more
+                    && ([20, 21].contains(&id) || (self.at_the_machine && (30..40).contains(&id)))
+            };
+            let processes = [
+                (1, "systemd", None),
+                (10, "systemd", Some(1)),
+                (11, "(sd-pam)", Some(10)),
+                (12, "ssh-agent", Some(1)),
+                (20, "bash", Some(1)),
+                (21, "browser", Some(20)),
+                (40, "sshd", Some(1)),
+                (41, "bash", Some(40)),
+                (50, "sshd", Some(1)),
+                (30, "claude", Some(shell)),
+                (31, "curl", Some(30)),
+            ];
+            let runs = |id: u32| match id {
+                12 => self.agent,
+                40 | 41 => !self.at_the_machine,
+                50 => sends == Sends::Tunnel,
+                _ => true,
+            };
+            let holds = match sends {
+                Sends::Sessions => 31,
+                Sends::AtTheMachine => 21,
+                Sends::Tunnel => 50,
+                Sends::Conceals => 0,
+            };
+            let refused = || io::Error::from_raw_os_error(libc::EACCES);
+            let (inodes, mut walk) = (BTreeSet::from([12345]), Walk::default());
+            let (mut tree, mut lines) = (Drawn::default(), BTreeMap::new());
+            for (id, name, parent) in processes.into_iter().filter(|(id, ..)| runs(*id)) {
+                let shown = if [1, 11, 12, 40, 50].contains(&id) {
+                    Err(refused())
+                } else {
+                    // The manager holds the capability on each such node, whatever a login holds.
+                    let link = if id == 10 || more(id) {
+                        Err(refused())
+                    } else if id == holds {
+                        Ok(PathBuf::from("socket:[12345]"))
+                    } else {
+                        Ok(PathBuf::from("/dev/null"))
+                    };
+                    Ok(std::iter::once(Ok(descriptor(link))))
+                };
+                walk.takes(id, shown, &inodes);
+                let user = if id == 1 { 0 } else { 1000 };
+                let status =
+                    format!("Name:\t{name}\nState:\tS (sleeping)\nUid:\t{user}\nThreads:\t1\n");
+                lines.insert(id, status);
+                let made = Some(u64::from(id));
+                tree.says(id, Named::Runs { made, parent });
+                if more(id) {
+                    tree.says_around(id, Around::Unread);
+                }
+            }
+            let hides = |id: u32| by_its_lines(Ok(lines[&id].clone()), 1000);
+            let holders = decided((1000, 1000), &walk.of(12345), stands, hides);
+            climbed(&holders, &[(session(1), under(30, 30))], &mut tree)
+        }
+    }
+
+    /// The table of who sends what at which login, while the session is known. A program of the session is
+    /// refused at each, also where Linux shows the daemon nothing of what the login holds. There the person at
+    /// the machine cannot be told from the session of that login and is refused beside it, and is taken with a
+    /// page while the session runs elsewhere. A program that conceals its connection is laid to the programs that
+    /// hide, and the manager and the `(sd-pam)` of the user are none that could hold it.
+    #[test]
+    fn who_sends_is_told_at_a_login_with_a_capability_that_the_daemon_does_not_hold() {
+        use crate::daemon::inbox::sender::{
+            Commanded, Persons, not_the_persons, not_the_persons_by_a_page,
+        };
+
+        let the_sessions = Whose::Session(session(1), 30);
+        let below = Whose::Untold(Untold::HiddenBelow(session(1), 30));
+        let hidden = Whose::Untold(Untold::Hidden);
+        let nobody = Whose::Untold(Untold::Refused);
+        // (one capability more, the session at the machine) and what is said of each who sends.
+        for (more, at_the_machine, sessions, person, tunnel) in [
+            (false, true, the_sessions, Whose::NoSession, hidden),
+            (false, false, the_sessions, Whose::NoSession, hidden),
+            (true, true, below, below, below),
+            (true, false, the_sessions, hidden, hidden),
+        ] {
+            for agent in [false, true] {
+                let node = Node {
+                    more,
+                    agent,
+                    at_the_machine,
+                };
+                // Beside the `sshd` of the terminal of the session, or an agent, something may hold it.
+                let hides = agent || more || !at_the_machine;
+                let conceals = match (hides, more && at_the_machine) {
+                    (_, true) => below,
+                    (true, false) => hidden,
+                    (false, false) => nobody,
+                };
+                for (sends, whose) in [
+                    (Sends::Sessions, sessions),
+                    (Sends::AtTheMachine, person),
+                    (Sends::Tunnel, tunnel),
+                    (Sends::Conceals, conceals),
+                ] {
+                    let told = node.told(sends);
+                    assert_eq!(told, whose, "{sends:?}, {node:?}");
+                    // The harness of a login with more is one that Linux shows the daemon no environment of.
+                    let closed = (more && at_the_machine).then_some((session(1), 30));
+                    let stop = Persons::Command(Commanded::Stop(session(1)));
+                    for asked in [Persons::Prompt(session(1)), Persons::Rules, stop] {
+                        let by_a_page = not_the_persons_by_a_page(told, asked, None, closed);
+                        let taken = [Whose::NoSession, hidden].contains(&whose);
+                        assert_eq!(by_a_page.is_none(), taken, "{sends:?}, {node:?}: {asked:?}");
+                        let by_the_token = not_the_persons(told, asked, None, closed);
+                        let taken = whose == Whose::NoSession;
+                        assert_eq!(
+                            by_the_token.is_none(),
+                            taken,
+                            "{sends:?}, {node:?}: {asked:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
     fn a_read_of_the_walk_that_failed_is_unanswered() {
         assert_eq!(
-            decided(1000, 1000, &walked(&[], false, true), unread),
+            decided((1000, 1000), &walked(&[], &[40], true), stands, unasked),
             Holders::Unanswered
         );
     }
@@ -2500,7 +3105,7 @@ mod linux {
             ),
         ] {
             assert_eq!(
-                decided(1000, 1000, &walked(&[], false, false), || again),
+                decided((1000, 1000), &walked(&[], &[], false), || again, hides),
                 holders,
                 "{why}"
             );

@@ -1545,6 +1545,30 @@ fn a_session_is_held_by_the_file_alone_until_its_harness_is_named() {
     }
 }
 
+/// A session that the file holds under a process that runs holds up no command that starts one, but only once
+/// the system said whether it shows the daemon the environment of that process: until then nobody could tell
+/// that the session has more rights than the daemon. Where the question failed at the start, a tick asks again.
+#[test]
+fn a_hold_of_the_file_counts_as_running_once_the_system_said_whether_it_shows_the_environment() {
+    for shown in [Shown::Open, Shown::Closed] {
+        let (home, told) = (home(), Arc::new(Told::default()));
+        let session = draw_session(1);
+        told.runs(41, 7);
+        write_kept(&home, &[(session, 41, 7)]);
+        told.shows(41, Shown::Unsaid);
+        let mut watched = start(&home, &told);
+        assert!(!watched.runs_by_the_file(session), "{shown:?}: the start");
+        watched.look(|_| false);
+        assert!(!watched.runs_by_the_file(session), "{shown:?}: a tick");
+        told.shows(41, shown);
+        watched.look(|_| false);
+        assert!(watched.runs_by_the_file(session), "{shown:?}: it said");
+        assert_eq!(watched.closed().is_some(), shown == Shown::Closed);
+        let again = start(&home, &told);
+        assert!(again.runs_by_the_file(session), "{shown:?}: at the start");
+    }
+}
+
 /// What comes from a process that the file named is a session's for as long as the process runs,
 /// whatever a later hook names, and also where the file was read only after that hook. The ticks
 /// drop it once it is gone, and the start keeps none that is.
