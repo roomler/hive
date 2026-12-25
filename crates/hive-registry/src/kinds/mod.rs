@@ -111,21 +111,7 @@ pub fn every() -> Kinds {
             personal: false,
         })
         // B46
-        .later(Later {
-            kind: "template",
-            block: "B46",
-            patterns: &[
-                Pattern {
-                    scope: Installation,
-                    glob: "templates/*.yaml",
-                },
-                Pattern {
-                    scope: Project,
-                    glob: "templates/*.yaml",
-                },
-            ],
-            personal: false,
-        })
+        .with(template::TemplateKind)
         // B44
         .later(Later {
             kind: "workflow",

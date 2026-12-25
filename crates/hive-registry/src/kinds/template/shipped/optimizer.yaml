@@ -1,0 +1,10 @@
+# Measures what every session carries and proposes what can go. A schedule or a person uses it by
+# its name, so it stands on no point.
+name: optimizer
+description: Measures what every session carries and proposes what can go
+takes: [project]
+gives: [proposal]
+ladder:
+  - code: context.measure
+  - agent: { role: optimizer, tools: [read] }
+limits: { budget_usd: 1, timeout: 20m, on_fail: go-on }

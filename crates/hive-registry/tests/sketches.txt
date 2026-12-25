@@ -16,9 +16,9 @@ docs/concepts/sanitizer.md #1 toml ~/.hive/sanitizer.toml: waits for B30, saniti
 docs/concepts/scheduler.md #1 toml .hive/schedules.toml: waits for B47, schedule
 docs/concepts/swarm.md #1 yaml .hive/swarms/feature-delivery.yaml: waits for B43, swarm
 docs/concepts/task-and-checklist.md #1 yaml: not a definition
-docs/concepts/template.md #1 yaml .hive/templates/rig-check.yaml: waits for B46, template
-docs/concepts/template.md #2 yaml .hive/templates/second-opinion.yaml: waits for B46, template
-docs/concepts/template.md #3 yaml: not built yet, B46
+docs/concepts/template.md #1 yaml .hive/templates/rig-check.yaml: loads, template
+docs/concepts/template.md #2 yaml .hive/templates/second-opinion.yaml: loads, template
+docs/concepts/template.md #3 yaml ~/.hive/templates/planner.yaml: loads, template
 docs/concepts/workflow.md #1 yaml .hive/workflows/phase.yaml: waits for B44, workflow
 docs/examples/content-production.md #1 yaml .hive/workflows/episode.yaml: waits for B44, workflow
 docs/examples/engineering-program.md #1 yaml .hive/workflows/programme.yaml: waits for B44, workflow
