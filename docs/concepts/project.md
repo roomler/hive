@@ -82,7 +82,9 @@ A list above a seal reaches nothing below it: it grants nothing there, and it ti
 
 Of a project with several files, one that says `sealed` is enough to seal it. The lists of handles and landscapes above it are left aside only where the file in your home says so. A session that seals the project in the file of its own checkout is therefore given no handle and no landscape more. The lists of accounts above it are left aside where every loaded file of the project seals it, also where only repositories do. Where the files leave open what stands above a project, where the file of one of its checkouts or a kept file above it did not load, or where no file declares it, no handle is given to its work.
 
-An empty list of landscapes or of handles reads as no list. In a project that is not sealed it restricts nothing.
+An empty list of landscapes or of handles reads as no list. In a project that is not sealed it restricts nothing. So does an empty list of roles, workflows, templates, connectors or skills among the defaults: a child that shall have fewer than its parent lists the ones that it keeps, and an empty list does not switch the parent's off.
+
+A project that only a repository declares hands no default to the projects below it that your home keeps, and none from above it.
 
 A handle of the [vault](vault.md) has to pass twice: the lists of the project files let it through, and the scope that the person gave the handle names the project or, where a seal stands above it, one between the two. Without a seal, a scope of any project above it or of every project lets it through too.
 

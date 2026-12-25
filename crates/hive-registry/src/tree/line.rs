@@ -82,11 +82,23 @@ impl Level<'_> {
         self.files.iter().any(|file| file.definition.sealed)
     }
 
+    /// Whether nothing is taken from above it as a default: the home does not keep it, or a file seals it.
+    pub(super) fn is_edge(&self) -> bool {
+        !self.is_kept() || self.is_sealed()
+    }
+
     /// Whether the file that the home keeps seals it, so that the lists above it are left aside. The
     /// seal of a repository alone takes away and frees of nothing.
     pub fn is_sealed_by_the_home(&self) -> bool {
         let mut kept = self.files.iter().filter(|file| is_kept(&file.origin));
         kept.any(|file| file.definition.sealed)
+    }
+
+    /// Whether every loaded file seals it, so that the lists of accounts above it are left aside. The
+    /// router holds the work by this rule (`hive_router::enforce::files`), whether the home keeps the
+    /// project or not.
+    pub fn is_sealed_by_every_file(&self) -> bool {
+        self.files.iter().all(|file| file.definition.sealed)
     }
 }
 
@@ -101,7 +113,7 @@ pub struct Work<'a> {
 }
 
 /// Whether a file is one that the home keeps.
-fn is_kept(origin: &Origin) -> bool {
+pub(super) fn is_kept(origin: &Origin) -> bool {
     matches!(origin, Origin::Root(Root::Kept { .. }))
 }
 
