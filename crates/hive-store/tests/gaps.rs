@@ -21,9 +21,10 @@
 //! Each store on SQLite that a case makes lies in a home of the kit of its own, so that no store
 //! reads what another wrote. The reference is read on the store in memory for both. A property
 //! test runs fewer cases on SQLite than in memory ([`on_disk`]), and the first draws every sample
-//! on both.
+//! on both. The two property tests run in parts ([`Part`]), each a test of its own, since on Windows
+//! each of them in one piece took up to the three minutes after which nextest stops a test.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, mpsc};
 
@@ -243,12 +244,73 @@ impl Reader for Shared {
 /// seed and its settings, with `cases` cases and not 256. An event costs the store on SQLite a
 /// commit of its own, twenty to seventy times what it costs the store in memory on Windows, and a
 /// case takes thousands of them: 256 cases would hold a test far past the bound of three minutes
-/// of nextest (#164). Each test gives the number that keeps it within the bound together with its
-/// 256 cases in memory, measured on Windows and on Linux: 16 where the cases draw among the
-/// samples, which draws each sample in one case at least, as the first test holds, and 8 where
-/// they draw the faults of one play.
+/// of nextest (#164). Each test gives the number that kept it within the bound together with its
+/// 256 cases in memory when it ran in one piece, measured on Windows and on Linux: 16 where the
+/// cases draw among the samples, which draws each sample in one case at least, as the first test
+/// holds, and 8 where they draw the faults of one play.
 fn on_disk(cases: u32) -> Config {
     Config { cases, ..config() }
+}
+
+/// One part of a property test that runs in parts, each a test of its own. Every part draws all the
+/// cases of the configuration, from its fixed seed and so the same ones in the same order, and runs
+/// each `of`-th of them, from its own `index` on. So the parts together run every case once.
+#[derive(Clone, Copy)]
+struct Part {
+    index: u32,
+    of: u32,
+}
+
+impl Part {
+    /// Runs a property on the cases of the part and passes over those of the others. Once a case has
+    /// failed, the runner looks for a smaller one that fails too, and each case that it then tries
+    /// is run, whatever its number.
+    fn run<T: Strategy>(
+        self,
+        cases: Config,
+        drawn: &T,
+        property: impl Fn(T::Value) -> Result<(), TestCaseError>,
+    ) {
+        let expected = cases.cases;
+        let next = Cell::new(0);
+        let failed = Cell::new(false);
+        TestRunner::new(cases)
+            .run(drawn, |value| {
+                let case = next.replace(next.get() + 1);
+                if !failed.get() && case % self.of != self.index {
+                    return Ok(());
+                }
+                // A property that panics leaves the mark standing, as one that fails does.
+                let before = failed.replace(true);
+                property(value)?;
+                failed.set(before);
+                Ok(())
+            })
+            .unwrap_or_else(|why| panic!("{why}"));
+        assert_eq!(next.get(), expected, "every case is drawn once");
+    }
+}
+
+/// The parts of a property test, each a test of its own that hands its [`Part`] to the function
+/// given. They are listed with their numbers from 0 on: a list that leaves one out does not compile.
+macro_rules! parts {
+    ($run:ident, $of:literal: $($name:ident = $index:literal),+ $(,)?) => {
+        const _: () = {
+            let listed: &[usize] = &[$($index),+];
+            assert!(listed.len() == $of, "every part is listed");
+            let mut at = 0;
+            while at < listed.len() {
+                assert!(listed[at] == at, "the parts are listed from 0 on");
+                at += 1;
+            }
+        };
+        $(
+            #[test]
+            fn $name() {
+                $run(Part { index: $index, of: $of });
+            }
+        )+
+    };
 }
 
 /// When a node counts as online in these tests: for the hour after its last report, every node
@@ -715,46 +777,87 @@ struct Shown {
 /// subset of hook events, the tree after gap recovery equals the reference. A property test, from
 /// `hive_core::strategy::config()` on the store in memory and from [`on_disk`] on the store on
 /// SQLite: the strategy draws a sample of the kit and a plan of faults for its hook texts, and
-/// every sample is drawn in a case on each store. `ep-7`, whose size makes one case cost seconds,
-/// runs as one case with a plan drawn from the fixed seed.
-#[test]
-fn the_tree_after_gap_recovery_equals_the_reference() {
-    fn case<S: Store>(make: impl Fn() -> S, cases: Config) {
-        let plays: Vec<Play> = Sample::ALL
-            .iter()
-            .filter(|sample| **sample != Sample::Ep7)
-            .map(|sample| Play::of(sample.name()))
-            .collect();
-        let wholes: Vec<Shown> = plays
-            .iter()
-            .map(|play| fed(memory(), &play.log, &play.seen).shown(play.end))
-            .collect();
-        let drawn = (0..plays.len()).prop_flat_map(|index| (Just(index), plays[index].faults()));
-        let played = RefCell::new(BTreeSet::new());
-        TestRunner::new(cases)
-            .run(&drawn, |(index, faults)| {
-                played.borrow_mut().insert(index);
-                plays[index].recovers(&make, faults, &wholes[index])
-            })
-            .unwrap_or_else(|why| panic!("{why}"));
-        assert_eq!(
-            played.into_inner().len(),
-            plays.len(),
-            "every sample of the kit is drawn in a case"
-        );
-        let ep7 = Play::of(Sample::Ep7.name());
-        let whole = fed(memory(), &ep7.log, &ep7.seen).shown(ep7.end);
-        let mut runner = TestRunner::new(config());
-        let faults = ep7
-            .faults()
-            .new_tree(&mut runner)
-            .expect("a plan of faults draws")
-            .current();
-        ep7.recovers(&make, faults, &whole)
-            .unwrap_or_else(|why| panic!("ep-7: {why}"));
+/// every sample is drawn in a case on each store. It runs in the parts of the module of its name.
+/// `ep-7`, whose size makes one case cost seconds, runs as one case of its own ([`recovers_ep_7`]).
+fn recovers_any_sample<S: Store>(make: impl Fn() -> S, cases: Config, part: Part) {
+    let plays: Vec<Play> = Sample::ALL
+        .iter()
+        .filter(|sample| **sample != Sample::Ep7)
+        .map(|sample| Play::of(sample.name()))
+        .collect();
+    let wholes: Vec<Shown> = plays
+        .iter()
+        .map(|play| fed(memory(), &play.log, &play.seen).shown(play.end))
+        .collect();
+    let played = RefCell::new(BTreeSet::new());
+    let drawn = (0..plays.len())
+        .prop_flat_map(|index| (Just(index), plays[index].faults()))
+        .prop_map(|(index, faults)| {
+            played.borrow_mut().insert(index);
+            (index, faults)
+        });
+    part.run(cases, &drawn, |(index, faults)| {
+        plays[index].recovers(&make, faults, &wholes[index])
+    });
+    assert_eq!(
+        played.borrow().len(),
+        plays.len(),
+        "every sample of the kit is drawn in a case"
+    );
+}
+
+/// The play of `ep-7` recovers under one plan of faults, drawn from the fixed seed.
+fn recovers_ep_7<S: Store>(make: impl Fn() -> S) {
+    let ep7 = Play::of(Sample::Ep7.name());
+    let whole = fed(memory(), &ep7.log, &ep7.seen).shown(ep7.end);
+    let mut runner = TestRunner::new(config());
+    let faults = ep7
+        .faults()
+        .new_tree(&mut runner)
+        .expect("a plan of faults draws")
+        .current();
+    ep7.recovers(&make, faults, &whole)
+        .unwrap_or_else(|why| panic!("ep-7: {why}"));
+}
+
+mod the_tree_after_gap_recovery_equals_the_reference {
+    use super::*;
+
+    #[test]
+    fn ep_7_in_memory() {
+        recovers_ep_7(memory);
     }
-    case(memory, config());
-    case(sqlite, on_disk(16));
+
+    #[test]
+    fn ep_7_on_sqlite() {
+        recovers_ep_7(sqlite);
+    }
+
+    fn in_memory(part: Part) {
+        recovers_any_sample(memory, config(), part);
+    }
+
+    parts!(in_memory, 4:
+        in_memory_part_one = 0,
+        in_memory_part_two = 1,
+        in_memory_part_three = 2,
+        in_memory_part_four = 3,
+    );
+
+    fn on_sqlite(part: Part) {
+        recovers_any_sample(sqlite, on_disk(16), part);
+    }
+
+    parts!(on_sqlite, 8:
+        on_sqlite_part_one = 0,
+        on_sqlite_part_two = 1,
+        on_sqlite_part_three = 2,
+        on_sqlite_part_four = 3,
+        on_sqlite_part_five = 4,
+        on_sqlite_part_six = 5,
+        on_sqlite_part_seven = 6,
+        on_sqlite_part_eight = 7,
+    );
 }
 
 /// The checklist's second line for a log with two workers of one type: the play of `export-214`,
@@ -762,34 +865,53 @@ fn the_tree_after_gap_recovery_equals_the_reference() {
 /// under any plan of faults, the dropped, repeated and held starts of the two workers among them.
 /// The twin takes `<name>-2` in the reference. A property test, from
 /// `hive_core::strategy::config()` on the store in memory and from [`on_disk`] on the store on
-/// SQLite.
-#[test]
-fn the_tree_after_gap_recovery_equals_the_reference_with_two_workers_of_one_type() {
-    fn case<S: Store>(make: impl Fn() -> S, cases: Config) {
-        let mut play = Play::of(Sample::Export214.name());
-        let (first, twin, name) = play.twin_a_worker();
-        let whole = fed(memory(), &play.log, &play.seen).shown(play.end);
-        let address = |id: AgentId| {
-            whole
-                .records
-                .agents
-                .iter()
-                .find(|(agent, _, _)| agent.id == id)
-                .map(|(agent, _, _)| agent.name.as_str().to_owned())
-        };
-        assert_eq!(
-            (address(first), address(twin)),
-            (Some(name.clone()), Some(format!("{name}-2"))),
-            "the worker keeps its name and its twin takes <name>-2"
-        );
-        TestRunner::new(cases)
-            .run(&play.faults(), |faults| {
-                play.recovers(&make, faults, &whole)
-            })
-            .unwrap_or_else(|why| panic!("{why}"));
+/// SQLite, in the parts of the module of its name.
+fn recovers_two_workers<S: Store>(make: impl Fn() -> S, cases: Config, part: Part) {
+    let mut play = Play::of(Sample::Export214.name());
+    let (first, twin, name) = play.twin_a_worker();
+    let whole = fed(memory(), &play.log, &play.seen).shown(play.end);
+    let address = |id: AgentId| {
+        whole
+            .records
+            .agents
+            .iter()
+            .find(|(agent, _, _)| agent.id == id)
+            .map(|(agent, _, _)| agent.name.as_str().to_owned())
+    };
+    assert_eq!(
+        (address(first), address(twin)),
+        (Some(name.clone()), Some(format!("{name}-2"))),
+        "the worker keeps its name and its twin takes <name>-2"
+    );
+    part.run(cases, &play.faults(), |faults| {
+        play.recovers(&make, faults, &whole)
+    });
+}
+
+mod the_tree_after_gap_recovery_equals_the_reference_with_two_workers_of_one_type {
+    use super::*;
+
+    fn in_memory(part: Part) {
+        recovers_two_workers(memory, config(), part);
     }
-    case(memory, config());
-    case(sqlite, on_disk(8));
+
+    parts!(in_memory, 4:
+        in_memory_part_one = 0,
+        in_memory_part_two = 1,
+        in_memory_part_three = 2,
+        in_memory_part_four = 3,
+    );
+
+    fn on_sqlite(part: Part) {
+        recovers_two_workers(sqlite, on_disk(8), part);
+    }
+
+    parts!(on_sqlite, 4:
+        on_sqlite_part_one = 0,
+        on_sqlite_part_two = 1,
+        on_sqlite_part_three = 2,
+        on_sqlite_part_four = 3,
+    );
 }
 
 /// A dropped end that only a hook reports leaves the session live, and lost from the moment that
