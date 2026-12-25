@@ -144,6 +144,9 @@ pub struct Entry {
     pub withdrawn: Option<(EventId, EventId, Timestamp)>,
     /// The deferral in force: the latest by time and then by id.
     pub deferred: Option<Deferral>,
+    /// How often the secret that it is about was found in its session, which grows while the item stands
+    /// ([`super::exposed`]). 0 for an item of another kind.
+    pub found: usize,
 }
 
 impl Entry {

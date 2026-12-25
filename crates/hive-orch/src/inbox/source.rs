@@ -1,6 +1,7 @@
 //! What Hive raises, in phase 2: an item for each request for a permission that a session waits
-//! on, and one for each launched session that is done and waits for the person. The items of a
-//! budget, a secret, a plan, a gate, a firing, a handle and a choice of account are raised by the
+//! on, one for each launched session that is done and waits for the person, and one for each secret
+//! that reached a model in a session ([`secrets`]). The items of a
+//! budget, a plan, a gate, a firing, a handle and a choice of account are raised by the
 //! blocks that write their causes, with the same [`Raise`].
 //!
 //! A raise is written once: the daemon asks the inbox as the writer sees the log, in the job that
@@ -13,6 +14,7 @@ use hive_core::id::{AgentId, ExternalId, RunId, SessionId, TurnId};
 use hive_core::needs::{NeedsYouId, NeedsYouKind};
 use hive_core::time::Timestamp;
 
+use super::exposed::Exposure;
 use super::record::Inbox;
 
 /// The id of an item to raise.
@@ -44,6 +46,20 @@ pub enum Question {
 pub const PERMISSION_OPTIONS: [(&str, &str); 2] = [
     ("allow", "The call runs."),
     ("deny", "The call does not run, and the session is told so."),
+];
+
+/// The options of an item about a secret: the words and what follows each. Whatever the person chooses,
+/// Hive changes nothing: only they can take a key back where it was given out.
+pub const SECRET_OPTIONS: [(&str, &str); 2] = [
+    (
+        "rotated",
+        "The secret that a model read opens nothing any more. This item closes.",
+    ),
+    (
+        "leave it",
+        "The secret stays valid, and whoever has read it can use it. This item closes, and the same \
+         secret raises no other in this session.",
+    ),
 ];
 
 /// An item to raise.
@@ -98,6 +114,15 @@ pub fn permissions(inbox: &Inbox) -> Vec<Raise> {
             session: Some(request.session),
             turn: Some(request.turn),
         })
+        .collect()
+}
+
+/// What an item is raised for that asks the person to rotate a secret, with the id of the item: the first
+/// time of each secret in each session that no item is about, in the order of those times. What is found
+/// later is counted by the item ([`Entry::found`](super::item::Entry::found)).
+pub fn secrets(inbox: &Inbox) -> Vec<(NeedsYouId, Exposure)> {
+    (inbox.exposed().into_iter())
+        .map(|(id, exposure)| (id, exposure.clone()))
         .collect()
 }
 

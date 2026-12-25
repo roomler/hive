@@ -440,6 +440,41 @@ fn a_group_that_comes_back_does_not_ask_again_what_was_answered() {
     }
 }
 
+/// What was found of a secret goes with the item about it, which the person closed, while another item
+/// keeps its session apart. The session that comes back brings both, so nothing is raised again.
+#[test]
+fn a_secret_whose_item_was_closed_raises_none_as_its_session_folds_and_comes_back() {
+    let db = exposed::handle(exposed::HANDLE);
+    let id = super::super::exposed::item(session(3), &db).unwrap();
+    let (mut stages, _) = stages();
+    stages[0].extend([
+        exposed::in_a_result(3, 31, 3, &db),
+        exposed::in_a_result(4, 32, 3, &db),
+        exposed::raised_for(4, 33, 3, &db),
+        closing(
+            5,
+            34,
+            At::Session(3),
+            "needs_you.withdrawn",
+            json!({"item": id, "cause": event_id(4, 32)}),
+        ),
+    ]);
+    let kept = follow(&stages[..2]);
+    let kept = kept.get::<Inbox>().expect("the inbox is followed");
+    assert!(kept.entry(item(3)).is_some(), "the failure waits still");
+    assert!(kept.entry(id).is_none(), "the closed item is forgotten");
+    assert_eq!(kept.exposed(), []);
+    let left = format!("{kept:?}");
+    assert!(!left.contains(exposed::HANDLE), "what was found is kept");
+    stages.push(vec![turn_started(6 * DAY, (3, 6))]);
+    let back = follow(&stages);
+    let back = back.get::<Inbox>().expect("the inbox is followed");
+    assert_eq!(back.exposed(), []);
+    let entry = back.entry(id).expect("it came back");
+    assert_eq!((entry.found, entry.state().waits()), (2, false));
+    restarts(&stages.concat());
+}
+
 /// A permission item raised at the installation about a request of a session keeps that session
 /// apart as its group folds, with the request and the end of the session, while it waits.
 #[test]

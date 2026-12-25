@@ -21,6 +21,7 @@ mod again;
 mod answer;
 mod confirmed;
 mod ends;
+mod exposed;
 mod fold;
 mod give;
 mod in_force;
@@ -82,7 +83,8 @@ fn text(id: EventId, minute: i64, place: At, actor: Value, kind: &str, data: Val
         At::Session(n) => (Some(n), None),
         At::Turn(n, t) => (Some(n), Some(turn(t))),
     };
-    let source = if kind.starts_with("needs_you") || kind == "session.launched" {
+    let of_hive = ["needs_you", "secret.", "session.launched"];
+    let source = if of_hive.iter().any(|begins| kind.starts_with(begins)) {
         "hive"
     } else {
         "hook"
