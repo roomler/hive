@@ -1942,9 +1942,7 @@ fn telemetry(session: &str, prompt: &str, unknown: &str) -> String {
 }
 
 /// The runs of the status line of the session `id`, whose reading holds `words` where the person
-/// names the session and a style. The command waits a moment for the daemon and no longer, and a
-/// reading that the daemon did not take is gone, so it runs until the log holds one, as the harness
-/// runs it at each update.
+/// names the session and a style.
 fn reading(place: &Place, id: &str, words: &str) -> Vec<Output> {
     let input = json!({
         "session_id": id,
@@ -1954,14 +1952,22 @@ fn reading(place: &Place, id: &str, words: &str) -> Vec<Output> {
         "output_style": { "name": words },
         "model": { "id": "an-invented-model", "display_name": words },
         "cost": { "total_cost_usd": 0.25 },
-    })
-    .to_string();
+    });
+    handed_in(place, id, &input)
+}
+
+/// The runs of the status line with `input`, a reading of the session that the harness names `id`.
+/// The command waits a moment for the daemon and no longer, and a reading that the daemon did not
+/// take is gone, so it runs until the log holds one of this session, as the harness runs it at each
+/// update.
+fn handed_in(place: &Place, id: &str, input: &Value) -> Vec<Output> {
+    let input = input.to_string();
     let deadline = Deadline::after(WAIT);
     let mut runs = Vec::new();
-    while count(&events(&place.home).0, "session.status_read") == 0 {
+    while !has_a_reading(&events(&place.home).0, id) {
         assert!(
             !deadline.passed(),
-            "the daemon takes a reading of the status line within {WAIT:?}"
+            "the daemon takes a reading of the status line of {id} within {WAIT:?}"
         );
         let ran = place.run(
             &["statusline", "--profile", "canary"],
@@ -1976,6 +1982,17 @@ fn reading(place: &Place, id: &str, words: &str) -> Vec<Output> {
         pause(TICK);
     }
     runs
+}
+
+/// Whether `events` hold a reading of the status line of the session that the harness names `id`.
+fn has_a_reading(events: &[Value], id: &str) -> bool {
+    let started = (events.iter())
+        .find(|event| event["kind"] == "session.started" && event["data"]["harness_id"] == id);
+    started.is_some_and(|started| {
+        (events.iter()).any(|event| {
+            event["kind"] == "session.status_read" && event["session"] == started["session"]
+        })
+    })
 }
 
 /// The text of a value, which a canary value always is.
@@ -2660,12 +2677,10 @@ fn no_planted_value_stands_in_the_names_of_events() {
             "model": { "id": name, "display_name": name },
             "workspace": { "current_dir": folder, "project_dir": folder },
         });
-        let shown = place.run(
-            &["statusline", "--profile", "canary"],
-            line.to_string().as_bytes(),
-            &[],
-        );
-        said.push(("the errors of the status line".to_owned(), shown.stderr));
+        for shown in handed_in(&place, &session, &line) {
+            said.push(("the output of the status line".to_owned(), shown.stdout));
+            said.push(("the errors of the status line".to_owned(), shown.stderr));
+        }
         let logs = telemetry(&session, "a prompt", &name)
             .replace("a-model", &json_text(&name))
             .replace("canary-request", &format!("{session}-side"));
