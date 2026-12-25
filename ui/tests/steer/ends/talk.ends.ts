@@ -288,7 +288,12 @@ test("a new session is asked for from the Cockpit with its project and its brief
     assert.deepEqual(await tab.overflow(form, `${form} button`), []);
     const pictures = process.env.HIVE_PICTURES;
     if (pictures !== undefined && pictures !== "") await tab.picture(`${pictures}/launch.png`);
+    // A folder that is no path is said, and an empty one leaves it to the daemon.
+    const written = (value: string): Promise<void> => tab.run(`{ const field = document.querySelector("${form} input"); field.value = ${JSON.stringify(value)}; field.dispatchEvent(new Event("input", { bubbles: true })); null }`);
     const launches = `${form} .send > button`;
+    await written("shop");
+    await says(tab, `${form} .why`, "The folder is not a whole path. Write it as the project file names it, or leave it empty.");
+    await written("/srv/shop");
     await tab.wait(`${launches}:not([aria-disabled])`);
     await meant(tab, "/v1/sessions", () => tab.click(launches));
     await says(tab, `${form} .stand`, `Not launched. ${OFF}`);
