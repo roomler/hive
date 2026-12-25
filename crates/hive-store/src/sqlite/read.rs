@@ -6,12 +6,16 @@
 //! change, is stale ([`judge`]). It then reads at most `limit + 1` events of the scope after the
 //! position, and for a run or a session at most `limit + 1` notices that an id left the scope
 //! ([`LEFT_RUN`], [`LEFT_SESSION`]), merges the two by change ([`merge`]), and gives the first
-//! `limit`. `until` is the position of the last entry given where more follow, and the position of
-//! the last change of the store where none do. Every query reads an index: the events of a run or
-//! of a session by `(run, change)` and `(session, change)`, the candidates of a notice by the
-//! partial index of the events whose id held an earlier change, and the earlier changes of an id
-//! by the key of `moved`. The check of a change comes by the key of `changes`, in a subquery, so
-//! that the events stay the outer loop of every plan.
+//! `limit`. An id leaves a scope after a position alone, so a read from the beginning looks for no
+//! notice, and any other only up to the event that fills the page: a later notice is not of it. So the
+//! pages of a scope walk the ids that came again once between them.
+//!
+//! `until` is the position of the last entry given where more follow, and the position of the last
+//! change of the store where none do. Every query reads an index: the events of a run or of a
+//! session by `(run, change)` and `(session, change)`, the candidates of a notice by the partial
+//! index of the events whose id held an earlier change, and the earlier changes of an id by the
+//! key of `moved`. The check of a change comes by the key of `changes`, in a subquery, so that the
+//! events stay the outer loop of every plan.
 //!
 //! A read of some kinds ([`page_of_kinds`]) finds the changes of its events in the index of
 //! the kinds: at most one more than the page holds for each kind, and those of a family by
@@ -115,12 +119,13 @@ pub const NEXT_KIND: &str = "SELECT min(e.kind) FROM events e WHERE e.kind > ?1 
 pub const CHANGES_AGAIN: &str = "SELECT e.change FROM events e INDEXED BY events_again WHERE e.first < e.change AND e.change > ?1 AND e.change <= ?2 AND e.first <= ?1 AND EXISTS (SELECT 1 FROM differences d WHERE d.id = e.id) ORDER BY e.change LIMIT ?3";
 
 /// The ids that left a run: an id whose last change comes after the position and states another
-/// run, and which held an event of the run at a change at or before the position. The term
-/// `first < change` is the one of the partial index, written out so that the planner takes it.
-pub const LEFT_RUN: &str = r#"SELECT e.id, e.change, (SELECT c."check" FROM changes c WHERE c.change = e.change) FROM events e WHERE e.first < e.change AND e.change > ?1 AND e.first <= ?1 AND e.run IS NOT ?2 AND EXISTS (SELECT 1 FROM moved m WHERE m.id = e.id AND m.change <= ?1 AND m.run = ?2) ORDER BY e.change LIMIT ?3"#;
+/// run, and which held an event of the run at a change at or before the position. They are looked for
+/// up to a change, past which the page holds nothing. The term `first < change` is the one of the
+/// partial index, written out so that the planner takes it.
+pub const LEFT_RUN: &str = r#"SELECT e.id, e.change, (SELECT c."check" FROM changes c WHERE c.change = e.change) FROM events e WHERE e.first < e.change AND e.change > ?1 AND e.change <= ?4 AND e.first <= ?1 AND e.run IS NOT ?2 AND EXISTS (SELECT 1 FROM moved m WHERE m.id = e.id AND m.change <= ?1 AND m.run = ?2) ORDER BY e.change LIMIT ?3"#;
 
 /// The ids that left a session, as [`LEFT_RUN`] says for a run.
-pub const LEFT_SESSION: &str = r#"SELECT e.id, e.change, (SELECT c."check" FROM changes c WHERE c.change = e.change) FROM events e WHERE e.first < e.change AND e.change > ?1 AND e.first <= ?1 AND e.session IS NOT ?2 AND EXISTS (SELECT 1 FROM moved m WHERE m.id = e.id AND m.change <= ?1 AND m.session = ?2) ORDER BY e.change LIMIT ?3"#;
+pub const LEFT_SESSION: &str = r#"SELECT e.id, e.change, (SELECT c."check" FROM changes c WHERE c.change = e.change) FROM events e WHERE e.first < e.change AND e.change > ?1 AND e.change <= ?4 AND e.first <= ?1 AND e.session IS NOT ?2 AND EXISTS (SELECT 1 FROM moved m WHERE m.id = e.id AND m.change <= ?1 AND m.session = ?2) ORDER BY e.change LIMIT ?3"#;
 
 /// The ids of the events of every scope up to a change, with the session that each states.
 pub const IDS_ALL: &str =
@@ -213,21 +218,32 @@ pub fn page(
             Vec::new(),
         ),
         Scope::Run(run) => {
-            let scope = params![from, run.as_bytes(), take];
-            (
-                events(connection, given, EVENTS_RUN, scope, store, start)?,
-                notices(connection, given, LEFT_RUN, scope, store)?,
-            )
+            let of = params![from, run.as_bytes(), take];
+            let events = events(connection, given, EVENTS_RUN, of, store, start)?;
+            let to = ends(&events, limit)?;
+            let left = params![from, run.as_bytes(), take, to];
+            let notices = notices(connection, given, LEFT_RUN, left, store, start)?;
+            (events, notices)
         }
         Scope::Session(session) => {
-            let scope = params![from, session.as_bytes(), take];
-            (
-                events(connection, given, EVENTS_SESSION, scope, store, start)?,
-                notices(connection, given, LEFT_SESSION, scope, store)?,
-            )
+            let of = params![from, session.as_bytes(), take];
+            let events = events(connection, given, EVENTS_SESSION, of, store, start)?;
+            let to = ends(&events, limit)?;
+            let left = params![from, session.as_bytes(), take, to];
+            let notices = notices(connection, given, LEFT_SESSION, left, store, start)?;
+            (events, notices)
         }
     };
     begun.page(events, notices, limit).map(Ok)
+}
+
+/// The change past which a page of at most `limit` entries holds no notice: that of the event that fills
+/// it, where more events follow. Otherwise the page may hold any.
+fn ends(events: &[(u64, Entry)], limit: NonZeroUsize) -> Result<i64, StoreError> {
+    match events.get(limit.get() - 1) {
+        Some((last, _)) if events.len() > limit.get() => signed(*last),
+        _ => Ok(i64::MAX),
+    }
 }
 
 /// One page of the events of a kind after a position (`Reader::of_kind`), or why the position is
@@ -704,6 +720,8 @@ fn events(
         .map_err(StoreError::new)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(StoreError::new)?;
+    #[cfg(test)]
+    tests::note(&statement);
     rows.into_iter()
         .map(|row| {
             let stored = row.checked(given, start)?.decoded(store)?;
@@ -715,14 +733,19 @@ fn events(
         .collect()
 }
 
-/// The notices that a statement selects, by their changes.
+/// The notices that a statement selects, by their changes. A read from the beginning has none: no id
+/// held an event before it.
 fn notices(
     connection: &Connection,
     given: &mut Given<'_>,
     sql: &str,
     params: impl Params,
     store: StoreId,
+    start: u64,
 ) -> Result<Vec<(u64, Entry)>, StoreError> {
+    if start == 0 {
+        return Ok(Vec::new());
+    }
     let mut statement = connection.prepare(sql).map_err(StoreError::new)?;
     let rows = statement
         .query_map(params, |row| {
@@ -735,6 +758,8 @@ fn notices(
         .map_err(StoreError::new)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(StoreError::new)?;
+    #[cfg(test)]
+    tests::note(&statement);
     rows.into_iter()
         .map(|(id, change, check)| {
             let check = given.check(change, check)?;
@@ -938,7 +963,7 @@ mod tests {
     use hive_testkit::runner::home::Home;
 
     use super::*;
-    use crate::contract::{Reader as _, Store as _, Writer as _};
+    use crate::contract::{ReadError, Reader as _, Store as _, Writer as _};
     use crate::sqlite::SqliteStore;
     use crate::sqlite::local::Roots;
 
@@ -1020,8 +1045,8 @@ mod tests {
             (EVENTS_SESSION, "events_of_session"),
             (IDS_RUN, "events_of_run"),
             (IDS_SESSION, "events_of_session"),
-            (LEFT_RUN, "events_again"),
-            (LEFT_SESSION, "events_again"),
+            (LEFT_RUN, "events_again (change>? AND change<?)"),
+            (LEFT_SESSION, "events_again (change>? AND change<?)"),
             (EVENT_AT, "INTEGER PRIMARY KEY (rowid=?)"),
             (
                 CHANGES_KIND,
@@ -1056,7 +1081,7 @@ mod tests {
     }
 
     std::thread_local! {
-        /// The steps of the machine of SQLite that the reads of some kinds took on this thread.
+        /// The steps of the machine of SQLite that the reads of a page took on this thread.
         static STEPS: Cell<i64> = const { Cell::new(0) };
     }
 
@@ -1067,8 +1092,7 @@ mod tests {
         STEPS.set(STEPS.get() + i64::from(steps));
     }
 
-    /// The events of a store after a position that a follower of the kinds takes, in pages of
-    /// `limit`: how many came, how many pages, and the steps of SQLite for them all.
+    /// The events of a store after a position that a follower of the kinds takes, as [`paged`] says.
     fn followed(
         store: &SqliteStore,
         kinds: &[KindOrFamily],
@@ -1076,13 +1100,21 @@ mod tests {
         limit: usize,
     ) -> (usize, usize, i64) {
         let reader = store.reader();
+        paged(after, limit, |at, limit| reader.of_kinds(kinds, at, limit))
+    }
+
+    /// The entries after a position that `read` gives in pages of `limit`: how many came, how many
+    /// pages, and the steps of SQLite for them all.
+    fn paged(
+        after: Option<Position>,
+        limit: usize,
+        read: impl Fn(Option<&Position>, NonZeroUsize) -> Result<Page, ReadError>,
+    ) -> (usize, usize, i64) {
         let limit = NonZeroUsize::new(limit).expect("a page holds an event");
         let (mut at, mut events, mut pages) = (after, 0, 0);
         STEPS.set(0);
         loop {
-            let page = reader
-                .of_kinds(kinds, at.as_ref(), limit)
-                .unwrap_or_else(|error| panic!("the kinds read: {error}"));
+            let page = read(at.as_ref(), limit).unwrap_or_else(|error| panic!("a page: {error}"));
             events += page.entries.len();
             pages += 1;
             if !page.more {
@@ -1184,6 +1216,160 @@ mod tests {
             paged.2,
             whole.2
         );
+        store.close().expect("the store closes");
+    }
+
+    /// The pages of a run or of a session look for the ids that left it only up to where they end, and
+    /// not at all from the beginning, so the steps for the ids of the log that came again are those of
+    /// one walk over them, however many pages there are. Each page walked all that came after it before,
+    /// and a run of many events was read in minutes on a log of many.
+    #[test]
+    fn the_pages_of_a_run_and_of_a_session_look_for_what_left_it_no_further_than_they_end() {
+        let home = Home::new("store-left").expect("a home of the kit");
+        let clock = SimulatedClock::new(Timestamp::MIN);
+        let made = draw(&clock, &SeededEntropy::new(9)).expect("a seeded source never fails");
+        let mut store = SqliteStore::open_for_a_test(home.folder(), made)
+            .unwrap_or_else(|error| panic!("the store opens: {error}"))
+            .store;
+        let id = |n: usize| format!("00000000-0000-7000-8000-{n:012x}");
+        let run: RunId = id(1).parse().expect("an id of a run");
+        let session: SessionId = id(2).parse().expect("an id of a session");
+        let of_both = |n: usize| {
+            let text = an_event(n, "zz_few.one", 1);
+            let ends = format!(r#","run":"{}","session":"{}"}}"#, id(1), id(2));
+            text.replace('}', &ends)
+        };
+        // Each event of the run after a batch of others that first came before them all.
+        let others = |version: u8, from: usize, to: usize| -> Vec<String> {
+            (from..to)
+                .map(|n| an_event(1_000 + n, "zz_a.step", version))
+                .collect()
+        };
+        store
+            .append(vec![of_both(100)])
+            .expect("the first event of the run");
+        store.append(others(1, 0, 400)).expect("the others come");
+        for n in 0..40 {
+            let mut batch = others(2, n * 10, n * 10 + 10);
+            batch.push(of_both(101 + n));
+            store.append(batch).expect("a tenth of them comes again");
+        }
+        let again = {
+            let sql = "SELECT count(*) FROM events WHERE first < change";
+            let count = store
+                .connection
+                .query_row(sql, [], |row| row.get::<_, i64>(0));
+            count.expect("the events that came again are counted")
+        };
+        assert_eq!(again, 400, "each of the others came again");
+        let reader = store.reader();
+        for scope in [Scope::Run(run), Scope::Session(session)] {
+            let read = |limit| paged(None, limit, |at, limit| reader.read(&scope, at, limit));
+            let (whole, pages) = (read(100), read(2));
+            assert_eq!((whole.0, whole.1, pages.0, pages.1), (41, 1, 41, 21));
+            // The one page from the beginning walks none of what came again: an event takes some 20
+            // steps. The many walk each once, by some 15 steps, and take the steps of their own
+            // statements.
+            assert!(whole.2 < 40 * 41, "one page took {} steps", whole.2);
+            let most = whole.2 + 100 * 21 + 20 * again;
+            assert!(
+                pages.2 < most,
+                "21 pages took {} steps, and one page {}: at most {most}",
+                pages.2,
+                whole.2
+            );
+        }
+        store.close().expect("the store closes");
+    }
+
+    /// Pages of every size give each notice of an id that left a run or a session at its place among the
+    /// events, also right before the event that would fill the page: a page looks for them up to there,
+    /// and no nearer.
+    #[test]
+    fn a_page_of_any_size_gives_the_notices_that_stand_before_its_last_event() {
+        let home = Home::new("store-left-places").expect("a home of the kit");
+        let clock = SimulatedClock::new(Timestamp::MIN);
+        let made = draw(&clock, &SeededEntropy::new(13)).expect("a seeded source never fails");
+        let mut store = SqliteStore::open_for_a_test(home.folder(), made)
+            .unwrap_or_else(|error| panic!("the store opens: {error}"))
+            .store;
+        let id = |n: usize| format!("00000000-0000-7000-8000-{n:012x}");
+        let run: RunId = id(1).parse().expect("an id of a run");
+        let session: SessionId = id(2).parse().expect("an id of a session");
+        let of_both = |n: usize| {
+            let ends = format!(r#","run":"{}","session":"{}"}}"#, id(1), id(2));
+            an_event(n, "zz_few.one", 1).replace('}', &ends)
+        };
+        // Ten ids of the run, which then leave it one by one, each before another event of the run.
+        store
+            .append((10..20).map(of_both).collect())
+            .expect("ten events of the run");
+        let reader = store.reader();
+        let ten = reader
+            .read(&Scope::All, None, NonZeroUsize::MAX)
+            .expect("a read")
+            .until;
+        store
+            .append(
+                (10..20)
+                    .flat_map(|n| [an_event(n, "zz_few.one", 2), of_both(n + 10)])
+                    .collect(),
+            )
+            .expect("they leave the run");
+        for scope in [Scope::Run(run), Scope::Session(session)] {
+            for limit in 1..=21 {
+                let limit = NonZeroUsize::new(limit).expect("a page holds an entry");
+                let (mut at, mut left) = (ten, Vec::new());
+                loop {
+                    let page = reader.read(&scope, at.as_ref(), limit).expect("a page");
+                    left.extend(page.entries.iter().map(|entry| entry.event().is_none()));
+                    if !page.more {
+                        break;
+                    }
+                    at = page.until;
+                }
+                assert_eq!(left, [true, false].repeat(10), "in pages of {limit}");
+            }
+        }
+        store.close().expect("the store closes");
+    }
+
+    /// A text without a kind, or with one that is no name of a kind, is given to no reader of a kind, in
+    /// a page of any size. The read finds its row, which holds no kind, since a later build may read a
+    /// kind there, and the text decides.
+    #[test]
+    fn a_text_without_a_kind_is_given_to_no_reader_of_a_kind() {
+        let home = Home::new("store-kindless").expect("a home of the kit");
+        let clock = SimulatedClock::new(Timestamp::MIN);
+        let made = draw(&clock, &SeededEntropy::new(11)).expect("a seeded source never fails");
+        let mut store = SqliteStore::open_for_a_test(home.folder(), made)
+            .unwrap_or_else(|error| panic!("the store opens: {error}"))
+            .store;
+        let without = an_event(1, "zz_few.one", 1).replace(r#","kind":"zz_few.one""#, "");
+        let of_a_number = an_event(2, "zz_few.one", 1).replace(r#""zz_few.one""#, "7");
+        let texts = vec![without, of_a_number, an_event(3, "zz_few.one", 1)];
+        store.append(texts).expect("the texts are appended");
+        let kindless = {
+            let sql = "SELECT count(*) FROM events WHERE kind IS NULL";
+            let count = store
+                .connection
+                .query_row(sql, [], |row| row.get::<_, i64>(0));
+            count.expect("the rows without a kind are counted")
+        };
+        assert_eq!(kindless, 2);
+        let kind = KindName::try_from("zz_few.one".to_owned()).expect("a name of a kind");
+        let reader = store.reader();
+        for limit in [1, 2, 10] {
+            let of_kind = paged(None, limit, |at, limit| reader.of_kind(&kind, at, limit));
+            assert_eq!(of_kind.0, 1, "one kind in pages of {limit}");
+            for named in [
+                KindOrFamily::Kind(kind.clone()),
+                KindOrFamily::Family("zz_few".to_owned()),
+            ] {
+                let of_kinds = followed(&store, std::slice::from_ref(&named), None, limit);
+                assert_eq!(of_kinds.0, 1, "{named:?} in pages of {limit}");
+            }
+        }
         store.close().expect("the store closes");
     }
 
