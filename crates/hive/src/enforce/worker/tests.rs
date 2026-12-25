@@ -593,7 +593,7 @@ fn a_worker_whose_tier_no_call_can_name_is_weighed_on_the_model_that_it_starts_o
     let waits = desk(Some("opus"), 60, 35).some();
     assert_eq!(
         words(&waits),
-        "Hive starts no worker here yet: the budget of the project's day holds $35.00 for work that has started and has not spent yet, and leaves too little for it, $60.00 of $100.00 spent. That money is free again as that work spends it or ends, so ask again when a worker has finished and not at once, or the person changes the budget."
+        "Hive starts no worker here yet: the budget of the project's day holds $35.00 for work that has started and has not spent yet, and leaves too little for it, $60.00 of $100.00 spent. The oldest of what is held was taken less than a minute ago, and none of it counts for longer than 10 minutes. That money is free again as that work spends it or ends, so ask again when a worker has finished or that time is over, and not at once, or the person changes the budget."
     );
     assert_eq!((waits.record, waits.since), (None, Some(at())));
     // With no budget nothing is weighed.
@@ -669,7 +669,7 @@ fn a_fork_runs_on_the_model_of_its_session_so_its_tier_is_advised_and_that_model
         ),
         (
             held,
-            "Hive starts no worker here: nobody knows the model that it would start on, so the budget of the project's day does not let it through, $60.00 of $100.00 spent, and $35.00 held for other work. A worker of the tier deep does not start here either: the budget of the project's day holds $35.00 for work that has started and has not spent yet, and leaves too little for it, $60.00 of $100.00 spent.",
+            "Hive starts no worker here: nobody knows the model that it would start on, so the budget of the project's day does not let it through, $60.00 of $100.00 spent, and $35.00 held for other work. A worker of the tier deep does not start here either: the budget of the project's day holds $35.00 for work that has started and has not spent yet, and leaves too little for it, $60.00 of $100.00 spent. The oldest of what is held was taken less than a minute ago, and none of it counts for longer than 10 minutes.",
         ),
     ] {
         let got = desk.some();
@@ -1244,6 +1244,36 @@ fn an_amount_of_less_than_a_cent_is_said_as_that() {
     );
 }
 
+/// The work that money is held for may never start, so no worker ends that hold: the words say when its time is over.
+#[test]
+fn the_words_say_since_when_money_is_held_and_how_long_it_counts_at_the_most() {
+    let held = |seconds: i64| {
+        let since = at().unix_millis() - seconds * 1_000;
+        Some(Held {
+            money: micros(1),
+            since: Timestamp::from_unix_millis(since).expect("a time"),
+        })
+    };
+    let ago = [
+        // The clock was set back since the hold was taken.
+        (-60, "less than a minute"),
+        (59, "less than a minute"),
+        (60, "1 minute"),
+        (119, "1 minute"),
+        (599, "9 minutes"),
+    ];
+    for (seconds, ago) in ago {
+        assert_eq!(
+            since_when(held(seconds), at()),
+            format!(
+                " The oldest of what is held was taken {ago} ago, and none of it counts for longer than 10 minutes."
+            ),
+            "{seconds}"
+        );
+    }
+    assert_eq!(since_when(None, at()), "");
+}
+
 #[test]
 fn money_held_for_other_work_refuses_a_worker_for_now_and_records_nothing() {
     let desk = |level: Level| {
@@ -1255,7 +1285,7 @@ fn money_held_for_other_work_refuses_a_worker_for_now_and_records_nothing() {
     assert_eq!(
         refused.becomes,
         Becomes::Refused(
-            "Hive starts no worker here yet: the budget of the project's day holds $40.00 for work that has started and has not spent yet, and leaves too little for it, $60.00 of $100.00 spent. That money is free again as that work spends it or ends, so ask again when a worker has finished and not at once, or the person changes the budget."
+            "Hive starts no worker here yet: the budget of the project's day holds $40.00 for work that has started and has not spent yet, and leaves too little for it, $60.00 of $100.00 spent. The oldest of what is held was taken less than a minute ago, and none of it counts for longer than 10 minutes. That money is free again as that work spends it or ends, so ask again when a worker has finished or that time is over, and not at once, or the person changes the budget."
                 .to_owned()
         )
     );
@@ -2070,7 +2100,7 @@ fn a_refusal_for_a_missing_price_says_whose_price_it_is_and_what_lets_a_worker_t
             250,
             WorkerType::Plain,
             format!(
-                "{unknown}, {a}, and $2.50 held for other work. No model that its call can name fits either: the budget of the project's day holds $2.50 for work that has started and has not spent yet, and leaves too little for it, {a}."
+                "{unknown}, {a}, and $2.50 held for other work. No model that its call can name fits either: the budget of the project's day holds $2.50 for work that has started and has not spent yet, and leaves too little for it, {a}. The oldest of what is held was taken less than a minute ago, and none of it counts for longer than 10 minutes."
             ),
         ),
         (

@@ -202,7 +202,7 @@ A project's file that does not read has lost its list and its seal, and that is 
 
 No account is passed over in silence. The answer names each one that was left out, with the budget that did it, or that the project may not use it, or that it is used up and when it resets, and the budget that lowered a tier. A refusal names a budget that binds: with that one out of the way the work would be placed, or that one refuses it with no other beside it. Where the accounts that are left are used up, it says when the first of them resets.
 
-What a budget [holds](cost.md#what-it-is) for work that has not spent yet is gone in a while, so it counts for less than what is spent. It lowers a tier, and a launch goes on to the next account for it, and the answer says of each that it was the hold alone. It moves no rotation off a warm cache, and it refuses nothing for good: work that would be placed were nothing held is asked for again, and the answer says since when the money is held. Any other refusal is the one that the work would get with nothing held.
+What a budget [holds](cost.md#what-it-is) for work that has not spent yet is gone in a while, so it counts for less than what is spent. It lowers a tier, and a launch goes on to the next account for it, and the answer says of each that it was the hold alone. It moves no rotation off a warm cache, and it refuses nothing for good: work that would be placed were nothing held is asked for again, and the answer says since when the money is held, and how long that lasts at the most. Any other refusal is the one that the work would get with nothing held.
 
 ## Tiers
 
