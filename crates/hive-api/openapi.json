@@ -5428,6 +5428,28 @@
               }
             ],
             "description": "The run that its agent joins, or `null` for a run of its own that the launch starts, with\nthe new agent as its coordinator."
+          },
+          "tier": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Tier"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The tier that the person gives the session, whose model and effort the router takes. Left out or\n`null` for the tier that the router gives. A budget can lower either."
+          },
+          "workspace": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkspaceId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The workspace of the project, on the node of the server, in whose folder the session runs, as\n`placement.decided` names it. Left out or `null` for the only one that the project has there:\nwhere it has several, or not this one, the launch is refused `422 command_refused`."
           }
         },
         "required": [
@@ -12372,7 +12394,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.36.0"
+    "version": "1.37.0"
   },
   "openapi": "3.1.1",
   "paths": {

@@ -4,8 +4,8 @@
 //! Each is a command of [`crate::contract::command`]: a `POST` with the header that names it,
 //! answered `202` with the event that records it. A launch is recorded as `session.launched`, a
 //! prompt as `session.prompted`, an interrupt as `session.interrupted` and a stop as the end
-//! `stopped` of `session.ended`. The router places a launched session, and `placement.decided`
-//! says where; the body of a launch asks for no placement.
+//! `stopped` of `session.ended`. The body of a launch may name the workspace and the tier of the
+//! session. The router places the rest, and `placement.decided` says where the session runs.
 //!
 //! The four need the installation's setting [`SETTING`] on, and so does `messages.send`
 //! ([`crate::contract::messages`]), since a message becomes a prompt of a session. While it is off, the
@@ -25,8 +25,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use hive_core::id::{ProjectId, RunId};
+use hive_core::id::{ProjectId, RunId, WorkspaceId};
 use hive_core::name::RoleName;
+use hive_core::placement::Tier;
 
 use super::error::{ErrorCode, Problem};
 use super::routes::Route;
@@ -82,6 +83,15 @@ pub struct LaunchBody {
     #[schemars(length(min = 1))]
     #[serde(deserialize_with = "filled")]
     pub brief: String,
+    /// The workspace of the project, on the node of the server, in whose folder the session runs, as
+    /// `placement.decided` names it. Left out or `null` for the only one that the project has there:
+    /// where it has several, or not this one, the launch is refused `422 command_refused`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<WorkspaceId>,
+    /// The tier that the person gives the session, whose model and effort the router takes. Left out or
+    /// `null` for the tier that the router gives. A budget can lower either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<Tier>,
 }
 
 /// `POST /v1/sessions/{session}/prompt`: a follow-up prompt into a live session. The command that
@@ -177,6 +187,32 @@ mod tests {
             assert!(said.contains("setting steer"), "{id}: the setting: {said}");
             assert!(said.ends_with(nothing), "{id}: what is not done: {said}");
         }
+    }
+
+    /// A launch may name its workspace and its tier. One that names neither reads as before, and is written
+    /// without them, so that a server of an earlier revision takes it. A tier is one of the five names.
+    #[test]
+    fn a_launch_may_name_its_workspace_and_its_tier() {
+        let bare = serde_json::json!({
+            "project": "019af463-8f9b-7001-8203-040506070809",
+            "run": null,
+            "role": null,
+            "brief": "Write the tests.",
+        });
+        let launch: LaunchBody = serde_json::from_value(bare.clone()).expect("a launch reads");
+        assert_eq!((launch.workspace, launch.tier), (None, None));
+        assert_eq!(serde_json::to_value(&launch).expect("it writes"), bare);
+        let mut named = bare.clone();
+        named["workspace"] = serde_json::json!("019af463-8f9b-7002-8203-040506070809");
+        named["tier"] = serde_json::json!("deep");
+        let launch: LaunchBody = serde_json::from_value(named.clone()).expect("a launch reads");
+        assert_eq!(launch.tier, Some(Tier::Deep));
+        assert_eq!(serde_json::to_value(&launch).expect("it writes"), named);
+        named["tier"] = serde_json::json!("cheapest");
+        assert!(
+            serde_json::from_value::<LaunchBody>(named).is_err(),
+            "a tier of another name"
+        );
     }
 
     #[test]
