@@ -78,6 +78,12 @@ pub enum Why {
         /// Where it stands now.
         now: Now,
     },
+    /// The file by which whoever starts work keeps the places of the projects cannot be read, so nobody knows
+    /// whether a project has the place that it had.
+    Forgotten {
+        /// That file.
+        file: String,
+    },
 }
 
 /// The names of a path, joined.
@@ -91,7 +97,9 @@ impl Why {
     /// fault.
     pub fn file(&self) -> Option<&str> {
         match self {
-            Self::NeverLoaded { file } | Self::Unknown { file } => Some(file),
+            Self::NeverLoaded { file } | Self::Unknown { file } | Self::Forgotten { file } => {
+                Some(file)
+            }
             Self::Undeclared { .. } | Self::Disagree | Self::Moved { .. } => None,
         }
     }
@@ -106,6 +114,11 @@ impl fmt::Display for Why {
             Self::Unknown { file } => write!(
                 f,
                 "Hive reads no declaration of the project of this work in {}",
+                printable(file)
+            ),
+            Self::Forgotten { file } => write!(
+                f,
+                "Hive cannot read {}, which keeps where the projects stood",
                 printable(file)
             ),
             Self::Undeclared { parent } => {
