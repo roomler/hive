@@ -1,0 +1,12 @@
+# Judges a task when its agent says that it is done: the scripts of its checklist first, and then a
+# reviewer in a session of its own, who is given the brief, the change and what the checks said, and
+# nothing of the conversation that made the change.
+name: verifier
+description: Judges a finished task by its checklist, its brief and its change
+at: agent.says_done
+takes: [brief, diff, checks]
+gives: [verdict, findings]
+ladder:
+  - code: checklist.run
+  - agent: { role: reviewer, harness: other-family, tier: deep, tools: [read] }
+limits: { budget_usd: 3, timeout: 30m, on_fail: needs-you }

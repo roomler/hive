@@ -1,0 +1,10 @@
+# Examines a run that ended. The detectors settle a run in which nothing is wrong.
+name: analyser
+description: Examines a run that ended and explains what went wrong in it
+at: run.after_end
+takes: [run]
+gives: [findings]
+ladder:
+  - code: run.detect
+  - agent: { role: analyser, tools: [read] }
+limits: { budget_usd: 1, timeout: 20m, on_fail: go-on }

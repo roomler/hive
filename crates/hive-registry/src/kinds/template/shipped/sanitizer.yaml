@@ -1,0 +1,10 @@
+# Takes the values of secrets out of what goes into a prompt, a tool and a session. Code alone, at
+# every point: a model that checks a text for secrets has read them.
+name: sanitizer
+description: Takes the values of secrets out of prompts, tool calls and tool results
+setting: limit
+at: [prompt.before_send, tool.before_call, tool.after_call]
+takes: [text]
+ladder:
+  - code: sanitize.text
+limits: { on_fail: refuse }

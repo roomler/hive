@@ -1,0 +1,491 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "TemplateFile",
+  "description": "The template file as it is written.",
+  "type": "object",
+  "properties": {
+    "at": {
+      "description": "The points it stands on, one or a list. Left out, it is used by its name alone.",
+      "anyOf": [
+        {
+          "type": "string",
+          "enum": [
+            "prompt.before_send",
+            "tool.before_call",
+            "tool.after_call",
+            "permission.before_ask",
+            "worker.before_start",
+            "worker.after_stop",
+            "session.waits",
+            "session.before_compact",
+            "session.before_rotate",
+            "session.before_close",
+            "agent.says_done",
+            "run.before_start",
+            "run.after_end"
+          ]
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "prompt.before_send",
+              "tool.before_call",
+              "tool.after_call",
+              "permission.before_ask",
+              "worker.before_start",
+              "worker.after_stop",
+              "session.waits",
+              "session.before_compact",
+              "session.before_rotate",
+              "session.before_close",
+              "agent.says_done",
+              "run.before_start",
+              "run.after_end"
+            ]
+          },
+          "maxItems": 64,
+          "uniqueItems": true
+        }
+      ],
+      "default": []
+    },
+    "description": {
+      "description": "One line on what it does.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "gives": {
+      "description": "What it gives back, by name.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/OutputName"
+      },
+      "maxItems": 64
+    },
+    "ladder": {
+      "description": "What carries it out, cheapest first.",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/RungEntry"
+      },
+      "maxItems": 64,
+      "minItems": 1
+    },
+    "limits": {
+      "description": "Its limits.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/LimitsEntry"
+        }
+      ],
+      "default": {
+        "budget_usd": null,
+        "on_fail": null,
+        "questions": null,
+        "timeout": null
+      }
+    },
+    "name": {
+      "description": "The template's name, which equals the file's stem.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/TemplateName"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "setting": {
+      "description": "Whether a nearer file of its name may replace it.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/Setting"
+        }
+      ],
+      "default": "default"
+    },
+    "takes": {
+      "description": "What it takes in, by name.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/OutputName"
+      },
+      "maxItems": 64
+    },
+    "when": {
+      "description": "For which agent and which paths it acts at its points.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/WhenEntry"
+        }
+      ],
+      "default": {
+        "kind": null,
+        "paths": [],
+        "role": null
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "ladder"
+  ],
+  "definitions": {
+    "AgentEntry": {
+      "description": "The agent of a rung as it is written.",
+      "type": "object",
+      "properties": {
+        "harness": {
+          "description": "The harness that the router is asked for.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HarnessName"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "role": {
+          "description": "Its role.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RoleName"
+            }
+          ]
+        },
+        "skills": {
+          "description": "The skills it is given.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/PlainName"
+          },
+          "maxItems": 64
+        },
+        "tier": {
+          "description": "The tier. Read as text, so that a tier that is none is `unknown_tier`.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Tier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tools": {
+          "description": "What it may use: classes of tools, and tools of Hive's toolbelt by their names.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 64
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "role"
+      ]
+    },
+    "Amount": {
+      "description": "An amount of US dollars as a file writes it: a whole number, a decimal, or a decimal text. The\nproject's limits and the price table read money so. It is read by hand, with one message for\nevery value that is none: \"an amount of US dollars, as 40, 0.3 or \\\"0.30\\\"\".",
+      "anyOf": [
+        {
+          "description": "A whole number of dollars.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        {
+          "description": "A decimal, read by its shortest spelling.",
+          "type": "number",
+          "format": "double"
+        },
+        {
+          "description": "A decimal text, as `\"0.30\"`.",
+          "type": "string"
+        }
+      ]
+    },
+    "HarnessName": {
+      "description": "The name of a harness: an agent program that Hive drives from outside, such as\n`claude-code`.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "LimitsEntry": {
+      "description": "The limits as they are written.",
+      "type": "object",
+      "properties": {
+        "budget_usd": {
+          "description": "The most that the agent of a use may cost, in US dollars.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Amount"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "on_fail": {
+          "description": "What happens when no rung answered.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/OnFail"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "questions": {
+          "description": "The most questions that the agent may ask the person.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "timeout": {
+          "description": "The most that a use may take: a whole number above 0 and `s`, `m` or `h`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9]*[1-9][0-9]*[smh]$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "OnFail": {
+      "description": "What happens when a use ended without an answer. A use that was stopped is no failure, and none\nof these applies to it.",
+      "oneOf": [
+        {
+          "description": "The person is asked, by an item that names the use, and what waits at the point waits on.",
+          "type": "string",
+          "const": "needs-you"
+        },
+        {
+          "description": "What waits at the point is refused.",
+          "type": "string",
+          "const": "refuse"
+        },
+        {
+          "description": "It goes on. The use is recorded all the same.",
+          "type": "string",
+          "const": "go-on"
+        }
+      ]
+    },
+    "OutputName": {
+      "description": "The name of an output of a step, such as `summary` or `patch`.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "PlainName": {
+      "description": "A text that keeps the one rule of every name of `hive-core`: 1 to 64 of `a` to `z`, `0` to\n`9`, `-` and `_`, a letter or a digit first, and no name that Windows reserves. For what a\ndefinition names that has no name type of its own in `hive-core`: a skill, a kind of task.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "RoleName": {
+      "description": "The name of a role: a reusable description of a kind of agent, such as `reviewer`.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "RungEntry": {
+      "description": "One rung as it is written: `code`, `script` or `agent`.",
+      "type": "object",
+      "properties": {
+        "agent": {
+          "description": "An agent, which the router places.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AgentEntry"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "code": {
+          "description": "A function built into Hive, such as `plan.match`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-z][a-z0-9_]*\\.[a-z][a-z0-9_]*$"
+        },
+        "script": {
+          "description": "A program and its arguments, or the text of `shell`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "shell": {
+          "description": "The shell that is given `script`. Left out, the program is started without one.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Shell"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Setting": {
+      "description": "Whether a nearer file may replace a definition (`docs/concepts/project.md`, the two kinds of\nsetting).",
+      "oneOf": [
+        {
+          "description": "The nearest definition wins.",
+          "type": "string",
+          "const": "default"
+        },
+        {
+          "description": "No nearer definition replaces it.",
+          "type": "string",
+          "const": "limit"
+        }
+      ]
+    },
+    "Shell": {
+      "description": "A shell that a script asks for.",
+      "oneOf": [
+        {
+          "description": "`sh`.",
+          "type": "string",
+          "const": "sh"
+        },
+        {
+          "description": "`bash`.",
+          "type": "string",
+          "const": "bash"
+        },
+        {
+          "description": "PowerShell 7, `pwsh`.",
+          "type": "string",
+          "const": "pwsh"
+        },
+        {
+          "description": "The command interpreter of Windows, `cmd`.",
+          "type": "string",
+          "const": "cmd"
+        }
+      ]
+    },
+    "TemplateName": {
+      "description": "The name of a template: a reusable definition of a unit that Hive places in a run's graph or\non an interceptor point, such as `second-opinion`.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "Tier": {
+      "description": "A named class of capability and price that resolves to a concrete model and effort on each\nharness. The five names are decided (decision D13). Which model and effort each one is on a\nharness is configuration, and it changes when a vendor ships a model.\n\nThe tiers have no order here. Which of two tiers costs less is decided by that mapping, so the\nrouter owns the rule that a downgrade goes to a cheaper tier. One rule holds by the meaning of\nthe names and is kept here: nothing is downgraded to `max`.\n\nSerialised as its name: `\"deep\"`, `\"standard\"`, `\"fast\"`, `\"bulk\"` or `\"max\"`.",
+      "oneOf": [
+        {
+          "description": "Planning, architecture, hard debugging, review of risky changes.",
+          "type": "string",
+          "const": "deep"
+        },
+        {
+          "description": "Most implementation and scoped research.",
+          "type": "string",
+          "const": "standard"
+        },
+        {
+          "description": "Mechanical edits, formatting, file moves, summaries.",
+          "type": "string",
+          "const": "fast"
+        },
+        {
+          "description": "Reading many files or clips, extraction over large inputs.",
+          "type": "string",
+          "const": "bulk"
+        },
+        {
+          "description": "The rare task where correctness matters more than cost.",
+          "type": "string",
+          "const": "max"
+        }
+      ]
+    },
+    "WhenEntry": {
+      "description": "For which agent and which paths a template acts, as it is written.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "description": "The kind of its task, a name.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PlainName"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "paths": {
+          "description": "Patterns of the paths that it touched.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 64
+        },
+        "role": {
+          "description": "The role of the agent.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RoleName"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

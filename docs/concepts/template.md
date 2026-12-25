@@ -105,6 +105,8 @@ The two kinds of setting from the [project tree](project.md#the-project-tree) ap
 - A template used as a **default** can be replaced further down. A project swaps the planner's role for one of its own, or adds a preflight script.
 - A template used as a **limit** can only be tightened. A project adds patterns to the sanitizer. It cannot remove one, and it cannot switch the sanitizer off.
 
+Of one name the nearest definition is in force. A template with `setting: limit` is replaced by none that is nearer. A template of a file, of the home or of a project, acts only once the person confirmed it, and until then what it would replace stays in force. Neither that yes nor any use of a template is built yet.
+
 Every use of a template records the version of the template. The versions of the prompts come with what a session was given, which [no kind holds yet](event.md#what-no-kind-holds-yet), and whether an event that names another definition also names its version is [open](event.md#open-questions).
 
 ## What is not a template
@@ -123,7 +125,7 @@ The router, the workflow engine, the event log and the ranking of the inbox are 
 ## Sketch
 
 ```yaml
-# .hive/templates/rig-check.yaml   (syntax not final)
+# .hive/templates/rig-check.yaml
 # A script, before the first agent of the work starts: are the test machines on and reachable?
 name: rig-check
 at: run.before_start
@@ -148,10 +150,8 @@ ladder:
 limits: { budget_usd: 3, timeout: 20m }
 ```
 
-<!-- sketch: not built yet, B46 -->
-
 ```yaml
-# shipped with Hive: the planner
+# ~/.hive/templates/planner.yaml   (Hive ships a planner; a file of this name replaces it)
 name: planner
 at: run.before_start
 takes: [request, trigger, project]
@@ -163,10 +163,22 @@ ladder:
 limits: { budget_usd: 2, questions: 7 }
 ```
 
+The keys that the sketches do not show:
+
+| Key | Says |
+|---|---|
+| `at` | one point or a list of points. A template without it stands on no point and is used by its name |
+| `setting` | `default`, or `limit` for a template that no nearer file replaces |
+| `shell` beside `script` | the shell that is given the text as it stands: `sh`, `bash`, `pwsh` or `cmd`. Without it, a sign that a shell would read is refused. A text for `cmd` has one line. It names a program of its own folder as `.\name`, and so does each file that it calls |
+| `limits.on_fail` | `needs-you`, `refuse` or `go-on`. Where it is left out, a use refuses, and goes on at a point that tells of what has happened |
+| `limits.timeout` | one limit for all rungs of a use together. Where it is left out, a limit follows from the point and the rungs |
+
+A ladder is written cheapest first: code, then scripts, then one agent at the most. A template with an agent has a budget. A file that puts an agent, or a script, on a point that does not wait for one is refused as it is loaded, and the message names the point and its line. So is a rule that puts such a template on such a point, or that says `runs = "script"` of a template with an agent. No list of a file has more than 64 entries.
+
 ## Open questions
 
-- A script on a hot path. Some checks are easiest to write as a script, and starting a process for every tool call is too slow. The proposal: code only on hot paths in the first version.
-- Is the ladder always a strict order? A template could want a script and an agent side by side. The proposal: strict order first.
-- May a template start another template? The proposal is no. A workflow composes. A template does one thing.
+- A script on a hot path. Some checks are easiest to write as a script, and starting a process for every tool call is too slow. The first version runs code alone there.
+- Is the ladder always a strict order? A template could want a script and an agent side by side. The first version keeps a strict order.
+- May a template start another template? Today it does not. A workflow composes. A template does one thing.
 - How is Hive's own code extended without rebuilding it? Through scripts. There is no plugin interface, and none is planned.
 - How many templates may stand on one point before a start takes too long? Each use is timed, so the cockpit can show what a start costs before anything runs.

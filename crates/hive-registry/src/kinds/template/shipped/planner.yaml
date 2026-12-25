@@ -1,0 +1,11 @@
+# Turns a request into a plan, before the first agent of the work starts.
+name: planner
+description: Turns a request into a plan before the first agent of the work starts
+at: run.before_start
+takes: [request, trigger, project]
+gives: [plan]
+ladder:
+  - code: plan.match
+  - code: plan.preflight
+  - agent: { role: planner, tier: deep, tools: [read, kb_search, ask_person], skills: [interview] }
+limits: { budget_usd: 2, questions: 7 }
