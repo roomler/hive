@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { flagsOf, LANES, linesOf, NIGHT_SCALE, NIGHT_SHARDS, ONLY_ON, outputsOf, SYSTEMS, systemsOf, WEEK_SCALE, WEEK_SHARDS } from "./plan.mjs";
+import { flagsOf, LANES, linesOf, NIGHT_SCALE, NIGHT_SHARDS, ONLY_ON, outputsOf, SHARDS_AT_ONCE, SYSTEMS, systemsOf, WEEK_SCALE, WEEK_SHARDS } from "./plan.mjs";
 import { TICKETS } from "./record.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -20,7 +20,7 @@ test("a run on the schedule on a Sunday is the week, and so is a run by hand tha
   assert.equal(night("schedule", "", "6").scale, NIGHT_SCALE);
   assert.equal(night("schedule", "", "7").week, true);
   assert.equal(night("schedule", "", "7").scale, WEEK_SCALE);
-  assert.deepEqual(night("schedule", "", "6").shards, [...Array(NIGHT_SHARDS).keys()], "a night mutates in one shard");
+  assert.deepEqual(night("schedule", "", "6").shards, [...Array(NIGHT_SHARDS).keys()], "a night mutates in its shards, from 0");
   assert.deepEqual(night("schedule", "", "7").shards, [...Array(WEEK_SHARDS).keys()], "the week mutates in its shards, from 0");
   assert.ok(WEEK_SHARDS > NIGHT_SHARDS, "the week has more shards than a night");
   assert.equal(night("workflow_dispatch", "true", "3").week, true);
@@ -79,10 +79,15 @@ test("the mutants run in the shards of the plan, and their lane is judged also w
   const shards = jobs.get("mutants-shards") ?? "";
   assert.match(shards, /^ {4}if: contains\(fromJSON\(needs\.plan\.outputs\.lanes\), 'mutants'\)$/m, "the shards run where the plan names the lane");
   assert.match(shards, /^ {8}shard: \$\{\{ fromJSON\(needs\.plan\.outputs\.shards\) \}\}$/m, "a job for each shard of the plan");
+  assert.match(shards, new RegExp(`^ {6}fail-fast: false\\n {6}max-parallel: ${SHARDS_AT_ONCE}\\n`, "m"), "and no more of them at once than the plan says");
   assert.match(shards, /OF: \$\{\{ strategy\.job-total \}\}\n[\s\S]*mutants\.mjs run --shard "\$SHARD\/\$OF" /, "each job runs its shard of all of them");
   assert.match(shards, /^ {10}name: mutants-shard-\$\{\{ matrix\.shard \}\}$/m, "each shard keeps what it found under a name that the record does not take in");
   assert.match(shards, /CARGO_PROFILE_DEV_OPT_LEVEL: "0"\n {6}CARGO_PROFILE_DEV_DEBUG: "0"\n {6}RUST_MIN_STACK: "16777216"\n/, "the crates of the workspace build without optimisation and without debug information, and the tests get the stack that they then need");
   assert.match(shards, /printf '\[profile\.dev\.package\."\*"\]\\nopt-level = 1\\n' >> "\$\{CARGO_HOME:-\$HOME\/\.cargo\}\/config\.toml"\n[\s\S]*mutants\.mjs run /, "the dependencies keep the optimisation of the dev profile, set before the shard builds");
+  const limit = /^ {4}timeout-minutes: \$\{\{ needs\.plan\.outputs\.week == 'true' && (\d+) \|\| (\d+) \}\}$/m.exec(shards);
+  const stop = /STOP: \$\{\{ needs\.plan\.outputs\.week == 'true' && (\d+) \|\| (\d+) \}\}\n {8}run: timeout --signal=INT --kill-after=2m "\$\{STOP\}m" node tools\/nightly\/mutants\.mjs run /.exec(shards);
+  assert.ok(limit && stop, "a shard is told to stop, by SIGINT, before the limit of its job");
+  for (const at of [1, 2]) assert.equal(Number(limit[at]) - Number(stop[at]), 10, "ten minutes before it, for the steps before the shard and the upload after it");
   const judge = jobs.get("mutants") ?? "";
   assert.match(judge, /^ {4}needs: \[plan, mutants-shards\]$/m, "the lane waits for its shards");
   assert.match(judge, /^ {4}if: \$\{\{ !cancelled\(\) && needs\.plan\.result == 'success' && /m, "and is judged also where a shard failed or ended early");

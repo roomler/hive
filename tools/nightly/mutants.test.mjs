@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { argsOf, baseOf, CARGO_MUTANTS, CONFIG, configProblemsOf, coreOf, coresOf, examineOf, mutantOf, RAN, reportOf, resultOf, shardsIn } from "./mutants.mjs";
+import { argsOf, baseOf, CARGO_MUTANTS, CONFIG, configProblemsOf, coreOf, coresOf, examineOf, mutantOf, RAN, reportOf, resultOf, runCrates, shardsIn } from "./mutants.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -145,6 +145,48 @@ test("a shard that was stopped at its time limit fails the lane in other words t
   assert.deepEqual(resultOf(of, [], config, 1, "cancelled").failures, ["linux-x86_64: ran out of its time: 1 of 1 shards stopped at the limit of the job, and the mutants that survived there stand in the log of the shard alone"]);
   assert.deepEqual(resultOf(of, [], config, 1, "failure").failures, ["linux-x86_64: 1 of 1 shards left nothing: their job ended before cargo-mutants did"]);
   assert.equal(resultOf(of, [shard("0/1", { caught: ["c:1:1: one"] })], config, 1, "success").passed, true);
+});
+
+test("a shard that is told to stop keeps what it found, crate by crate, and the judge names it and what was not reached", async (t) => {
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), "hive-mutants-"));
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+  const read = () => JSON.parse(fs.readFileSync(path.join(out, RAN), "utf8"));
+  /** @param {string} crate */
+  const of = (crate) => ({ crate, folder: path.join(out, crate), argv: ["mutate", crate] });
+  let told = false;
+  /** @type {any[]} what stood in the file as each crate began */
+  const before = [];
+  const spawn = async (/** @type {string[]} */ [, crate]) => {
+    before.push(read());
+    const made = path.join(out, crate, "mutants.out");
+    fs.mkdirSync(made, { recursive: true });
+    fs.writeFileSync(path.join(made, "mutants.json"), JSON.stringify([1, 2, 3, 4]));
+    fs.writeFileSync(path.join(made, "caught.txt"), `crates/${crate}/src/x.rs:1:1: one\n`);
+    if (crate === "b") fs.writeFileSync(path.join(made, "missed.txt"), "crates/b/src/x.rs:2:1: two\n");
+    told = crate === "b";
+    return told ? 1 : 0;
+  };
+  await runCrates([of("a"), of("b"), of("c"), { ...of("d"), argv: null }], "0/1", out, { spawn, stopped: () => told });
+  assert.equal(before.length, 2, "no crate is begun once the shard is told to stop");
+  assert.deepEqual(before[0].planned, ["a", "b", "c", "d"]);
+  assert.deepEqual(Object.keys(before[1].crates).sort(), ["a", "d"], "the file holds the first crate before the second begins");
+  assert.ok(!fs.existsSync(path.join(out, "b", "mutants.out")), "what cargo-mutants wrote, its lock among it, is not uploaded");
+  const night = { system: "linux-x86_64", night: "2026-12-24", week: false };
+  assert.deepEqual(resultOf(night, shardsIn([out]), config, 1).failures, [
+    "linux-x86_64: ran out of its time: shard 0/1 stopped in b after 2 of 4 mutants",
+    "linux-x86_64: ran out of its time: shard 0/1 did not reach c",
+    "linux-x86_64: a mutant survives: b: crates/b/src/x.rs:2:1: two",
+  ]);
+  // A shard whose script broke, and that nobody told to stop, did not run out of its time.
+  assert.deepEqual(resultOf(night, [before[1]], config, 1).failures, ["linux-x86_64: ended early: shard 0/1 did not reach b, c"]);
+});
+
+test("in the week a crate that a shard did not finish is held to no floor, and the lane fails all the same", () => {
+  const week = { system: "linux-x86_64", night: "2026-12-27", week: true };
+  const cut = shard("0/1", { missed: ["c:1:1: one"] });
+  Object.assign(cut.crates.a, { stopped: true, found: 9 });
+  assert.deepEqual(resultOf(week, [cut], config, 1).failures, ["linux-x86_64: ran out of its time: shard 0/1 stopped in a after 1 of 9 mutants"]);
+  assert.deepEqual(resultOf(week, [cut], config, 1).survivors, ["a: c:1:1: one"]);
 });
 
 test("a crate with a core that yields no viable mutant fails the week, and passes a night", () => {

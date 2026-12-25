@@ -46,13 +46,24 @@ export const NIGHT_SCALE = 81;
 export const WEEK_SCALE = 162;
 
 /**
- * The shards of the lane mutants on a night, and in the week, each a job side by side. The week
- * of the pure cores of hive-store, 329 mutants, did not end in the six hours of one job, and took
- * from 104 to 144 minutes in each of four shards; in eight, the first of them took 39 minutes. A
- * shard that comes near half the time of its job is the sign for more shards.
+ * The shards of the lane mutants on a night, and in the week, each a job of its own.
+ *
+ * What a hosted runner took in December 2026, with its two jobs of cargo-mutants: 19.5 s for a
+ * mutant of hive-rules, about 25 s for one of hive-vault, and 5 to 6 minutes for one of hive-store,
+ * whose unit tests take 385 s without optimisation. Each shard spends beside them 82 s before it
+ * begins and a baseline of each crate, 71 s, 165 s and 486 s. A shard is stopped after 110 minutes
+ * on a night and 170 in the week.
+ *
+ * On a night, the 360 mutants of hive-rules and 15 of hive-vault that were new on 24 December come
+ * to about 128 minutes in one shard and 36 in each of four, which leaves room for some 48 mutants
+ * of hive-store. In the week, 334 of hive-store, 360 and 55 come to about 126 to 148 minutes in each
+ * of sixteen shards, and to four hours in each of eight. A shard that is stopped is the sign for more
+ * shards, or for faster tests.
  */
-export const NIGHT_SHARDS = 1;
-export const WEEK_SHARDS = 8;
+export const NIGHT_SHARDS = 4;
+export const WEEK_SHARDS = 16;
+/** The most shards that run at once, so that the week leaves the merge queue its machines. */
+export const SHARDS_AT_ONCE = 8;
 
 /**
  * The plan, from what the workflow says.
