@@ -10,7 +10,7 @@
 
 use hive_core::name::RuleName;
 
-use crate::contract::{Action, Answer, Done, Point, Verdict};
+use crate::contract::{Action, Answer, Done, Go, Point, Verdict};
 
 /// What a rule asked for, without its text.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -34,9 +34,10 @@ pub enum Asked {
 /// What was done of what a rule asked for.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Outcome {
-    /// It was applied.
+    /// It was applied: the answer holds it, or the use of the template that it asked for began.
     Applied,
-    /// The point, or the rule's own kind, could not take it.
+    /// The point, whoever asked or the rule's own kind could not take it, or no use of the template
+    /// that it asked for began.
     Unable,
     /// The list could not be asked, and the rule failed closed.
     Unreached,
@@ -68,8 +69,13 @@ pub fn asked(verdict: &Verdict) -> Asked {
     }
 }
 
-/// The decisions of an answer at a point, one for each rule that matched, in order. What the answer
-/// does not hold as applied is unable.
+/// The decisions of an answer at a point, one for each rule that matched, in order.
+///
+/// A template that whoever asked starts ([`Done::Starts`]) is applied where the answer goes on.
+/// Where a rule refused what passes no use starts, so it is unable there. Where one held it, no use has
+/// begun yet, so it is unable until the hold is released and its use begins. Whoever starts the uses
+/// keeps the decisions once it knows which of them began. It makes the outcome of each that did not
+/// begin [`Outcome::Unable`], and of each that began after a hold [`Outcome::Applied`].
 pub fn decisions(point: Point, answer: &Answer) -> Vec<Decision> {
     answer
         .matched
@@ -78,10 +84,10 @@ pub fn decisions(point: Point, answer: &Answer) -> Vec<Decision> {
             rule: matched.rule.clone(),
             point,
             asked: asked(&matched.verdict),
-            outcome: if matched.done == Done::Applied {
-                Outcome::Applied
-            } else {
-                Outcome::Unable
+            outcome: match matched.done {
+                Done::Applied => Outcome::Applied,
+                Done::Starts { .. } if answer.go == Go::On => Outcome::Applied,
+                Done::Starts { .. } | Done::Unable => Outcome::Unable,
             },
         })
         .collect()
@@ -129,8 +135,12 @@ mod tests {
                     Verdict::Run { .. } => Asked::Template,
                 };
                 prop_assert_eq!(decision.asked, asked_for);
-                prop_assert_eq!(decision.outcome == Outcome::Applied, matched.done == Done::Applied);
-                prop_assert_ne!(decision.outcome, Outcome::Unreached);
+                let outcome = match matched.done {
+                    Done::Applied => Outcome::Applied,
+                    Done::Starts { .. } if answer.go == Go::On => Outcome::Applied,
+                    Done::Starts { .. } | Done::Unable => Outcome::Unable,
+                };
+                prop_assert_eq!(decision.outcome, outcome);
                 let at = order.iter().position(|name| **name == decision.rule);
                 prop_assert!(at.is_some(), "a decision names a rule of the list");
                 prop_assert!(last < at, "the decisions follow the order of the list");
