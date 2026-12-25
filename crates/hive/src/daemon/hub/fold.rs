@@ -30,10 +30,10 @@
 //!     though it came before the step: its job stands before that of the rows in the queue. The
 //!     projections take what it wrote after the step, whose net then brings the group back, and
 //!     the rows of a group brought back are not written ([`Joined::waits`]).
-//!     This bring-back holds the hub: the answer of a hook of the group that was handed while the
-//!     step worked, or right before it, catches the projections up under the lock and reads the
-//!     events of the whole group there, for 2.0 to 4.1 s at 40,009 events on Linux under load. A
-//!     hook that comes after the step brings the group back in its own job, with the hub free.
+//!     The answer of a hook of the group that was handed while the step worked, or right before it,
+//!     reads the events of the whole group for that, for 2.0 to 4.1 s at 40,009 events on Linux under
+//!     load, with the turn and the hub free (`follow.rs`). A hook that comes after the step brings
+//!     the group back in its own job.
 //!   - A stop of the daemon that comes between loses nothing: the rows are a projection of the log.
 //!     The writer that ended refuses them, and the next start folds the groups again.
 //!
@@ -251,7 +251,7 @@ pub(super) struct Fold<S> {
     pub(super) seed: Seed,
     /// The log as it was last committed, on a connection of its own, from which the jobs read the
     /// events of the groups that they bring back (`fold/before.rs`).
-    log: Arc<dyn Reader + Send + Sync>,
+    pub(super) log: Arc<dyn Reader + Send + Sync>,
     /// Where the tick of the ends stands.
     pub(super) ticks: Ticks,
     /// What a test does at each place of a step at which something may come ([`Between`]).
@@ -263,7 +263,8 @@ pub(super) struct Fold<S> {
 #[cfg(test)]
 pub(super) type Between = Arc<dyn Fn(Place) + Send + Sync>;
 
-/// A place of a step of the fold between its two holds of the hub ([`Stepping::run`]).
+/// A place of a step of the fold between its two holds of the hub ([`Stepping::run`]), or of a catch
+/// up between its own.
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Place {
@@ -276,6 +277,10 @@ pub(super) enum Place {
     /// Of no step: a rebuild took the place of the projections, and the writer's view is not told yet
     /// ([`Hub::rebuilt`]).
     Rebuilt,
+    /// Of a catch up after a kept job (`follow.rs`): the projections take the log next.
+    Follows,
+    /// Of such a catch up: the projections took the log.
+    Followed,
 }
 
 /// Where the search of a round of steps of the fold stands: the groups that
@@ -729,7 +734,7 @@ impl Joined {
     /// Lets go of the rows that wait of groups that stand in memory again: the reads and the net
     /// take those groups from memory, and a write of them that a job still holds is not made
     /// ([`Joined::waits`]).
-    fn let_go(&self, runs: &[RunId]) {
+    pub(super) fn let_go(&self, runs: &[RunId]) {
         let mut held = self.held();
         held.gone |= !runs.is_empty();
         let _ = held.rows.unfold(runs);

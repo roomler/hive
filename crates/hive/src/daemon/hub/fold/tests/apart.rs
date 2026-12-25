@@ -2,24 +2,36 @@
 //! the step makes the rows of its groups and lets the groups go, what a step holds the hub for does
 //! not grow with a session, and what comes while a step works changes no answer.
 
-use core::num::NonZeroU64;
+use core::num::{NonZeroU64, NonZeroUsize};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::thread;
 
 use hive_api::contract::door::Token;
 use hive_core::clock::Clock as _;
+use hive_core::event::placement::Level;
 use hive_core::id::{RunId, SessionId};
-use hive_store::contract::position::{Position, StoreId};
+use hive_store::contract::position::StoreId;
+use hive_store::contract::{Position, Reader as _, Scope, StoreError};
 use hive_store::log::fold::{
     Folded, FoldedRead as _, FoldedWrite as _, Group, Key, Mark, MemoryFolds, Parted as _,
 };
 use hive_store::log::writer::{Log, Running};
+use hive_store::projections::cost::Cost;
+use hive_store::projections::tree::places;
 use hive_store::sqlite::SqliteStore;
+use hive_testkit::runner::home::Home as TestHome;
 use serde_json::Value;
 use uuid::Uuid;
 
+use super::super::super::asked::WITHIN;
+use super::super::super::follow::Followed;
+use super::super::super::spawned::Sums;
 use super::super::super::turn::{with_the_turn, with_the_turn_kept};
-use super::super::super::{Hub, Request, Served, Waiting, lock, tree_of};
+use super::super::super::{
+    Hub, Keeps, Kept, Request, Served, Waiting, lock, one_of, tree_of, with_the_log_followed,
+};
 use super::super::{Joined, Place, Stepping, step_apart};
 use super::before::{first_of, of_the_step};
 use super::{
@@ -30,8 +42,19 @@ use super::{
 use crate::daemon::bytes::moved_by;
 use crate::daemon::keep::QUEUE_OF_JOBS;
 use crate::daemon::listen::tick_of_the_ends;
+use crate::daemon::placing::desk::Desk;
+use crate::daemon::placing::files::{Grounds, Stands};
+use crate::daemon::placing::kept::Asked;
+use crate::daemon::placing::line::Lines;
+use crate::daemon::placing::prices::Prices;
+use crate::daemon::placing::runs::Runs;
+use crate::daemon::placing::spent::Spends;
+use crate::daemon::placing::types::Types;
 use crate::daemon::served::Writing;
 use crate::daemon::stamp::STAMP;
+use crate::rules::daemon::Rules;
+use crate::rules::making::{Definitions, NoProfiles};
+use crate::rules::order::Settings;
 
 /// The steps of the week whose one session has a prompt and an end: the cases `prompt`, `logout` and
 /// `web-search`.
@@ -71,6 +94,219 @@ fn busy(text: &str, count: usize) -> Vec<String> {
             event.to_string()
         })
         .collect()
+}
+
+/// The files of a hub whose sessions call no worker.
+struct NoWorkers;
+
+impl Grounds for NoWorkers {
+    fn stands(&self, _: Option<&places::Place>) -> Stands {
+        unreachable!("no worker is placed")
+    }
+
+    fn types(&self, _: Option<&places::Place>, _: Option<&std::path::Path>) -> Types {
+        unreachable!("no worker is placed")
+    }
+}
+
+/// Has `hub` keep the sums of what was spent, as where the person's rules, here in `home`, set the router
+/// to advise.
+fn keeps_the_sums(hub: &mut Hub<SqliteStore>, home: &TestHome) {
+    let desk = Arc::new(Desk::default());
+    let settings = Settings {
+        router: Some(Level::Advise),
+        ..Settings::default()
+    };
+    let definitions = Definitions {
+        settings,
+        rules: Vec::new(),
+    };
+    let spawns = Arc::clone(&desk) as Arc<dyn crate::enforce::Spawns>;
+    let rules = Rules::start_with(
+        home.folder(),
+        Ok(definitions),
+        Arc::new(NoProfiles),
+        false,
+        spawns,
+    );
+    let (rules, _) = rules.expect("the asker of the test starts");
+    hub.ruled_by(Arc::new(rules), WITHIN);
+    hub.place_workers(desk, Arc::new(NoWorkers));
+}
+
+/// Whether the sums of what was spent stand where the projections of `hub` do.
+fn sums_stand(hub: &Hub<SqliteStore>) -> bool {
+    let placing = hub.placing.as_ref().expect("the hub keeps the sums");
+    let followers = hub.projections();
+    let sums = lock(&placing.sums);
+    (sums.at(followers.at(), one_of(&followers), &hub.world.accounts)).is_some()
+}
+
+/// The sums of what was spent are brought up to the projections in the hold in which these take the log:
+/// nobody who takes the projections after them finds the sums behind. A thread of its own takes them over
+/// and over, while the hooks of two sessions are answered, and then one whose session a step folds between
+/// its job and its answer, which brings the session back.
+#[test]
+fn the_sums_are_brought_up_in_the_hold_in_which_the_projections_take_the_log() {
+    /// How many hooks more are answered: far more than it takes to meet the projections let go between.
+    const HOOKS: usize = 200;
+    let (one, other) = (of_the_step(PROMPTED[0]), of_the_step(PROMPTED[1]));
+    let home = TestHome::new("fold-sums-rules").expect("a home of the test");
+    let mut bench = Bench::new("fold-sums", one[0].0.at);
+    let mut hub = bench.hub(true);
+    keeps_the_sums(&mut hub, &home);
+    let running = (hub.hand_over(|store| Log::start(store, QUEUE_OF_JOBS)))
+        .expect("the writer of the store starts");
+    let (projections, sums, accounts) = (
+        Arc::clone(&hub.followers),
+        Arc::clone(&hub.placing.as_ref().expect("the hub keeps the sums").sums),
+        hub.world.accounts.clone(),
+    );
+    let hub = Mutex::new(hub);
+    let ended = Arc::new(AtomicBool::new(false));
+    let watches = {
+        let ended = Arc::clone(&ended);
+        thread::spawn(move || {
+            let mut behind = 0_u32;
+            while !ended.load(Ordering::SeqCst) {
+                // It asks again at once where somebody has them, so that it has them as soon as they go.
+                let Ok(followers) = projections.try_lock() else {
+                    core::hint::spin_loop();
+                    continue;
+                };
+                let sums = lock(&sums);
+                let reached = followers.at();
+                let stands = sums.at(reached, one_of(&followers), &accounts);
+                // Over an empty log there is nothing to sum.
+                behind += u32::from(reached.is_some() && stands.is_none());
+                drop((sums, followers));
+                thread::yield_now();
+            }
+            behind
+        })
+    };
+    let answers = |kept: Kept| {
+        let answered = with_the_log_followed(&hub, kept, |hub, kept| {
+            let stands = sums_stand(hub);
+            (hub.answer_kept(kept).status, stands)
+        });
+        assert_eq!(answered, (200, true), "answered, with the sums up to it");
+    };
+    let prompts = (0..HOOKS).map(|n| late(&bench, &other, n));
+    for (stamp, input) in one.iter().chain(&other).cloned().chain(prompts) {
+        bench.clock.set(stamp.at);
+        answers(waits_for(&hub, &stamp, &input).kept_now());
+    }
+    bench.clock.set(after(bench.clock.now(), 2 * DAY_MS));
+    searched(&mut lock(&hub));
+    let (stamp, input) = late(&bench, &one, HOOKS);
+    let hook = waits_for(&hub, &stamp, &input).kept_now();
+    let rows = step_apart(&hub).expect("the step folds a session");
+    assert!(rows.kept_now().0.is_ok(), "the job of the rows ends");
+    let stand = |hub: &Hub<SqliteStore>| sessions_of(tree_of(&hub.projections())).len();
+    let before = stand(&lock(&hub));
+    answers(hook);
+    assert_eq!(
+        stand(&lock(&hub)),
+        before + 1,
+        "the answer brings the session back"
+    );
+    ended.store(true, Ordering::SeqCst);
+    let behind = watches.join().expect("the thread ends");
+    assert_eq!(
+        behind, 0,
+        "the sums behind the projections: Followed::of in crates/hive/src/daemon/hub/follow.rs"
+    );
+    drop(hub);
+    bench.store = Some(running.stop().expect("the writer stops"));
+}
+
+/// The sums hear of a group that a catch-up brought back, which no event says: they answer nothing until
+/// they are brought up to it, in that same hold.
+#[test]
+fn the_sums_hear_of_a_group_that_a_catch_up_brought_back() {
+    let hooks = of_the_step(PROMPTED[0]);
+    let home = TestHome::new("fold-sums-back-rules").expect("a home of the test");
+    let mut bench = Bench::new("fold-sums-back", hooks[0].0.at);
+    let mut hub = bench.hub(true);
+    keeps_the_sums(&mut hub, &home);
+    for (stamp, input) in &hooks {
+        post(&bench, &mut hub, stamp, input);
+    }
+    let run = tree_of(&hub.projections()).runs()[0].id;
+    let stand_after = |back: Vec<RunId>, sums: Option<&Sums>| {
+        let _ = Followed::of(&hub.projections(), Ok(back), sums, &hub.reader);
+        sums_stand(&hub)
+    };
+    let stand = [
+        stand_after(Vec::new(), None),
+        stand_after(vec![run], None),
+        stand_after(vec![run], hub.sums().as_ref()),
+    ];
+    assert_eq!(
+        stand,
+        [true, false, true],
+        "the sums stand with no group back, with one that they were not brought up to, and once they were: Followed::of in crates/hive/src/daemon/hub/follow.rs"
+    );
+}
+
+/// The sums that a hub makes as it starts hold what folded before, of which the rows of the store alone tell:
+/// the project of a session that folded spent as much on the day before as while the session stood.
+#[test]
+fn the_sums_of_a_hub_that_starts_hold_what_folded() {
+    let hooks = of_the_step(PROMPTED[0]);
+    let home = TestHome::new("fold-sums-rows-rules").expect("a home of the test");
+    let mut bench = Bench::new("fold-sums-rows", hooks[0].0.at);
+    let mut hub = bench.hub(true);
+    keeps_the_sums(&mut hub, &home);
+    for (stamp, input) in &hooks {
+        post(&bench, &mut hub, stamp, input);
+    }
+    let turn = first_of(&hub, "turn.started");
+    hub.grow(busy(&turn, 3))
+        .expect("the log takes a request of the session");
+    let project = tree_of(&hub.projections()).runs()[0].project;
+    let spent = |hub: &Hub<SqliteStore>| {
+        let followers = hub.projections();
+        let cost: &Cost = one_of(&followers);
+        let sums = lock(&hub.placing.as_ref().expect("the hub keeps the sums").sums);
+        let kept = sums.at(followers.at(), one_of(&followers), &hub.world.accounts);
+        let held = Lines::default();
+        let asked = Asked {
+            day: cost.zone().day(hooks[0].0.at),
+            runs: &[],
+            projects: &[project],
+            held: &held,
+        };
+        let runs = Runs {
+            tree: tree_of(&followers),
+            told: one_of(&followers),
+        };
+        let prices = Prices {
+            table: Some(cost.prices()),
+            at: hooks[0].0.at,
+        };
+        kept.expect("the sums stand").spends(asked, runs, prices)
+    };
+    let stood = spent(&hub).expect("the sums hold the day");
+    assert_ne!(stood, Spends::default(), "the session spent");
+    // The run closes an hour after the end of its session, and folds a day after that.
+    bench
+        .clock
+        .set(after(bench.clock.now(), DAY_MS + 2 * 3_600_000));
+    tick(&mut hub);
+    assert!(
+        sessions_of(tree_of(&hub.projections())).is_empty(),
+        "the session folded"
+    );
+    bench.back(hub);
+    let mut hub = bench.hub(true);
+    keeps_the_sums(&mut hub, &home);
+    assert_eq!(
+        spent(&hub),
+        Some(stood),
+        "the sums read the rows of what folded: Hub::sums in crates/hive/src/daemon/hub.rs"
+    );
 }
 
 /// Closes the runs of `hub` that are due, and has its writer search the groups that ended past the
@@ -148,8 +384,9 @@ fn what_a_step_holds_the_hub_for_does_not_grow_with_the_session() {
     );
 }
 
-/// The tick of the daemon leaves the hub free while a step makes the rows of its groups and lets the
-/// groups go, and keeps the projections from every job of the writer until the step ends.
+/// The tick of the daemon leaves the hub free while the projections take the close of the runs, and
+/// while a step makes the rows of its groups and lets the groups go, and keeps the projections from
+/// every job of the writer until the catch up and the step end.
 #[test]
 fn the_hub_is_free_while_the_tick_folds_a_group() {
     let hooks = session_of_the_week();
@@ -180,14 +417,90 @@ fn the_hub_is_free_while_the_tick_folds_a_group() {
     drop(runtime);
     assert_eq!(
         *lock(&seen),
-        [Place::Begun, Place::Made, Place::Gone].map(|place| (place, Some(true))),
-        "the hub is free at each place of the one step, None where it is held, and the projections are the step's: tick_of_the_ends in crates/hive/src/daemon/listen.rs"
+        [
+            Place::Follows,
+            Place::Followed,
+            Place::Begun,
+            Place::Made,
+            Place::Gone,
+        ]
+        .map(|place| (place, Some(true))),
+        "the hub is free while the projections take the close of the run and at each place of the one step, None where it is held, and the projections are those of the catch up and of the step: tick_of_the_ends in crates/hive/src/daemon/listen.rs"
     );
     let hub = (Arc::into_inner(hub)
         .expect("the test holds the hub alone")
         .into_inner())
     .expect("the hub");
     assert_eq!(folded(&hub), 1, "the session folded");
+    drop(hub);
+    bench.store = Some(running.stop().expect("the writer stops"));
+}
+
+/// A hook of the very session that a step folds, handed while the step works, brings the session back
+/// with its answer, whose job found it whole in memory. The answer reads each event of the session for
+/// that, so the hub is free meanwhile, and the projections are the answer's: it held the hub for 2.0 to
+/// 4.1 s for a session of 40,009 events.
+#[test]
+fn the_hub_is_free_while_an_answer_brings_its_session_back() {
+    let hooks = session_of_the_week();
+    let mut bench = Bench::new("fold-answer-apart", hooks[0].0.at);
+    let mut hub = bench.hub(true);
+    let running = (hub.hand_over(|store| Log::start(store, QUEUE_OF_JOBS)))
+        .expect("the writer of the store starts");
+    for (stamp, input) in &hooks {
+        post(&bench, &mut hub, stamp, input);
+    }
+    let session = Key::Session(sessions_of(tree_of(&hub.projections()))[0]);
+    bench.clock.set(after(bench.clock.now(), 2 * DAY_MS));
+    searched(&mut hub);
+    let (stamp, input) = late(&bench, &hooks, 1);
+    let hub = Arc::new(Mutex::new(hub));
+    let (answers, seen) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(Vec::new())));
+    comes(&hub, {
+        let (hub, answers, seen) = (
+            Arc::downgrade(&hub),
+            Arc::clone(&answers),
+            Arc::clone(&seen),
+        );
+        let session = session.clone();
+        move |place| {
+            let hub = hub.upgrade().expect("the hub stands");
+            if place == Place::Made {
+                let (answer, keeps) = handed(&hub, &stamp, &input);
+                keeps.recv().expect("the job is kept beside the step");
+                *lock(&answers) = Some(answer);
+            }
+            if matches!(place, Place::Follows | Place::Followed) {
+                let free = hub.try_lock().ok();
+                let taken = (free.as_ref()).map(|hub| hub.projections_apart().try_lock().is_none());
+                let stands = (free.as_ref()).map(|hub| tree_of(&hub.projections()).holds(&session));
+                lock(&seen).push((place, taken, stands));
+            }
+        }
+    });
+    let waiting = step_apart(&hub).expect("the step hands the rows of the session");
+    assert!(waiting.kept_now().0.is_ok(), "the job of the rows ends");
+    let answer = lock(&answers).take().expect("the hook came");
+    answer.join().expect("the hook is answered");
+    assert_eq!(
+        *lock(&seen),
+        [
+            (Place::Follows, Some(true), Some(false)),
+            (Place::Followed, Some(true), Some(true)),
+        ],
+        "the hub is free before and after the session came back, None where it is held, and the projections are the answer's: with_the_log_followed in crates/hive/src/daemon/hub/follow.rs"
+    );
+    let mut hub = (Arc::into_inner(hub)
+        .expect("the test holds the hub alone")
+        .into_inner())
+    .expect("the hub");
+    hub.fold.as_mut().expect("the hub folds").between = None;
+    tick(&mut hub);
+    let rows = {
+        let fold = hub.fold.as_ref().expect("the hub folds");
+        fold.joined.found(&session).expect("the rows read").len()
+    };
+    assert_eq!(rows, 0, "the rows of the session are gone");
     drop(hub);
     bench.store = Some(running.stop().expect("the writer stops"));
 }
@@ -333,7 +646,7 @@ fn handed(
     let answers = thread::spawn(move || {
         let kept = waiting.kept_now();
         let _ = told.send(());
-        let answer = with_the_turn(&hub, |_| true, |hub| hub.answer_kept(kept));
+        let answer = with_the_log_followed(&hub, kept, Hub::answer_kept);
         assert_eq!(answer.status, 200, "the hook is taken");
     });
     (answers, keeps)
@@ -997,6 +1310,243 @@ fn what_comes_while_a_step_works_changes_no_answer() {
         }
         assert_eq!(logs[0], logs[1], "{what}: the log");
         same(&answers[1], &answers[0], &format!("{what}: every answer"));
+    }
+}
+
+/// What comes between the job of a late hook of a session past the hold and its answer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Before {
+    /// Nothing: the session stands.
+    Nothing,
+    /// A step that folds the session.
+    AStep,
+    /// Such a step, and then the stop of the daemon, whose writer takes no job any more.
+    AStop,
+    /// Such a step, and then a panic of the answer at this place, which leaves the hook with none.
+    APanic(Place),
+    /// Such a step, and then the job and the answer of a later hook of the session.
+    AnotherAnswer,
+}
+
+/// The answer of the hook whose job is `kept`, as the socket takes it. The projections hold what the job
+/// wrote, whatever came between the two.
+fn taken(hub: &Mutex<Hub<SqliteStore>>, kept: Kept) {
+    let own = (kept.1.as_ref().and_then(|along| along.through)).expect("the log is read ahead");
+    let answer = with_the_log_followed(hub, kept, |hub, kept| {
+        let reached = hub.reached().expect("the projections hold the log");
+        assert!(
+            reached.change() >= own.change(),
+            "the hook is answered from projections at {reached:?}, and its job is kept at {own:?}"
+        );
+        hub.answer_kept(kept)
+    });
+    assert_eq!(answer.status, 200, "the hook is taken");
+}
+
+/// Several jobs that are answered together, as those of the hooks of the spool are.
+struct Together(Vec<Kept>);
+
+impl Keeps for Together {
+    fn each(&mut self, each: &mut dyn FnMut(&mut Kept)) {
+        self.0.iter_mut().for_each(each);
+    }
+}
+
+/// The end of the log of a hub.
+fn end_of(hub: &Hub<SqliteStore>) -> Option<Position> {
+    let mut end = None;
+    loop {
+        let page = (hub.reader)
+            .read(
+                &Scope::All,
+                end.as_ref(),
+                NonZeroUsize::MIN.saturating_add(511),
+            )
+            .expect("the log reads");
+        end = page.until.or(end);
+        if !page.more {
+            return end;
+        }
+    }
+}
+
+/// Jobs that are answered together are answered from projections that hold what each of them wrote, in
+/// whichever order they stand. So they are where the log could not be read ahead for one of them, as
+/// what was read for the other may end before its events, and where the projections stand at the end of
+/// the first and what was read ahead past it is gone. A job beside them that failed changes nothing of it.
+#[test]
+fn jobs_answered_together_find_what_each_wrote_in_the_projections() {
+    let sessions = [PROMPTED[0], PROMPTED[1]].map(of_the_step);
+    let start = sessions[0][0].0.at;
+    let ways = [
+        (None, false),
+        (None, true),
+        (Some(0), false),
+        (Some(1), false),
+    ];
+    for (unread, goes) in ways {
+        for turned in [false, true] {
+            let what = format!("unread {unread:?}, goes {goes}, turned {turned}");
+            let mut bench = Bench::new("fold-together", start);
+            let mut hub = bench.hub(true);
+            let running = (hub.hand_over(|store| Log::start(store, QUEUE_OF_JOBS)))
+                .expect("the writer of the store starts");
+            for (stamp, input) in &sessions[0] {
+                post(&bench, &mut hub, stamp, input);
+            }
+            let hub = Mutex::new(hub);
+            let last = late(&bench, &sessions[0], 1);
+            let mut kept = Vec::new();
+            for (n, (stamp, input)) in [&last, &sessions[1][0]].into_iter().enumerate() {
+                let mut waiting = waits_for(&hub, stamp, input);
+                if unread == Some(n) {
+                    waiting.ahead = None;
+                }
+                kept.push(waiting.kept_now());
+                if goes && n == 0 {
+                    with_the_turn(&hub, |_| true, Hub::catch_up_under_the_lock);
+                }
+            }
+            if goes {
+                let hub = lock(&hub);
+                hub.ahead.stands(None);
+                hub.ahead.stands(hub.reached().as_ref());
+            }
+            let end = end_of(&lock(&hub));
+            let fails = lock(&hub).write(Box::new(|_| {
+                Err(StoreError::new("the job of the test fails"))
+            }));
+            kept.push(fails.expect("the writer takes the job").kept_now());
+            if turned {
+                kept.reverse();
+            }
+            let statuses = with_the_log_followed(&hub, Together(kept), |hub, kept| {
+                assert_eq!(hub.reached(), end, "{what}: where the projections stand");
+                let answers = kept.0.into_iter().map(|kept| hub.answer_kept(kept).status);
+                answers.collect::<Vec<_>>()
+            });
+            let (taken, fails): (Vec<u16>, _) = statuses.iter().partition(|status| **status == 200);
+            assert_eq!((taken.len(), fails.len()), (2, 1), "{what}: {statuses:?}");
+            let runs = runs_of(&mut lock(&hub));
+            assert_eq!(runs.len(), 2, "{what}: the run of each session is listed");
+            drop(hub);
+            running.stop().expect("the writer stops");
+        }
+    }
+}
+
+/// Whatever comes between the job of a late hook and its answer, the log and every answer after it are
+/// those of a hub that never folds, and no hook is answered from projections that lack what its own
+/// job wrote. An answer that panics leaves its hook without one, and the next brings back what is
+/// left.
+#[test]
+fn what_comes_between_a_job_and_its_answer_changes_no_answer() {
+    let sessions = [PROMPTED[0], PROMPTED[1]].map(of_the_step);
+    let start = sessions[0][0].0.at;
+    for before in [
+        Before::Nothing,
+        Before::AStep,
+        Before::AStop,
+        Before::APanic(Place::Follows),
+        Before::APanic(Place::Followed),
+        Before::AnotherAnswer,
+    ] {
+        let (mut logs, mut answers, mut asks) = (Vec::new(), Vec::new(), Vec::new());
+        for folds in [false, true] {
+            let mut bench = Bench::new("fold-answer-beside", start);
+            let mut hub = bench.hub(folds);
+            let mut running = (hub.hand_over(|store| Log::start(store, QUEUE_OF_JOBS)))
+                .expect("the writer of the store starts");
+            for (hooks, day) in sessions.iter().zip(0_i64..) {
+                for (stamp, input) in hooks {
+                    let later = Stamp {
+                        at: after(stamp.at, day * DAY_MS),
+                        ..*stamp
+                    };
+                    post(&bench, &mut hub, &later, input);
+                }
+            }
+            bench.clock.set(after(start, 30 * 3_600_000));
+            if folds {
+                searched(&mut hub);
+            } else if let Some(waiting) = hub.close_runs() {
+                let kept = waiting.kept_now();
+                hub.closed(kept);
+            }
+            let mut hub = Mutex::new(hub);
+            let [first, second] = [1, 2].map(|n| late(&bench, &sessions[0], n));
+            let kept = waits_for(&hub, &first.0, &first.1).kept_now();
+            // The writer has the job of the rows still before it while an answer panics.
+            let (goes, held) = mpsc::channel::<()>();
+            let panics = folds && matches!(before, Before::APanic(_));
+            if panics {
+                let holds = move |_: &mut dyn Writing| {
+                    let _ = held.recv();
+                    Ok(())
+                };
+                let taken = lock(&hub).write(Box::new(holds));
+                assert!(taken.is_ok(), "the writer takes the job that waits");
+            }
+            let mut rows = None;
+            if folds && before != Before::Nothing {
+                rows = step_apart(&hub);
+                assert_eq!(folded(&lock(&hub)), 1, "{before:?}: the session folded");
+            }
+            if !panics && let Some(rows) = rows.take() {
+                assert!(rows.kept_now().0.is_ok(), "the job of the rows ends");
+            }
+            match before {
+                Before::AStop if folds => {
+                    let store = running.stop().expect("the writer stops");
+                    taken(&hub, kept);
+                    drop(hub);
+                    bench.store = Some(store);
+                    let mut again = bench.hub(true);
+                    running = (again.hand_over(|store| Log::start(store, QUEUE_OF_JOBS)))
+                        .expect("the writer of the store starts again");
+                    hub = Mutex::new(again);
+                    taken(&hub, waits_for(&hub, &second.0, &second.1).kept_now());
+                }
+                Before::APanic(at) if folds => {
+                    let between = move |place| assert!(place != at, "the test ends the answer");
+                    lock(&hub).fold.as_mut().expect("the hub folds").between =
+                        Some(Arc::new(between));
+                    let ended = catch_unwind(AssertUnwindSafe(|| taken(&hub, kept)));
+                    assert!(ended.is_err(), "{before:?}: the answer panics");
+                    lock(&hub).fold.as_mut().expect("the hub folds").between = None;
+                    // A session that came back leaves the rows that wait with it.
+                    let waits = folded(&lock(&hub));
+                    assert_eq!(waits, usize::from(at == Place::Follows), "{before:?}");
+                    goes.send(()).expect("the writer waits");
+                    let rows = rows.take().expect("the step hands the rows of the session");
+                    assert!(rows.kept_now().0.is_ok(), "the job of the rows ends");
+                    assert_eq!(folded(&lock(&hub)), waits, "{before:?}: the rows");
+                    taken(&hub, waits_for(&hub, &second.0, &second.1).kept_now());
+                }
+                Before::AnotherAnswer => {
+                    taken(&hub, waits_for(&hub, &second.0, &second.1).kept_now());
+                    taken(&hub, kept);
+                }
+                _ => {
+                    taken(&hub, kept);
+                    taken(&hub, waits_for(&hub, &second.0, &second.1).kept_now());
+                }
+            }
+            let mut hub = (hub.into_inner()).unwrap_or_else(PoisonError::into_inner);
+            if asks.is_empty() {
+                asks = targets(&mut hub);
+            }
+            answers.push(answered(&mut hub, &asks));
+            logs.push(texts(&hub));
+            drop(hub);
+            bench.store = Some(running.stop().expect("the writer stops"));
+        }
+        assert_eq!(logs[0], logs[1], "{before:?}: the log");
+        same(
+            &answers[1],
+            &answers[0],
+            &format!("{before:?}: every answer"),
+        );
     }
 }
 

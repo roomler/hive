@@ -522,9 +522,9 @@ use super::home::{
 };
 use super::hook_key::{self, Keys};
 use super::hub::{
-    DoorOfHooks, Given, HOOK_MOST, Hub, Kept as JobKept, Looking, NotWritten, Parts, Ready,
+    DoorOfHooks, Given, HOOK_MOST, Hub, Keeps, Kept as JobKept, Looking, NotWritten, Parts, Ready,
     Rebuild, Request, Served, StopDoor, Telemetering, Waiting, Wanted, lend, not_written,
-    step_apart, with_the_turn,
+    step_apart, with_the_log_followed, with_the_turn,
 };
 use super::ids;
 use super::inbox::confirmed::Declares;
@@ -2180,8 +2180,7 @@ impl Drain {
     /// request back while the store commits, and gives what became of it, which is told to those
     /// that wait for its file through `flying`.
     fn kept(&self, waiting: Waiting, flying: &mut Flying) -> io::Result<()> {
-        let kept = waiting.kept_now();
-        let answer = with_the_turn(&self.hub, |_| true, |hub| hub.answer_kept(kept));
+        let answer = with_the_log_followed(&self.hub, waiting.kept_now(), Hub::answer_kept);
         let taken = taken(&answer);
         flying.tell([settles(&taken)]);
         taken
@@ -2469,7 +2468,7 @@ impl Ahead {
                 | Served::Telemetry(_) => Became::Answered(server::refuse(ErrorCode::Internal)),
             });
         }
-        let taken = on_the_hub(hub, move |hub| {
+        let taken = on_the_hub_with(hub, became, |hub, became: Vec<Became>| {
             became
                 .into_iter()
                 .map(|became| {
@@ -2505,6 +2504,16 @@ enum Became {
     Kept(JobKept),
     /// The answer that the hub gave the hook in place of a job.
     Answered(Answer),
+}
+
+impl Keeps for Vec<Became> {
+    fn each(&mut self, each: &mut dyn FnMut(&mut JobKept)) {
+        for became in self {
+            if let Became::Kept(kept) = became {
+                each(kept);
+            }
+        }
+    }
 }
 
 /// The hooks handed ahead of a hook, once their jobs ended and the hub answered each: what became
@@ -2985,21 +2994,17 @@ pub(super) async fn tick_of_the_ends(hub: &Arc<Mutex<Hub<SqliteStore>>>) -> Dura
         rebuilt_apart(hub, rebuild).await;
     }
     if let Some(Some(waiting)) = on_the_hub(hub, Hub::close_runs).await {
-        let kept = waiting.kept().await;
-        let _ = on_the_hub(hub, move |hub| hub.closed(kept)).await;
+        once_kept(hub, waiting, Hub::closed).await;
     }
     if counts && let Some(Some(waiting)) = on_the_hub(hub, Hub::lose_gone).await {
-        let kept = waiting.kept().await;
-        let _ = on_the_hub(hub, move |hub| hub.lost(kept)).await;
+        once_kept(hub, waiting, Hub::lost).await;
     }
     if let Some(Some(waiting)) = on_the_hub(hub, Hub::lose_quiet).await {
-        let kept = waiting.kept().await;
-        let _ = on_the_hub(hub, move |hub| hub.lost_quiet(kept)).await;
+        once_kept(hub, waiting, Hub::lost_quiet).await;
     }
     settle_rules(hub).await;
     if let Some(Some(waiting)) = on_the_hub(hub, Hub::fall_due).await {
-        let kept = waiting.kept().await;
-        let _ = on_the_hub(hub, move |hub| hub.fell_due(kept)).await;
+        once_kept(hub, waiting, Hub::fell_due).await;
     }
     // The groups that ended past the hold fold a step at a time, each step one turn at the
     // projections with the hub free while it works, and the job of each step's rows is waited for
@@ -3028,6 +3033,17 @@ pub(super) async fn tick_of_the_ends(hub: &Arc<Mutex<Hub<SqliteStore>>>) -> Dura
     // minute, so that what stands unfolded past the hold is what the hooks ended in a tick and that
     // wait (`hub/fold.rs`, The tick).
     on_the_hub(hub, Hub::ticked).await.unwrap_or(CLOSE_EVERY)
+}
+
+/// Waits for the job of `waiting` outside the lock of the hub, and gives `takes` what became of it once
+/// the projections caught up with what it wrote, with the hub free for that ([`on_the_hub_with`]).
+async fn once_kept(
+    hub: &Arc<Mutex<Hub<SqliteStore>>>,
+    waiting: Waiting,
+    takes: fn(&mut Hub<SqliteStore>, JobKept),
+) {
+    let kept = waiting.kept().await;
+    let _ = on_the_hub_with(hub, kept, takes).await;
 }
 
 /// A step of the fold ([`step_apart`]) on a thread that may block, or `None` where it panicked.
@@ -3104,8 +3120,7 @@ async fn decide_on_notice(hub: Arc<Mutex<Hub<SqliteStore>>>) {
             None => None,
         };
         if let Some(waiting) = asked {
-            let kept = waiting.kept().await;
-            let _ = on_the_hub(&hub, move |hub| hub.shadow_decided(kept)).await;
+            once_kept(&hub, waiting, Hub::shadow_decided).await;
         }
     }
 }
@@ -3129,8 +3144,7 @@ async fn look_on_the_clock(hub: Arc<Mutex<Hub<SqliteStore>>>) {
             continue;
         };
         for waiting in waits {
-            let kept = waiting.kept().await;
-            let _ = on_the_hub(&hub, move |hub| hub.timers_written(kept)).await;
+            once_kept(&hub, waiting, Hub::timers_written).await;
         }
         for firing in outside {
             tokio::spawn(asked(Arc::clone(&hub), firing, Arc::clone(&seams)));
@@ -3149,8 +3163,7 @@ async fn asked(hub: Arc<Mutex<Hub<SqliteStore>>>, firing: Outside, seams: Arc<dy
     if let Some(Some(waiting)) =
         on_the_hub(&hub, move |hub| hub.fired_outside(firing, answer)).await
     {
-        let kept = waiting.kept().await;
-        let _ = on_the_hub(&hub, move |hub| hub.timers_written(kept)).await;
+        once_kept(&hub, waiting, Hub::timers_written).await;
     }
 }
 
@@ -3661,6 +3674,25 @@ where
     on_the_hub_where(hub, |_| true, call).await
 }
 
+/// [`on_the_hub`] with what became of a job, or of several, once the projections caught up with what
+/// they wrote, with the hub free for that (`hub/follow.rs`).
+async fn on_the_hub_with<S, K, T>(
+    hub: &Arc<Mutex<Hub<S>>>,
+    kept: K,
+    call: impl FnOnce(&mut Hub<S>, K) -> T + Send + 'static,
+) -> Option<T>
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync,
+    K: Keeps + Send + 'static,
+    T: Send + 'static,
+{
+    let hub = Arc::clone(hub);
+    tokio::task::spawn_blocking(move || with_the_log_followed(&hub, kept, call))
+        .await
+        .ok()
+}
+
 /// [`on_the_hub`] for a call that takes the projections only where `needs` says so, and otherwise
 /// waits for no job that has them.
 async fn on_the_hub_where<S, T>(
@@ -3802,7 +3834,7 @@ where
             break;
         };
         let kept = waiting.kept().await;
-        let _ = on_the_hub(hub, move |hub| hub.rules_settled(kept)).await;
+        let _ = on_the_hub_with(hub, kept, Hub::rules_settled).await;
     }
     compare_rules(hub).await;
 }
@@ -4078,7 +4110,7 @@ where
         .map(|due| due.left(ruled.clock.now()).min(ruled.most))
         .filter(|left| !left.is_zero())
         .map(Deadline::after);
-    let answered = on_the_hub(&hub, move |hub| {
+    let answered = on_the_hub_with(&hub, kept, |hub, kept| {
         (hub.answer_kept(kept), hub.rules_are_left())
     })
     .await;
@@ -4140,7 +4172,7 @@ where
             Err(answer) => return Some(answer),
         };
         let kept = waiting.kept().await;
-        let answered = on_the_hub(&hub, move |hub| hub.answer_kept(kept)).await?;
+        let answered = on_the_hub_with(&hub, kept, Hub::answer_kept).await?;
         if answered.status != 200 {
             return Some(answered);
         }
@@ -6881,10 +6913,11 @@ mod tests {
         stop_serving(on.stop, &on.served);
     }
 
-    /// No job of a daemon has the hub read the log under its lock: neither a hook, which the token or
-    /// the key of the hooks admits, nor a body of telemetry, an input that a part hands or the write
-    /// of a part. The hub's own reader is that of an empty store here, so a read of it would leave
-    /// the projections without the log.
+    /// No job of a daemon has the projections catch up under the lock of the hub, or read the log
+    /// where it was read ahead: neither a hook, which the token or the key of the hooks admits, nor a
+    /// body of telemetry, an input that a part hands, the write of a part, a hook of the spool or a
+    /// tick of the ends. The readers of the hub are those of an empty store here, so a read of one
+    /// would leave the projections without the log.
     #[test]
     fn no_job_of_the_daemon_has_the_hub_read_the_log_itself() {
         let on = OverHttp::started("reads-none");
@@ -6899,12 +6932,13 @@ mod tests {
         .store;
         let mut texts = texts_of_cache();
         let last = texts.split_off(texts.len() - 1);
-        let mut before = {
+        let (mut before, under) = {
             let mut hub = on.hub.lock().unwrap_or_else(PoisonError::into_inner);
             hub.grow(texts)
                 .unwrap_or_else(|_| panic!("the store of the hub takes the log"));
-            hub.read_itself_on(empty.reader());
-            hub.reached().expect("the projections hold the log")
+            hub.read_itself_on(|| empty.reader());
+            let before = hub.reached().expect("the projections hold the log");
+            (before, hub.caught_up_under_the_lock())
         };
         // The projections go on from where they stood, by at least the changes that the job wrote.
         let mut follows = |what: &str, wrote: u64| {
@@ -6916,6 +6950,8 @@ mod tests {
                 "after {what} the hub read the log itself: it stands at {reached:?}, and stood at {before:?}"
             );
             before = hub.reached().expect("a position");
+            let now = hub.caught_up_under_the_lock();
+            assert_eq!(now, under, "{what}: with_the_log_followed");
         };
         let through = Through(Arc::clone(&on.hub));
         let handing = crate::daemon::served::Handing {
@@ -6928,6 +6964,10 @@ mod tests {
         };
         assert!(through.hand(handing).is_ok(), "the input is kept");
         follows("an input that a part hands", 0);
+        let harness = "claude-code".parse().expect("the name of a harness");
+        let taken = through.take(&harness, hive_adapter::observe::Observed::default(), None);
+        assert!(taken.is_ok(), "the observation is kept");
+        follows("what the control of a part observed", 0);
         let write = through.write(Box::new(
             move |writing: &mut dyn crate::daemon::served::Writing| {
                 writing.writer().append(last).map(|_| ())
@@ -6953,6 +6993,11 @@ mod tests {
         follows("a hook with the token", 1);
         answered(&on.hook(&on.key, &session_start("key"), ""), "the hook");
         follows("a hook with the key of the hooks", 1);
+        on.clock
+            .advance(hive_core::time::Duration::from_millis(3 * 86_400_000).expect("a time"));
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime of the test");
+        let _ = runtime.block_on(tick_of_the_ends(&on.hub));
+        follows("a tick of the ends", 0);
         stop_serving(on.stop, &on.served);
         empty.close().expect("the store of the other home closes");
     }
@@ -8895,6 +8940,47 @@ mod tests {
             Some(1),
             "the hook whose job was lost stays for a pass"
         );
+        drop(runtime);
+        closed(started.running).expect("the store of the test closes");
+    }
+
+    /// A hook of the spool that a pass takes, two that are handed ahead of the end of a turn, and that
+    /// end have the projections catch up with the hub free (`hub/follow.rs`).
+    #[test]
+    fn no_hook_of_the_spool_has_the_projections_catch_up_under_the_lock() {
+        let home = TestHome::new("spool-hub-free").expect("a home of the test");
+        let started = started(&home);
+        let drain = drain_of(&home, &started);
+        let under = || {
+            (started.hub.lock().unwrap_or_else(PoisonError::into_inner)).caught_up_under_the_lock()
+        };
+        let before_them = under();
+        spooled_at(&home, &stamp_at(1), &session_start("s"));
+        assert!(
+            drain.pass().is_ok_and(|passed| passed.taken == 1),
+            "the pass takes the hook"
+        );
+        for (at, worker) in [(2, "w"), (3, "v")] {
+            let input = of_worker_named("SubagentStart", "s", worker);
+            spooled_at(&home, &stamp_at(at), &input);
+        }
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime of the test");
+        let end = hook_of(&started, &stamp_at(4), turn_end("s"));
+        let (hub, proof) = (Arc::clone(&started.hub), started.proof.clone());
+        let before = before_of(&drain, &Hand::default());
+        let status = runtime.block_on(async move {
+            let stop = Stop::default();
+            (answer(&hub, &proof, &stop, &before, ruling(), end).await).status()
+        });
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            comes(|| in_flight(&drain) == 0),
+            "the hooks ahead are settled"
+        );
+        assert_eq!(under(), before_them, "with_the_log_followed");
+        let kinds = logged(&started);
+        let agents = (kinds.iter()).filter(|kind| kind.starts_with("agent.started"));
+        assert_eq!(agents.count(), 3, "that of the run and both: {kinds:?}");
         drop(runtime);
         closed(started.running).expect("the store of the test closes");
     }

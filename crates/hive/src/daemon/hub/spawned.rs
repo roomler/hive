@@ -155,6 +155,53 @@ pub(super) fn place_of(tree: &Tree, session: SessionId, here: NodeId) -> Option<
     (place.node == here).then_some(place)
 }
 
+/// What brings the sums of what was spent up to the projections, taken from the hub. Whoever has the
+/// projections take the log does it in the same hold of them, with the hub free or under its lock
+/// (`hub/follow.rs`). Were they let go between the two, a fold could take a session out of them that the
+/// sums have yet to place.
+pub(super) struct Sums {
+    pub(super) placing: Placing,
+    /// Whether the list in force holds the rule of the router. Nobody keeps the sums where it does not.
+    pub(super) asked: bool,
+    /// The world of the hub.
+    pub(super) world: Arc<World>,
+    /// The node of the home.
+    pub(super) here: NodeId,
+    /// The rows of what folded, with their mark, where the hub reads any.
+    pub(super) rows: Option<(Arc<dyn FoldedRead + Send + Sync>, Mark)>,
+    /// The clock.
+    pub(super) clock: Arc<dyn Clock>,
+    /// The writer of diagnostics.
+    pub(super) diagnostics: Diagnostics,
+}
+
+impl Sums {
+    /// Brings them up to `followers`, the projections of the hub, by its log on `log`.
+    pub(super) fn keep_up(&self, followers: &Followers, log: &dyn Reader) {
+        let named = Named::default();
+        let state = self.asked.then(|| Projected {
+            rows: self.rows.as_ref().map(|(folds, mark)| Rows {
+                folds: folds.as_ref(),
+                mark: *mark,
+                log,
+                named: &named,
+            }),
+            // The lines of cost name the projects of the log and read no list of them.
+            ..projected(
+                followers,
+                &[],
+                &self.world,
+                self.here,
+                self.clock.now(),
+                &Unmade,
+            )
+        });
+        if let Some(line) = self.placing.keep_up(followers, self.here, state.as_ref()) {
+            self.diagnostics.say(line);
+        }
+    }
+}
+
 /// What a job takes along from the hub.
 pub(super) struct Taken {
     /// The projections of the hub.
