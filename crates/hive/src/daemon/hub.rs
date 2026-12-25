@@ -311,7 +311,7 @@ use super::served::{
 use super::skips;
 #[cfg(test)]
 use super::sources::Hand;
-use super::spool::Note;
+use super::spool::{self, Note};
 use super::stamp::{SEED_BYTES, STAMP, Sources, Stamp, StampClock, StampEntropy};
 use super::starting::Starting;
 use super::taken::Taken;
@@ -321,7 +321,7 @@ use super::telemetry::{
 use super::through::{Appends, AsRead, Doors, JobDoor, LineRead, Says, where_logged};
 use super::twins::{Door as HookDoor, Name, Twins};
 use super::unseen::{Fate, UNSEEN_FOR_MS, Unended, Unseen, held_past};
-use super::watch::{HARNESS_PROCESS, Held, Lost, Start, Watched, harness_process};
+use super::watch::{self, HARNESS_PROCESS, Held, Lost, Start, Watched, harness_process};
 use super::{parts, ui};
 use crate::cli::hook::Dropped;
 use crate::rules::daemon::Rules;
@@ -4960,10 +4960,26 @@ where
         };
         let laid = origin.laid().cloned();
         let is_live = matches!(origin, Origin::Posted(..));
-        // Whether a hook that names no process says that its harness names none: one that a command of Hive
-        // posts, and neither the status line nor what the harness posts itself (`watch.rs`, An act that names
-        // no harness).
-        let names_its_own = is_live && source == Source::Hook && door != HookDoor::Key;
+        // The frame of the spool says the process of the harness, or that the harness named none, where its
+        // shim wrote it (`spool.rs`): one that does not say it may be of a harness that names itself. A hook that
+        // comes live says so where a command of Hive posts it and names no process, and neither the status line
+        // nor what the harness posts itself does (`watch.rs`, An act that names no harness).
+        let (process, names_none) = match origin {
+            Origin::Spooled(Note { process: said, .. }, ..) => match said {
+                Some(spool::Named::One(process, boot)) => {
+                    (Some(watch::Called::framed(*process, *boot)), false)
+                }
+                Some(spool::Named::None) => (None, true),
+                None => (None, false),
+            },
+            Origin::Posted(..) => {
+                let is_told = source == Source::Hook && door != HookDoor::Key;
+                (
+                    process.map(watch::Called::from),
+                    is_told && process.is_none(),
+                )
+            }
+        };
         // A hook of the spool was answered by its shim, so no rule is asked of it (the module
         // doc, The rules).
         let rules = self.rules.clone().zip(since);
@@ -5307,16 +5323,16 @@ where
                 .filter(|event| matches!(event.data, Data::SessionEnded(_)))
                 .filter_map(|event| Some((event.session?, event.at)))
                 .collect();
-            // Those that a harness ended which nobody names, and those in which one acts (`watch.rs`, An act that
-            // names no harness).
+            // Those that a harness ended which nobody names, and those in which one acts, by a hook that says so
+            // (`watch.rs`, An act that names no harness).
             let (over, unnamed): (Vec<SessionId>, Vec<SessionId>) = (sessions.iter().copied())
-                .filter(|_| names_its_own && !again && process.is_none())
+                .filter(|_| names_none)
                 .partition(|session| ended.iter().any(|(one, _)| one == session));
             let watched = || {
                 let mut watch = lock(&watch);
                 watch.hears(&came_from, (fired, is_live), hub_clock.now());
-                // An input that was taken before was told to the watch then, and the spool names no
-                // process of it.
+                // An input that was taken before was told to the watch then, with the process that it names,
+                // where the hook of that take named it.
                 if process.is_some() || !again {
                     watch.clock_is_at(hub_clock.now());
                     if is_live {
@@ -5330,10 +5346,10 @@ where
                     }
                     watch.started(&started, process, fired);
                 }
-                if let Some(id) = process {
-                    watch.watch(&sessions, id, fired);
+                if let Some(called) = process {
+                    watch.watch(&sessions, called, fired);
                     for &(session, at) in &ended {
-                        watch.reported_end(session, id, at);
+                        watch.reported_end(session, called, at);
                     }
                 }
             };

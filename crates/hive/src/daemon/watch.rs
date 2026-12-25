@@ -66,12 +66,13 @@
 //!
 //! A session goes on in another process where the person takes it up again. The hook of that start names
 //! its process, or it names none that can be a harness: one of a harness that names no process, one that
-//! waited in the spool, which keeps no process, and one of a harness that another program runs (Which
-//! process can be named). The process that the watch held before says nothing of the session from then on,
-//! so the watch lets go of it ([`Watched::started`]): the session has no process that is known, and the
-//! end of the earlier one is not its end. The earlier process still counts as one of the session for as
-//! long as it runs (Every process that was named). A start that names a process of which the system does
-//! not tell changes nothing here either, so the session stays known by an earlier process that runs.
+//! waited in the spool without the word of its process (below), and one of a harness that another program
+//! runs (Which process can be named). The process that the watch held before says nothing of the session
+//! from then on, so the watch lets go of it ([`Watched::started`]): the session has no process that is
+//! known, and the end of the earlier one is not its end. The earlier process still counts as one of the
+//! session for as long as it runs (Every process that was named). A start that names a process of which the
+//! system does not tell changes nothing here either, so the session stays known by an earlier process that
+//! runs.
 //!
 //! The spool may give such a start late, after a later hook of the process that the watch follows. It counts all
 //! the same: that process may be the one that started then, or one of before it whose own start nobody named
@@ -99,10 +100,13 @@
 //! records): a session that goes on is not ended by it. The home keeps no spent record, so a daemon that starts again
 //! after the start was forgotten may end a session that went on once more.
 //!
-//! The spool keeps no process, so a start that comes by it alone names none, whatever ran it: one that was
-//! fired while the daemon was down, or that the daemon did not take in time. So a session that was taken up again
-//! then is not known until the next start, whatever its harness does, or until an end that names no process. It is
-//! so too where a harness names no process and its record alone does.
+//! A start may come by the spool alone: one that was fired while the daemon was down, or that the daemon did
+//! not take in time. Its frame says the process of the harness by its id and by the time at which the system made
+//! it, or that the harness named none (`spool.rs`), and it counts as a hook that comes live. Where another process
+//! has that id by then, the one of the frame is gone. The frame of an earlier build does not say it, and nor
+//! does one whose shim got no answer of the system. A start in such a frame names none, whatever ran it, so a
+//! session that was taken up again by it is not known until the next start, whatever its harness does, or until an
+//! end that names no process. It is so too where a harness names no process and its record alone does.
 //!
 //! Nothing holds such a session, and a harness may wait in it all the same, as for the answer of a person who
 //! is away. So no silence ends it, of an hour or of a day, while a process that was named for it runs
@@ -130,9 +134,9 @@
 //!
 //! # An act that names no harness
 //!
-//! A harness names its process in every hook that it runs as a command, or in none. So such a hook that comes
-//! live and names no process, or one that can be no harness, comes from another harness than the one that an
-//! earlier hook of the session named. The harness that sent it runs the session, whatever start or end was last,
+//! A harness names its process in every hook that it runs as a command, or in none. So such a hook that
+//! names no process, or one that can be no harness, comes from another harness than the one that an earlier hook
+//! of the session named. The harness that sent it runs the session, whatever start or end was last,
 //! so this act counts as a start that names none ([`Watched::acts_unnamed`]): the session is not known until the
 //! next start that names its harness.
 //!
@@ -142,27 +146,31 @@
 //! A session that Hive launched is known by the record of its keeper too (`watch/keepers.rs`), whatever the hooks
 //! say. That record names the harness that Hive started and none that runs the session beside it. So once a hook
 //! says that such a one does, the record makes the session known no more, until the end of that one or the next
-//! start that names its harness ([`Unnamed::says_so`]). A start of the spool that names no process may be of the
-//! harness that Hive started, and leaves the session known, so a daemon that starts again refuses nothing of the
-//! person.
+//! start that names its harness ([`Unnamed::says_so`]). A start of the spool whose frame does not say its process may
+//! be of the harness that Hive started, and leaves the session known, so a daemon that starts again refuses nothing
+//! of the person.
 //!
 //! What names no process whoever sent it says nothing. The command of the status line names none, and setup
 //! writes it into each profile. The harness posts some hooks itself with the key of the hooks (`hook_key.rs`): in
 //! the form `http` those of every point but the start of a session and the points that a rule can close, whose
-//! commands name the process, and in a session that Hive launched the second hook of a firing (`twins.rs`). The
-//! spool keeps no process, so a hook that it gives may be of the harness that named itself.
+//! commands name the process, and in a session that Hive launched the second hook of a firing (`twins.rs`). A
+//! hook of the spool whose frame does not say that its harness named none may be of the harness that named
+//! itself.
 //!
 //! A hook of such a harness that reports the end of the session is no such act: that harness is gone. So the record
 //! of a keeper makes the session known again at once, and so does the next hook or record of an earlier harness,
 //! whether a tick came between them or not ([`Watched::ends_unnamed`]). An end that the harness posts itself,
-//! or that comes by the spool, may be of another one, so it takes the start away only where the session is still over
-//! at a tick. A harness that was killed reports no end: its start stands until the next one that names its harness, or
-//! until the end of the session.
+//! or that comes by the spool in a frame that does not say its process, may be of another one, so it takes the start
+//! away only where the session is still over at a tick. A harness that was killed reports no end: its start stands
+//! until the next one that names its harness, or until the end of the session.
 //!
 //! What such a harness does after a start that names another is so open until its next hook of these. The harness
 //! does not wait for the hook of a call of a tool, so what the first call after that start does at once may come
 //! before it. Open too is what a program does that it started before that start, and what it does where its
-//! hook waited in the spool.
+//! hook waited in the spool in the frame of an earlier build. So is what a harness does that names no process of
+//! its own and inherits the id of another system from its environment, as `WSLENV` may hand `CLAUDE_PID` from
+//! Windows into WSL: the system says that no such process runs, and a start or an act of a process that is gone
+//! changes nothing.
 //!
 //! # How often it happens
 //!
@@ -320,14 +328,15 @@
 //!
 //! # Over a restart
 //!
-//! The watch lives in the memory of the daemon, and the home keeps the process of each session that
-//! it holds under one (`watch/kept.rs`). A daemon that starts asks the system of each, and holds
-//! again the sessions whose processes still run, before it serves; it holds one whose question fails
-//! under its process as well, and asks again at each tick. A session so held is held by the file
-//! alone until a hook or a record of the harness names its process, and the watch says so
+//! The watch lives in the memory of the daemon, and the home keeps the process of each session that it
+//! holds under one (`watch/kept.rs`). A daemon that starts asks the system of each, and holds again the
+//! sessions whose processes still run, before it serves; it holds one whose question fails under its
+//! process as well, and asks again at each tick. A session so held is held by the file alone until a
+//! hook or a record of the harness names its process, and the watch says so
 //! ([`Watched::by_the_file_alone`]). A session whose harness ended before the daemon came back is not
-//! held, and stays as it was last seen until it ends as a quiet one or as one that nothing sees. A
-//! hook taken from the spool names no process: its harness ran while no daemon did.
+//! held, and stays as it was last seen until it ends as a quiet one or as one that nothing sees. A hook
+//! taken from the spool holds its session as one that comes live does, where its frame says the
+//! process.
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
@@ -339,9 +348,11 @@ use hive_core::id::SessionId;
 use hive_core::spine::SessionEnd;
 use hive_core::time::Timestamp;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use super::diagnostics::Diagnostics;
 use super::harness::{self, Role};
+use super::launched::keeper;
 use super::sources::{self, Process, Seen, Shown};
 
 mod keepers;
@@ -428,6 +439,33 @@ impl Processes for OfTheSystem {
 
     fn up_for(&self) -> Option<Duration> {
         sources::up_for()
+    }
+}
+
+/// The process that a hook names as that of its harness.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Called {
+    /// Its id.
+    id: u32,
+    /// The time at which the system had made it as the hook ran, and the boot of the system in which that was,
+    /// where the hook says it: the frame of the spool does (`spool.rs`), and the header of a hook that comes live
+    /// does not.
+    made: Option<(u64, Option<Uuid>)>,
+}
+
+impl From<u32> for Called {
+    fn from(id: u32) -> Self {
+        Self { id, made: None }
+    }
+}
+
+impl Called {
+    /// The process as the frame of the spool names it, with the boot of the system that it states.
+    pub fn framed(Process { id, made }: Process, boot: Option<Uuid>) -> Self {
+        Self {
+            id,
+            made: Some((made, boot)),
+        }
     }
 }
 
@@ -687,7 +725,27 @@ impl Watched {
         self
     }
 
-    /// Watches the process `id` for each of `sessions`, as a hook fired at `fired` named it, and as
+    /// What the system says now of the process that a hook called as `called`. Where the hook says when the
+    /// system made it, that process is gone once the system runs in another boot than the hook says, once one of its
+    /// id runs that was made at another time, and once the system refuses the question, which it answered to the
+    /// shim of the hook: the id is another one's by now.
+    fn seen(&self, called: Called) -> Seen {
+        let Some((made, boot)) = called.made else {
+            return self.processes.process(called.id);
+        };
+        if !kept::in_this_boot(boot, keeper::boot()) {
+            return Seen::Gone;
+        }
+        let seen = self.processes.process(called.id);
+        let is_another = match seen {
+            Seen::Runs(process) => process.made != made,
+            Seen::Refused => true,
+            Seen::Gone | Seen::Unanswered => false,
+        };
+        if is_another { Seen::Gone } else { seen }
+    }
+
+    /// Watches the process `called` for each of `sessions`, as a hook fired at `fired` named it, and as
     /// the system names it now: under the process where it runs, and as gone where the system says
     /// that it is gone. Where the system refuses the question or it fails, a session that the watch
     /// holds under that id stays under it. Otherwise, where the system refuses, a session that the
@@ -697,24 +755,25 @@ impl Watched {
     /// it (`Watched::follows`), and so does one that names a process that can be no harness (the
     /// module doc, Which process can be named). Where the process of a session changed, the home
     /// keeps it before the call ends (`watch/kept.rs`).
-    pub fn watch(&mut self, sessions: &[SessionId], id: u32, fired: Timestamp) {
-        let seen = self.processes.process(id);
+    pub fn watch(&mut self, sessions: &[SessionId], called: impl Into<Called>, fired: Timestamp) {
+        let called = called.into();
+        let seen = self.seen(called);
         let Some(seen) = self.as_a_harness(sessions, seen) else {
             self.acts_unnamed(sessions, fired);
             return;
         };
-        if self.hold(sessions, (id, None), seen, fired) {
+        if self.hold(sessions, (called.id, None), seen, fired) {
             self.keep();
         }
     }
 
-    /// Takes that a harness which nobody names acts in each of `sessions`, by a hook of its own command that was
-    /// fired at `fired`, came live and names no process, or one that can be no harness. In a session of which a
-    /// hook named a harness that still runs, it counts as a start that names none (the module doc, An act that
-    /// names no harness). Where the last start named none already, a start that was fired before this act counts
-    /// as the earlier one, whenever it comes. It asks the system of nothing then and writes nothing, so a daemon
-    /// that starts again may know the time of an earlier act. One that was fired before the last start that named
-    /// its harness says nothing, whatever came after that start.
+    /// Takes that a harness which nobody names acts in each of `sessions`, by a hook that was fired at
+    /// `fired` and says that its harness names no process, or that names one that can be no harness. In a session of
+    /// which a hook named a harness that still runs, it counts as a start that names none (the module doc, An act
+    /// that names no harness). Where the last start named none already, a start that was fired before this act counts
+    /// as the earlier one, whenever it comes. It asks the system of nothing then and writes nothing, so a daemon that
+    /// starts again may know the time of an earlier act. One that was fired before the last start that named its
+    /// harness says nothing, whatever came after that start.
     pub fn acts_unnamed(&mut self, sessions: &[SessionId], fired: Timestamp) {
         if sessions.is_empty() {
             return;
@@ -778,17 +837,17 @@ impl Watched {
         self.changed();
     }
 
-    /// Takes each of `starts`, which a hook fired at `fired` reports and which names the process `id`, where
+    /// Takes each of `starts`, which a hook fired at `fired` reports and which names the process `called`, where
     /// it names one. Where that is no process of a harness, it lets go of each session that it holds by an
     /// earlier hook or record, so that the session has no process that is known, and keeps that it is so (the
     /// module doc, A start that names no harness), but for a first start with no process before it. A process
     /// of a harness ends that. One that is gone or of which the system does not tell changes nothing here.
     /// What the process changes besides, [`Watched::watch`] says.
-    pub fn started(&mut self, starts: &[Start], id: Option<u32>, fired: Timestamp) {
+    pub fn started(&mut self, starts: &[Start], called: Option<Called>, fired: Timestamp) {
         if starts.is_empty() {
             return;
         }
-        let by_a_harness = match id.map(|id| self.processes.process(id)) {
+        let by_a_harness = match called.map(|called| self.seen(called)) {
             None => false,
             Some(Seen::Runs(process)) => match self.processes.role(process) {
                 Role::Harness => true,
@@ -816,11 +875,11 @@ impl Watched {
         self.keep();
     }
 
-    /// Takes that a harness which nobody names ended each of `sessions`, by a hook of its own command that was fired
-    /// at `fired`, came live and names no process, or one that can be no harness. Where no start and no act of one was
-    /// fired after it, that harness runs no more, and the start that named none says nothing from then on: the record
-    /// of a keeper makes the session known at once, and the next hook or record of an earlier harness does, also
-    /// where the session went on in that one before a tick. The home keeps that start no more, and the next tick
+    /// Takes that a harness which nobody names ended each of `sessions`, by a hook that was fired at `fired` and says
+    /// that its harness names no process, or that names one that can be no harness. Where no start and no act of one
+    /// was fired after it, that harness runs no more, and the start that named none says nothing from then on: the
+    /// record of a keeper makes the session known at once, and the next hook or record of an earlier harness does,
+    /// also where the session went on in that one before a tick. The home keeps that start no more, and the next tick
     /// forgets it ([`Watched::forget_starts`]).
     pub fn ends_unnamed(&mut self, sessions: &[SessionId], fired: Timestamp) {
         for session in sessions {
@@ -931,10 +990,10 @@ impl Watched {
         self.heard.contains(&session)
     }
 
-    /// Takes that a hook which names the process `id` reported the end of `session` at `at`, whether that
+    /// Takes that a hook which names the process `called` reported the end of `session` at `at`, whether that
     /// process still runs or not. One that can be no harness counts for none.
-    pub fn reported_end(&mut self, session: SessionId, id: u32, at: Timestamp) {
-        let seen = self.processes.process(id);
+    pub fn reported_end(&mut self, session: SessionId, called: impl Into<Called>, at: Timestamp) {
+        let seen = self.seen(called.into());
         if matches!(seen, Seen::Runs(process) if self.processes.role(process) == Role::Other) {
             self.ends_unnamed(&[session], at);
             return;
@@ -1255,6 +1314,11 @@ impl Watched {
     fn follows(&self, was: Hold, id: u32, seen: Seen, fired: Timestamp) -> bool {
         let later = fired >= was.fired;
         if was.held.id() == id {
+            if seen == Seen::Gone && self.runs(was.held) {
+                // By the time in its frame the hook names an earlier process of that id, and the one that the watch
+                // follows runs.
+                return false;
+            }
             // Two hooks that name one id, which the system cannot tell apart; but where it said
             // nothing of the id at the hook that the watch follows, what it says now comes first.
             let answered = matches!(seen, Seen::Runs(_) | Seen::Gone);
@@ -1553,6 +1617,7 @@ mod tests {
 
     use super::super::hub::testing::{Hubbed, PORT, code, hub_with};
     use super::super::hub::{Given, Hub, Request, Served, Waiting};
+    use super::super::spool::{Named, Note};
     use super::*;
 
     /// Processes of a test, which run as the test says. An id that the test names nowhere names
@@ -2000,7 +2065,7 @@ mod tests {
             told.refuses(47);
             let mut watched = Watched::new(Arc::clone(&told) as Arc<dyn Processes>);
             watched.watch(&[one, two], 41, minute(1));
-            watched.started(&[resumed(one)], id, minute(at));
+            watched.started(&[resumed(one)], id.map(Into::into), minute(at));
             let case = format!("{id:?} at {at}");
             assert_eq!(watched.holds(one), stays, "{case}");
             assert!(watched.knows(two), "{case}: another session");
@@ -2042,7 +2107,7 @@ mod tests {
                 watched.watch(&[session], 41, minute(at));
             }
             if let Some(at) = begun {
-                watched.started(&again, Some(41), minute(at));
+                watched.started(&again, Some(41.into()), minute(at));
                 watched.watch(&[session], 41, minute(at));
             }
             let start = Start {
@@ -2159,8 +2224,8 @@ mod tests {
         }
     }
 
-    /// An input that the hub took with the process of its harness may lie in the spool as well, which keeps
-    /// no process. The watch was told of it then, so it changes nothing, also in a daemon that starts again and
+    /// An input that the hub took with the process of its harness may lie in the spool as well, in a frame that
+    /// does not say it. The watch was told of it then, so it changes nothing, also in a daemon that starts again and
     /// knows of that process only that a hook of before that start named it.
     #[test]
     fn a_start_that_comes_again_without_its_process_changes_nothing() {
@@ -2306,7 +2371,7 @@ mod tests {
         not(&late, "written before that start");
         late.watch(&[one], 42, minute(3));
         not(&late, "a process that was not named before");
-        late.started(&[resumed(one)], Some(42), minute(3));
+        late.started(&[resumed(one)], Some(42.into()), minute(3));
         late.watch(&[one], 42, minute(3));
         assert!(late.knows(one), "a start named it");
         late.watch(&[one], 41, minute(4));
@@ -2314,23 +2379,23 @@ mod tests {
         told.ended(42);
         assert!(late.knows(one), "the later hook moved the session back");
         let mut again = begun();
-        again.started(&[resumed(one)], Some(41), minute(1));
+        again.started(&[resumed(one)], Some(41.into()), minute(1));
         again.watch(&[one], 41, minute(1));
         not(&again, "an earlier start");
-        again.started(&[resumed(one)], Some(41), minute(3));
+        again.started(&[resumed(one)], Some(41.into()), minute(3));
         again.watch(&[one], 41, minute(3));
         assert!(again.knows(one), "a later start that names it");
         // A start that names a process of which the system does not tell ends nothing of that, nor do the hooks
         // after it, and the next start does once the system tells.
         let mut untold = begun();
         told.fails(42);
-        untold.started(&[resumed(one)], Some(42), minute(3));
+        untold.started(&[resumed(one)], Some(42.into()), minute(3));
         untold.watch(&[one], 42, minute(3));
         not(&untold, "a process that the system does not tell of");
         told.runs(42, 7);
         untold.watch(&[one], 42, minute(4));
         not(&untold, "it tells now, and a hook is no start");
-        untold.started(&[resumed(one)], Some(42), minute(5));
+        untold.started(&[resumed(one)], Some(42.into()), minute(5));
         untold.watch(&[one], 42, minute(5));
         assert!(untold.knows(one), "it tells of the next start");
     }
@@ -2467,7 +2532,7 @@ mod tests {
         told.plays(42, Role::Other);
         let mut watched = Watched::new(Arc::clone(&told) as Arc<dyn Processes>);
         watched.watch(&[session], 41, minute(1));
-        watched.started(&[resumed(session)], Some(42), minute(2));
+        watched.started(&[resumed(session)], Some(42.into()), minute(2));
         watched.reported_end(session, 42, minute(3));
         let end = SessionEnd {
             at: minute(3),
@@ -2516,7 +2581,7 @@ mod tests {
             } else {
                 [None, Some(43)]
             } {
-                watched.started(&[resumed(session)], id, minute(1));
+                watched.started(&[resumed(session)], id.map(Into::into), minute(1));
             }
             watched.watch(&[session], 43, minute(1));
             assert!(watched.knows(session), "the named one first: {named_first}");
@@ -2607,8 +2672,10 @@ mod tests {
         TheKey,
         /// Live, as the command of the status line posts it, whatever the input says.
         TheStatusLine,
-        /// From the spool.
+        /// From the spool, in a frame that does not say its process.
         TheSpool,
+        /// From the spool, in a frame that says this.
+        Framed(Named),
     }
 
     /// Hands the hook `input` over as `by` says.
@@ -2630,24 +2697,43 @@ mod tests {
                     .ask("POST", "/statusline/claude-code", &token, &[], line)
                     .status
             }
-            By::TheSpool => {
-                let host = format!("127.0.0.1:{PORT}");
-                let request = Request {
-                    method: "POST",
-                    path: "/hooks/claude-code",
-                    query: "",
-                    headers: &[("Host", &host), ("Authorization", &token)],
-                    body: input.as_bytes(),
-                };
-                let note = crate::daemon::spool::Note::default();
-                let Served::Waits(waiting) = hubbed.hub.serve_spooled(&request, &note, None, None)
-                else {
-                    panic!("a hook of the spool is a job of the hub");
-                };
-                hubbed.hub.answer_kept(waiting.kept_now()).status
-            }
+            By::TheSpool => spooled(hubbed, input, None, None),
+            By::Framed(named) => spooled(hubbed, input, Some(named), None),
         };
         assert_eq!(status, 200, "{input} by {by:?}");
+    }
+
+    /// Hands the hook `input` over from the spool, in a frame that says `named` and with the stamp `stamp`, and
+    /// gives its status.
+    fn spooled(hubbed: &mut Hubbed, input: &str, named: Option<Named>, stamp: Option<&str>) -> u16 {
+        let (token, host) = (hubbed.token.clone(), format!("127.0.0.1:{PORT}"));
+        let mut headers = vec![("Host", host.as_str()), ("Authorization", token.as_str())];
+        headers.extend(stamp.map(|stamp| (crate::daemon::stamp::STAMP, stamp)));
+        let request = Request {
+            method: "POST",
+            path: "/hooks/claude-code",
+            query: "",
+            headers: &headers,
+            body: input.as_bytes(),
+        };
+        let note = Note {
+            process: named,
+            ..Note::default()
+        };
+        let Served::Waits(waiting) = hubbed.hub.serve_spooled(&request, &note, None, None) else {
+            panic!("a hook of the spool is a job of the hub");
+        };
+        hubbed.hub.answer_kept(waiting.kept_now()).status
+    }
+
+    /// The word of a frame that names the process `id`, made at `made` in this boot of the system.
+    fn framed(id: u32, made: u64) -> Named {
+        Named::One(Process { id, made }, keeper::boot())
+    }
+
+    /// The word of a frame that names the process `id`, made at `made` in another boot of the system.
+    fn of_another_boot(id: u32, made: u64) -> Named {
+        Named::One(Process { id, made }, Some(Uuid::from_u128(0x0b)))
     }
 
     /// A story of hooks over the hub, one a minute.
@@ -2791,6 +2877,162 @@ mod tests {
         assert!(!story.knows(), "a hook named the harness");
     }
 
+    /// The frame of the spool says which process ran its hook, or that the harness named none, and the hook then
+    /// counts as one that comes live. One of an earlier process whose id another one has by now does not name
+    /// that other one, also where that one was made at the same time of another boot, and one that runs another
+    /// program is no harness.
+    #[test]
+    fn a_hook_of_the_spool_counts_as_a_live_one_where_its_frame_says_its_process() {
+        let runs = |id: u32| By::Framed(framed(id, 7));
+        let nobody = By::Framed(Named::None);
+        let of_before = By::Framed(framed(43, 6));
+        let of_a_boot_before = By::Framed(of_another_boot(43, 7));
+        let first = By::Process("41");
+        for (hooks, by) in [
+            (&[("startup", runs(41))][..], Some(41)),
+            (&[("startup", first), ("resume", runs(43))], Some(43)),
+            (&[("startup", first), ("resume", nobody)], None),
+            (&[("startup", first), ("PreToolUse", nobody)], None),
+            (&[("startup", first), ("PreToolUse", runs(44))], None),
+            (
+                &[("startup", first), ("resume", nobody), ("resume", runs(43))],
+                Some(43),
+            ),
+            (
+                &[
+                    ("startup", first),
+                    ("resume", By::Nobody),
+                    ("resume", of_before),
+                    ("PreToolUse", By::Process("43")),
+                ],
+                None,
+            ),
+            (&[("startup", first), ("PreToolUse", of_before)], Some(41)),
+            (
+                &[("startup", first), ("PreToolUse", of_a_boot_before)],
+                Some(41),
+            ),
+            (
+                &[
+                    ("startup", first),
+                    ("resume", By::Nobody),
+                    ("resume", of_a_boot_before),
+                ],
+                None,
+            ),
+        ] {
+            let mut story = Story::new();
+            for (what, by) in hooks {
+                story.says(what, *by);
+            }
+            // The session's own harness stands first, and the others that were named after it.
+            let own = story.hubbed.hub.watched().harnesses()[0].1.id();
+            assert_eq!(story.knows().then_some(own), by, "{hooks:?}");
+        }
+    }
+
+    /// A harness ran and went while the daemon was down, and its hooks waited in the spool. Their frame says its
+    /// process, so the ticks end the session, and no hour of silence has to pass. The id may be of another process by
+    /// now: one that was made at another time, one of another boot, or one of another user, of which the system says
+    /// nothing.
+    #[test]
+    fn a_harness_that_went_while_the_daemon_was_down_ends_its_session_by_the_word_of_the_spool() {
+        for (named, is_refused, ended) in [
+            (framed(41, 7), false, &[][..]),
+            (framed(41, 6), false, &["lost"]),
+            (of_another_boot(41, 7), false, &["lost"]),
+            (framed(41, 7), true, &["lost"]),
+        ] {
+            let mut story = Story::new();
+            if is_refused {
+                story.told.refuses(41);
+            }
+            let by = By::Framed(named);
+            story.says("startup", by);
+            story.says("PreToolUse", by);
+            ticks(&mut story.hubbed, 2);
+            assert_eq!(
+                ends(&story.hubbed),
+                ended,
+                "{named:?}, refused: {is_refused}"
+            );
+        }
+    }
+
+    /// The harness of a session runs, and a frame names another process of its id: one made at another time, or in
+    /// another boot. That one is gone, so its hook changes nothing of the session, whenever it was fired.
+    #[test]
+    fn a_frame_of_an_earlier_process_of_the_same_id_takes_no_session_from_the_one_that_runs() {
+        for named in [framed(41, 6), of_another_boot(41, 7)] {
+            let mut story = Story::new();
+            story.says("startup", By::Process("41"));
+            story.says("PreToolUse", By::Framed(named));
+            assert!(story.knows(), "{named:?}");
+            ticks(&mut story.hubbed, 3);
+            assert_eq!(ends(&story.hubbed), Vec::<String>::new(), "{named:?}");
+            story.told.ended(41);
+            ticks(&mut story.hubbed, 2);
+            assert_eq!(ends(&story.hubbed), ["lost"], "it is held: {named:?}");
+        }
+    }
+
+    /// A frame reports the end of a harness whose id another program has by now. The end is that harness's own and
+    /// not one of a harness that nobody names, which still runs in the session: so it stays unknown.
+    #[test]
+    fn an_end_in_a_frame_is_of_the_harness_that_it_names_and_not_of_the_one_with_its_id_now() {
+        let mut story = Story::new();
+        story.says("startup", By::Process("41"));
+        story.says("resume", By::Nobody);
+        story.told.runs(43, 8);
+        story.told.plays(43, Role::Other);
+        story.says("SessionEnd", By::Framed(framed(43, 7)));
+        story.says("PreToolUse", By::Process("41"));
+        assert!(!story.knows(), "the one that nobody names still runs");
+    }
+
+    /// A start that was taken from a frame that did not say its process says it as it comes again, and the watch
+    /// takes it then.
+    #[test]
+    fn a_start_that_comes_again_with_its_process_makes_the_session_known() {
+        let told = Arc::new(Told::default());
+        told.runs(41, 7);
+        told.runs(43, 7);
+        let mut hubbed = hub(&told);
+        let start = hook("SessionStart", "one");
+        assert_eq!(post_fired(&mut hubbed, &start, "41", 9_000), 200);
+        let session = started(&hubbed, 0).0;
+        let (again, stamp) = (start.replace("startup", "resume"), fired(5_000, 9));
+        for (named, knows) in [(None, false), (Some(framed(43, 7)), true)] {
+            assert_eq!(spooled(&mut hubbed, &again, named, Some(&stamp)), 200);
+            assert_eq!(hubbed.hub.watched().knows(session), knows, "{named:?}");
+        }
+    }
+
+    /// A hook that says that its harness named no process counts once. As it comes again it says nothing more of a
+    /// session that a harness took up after it, also in a daemon that knows no more when that was.
+    #[test]
+    fn an_act_that_names_no_harness_and_comes_again_changes_nothing() {
+        let told = Arc::new(Told::default());
+        told.runs(41, 7);
+        told.runs(43, 7);
+        let mut hubbed = hub(&told);
+        let start = hook("SessionStart", "one");
+        assert_eq!(post_fired(&mut hubbed, &start, "41", 9_000), 200);
+        let session = started(&hubbed, 0).0;
+        let (act, stamp) = (hook("PreToolUse", "one"), fired(7_000, 9));
+        let acts = |hubbed: &mut Hubbed| {
+            let status = spooled(hubbed, &act, Some(Named::None), Some(&stamp));
+            assert_eq!(status, 200);
+            hubbed.hub.watched().knows(session)
+        };
+        assert!(!acts(&mut hubbed), "the premise: an act that names none");
+        let resume = start.replace("startup", "resume");
+        assert_eq!(post_fired(&mut hubbed, &resume, "43", 5_000), 200);
+        assert!(hubbed.hub.watched().knows(session), "the premise: 43");
+        hubbed.hub.watched().begun.clear();
+        assert!(acts(&mut hubbed), "it was taken before");
+    }
+
     /// What names no process whoever sent it says nothing of another harness, in a session that Hive launched and
     /// in one that a person started: the status line, and a hook that the harness posts itself. The session stays
     /// known, and held by its harness, whose end the ticks find.
@@ -2827,7 +3069,7 @@ mod tests {
     #[test]
     fn a_harness_that_names_none_is_done_with_its_own_end() {
         let first = By::Process("41");
-        for by in [By::Nobody, By::Process("44")] {
+        for by in [By::Nobody, By::Process("44"), By::Framed(Named::None)] {
             for (before, knows) in [
                 (&["resume", "PreToolUse", "SessionEnd"][..], true),
                 (&["PreToolUse", "SessionEnd"], true),
@@ -2908,7 +3150,7 @@ mod tests {
             watched.acts_unnamed(&[session], minute(5));
             for (fired, now, knows) in [(4, 6, false), (7, 7, true)] {
                 watched.come_live(&[session], minute(fired), minute(now));
-                watched.started(&again, Some(41), minute(fired));
+                watched.started(&again, Some(41.into()), minute(fired));
                 watched.watch(&[session], 41, minute(fired));
                 let case = format!("a start at {fired}, an end before: {ended_before}");
                 assert_eq!(watched.knows(session), knows, "{case}");
@@ -5811,6 +6053,14 @@ mod tests {
             story.says("PreToolUse", By::Process("43"));
             assert_eq!(story.knows(), set_back, "later, set back: {set_back}");
         }
+        // The spool may bring one of before that start, so there the times alone say the order.
+        let mut story = Story::new();
+        story.says("startup", By::Process("41"));
+        story.at = 10;
+        story.says("resume", By::Nobody);
+        story.at = 4;
+        story.says("resume", By::Framed(framed(43, 7)));
+        assert!(!story.knows(), "a start that waited");
     }
 
     /// A session that the daemon only met, with no start of it, comes under the rule as a started

@@ -75,9 +75,9 @@
 //!
 //! - before the file has its place, leaves the file as it was, and the events of the hook are not
 //!   kept. The harness has no answer, so its shim keeps the hook in the spool, from which it is
-//!   taken with no process named. Until the next hook that names its process the session is held as
-//!   before this one, under an earlier process of its harness that still runs, or else is known to
-//!   be live and is not held;
+//!   taken with the process that its frame says. Where the frame says none, the session is held as
+//!   before this hook until the next one that names its process, under an earlier process of its
+//!   harness that still runs, or else is known to be live and is not held;
 //! - between the file and the store, leaves a file that names a session or a process of which the
 //!   store does not know yet. The start holds the session, and the hook in the spool brings its
 //!   events. Where it never does, the first tick of the ends lets go of the session.

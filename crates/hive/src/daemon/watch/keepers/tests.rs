@@ -170,7 +170,7 @@ fn a_record_makes_no_session_known_in_which_another_harness_acts_that_names_none
     assert!(!knows(&mut watched), "beside the one that Hive started");
     let mut watched = begins();
     assert!(!knows(&mut watched), "after a restart");
-    watched.started(&[again], Some(43), minute(7));
+    watched.started(&[again], Some(43.into()), minute(7));
     watched.watch(&[session], 43, minute(7));
     assert!(knows(&mut watched), "a start names its harness");
 }

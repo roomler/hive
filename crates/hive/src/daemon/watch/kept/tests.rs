@@ -682,7 +682,7 @@ fn a_start_that_named_no_harness_is_kept_over_a_restart() {
     );
     later.watch(&[session], 42, minute(5));
     assert!(!later.knows(session), "a process that was not named before");
-    later.started(&again, Some(42), minute(6));
+    later.started(&again, Some(42.into()), minute(6));
     later.watch(&[session], 42, minute(6));
     assert!(later.knows(session), "a start names it");
     assert!(start(&home, &told).holds(session), "and the file does");
@@ -845,7 +845,7 @@ fn an_act_before_the_file_reads_counts_once_it_does() {
         let clock = SimulatedClock::new(minute(0));
         let (mut watched, _lines) = start_on(&home, Arc::clone(&told) as _, Some(BOOT), &clock);
         if let Some(at) = started_at {
-            watched.started(&again, Some(41), minute(at));
+            watched.started(&again, Some(41.into()), minute(at));
         }
         for at in [0, 2] {
             watched.acts_unnamed(&[session], minute(at));
@@ -930,7 +930,7 @@ fn the_last_of_such_starts_counts_once_the_file_reads() {
         drop(closed);
         watched.look(|_| false);
         for (at, holds) in [(-6, false), (-4, true)] {
-            watched.started(&again, Some(42), minute(at));
+            watched.started(&again, Some(42.into()), minute(at));
             watched.watch(&[session], 42, minute(at));
             assert_eq!(
                 watched.knows(session),
@@ -1006,7 +1006,7 @@ fn a_launched_session_is_known_while_the_file_is_refused() {
     }];
     watched.acts_unnamed(&[session], minute(2));
     assert!(!watched.knows(session), "another harness acts");
-    watched.started(&again, Some(41), minute(3));
+    watched.started(&again, Some(41.into()), minute(3));
     watched.acts_unnamed(&[session], minute(2));
     assert!(watched.knows(session), "a start after that act");
 }
@@ -1120,7 +1120,7 @@ fn an_act_of_before_the_last_named_start_says_nothing() {
     }];
     let mut watched = start(&home, &told);
     write_record(home.folder(), session, &record_of(41, Some(7)));
-    watched.started(&again, Some(41), minute(3));
+    watched.started(&again, Some(41.into()), minute(3));
     watched.watch(&[session], 41, minute(3));
     watched.started(&again, None, minute(5));
     watched.ask_the_keepers(session, home.folder());
@@ -1174,7 +1174,7 @@ fn a_start_that_names_none_ends_what_one_since_said_while_the_file_is_refused() 
     let closed = shut(&file(&home));
     let clock = SimulatedClock::new(minute(0));
     let (mut watched, _lines) = start_on(&home, Arc::clone(&told) as _, Some(BOOT), &clock);
-    watched.started(&again, Some(43), minute(1));
+    watched.started(&again, Some(43.into()), minute(1));
     watched.watch(&[session], 43, minute(1));
     assert!(watched.knows(session), "the premise");
     watched.started(&again, None, minute(2));
@@ -1343,7 +1343,7 @@ fn the_file_drops_such_a_start_as_the_watch_does() {
         watched.started(&again, None, minute(1));
         assert_eq!(kept(&home).unnamed.len(), 1, "the premise");
         if named {
-            watched.started(&again, Some(41), minute(2));
+            watched.started(&again, Some(41.into()), minute(2));
         } else {
             watched.forget_starts(|_| Some(Some(&end)));
         }
@@ -1367,7 +1367,7 @@ fn a_start_that_the_file_says_is_to_come_counts_as_of_now() {
     }];
     start(&home, &told).started(&again, None, minute(60));
     let mut watched = start(&home, &told);
-    watched.started(&again, Some(41), minute(1));
+    watched.started(&again, Some(41.into()), minute(1));
     watched.watch(&[session], 41, minute(1));
     assert!(watched.knows(session), "Watched::take_up");
 }
@@ -1423,7 +1423,7 @@ fn a_file_that_cannot_be_read_at_first_lets_nobody_through_and_ends_nothing() {
             closed.take_if(|_| length == "one try");
             if let Some((id, at)) = hook {
                 if what.contains("a start") {
-                    watched.started(&again, Some(id), minute(at));
+                    watched.started(&again, Some(id.into()), minute(at));
                 }
                 watched.watch(&[session], id, minute(at));
             }
@@ -2027,8 +2027,8 @@ fn ends_at(home: &Home, step: Step) {
 /// has its place or after it and before the store keeps the events of the hook, gives the hook no
 /// answer. The daemon after it holds the session under the new process where the file had its
 /// place, and else does not hold it: it never holds it under the process that ended. The log says
-/// in both that the session is live. The hook comes again from the spool, which names no process,
-/// and the next hook of the session has it held.
+/// in both that the session is live. The hook comes again from the spool, here in a frame that
+/// does not say its process, and the next hook of the session has it held.
 #[test]
 fn a_daemon_that_ends_in_a_write_leaves_the_session_live_and_held_right_or_not_at_all() {
     for step in [Step::Beside, Step::Moved] {

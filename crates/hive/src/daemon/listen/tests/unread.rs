@@ -51,6 +51,7 @@ fn hooks_that_stay_in_the_spool_are_said_once_for_each_reason() {
         &ticks,
         &AtomicBool::new(false),
         &Mutex::default(),
+        || Ok(Back::default()),
         || {
             let stay = stays[passed];
             passed += 1;

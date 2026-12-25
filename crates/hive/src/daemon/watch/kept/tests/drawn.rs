@@ -154,7 +154,8 @@ impl Life {
             session: self.session,
             resumed: true,
         };
-        self.watched.started(&[start], id, minute(fired));
+        self.watched
+            .started(&[start], id.map(Into::into), minute(fired));
     }
 
     /// The harness `id` takes the session up in its process, a new one where its last one is gone.
@@ -384,7 +385,7 @@ impl Life {
                         self.told.ended(id);
                     }
                 }
-                // The call of a hook ends with the daemon, and the spool names no process of it.
+                // The call of a hook ends with the daemon, and its frame in the spool says no process here.
                 self.late
                     .retain(|(_, _, late)| !matches!(late, Late::Hook(_)));
                 for (_, _, late) in &mut self.late {

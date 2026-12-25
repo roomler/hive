@@ -22,7 +22,14 @@
 //! hook stated. [`WAITED`] says how long the shim waited for the daemon before it answered, in
 //! whole milliseconds, as a decimal number without a sign or a leading zero. [`LET_GO`] names the
 //! rule that closed the point where the shim let the harness go on all the same, since the harness
-//! had been refused that end before, and the job records that as well. A frame without any of
+//! had been refused that end before, and the job records that as well. [`PROCESS`] names the process
+//! of the harness that ran the hook, by its id and by the time at which the system made it, or says
+//! that the harness named none ([`Named`]). On Linux, where that time counts from the start of the system, it
+//! names the boot as well, as a process of a later boot may have the id and the time of one before it. The shim
+//! leaves the process out where the system does not tell it all of these, and the frames of earlier builds do
+//! not hold it. The daemon believes it as little as the
+//! header of a hook that it takes itself: it asks the system whether that process runs, whether it was
+//! made then and whether it can be a harness (`watch.rs`). A frame without any of
 //! them holds no field, and its flags are [`NO_FLAGS`], as the frames of earlier builds are. A
 //! field holds no control character: the mark holds three (`\r`, `\n` and `\x1a`), so no field can
 //! hold a mark, and a frame cut short after a field never reads as a frame hidden in that field
@@ -109,12 +116,21 @@
 //! segment. A hook is set aside once each value in it is masked, as
 //! `masked-<the text of its stamp>.hook`, and under `<stem>-<n>.<ending>` where a file of the folder
 //! has that name, so that nothing set aside takes the place of what was set aside before. What is set
-//! aside is said once and never taken again, and goes after a week ([`aside`]). Where the pass left
+//! aside is said once and goes after a week ([`aside`]), and it is never taken again but in one case,
+//! below. Where the pass left
 //! hooks of a segment, as a keeper that is busy leaves them, or one that another hands now, or one
 //! that is refused while nothing can search it, it first writes them into a new segment, synced, and
 //! removes the old one then. A daemon that ends before the removal finds the segment again at its
 //! next start, and the record of the hooks taken keeps each hook from being taken twice
 //! (`taken.rs`).
+//!
+//! A daemon of an earlier build sets the frame of a later shim aside where its flags hold a bit that
+//! this daemon does not know, as after an update of the program while the daemon still runs, or after
+//! a step back to an earlier build. So a daemon puts back into the spool, once at its start, each frame
+//! that lies aside under the name of a hook with a bit that the first builds did not know
+//! ([`FIRST_FLAGS`]) and that it reads itself ([`aside::put_back`]), and its first pass takes them in the
+//! order of their stamps with the others. A frame that it reads and that its keeper refuses for what it
+//! holds lies aside under another ending ([`REFUSED`]), so that no start takes it again.
 //!
 //! The drain reads the files of the form of earlier builds as well: one file for each hook, under
 //! the name `<the text of its stamp>.hook`, which it removes once its hook is taken. A file of the
@@ -220,10 +236,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use hive_core::time::Duration;
+use uuid::Uuid;
 
 use super::home::{
     append_own, create_own_to_rename, make_own_folder, open_own, read_own, write_own,
 };
+use super::sources::Process;
 use super::stamp::Stamp;
 
 pub mod aside;
@@ -255,6 +273,11 @@ const TORN: &str = "torn";
 /// earlier build makes it again from the files where it is missing.
 const COUNT: &str = "count";
 
+/// The ending of the name under which a frame lies aside that this build reads and whose hook the
+/// keeper refused for what it holds, where an earlier build would have set it aside for a bit of its
+/// flags: no start takes it again ([`aside::put_back`]).
+const REFUSED: &str = "refused";
+
 /// The size of `open.log` at which a writer renames it to a segment before it writes.
 pub const RENAME_AT: u64 = 1024 * 1024;
 
@@ -280,17 +303,26 @@ pub const WAITED: u8 = 1 << 2;
 /// hook where the shim let the harness go on all the same ([`Note::let_go`]).
 pub const LET_GO: u8 = 1 << 3;
 
-/// The bits of the flags of a frame that this build knows, [`CLOSED`], [`STATED`], [`WAITED`] and
-/// [`LET_GO`]. A frame with any other bit is refused for what it holds ([`read`]): a pass or a handing sets it
-/// aside and hands it to no keeper, so that a daemon of this build hands on no frame that a later
-/// build wrote with a bit whose meaning it does not know.
-pub const KNOWN_FLAGS: u8 = CLOSED | STATED | WAITED | LET_GO;
+/// The bit of the flags of a frame that says which process of a harness ran its hook, or that the
+/// harness named none ([`Note::process`]).
+pub const PROCESS: u8 = 1 << 4;
+
+/// The bits of the flags that the builds knew which set a frame aside for good: one that lies aside
+/// with another bit may be taken again by a build that knows that bit ([`aside::put_back`]).
+const FIRST_FLAGS: u8 = CLOSED | STATED | WAITED | LET_GO;
+
+/// The bits of the flags of a frame that this build knows, those of the first builds ([`FIRST_FLAGS`])
+/// and [`PROCESS`]. A frame with any other bit is refused for what it holds ([`read`]): a pass or a handing
+/// sets it aside and hands it to no keeper, so that a daemon of this build hands on no frame that a
+/// later build wrote with a bit whose meaning it does not know.
+pub const KNOWN_FLAGS: u8 = FIRST_FLAGS | PROCESS;
 
 /// The most bytes of the text of a field of a frame.
 pub const FIELD_MOST: usize = 255;
 
-/// The most bytes of the fields of a frame: one of each bit that this build knows.
-const FIELDS_MOST: usize = 3 * (1 + FIELD_MOST);
+/// The most bytes of the fields of a frame: one of each bit that this build knows, of which
+/// [`CLOSED`] and [`LET_GO`] never stand together.
+const FIELDS_MOST: usize = 4 * (1 + FIELD_MOST);
 
 /// The most bytes of a body that a drain reads: the bound of the input of a hook.
 const SPOOLED_MOST: usize = super::hub::HOOK_MOST;
@@ -302,11 +334,13 @@ const FRAMING: usize = MARK.len() + 4 + 1 + 1 + 4;
 /// The most bytes of the text of a stamp.
 const STAMP_MOST: usize = 255;
 
+/// The most bytes of a frame.
+const FRAME_MOST: usize = FRAMING + STAMP_MOST + FIELDS_MOST + SPOOLED_MOST;
+
 /// The most bytes of a segment that a drain reads: the bound of the spool of the shim, and one
 /// frame of the largest body past it. A segment holds what `open.log` held at its rename, about
 /// [`RENAME_AT`], with the frames of the writers that were inside their write then.
-const SEGMENT_MOST: usize =
-    BOUND.bytes as usize + SPOOLED_MOST + FRAMING + STAMP_MOST + FIELDS_MOST;
+const SEGMENT_MOST: usize = BOUND.bytes as usize + FRAME_MOST;
 
 /// How often a writer opens `open.log` again where the drain or another writer renamed it between
 /// its open and its lock: far past what two renames in a row give.
@@ -354,6 +388,51 @@ pub enum Kept {
     Full(Full),
 }
 
+/// What a hook says of the process of the harness that ran it, as the frame of the spool keeps it
+/// ([`PROCESS`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Named {
+    /// The harness named no process to its hook.
+    None,
+    /// It named this one, which the system had made at that time as the hook ran, in this boot of the system
+    /// (`launched::keeper::boot`), which Linux alone names.
+    One(Process, Option<Uuid>),
+}
+
+impl Named {
+    /// The text of a hook whose harness named no process.
+    const NONE: &'static str = "none";
+
+    /// The text of the field: `none`, or the id of the process and the time at which the system made it
+    /// ([`Process::made`]), as two decimal numbers without a sign or a leading zero, with a space between, and
+    /// after one more space the boot, where there is one, as the system writes it.
+    fn text(self) -> String {
+        match self {
+            Self::None => Self::NONE.to_owned(),
+            Self::One(Process { id, made }, None) => format!("{id} {made}"),
+            Self::One(Process { id, made }, Some(boot)) => format!("{id} {made} {boot}"),
+        }
+    }
+
+    /// What the text of a field says, or nothing where it is not one that [`Named::text`] writes.
+    fn read(text: &str) -> Option<Self> {
+        if text == Self::NONE {
+            return Some(Self::None);
+        }
+        let mut words = text.split(' ');
+        let process = Process {
+            id: words.next()?.parse().ok()?,
+            made: words.next()?.parse().ok()?,
+        };
+        let boot = match words.next() {
+            Some(boot) => Some(Uuid::parse_str(boot).ok()?),
+            None => None,
+        };
+        let named = Self::One(process, boot);
+        (named.text() == text).then_some(named)
+    }
+}
+
 /// What the frame of a hook says beside its body, in the fields that its flags name (the module
 /// doc, The appended file). A hook of a file of the form of earlier builds says nothing.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -369,6 +448,10 @@ pub struct Note {
     /// all the same: the end of a turn that was refused before ([`LET_GO`]). It stands in place of
     /// [`Note::closed`].
     pub let_go: Option<String>,
+    /// The process of the harness that ran the hook, or that the harness named none ([`PROCESS`]).
+    /// The frame of an earlier build does not say it, nor does one whose shim got no answer of the
+    /// system.
+    pub process: Option<Named>,
 }
 
 impl Note {
@@ -382,11 +465,13 @@ impl Note {
         let mut flags = NO_FLAGS;
         let mut fields = Vec::new();
         let waited = self.waited.map(|waited| waited.as_millis().to_string());
+        let process = self.process.map(Named::text);
         for (bit, text) in [
             (CLOSED, &self.closed),
             (STATED, &self.stated),
             (WAITED, &waited),
             (LET_GO, &self.let_go),
+            (PROCESS, &process),
         ] {
             let Some(text) = text else { continue };
             let Some(said) = u8::try_from(text.len()).ok().filter(|said| *said > 0) else {
@@ -414,19 +499,21 @@ impl Note {
     /// The note of the fields that `flags` name at the start of `rest`, the bytes of a frame after
     /// its flags, and the body after them. `None` where the flags hold a bit that this build does
     /// not know, or a field does not read: it runs past the frame, is empty, is no UTF-8, or holds
-    /// a control character, or the wait of the shim is not the number that a frame says it by.
+    /// a control character, or the wait of the shim or the process of its harness is not what a frame
+    /// says it by.
     fn read(flags: u8, rest: &[u8]) -> Option<(Self, &[u8])> {
         if flags & !KNOWN_FLAGS != 0 {
             return None;
         }
         let mut note = Self::default();
         let mut rest = rest;
-        let mut waited = None;
+        let (mut waited, mut process) = (None, None);
         for (bit, field) in [
             (CLOSED, &mut note.closed),
             (STATED, &mut note.stated),
             (WAITED, &mut waited),
             (LET_GO, &mut note.let_go),
+            (PROCESS, &mut process),
         ] {
             if flags & bit == 0 {
                 continue;
@@ -449,6 +536,9 @@ impl Note {
                 return None;
             }
             note.waited = Some(wait);
+        }
+        if let Some(text) = process {
+            note.process = Some(Named::read(&text)?);
         }
         Some((note, rest))
     }
@@ -1259,7 +1349,7 @@ fn salvaged(file: &Path) -> io::Result<bool> {
 /// What one file of a harness's folder is.
 enum Found {
     /// A hook in its own file, of the form of earlier builds.
-    Hook(Spooled),
+    Hook(Box<Spooled>),
     /// A segment.
     Segment,
     /// The appended file.
@@ -1299,13 +1389,13 @@ fn found(harness: &str, path: PathBuf) -> Found {
         };
     };
     match Stamp::parse(stem) {
-        Ok(stamp) => Found::Hook(Spooled {
+        Ok(stamp) => Found::Hook(Box::new(Spooled {
             harness: harness.to_owned(),
             stamp,
             file: path,
             note: Note::default(),
             place: Place::File,
-        }),
+        })),
         Err(_) => Found::Unread(path),
     }
 }
@@ -1470,7 +1560,7 @@ fn scanned(home: &Path, mut seal: Option<Policy<'_>>) -> io::Result<Scan> {
                 match found(&harness, path.clone()) {
                     Found::Hook(hook) => {
                         earlier = true;
-                        scan.hooks.push(hook);
+                        scan.hooks.push(*hook);
                     }
                     Found::Unread(path) => scan.unread.push(path),
                     Found::Other => {}
@@ -2225,18 +2315,24 @@ fn settle_segment(
                 continue;
             }
             // A frame refused for what it holds lies aside under the name of its hook, as a file of
-            // the form of earlier builds does.
-            let named = hook.file.file_name().unwrap_or_default().to_string_lossy();
+            // the form of earlier builds does. One that the next start would take for the frame of a
+            // later build has another ending.
+            let frame = range(at, length);
+            let mut named = hook.file.clone();
+            if is_read_since(frame) {
+                named.set_extension(REFUSED);
+            }
+            let named = named.file_name().unwrap_or_default().to_string_lossy();
             let refused = became.refused.contains(&hook.file);
             let aside = if refused {
-                aside::set(folder, &named, range(at, length), asides)?
+                aside::set(folder, &named, frame, asides)?
             } else {
                 None
             };
             stay += u64::from(refused && aside.is_none());
             match aside {
                 Some(aside) => made.push(aside),
-                None => left.extend_from_slice(range(at, length)),
+                None => left.extend_from_slice(frame),
             }
         }
         let refused = made.len();
@@ -2836,6 +2932,14 @@ fn unused(unread: &Path, name: &str) -> PathBuf {
         });
     }
     path
+}
+
+/// Whether `bytes` are one whole frame that this build reads and that the first builds with flags set
+/// aside for a bit that they did not know ([`FIRST_FLAGS`]).
+fn is_read_since(bytes: &[u8]) -> bool {
+    frame_at(bytes).is_some_and(|(_, flags, rest, whole)| {
+        whole == bytes.len() && flags & !FIRST_FLAGS != 0 && Note::read(flags, rest).is_some()
+    })
 }
 
 /// Removes a file of the spool, where it is there.
@@ -4509,6 +4613,20 @@ mod tests {
                 let_go: Some("ends-with-tests".to_owned()),
                 ..waited(note(None, Some("2.1.300")), 251)
             },
+            Note {
+                process: Some(Named::None),
+                ..Note::default()
+            },
+            Note {
+                process: Some(Named::One(
+                    Process {
+                        id: u32::MAX,
+                        made: u64::MAX,
+                    },
+                    Some(Uuid::from_u128(u128::MAX)),
+                )),
+                ..waited(note(Some("no-push-to-main"), Some("2.1.300")), 251)
+            },
         ];
         for (n, note) in (1_u8..).zip(&notes) {
             match keep_noted(
@@ -4548,7 +4666,7 @@ mod tests {
             handed, kept,
             "each hook is handed with its note and its body"
         );
-        assert_eq!((drained.taken, drained.unread), (7, 0));
+        assert_eq!((drained.taken, drained.unread), (9, 0));
         assert_eq!(
             noted(&stamp(1), &Note::default(), &even(1)).expect("a frame"),
             framed(&stamp(1), NO_FLAGS, &even(1)).expect("a frame"),
@@ -4565,7 +4683,9 @@ mod tests {
                 CLOSED | STATED,
                 WAITED,
                 CLOSED | STATED | WAITED,
-                STATED | WAITED | LET_GO
+                STATED | WAITED | LET_GO,
+                PROCESS,
+                CLOSED | STATED | WAITED | PROCESS
             ]
         );
         for wrong in [
@@ -4582,6 +4702,29 @@ mod tests {
             rest.extend_from_slice(wrong.as_bytes());
             rest.extend_from_slice(b"{}");
             assert_eq!(Note::read(WAITED, &rest), None, "{wrong:?} is no wait");
+        }
+        for wrong in [
+            "None",
+            "none ",
+            "41",
+            "41 ",
+            " 7",
+            "041 7",
+            "41 07",
+            "+41 7",
+            "41  7",
+            "41 7 7",
+            "41 7 ",
+            "41 7 0000000000000000000000000000000b",
+            "41 7 00000000-0000-0000-0000-00000000000B",
+            "41 7 00000000-0000-0000-0000-00000000000b ",
+            "4294967296 7",
+            "41 18446744073709551616",
+        ] {
+            let mut rest = vec![u8::try_from(wrong.len()).expect("a field's length")];
+            rest.extend_from_slice(wrong.as_bytes());
+            rest.extend_from_slice(b"{}");
+            assert_eq!(Note::read(PROCESS, &rest), None, "{wrong:?} is no process");
         }
     }
 
@@ -4836,6 +4979,13 @@ mod tests {
             stated: Some(format!("2.1.{n}")),
             waited: hive_core::time::Duration::from_millis(u64::from(n)).ok(),
             let_go: None,
+            process: Some(Named::One(
+                Process {
+                    id: n.into(),
+                    made: 7,
+                },
+                None,
+            )),
         };
         for n in 1..=3 {
             keep_noted(
