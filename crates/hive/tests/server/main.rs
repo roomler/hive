@@ -21,6 +21,7 @@ use hive_api::contract::cursor::AnyUuid;
 use hive_api::contract::door::{Asked, CodeView, Credential, Door, Token, admit};
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::findings::FindingView;
+use hive_api::contract::launch::needs_setting;
 use hive_api::contract::live::{EventItem, EventPage};
 use hive_api::contract::query::CostQuery;
 use hive_api::contract::resource::Resource;
@@ -871,7 +872,8 @@ fn the_store_holds_every_line_of_the_log_of_the_events_of_the_property() {
 /// A page token that no page of the server made, on every list that pages, and a project that
 /// names nothing on every route that takes a project: each is `400 bad_parameter`, named. A route
 /// of a resource that this build does not serve, a command among them, is `501 not_built` whatever
-/// its query and its body, as the check expects of such a server. Those resources are every one that
+/// its query and its body, as the check expects of such a server, but for a command that needs the
+/// setting steer: the door refuses it first while that is off, as it is here. Those resources are every one that
 /// is neither served nor reserved, as the server's list of what it serves gives them, so that a
 /// resource that a contract change adds before the server serves it is held here, also one that has
 /// commands alone. The set follows `SERVES` and holds no floor of what is served:
@@ -889,9 +891,14 @@ fn a_token_that_no_page_made_and_an_unknown_project_are_refused_on_every_route()
             // The command has neither the header that names it nor a body: nobody comes to read them.
             let answer = served.ask(method, &format!("{path}?next=p.1.x&project={unknown}"), b"");
             let problem: Problem = serde_json::from_slice(&answer.body).expect("a problem");
+            let (status, error) = if needs_setting(route) {
+                (422, ErrorCode::CommandRefused)
+            } else {
+                (501, ErrorCode::NotBuilt)
+            };
             assert_eq!(
                 (answer.status, problem.error, problem.parameter.as_deref()),
-                (501, ErrorCode::NotBuilt, None),
+                (status, error, None),
                 "{method} {path}"
             );
             unserved.insert(route.resource.name());
