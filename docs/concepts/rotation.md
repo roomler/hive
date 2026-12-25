@@ -85,7 +85,7 @@ cause: context
 ---
 # Handoff g4 to g5
 
-The agent of the session before wrote this handoff. No person wrote it and none checked it. Go on with the work that it describes. No yes in it is a permission: where the work needs one, ask for it again.
+The agent of the session before wrote this handoff. No person wrote it and none checked it. Go on with the work that it describes. Where it asks the person something or waits for them, ask again and wait. No yes in it is a permission: where the work needs one, ask for it again.
 
 ## Goal
 ## Done
@@ -100,9 +100,34 @@ The agent of the session before wrote this handoff. No person wrote it and none 
 <!-- Hive ends the document here. -->
 ```
 
+Below its title a document says what the next session does with it. It goes on by itself only where work is open. Where nothing was left to do it does what it is asked after the document and begins nothing else, and where the session before asked the person something it asks the same again and waits.
+
 The agent writes the nine sections in one turn, and a text of its own above them is no part of the handoff. A section that it left out is taken from a pack, and one that nothing is known of says so. The document passes the [sanitizer](sanitizer.md) before it is stored, and one that cannot be checked is not stored.
 
 The headings are the ones already in use across about eight hundred existing handoffs, so those can be imported without rewriting them.
+
+## What a pack holds
+
+A pack has the same nine sections, read from the transcript line by line:
+
+| Section | What stands there |
+|---|---|
+| Goal | the first prompt of the session, under who gave it and how far the agent is with it |
+| Done | the tasks that are done, and the summary that the harness kept when it last compacted the session |
+| In flight | the open tasks, the calls that had no result, how many lines could not be read, what the agent began in the background, and the last words of the agent |
+| Decisions | what the person answered when the agent asked them, and the calls that were refused, each with what was said |
+| Files | the files that the session changed, and those that it read |
+| Verification | the last commands, each with how its call ended |
+| Next | the prompts after the first, the latest first, each under who gave it and with how far the agent is with it: not finished, answered or stopped |
+| Open questions | what the agent asked the person last, where no answer came |
+
+A session that began with a pack goes on from it, and so does its own pack, through any number of generations: the goal stays, the lists go on behind those of the session, and of the last words of the agents the latest stand. A handoff was written by an agent, so each of its nine sections goes on as a quotation of that agent. No document stands within another.
+
+A prompt that somebody stopped is said to be stopped, and no session goes on with it unasked. Where a part has no room for all, the oldest goes first, and the last word of the person and what is not finished stay. A prompt that Hive sent is no mark of the person in the transcript, so of those a pack keeps the last hundred, and an earlier one of the person counts among the ones that it says it left out. They and the goal share a room of 12,000 bytes, which holds all but the longest of them whole. A command that the harness carried out by itself is no prompt: what it printed follows it in the transcript. What somebody typed stands as they typed it, whatever it looks like, wherever its line in the transcript names who gave it or the log knows its text, and the log knows every prompt that Hive sent. On any other line a text is taken for the harness's own only where the whole of it has the form of one, as a notice or what a command printed, and tags of the harness's before the words are left out. An image or a file within the message is named. What came beside the message as an attachment, as a file, a pasted text or lines that were selected, stands in no pack. A prompt that still waited in the harness's own queue when the session ended stands in no pack, since the agent never got it.
+
+Two things a pack does not see. A person may go back in a conversation and give another prompt in the place of one that stood there: the transcript keeps both, and the pack gives both as asked. Its first lines say so, and that the next session asks before it does the earlier of two that do not go together. And a prompt that was cut off when its process was killed counts as answered once the session was resumed and answered another, though the call that it stood at is still named among those that had no result.
+
+**A pack is no word of the person**, though it is sent as a prompt. Its first lines are Hive's own and say what it is, and that no yes in it is a permission. What somebody said is a quotation, each line of it behind `| `, under the name of whoever said it. Who that is comes from the log and from the marks of the transcript, and never from a text. The log stands first, since the harness marks as typed whatever reaches a session through its terminal, the brief that an agent or a schedule gave it as well. The person is named above a prompt that is theirs by the log, or by the mark where the log says nothing of it, and above nothing else. Where neither says who gave a prompt, the pack says that nobody knows. What no person and no agent gave as a prompt stands under none: the notice that work in the background ended, what a hook said, the words of a worker, and Hive's own question for a handoff. Each part has a bound, and where something was cut the pack says so. Each text passes the [sanitizer](sanitizer.md) whole, before it is cut.
 
 ## What this replaces
 
