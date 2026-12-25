@@ -71,6 +71,7 @@ use crate::cli::out::text::printable;
 use crate::cli::statusline::HARNESS;
 use crate::cli::{open, tui::remember};
 use crate::daemon::launched::{keeper, part};
+use crate::daemon::launching::off;
 use crate::daemon::lock::NotTaken;
 use crate::daemon::logs::Rotation;
 use crate::daemon::{
@@ -189,6 +190,9 @@ static HOME: &[Made] = &[
     }),
     is_told(starting::STARTING_FILE, |_, bytes| {
         told::object(bytes, &["made", "process", "step"])
+    }),
+    is_told(off::OFF_FILE, |_, bytes| {
+        told::object(bytes, &["again", "made", "process", "why"])
     }),
     is_told(hook_key::FILE, |_, bytes| {
         told::object(bytes, &["key", "port"])

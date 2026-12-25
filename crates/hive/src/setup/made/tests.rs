@@ -17,6 +17,8 @@ const MADE: &[&str] = &[
     "daemon.json.new",
     "starting.json",
     "starting.json.new",
+    "launched-off.json",
+    "launched-off.json.new",
     "hook-key.json",
     "hook-key.json.new",
     "watch.json",
@@ -162,6 +164,8 @@ fn real(path: &str) -> Option<Vec<u8>> {
         r#"{"port":4242,"process":7,"started_at":"2030-01-01T00:00:00.000Z"}"#.to_owned()
     } else if is("starting.json") {
         r#"{"made":8,"process":7,"step":"opens"}"#.to_owned()
+    } else if is("launched-off.json") {
+        r#"{"again":false,"made":8,"process":7,"why":"the store failed"}"#.to_owned()
     } else if is("hook-key.json") {
         r#"{"key":null,"port":4242}"#.to_owned()
     } else if is("watch.json") {

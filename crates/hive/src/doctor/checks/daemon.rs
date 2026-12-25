@@ -12,7 +12,10 @@
 //!   start it again, which would begin the whole start again. `web` and `roundtrip` skip. Of a
 //!   daemon with nothing else to say, how often no rule answered an ask of it in the last days
 //!   (`daemon/ruled/late.rs`): a `warn` that names each point with its count, those after which the
-//!   call went on apart from those after which it was refused.
+//!   call went on apart from those after which it was refused. Of a daemon whose part that holds the
+//!   launched sessions did not start (`daemon/launching/off.rs`): a `warn` that says why, beside what
+//!   else it found, since the daemon serves on without that part: until its next start, or until the
+//!   folder of the sessions lists where that is the reason, for which the daemon asks it again by itself.
 //! - `web`: `GET /` of the daemon answers 200 with an HTML page, the embedded web UI (block
 //!   B17). A `404` is a build without the web UI, a `warn` that says so. `skip` where `daemon`
 //!   failed.
@@ -48,6 +51,7 @@ use super::{Given, needs};
 use crate::cli::client::{Answered, Client, NotTheDaemon};
 use crate::daemon::home::{HOME_VAR, NotOwn};
 use crate::daemon::hub::HOOKS;
+use crate::daemon::launching::off;
 use crate::daemon::ruled::late;
 use crate::daemon::starting;
 use crate::doctor::machine::CHILD_MOST;
@@ -227,7 +231,7 @@ pub fn daemon(given: &Given<'_>, done: &[Check]) -> Check {
         );
     }
     if installation.build != given.hive {
-        return Check::warn(
+        let another = Check::warn(
             Id::Daemon,
             format!(
                 "the daemon of the home answers with its proof, and is of the build {}, where this program is of {}",
@@ -235,12 +239,37 @@ pub fn daemon(given: &Given<'_>, done: &[Check]) -> Check {
             ),
             "start the daemon of the installed program with hive daemon restart",
         );
+        return without_a_part(given, another);
     }
     let says = format!(
         "the daemon of the home answers with its proof: build {}, API {major}.{revision}",
         installation.build
     );
-    unanswered(given, says)
+    without_a_part(given, unanswered(given, says))
+}
+
+/// `found`, the finding of a daemon that answers as it should, or a `warn` that says beside it why the
+/// part that holds the launched sessions is off, where it is.
+fn without_a_part(given: &Given<'_>, found: Check) -> Check {
+    let Some(off::Said { why, again }) = off::said(&given.home) else {
+        return found;
+    };
+    let mend = if again {
+        "mend the folder sessions of the home, which the daemon asks again twice a minute: once it lists, the part starts by itself"
+    } else {
+        "mend what it names and what the other checks name, such as the database, and start the daemon again with hive daemon restart"
+    };
+    Check::warn(
+        Id::Daemon,
+        format!(
+            "{}. The part of the daemon that holds the sessions that Hive launched did not start: {why}",
+            found.says
+        ),
+        match found.advice {
+            Some(advice) => format!("{mend}; {advice}"),
+            None => mend.to_owned(),
+        },
+    )
 }
 
 /// The finding of a daemon that answers as it should, as `says` tells it, with what the home counts
@@ -517,6 +546,48 @@ mod tests {
         let unread = found();
         assert_eq!(unread.state, State::Pass, "{unread:?}");
         assert!(unread.says.contains("does not read"), "{unread:?}");
+    }
+
+    /// A daemon whose part of the launched sessions is off warns with the reason, beside what else it
+    /// found, and one whose word is of a daemon that is gone warns of nothing.
+    #[test]
+    fn a_daemon_without_its_part_warns_with_the_reason() {
+        let home = hive_testkit::runner::home::Home::new("doctor-part-off").expect("a home");
+        let machine = Fake::in_folder(home.folder());
+        let given = machine.given(home.folder());
+        let answers = Check::pass(Id::Daemon, "it answers");
+        assert_eq!(without_a_part(&given, answers.clone()), answers);
+        let this = crate::daemon::sources::process(std::process::id()).expect("this process");
+        let write = |made: u64, again: bool| {
+            let word = serde_json::json!({
+                "process": this.id, "made": made, "why": "database disk image is malformed",
+                "again": again,
+            });
+            let file = home.folder().join(off::OFF_FILE);
+            crate::daemon::home::write_own(&file, word.to_string().as_bytes())
+                .expect("the word is written");
+        };
+        write(this.made, false);
+        let warns = without_a_part(&given, answers.clone());
+        assert_eq!(warns.state, State::Warn, "{warns:?}");
+        assert!(warns.says.starts_with("it answers. "), "{warns:?}");
+        assert!(
+            warns.says.ends_with("database disk image is malformed"),
+            "{warns:?}"
+        );
+        let late = Check::warn(Id::Daemon, "asks went on", "give it less to do");
+        let both = without_a_part(&given, late);
+        assert!(both.says.starts_with("asks went on. "), "{both:?}");
+        let advice = both.advice.expect("an advice");
+        assert!(advice.contains("hive daemon restart"), "{advice}");
+        assert!(advice.ends_with("give it less to do"), "{advice}");
+        write(this.made, true);
+        let advice = without_a_part(&given, answers.clone()).advice;
+        let advice = advice.expect("an advice");
+        assert!(advice.starts_with("mend the folder sessions"), "{advice}");
+        assert!(!advice.contains("restart"), "{advice}");
+        write(this.made ^ 1, false);
+        assert_eq!(without_a_part(&given, answers.clone()), answers);
     }
 
     #[test]
