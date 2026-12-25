@@ -590,7 +590,7 @@ fn steering(on: bool) -> Hubbed {
 
 /// The commands of a session go to what the part that holds the sessions gave the hub, while the
 /// setting steer is on, and to nothing while it is off. The other routes of the sessions stay the
-/// server's.
+/// server's, and a message, which needs the setting too, is no command of a session.
 #[test]
 fn the_commands_of_a_session_go_to_the_part_that_holds_them_while_steer_is_on() {
     let given = |hubbed: &mut Hubbed, texts: Vec<String>| {
@@ -646,6 +646,13 @@ fn the_commands_of_a_session_go_to_the_part_that_holds_them_while_steer_is_on() 
         ran.load(Ordering::SeqCst),
         0,
         "a read of the sessions reached the commands"
+    );
+    let message = ask(&mut on, "POST", "/v1/messages");
+    assert_eq!(message.status, 501, "a message has no part yet");
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        0,
+        "a message reached the commands of a session"
     );
 }
 

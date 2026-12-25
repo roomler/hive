@@ -347,6 +347,9 @@ fn values_of(hub: &mut Hub<SqliteStore>) -> BTreeMap<&'static str, Vec<String>> 
         ("handle", items_of(hub, "/v1/secrets", &["handle"])),
         ("project", items_of(hub, "/v1/projects", &["project"])),
         ("node", items_of(hub, "/v1/nodes", &["node"])),
+        ("task", items_of(hub, "/v1/tasks?limit=1000", &["task"])),
+        // Only commands name one, and their empty body is refused before the line is looked for.
+        ("line", Vec::new()),
         ("name", names),
         ("kind", kinds),
         ("ended_since", ends),

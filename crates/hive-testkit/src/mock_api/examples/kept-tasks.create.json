@@ -1,0 +1,39 @@
+{
+  "route": "kept-tasks.create",
+  "log": "seed",
+  "request": {
+    "method": "POST",
+    "target": "/v1/kept-tasks",
+    "body": {
+      "checklist": [
+        {
+          "by": {
+            "command": "cargo test",
+            "kind": "script"
+          },
+          "text": "The tests pass."
+        },
+        {
+          "by": {
+            "kind": "person"
+          },
+          "text": "It opens in a spreadsheet."
+        }
+      ],
+      "description": null,
+      "owner": null,
+      "run": "01a24a94-de80-7006-8001-000000000000",
+      "ticket": null,
+      "title": "Write the export"
+    }
+  },
+  "answer": {
+    "status": 501,
+    "body": {
+      "cursor": null,
+      "error": "not_built",
+      "message": "This server does not serve the resource kept-tasks yet: GET /v1/installation names those that it serves.",
+      "parameter": null
+    }
+  }
+}

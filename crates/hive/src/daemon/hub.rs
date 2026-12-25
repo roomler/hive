@@ -501,8 +501,8 @@ pub struct Hub<S: Store> {
     /// The crates that serve resources beside the server of phase 1 (`parts::serves`).
     serves: Vec<Box<dyn Serve>>,
     /// What answers the commands of the sessions that Hive launched, by the ids of their routes
-    /// ([`launch::COMMANDS`]), once the part that holds those sessions gave it (`served.rs`, A part
-    /// that controls sessions).
+    /// (those of [`launch::COMMANDS`] but [`launch::MESSAGE`]), once the part that holds those
+    /// sessions gave it (`served.rs`, A part that controls sessions).
     steered: Option<Box<dyn Serve>>,
     /// The resources of the server of phase 1 whose routes go to the `Serve` that names them all
     /// the same: none but in a test of `served.rs`, where a route of phase 1 stands in for the
@@ -3694,7 +3694,8 @@ where
     /// The `Serve` that answers what `reached` reaches (`served.rs`), and its route: the one that names
     /// its resource, where the server of phase 1 does not serve that resource or a test handed it to a
     /// `Serve`. A command of a session is answered by the part that holds the sessions, once it runs,
-    /// and the other routes of their resource stay the server's. `None` for any other route, and where
+    /// and the other routes of their resource stay the server's. A message of an agent needs the setting
+    /// steer as those commands do, and is none of them. `None` for any other route, and where
     /// no `Serve` names it that stands with the setting steer as it is.
     fn served_by(&self, reached: &Reached<'_>) -> Option<(&dyn Serve, &'static Route)> {
         let (Reached::Credential { route, .. } | Reached::Code { route, .. }) = reached else {
@@ -3702,6 +3703,7 @@ where
         };
         if let (Reached::Credential { .. }, Some(steered)) = (reached, &self.steered)
             && launch::COMMANDS.contains(&route.id)
+            && route.id != launch::MESSAGE
         {
             return Some((steered.as_ref(), *route));
         }
@@ -7852,6 +7854,7 @@ mod tests {
     use hive_api::contract::document::document;
     use hive_api::contract::door::{Door, Token};
     use hive_api::contract::error::{ErrorCode, Problem};
+    use hive_api::contract::launch;
     use hive_api::contract::resource::Resource;
     use hive_api::contract::routes::ROUTES;
     use hive_api::contract::views::{
@@ -9939,7 +9942,8 @@ mod tests {
     }
 
     /// A route of a resource that neither the server of phase 1 nor a crate that the daemon names
-    /// serves answers `501 not_built`, and a route of one that either serves does not.
+    /// serves answers `501 not_built`, and a route of one that either serves does not. A message is
+    /// refused before that, as it needs the setting steer, which is off here.
     #[test]
     fn a_route_that_is_not_served_is_not_built() {
         let clock = Arc::new(SimulatedClock::new(start()));
@@ -9962,9 +9966,14 @@ mod tests {
                     "{method} {path} is a route of a resource that the daemon serves"
                 );
             } else {
+                let refused = if route.id == launch::MESSAGE {
+                    (422, ErrorCode::CommandRefused)
+                } else {
+                    (501, ErrorCode::NotBuilt)
+                };
                 assert_eq!(
                     (answer.status, code(&answer)),
-                    (501, Some(ErrorCode::NotBuilt)),
+                    (refused.0, Some(refused.1)),
                     "{method} {path} is a route of a resource that the daemon does not serve"
                 );
             }
@@ -10047,7 +10056,8 @@ mod tests {
                 &route.example_path(),
                 b"",
             );
-            if answer.status != 501 {
+            // A message is refused while the setting steer is off, whether or not anybody serves it.
+            if answer.status != 501 && route.id != launch::MESSAGE {
                 answered.insert(route.resource);
             }
         }
@@ -10122,7 +10132,8 @@ mod tests {
                 &route.example_path(),
                 b"",
             );
-            if answer.status != 501 {
+            // A message is refused while the setting steer is off, whether or not anybody serves it.
+            if answer.status != 501 && route.id != launch::MESSAGE {
                 answered.insert(route.resource);
             }
         }

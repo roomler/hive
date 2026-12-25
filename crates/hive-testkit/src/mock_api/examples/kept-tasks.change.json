@@ -1,0 +1,32 @@
+{
+  "route": "kept-tasks.change",
+  "log": "seed",
+  "request": {
+    "method": "POST",
+    "target": "/v1/kept-tasks/019af463-8f9b-7008-8203-040506070809/change",
+    "body": {
+      "checklist": [
+        {
+          "line": "019af463-8f9b-7009-8203-040506070809"
+        },
+        {
+          "by": {
+            "kind": "agent"
+          },
+          "text": "The changelog says it."
+        }
+      ],
+      "seen": "019af463-8f9b-7008-8203-040506070809",
+      "status": "in_review"
+    }
+  },
+  "answer": {
+    "status": 501,
+    "body": {
+      "cursor": null,
+      "error": "not_built",
+      "message": "This server does not serve the resource kept-tasks yet: GET /v1/installation names those that it serves.",
+      "parameter": null
+    }
+  }
+}

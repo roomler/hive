@@ -1,0 +1,20 @@
+{
+  "route": "kept-tasks.untick",
+  "log": "seed",
+  "request": {
+    "method": "POST",
+    "target": "/v1/kept-tasks/019af463-8f9b-7008-8203-040506070809/lines/019af463-8f9b-7009-8203-040506070809/untick",
+    "body": {
+      "tick": "019af463-8f9b-7008-8203-040506070809"
+    }
+  },
+  "answer": {
+    "status": 501,
+    "body": {
+      "cursor": null,
+      "error": "not_built",
+      "message": "This server does not serve the resource kept-tasks yet: GET /v1/installation names those that it serves.",
+      "parameter": null
+    }
+  }
+}

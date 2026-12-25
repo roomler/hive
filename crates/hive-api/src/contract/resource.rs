@@ -90,6 +90,12 @@ pub enum Resource {
     /// served by a server that writes the order into the accounts file.
     #[serde(rename = "account-order")]
     AccountOrder,
+    /// The commands of the tasks that Hive keeps, and the words of a task (phase 2): built, and served by a
+    /// server that keeps them.
+    #[serde(rename = "kept-tasks")]
+    KeptTasks,
+    /// The messages between agents (phase 2): built, and served by a server that delivers them.
+    Messages,
     /// A resource that this build does not know, from a later revision. It has no path, and a
     /// server never names it.
     #[serde(other)]
@@ -99,7 +105,7 @@ pub enum Resource {
 impl Resource {
     /// Every resource that this build knows, served and reserved. [`Resource::Other`] is none of
     /// them.
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 29] = [
         Self::Installation,
         Self::Actor,
         Self::Projects,
@@ -127,6 +133,8 @@ impl Resource {
         Self::ProjectMoves,
         Self::Templates,
         Self::AccountOrder,
+        Self::KeptTasks,
+        Self::Messages,
     ];
 
     /// The name of the resource in the path, which is also its name on the wire.
@@ -159,6 +167,8 @@ impl Resource {
             Self::ProjectMoves => "project-moves",
             Self::Templates => "templates",
             Self::AccountOrder => "account-order",
+            Self::KeptTasks => "kept-tasks",
+            Self::Messages => "messages",
             Self::Other => "other",
         }
     }
@@ -173,7 +183,9 @@ impl Resource {
             | Self::Budgets
             | Self::Titles
             | Self::ProjectMoves
-            | Self::AccountOrder => Some(2),
+            | Self::AccountOrder
+            | Self::KeptTasks
+            | Self::Messages => Some(2),
             Self::Schedules | Self::Templates => Some(3),
             Self::Search => Some(5),
             Self::Other => None,
@@ -183,7 +195,8 @@ impl Resource {
 
     /// Whether this build holds the routes of the resource: every resource of phase 1, and those of
     /// later phases that are built, `inbox`, `secrets`, `transcripts`, `budgets`,
-    /// `titles`, `project-moves` and `account-order` of phase 2, and `templates` of phase 3.
+    /// `titles`, `project-moves`, `account-order`, `kept-tasks` and `messages` of phase 2, and `templates` of
+    /// phase 3.
     pub fn built(self) -> bool {
         self.phase() == Some(1)
             || matches!(
@@ -196,6 +209,8 @@ impl Resource {
                     | Self::ProjectMoves
                     | Self::Templates
                     | Self::AccountOrder
+                    | Self::KeptTasks
+                    | Self::Messages
             )
     }
 
@@ -248,7 +263,9 @@ mod tests {
             | Resource::Titles
             | Resource::ProjectMoves
             | Resource::Templates
-            | Resource::AccountOrder => true,
+            | Resource::AccountOrder
+            | Resource::KeptTasks
+            | Resource::Messages => true,
             Resource::Other => false,
         }
     }
@@ -322,7 +339,9 @@ mod tests {
                 "titles",
                 "project-moves",
                 "templates",
-                "account-order"
+                "account-order",
+                "kept-tasks",
+                "messages"
             ]
         );
         for resource in Resource::ALL.into_iter().filter(|r| r.built()) {

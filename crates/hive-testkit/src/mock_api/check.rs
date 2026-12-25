@@ -98,10 +98,11 @@
 //! server names and holds the routes of `secrets` to `501 not_built` on it. The same holds for
 //! `transcripts` and `budgets`, unless the mock was started with them (`Options::transcripts`,
 //! `Options::budgets`): the seed log holds no conversation, and a command that sets a budget would
-//! write. The mock leaves `project-moves`, `templates` and `account-order` out as well: its log holds
-//! no project that moved, it reads no file that declares a template, and the commands on the order
-//! would write. So the check asks their door, their paths and their refusals on a server that names
-//! them, and the tests of each server hold their answers.
+//! write. The mock leaves `project-moves`, `templates`, `account-order`, `kept-tasks` and `messages`
+//! out as well: its log holds no project that moved and no task, it reads no file that declares a
+//! template, and the commands on the order, on a task and of a message would write. So the check asks
+//! their door, their paths and their refusals on a server that names them, and the tests of each server
+//! hold their answers.
 //!
 //! A server built further than the mock names a resource of a later phase that the mock leaves
 //! out, as `secrets` once the daemon serves the vault, and `budgets` once it sets one. The example
@@ -114,7 +115,7 @@
 //! any resource that a server names, and the tests of the server hold its answers.
 //!
 //! No server of this build turns the setting steer on, so the check holds the four commands of a
-//! session to `422 command_refused`, which the door gives before their path, their query and their
+//! session, and the one that sends a message to an agent, to `422 command_refused`, which the door gives before their path, their query and their
 //! body ([`hive_api::contract::launch`]).
 //!
 //! A server that leaves a resource out passes the check, so the check alone does not hold that a
@@ -189,7 +190,7 @@
 //! the conversations.
 //!
 //! Each bound stands a route above the count of a server that names the conversations. The first,
-//! 11,654, stands 126 above 11,528: a list that pages and narrows asks about as many as the route
+//! 12,105, stands 126 above 11,979: a list that pages and narrows asks about as many as the route
 //! of the router, which asks 126 by a count of the requests of a run on its path and on the paths
 //! near it, 21 of them pages of the walks of its narrowed lists. The second, 2,283, stands the same
 //! 126 above 2,157: a route opens at most one connection for each request that it asks, where each
@@ -208,8 +209,9 @@
 //! of which the mock serves nothing, raised the first by 75. The route of the titles raised the two
 //! bounds by 81 and 1, to a route above what a run then asked and opened. The two routes of the
 //! projects that moved, of which the mock serves nothing, raised the first by 148, the two of the
-//! templates, of which it serves nothing either, by 150, and the two of the order of the accounts, of
-//! which it serves nothing either, by 148 again.
+//! templates, of which it serves nothing either, by 150, the two of the order of the accounts, of
+//! which it serves nothing either, by 148 again, and the six of the tasks that Hive keeps and of the
+//! messages, of which it serves nothing either, by 451.
 //!
 //! # The place of an ended stream
 //!
@@ -272,6 +274,7 @@ use hive_api::contract::findings::{FindingPage, FindingView};
 use hive_api::contract::inbox::{
     DeclaredRules, InboxItemView, InboxPage, ItemWords, RulePage, RulesRefused, SpelledRules,
 };
+use hive_api::contract::kept_tasks::{TaskAccepted, TaskWords};
 use hive_api::contract::live::{
     self as live, CONTENT_TYPE, CaughtUp, EventItem, EventPage, Frame, LAST_EVENT_ID, Reset,
     ResetReason, STREAMS_MOST,
@@ -306,7 +309,7 @@ const UNKNOWN_CURSOR: &str = "check-unknown.0";
 /// connections of a run"): one for each request and stream, which a server that keeps no
 /// connection takes. It stands a route above what a run asks of the mock, and each route that the
 /// check gains raises it by what that route asks.
-pub const RUN_CONNECTIONS_MOST: u64 = 11_654;
+pub const RUN_CONNECTIONS_MOST: u64 = 12_105;
 
 /// The most connections that one run of the check opens against a server of the seed log that
 /// keeps the contract and keeps a connection wherever a request lets it, as the mock does,
@@ -2954,7 +2957,11 @@ pub fn held_to_route(example: &Example) -> Result<(), String> {
         | "inbox.rules.confirm"
         | "templates.confirm"
         | "account-order.set"
-        | "account-order.skip" => through::<Accepted>(&body),
+        | "account-order.skip"
+        | "kept-tasks.change"
+        | "kept-tasks.tick"
+        | "kept-tasks.untick"
+        | "messages.send" => through::<Accepted>(&body),
         "inbox.list" => through::<InboxPage>(&body),
         "inbox.get" => through::<One<InboxItemView>>(&body),
         "inbox.words" => through::<One<ItemWords>>(&body),
@@ -2962,6 +2969,8 @@ pub fn held_to_route(example: &Example) -> Result<(), String> {
         "inbox.rules.declared" => through::<One<DeclaredRules>>(&body),
         "transcripts.get" => through::<TranscriptPage>(&body),
         "titles.list" => through::<TitlePage>(&body),
+        "kept-tasks.create" => through::<TaskAccepted>(&body),
+        "kept-tasks.words" => through::<One<TaskWords>>(&body),
         "project-moves.list" => through::<MovePage>(&body),
         "project-moves.confirm" => through::<MoveAccepted>(&body),
         "templates.list" => through::<One<DeclaredTemplates>>(&body),
@@ -3142,6 +3151,9 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
         })
         .unwrap_or_default();
     let turned: Vec<_> = listed.iter().rev().copied().collect();
+    // A task and a line of it, which no log of the mock holds.
+    let task = "019af463-8f9b-7008-8203-040506070809";
+    let line = "019af463-8f9b-7009-8203-040506070809";
     let post = |target: &str, body: Option<Value>| ExampleRequest {
         method: "POST".to_owned(),
         target: target.to_owned(),
@@ -3380,6 +3392,71 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
                     "account": listed.first(),
                     "skipped": true,
                     "until": "2026-12-06T11:00:00.000Z",
+                })),
+            ),
+        ),
+        // The commands of a task, its words, and a message, none of which the mock serves: its log
+        // holds no task, and it writes nothing.
+        (
+            "kept-tasks.create",
+            post(
+                "/v1/kept-tasks",
+                Some(serde_json::json!({
+                    "run": run("ep-7"),
+                    "title": "Write the export",
+                    "description": null,
+                    "owner": null,
+                    "checklist": [
+                        { "text": "The tests pass.", "by": { "kind": "script", "command": "cargo test" } },
+                        { "text": "It opens in a spreadsheet.", "by": { "kind": "person" } },
+                    ],
+                    "ticket": null,
+                })),
+            ),
+        ),
+        (
+            "kept-tasks.change",
+            post(
+                &format!("/v1/kept-tasks/{task}/change"),
+                Some(serde_json::json!({
+                    "seen": task,
+                    "status": "in_review",
+                    "checklist": [
+                        { "line": line },
+                        { "text": "The changelog says it.", "by": { "kind": "agent" } },
+                    ],
+                })),
+            ),
+        ),
+        (
+            "kept-tasks.tick",
+            post(
+                &format!("/v1/kept-tasks/{task}/lines/{line}/tick"),
+                Some(serde_json::json!({
+                    "seen": task,
+                    "evidence": { "kind": "verifier", "review": "Nothing severe." },
+                })),
+            ),
+        ),
+        (
+            "kept-tasks.untick",
+            post(
+                &format!("/v1/kept-tasks/{task}/lines/{line}/untick"),
+                Some(serde_json::json!({ "tick": task })),
+            ),
+        ),
+        (
+            "kept-tasks.words",
+            get(format!("/v1/kept-tasks/{task}/words")),
+        ),
+        (
+            "messages.send",
+            post(
+                "/v1/messages",
+                Some(serde_json::json!({
+                    "to": agent("editor-1"),
+                    "message": "nudge",
+                    "text": "Go on with the next file.",
                 })),
             ),
         ),
@@ -3761,7 +3838,9 @@ mod tests {
                 "titles",
                 "project-moves",
                 "templates",
-                "account-order"
+                "account-order",
+                "kept-tasks",
+                "messages"
             ]),
             "the check says which resources it left out, by their names, so that the test of a server holds them to those that it is not built for yet (Asked::unserved)"
         );
@@ -3787,7 +3866,9 @@ mod tests {
                 "budgets",
                 "project-moves",
                 "templates",
-                "account-order"
+                "account-order",
+                "kept-tasks",
+                "messages"
             ])
         );
         for (route, param) in [
@@ -3829,7 +3910,14 @@ mod tests {
         );
         assert_eq!(
             asked.unserved,
-            BTreeSet::from(["account-order", "project-moves", "secrets", "templates"])
+            BTreeSet::from([
+                "account-order",
+                "kept-tasks",
+                "messages",
+                "project-moves",
+                "secrets",
+                "templates"
+            ])
         );
         let opened = api.accepted();
         assert!(
@@ -4282,13 +4370,14 @@ mod tests {
                         | Resource::ProjectMoves
                         | Resource::Templates
                         | Resource::AccountOrder
+                        | Resource::KeptTasks
                 )
             })
             .map(|route| route.id)
             .collect();
         assert_eq!(
             left, left_out,
-            "the examples that the mock answers 501 not_built are those of secrets, transcripts, budgets, titles, project-moves, templates and account-order, which it leaves out"
+            "the examples that the mock answers 501 not_built are those of secrets, transcripts, budgets, titles, project-moves, templates, account-order and kept-tasks, which it leaves out: the command of messages is refused before that, as steer is off"
         );
     }
 
@@ -4667,14 +4756,14 @@ mod tests {
             );
             // The mock serves no resource of a later phase but those of LATER, so the example of
             // another such route is the 501 of a server that does not serve it. A command of a
-            // session is refused by every server of this build, which holds the setting steer off,
-            // so its example is that 422.
-            let shown_status = if route.resource.phase() != Some(1)
+            // session, and that of a message, is refused by every server of this build, which holds the
+            // setting steer off, so its example is that 422.
+            let shown_status = if hive_api::contract::launch::needs_setting(route) {
+                422
+            } else if route.resource.phase() != Some(1)
                 && !crate::mock_api::LATER.contains(&route.resource)
             {
                 501
-            } else if hive_api::contract::launch::needs_setting(route) {
-                422
             } else {
                 route.answer.status()
             };

@@ -51,8 +51,10 @@ use super::inbox::{
     AnswerRequest, ConfirmRulesRequest, DeclaredRules, DeferRequest, InboxItemView, InboxPage,
     ItemWords, RulePage,
 };
+use super::kept_tasks::{ChangeTask, CreateTask, TaskAccepted, TaskWords, TickLine, UntickLine};
 use super::launch::{LaunchBody, PromptBody};
 use super::live::{EventItem, EventPage, FRAMES, FrameKind};
+use super::messages::SendMessage;
 use super::project_moves::{ConfirmMove, MoveAccepted, MovePage};
 use super::query::{
     AgentsQuery, BadParameter, CostQuery, EventsQuery, FindingsQuery, FromPairs, InboxQuery,
@@ -290,6 +292,20 @@ const HANDLE: PathParam = PathParam {
     what: "a handle of the vault, percent-encoded as one segment",
     example: "vault%3Aclient%2Freports-db",
 };
+/// The parameter `task` of a path.
+const TASK: PathParam = PathParam {
+    name: "task",
+    what: "the id of a task",
+    example: "019af463-8f9b-7008-8203-040506070809",
+};
+
+/// The parameter `line` of a path.
+const LINE: PathParam = PathParam {
+    name: "line",
+    what: "the id of a line of the checklist of a task",
+    example: "019af463-8f9b-7009-8203-040506070809",
+};
+
 /// What a command can be refused with, beside the refusals of the door: the body, and the rules of
 /// [`super::command`].
 const COMMAND: &[ErrorCode] = &[
@@ -984,6 +1000,84 @@ pub const ROUTES: &[Route] = &[
         summary: "Leaves an account of the person out of the order until a time or until the person takes it back, or takes that back, and records it as account.skip_set. It is the person's alone: a command that a process of a session sends is refused, 422 command_refused.",
     },
     Route {
+        id: "kept-tasks.create",
+        method: Method::Post,
+        path: "/v1/kept-tasks",
+        resource: Resource::KeptTasks,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<NoQuery>(),
+        request: Some(schema::<CreateTask>),
+        answer: Answer::AcceptedWith(schema::<TaskAccepted>),
+        errors: COMMAND,
+        summary: "Makes a task that Hive keeps, with its checklist of 50 lines at the most, and records it as task.created. It is todo, and the answer names it. A line that names a script starts nothing by being written. A process of a session acts as its agent, in its own run alone. What the sender may not do, an unknown run or owner, and a text in which the sanitizer finds a secret are refused, 422 command_refused, and nothing is kept.",
+    },
+    Route {
+        id: "kept-tasks.change",
+        method: Method::Post,
+        path: "/v1/kept-tasks/{task}/change",
+        resource: Resource::KeptTasks,
+        takes: Takes::Credential,
+        path_params: &[TASK],
+        query: Query::of::<NoQuery>(),
+        request: Some(schema::<ChangeTask>),
+        answer: Answer::Accepted,
+        errors: COMMAND_ON_ONE,
+        summary: "Gives a task another title, status, owner or checklist, and records it as task.retitled and task.updated: where it writes both, the answer names the later one. A change whose seen is not the latest event of the task is a conflict. One that would change nothing, one that the sender may not make, one of a task that mirrors a harness's own list, and one with a text in which the sanitizer finds a secret are refused, 422 command_refused. A line that stays and that the checklist does not have is 404 not_found.",
+    },
+    Route {
+        id: "kept-tasks.tick",
+        method: Method::Post,
+        path: "/v1/kept-tasks/{task}/lines/{line}/tick",
+        resource: Resource::KeptTasks,
+        takes: Takes::Credential,
+        path_params: &[TASK, LINE],
+        query: Query::of::<NoQuery>(),
+        request: Some(schema::<TickLine>),
+        answer: Answer::Accepted,
+        errors: COMMAND_ON_ONE,
+        summary: "Ticks a line of a task with its evidence, as the agent that the line names, and records it as task.item_checked. A seen that is no event of the task is a conflict, and so is a line that was ticked, or a task that was taken back from done, after it. A line that seen knew as ticked is refused, 422 command_refused. A line of a script is ticked by the end of its script, and one of the person by their answer to its review in the inbox: both are refused here, 422 command_refused.",
+    },
+    Route {
+        id: "kept-tasks.untick",
+        method: Method::Post,
+        path: "/v1/kept-tasks/{task}/lines/{line}/untick",
+        resource: Resource::KeptTasks,
+        takes: Takes::Credential,
+        path_params: &[TASK, LINE],
+        query: Query::of::<NoQuery>(),
+        request: Some(schema::<UntickLine>),
+        answer: Answer::Accepted,
+        errors: COMMAND_ON_ONE,
+        summary: "Takes the tick of a line back, whoever gave it, and records it as task.item_unchecked. A tick that no longer counts is a conflict. It is the person's alone, and of a task that is not closed: any other is refused, 422 command_refused.",
+    },
+    Route {
+        id: "kept-tasks.words",
+        method: Method::Get,
+        path: "/v1/kept-tasks/{task}/words",
+        resource: Resource::KeptTasks,
+        takes: Takes::Credential,
+        path_params: &[TASK],
+        query: Query::of::<NoQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<One<TaskWords>>),
+        errors: ONE,
+        summary: "The texts of a task, each up to 65536 bytes: its title, its description, and of each line what has to hold, the command of its script and what its tick gives to read. With them the latest event of the task and the tick of each line, which kept-tasks.change and kept-tasks.untick take. It gives no other text of the store, and a process of a session those of its own run alone: a task of another run is 404 not_found for it, and where the server cannot tell the session of a process it is refused, 403 origin_refused.",
+    },
+    Route {
+        id: "messages.send",
+        method: Method::Post,
+        path: "/v1/messages",
+        resource: Resource::Messages,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<NoQuery>(),
+        request: Some(schema::<SendMessage>),
+        answer: Answer::Accepted,
+        errors: COMMAND_ON_ONE,
+        summary: "Sends a message from the agent of the session whose process asks to another agent of its run, and records it as agent.message_sent. The receiver is told that an agent wrote it: it is never the word of the person. 202 says that it is kept, and not that it was read. Past the bound of what waits for its receiver, or of what the two sent each other, and while the installation's setting steer is off, it is refused, 422 command_refused.",
+    },
+    Route {
         id: "codes.make",
         method: Method::Post,
         path: "/v1/codes",
@@ -1207,6 +1301,20 @@ mod tests {
         ("templates.confirm", "POST", "/v1/templates/confirm"),
         ("account-order.set", "POST", "/v1/account-order"),
         ("account-order.skip", "POST", "/v1/account-order/skips"),
+        ("kept-tasks.create", "POST", "/v1/kept-tasks"),
+        ("kept-tasks.change", "POST", "/v1/kept-tasks/{task}/change"),
+        (
+            "kept-tasks.tick",
+            "POST",
+            "/v1/kept-tasks/{task}/lines/{line}/tick",
+        ),
+        (
+            "kept-tasks.untick",
+            "POST",
+            "/v1/kept-tasks/{task}/lines/{line}/untick",
+        ),
+        ("kept-tasks.words", "GET", "/v1/kept-tasks/{task}/words"),
+        ("messages.send", "POST", "/v1/messages"),
         ("codes.make", "POST", "/v1/codes"),
         ("open.redeem", "POST", "/v1/open"),
     ];
@@ -1232,6 +1340,11 @@ mod tests {
         "templates.confirm",
         "account-order.set",
         "account-order.skip",
+        "kept-tasks.create",
+        "kept-tasks.change",
+        "kept-tasks.tick",
+        "kept-tasks.untick",
+        "messages.send",
         "codes.make",
         "open.redeem",
     ];

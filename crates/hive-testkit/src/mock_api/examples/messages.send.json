@@ -1,0 +1,22 @@
+{
+  "route": "messages.send",
+  "log": "seed",
+  "request": {
+    "method": "POST",
+    "target": "/v1/messages",
+    "body": {
+      "message": "nudge",
+      "text": "Go on with the next file.",
+      "to": "01a24a9e-0640-7007-8002-000000000000"
+    }
+  },
+  "answer": {
+    "status": 422,
+    "body": {
+      "cursor": null,
+      "error": "command_refused",
+      "message": "The setting steer of the installation is off, so this server gives no message of an agent to another.",
+      "parameter": null
+    }
+  }
+}

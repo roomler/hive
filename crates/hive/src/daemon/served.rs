@@ -616,7 +616,8 @@ pub trait Write: Send + Sync {
     }
 
     /// Gives the hub what answers the commands of the sessions
-    /// (`hive_api::contract::launch::COMMANDS`). A writer that serves no hub drops it.
+    /// (those of `hive_api::contract::launch::COMMANDS` but `MESSAGE`). A writer that serves no hub
+    /// drops it.
     fn steered_by(&self, commands: Box<dyn Serve>) {
         let _ = commands;
     }
