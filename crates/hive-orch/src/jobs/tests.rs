@@ -168,9 +168,7 @@ fn turn_of(n: u16) -> TurnId {
 fn turn_text(n: u16, millis: i64, ended: bool) -> String {
     let [high, low] = n.to_be_bytes();
     let data = if ended {
-        Data::TurnEnded(turn::Ended {
-            cause: TurnEndCause::Finished {},
-        })
+        Data::TurnEnded(turn::Ended::of(TurnEndCause::Finished {}))
     } else {
         Data::TurnStarted(turn::Started { harness_id: None })
     };
