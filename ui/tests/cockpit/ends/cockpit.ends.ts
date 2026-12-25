@@ -447,7 +447,9 @@ test("every control is reached with the keyboard in the order of the page, with 
     // The foot of Needs you has a button more where files declare standing rules, once those are read.
     await tab.wait(".cockpit:not(:has(.standing[aria-busy=true]))");
     const rules = (await tab.texts(".cockpit .panel.needs .standing > button")).map((name) => `button ${name}`);
-    const controls = ["link Skip to the tab", "button projects: all", ...links, ...rules, ...ended];
+    // The foot of Runs has one where a session may be started from the Cockpit.
+    const starts = (await tab.texts(".cockpit .panel.runs .new-session > button")).map((name) => `button ${name}`);
+    const controls = ["link Skip to the tab", "button projects: all", ...links, ...rules, ...ended, ...starts];
     // WebKit off Linux may walk the buttons and the boxes alone, as Safari does where the person
     // did not ask for every item: its walk then holds every control of the page but the links.
     const want = browser.walksLinks ? controls : controls.filter((control) => !control.startsWith("link "));
