@@ -1,8 +1,8 @@
 //! The hook of setup in a session that Hive launched, through the program itself: `hive hook
 //! claude-code` as a child of a harness that a keeper started, with and without `--launched`.
 //!
-//! The keeper is the daemon's own ([`keeper::run`]), so the record that the hook reads is the one
-//! that a keeper writes, on each system. The harness is a helper of this file, which runs its hooks
+//! The keeper is the daemon's own ([`keeper::run`]), and the daemon's spawn starts it
+//! ([`KeeperSpawn`]), so the record that the hook reads is the one that a keeper writes, on each system. The harness is a helper of this file, which runs its hooks
 //! as Claude Code does: each as a process of its own, with the process of the harness in
 //! `CLAUDE_PID`. It runs them directly, as it does with the hooks that setup writes, and through a
 //! shell, and it goes on under another id of its session, as after a `/clear`.
@@ -21,18 +21,24 @@
 use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitCode, Stdio};
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
+use hive::daemon::diagnostics::Diagnostics;
 use hive::daemon::home::HOME_VAR;
-use hive::daemon::launched::keeper::{self, ERRORS, KeepSpec, Record, TREE};
+use hive::daemon::launched::keeper::{self, ERRORS, REACH, Reach, Record, TREE};
 use hive::daemon::launched::part::SESSIONS;
+use hive::daemon::launched::spawn::KeeperSpawn;
 use hive::daemon::sources::SystemClock;
 use hive::daemon::spool;
 use hive_claude::hooks::point::HookPoint;
+use hive_claude::launch::env::{EnvPlan, EnvValue};
+use hive_claude::launch::spawn::{Lines, Plan, Spawn as _};
 use hive_claude::setup::launched::Launched;
 use hive_claude::setup::{HOME_WORD, LAUNCHED_SESSION, LAUNCHED_WORD};
+use hive_core::id::ExternalId;
+use hive_testkit::fake::orphan::runs;
 use hive_testkit::runner::home::Home;
 use hive_testkit::runner::process::Deadline;
 
@@ -78,6 +84,12 @@ fn helper() {
     };
     match role.as_str() {
         "keeper" => {
+            // The harness of the tests began a line with the name of this helper, and what the keeper
+            // tells the spawn is a line of its own.
+            let mut output = std::io::stdout().lock();
+            let ended = output.write_all(b"\n").and_then(|()| output.flush());
+            ended.expect("the output of the keeper");
+            drop(output);
             let code = keeper::run(
                 std::io::stdin().lock(),
                 Arc::new(SystemClock),
@@ -329,32 +341,22 @@ fn until<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
     }
 }
 
-/// The keeper, ended with the test.
-struct Keeper(Child);
+/// What the session writes, which nobody reads here.
+struct Unread;
 
-impl Drop for Keeper {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
+impl Lines for Unread {
+    fn line(&self, _: u64, _: &[u8]) {}
 }
 
-impl Keeper {
-    /// Starts the keeper for `spec`, with no console on Windows, as the daemon does.
-    fn start(spec: &KeepSpec) -> Self {
-        let mut command = played("keeper");
-        command.stdin(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt as _;
-            command.creation_flags(windows_sys::Win32::System::Threading::DETACHED_PROCESS);
-        }
-        let mut child = command.spawn().expect("the keeper starts");
-        let spec = serde_json::to_vec(spec).expect("the spec as JSON");
-        let mut input = child.stdin.take().expect("the input of the keeper");
-        input.write_all(&spec).expect("the keeper takes its spec");
-        drop(input);
-        Self(child)
+/// The session of the test in the folder `process`, ended with the test.
+struct Session {
+    spawn: KeeperSpawn,
+    process: String,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.spawn.end(&self.process);
     }
 }
 
@@ -376,26 +378,54 @@ fn an_input_comes_once_and_that_of_a_second_harness_comes_too() {
     let text = |value: OsString| value.into_string().expect("a value of text");
     let said = Launched::new("one", &text(folder.clone().into()), GIVEN);
     let user = text(user.folder().into());
-    let mut keeper = Keeper::start(&KeepSpec {
-        program: std::env::current_exe().expect("the path of the test"),
+    // It adds to an empty plan, so a field that a plan gets later leaves this test as it is.
+    let mut env = EnvPlan::default();
+    env.set.extend(
+        [
+            (ROLE, "harness".to_owned()),
+            (FOLDER, text(folder.clone().into())),
+            (HOME_VAR, text(home.folder().into())),
+            (LAUNCHED_SESSION, said.text()),
+            (OTHER, text(other.folder().into())),
+            (USER[0], user.clone()),
+            (USER[1], user),
+        ]
+        .map(|(name, value)| (name, EnvValue::Text(value))),
+    );
+    let program = std::env::current_exe().expect("the path of the test");
+    let plan = Plan {
+        program: program.clone(),
         args: ["helper", "--exact", "--ignored"].map(str::to_owned).into(),
-        remove: Vec::new(),
-        set: vec![
-            (ROLE.to_owned(), "harness".to_owned()),
-            (FOLDER.to_owned(), text(folder.clone().into())),
-            (HOME_VAR.to_owned(), text(home.folder().into())),
-            (LAUNCHED_SESSION.to_owned(), said.text()),
-            (OTHER.to_owned(), text(other.folder().into())),
-            (USER[0].to_owned(), user.clone()),
-            (USER[1].to_owned(), user),
-        ],
+        env,
         dir: home.folder().to_owned(),
         folder: folder.clone(),
+        session: ExternalId::from_reported("one").expect("an id"),
+    };
+    let (tells, ends) = mpsc::channel();
+    let words = ["helper", "--exact", "--ignored", "--test-threads=1"];
+    let spawn = KeeperSpawn::new(
+        program,
+        words.map(OsString::from).into(),
+        Arc::new(SystemClock),
+        Diagnostics::new().0,
+    )
+    .with_var(ROLE, "keeper")
+    .with_ends(Arc::new(move |_, code| {
+        let _ = tells.send(code);
+    }));
+    let process = spawn.start(&plan, Arc::new(Unread));
+    let process = process.expect("the session starts under its keeper");
+    let session = Session { spawn, process };
+    let reach = std::fs::read(folder.join(REACH)).expect("the reach of the keeper");
+    let keeper = serde_json::from_slice::<Reach>(&reach)
+        .expect("it reads")
+        .keeper;
+    let ended = ends.recv_timeout(WAIT);
+    assert_eq!(ended, Ok(Some(0)), "{}", told(&folder));
+    until("the keeper ends", || {
+        (runs(keeper) == Ok(false)).then_some(())
     });
-    let ended = until("the harness and its keeper end", || {
-        keeper.0.try_wait().expect("the state of the keeper")
-    });
-    assert!(ended.success(), "{ended}\n{}", told(&folder));
+    drop(session);
 
     let mut expected = vec![
         "launch".to_owned(),
@@ -423,7 +453,7 @@ fn an_input_comes_once_and_that_of_a_second_harness_comes_too() {
     if cfg!(target_os = "linux") {
         assert_eq!(
             std::fs::read_to_string(folder.join(SECOND)).expect("the parent of the second harness"),
-            keeper.0.id().to_string(),
+            keeper.to_string(),
             "the keeper takes up the second harness, whose starter is gone"
         );
     }
