@@ -737,23 +737,60 @@ pub(super) fn stands(hub: &Mutex<Hub<SqliteStore>>) -> (mpsc::Sender<()>, mpsc::
     (go, runs)
 }
 
+/// [`stands`], once the writer runs that job: the channel that lets it go on. The jobs that are handed
+/// from here until it goes on are its next group, which has one commit. Until the writer runs the job,
+/// one that is handed behind it may be of its group and is committed before the others.
+fn holds_the_writer(hub: &Mutex<Hub<SqliteStore>>) -> mpsc::Sender<()> {
+    let (go, runs) = stands(hub);
+    runs.recv().expect("the writer stands");
+    go
+}
+
+/// Where the rows of a session that came back stand as the writer comes to the job of its next hook.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Rows {
+    /// Written, in the group that the job of the hook is of as well.
+    Written,
+    /// Committed, and the job that removes them is behind that of the hook.
+    Committed,
+    /// Removed.
+    Removed,
+}
+
 /// A session that folded comes back by an event of before the fold, as one that the importer of its
 /// transcript wrote, right after the writer wrote its rows and before it committed them. The rows that
-/// waited go, and those of the store are not there yet. A hook of the session whose job comes
-/// `behind` that of the rows then is filed under the run that stands, and starts neither a run nor an
+/// waited go, and those of the store are not there yet. A hook of the session whose job comes right
+/// behind that of the rows then is filed under the run that stands, and starts neither a run nor an
 /// agent, as one that comes later does. Where it `resumes` the session, the log says that too.
 #[test]
 fn a_session_that_came_back_before_its_rows_are_committed_is_not_started_again() {
-    for (behind, resumes) in [(true, false), (false, false), (true, true)] {
-        let (log, runs, _) = goes_on(false, behind, resumes);
-        let (of_a_fold, its_runs, stands) = goes_on(true, behind, resumes);
-        assert_eq!(its_runs, runs, "behind {behind}: the hook starts no run");
-        assert_eq!(of_a_fold, log, "behind {behind}: the log");
-        assert!(
-            !stands,
-            "behind {behind}: the writer's tree was taken again"
-        );
+    for (rows, resumes) in [
+        (Rows::Written, false),
+        (Rows::Removed, false),
+        (Rows::Written, true),
+    ] {
+        starts_nothing_again(rows, resumes);
     }
+}
+
+/// The same once the rows are committed, while the job that removes them stands behind that of the hook.
+/// The writer finds the session of the hook among the rows and not in its tree, so the hook waits in the
+/// line (`fold/line.rs`), and its turn comes behind the job that removes the rows and takes the tree again.
+#[test]
+fn a_session_that_came_back_before_its_rows_are_removed_is_not_started_again() {
+    for resumes in [false, true] {
+        starts_nothing_again(Rows::Committed, resumes);
+    }
+}
+
+/// The hook of a session that came back gives the log and the runs of a hub that never folded, and the
+/// writer's tree is taken again by then (the two tests above).
+fn starts_nothing_again(rows: Rows, resumes: bool) {
+    let (log, runs, _) = goes_on(false, rows, resumes);
+    let (of_a_fold, its_runs, stands) = goes_on(true, rows, resumes);
+    assert_eq!(its_runs, runs, "{rows:?}: the hook starts no run");
+    assert_eq!(of_a_fold, log, "{rows:?}: the log");
+    assert!(!stands, "{rows:?}: the writer's tree was not taken again");
 }
 
 /// The word that a group came back stands from the first group on, whether its rows waited or stood in
@@ -919,7 +956,7 @@ fn meets_a_rebuild(folds: bool) -> Vec<String> {
     }
     let hub = Arc::new(Mutex::new(hub));
     // The writer has the jobs from here on in one commit.
-    let (go, _) = stands(&hub);
+    let go = holds_the_writer(&hub);
     let rows = step_apart(&hub);
     assert_eq!(rows.is_some(), folds, "the step folds the session");
     let (goes, ran) = stands(&hub);
@@ -1038,9 +1075,11 @@ fn request_of(started: &str) -> String {
 }
 
 /// The log and the runs of a hub, one that `folds` or one that does not, once its session came back
-/// and went on with a hook (the test above), which is a start of the session where it `resumes`, and
-/// whether the word that rows went stands after the job that takes the writer's tree again.
-fn goes_on(folds: bool, behind: bool, resumes: bool) -> (Vec<String>, Vec<RunId>, bool) {
+/// and went on with a hook ([`starts_nothing_again`]), whose job the writer comes to while the rows stand
+/// as `at` says, and which is a start of the session where it `resumes`. With them, whether the word that
+/// rows went stands after the job that takes the writer's tree again: that of the hook itself where the
+/// rows are written and not committed, and otherwise the job that removes them.
+fn goes_on(folds: bool, at: Rows, resumes: bool) -> (Vec<String>, Vec<RunId>, bool) {
     let hooks = of_the_step(0);
     let mut bench = Bench::new("fold-before-the-commit", hooks[0].0.at);
     let mut hub = bench.hub(folds);
@@ -1061,10 +1100,17 @@ fn goes_on(folds: bool, behind: bool, resumes: bool) -> (Vec<String>, Vec<RunId>
     let imported = lock(&hub).write(appends(event));
     let imported = (imported.expect("the writer takes the event")).kept_now();
 
-    // The writer has the jobs from here on in one commit.
-    let (go, _) = stands(&hub);
-    let rows = step_apart(&hub);
+    // The writer has the jobs from here on in one commit, but where that of the rows comes first.
+    let mut go = holds_the_writer(&hub);
+    let mut rows = step_apart(&hub);
     assert_eq!(rows.is_some(), folds, "the step folds the session");
+    if at == Rows::Committed {
+        go.send(()).expect("the writer waits");
+        if let Some(rows) = rows.take() {
+            assert!(rows.kept_now().0.is_ok(), "the rows are committed");
+        }
+        go = holds_the_writer(&hub);
+    }
     let (goes, ran) = stands(&hub);
     let (stamp, mut input) = late(&bench, &hooks, 1);
     if resumes {
@@ -1075,7 +1121,7 @@ fn goes_on(folds: bool, behind: bool, resumes: bool) -> (Vec<String>, Vec<RunId>
         start["source"] = "startup".into();
         input = start.to_string();
     }
-    let first = behind.then(|| (waits_for(&hub, &stamp, &input), stands(&hub)));
+    let first = (at != Rows::Removed).then(|| (waits_for(&hub, &stamp, &input), stands(&hub)));
     go.send(()).expect("the writer waits");
     ran.recv().expect("the job of the rows ran");
     let taken = with_the_turn(&hub, |_| true, |hub| hub.written(imported));
@@ -1086,10 +1132,13 @@ fn goes_on(folds: bool, behind: bool, resumes: bool) -> (Vec<String>, Vec<RunId>
             .as_ref()
             .is_some_and(|fold| fold.joined.is_gone())
     };
-    assert_eq!(is_gone(), folds, "the rows that waited went");
+    assert_eq!(is_gone(), folds, "the session came back");
     goes.send(()).expect("the writer waits");
-    let (hook, stands) = if let Some((hook, (on, ran))) = first {
-        ran.recv().expect("the job of the hook ran");
+    let (hook, mut stands) = if let Some((hook, (on, ran))) = first {
+        ran.recv().expect("the writer came to the job of the hook");
+        let waits = (lock(&hub).fold.as_ref()).map_or(0, |fold| fold.line.waiting());
+        let sent = usize::from(folds && at == Rows::Committed);
+        assert_eq!(waits, sent, "{at:?}: the hooks that wait in the line");
         let stands = is_gone();
         on.send(()).expect("the writer waits");
         (hook, stands)
@@ -1102,6 +1151,9 @@ fn goes_on(folds: bool, behind: bool, resumes: bool) -> (Vec<String>, Vec<RunId>
         (waits_for(&hub, &stamp, &input), stands)
     };
     let kept = hook.kept_now();
+    if at == Rows::Committed {
+        stands = is_gone();
+    }
     let answer = with_the_turn(&hub, |_| true, |hub| hub.answer_kept(kept));
     assert_eq!(answer.status, 200, "the hook is taken");
     if let Some(rows) = rows {
