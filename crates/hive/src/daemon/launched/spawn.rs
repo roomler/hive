@@ -835,6 +835,12 @@ impl Spawn for KeeperSpawn {
             io::Error::other("the session's folder is no text, which its reach must be")
         })?;
         let (remove, set) = plan.env.handed()?;
+        if !plan.env.left_out.is_empty() {
+            self.diagnostics.say(format!(
+                "launched: these variables of the daemon may hold a secret or are its own, so a session that starts now does not get them: {}",
+                plan.env.left_out.join(", ")
+            ));
+        }
         let spec = KeepSpec {
             program: plan.program.clone(),
             args: plan.args.clone(),

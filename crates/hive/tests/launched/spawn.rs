@@ -111,6 +111,7 @@ fn env(installed: &Path) -> EnvPlan {
             // The name of the dialect, which a value of a path carries as its text.
             (DIALECT, EnvValue::Path(PathBuf::from("native"))),
         ],
+        left_out: Vec::new(),
     }
 }
 
@@ -236,6 +237,32 @@ fn a_keeper_that_tells_no_reach_within_the_wait_is_killed() {
         gone_soon(keeper),
         "a keeper that told no reach within the wait runs on ({keeper}): look at keeper in crates/hive/src/daemon/launched/spawn.rs"
     );
+}
+
+/// The log names the variables of the daemon that a session does not get, so that a person whose tool finds no
+/// login in a session sees why.
+#[test]
+fn the_variables_that_a_session_does_not_get_are_named_in_the_log() {
+    let home = Home::new("launched-spawn-left-out").expect("a folder");
+    let (diagnostics, queue) = Diagnostics::new();
+    let (said, says) = mpsc::channel();
+    queue
+        .write_to(Said(Mutex::new(said)))
+        .expect("the writer of the log");
+    let spawn = KeeperSpawn::new(
+        home.folder().join("no-program"),
+        Vec::new(),
+        Arc::new(SystemClock),
+        diagnostics,
+    );
+    let mut plan = plan(home.folder(), &home);
+    plan.env.left_out = vec!["ORCHARD_KEY".into(), "ORCHARD_TOKEN".into()];
+    let (lines, _heard) = heard();
+    spawn
+        .start(&plan, lines)
+        .expect_err("a program that is not there starts");
+    let line = says.recv_timeout(WAIT).expect("a line of the log");
+    assert!(line.contains("ORCHARD_KEY, ORCHARD_TOKEN"), "{line}");
 }
 
 #[test]

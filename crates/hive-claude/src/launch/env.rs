@@ -11,7 +11,14 @@
 //! launch removes every variable of the vendor's reference that names a model, an effort or the
 //! reasoning, a provider and its endpoint, a login, a key, a token or a header that can carry one
 //! ([`OVERRIDES`], [`LOGINS`]), and a settings file that sets one in its `env` refuses the launch.
-//! It sets the profile's folder ([`CONFIG_DIR`]), the key of an API account where the login is
+//! It names the profile's folder ([`CONFIG_DIR`]) where it is not the default one of the user. The
+//! default profile is named by no variable, and one that the daemon's environment holds is removed:
+//! the harness keys what it keeps of a profile by whether the variable names it, also where it names
+//! the default folder. With the variable set it looks for the login in another entry of the keychain
+//! of macOS, and for the person's connectors and trusted folders in another file, so a launch on the
+//! default profile would find neither. A person who names the default folder by the variable in every
+//! shell of their own has the login under that other entry, and Hive does not know it.
+//! It sets the key of an API account where the login is
 //! one ([`API_KEY`]), and the folder of Anthropic profiles ([`ANTHROPIC_CONFIG`]) to one of the
 //! session's own that holds no profile ([`make_anthropic_folder`]): an active federation profile
 //! in the machine's default folder of Anthropic profiles ranks above the login of a profile even
@@ -19,11 +26,25 @@
 //! no active profile. A sign-in to a Console account without an API key is kept as such a profile,
 //! outside the profile's folder and shared by every one, so it is no login of a profile and a
 //! launch does not use it. It keeps what chooses no account, model or effort: the proxies
-//! (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`), which are the machine's network; the client
-//! certificate and key of a gateway (`CLAUDE_CODE_CLIENT_CERT`, `CLAUDE_CODE_CLIENT_KEY`,
-//! `CLAUDE_CODE_CLIENT_KEY_PASSPHRASE`); `MCP_CLIENT_SECRET`, `CLAUDE_CODE_MESSAGING_TOKEN` and
+//! ([`PROXIES`]), which are the machine's network;
 //! `CLAUDE_CODE_OAUTH_SCOPES`; and the endpoints and headers of telemetry
 //! (`OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS`, `BETA_TRACING_ENDPOINT`).
+//!
+//! A daemon that was started in a shell with a token of a forge would hand it to every session. So a
+//! launch leaves out each variable of the daemon that is Hive's own ([`OWN`]), whose name says that it
+//! holds a secret ([`names_a_secret`]), or in whose value the daemon knows a secret, as the sanitizer
+//! of its home does ([`EnvPlan::without_secrets`]). The log of the daemon names each, and no value. The
+//! client key of a gateway with its passphrase (`CLAUDE_CODE_CLIENT_KEY`,
+//! `CLAUDE_CODE_CLIENT_KEY_PASSPHRASE`), `MCP_CLIENT_SECRET` and `CLAUDE_CODE_MESSAGING_TOKEN` are left
+//! out by their names, and the certificate of that key (`CLAUDE_CODE_CLIENT_CERT`), which is of no use
+//! without it, beside them. Everything else goes along: a secret under a name that does not say so, of
+//! which the daemon does not know either, reaches the session.
+//!
+//! A proxy goes along whatever its address holds, since the session may reach the vendor by nothing else:
+//! the password of a proxy reaches the session. The settings that git reads from its environment
+//! ([`sets_git`]) go along together, or are left out together where one of them holds a secret, since git
+//! refuses every command where one of them is missing.
+//!
 //! It states two things to the hooks of the session: the tested version of the harness
 //! ([`LAUNCHED_VERSION`]), and the session that Hive launched, with its folder and the points at
 //! which the launch gave it a hook ([`LAUNCHED_SESSION`]). A settings file that sets either refuses
@@ -31,6 +52,7 @@
 //! `apiKeyHelper` is a setting and no variable, so this module leaves it to the control of a
 //! launch, which is to refuse a workspace whose settings set it.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{fmt, fs, io};
@@ -44,6 +66,20 @@ use crate::setup::{LAUNCHED_SESSION, LAUNCHED_VERSION};
 
 /// The variable that names the configuration folder of the harness: the profile.
 pub const CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
+
+/// The folder of the default profile in the home folder of its user: the one that the harness takes
+/// where [`CONFIG_DIR`] names none.
+pub const DEFAULT_PROFILE: &str = ".claude";
+
+/// Whether `profile` is the default profile of the user whose home folder is `user`, also where it is
+/// spelled in another way or reached by a link.
+pub fn is_default(profile: &Path, user: Option<&Path>) -> bool {
+    let Some(default) = user.map(|user| user.join(DEFAULT_PROFILE)) else {
+        return false;
+    };
+    let found = |folder: &Path| fs::canonicalize(folder).ok();
+    profile == default || found(profile).is_some_and(|profile| found(&default) == Some(profile))
+}
 
 /// The variable through which a key of an API account reaches the harness, and no other way.
 pub const API_KEY: &str = "ANTHROPIC_API_KEY";
@@ -257,6 +293,114 @@ pub fn overriding(name: &str) -> Option<&'static str> {
         .find(|known| known.eq_ignore_ascii_case(name))
 }
 
+/// The start of the name of each variable of Hive's own.
+pub const OWN: &str = "HIVE_";
+
+/// The ends of a word of a name that say that the variable holds a secret, also where the word is written
+/// together with another.
+const ENDS: [&str; 16] = [
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWORDS",
+    "PASSWD",
+    "PASSPHRASE",
+    "PASSCODE",
+    "SSHPASS",
+    "CREDENTIAL",
+    "CREDENTIALS",
+    "APIKEY",
+    "ACCESSKEY",
+    "SECRETKEY",
+    "PRIVATEKEY",
+    "AUTHKEY",
+    "ENCRYPTIONKEY",
+];
+
+/// The words of a name that say so only where they stand alone, since other words end so.
+const WORDS: [&str; 7] = ["KEY", "KEYS", "PASS", "PAT", "SECRETS", "AUTH", "DSN"];
+
+/// The variables of which a word says so though they hold none: where the credential manager of git keeps what
+/// it holds, the socket of the `ssh-agent`, and the switch by which Claude Code asks the person's program for
+/// the header of their proxy.
+const NONE: [&str; 3] = [
+    "GCM_CREDENTIAL_STORE",
+    "SSH_AUTH_SOCK",
+    "CLAUDE_CODE_ENABLE_PROXY_AUTH_HELPER",
+];
+
+/// The variables that name a proxy, in any case.
+pub const PROXIES: [&str; 4] = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
+
+/// Whether `name` is, in any case, one of the variables that together give git settings beside those of its
+/// files: `GIT_CONFIG_COUNT`, and `GIT_CONFIG_KEY_<n>` with `GIT_CONFIG_VALUE_<n>` for each. The key is the
+/// name of a setting.
+pub fn sets_git(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    let of_a_setting = ["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"]
+        .iter()
+        .filter_map(|start| name.strip_prefix(start))
+        .any(|at| !at.is_empty() && at.bytes().all(|sign| sign.is_ascii_digit()));
+    of_a_setting || name == "GIT_CONFIG_COUNT"
+}
+
+/// Whether the name of a variable says that it holds a secret, in any case. The word `PWD` does beside
+/// another, and alone it is the working folder. `TOKENS` counts what a model reads and writes, so its
+/// value decides ([`lists_tokens`]). The key of a setting of git ([`sets_git`]) is none.
+pub fn names_a_secret(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    if sets_git(&name) || NONE.contains(&name.as_str()) {
+        return false;
+    }
+    let words: Vec<&str> = (name.split(|sign: char| !sign.is_ascii_alphanumeric()))
+        .map(|word| word.trim_end_matches(|sign: char| sign.is_ascii_digit()))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let says = |word: &&str| {
+        ENDS.iter().any(|end| word.ends_with(end))
+            || WORDS.contains(word)
+            || (*word == "PWD" && words.len() > 1)
+    };
+    name == "CLAUDE_CODE_CLIENT_CERT" || words.iter().any(says)
+}
+
+/// Whether the variable `name` speaks of tokens and `value` is no count of them, so that it may list tokens
+/// themselves.
+fn lists_tokens(name: &str, value: &OsStr) -> bool {
+    let name = name.to_ascii_uppercase();
+    let speaks = name
+        .split(|sign: char| !sign.is_ascii_alphanumeric())
+        .any(|word| word.ends_with("TOKENS"));
+    let value = value.to_string_lossy();
+    let value = value.trim();
+    speaks && !value.is_empty() && value.parse::<f64>().is_err()
+}
+
+/// Whether what `holds` knows in the value of a variable stands in paths alone: the value is the path of a
+/// file or folder of the node, or a list of paths of which one is there, and each entry in which `holds`
+/// knows something is a full path. An entry that is none, as `node_modules/.bin`, says nothing of the others.
+/// An address is no path, though a list of paths cuts it at its colon and leaves `//host/x`. What `holds`
+/// knows in the other entries only as they stand together is no path either.
+fn names_places(value: &OsStr, holds: impl Fn(&str) -> bool) -> bool {
+    let (mut stands, mut found, mut others) = (false, false, Vec::new());
+    for place in std::env::split_paths(value).filter(|place| !place.as_os_str().is_empty()) {
+        let full = place.is_absolute();
+        stands |= full && place.exists();
+        let text = place.to_string_lossy();
+        if !holds(&text) {
+            others.push(place);
+            continue;
+        }
+        if !full || text.starts_with("//") {
+            return false;
+        }
+        found = true;
+    }
+    let none_across =
+        std::env::join_paths(others).is_ok_and(|others| !holds(&others.to_string_lossy()));
+    stands && found && none_across
+}
+
 /// A value that may be a secret, as the key of an API account is. It has no `Display` and no
 /// `Serialize`, and its `Debug` shows no part of it, so it reaches no log, no event and no reach.
 /// Each copy is overwritten as it is let go.
@@ -335,6 +479,9 @@ pub struct EnvPlan {
     pub remove: Vec<&'static str>,
     /// The variables set, after the removal.
     pub set: Vec<(&'static str, EnvValue)>,
+    /// The variables of the daemon removed as well, since each may hold a secret
+    /// ([`EnvPlan::without_secrets`]).
+    pub left_out: Vec<String>,
 }
 
 /// What [`EnvPlan::handed`] gives: the names of the variables removed, and each variable set
@@ -342,6 +489,37 @@ pub struct EnvPlan {
 pub type Handed = (Vec<String>, Vec<(String, KeyValue)>);
 
 impl EnvPlan {
+    /// Leaves out each of `vars`, the variables of the daemon, that is Hive's own, whose name says that it
+    /// holds a secret, or in whose value `holds` knows one. The path of a folder is no such value: a name of
+    /// a user that the vault keeps stands in `HOME` and in `PATH`, and no session works without them. A proxy
+    /// goes along whatever its address holds ([`PROXIES`]), and the settings of git stay together
+    /// ([`sets_git`]). A name that is no text cannot be handed to the keeper, so such a variable goes along.
+    pub fn without_secrets(
+        &mut self,
+        vars: impl IntoIterator<Item = (OsString, OsString)>,
+        holds: impl Fn(&str) -> bool,
+    ) {
+        let vars: Vec<(String, bool)> = (vars.into_iter())
+            .filter_map(|(name, value)| {
+                let name = name.into_string().ok()?;
+                let known = holds(&value.to_string_lossy()) && !names_places(&value, &holds);
+                let known = known || lists_tokens(&name, &value);
+                Some((name, known))
+            })
+            .collect();
+        let of_git = (vars.iter()).any(|(name, known)| *known && sets_git(name));
+        for (name, known) in vars {
+            let own = (name.get(..OWN.len())).is_some_and(|start| start.eq_ignore_ascii_case(OWN));
+            let removed = self.remove.contains(&name.as_str());
+            let proxy = (PROXIES.iter()).any(|proxy| proxy.eq_ignore_ascii_case(&name));
+            let secret = own || names_a_secret(&name) || known || (of_git && sets_git(&name));
+            if secret && !removed && !proxy {
+                self.left_out.push(name);
+            }
+        }
+        self.left_out.sort_unstable();
+    }
+
     /// States to the hooks of the session the tested version of the harness that runs it, and what
     /// the launch gave it: the harness's id of the session, its own `folder`, in which its keeper
     /// records the harness that it starts, and the points at which it has a hook of the launch.
@@ -387,7 +565,10 @@ impl EnvPlan {
                 format!("the value of {name} is a path that is no text"),
             ));
         }
-        let remove = self.remove.iter().map(|name| (*name).to_owned()).collect();
+        let remove = (self.remove.iter())
+            .map(|name| (*name).to_owned())
+            .chain(self.left_out.iter().cloned())
+            .collect();
         let set = self
             .set
             .iter()
@@ -410,6 +591,9 @@ impl EnvPlan {
         for name in &self.remove {
             command.env_remove(name);
         }
+        for name in &self.left_out {
+            command.env_remove(name);
+        }
         for (name, value) in &self.set {
             match value {
                 EnvValue::Path(path) => {
@@ -424,23 +608,29 @@ impl EnvPlan {
     }
 }
 
-/// The environment of a launch on this profile with this login: every override and every login
-/// removed, the profile named, the folder of Anthropic profiles named as `anthropic`, the
+/// The environment of a launch on the profile of the folder `profile`, or on the default one of the user
+/// where that is `None` ([`is_default`]), with this login: every override and every login removed, the
+/// profile named where it is not the default one, the folder of Anthropic profiles named as `anthropic`, the
 /// session's own ([`anthropic_folder`]), and the key set where the login is an API account's.
-pub fn plan(profile: &Path, anthropic: &Path, login: &Login) -> EnvPlan {
-    let remove = OVERRIDES
+pub fn plan(profile: Option<&Path>, anthropic: &Path, login: &Login) -> EnvPlan {
+    let mut remove: Vec<&'static str> = OVERRIDES
         .iter()
         .chain(LOGINS)
         .map(|(name, _)| *name)
         .collect();
-    let mut set = vec![
-        (CONFIG_DIR, EnvValue::Path(profile.to_path_buf())),
-        (ANTHROPIC_CONFIG, EnvValue::Path(anthropic.to_path_buf())),
-    ];
+    let mut set = vec![(ANTHROPIC_CONFIG, EnvValue::Path(anthropic.to_path_buf()))];
+    match profile {
+        Some(folder) => set.insert(0, (CONFIG_DIR, EnvValue::Path(folder.to_path_buf()))),
+        None => remove.push(CONFIG_DIR),
+    }
     if let Login::Key(key) = login {
         set.push((API_KEY, EnvValue::Key(key.clone())));
     }
-    EnvPlan { remove, set }
+    EnvPlan {
+        remove,
+        set,
+        left_out: Vec::new(),
+    }
 }
 
 /// The folder of Anthropic profiles of a session, in the session's own folder under the home.
@@ -765,8 +955,6 @@ mod rights {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsStr;
-
     use super::*;
 
     /// What a command's environment says of a name: removed (`Some(None)`), set, or untouched.
@@ -781,7 +969,7 @@ mod tests {
     fn every_override_and_every_login_is_removed_and_the_profile_named() {
         let mut command = Command::new("harness");
         plan(
-            Path::new("profile-folder"),
+            Some(Path::new("profile-folder")),
             Path::new("anthropic-folder"),
             &Login::Profile,
         )
@@ -810,11 +998,294 @@ mod tests {
         );
     }
 
+    /// The default profile is named by no variable, and one that the daemon has does not reach the
+    /// session: the harness looks for its login where the person made it.
+    #[test]
+    fn the_default_profile_is_named_by_no_variable() {
+        let anthropic = Path::new("anthropic-folder");
+        let plan = plan(None, anthropic, &Login::Profile);
+        let mut command = Command::new("harness");
+        plan.apply(&mut command);
+        assert_eq!(of(&command, CONFIG_DIR), Some(None));
+        let (removed, set) = plan.handed().expect("every path is text");
+        assert!(
+            removed.iter().any(|removed| removed == CONFIG_DIR),
+            "{removed:?}"
+        );
+        let names: Vec<&str> = set.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, [ANTHROPIC_CONFIG]);
+    }
+
+    #[test]
+    fn the_default_profile_is_known_by_its_folder_however_it_is_spelled() {
+        let user = std::env::temp_dir().join(format!("hive-default-{}", std::process::id()));
+        let (default, other) = (user.join(DEFAULT_PROFILE), user.join("profile-work"));
+        // Before the folder is there it is known by its name.
+        assert!(is_default(&default, Some(&user)));
+        fs::create_dir_all(&default).expect("the default profile");
+        fs::create_dir_all(&other).expect("another profile");
+        let spelled = other.join("..").join(DEFAULT_PROFILE);
+        for (profile, user, is) in [
+            (&default, Some(user.as_path()), true),
+            (&spelled, Some(user.as_path()), true),
+            (&other, Some(user.as_path()), false),
+            (&user.join("gone"), Some(user.as_path()), false),
+            (&default, None, false),
+        ] {
+            assert_eq!(is_default(profile, user), is, "{profile:?} of {user:?}");
+        }
+        #[cfg(unix)]
+        {
+            let link = user.join("by-a-link");
+            std::os::unix::fs::symlink(&default, &link).expect("a link");
+            assert!(is_default(&link, Some(&user)));
+        }
+        fs::remove_dir_all(&user).expect("the folders of the test");
+    }
+
+    #[test]
+    fn a_name_says_whether_its_variable_holds_a_secret() {
+        for name in [
+            "GITHUB_TOKEN",
+            "npm_config_//registry.example/:_authToken",
+            "PGPASSWORD",
+            "DB_PWD",
+            "DB_PASS",
+            "GITLAB_PAT",
+            "AWS_ACCESS_KEY_ID",
+            "aws_secret_access_key",
+            "ORCHARD_KEY2",
+            "ORCHARD_APIKEY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "CLAUDE_CODE_CLIENT_KEY",
+            "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE",
+            "CLAUDE_CODE_CLIENT_CERT",
+            "MCP_CLIENT_SECRET",
+            "CLAUDE_CODE_MESSAGING_TOKEN",
+            "NPM_CONFIG__AUTH",
+            "DOCKER_AUTH_CONFIG",
+            "COMPOSER_AUTH",
+            "SENTRY_DSN",
+            "TS_AUTHKEY",
+            "SSHPASS",
+            "ORCHARD_PASSWORDS",
+            "ORCHARD_PASSCODE",
+            "ORCHARD_BASIC_AUTH",
+            "ORCHARD_ENCRYPTIONKEY",
+        ] {
+            assert!(names_a_secret(name), "{name}");
+        }
+        for name in [
+            "PATH",
+            "PWD",
+            "OLDPWD",
+            "KEYBOARD_LAYOUT",
+            "HOTKEY",
+            "BYPASS",
+            "SSH_ASKPASS",
+            "SSH_AUTH_SOCK",
+            "CLAUDE_CODE_ENABLE_PROXY_AUTH_HELPER",
+            "MAX_MCP_OUTPUT_TOKENS",
+            "SECRETARY",
+            "GIT_AUTHOR_NAME",
+            "XAUTHORITY",
+            "HTTPS_PROXY",
+            "GIT_CONFIG_KEY_0",
+            "GCM_CREDENTIAL_STORE",
+        ] {
+            assert!(!names_a_secret(name), "{name}");
+        }
+        for name in [
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_12",
+            "git_config_value_0",
+        ] {
+            assert!(sets_git(name), "{name}");
+        }
+        for name in [
+            "GIT_CONFIG_KEY_",
+            "GIT_CONFIG_KEY_ORCHARD",
+            "GIT_CONFIG_GLOBAL",
+        ] {
+            assert!(!sets_git(name), "{name}");
+        }
+    }
+
+    /// The names of `vars` that a launch leaves out, where the daemon knows a secret in each value that
+    /// holds `planted`.
+    fn left_out_of(vars: &[(&str, &str)]) -> Vec<String> {
+        let mut plan = plan(None, Path::new("anthropic-folder"), &Login::Profile);
+        plan.without_secrets(
+            (vars.iter()).map(|(name, value)| (OsString::from(name), OsString::from(value))),
+            |value| value.contains("planted"),
+        );
+        assert!(!format!("{plan:?}").contains("planted"), "{plan:?}");
+        plan.left_out
+    }
+
+    /// A session reaches the vendor by the proxy of the machine and by nothing else, so the address goes
+    /// along with the password that it holds.
+    #[test]
+    fn a_proxy_goes_along_with_its_password() {
+        let address = "http://orchard:planted@proxy.example:3128";
+        for name in PROXIES {
+            for name in [name.to_owned(), name.to_ascii_lowercase()] {
+                assert_eq!(left_out_of(&[(&name, address)]), [""; 0], "{name}");
+            }
+        }
+        for name in ["ORCHARD_PROXY", "HTTPS_PROXY_NOTE"] {
+            assert_eq!(left_out_of(&[(name, address)]), [name]);
+        }
+    }
+
+    /// git refuses every command where its environment counts a setting whose key or value is missing.
+    #[test]
+    fn the_settings_that_git_reads_from_the_environment_stay_together() {
+        let all = |first_key, second_value| {
+            [
+                ("GIT_CONFIG_COUNT", "2"),
+                ("GIT_CONFIG_KEY_0", first_key),
+                ("GIT_CONFIG_KEY_1", "http.extraHeader"),
+                ("GIT_CONFIG_VALUE_0", "https://forge.example/"),
+                ("GIT_CONFIG_VALUE_1", second_value),
+                ("GIT_PAGER", "less"),
+            ]
+        };
+        let (key, value) = ("url.https://mirror.example/.insteadOf", "X-Orchard: red");
+        assert_eq!(left_out_of(&all(key, value)), [""; 0]);
+        let names = all(key, value).map(|(name, _)| name);
+        for with_a_secret in [
+            all(
+                "url.https://orchard:planted@forge.example/.insteadOf",
+                value,
+            ),
+            all(key, "X-Orchard: planted"),
+        ] {
+            assert_eq!(left_out_of(&with_a_secret), names[..5]);
+        }
+    }
+
+    /// `TOKENS` is a count, and where the value is none it may be a list of them.
+    #[test]
+    fn tokens_that_are_no_count_are_left_out() {
+        let name = "ORCHARD_TOKENS";
+        for (value, leaves) in [
+            ("31999", false),
+            (" 0.5 ", false),
+            ("", false),
+            ("a1b2,c3d4", true),
+        ] {
+            assert_eq!(!left_out_of(&[(name, value)]).is_empty(), leaves, "{value}");
+        }
+    }
+
+    /// A list of paths goes along with a name that the vault keeps in the path of one entry, whatever the
+    /// other entries are. A secret beside a path does not.
+    #[test]
+    fn a_list_of_paths_is_judged_by_the_entries_that_hold_what_is_known() {
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let gone = here.join("planted");
+        let list = |places: &[&Path]| {
+            let joined = std::env::join_paths(places).expect("a list of paths");
+            joined.into_string().expect("text")
+        };
+        let bin = Path::new("node_modules/.bin");
+        for (places, leaves) in [
+            (vec![bin, here, &gone, Path::new("~/bin")], false),
+            (vec![here, Path::new("planted/bin")], true),
+            (vec![here, Path::new("planted")], true),
+            (vec![bin, &gone], true),
+            // A folder of this name is in the working folder of the test, and says nothing of the entry behind.
+            (vec![Path::new("src"), &gone], true),
+        ] {
+            let value = list(&places);
+            assert_eq!(
+                !left_out_of(&[("PATH", &value)]).is_empty(),
+                leaves,
+                "{value}"
+            );
+        }
+        // What is known in no entry by itself stands across two of them, so it is no path.
+        let two = list(&[here, here]);
+        assert!(!names_places(OsStr::new(&two), |text| text == two));
+        // The same beside an entry that is a path of the person.
+        let (home, between) = (here.display(), if cfg!(windows) { ";" } else { ":" });
+        let address = "https://orchard:red@forge.example/x";
+        let with = format!("{address}{between}{home}");
+        let known = |text: &str| text.contains(address) || text == home.to_string();
+        assert!(!names_places(OsStr::new(&with), known));
+        assert!(names_places(OsStr::new(&list(&[here, bin])), known));
+        // An address holds a colon, at which a list is cut on Linux and macOS.
+        for value in [
+            "nixpkgs=https://planted@forge.example/x.tar.gz:/usr/bin".to_owned(),
+            format!("https://planted@forge.example/x{between}{home}"),
+            format!("{home}{between}https://planted@forge.example/x"),
+            "src://planted@forge.example".to_owned(),
+        ] {
+            assert_eq!(
+                left_out_of(&[("NIX_PATH", &value)]),
+                ["NIX_PATH"],
+                "{value}"
+            );
+        }
+    }
+
+    /// The name of the store of git's credential manager is no secret, and a value that the daemon knows as
+    /// one is left out under that name as well.
+    #[test]
+    fn the_store_of_the_credential_manager_of_git_goes_along() {
+        assert_eq!(left_out_of(&[("GCM_CREDENTIAL_STORE", "cache")]), [""; 0]);
+        let known = left_out_of(&[("GCM_CREDENTIAL_STORE", "planted")]);
+        assert_eq!(known, ["GCM_CREDENTIAL_STORE"]);
+    }
+
+    /// What the daemon's environment holds of secrets is left out of the process of the session and of
+    /// that which is asked for its version, and is named with no value. Everything else goes along.
+    #[test]
+    fn a_secret_of_the_daemon_is_left_out_by_its_name_or_by_its_value() {
+        const HERE: &str = env!("CARGO_MANIFEST_DIR");
+        let gone = Path::new(HERE).join("planted-2");
+        let paths = std::env::join_paths([Path::new(HERE), &gone, Path::new("")]);
+        let paths = paths.expect("a list of paths").into_string().expect("text");
+        let vars = [
+            ("ORCHARD_TOKEN", "planted-1"),
+            ("ORCHARD_NOTE", "at planted-2 it is"),
+            ("hive_home", "/srv/hive"),
+            (API_KEY, "planted-3"),
+            ("ORCHARD_COLOUR", "red"),
+            ("HIVES", "3"),
+            ("ORCHARD_HOME", HERE),
+            ("ORCHARD_PATHS", &paths),
+            ("ORCHARD_PLACE", "/planted-2/is/not/there"),
+        ];
+        let mut plan = plan(None, Path::new("anthropic-folder"), &Login::Profile);
+        plan.without_secrets(
+            vars.map(|(name, value)| (name.into(), value.into())),
+            |value| value.contains("planted-2") || value.contains(HERE),
+        );
+        // A name that the launch removes anyway is not named again.
+        let left_out = [
+            "ORCHARD_NOTE",
+            "ORCHARD_PLACE",
+            "ORCHARD_TOKEN",
+            "hive_home",
+        ];
+        assert_eq!(plan.left_out, left_out);
+        let (removed, _) = plan.handed().expect("every path is text");
+        let mut command = Command::new("harness");
+        plan.apply(&mut command);
+        for name in left_out {
+            assert!(removed.iter().any(|removed| removed == name), "{removed:?}");
+            assert_eq!(of(&command, name), Some(None), "{name}");
+        }
+        assert!(!format!("{plan:?}").contains("planted"), "{plan:?}");
+    }
+
     #[test]
     fn a_key_is_handed_as_its_one_variable_and_reaches_no_command_and_no_debug() {
         let secret = "sk-planted-7f3e";
         let plan = plan(
-            Path::new("profile-folder"),
+            Some(Path::new("profile-folder")),
             Path::new("anthropic-folder"),
             &Login::Key(KeyValue::new(secret.into())),
         );
@@ -885,6 +1356,7 @@ mod tests {
                     EnvValue::Key(KeyValue::new("invented-key-0000".into())),
                 ),
             ],
+            left_out: Vec::new(),
         };
         let (remove, set) = plan.handed().expect("every path is text");
         assert_eq!(remove, ["CLAUDE_CODE_EFFORT_LEVEL"]);
@@ -924,6 +1396,7 @@ mod tests {
                     EnvValue::Key(KeyValue::new("invented-key-0000".into())),
                 ),
             ],
+            left_out: Vec::new(),
         };
         let error = plan
             .handed()

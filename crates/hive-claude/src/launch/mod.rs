@@ -2,7 +2,8 @@
 //! from a placement, a brief and the person's definitions.
 //!
 //! A launch runs the vendor's own program, unmodified, under the configuration folder of the
-//! profile that the placement chose (`CLAUDE_CONFIG_DIR`), in the workspace, with:
+//! profile that the placement chose (`CLAUDE_CONFIG_DIR`, or no variable for the default profile of the
+//! user, [`env::is_default`]), in the workspace, with:
 //!
 //! - the model and the effort of the placement, each set in one place, the flags `--model` and
 //!   `--effort`, and every variable that would override either removed from the environment of
@@ -428,7 +429,11 @@ pub fn plan(
     Ok(Plan {
         program: program.to_path_buf(),
         args: words,
-        env: env::plan(&launch.profile, &env::anthropic_folder(&folder), login),
+        env: env::plan(
+            (!settings.default).then_some(launch.profile.as_path()),
+            &env::anthropic_folder(&folder),
+            login,
+        ),
         dir: launch.workspace.clone(),
         folder,
         session: start.session().clone(),

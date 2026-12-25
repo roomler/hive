@@ -108,7 +108,7 @@ use hive_core::placement::{AccountRef, Placement, PlacementFields};
 use hive_core::time::Timestamp;
 
 use super::args::Definition;
-use super::env::{Login, anthropic_folder, make_anthropic_folder};
+use super::env::{Login, anthropic_folder, is_default, make_anthropic_folder};
 use super::profile::{LOCAL, PROJECT, SETTINGS, Settings, Where};
 use super::root::{NoRoot, repository_root, settings_file};
 use super::rules::{self, Hook};
@@ -478,6 +478,11 @@ impl ClaudeControl {
             &self.seams.sessions,
         )
         .map_err(harness_error)?;
+        // The daemon knows a secret in a text that its log would name in another way.
+        let observing = &self.seams.observing;
+        (plan.env).without_secrets(std::env::vars_os(), |value| {
+            observing.masked(value) != value
+        });
         make_anthropic_folder(&anthropic_folder(&plan.folder)).map_err(harness_error)?;
         if let Some(config) = &definition.connectors {
             render::write_connectors(&plan.folder, config).map_err(harness_error)?;
@@ -768,6 +773,7 @@ impl ClaudeControl {
 /// ([`Refused::Unsure`]). A settings file of the checkout that leads elsewhere is refused as such
 /// ([`Refused::Away`]). The file of the profile is the person's own, and is opened as it stands.
 pub fn settings(profile: &Path, workspace: &Path) -> Result<Settings, Refused> {
+    let default = is_default(profile, std::env::home_dir().as_deref());
     let profile = match fs::read(profile.join(SETTINGS)) {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -785,6 +791,7 @@ pub fn settings(profile: &Path, workspace: &Path) -> Result<Settings, Refused> {
             Err(NoRoot::Unsure) => return Err(Refused::Unsure),
         },
         managed: Vec::new(),
+        default,
     })
 }
 
