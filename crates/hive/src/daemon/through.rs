@@ -26,6 +26,7 @@
 //! |---|---|
 //! | the events and every id | what the rules are asked about |
 //! | the readings dropped and the warnings | the words of a request for a permission, which pass the gate of the bodies |
+//! | | whether the person typed a prompt, which the adapter tells by how its text begins |
 //! | the sessions, each with its folder as the log holds it | the folder that the file system is asked about |
 //!
 //! So a run whose folder holds a value is filed under the project that its real folder declares,
@@ -44,6 +45,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use hive_adapter::Observed;
+use hive_core::actor::Actor;
 use hive_core::clock::{Clock, Entropy, draw};
 use hive_core::event::secret::{OpenDoor, Unchecked};
 use hive_core::event::{Data, Event, EventFields, EventId, Source};
@@ -302,7 +304,15 @@ impl JobDoor {
     ///
     /// The ask keeps the session of a call whose worker was withheld, by which a budget holds it. Where it is
     /// recorded, [`where_logged`] says.
+    ///
+    /// The log says that the person typed a prompt only where the input as it came says it. A harness
+    /// submits prompts of its own, as the notice that a task in the background ended, and such a one is
+    /// known by the beginning of its text, which is gone where a part of the text was withheld.
     pub(crate) fn as_it_came(&mut self, observed: &mut Observed, came: Observed) {
+        let typed: BTreeSet<EventId> = came.events.iter().filter_map(typed_prompt).collect();
+        observed
+            .events
+            .retain(|event| typed_prompt(event).is_none_or(|prompt| typed.contains(&prompt)));
         match (observed.ask.as_mut(), came.ask) {
             (Some(ask), Some(real)) => ask.subject = real.subject,
             (None, Some(real)) => {
@@ -420,6 +430,15 @@ pub(crate) fn where_logged(ask: &mut Ask) {
     ask.agent = ask.run.and(ask.agent);
     ask.session = ask.agent.and(ask.session);
     ask.turn = ask.session.and(ask.turn);
+}
+
+/// The prompt that `event` says the person typed, by the id of the event of its turn, or `None` where it
+/// says something else.
+fn typed_prompt(event: &Event) -> Option<EventId> {
+    match (&event.data, &event.actor) {
+        (Data::TurnReported(reported), Some(Actor::Person { .. })) => Some(reported.about),
+        _ => None,
+    }
 }
 
 /// `input` with each of `values` masked ([`JobDoor::input`]), or `None` where none stands in it.
