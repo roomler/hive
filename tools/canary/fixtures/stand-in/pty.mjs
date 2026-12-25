@@ -10,6 +10,13 @@
 // `taskkill` on Windows, as `hive-pty` ends them through a job object. It ends with the program's
 // code, or 1 where the program was ended.
 //
+// On Windows it first asks the program to hold, over the channel of Node, and ends the tree once the
+// program says that it is held, or after `HOLD`. `taskkill` lists the tree and then ends what is on
+// the list, and the program would start others meanwhile. Git Bash makes a process suspended and wakes
+// it a moment later: where bash is ended between the two, that process never runs and never ends, no
+// list holds it, and it keeps the streams of the program open, for which the stand-in waits. The job
+// object of `hive-pty` needs no hold: it ends every process in it, those that were never woken too.
+//
 // With STAND_IN_PTY_DEAF=1 in its environment it ignores the end of its input, so that a test sees
 // the canary end a pseudo-terminal that does not end. Where STAND_IN_PTY_LEAVES names a code, it ends
 // at the end of its input with that code at once. Off Windows it leaves the program and what it
@@ -30,10 +37,12 @@ const options = {};
 for (let i = 0; i < cut; i += 2) options[argv[i]] = argv[i + 1];
 const [program, ...args] = argv.slice(cut + 1);
 const windows = process.platform === "win32";
+/** The longest that the stand-in waits for the program to hold, in milliseconds. */
+const HOLD = 5_000;
 const child = spawn(program, args, {
   cwd: options["--cwd"],
   env: { ...process.env, COLUMNS: options["--columns"] ?? "80", LINES: options["--rows"] ?? "24" },
-  stdio: ["pipe", "pipe", "pipe"],
+  stdio: windows ? ["pipe", "pipe", "pipe", "ipc"] : ["pipe", "pipe", "pipe"],
   detached: !windows,
   windowsHide: true,
 });
@@ -45,6 +54,7 @@ let ended = false;
 const endTree = () => {
   if (ended || child.exitCode !== null || child.pid === undefined) return;
   ended = true;
+  clearTimeout(holding);
   if (windows) spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true, timeout: 60_000, killSignal: "SIGKILL" });
   else {
     try {
@@ -54,12 +64,25 @@ const endTree = () => {
     }
   }
 };
+/** @type {NodeJS.Timeout | undefined} */
+let holding;
+const endOnceHeld = () => {
+  if (!windows || !child.connected) return endTree();
+  holding = setTimeout(endTree, HOLD);
+  child.on("message", (said) => {
+    if (said === "held") endTree();
+  });
+  child.send("hold", (error) => {
+    if (error) endTree();
+  });
+};
 process.stdin.on("end", () => {
   if (process.env.STAND_IN_PTY_LEAVES) process.exit(Number(process.env.STAND_IN_PTY_LEAVES));
-  if (process.env.STAND_IN_PTY_DEAF !== "1") endTree();
+  if (process.env.STAND_IN_PTY_DEAF !== "1") endOnceHeld();
 });
 child.on("error", () => process.exit(127));
 child.on("exit", (code) => {
+  clearTimeout(holding);
   process.exitCode = ended ? 1 : (code ?? 1);
   process.stdin.destroy();
 });

@@ -597,6 +597,11 @@ test("the guard ends a session that reaches its cap, with every process that it 
   const pids = [started.find((line) => line.event === "start")?.pid, started.find((line) => line.event === "sleeper")?.pid];
   assert.ok(pids.every((pid) => Number.isInteger(pid)), "the harness started a process of its own");
   assert.deepEqual(await ended(pids), [], "the harness and the process that it started have ended");
+  const held = started.findIndex((line) => line.event === "held");
+  if (process.platform === "win32") {
+    assert.ok(held >= 0, "the harness starts nothing more before its tree is ended, or a program that Git Bash was starting holds the stand-in for ever: look at endOnceHeld in fixtures/stand-in/pty.mjs");
+    assert.deepEqual(started.slice(held + 1), [], "a harness that holds starts nothing: look at ran in fixtures/stand-in/harness.mjs");
+  } else assert.equal(held, -1, "the end of a group of processes needs no hold");
   const hive = await sitting(t, { mode: "ready", script: never, cap: 30_000, read: async () => ({ statusLine: null, hive: 30_000 }) });
   assert.equal(hive.ending.ended, "cap", "the cost that Hive filed reached the cap");
   assert.deepEqual(await ended([hive.log().find((line) => line.event === "start")?.pid]), []);

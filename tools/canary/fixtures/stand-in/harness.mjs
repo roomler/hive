@@ -40,6 +40,10 @@
 // of process and, at its start, that of the pseudo-terminal that started it, the names of the
 // variables of the harness, of telemetry and of Hive that it got, and the names of all that it got,
 // and never a value of one. It ends at the end of its input, or where its screen is gone.
+//
+// Where the pseudo-terminal asks it to hold, over the channel of Node, as the stand-in of it does on
+// Windows before it ends the tree, it starts no program more, and says `held` once those that it waits
+// for have ended.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -145,20 +149,47 @@ const shell = () => {
   return "bash";
 };
 
+/** How many programs run that it waits for, and whether it was asked to hold. */
+let running = 0;
+let hold = false;
+// Looked at once what waited for the last program went on, which may start one that nobody waits for.
+const sayHeld = () => setImmediate(() => {
+  if (!hold || running > 0) return;
+  log({ event: "held" });
+  process.send?.("held");
+});
+process.on("message", (said) => {
+  if (said !== "hold") return;
+  hold = true;
+  log({ event: "asked to hold", running });
+  sayHeld();
+});
+
 /**
- * Runs a program with an input and waits for its end.
+ * Runs a program with an input and waits for its end. Once it was asked to hold it starts none, and
+ * this never comes back.
  * @param {string} program
  * @param {string[]} words
  * @param {string} given
  * @returns {Promise<{ code: number | null, out: string }>}
  */
 const ran = (program, words, given) =>
-  new Promise((done) => {
+  new Promise((come) => {
+    if (hold) return;
     let out = "";
+    let over = false;
+    const done = (/** @type {number | null} */ code) => {
+      if (over) return;
+      over = true;
+      running -= 1;
+      come({ code, out });
+      sayHeld();
+    };
+    running += 1;
     const child = spawn(program, words, { stdio: ["pipe", "pipe", "inherit"], windowsHide: true });
     child.stdout.on("data", (chunk) => (out += chunk));
-    child.on("error", () => done({ code: null, out }));
-    child.on("close", (code) => done({ code, out }));
+    child.on("error", () => done(null));
+    child.on("close", (code) => done(code));
     child.stdin.on("error", () => {});
     child.stdin.end(given);
   });
