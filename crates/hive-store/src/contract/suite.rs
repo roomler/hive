@@ -42,8 +42,8 @@ use uuid::Uuid;
 
 use super::blobs::{BlobError, Blobs, Checked, NoSanitizer, NotPassed, Passed, Sanitizer};
 use super::events::{
-    Appended, Claim, Counts, Earlier, Entry, NotGiven, Part, ReadError, Reader, Refusal, Scope,
-    Store, StoreError, Stored,
+    Appended, Claim, Counts, Earlier, Entry, KindOrFamily, NotGiven, Part, ReadError, Reader,
+    Refusal, Scope, Store, StoreError, Stored,
 };
 use super::held::{Candidate, held_first};
 use super::position::{Position, Stale};
@@ -84,6 +84,7 @@ macro_rules! store_suite {
             a_follower_of_a_scope_ends_with_what_a_new_reader_gets,
             the_ids_of_a_scope_are_those_that_a_read_of_it_gives,
             the_events_of_a_kind_are_those_that_a_read_of_every_event_gives,
+            a_follower_of_some_kinds_is_given_what_it_needs_of_a_read_of_every_event,
             the_earlier_places_of_an_id_are_those_that_reads_gave,
             every_append_is_answered_and_counted_as_the_rules_say,
             a_reader_sees_every_append_that_returned,
@@ -1770,46 +1771,19 @@ pub fn the_ids_of_a_scope_are_those_that_a_read_of_it_gives<S: Store>(make: impl
 pub fn the_events_of_a_kind_are_those_that_a_read_of_every_event_gives<S: Store>(
     make: impl Fn() -> S,
 ) {
-    let cases = texts().prop_flat_map(|texts| {
-        let n = texts.len();
-        (
-            Just(texts),
-            proptest::collection::vec(proptest::option::weighted(0.4, different()), n),
-            proptest::collection::vec(proptest::option::weighted(0.3, 0..n), n),
-            proptest::collection::vec(any::<u32>(), 3 * n),
-            proptest::collection::vec(1..=4_usize, 1..4),
-            1..=3_usize,
-        )
-    });
     hold::<S, _>(
         "the_events_of_a_kind_are_those_that_a_read_of_every_event_gives",
         "the events of a kind after a position are those of the kind that a read of every event after it gives, in its order",
         "the doc of Reader::of_kind in crates/hive-store/src/contract/events.rs",
-        cases,
-        |(texts, twins, moved, keys, sizes, size)| {
-            let mut all = texts.clone();
-            for (text, twin) in texts.iter().zip(twins) {
-                all.extend(twin.as_ref().map(|twin| twin.of(text)));
-            }
-            // The id of a text in another text, of another kind for the most part.
-            for (text, other) in texts.iter().zip(moved) {
-                let id = json!(reading(text).stated.id);
-                all.extend(
-                    other
-                        .and_then(|other| texts.get(other))
-                        .map(|other| edited(other, |fields| set(fields, "id", Some(id.clone())))),
-                );
-            }
-            let mut keyed: Vec<(u32, String)> = keys.iter().copied().zip(all).collect();
-            keyed.sort_by_key(|(key, _)| *key);
-            let arrived: Vec<String> = keyed.into_iter().map(|(_, text)| text).collect();
+        kinds_arrive(),
+        |(arrived, sizes, size)| {
             let mut kinds: BTreeSet<KindName> = arrived
                 .iter()
                 .filter_map(|text| reading(text).stated.kind)
                 .collect();
             kinds.extend(KindName::try_from("zz_no.text".to_owned()).ok());
             let mut store = make();
-            for batch in batches(&arrived, sizes) {
+            for batch in batches(arrived, sizes) {
                 append(&mut store, batch)?;
             }
             let reader = store.reader();
@@ -1872,6 +1846,160 @@ pub fn the_events_of_a_kind_are_those_that_a_read_of_every_event_gives<S: Store>
             Ok(())
         },
     );
+}
+
+/// Texts in the order in which they arrive, the sizes of the batches that append them, and the size
+/// of a page: texts from the generators, twins of them that differ in their data or their tree, and
+/// events of another kind under an id that came before, so that an id leaves its kind.
+fn kinds_arrive() -> impl Strategy<Value = (Vec<String>, Vec<usize>, usize)> {
+    let drawn = texts().prop_flat_map(|texts| {
+        let n = texts.len();
+        (
+            Just(texts),
+            proptest::collection::vec(proptest::option::weighted(0.4, different()), n),
+            proptest::collection::vec(proptest::option::weighted(0.3, 0..n), n),
+            proptest::collection::vec(any::<u32>(), 3 * n),
+            proptest::collection::vec(1..=4_usize, 1..4),
+            1..=3_usize,
+        )
+    });
+    drawn.prop_map(|(texts, twins, moved, keys, sizes, size)| {
+        let mut all = texts.clone();
+        for (text, twin) in texts.iter().zip(&twins) {
+            all.extend(twin.as_ref().map(|twin| twin.of(text)));
+        }
+        // The id of a text in another text, of another kind for the most part.
+        for (text, other) in texts.iter().zip(&moved) {
+            let id = json!(reading(text).stated.id);
+            all.extend(
+                other
+                    .and_then(|other| texts.get(other))
+                    .map(|other| edited(other, |fields| set(fields, "id", Some(id.clone())))),
+            );
+        }
+        let mut keyed: Vec<(u32, String)> = keys.into_iter().zip(all).collect();
+        keyed.sort_by_key(|(key, _)| *key);
+        let arrived = keyed.into_iter().map(|(_, text)| text).collect();
+        (arrived, sizes, size)
+    })
+}
+
+/// A property: each page of the events of some kinds and families (`Reader::of_kinds`) holds, of the
+/// changes that it passed, what a read of every event from the start of that page gives of them: the
+/// events of the kinds, and those of another kind that came again and whose id has a record of a
+/// difference. Its last page ends where the read of every event ends. It runs for each kind and each
+/// family that the texts state, for one of each that none states, for a kind and a family together
+/// and for none at all, over the texts, the starts and the pages of
+/// [`the_events_of_a_kind_are_those_that_a_read_of_every_event_gives`].
+pub fn a_follower_of_some_kinds_is_given_what_it_needs_of_a_read_of_every_event<S: Store>(
+    make: impl Fn() -> S,
+) {
+    hold::<S, _>(
+        "a_follower_of_some_kinds_is_given_what_it_needs_of_a_read_of_every_event",
+        "the events of some kinds after a position are, page by page, those of the kinds and those that came again under another kind, as a read of every event gives them",
+        "the doc of Reader::of_kinds in crates/hive-store/src/contract/events.rs",
+        kinds_arrive(),
+        |(arrived, sizes, size)| {
+            let mut store = make();
+            for batch in batches(arrived, sizes) {
+                append(&mut store, batch)?;
+            }
+            let reader = store.reader();
+            let whole = NonZeroUsize::new(arrived.len() + 1).unwrap_or(NonZeroUsize::MIN);
+            let page = NonZeroUsize::new(*size).unwrap_or(NonZeroUsize::MIN);
+            let held = read_all(&reader, &Scope::All, None, whole.get())?;
+            let starts: Vec<Option<Position>> = core::iter::once(None)
+                .chain(held.iter().map(|stored| Some(stored.position)))
+                .collect();
+            for kinds in selections(arrived) {
+                for after in &starts {
+                    let (mut at, mut ended) = (*after, false);
+                    // Each page moves on by a change at least, so they end with the changes.
+                    for _ in 0..=held.len() {
+                        let every = reader.read(&Scope::All, at.as_ref(), whole);
+                        let got = reader.of_kinds(&kinds, at.as_ref(), page);
+                        let (Ok(every), Ok(got)) = (every, got) else {
+                            return fail(format!(
+                                "A read after {at:?}, a position that the store gave, failed for {kinds:?} or for every event. Next: give a page for a position the store gave"
+                            ));
+                        };
+                        let until = got.until.map_or(0, |until| until.change().get());
+                        let mut want = Vec::new();
+                        for event in every.entries.iter().filter_map(Entry::event) {
+                            let kind = event.stated.kind.as_ref();
+                            let named = kind
+                                .is_some_and(|kind| kinds.iter().any(|named| named.admits(kind)));
+                            let left = event.again && differed(&reader, event)?;
+                            if event.position.change().get() <= until && (named || left) {
+                                want.push((OfKind::of(event), event.again));
+                            }
+                        }
+                        let events: Vec<(OfKind, bool)> = got
+                            .entries
+                            .iter()
+                            .filter_map(Entry::event)
+                            .map(|event| (OfKind::of(event), event.again))
+                            .collect();
+                        let ends = got.more || got.until == every.until;
+                        if events != want
+                            || got.entries.len() != events.len()
+                            || events.len() > page.get()
+                            || !ends
+                        {
+                            return fail(format!(
+                                "A page of at most {page} events of {kinds:?} after {at:?} is {got:?}, and a read of every event gives {want:?} up to its end, and ends at {:?}. Next: give each event whose text states one of the kinds and each that came again under another kind and has a record of a difference, up to the position that the page says it looked to",
+                                every.until
+                            ));
+                        }
+                        ended = !got.more;
+                        if ended {
+                            break;
+                        }
+                        at = got.until;
+                    }
+                    if !ended {
+                        return fail(format!(
+                            "The pages of the events of {kinds:?} after {after:?} do not end: one that says that more follows has as its until {at:?}. Next: give as until the position up to which the store looked"
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// Whether the store has a record of a difference of the id of an event.
+fn differed(reader: &dyn Reader, event: &Stored) -> Result<bool, TestCaseError> {
+    reader
+        .difference(event.stated.id)
+        .map(|difference| difference.is_some())
+        .map_err(|error| TestCaseError::fail(format!("The record of a difference failed: {error}")))
+}
+
+/// The sets of kinds and families that a read of the texts is asked for: each kind and each family
+/// that they state, one of each that none states, the first kind with the last family, and none.
+fn selections(texts: &[String]) -> Vec<Vec<KindOrFamily>> {
+    let mut kinds: BTreeSet<KindName> = texts
+        .iter()
+        .filter_map(|text| reading(text).stated.kind)
+        .collect();
+    kinds.extend(KindName::try_from("zz_no.text".to_owned()).ok());
+    let families: BTreeSet<String> = kinds
+        .iter()
+        .filter_map(|kind| kind.as_str().split_once('.'))
+        .map(|(family, _)| family.to_owned())
+        .collect();
+    let first = kinds.first().cloned().map(KindOrFamily::Kind);
+    let last = families.last().cloned().map(KindOrFamily::Family);
+    let both: Vec<KindOrFamily> = first.into_iter().chain(last).collect();
+    let kinds = kinds.into_iter().map(KindOrFamily::Kind);
+    let families = families.into_iter().map(KindOrFamily::Family);
+    kinds
+        .chain(families)
+        .map(|one| vec![one])
+        .chain([both, Vec::new()])
+        .collect()
 }
 
 /// What a read says of an event wherever it starts, by which two reads of it are held against each

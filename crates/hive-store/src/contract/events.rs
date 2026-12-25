@@ -291,6 +291,43 @@ pub trait Reader: Send {
         Ok(page)
     }
 
+    /// What a reader that follows some kinds and families takes of a read of every event after a
+    /// position, in its order and at its positions:
+    ///
+    /// - the events whose text states one of them ([`Stated::kind`], [`KindOrFamily::admits`]), the
+    ///   events that this build cannot read included;
+    /// - each event of another kind that came again ([`Stored::again`]) and whose id has a record of a
+    ///   difference ([`Reader::difference`]): the reader may hold an earlier event of the id, which
+    ///   may have stated one of the kinds, and tells the two apart by the kind that the event states
+    ///   now. A read from the beginning gives none of these.
+    ///
+    /// By default it reads every event ([`Scope::All`]) and leaves out the others; a store that finds
+    /// the events of a kind without the others gives the same and reads no other event. A page is one
+    /// as [`Reader::of_kind`] states it: it holds at most `limit` events and may hold fewer, or none,
+    /// while more follow, and an event came again by the start of its own page.
+    fn of_kinds(
+        &self,
+        kinds: &[KindOrFamily],
+        after: Option<&Position>,
+        limit: NonZeroUsize,
+    ) -> Result<Page, ReadError> {
+        let mut page = self.read(&Scope::All, after, limit)?;
+        let mut kept = Vec::with_capacity(page.entries.len());
+        for entry in page.entries {
+            let Some(event) = entry.event() else {
+                continue;
+            };
+            let stated = event.stated.kind.as_ref();
+            if stated.is_some_and(|kind| kinds.iter().any(|named| named.admits(kind)))
+                || (event.again && self.difference(event.stated.id)?.is_some())
+            {
+                kept.push(entry);
+            }
+        }
+        page.entries = kept;
+        Ok(page)
+    }
+
     /// The earlier places of an id: for each change of the id below `before` that is no longer its
     /// last, in the order of the changes, the run and the session that the text of that change
     /// stated ([`Stated::run`], [`Stated::session`]). The change that the id holds now gives none,
@@ -365,6 +402,29 @@ impl fmt::Display for NotGiven {
 }
 
 impl std::error::Error for NotGiven {}
+
+/// A kind of events or a family of kinds, as a read of some kinds names them ([`Reader::of_kinds`]).
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum KindOrFamily {
+    /// The events of one kind, such as `timer.fired`.
+    Kind(KindName),
+    /// The events of every kind of a family, by the word before the dot, such as `timer`: those that
+    /// this build does not know among them.
+    Family(String),
+}
+
+impl KindOrFamily {
+    /// Whether an event that states this kind is one of them.
+    pub fn admits(&self, kind: &KindName) -> bool {
+        match self {
+            Self::Kind(named) => named == kind,
+            Self::Family(family) => kind
+                .as_str()
+                .split_once('.')
+                .is_some_and(|(of, _)| of == family),
+        }
+    }
+}
 
 /// Which events a read gives.
 ///
