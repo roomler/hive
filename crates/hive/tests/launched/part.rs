@@ -6659,7 +6659,7 @@ fn a_request_that_a_session_wrote_before_its_call_is_held_reaches_the_intake_lat
     };
     let ends = |prompt| {
         let cause = TurnEndCause::Finished {};
-        (prompt, Data::TurnEnded(turn::Ended { cause }))
+        (prompt, Data::TurnEnded(turn::Ended::of(cause)))
     };
     let another = Data::PermissionRequested(Requested {
         harness_id: None,
