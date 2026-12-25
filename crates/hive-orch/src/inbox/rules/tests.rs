@@ -1485,11 +1485,10 @@ fn an_ask_of_a_consequence_holds_where_a_pattern_would_miss() {
 
 #[test]
 fn no_rule_answers_review_budget_secret_handle_or_a_stopped_loop() {
+    // No file names the first four, and a rule for failures takes no stopped loop.
+    let kinds = ["review", "budget", "secret", "handle", "failure"];
     let rules = [
-        rule(
-            "all",
-            recommended(&["question", "failure", "firing", "limit"], 0),
-        ),
+        rule("all", recommended(&kinds, 0)),
         rule("yes", yes(&["read"], &[], &[])),
     ];
     for json in [
