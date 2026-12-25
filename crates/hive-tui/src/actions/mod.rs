@@ -22,6 +22,7 @@
 //! ([`Page::session_of`]). Where no row is marked, or the marked row has no live session, a key
 //! says so and does nothing.
 
+pub mod chat;
 pub mod inbox;
 
 use hive_core::id::NodeId;
