@@ -1379,6 +1379,14 @@ fn id_of(launch: &Launch) -> String {
     )
 }
 
+/// Refuses a launch that names a cap: the native harness holds a session to none.
+fn without_a_cap(launch: &Launch) -> Result<(), ControlError> {
+    if launch.cap.is_some() {
+        return Err(ControlError::Cannot);
+    }
+    Ok(())
+}
+
 /// The model of a placement, where it names one.
 fn model_of(placement: &Placement) -> Option<String> {
     match &**placement {
@@ -1408,6 +1416,7 @@ impl Control for NativeControl {
         _sink: Arc<dyn Sink>,
     ) -> Result<Launched, ControlError> {
         self.given(tested)?;
+        without_a_cap(&launch)?;
         self.installed_as(tested)?;
         let started = Started {
             session: Some(id_of(&launch)),
@@ -1454,6 +1463,9 @@ impl Control for NativeControl {
     ) -> Result<Launched, ControlError> {
         self.given(tested)?;
         self.able(carry.needs())?;
+        if let CarryOver::Resume { launch, .. } | CarryOver::Fresh { launch, .. } = &carry {
+            without_a_cap(launch)?;
+        }
         self.installed_as(tested)?;
         let started = match carry {
             CarryOver::Resume { launch, from, fork } => Started {
@@ -1722,6 +1734,7 @@ mod tests {
 
     use hive_adapter::suite::StandIn;
     use hive_core::clock::{SeededEntropy, SimulatedClock};
+    use hive_core::cost::Money;
     use hive_core::event::Keying;
     use hive_core::id::{NodeId, SessionId};
 
@@ -2558,6 +2571,49 @@ mod tests {
             "a process was left after the stop of the resumed session: {:?}",
             memory.running()
         );
+    }
+
+    /// The native harness holds a session to no cap, so a launch and a carry-over that name one are refused
+    /// and start nothing: a session that a budget holds never starts as one that nothing holds.
+    #[test]
+    fn no_session_that_has_a_cap_starts() {
+        let memory = Arc::new(Memory::waiting());
+        memory.install(Some(version_of("1.0.0")));
+        memory.script(waits_three_times());
+        let adapter = NativeAdapter::controlling(kit_harness(), memory.clone());
+        let control = adapter
+            .control()
+            .unwrap_or_else(|| panic!("the adapter controls none"));
+        let token = control
+            .installed()
+            .unwrap_or_else(|error| panic!("the harness gave no token: {error}"));
+        let capped = || {
+            let mut launch = launch_as("coordinator-capped", 4);
+            launch.cap = Some(Money::from_micros(2_000_000).unwrap_or(Money::ZERO));
+            launch
+        };
+        let from = ExternalId::from_reported("coordinator")
+            .unwrap_or_else(|error| panic!("the id of a session: {error:?}"));
+        let resumes = |fork| CarryOver::Resume {
+            launch: capped(),
+            from: from.clone(),
+            fork,
+        };
+        let fresh = CarryOver::Fresh {
+            launch: capped(),
+            how: session::CarryHow::Handoff,
+        };
+        let mut started = vec![control.launch(capped(), &token, Arc::new(Nowhere))];
+        for carry in [resumes(false), resumes(true), fresh] {
+            started.push(control.carry(carry, &token, Arc::new(Nowhere)));
+        }
+        for start in started {
+            assert!(
+                matches!(start, Err(ControlError::Cannot)),
+                "a cap was passed over: look at without_a_cap in crates/hive-testkit/src/fake/adapter.rs"
+            );
+        }
+        assert_eq!(memory.running(), Vec::<String>::new(), "nothing started");
     }
 
     /// A fork and a fresh session that the control carries a session over into each start as a
