@@ -4328,13 +4328,17 @@ where
 
     /// The live sessions that `persons` is about: the one that asked the item, where the view holds
     /// the item and one asked it, the one that a prompt goes to, for a command that starts a session every
-    /// one that may have sent it ([`Hub::may_have_started_one`]), and for a confirmation of the standing
-    /// rules every live one, since any of them may have written the file that declares them.
+    /// one that may have sent it ([`Hub::may_have_started_one`]), and every live one for the decision of a
+    /// proposal, since any of them may have sent it, and for a confirmation of the standing rules, since
+    /// any of them may have written the file that declares them.
     fn about(&self, persons: Persons) -> Vec<SessionId> {
         if persons.starts_a_session() {
             return self.may_have_started_one();
         }
-        if persons == Persons::Rules {
+        if matches!(
+            persons,
+            Persons::Rules | Persons::Command(Commanded::Decide(_))
+        ) {
             return self.live();
         }
         let followers = self.projections();
@@ -4399,8 +4403,8 @@ where
 
     /// What of that which only the person does or reads `reached` is, or `None` for any other route.
     /// While the setting steer is off, an answer, a confirmation of the standing rules, a prompt and the
-    /// other commands on a session do nothing, and nobody is asked about them. The way to a page and the
-    /// reading of a conversation stand without it, and so does the question.
+    /// other commands on a session do nothing, and nobody is asked about them. The way to a page, the
+    /// reading of a conversation and the decision of a proposal stand without it, and so does the question.
     ///
     /// A command that it does not name is let through as the person's. So a test reads the commands of the
     /// contract and is red for one that stands neither here nor in its list of those that nobody is asked about
@@ -4429,6 +4433,9 @@ where
                     .map(|session| Persons::Command(Commanded::Stop(session))),
                 "inbox.rules.confirm" if steer => Some(Persons::Rules),
                 "codes.make" => Some(Persons::Code),
+                // It makes a commit in a repository of the person, and no session is steered by it.
+                "proposals.decide" => (path_value(params, "proposal").ok())
+                    .map(|proposal| Persons::Command(Commanded::Decide(proposal))),
                 _ => None,
             },
             Reached::Code { route, .. } => (route.id == "open.redeem").then_some(Persons::Page),

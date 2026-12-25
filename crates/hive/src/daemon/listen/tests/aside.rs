@@ -865,7 +865,12 @@ fn a_conversation_is_refused_to_a_session_whatever_the_setting_says() {
 #[test]
 fn the_door_tells_by_the_route_what_only_the_person_does() {
     let host = format!("127.0.0.1:{PORT}");
-    let always = ["codes.make", "findings.list", "open.redeem"];
+    let always = [
+        "codes.make",
+        "findings.list",
+        "open.redeem",
+        "proposals.decide",
+    ];
     let steered = [
         "agents.rotate",
         "inbox.answer",
@@ -938,7 +943,7 @@ fn the_door_tells_by_the_route_what_only_the_person_does() {
     posts.sort_unstable();
     let mut named: Vec<_> = (not_asked_about.iter())
         .chain(&steered)
-        .chain(&["codes.make", "open.redeem"])
+        .chain(&["codes.make", "open.redeem", "proposals.decide"])
         .copied()
         .filter(in_the_contract)
         .collect();
