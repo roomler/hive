@@ -20,6 +20,12 @@
 // its run, the user's name and the computer's name), written with its digits grouped by commas,
 // points or spaces or not grouped, on a text shaped as an id, and on a text shaped as a path. A
 // failing gate writes nothing.
+//
+// A run may read a name that is spelt like a word of the template: Hive names the first agent of a
+// session `coordinator`, and a folder may be named `output`. The word is the template's own where it
+// stands in the template's own place: a heading, the head of a table, the label of a row in the table
+// of its section, or a word that a column writes beside its numbers. There the second net does not
+// read it ([`rest`]). In every other place it is the name that the run read, and the gate fails.
 
 import { dollars } from "./money.mjs";
 import { CAUSES, VERDICTS, within } from "./compare.mjs";
@@ -107,6 +113,85 @@ const wordsOf = (/** @type {string} */ line) =>
     .map((word) => word.replace(/^[("]+/, "").replace(/[.,:;)"]+$/, ""))
     .filter((word) => word !== "");
 
+/** The label of a class that the template does not name, and that of the requests of no agent. */
+const ANOTHER_CLASS = "another class";
+const NO_AGENT = "no agent";
+
+/** The lines under the heads of the tables. */
+const RULES = { money: "|---|---|---|---|---|---|---|---|", causes: "|---|---|---|" };
+
+/** The lines that hold nothing but words of the template, whole. */
+const WHOLE = new Set([
+  SAY.title,
+  SAY.nothing,
+  SAY.run,
+  SAY.byClass,
+  SAY.byModel,
+  SAY.byAgent,
+  SAY.causes,
+  SAY.moneyHead,
+  SAY.classHead,
+  SAY.causeHead,
+  ...Object.values(RULES),
+  ...VERDICTS.flatMap((verdict) => [SAY.live, SAY.ended].flatMap((end) => [`${SAY.verdict} ${verdict}. ${end}`, `${SAY.verdict} ${verdict}. ${end} ${SAY.unpriced}`])),
+]);
+
+/** The labels of the rows of classes that name no lifetime. @type {Record<string, string>} */
+const CLASSES = { input: "input", output: "output", cache_read: "cache reads" };
+
+/** What of a cell is no word of the template: all of it where the cell is of no form of its column. @typedef {(cell: string) => string} Cell */
+
+/** @param {string[]} words @returns {Cell} */
+const word = (...words) => (cell) => (words.includes(cell) ? "" : cell);
+
+/** A cell that a form of the template makes, each group of the form being what it does not write. @param {RegExp} form @returns {Cell} */
+const form = (form) => (cell) => {
+  const found = form.exec(cell);
+  return found === null ? cell : found.slice(1).join(" | ");
+};
+
+/** The cells of two numbers with a word between them. */
+const PAIR = form(new RegExp(`^([\\d,]+) ${SAY.against} ([\\d,]+)$`));
+
+/** @type {Cell} */
+const VALUE = (cell) => cell;
+
+/** The columns after the label in each kind of table. */
+const MONEY_CELLS = [word(SAY.none), VALUE, VALUE, word(SAY.noBase), PAIR, PAIR, word(SAY.yes, SAY.no)];
+const CLASS_CELLS = [word(SAY.none), VALUE, VALUE, word(SAY.noBase), VALUE, VALUE, word(SAY.yes, SAY.no)];
+
+/** The columns of the table of each section, the label first, by the heading of the section. @type {Map<string, Cell[]>} */
+const SECTIONS = new Map([
+  [SAY.run, [word(SAY.all, SAY.transcripts), ...MONEY_CELLS]],
+  [SAY.byClass, [(cell) => (cell === ANOTHER_CLASS || Object.values(CLASSES).includes(cell) ? "" : form(/^cache writes of ([\d.]+) minutes$/)(cell)), ...CLASS_CELLS]],
+  [SAY.byModel, [form(new RegExp(`^${SAY.unlisted} (\\d+)$`)), ...MONEY_CELLS]],
+  [SAY.byAgent, [(cell) => (cell === NO_AGENT ? "" : form(/^agent (\d+), (?:coordinator|worker)$/)(cell)), ...MONEY_CELLS]],
+  [SAY.causes, [word(...CAUSES), VALUE, VALUE]],
+]);
+
+/** The line of the versions, with what it names in its groups. */
+const VERSIONS = /^Hive (.+?), Claude Code (.+), the price table as of (.+)\.$/;
+
+/** What the line of the versions says beside a version. */
+const OTHERS = form(new RegExp(`^${UNKNOWN_VERSION} for ([\\d,]+) versions? of another form$`));
+
+/**
+ * What of a line of a table is no word that the template wrote in its own place: the numbers, the
+ * models, the versions, and any word that stands where the template writes none.
+ * @param {string} line
+ * @param {string} section the last heading before the line that has a table, or ""
+ * @returns {string}
+ */
+export function rest(line, section) {
+  if (WHOLE.has(line)) return "";
+  const versions = VERSIONS.exec(line);
+  if (versions !== null) return [word(UNKNOWN_VERSION)(versions[1]), ...versions[2].split(", ").map((one) => OTHERS(word(UNKNOWN_VERSION, SAY.noVersion)(one))), versions[3]].join(" | ");
+  const columns = SECTIONS.get(section);
+  const cells = line.startsWith("| ") && line.endsWith(" |") ? line.slice(2, -2).split(" | ") : [];
+  if (columns === undefined || cells.length === 0) return line;
+  return cells.map((cell, at) => (columns[at] ?? VALUE)(cell)).join(" | ");
+}
+
 /** The products, in lower case, longest first. */
 const PRODUCT_WORDS = PRODUCTS.map((p) => p.toLowerCase()).sort((a, b) => b.length - a.length);
 
@@ -152,16 +237,19 @@ export function hold(text, names, models) {
   const allowed = [...models, ...PRODUCTS].map((m) => m.toLowerCase()).sort((a, b) => b.length - a.length);
   /** @type {Finding[]} */
   const findings = [];
+  let section = "";
   text.split("\n").forEach((raw, index) => {
+    if (SECTIONS.has(raw)) section = raw;
     // What may stand is taken out first, so that a name inside it is not found there.
     const line = takeOut(raw, allowed);
     const line1 = index + 1;
     // The allow-list: every word is of a shape that the gate takes.
     if (!wordsOf(line).every((word) => WORDS.has(word) || SHAPES.some((shape) => shape.test(word)))) findings.push({ line: line1, what: "text" });
-    // The second net: what the run read, with the digits of a number grouped by a comma, a point or
-    // a space, or not grouped.
-    const ungrouped = line.replace(/(\d)[,.\s](?=\d)/g, "$1");
-    if ([...names].some((name) => line.includes(name) || ungrouped.includes(name))) findings.push({ line: line1, what: "name" });
+    // The second net: what the run read, in what the template did not write in its own place, with
+    // the digits of a number grouped by a comma, a point or a space, or not grouped.
+    const read = takeOut(rest(raw, section), allowed);
+    const ungrouped = read.replace(/(\d)[,.\s](?=\d)/g, "$1");
+    if ([...names].some((name) => read.includes(name) || ungrouped.includes(name))) findings.push({ line: line1, what: "name" });
     if (ID.test(line)) findings.push({ line: line1, what: "id" });
     if (PATH.test(line)) findings.push({ line: line1, what: "path" });
   });
@@ -211,7 +299,7 @@ function moneyLine(label, hive, held, recount, ok) {
 }
 
 /** The head of a table of three figures. */
-const MONEY_HEAD = [SAY.moneyHead, "|---|---|---|---|---|---|---|---|"];
+const MONEY_HEAD = [SAY.moneyHead, RULES.money];
 
 /**
  * The table of a comparison, in Markdown, to post on the ticket.
@@ -236,9 +324,9 @@ export function table(comparison, versions, models) {
   // The transcripts alone stand beside, without the side requests (D3); the verdict holds on the line above.
   lines.push(moneyLine(SAY.transcripts, total.hive, total.held, comparison.transcripts, within(judged.micros, comparison.transcripts.micros)), "");
 
-  lines.push(SAY.byClass, "", SAY.classHead, "|---|---|---|---|---|---|---|---|");
+  lines.push(SAY.byClass, "", SAY.classHead, RULES.money);
   for (const row of comparison.byClass) {
-    const label = row.key.startsWith("cache_write:") ? `cache writes of ${Number(row.key.split(":")[1]) / 60_000} minutes` : { input: "input", output: "output", cache_read: "cache reads" }[row.key] ?? "another class";
+    const label = row.key.startsWith("cache_write:") ? `cache writes of ${Number(row.key.split(":")[1]) / 60_000} minutes` : CLASSES[row.key] ?? ANOTHER_CLASS;
     const judgedTokens = row.hive ?? row.held;
     lines.push(`| ${label} | ${row.hive === null ? SAY.none : whole(row.hive)} | ${whole(row.held)} | ${whole(row.recount)} | ${share(BigInt(judgedTokens), BigInt(row.recount))} | ${usd(row.heldMicros)} | ${usd(row.recountMicros)} | ${row.within ? SAY.yes : SAY.no} |`);
   }
@@ -259,12 +347,12 @@ export function table(comparison, versions, models) {
   const agents = [...comparison.byAgent].sort((a, b) => Number(isRoot(b)) - Number(isRoot(a)) || (b.recount.micros > a.recount.micros ? 1 : b.recount.micros < a.recount.micros ? -1 : 0));
   lines.push(SAY.byAgent, "", ...MONEY_HEAD);
   agents.forEach((row, index) => {
-    const label = row.key === "" ? "no agent" : `agent ${index + 1}, ${isRoot(row) ? "coordinator" : "worker"}`;
+    const label = row.key === "" ? NO_AGENT : `agent ${index + 1}, ${isRoot(row) ? "coordinator" : "worker"}`;
     lines.push(moneyLine(label, row.hive, row.held, row.recount, row.within));
   });
   lines.push("");
 
-  lines.push(SAY.causes, "", SAY.causeHead, "|---|---|---|");
+  lines.push(SAY.causes, "", SAY.causeHead, RULES.causes);
   for (const cause of CAUSES) {
     const { count, micros } = comparison.byCause[cause];
     if (count > 0) lines.push(`| ${cause} | ${whole(count)} | ${usd(micros)} |`);

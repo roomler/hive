@@ -12,6 +12,7 @@ import { EXIT, NO_TABLE, SHIPPED, main, parse } from "./main.mjs";
 import { heldCost } from "./compare.mjs";
 import { requestOf } from "./hive.mjs";
 import { laidOver, readTable } from "./prices.mjs";
+import { SHORTEST } from "./publish.mjs";
 import { KEY, TOKEN, standIn } from "./standin.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -46,7 +47,7 @@ function bench() {
  * The stand-in of the API of a run of the fixture, with Hive's cost table priced as the table prices.
  * A test may give the run another name, other events, other sessions of the tree, or no tree.
  */
-async function api(home, table, { runName = RUN.name, events = EVENTS, sessions = [{ session: { id: EVENTS[0].session, harness_id: SESSION } }], tree = true } = {}) {
+async function api(home, table, { runName = RUN.name, agentName = "invented-agent", events = EVENTS, sessions = [{ session: { id: EVENTS[0].session, harness_id: SESSION } }], tree = true } = {}) {
   const run = { ...RUN, name: runName };
   const requests = events.map(requestOf);
   const money = requests.reduce((s, r) => s + Number(heldCost(table, r).micros ?? 0), 0);
@@ -57,7 +58,7 @@ async function api(home, table, { runName = RUN.name, events = EVENTS, sessions 
   const amounts = { requests: requests.length, cost: { money, unpriced: 0 }, tokens, cold_starts: 0, cold_start_cost: { money: 0, unpriced: 0 } };
   const server = await standIn((route, query) => {
     if (route === "/v1/runs" && query.name === run.name) return { body: { items: [{ run }] } };
-    if (route === `/v1/runs/${run.id}/tree` && tree) return { body: { item: { run: { run, project_path: "/work/invented-project" }, agents: [{ agent: { id: EVENTS[0].agent, parent: null, name: "invented-agent" } }], sessions } } };
+    if (route === `/v1/runs/${run.id}/tree` && tree) return { body: { item: { run: { run, project_path: "/work/invented-project" }, agents: [{ agent: { id: EVENTS[0].agent, parent: null, name: agentName } }], sessions } } };
     if (route === "/v1/cost") return { body: { total: amounts, rows: [{ key: [{ by: "agent", agent: EVENTS[0].agent }, { by: "model", model: EVENTS[0].data.model }], amounts }] } };
     if (route === "/v1/installation") return { body: { build: "0.0.0" } };
     if (route === "/v1/events") return { body: { items: events.map((event, n) => ({ state: "read", cursor: `c${n}`, again: false, event })), next: null } };
@@ -141,13 +142,31 @@ test("compare_with_the_shipped_table_alone_is_outside_by_the_scrubbed_setting", 
 test("a_failing_gate_writes_nothing_and_exits_four", async () => {
   const b = bench();
   const table = laidOver(readTable(fs.readFileSync(b.homeTable, "utf8"), "home"), readTable(fs.readFileSync(SHIPPED, "utf8"), "shipped"));
-  // A run whose name is a word of the template: the gate cannot tell the two apart, and refuses.
-  const server = await api(b.home, table, { runName: "recount" });
+  // A run whose name is a number that the table holds: the gate cannot tell the two apart, and refuses.
+  const runName = String(EVENTS.map(requestOf).reduce((s, r) => s + r.tokens.cacheRead, 0));
+  assert.ok(runName.length >= SHORTEST, runName);
+  const server = await api(b.home, table, { runName });
   try {
     const out = path.join(b.home, "out");
-    assert.equal(await main(["compare", "--run", "recount", "--projects", b.projects, "--prices", fileURLToPath(SHIPPED), "--prices", b.homeTable, "--out", out], b.io), EXIT.refused);
+    assert.equal(await main(["compare", "--run", runName, "--projects", b.projects, "--prices", fileURLToPath(SHIPPED), "--prices", b.homeTable, "--out", out], b.io), EXIT.refused);
     assert.ok(!fs.existsSync(path.join(out, "published.md")));
-    assert.match(b.said.err, /the gate refused the published table: line \d+, a name/);
+    assert.match(b.said.err, /^the verdict: within; the gate refused the published table: line \d+, a name/);
+    assert.ok(!b.said.err.includes(runName));
+  } finally {
+    await server.close();
+    b.done();
+  }
+});
+
+test("a_run_whose_names_are_words_of_the_template_is_published", async () => {
+  const b = bench();
+  const table = laidOver(readTable(fs.readFileSync(b.homeTable, "utf8"), "home"), readTable(fs.readFileSync(SHIPPED, "utf8"), "shipped"));
+  // Hive names the first agent of a session so, and a run may be named by any word of the table.
+  const server = await api(b.home, table, { runName: "recount", agentName: "coordinator" });
+  try {
+    const out = path.join(b.home, "out");
+    assert.equal(await main(["compare", "--run", "recount", "--projects", b.projects, "--prices", fileURLToPath(SHIPPED), "--prices", b.homeTable, "--out", out], b.io), EXIT.within, b.said.err);
+    assert.match(fs.readFileSync(path.join(out, "published.md"), "utf8"), /\| agent 1, coordinator \|/);
   } finally {
     await server.close();
     b.done();
