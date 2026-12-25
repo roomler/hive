@@ -259,7 +259,10 @@ fn a_start_in_a_session_goes_through_the_entry_of_the_system() {
         let daemon = kept.expect("a daemon runs").process;
         assert_eq!(variable_of(daemon, "CLAUDE_PID"), Variable::Unset, "{word}");
         let above = harness_above(daemon, &mut OfTheSystem::default());
-        assert_eq!(above, None, "{word}: it stands below no harness");
+        assert_eq!(
+            above, None,
+            "{word}: the daemon {daemon} stands below no harness"
+        );
     }
 }
 

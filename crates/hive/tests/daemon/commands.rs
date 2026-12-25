@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use hive::cli::client::Client;
 use hive::daemon::command::{NOT_RUNNING, START_IN_SESSION};
+use hive::daemon::harness::{Role, of_the_system};
 use hive::daemon::home::{HOME_VAR, write_api_file};
 use hive::daemon::kept::{KEPT_FILE, read_kept};
 use hive::daemon::lock::HomeLock;
@@ -296,6 +297,7 @@ pub(crate) fn answering(home: &Path) -> Option<u16> {
 /// it: the program of the test under that name, as a daemon of a home of its own.
 pub(crate) struct Harness {
     child: std::process::Child,
+    file: PathBuf,
     _home: Home,
 }
 
@@ -310,9 +312,12 @@ impl Harness {
         let file = home
             .folder()
             .join(format!("claude{}", std::env::consts::EXE_SUFFIX));
-        std::fs::hard_link(hive(), &file)
-            .or_else(|_| std::fs::copy(hive(), &file).map(drop))
-            .expect("the program of the test under another name");
+        // macOS may name any process of a file with two names by either of them, so there a second name
+        // would make a harness of every daemon of the tests.
+        let linked = !cfg!(target_os = "macos") && std::fs::hard_link(hive(), &file).is_ok();
+        if !linked {
+            std::fs::copy(hive(), &file).expect("the program of the test under another name");
+        }
         let child = Command::new(&file)
             .args(["daemon", "--until-stdin-ends"])
             .env(HOME_VAR, home.folder())
@@ -323,7 +328,11 @@ impl Harness {
             .expect("the harness starts");
         // The system may name the program that started it until it runs its own.
         assert!(until(|| answering(home.folder()).is_some()), "it serves");
-        Self { child, _home: home }
+        Self {
+            child,
+            file,
+            _home: home,
+        }
     }
 }
 
@@ -462,6 +471,30 @@ esac
         "{failed:?}"
     );
     assert!(!held(&home.folder), "no daemon runs");
+}
+
+/// The stand-in of a harness is one, and a daemon that runs beside it is none, however often it is asked
+/// and the system looks the file of the stand-in up. On macOS other stand-ins come and go meanwhile.
+#[test]
+fn a_stand_in_of_a_harness_makes_no_harness_of_a_daemon_beside_it() {
+    let home = Started::new("beside-harness");
+    let started = run(&home.folder, &["daemon", "start"]);
+    assert_eq!(started.code(), Some(0), "{started:?}");
+    let runs = read_kept(&home.folder).expect("daemon.json reads");
+    let daemon = runs.expect("it runs").process;
+    let harness = Harness::start();
+    let role = |id: u32| of_the_system(process(id).expect("it runs"));
+    let others = if cfg!(target_os = "macos") { 5 } else { 0 };
+    thread::scope(|scope| {
+        let come_and_go = scope.spawn(|| (0..others).for_each(|_| drop(Harness::start())));
+        let mut asked = 0;
+        while asked < 200 || !come_and_go.is_finished() {
+            std::fs::metadata(&harness.file).expect("the file of the stand-in");
+            assert_eq!(role(daemon), Role::Other, "the daemon {daemon}");
+            assert_eq!(role(harness.id()), Role::Harness, "the stand-in");
+            asked += 1;
+        }
+    });
 }
 
 /// In the shell of a session, in a home with no start at logon, a start is refused and starts nothing,
