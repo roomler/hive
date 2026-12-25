@@ -109,15 +109,15 @@ fn question() -> InboxItemView {
 /// overturned.
 fn taken(mut item: InboxItemView, choice: u32) -> InboxItemView {
     item.state = ItemState::Taken;
-    item.answer = Some(AnswerInForce {
-        event: EVENT.parse().expect("an event"),
-        by: serde_json::from_value::<Decider>(
+    item.answer = Some(AnswerInForce::new(
+        EVENT.parse().expect("an event"),
+        serde_json::from_value::<Decider>(
             serde_json::json!({"kind": "rule", "rule": "take-recommendation", "project": null}),
         )
         .expect("a decider"),
-        at: fake::AT.parse().expect("a time"),
-        choice: Some(choice),
-    });
+        fake::AT.parse().expect("a time"),
+        Some(choice),
+    ));
     item
 }
 
