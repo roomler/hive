@@ -22,11 +22,11 @@ use hive_store::ingest::door::Door as _;
 use hive_testkit::runner::home::Home;
 use serde_json::{Value, json};
 
-use super::asked::{Launched, one_rule};
+use super::asked::{Launched, WITHIN, one_rule};
 use super::testing::{Hubbed, PORT, hub_with};
 use super::{
-    COMMAND, Checkouts, ErrorCode, Given, Hub, NoSanitizer, Pending, Request, Served, Since,
-    Waiting,
+    COMMAND, Checkouts, ErrorCode, Given, Hub, NoSanitizer, Origin, Pending, Request, Served,
+    Since, Waiting,
 };
 use crate::cli::hook::HARNESS_VERSION;
 use crate::daemon::ends::Ends;
@@ -698,8 +698,15 @@ fn what_a_command_and_a_timer_write_passes_the_door() {
                     headers: &[(COMMAND, "019af463-8f9b-7001-8203-040506070809")],
                     body: b"",
                 };
+                let since = Since {
+                    at: hubbed.hub.clock.now(),
+                    most: WITHIN,
+                };
+                let origin = Origin::Posted(since, None, None, None, &super::UNASKED);
                 let Served::Waits(waiting) =
-                    hubbed.hub.command(&request, "budgets.set", writes, false)
+                    hubbed
+                        .hub
+                        .command(&request, "budgets.set", writes, origin, false)
                 else {
                     panic!("a command is a job");
                 };

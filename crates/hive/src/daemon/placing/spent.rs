@@ -25,7 +25,8 @@
 //! held): the worker's first request is counted, it ended, it never started, or its time is over.
 //! The daemon keeps no list of the ends to come. It asks of each hold, over the projections by which
 //! it reads the spend, whether one of the first two is so ([`Holds::settle`]), so that a request
-//! ends the hold of its worker in the reading that counts it and in no other.
+//! ends the hold of its worker in the reading that counts it and in no other. A run that took in the one of a hold
+//! since counts what is spent there, so what is held stands in its budgets as well ([`Holds::follow`]).
 
 use std::collections::BTreeMap;
 
@@ -325,6 +326,25 @@ impl Holds {
             let away = at.unix_millis().abs_diff(one.hold.since.unix_millis());
             away < HELD_FOR && !one.agent.is_some_and(|agent| done(one.session, agent))
         });
+    }
+
+    /// Has each hold stand in the budgets of the runs that its work counts in now as well. `line` says of a run the
+    /// one that it counts as and each above it. A run of before stays, since no budget is weighed for one that is no
+    /// more, and a join may be of a job that is not kept.
+    pub fn follow(&mut self, line: impl Fn(RunId) -> Vec<RunId>) {
+        for one in &mut self.0 {
+            // The run of the work stands before each above it.
+            let run = one.places.iter().find_map(|place| match place {
+                Place::Run(run) => Some(*run),
+                Place::Project(_) | Place::Account(_) => None,
+            });
+            let now = run.map(&line).unwrap_or_default();
+            for place in now.into_iter().map(Place::Run) {
+                if !one.places.contains(&place) {
+                    one.places.push(place);
+                }
+            }
+        }
     }
 
     /// How many stand.
@@ -694,6 +714,43 @@ mod tests {
         assert_eq!(held_of(&holds, last), (Some(5), None), "{RULES}");
         holds.settle(at(over), |_, _| false);
         assert!(holds.is_empty(), "{RULES}");
+    }
+
+    /// The run 0x210 took in the run 0x200 of a hold, and stands below the run 0x220.
+    #[test]
+    fn a_hold_counts_in_the_run_that_took_in_its_own_and_in_each_above_that() {
+        let [own, now, over, other] = [0x200, 0x210, 0x220, 0x230].map(id::<RunId>);
+        let line = |run: RunId| {
+            if run == own {
+                vec![now, over]
+            } else {
+                vec![run]
+            }
+        };
+        let mut holds = Holds::default();
+        let project = Place::Project(id(0x100));
+        let taken = at("2030-01-03T12:00:00.000Z");
+        for (call_of, run) in [("first", own), ("second", other)] {
+            let places = vec![Place::Run(run), project];
+            holds.take((id(0x500), &call(call_of)), money(5), places, taken);
+        }
+        let held = |holds: &Holds, place| {
+            let spends = Spends::default();
+            let weighed = Weighed {
+                spends: &spends,
+                holds,
+            };
+            weighed.held(place, taken).map(|held| held.money.micros())
+        };
+        assert_eq!(held(&holds, Place::Run(now)), None, "{RULES}");
+        // It is asked before each piece of work, and counts a hold once all the same.
+        for _ in 0..2 {
+            holds.follow(line);
+            for (run, sum) in [(own, 5), (now, 5), (over, 5), (other, 5)] {
+                assert_eq!(held(&holds, Place::Run(run)), Some(sum), "{run}: {RULES}");
+            }
+            assert_eq!(held(&holds, project), Some(10), "{RULES}");
+        }
     }
 
     #[test]

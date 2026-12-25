@@ -54,7 +54,7 @@ use hive_claude::versions::worker::given;
 use hive_core::account::Account;
 use hive_core::cost::{Count, Money, PriceTable};
 use hive_core::event::budget::Reached;
-use hive_core::id::{AgentId, ProjectId, ReportedName, RunId, SessionId};
+use hive_core::id::{AgentId, ProjectId, ReportedName, RunId, SessionId, WorkspaceId};
 use hive_core::placement::{AccountRef, DialSetting, Placement, PlacementFields};
 use hive_core::spine::{AgentRole, Project};
 use hive_core::time::Timestamp;
@@ -125,6 +125,8 @@ pub struct Around<'a> {
     pub held: &'a Lines,
     /// Whether the place of each run was asked for them.
     pub all: bool,
+    /// The places that were not, since nobody knows their folder (`super::learning`).
+    pub unnamed: &'a BTreeSet<WorkspaceId>,
     /// The person's accounts.
     pub accounts: &'a [Account],
     /// The prices, or `None` where no table loads.

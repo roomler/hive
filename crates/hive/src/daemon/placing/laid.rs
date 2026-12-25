@@ -31,21 +31,30 @@
 //! with all that could say what held it, the router is not asked either, and the answer says which of these it was
 //! ([`Laid::Unknown`]).
 //!
+//! **A launch** is read for in the same way, as its request comes: the folder that the files of its project
+//! declare on this node (`super::launch::folder`), and then what the files say there. Where there is no such
+//! folder nothing more is read, and the launch says why ([`Laid::Nowhere`]). Nobody else waits for it, so it
+//! waits longer ([`LAUNCH_WAITS`]). The folder is the one that a file names, so it is the one that the disk has.
+//! Where it joins a run, a run above that one may have a cap that only a file in its own folder says. So the
+//! places of those of whose projects no file was read are read then too ([`Others::above`]).
+//!
 //! **The places of the other runs keep no call from its judge.** Where they are not read in that time, or
 //! another reading is at them, the router judges the worker by what is known ([`SoFar`]), and the coordinator
 //! reads that the budgets may lack what was spent there.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use hive_core::id::ExternalId;
+use hive_core::id::{ExternalId, NodeId, ProjectId, RunId, WorkspaceId};
 use hive_core::place::Folder;
 use hive_store::projections::tree::places::Place;
 use serde::Deserialize;
 
 use super::files::{Grounds, Stands};
+use super::launch::folder;
 use super::learning::Learning;
 use super::step::{ASKED, config_of};
 use super::types::Types;
@@ -54,6 +63,7 @@ use crate::daemon::sources::Deadline;
 #[cfg(test)]
 use crate::daemon::sources::Hand;
 use crate::daemon::through::JobDoor;
+use crate::enforce::launch::NoLaunch;
 
 /// The point of a harness at which a tool is about to run.
 const POINT: &str = "PreToolUse";
@@ -109,6 +119,12 @@ impl Call {
     }
 }
 
+/// The method, the path and the id of the route that launches a session.
+pub const LAUNCHES: (&str, &str, &str) = ("POST", "/v1/sessions", "sessions.launch");
+
+/// How long a launch waits for what the files of its project say. The person waits for its answer.
+pub const LAUNCH_WAITS: Duration = Duration::from_secs(5);
+
 /// The most readings that are under way at once. One that hangs, as on a disk that is away, holds a thread
 /// until it ends.
 pub const MOST_UNDER_WAY: usize = 32;
@@ -129,14 +145,34 @@ impl Drop for UnderWay {
     }
 }
 
-/// What is to be read for a call.
+/// Where the work runs whose files are to be read.
+enum Of {
+    /// A session, in this place.
+    Session(Option<Place>),
+    /// A launch into the project on this node, in the folder that the person named where they named one.
+    Launch(ProjectId, NodeId, Option<WorkspaceId>),
+}
+
+/// What is read for a launch beside its own folder, for the budgets that may hold it.
+#[derive(Default)]
+pub struct Others {
+    /// The places of the runs that the daemon has yet to ask, those of [`Self::above`] among them.
+    pub learning: Option<Learning>,
+    /// The runs above the one that the launch joins of whose projects no file was read before.
+    pub above: BTreeSet<RunId>,
+}
+
+/// What is to be read for a call or for a launch.
 pub struct Reading {
     grounds: Arc<dyn Grounds>,
     /// What knows the folders as they came.
     through: JobDoor,
     learning: Option<Learning>,
-    /// The place as the log holds it.
-    place: Option<Place>,
+    /// [`Others::above`], for a launch.
+    above: BTreeSet<RunId>,
+    /// Whether the places of the other runs are passed over, since the router asks no budget as this is read.
+    passes: bool,
+    of: Of,
     config: Option<PathBuf>,
     cwd: Option<Folder>,
     under_way: Option<UnderWay>,
@@ -155,9 +191,35 @@ impl Reading {
             grounds,
             through,
             learning,
-            place,
+            above: BTreeSet::new(),
+            passes: false,
+            of: Of::Session(place),
             config: call.config,
             cwd: call.cwd,
+            under_way: None,
+        }
+    }
+
+    /// For a launch into `project` on the node `here`, in the folder `named` where the person named one, with
+    /// `others`. That is `None` where the router asks no budget now. Where it does by the time of the job, the
+    /// places of the other runs are still to be read.
+    pub(crate) fn of_launch(
+        (grounds, through): (Arc<dyn Grounds>, JobDoor),
+        others: Option<Others>,
+        (project, here): (ProjectId, NodeId),
+        named: Option<WorkspaceId>,
+    ) -> Self {
+        let passes = others.is_none();
+        let Others { learning, above } = others.unwrap_or_default();
+        Self {
+            grounds,
+            through,
+            learning,
+            above,
+            passes,
+            of: Of::Launch(project, here, named),
+            config: None,
+            cwd: None,
             under_way: None,
         }
     }
@@ -176,41 +238,61 @@ impl Reading {
     /// `so_far` gives what was read by then.
     pub fn read(self, so_far: &SoFar) -> Laid {
         let _under_way = self.under_way;
-        let unknown = |why| Laid::Unknown {
-            place: self.place.clone(),
-            why,
-        };
-        let Some(place) = self.place.as_ref() else {
-            return unknown(NoFacts::NoPlace);
-        };
-        let Some(stood) = self.through.stood(place, self.cwd.as_ref()) else {
-            return unknown(NoFacts::Masked);
+        let (place, stood, calls_workers) = match self.of {
+            Of::Session(place) => {
+                let unknown = |why| Laid::Unknown {
+                    place: place.clone(),
+                    why,
+                };
+                let Some(logged) = place.as_ref() else {
+                    return unknown(NoFacts::NoPlace);
+                };
+                let Some(stood) = self.through.stood(logged, self.cwd.as_ref()) else {
+                    return unknown(NoFacts::Masked);
+                };
+                (place, stood, true)
+            }
+            Of::Launch(project, here, named) => {
+                match folder(self.grounds.folders(project, here), named) {
+                    Ok(place) => (Some(place.clone()), place, false),
+                    Err(no) => return Laid::Nowhere(no),
+                }
+            }
         };
         let stands = self.grounds.stands(Some(&stood));
         if stands.is_nowhere {
-            return unknown(NoFacts::Gone);
+            let why = NoFacts::Gone;
+            return Laid::Unknown { place, why };
         }
         let others = self
             .learning
-            .and_then(|learning| learning.but_for(Some(place), &stands));
+            .and_then(|learning| learning.but_for(place.as_ref(), &stands));
         let mut files = Said {
             stands,
-            types: self.grounds.types(Some(&stood), self.config.as_deref()),
-            all: others.is_none(),
+            types: if calls_workers {
+                self.grounds.types(Some(&stood), self.config.as_deref())
+            } else {
+                Types::default()
+            },
+            all: others.is_none() && !self.passes,
+            late: others.is_some() || self.passes,
+            above: self.above,
         };
         if let Some(others) = others {
             so_far.keeps(Laid::Read {
-                place: self.place.clone(),
+                place: place.clone(),
                 files: Box::new(files.clone()),
             });
-            files.all = others.learns();
-            if files.all {
-                // What stands for the place knows the checkouts of every other one then.
+            let learnt = others.learns();
+            files.all = learnt == Some(true);
+            files.late = learnt.is_none();
+            if learnt.is_some() {
+                // What stands for the place knows the checkouts of every other one that was read then.
                 files.stands = self.grounds.stands(Some(&stood));
             }
         }
         Laid::Read {
-            place: self.place,
+            place,
             files: Box::new(files),
         }
     }
@@ -263,6 +345,10 @@ pub struct Said {
     pub types: Types,
     /// Whether the place of each run that may count in a budget was asked by then.
     pub all: bool,
+    /// Whether those places were still being read, so that more of them are known in a while.
+    pub late: bool,
+    /// [`Others::above`]: the runs above a launch whose places were read for it, or are being read.
+    pub above: BTreeSet<RunId>,
 }
 
 /// What was read for a call.
@@ -284,6 +370,8 @@ pub enum Laid {
     },
     /// They were not read in time (the module doc).
     Late,
+    /// No folder is one to launch in, and why.
+    Nowhere(NoLaunch),
 }
 
 impl Laid {
@@ -292,6 +380,7 @@ impl Laid {
         match self {
             Self::Read { place: of, .. } | Self::Unknown { place: of, .. } => of.as_ref() == place,
             Self::Late => true,
+            Self::Nowhere(_) => false,
         }
     }
 
@@ -304,7 +393,7 @@ impl Laid {
         match self {
             Self::Read { files, .. } => Ok(files.as_ref()),
             Self::Unknown { why, .. } => Err(why.clone()),
-            Self::Late => Err(NoFacts::Late),
+            Self::Late | Self::Nowhere(_) => Err(NoFacts::Late),
         }
     }
 }

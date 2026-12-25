@@ -298,13 +298,15 @@ fn a_run_above_a_launch_of_whose_project_no_file_was_read_refuses_it_at_enforce_
         run: run_id(13),
         ..joining(1)
     };
-    let of = |folder: Option<(&str, NodeId)>, all| {
+    let workspace = WorkspaceId::new(at(0), [7; RANDOM_BYTES]);
+    let of = |folder: Option<(&str, NodeId)>, unnamed: Option<&[WorkspaceId]>| {
         let mut world = World::new("launch-uncapped");
         world.project = 3;
-        world.all = all;
+        world.all = unnamed.is_none();
+        world.unnamed = unnamed.unwrap_or_default().iter().copied().collect();
         world.more = Vec::from_iter(folder.map(|(folder, node)| {
             let recorded = workspace::Recorded {
-                workspace: WorkspaceId::new(at(0), [7; RANDOM_BYTES]),
+                workspace,
                 system: System::Linux,
                 folder: Path::new(folder.to_owned()).expect("a folder of a test"),
                 resolved: None,
@@ -331,26 +333,31 @@ fn a_run_above_a_launch_of_whose_project_no_file_was_read_refuses_it_at_enforce_
     };
     let other = NodeId::new(at(0), [6; RANDOM_BYTES]);
     let value = "/srv/[vault:acme/one]/till";
-    for (folder, all, says) in [
+    for (folder, unnamed, says) in [
         (
             Some(("/srv/till", node())),
-            true,
+            None,
             "Hive looked in the folder /srv/till, where it works",
         ),
-        // A value came to this daemon, so its folder was asked.
+        // A value came to this daemon, so its folder was asked, though that of another run is one that nobody knows.
         (
             Some((value, node())),
-            true,
+            None,
+            "Hive looked in the folder /srv/[vault:acme/one]/till, where it works",
+        ),
+        (
+            Some((value, node())),
+            Some(&[WorkspaceId::new(at(0), [8; RANDOM_BYTES])][..]),
             "Hive looked in the folder /srv/[vault:acme/one]/till, where it works",
         ),
         (
             Some(("/srv/till", other)),
-            true,
+            None,
             "It works on another machine",
         ),
-        (None, true, "Hive does not know in which folder it works"),
+        (None, None, "Hive does not know in which folder it works"),
     ] {
-        let world = of(folder, all);
+        let world = of(folder, unnamed);
         let at_level = |level| {
             let (facts, _) = known_at(&world, &below, (10, level), None);
             let facts = facts.expect("the facts of a test");
@@ -367,7 +374,7 @@ fn a_run_above_a_launch_of_whose_project_no_file_was_read_refuses_it_at_enforce_
             assert!(!knows, "{level:?}: {said}: {RULES}");
         }
     }
-    let world = of(Some((value, node())), false);
+    let world = of(Some((value, node())), Some(&[workspace]));
     let said = outcome_of(&world, &below, Level::Enforce).expect("no wait mends that");
     let said = said.unasked.unwrap_or_default();
     for says in [
@@ -379,7 +386,7 @@ fn a_run_above_a_launch_of_whose_project_no_file_was_read_refuses_it_at_enforce_
     let knows = said.contains("No budget holds this session");
     assert!(!knows, "{said}: {RULES}");
     // The run that the launch joins is held by the files of its own project, which were read.
-    let world = of(None, true);
+    let world = of(None, None);
     assert!(
         outcome_of(&world, &launch(1), Level::Enforce).is_ok(),
         "{RULES}"
@@ -427,6 +434,7 @@ fn two_launches_at_once_cannot_both_take_the_last_of_a_budget() {
         "{}",
         no.words
     );
+    assert_eq!(Kind::of(&no), Kind::Held, "{RULES}");
     assert_eq!((no.record, no.since), (None, Some(at(10))), "{RULES}");
     assert_eq!(desk.stands(), (0, 1), "a refusal holds nothing: {RULES}");
     // The first one was not written, so the second takes the money.

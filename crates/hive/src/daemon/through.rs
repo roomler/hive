@@ -218,6 +218,9 @@ const SAID: usize = 4;
 /// What the harness reads in the place of the reason of a refusal while the vault cannot be asked.
 const REFUSED_UNCHECKED: &str = "Hive refused this call, and nothing was started. The reason is left out, since the vault cannot be asked now whether a value of it stands there. The same call may be made again later. If it is refused like this again and again, go on without it and tell the person that Hive cannot ask the vault.";
 
+/// What the person reads behind the fixed words about a launch while the vault cannot be asked.
+const LAUNCH_UNCHECKED: &str = "The rest of what Hive says here is withheld until its vault answers, since a value of the vault may stand in it. The command hive secrets check says why the vault does not answer, and mends it.";
+
 /// What the harness reads in the place of other words about a call while the vault cannot be asked.
 const SAID_UNCHECKED: &str = "Hive has words about this call that are left out, since the vault cannot be asked now whether a value of it stands in them. Tell the person that Hive cannot ask the vault.";
 
@@ -328,6 +331,16 @@ impl JobDoor {
     fn is_closed(&self) -> bool {
         let known = self.now.get_or_init(|| self.looks());
         matches!(known, Some(Known::Before { .. }))
+    }
+
+    /// `words`, what the person reads of a launch, with each value masked as in [`Self::line`], since they name
+    /// files and folders by their paths. While a vault stands that cannot be asked they are left out, as those of a
+    /// call are ([`Self::words`]). What stands in their place is `fixed`, which the code says of itself, and what helps.
+    pub(crate) fn of_launch(&self, words: String, fixed: &str) -> String {
+        if self.is_closed() {
+            return format!("{fixed} {LAUNCH_UNCHECKED}");
+        }
+        self.said_or(words, "Hive has words about this launch that are left out, since they were not searched to their end for the values of the vault.")
     }
 
     /// `text` with each value masked, or `or` where it cannot be searched to its end.

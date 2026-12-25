@@ -57,9 +57,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use hive_core::id::{NodeId, ProjectId};
 use hive_core::place::Folder;
 use hive_registry::file::{Files, Root, Standing, repository_of};
 use hive_registry::registry::{Origin, Registry, Snapshot};
+use hive_router::rules::stood::Stood;
 use hive_store::projections::tree::places::Place;
 
 use super::types::Types;
@@ -93,6 +95,19 @@ pub trait Grounds: Send + Sync {
     /// The types of workers that a session there can call, whose configuration folder is `config`
     /// ([`super::types::of`]).
     fn types(&self, place: Option<&Place>, config: Option<&Path>) -> Types;
+
+    /// The folders on the node `here` that the files read so far declare for the project, each once and as the
+    /// node resolves it. One that does not resolve is given as it is declared ([`Place::resolved`]): no session
+    /// starts in it.
+    fn folders(&self, _project: ProjectId, _here: NodeId) -> Vec<Place> {
+        Vec::new()
+    }
+
+    /// The place that the project had, where the home keeps one (`hive_router::rules::stood`). A launch waits
+    /// where no loaded file gives the project that place any more.
+    fn stood(&self, _project: ProjectId) -> Option<Stood> {
+        None
+    }
 
     /// A session started in the place, or moved there, as the log has it now ([`Worktrees::hears`]). The writer
     /// of the log waits for this, so nothing is asked of the disk.

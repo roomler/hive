@@ -132,14 +132,16 @@ use hive_api::server::read::World;
 use hive_core::clock::Clock;
 use hive_core::cost::PriceTable;
 use hive_core::event::run::{self, Definition, DefinitionOrigin};
-use hive_core::id::{NodeId, ProjectId};
+use hive_core::id::{NodeId, ProjectId, WorkspaceId};
 use hive_core::place::Folder;
 use hive_core::place::{Spelling, System, links};
 use hive_core::placement::DialSetting;
+use hive_core::time::Timestamp;
 use hive_registry::file::{Files, Root, Standing, repository_of};
 use hive_registry::kinds::{self, accounts, prices, project, role, router};
 use hive_registry::registry::{Changed, Origin, Registry, Snapshot};
 use hive_registry::version::SCAN_EVERY_MS;
+use hive_router::contract::Request;
 use hive_router::rules::files;
 use hive_router::rules::ways::{Ways, Why};
 use hive_router::shadow::decide::{Facts, request};
@@ -147,7 +149,7 @@ use hive_router::shadow::writer::OfRoutes;
 use hive_router::tiers::{UNPRICED, cost_of};
 use hive_store::ingest::Home;
 use hive_store::ingest::attribute::Declarations;
-use hive_store::ingest::places::{Resolution, Resolve};
+use hive_store::ingest::places::{Disk as OnDisk, Resolution, Resolve};
 use hive_store::projections::tree::places::Place;
 
 use super::hub::{Checkouts, first_world, unfiled};
@@ -349,43 +351,47 @@ impl Policies for WhileAway {
     }
 }
 
-impl Policies for Policied {
-    fn policy(&self, facts: &Facts, checkout: Option<&Folder>) -> OfRoutes {
+impl Policied {
+    /// The policy that the files give `request`, whose prices are those of `at`, in the checkout `checkout`.
+    pub fn by(&self, request: &Request, at: Timestamp, checkout: Option<&Folder>) -> OfRoutes {
+        let project = request.project;
         let own = checkout.and_then(|folder| {
             let key = Spelling::of(self.system, folder).key().to_owned();
             let origin = self.checkouts.get(&key)?;
             let was_one = match origin {
-                Origin::Root(Root::Repository(checkout)) => {
-                    kept::before(&self.since, checkout, facts.started_at)
-                }
+                Origin::Root(Root::Repository(checkout)) => kept::before(&self.since, checkout, at),
                 _ => false,
             };
-            let filed_later = facts.project == self.unfiled
+            let filed_later = project == self.unfiled
                 && !was_one
                 && project::project_of(&self.snapshot, origin).is_some();
             (!filed_later).then_some(key)
         });
         let (unread, file) = &self.unread;
-        if own.is_none() && !self.declared.contains(&facts.project) && unread.load(Ordering::SeqCst)
-        {
+        if own.is_none() && !self.declared.contains(&project) && unread.load(Ordering::SeqCst) {
             return OfRoutes::Waits(Why::Unknown { file: file.clone() });
         }
         let ways = self
             .ways
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .entry((facts.project, own.clone()))
+            .entry((project, own.clone()))
             .or_insert_with(|| {
                 let origin = own.as_ref().and_then(|key| self.checkouts.get(key));
-                Arc::new(files::ways(&self.snapshot, facts.project, origin))
+                Arc::new(files::ways(&self.snapshot, project, origin))
             })
             .clone();
         let cost = |model: &DialSetting| {
-            self.prices.as_ref().map_or(UNPRICED, |list| {
-                cost_of(&list.table, model, facts.started_at)
-            })
+            let list = self.prices.as_ref();
+            list.map_or(UNPRICED, |list| cost_of(&list.table, model, at))
         };
-        ways.of(&request(facts), &cost).into()
+        ways.of(request, &cost).into()
+    }
+}
+
+impl Policies for Policied {
+    fn policy(&self, facts: &Facts, checkout: Option<&Folder>) -> OfRoutes {
+        self.by(&request(facts), facts.started_at, checkout)
     }
 }
 
@@ -411,21 +417,7 @@ impl Declared {
     /// that is gone is.
     pub fn of(snapshot: &Snapshot, node: NodeId, places: &dyn Resolve) -> Self {
         let mut folders = BTreeMap::new();
-        let files = snapshot.all::<project::ProjectKind>().into_iter();
-        let roots: Vec<Folder> = files.filter_map(|file| root_of(&file.origin)).collect();
-        for declaration in project::declarations(snapshot) {
-            if declaration.node.is_some() {
-                continue;
-            }
-            // A checkout is a root, which the registry reads already. Any other folder is one that a
-            // project file names.
-            let resolved = if roots.contains(&declaration.folder) {
-                places.resolve(&declaration.folder).resolved
-            } else {
-                named_in(snapshot, &declaration)
-                    .iter()
-                    .find_map(|file| places.resolve_named(&declaration.folder, file).resolved)
-            };
+        for (declaration, resolved) in resolved_in(snapshot, places) {
             let spelling = Spelling::of(
                 places.system(),
                 resolved.as_ref().unwrap_or(&declaration.folder),
@@ -442,6 +434,23 @@ impl Declared {
     }
 }
 
+/// The folders of this node that `snapshot` declares, each with its project, in the order in which they
+/// count, and as `places` resolves it, or `None` for one that is gone or that may not be asked for.
+fn resolved_in(
+    snapshot: &Snapshot,
+    places: &dyn Resolve,
+) -> Vec<(project::Declaration, Option<Folder>)> {
+    let roots = roots_of(snapshot);
+    let declared = project::declarations(snapshot).into_iter();
+    declared
+        .filter(|declaration| declaration.node.is_none())
+        .map(|declaration| {
+            let resolved = resolution(snapshot, &roots, &declaration, places).resolved;
+            (declaration, resolved)
+        })
+        .collect()
+}
+
 /// The folder of the root from which a file comes, a checkout or the home, or `None` for a file that
 /// Hive ships.
 fn root_of(origin: &Origin) -> Option<Folder> {
@@ -456,6 +465,62 @@ fn root_of(origin: &Origin) -> Option<Folder> {
 /// A folder of this node as text, or `None` where it is none.
 fn folder_of(folder: &Path) -> Option<Folder> {
     Folder::new(folder.to_str()?).ok()
+}
+
+/// The folders of the roots that hold a project file.
+fn roots_of(snapshot: &Snapshot) -> Vec<Folder> {
+    let files = snapshot.all::<project::ProjectKind>().into_iter();
+    files.filter_map(|file| root_of(&file.origin)).collect()
+}
+
+/// What `places` says of the folder of `declaration`. A checkout is one of `roots`, which the registry reads
+/// already. Any other folder is one that a project file names, so it is asked for beside that file.
+fn resolution(
+    snapshot: &Snapshot,
+    roots: &[Folder],
+    declaration: &project::Declaration,
+    places: &dyn Resolve,
+) -> Resolution {
+    let folder = &declaration.folder;
+    if roots.contains(folder) {
+        return places.resolve(folder);
+    }
+    let files = named_in(snapshot, declaration).into_iter();
+    let mut found = files.map(|file| places.resolve_named(folder, &file));
+    let found = found.find(|found| found.resolved.is_some());
+    found.unwrap_or_default()
+}
+
+/// The folders on the node `here` that `snapshot` declares for `project` (`Grounds::folders`).
+fn folders_of(
+    snapshot: &Snapshot,
+    (project, here): (ProjectId, NodeId),
+    places: &dyn Resolve,
+) -> Vec<Place> {
+    let roots = roots_of(snapshot);
+    let mut folders: Vec<Place> = Vec::new();
+    for declaration in project::declarations(snapshot) {
+        if declaration.project != project || declaration.node.is_some() {
+            continue;
+        }
+        let found = resolution(snapshot, &roots, &declaration, places);
+        let resolved = found.resolved.is_some();
+        let folder = found.resolved.unwrap_or(declaration.folder);
+        let key = Spelling::of(places.system(), &folder).key().to_owned();
+        if folders.iter().any(|one| one.key == key) {
+            continue;
+        }
+        folders.push(Place {
+            node: here,
+            key,
+            workspace: WorkspaceId::derived(here, folder.as_str()),
+            folder,
+            resolved,
+            checkout: found.checkout,
+            repository: found.repository,
+        });
+    }
+    folders
 }
 
 /// The folders of the roots whose project files name the folder of `declaration` for its project.
@@ -872,6 +937,17 @@ impl Watching {
         })
     }
 
+    /// What the files say at any time, for whoever starts a session by them.
+    pub fn files(&self) -> OfFiles {
+        OfFiles {
+            registry: Arc::clone(&self.registry),
+            places: Arc::clone(&self.once),
+            ids: self.ids,
+            home: self.home.clone(),
+            person: self.person.clone(),
+        }
+    }
+
     /// How long until the next scan is due by the clock: nothing where it is due, and never more
     /// than the interval of the scans, so that a clock moved back holds no scan back.
     pub fn due_in(&self) -> std::time::Duration {
@@ -945,6 +1021,156 @@ impl Watching {
         }
         Some((self.defined_by(&snapshot), line))
     }
+}
+
+/// What the definition files say, for whoever starts a session by them (`launching/first.rs`), over the
+/// registry of a [`Watching`]. Its folders are resolved as those of the declarations are, each asked for once
+/// (the module doc, Each folder is asked for once).
+#[derive(Clone)]
+pub struct OfFiles {
+    registry: Arc<Mutex<Registry>>,
+    places: Arc<Once>,
+    ids: Home,
+    home: PathBuf,
+    person: Option<PathBuf>,
+}
+
+/// A folder of this node in which a project works, as the file system resolves it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ProjectFolder {
+    /// The project.
+    pub project: ProjectId,
+    /// The id of the workspace, which is that of the folder as it resolves: the harness reports the folder
+    /// of a session so.
+    pub workspace: WorkspaceId,
+    /// The folder.
+    pub folder: Folder,
+}
+
+/// The folder at `path` as the file system of this node resolves it, or `None` where none is there: the folder
+/// that a command line names is told by the same look as the one that a file names.
+pub fn folder_there(path: &Path) -> Option<Folder> {
+    let folder = Folder::new(path.to_str()?).ok()?;
+    OnDisk.resolve(&folder).resolved
+}
+
+impl OfFiles {
+    /// What the files of the home `home` say now, read once through `files`, for the person whose folder is
+    /// `person`: a command line asks the same files as the daemon, by the same code. It reads no clock, since
+    /// the time of a load counts for the scans after it alone.
+    pub fn read(home: &Path, ids: Home, files: &dyn Files, person: Option<PathBuf>) -> Self {
+        let mut registry = Registry::new(kinds::every(), home);
+        registry.load(files, Timestamp::MIN);
+        Self {
+            registry: Arc::new(Mutex::new(registry)),
+            places: Arc::new(Once::new(Arc::new(OnDisk))),
+            ids,
+            home: home.to_owned(),
+            person,
+        }
+    }
+
+    /// These files, and those of the checkout that holds `folder`, where one does: the daemon reads them too
+    /// once a session started there (the module doc, A checkout that a session starts in).
+    #[must_use]
+    pub fn with_the_checkout_of(self, folder: &Folder, files: &dyn Files) -> Self {
+        let canonical = files.canonical(Path::new(folder.as_str()));
+        let checkouts = canonical.map_or_else(
+            |_| Vec::new(),
+            |canonical| checkouts_at(files, &canonical, &self.home, self.person.as_deref()),
+        );
+        for checkout in checkouts {
+            Registry::add_repository_shared(&self.registry, &checkout, files);
+        }
+        self
+    }
+
+    /// The policy that the files of `snapshot` give a request of a project for a session in `folder`, at the
+    /// newest prices, or why it would wait.
+    pub fn policy(&self, snapshot: &Arc<Snapshot>, request: &Request, folder: &Folder) -> OfRoutes {
+        let policied = Policied::of(snapshot, self.ids.unfiled, self.places.as_ref());
+        policied.by(request, Timestamp::MAX, Some(folder))
+    }
+
+    /// The snapshot that stands.
+    pub fn snapshot(&self) -> Arc<Snapshot> {
+        self.registry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .current()
+    }
+
+    /// The node of the home.
+    pub fn node(&self) -> NodeId {
+        self.ids.node
+    }
+
+    /// The home.
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    /// The person's folder.
+    pub fn person(&self) -> Option<&Path> {
+        self.person.as_deref()
+    }
+
+    /// The folders of this node that `snapshot` declares, each once: that of the first file that names it, as
+    /// a run in it is filed. One that does not resolve is none.
+    pub fn folders(&self, snapshot: &Snapshot) -> Vec<ProjectFolder> {
+        let mut folders: Vec<ProjectFolder> = Vec::new();
+        for (declaration, resolved) in resolved_in(snapshot, self.places.as_ref()) {
+            let Some(folder) = resolved else { continue };
+            let workspace = folder.workspace(self.ids.node);
+            if folders.iter().all(|one| one.workspace != workspace) {
+                folders.push(ProjectFolder {
+                    project: declaration.project,
+                    workspace,
+                    folder,
+                });
+            }
+        }
+        folders
+    }
+
+    /// The folder of a profile of the accounts file as it resolves.
+    pub fn profile(&self, profile: &accounts::ConfigDir) -> Option<Folder> {
+        let folder = profile.folder(self.person())?;
+        of_profile(self.places.as_ref(), &self.home, self.person(), &folder)
+    }
+
+    /// The definitions that stand in `snapshot` for a run of `project`.
+    pub fn defined(&self, snapshot: &Snapshot, project: ProjectId) -> run::Defined {
+        Definitions::of(snapshot).for_run_of(project)
+    }
+}
+
+/// The path of a project in the tree of the files, its names joined by `/`, as the person names it, or
+/// `None` where no file that loads declares it.
+pub fn path_of(snapshot: &Snapshot, project: ProjectId) -> Option<String> {
+    let files = snapshot.all::<project::ProjectKind>().into_iter();
+    let mut files = files.map(|one| &one.definition);
+    let known = files.find(|one| one.id == project)?;
+    let names: Vec<&str> = (known.path.names().iter())
+        .map(|name| name.as_str())
+        .collect();
+    Some(names.join("/"))
+}
+
+/// The checkout that holds the folder `canonical`, last, behind those above it whose files count for it, or
+/// none where no checkout holds it.
+fn checkouts_at(
+    files: &dyn Files,
+    canonical: &Path,
+    home: &Path,
+    person: Option<&Path>,
+) -> Vec<PathBuf> {
+    let Some(checkout) = repository_of(files, canonical, home, person) else {
+        return Vec::new();
+    };
+    let mut checkouts = place_files::above_a_checkout(files, Not { home, person }, &checkout);
+    checkouts.push(checkout);
+    checkouts
 }
 
 /// The checkouts that sessions start in, over the registry of a [`Watching`] (the module doc, A
@@ -1036,15 +1262,12 @@ impl Checkouts for Below {
         if let Some(checkout) = kept::nearest(&self.remembered, &canonical) {
             add(&checkout);
         }
-        let checkout = repository_of(files, &canonical, &self.home, self.person.as_deref())?;
-        let not = Not {
-            home: &self.home,
-            person: self.person.as_deref(),
-        };
-        for above in place_files::above_a_checkout(files, not, &checkout) {
-            add(&above);
+        let checkouts = checkouts_at(files, &canonical, &self.home, self.person.as_deref());
+        let mut snapshot = None;
+        for checkout in &checkouts {
+            snapshot = Some(add(checkout));
         }
-        let snapshot = add(&checkout);
+        let snapshot = snapshot?;
         let places = self.places.as_ref();
         Some(Of::made(&self.declared, snapshot, places, |snapshot| {
             Arc::new(Declared::of(snapshot, self.node, places))
@@ -1132,6 +1355,12 @@ impl Grounds for OfPlaces {
 
     fn types(&self, place: Option<&Place>, config: Option<&Path>) -> Types {
         types::of(&self.near(place, config), place, config, &self.managed)
+    }
+
+    fn folders(&self, project: ProjectId, here: NodeId) -> Vec<Place> {
+        let registry = self.registry.lock();
+        let snapshot = registry.unwrap_or_else(PoisonError::into_inner).current();
+        folders_of(&snapshot, (project, here), self.places.as_ref())
     }
 
     fn met(&self, place: &Place) {
@@ -1797,6 +2026,61 @@ mod tests {
         assert_eq!(by_the_scan, Some(projects[0]));
         assert_eq!(files(&moved), Some(projects[0]), "no snapshot is new");
         assert_eq!(files(&folder(0)), None);
+    }
+
+    /// A launch runs in a folder that the files of its project declare, as the node resolves it, since that is
+    /// the one that its harness reports. Two names of one folder are one.
+    #[test]
+    fn the_folders_of_a_project_are_those_that_its_files_declare_each_once_as_it_resolves() {
+        let places = Arc::new(Leads::default());
+        let (watching, projects) = over_checkouts(2, &places);
+        let (checkouts, grounds) = (watching.checkouts(None), watching.grounds(None));
+        let given = |n: usize| -> Vec<(Folder, WorkspaceId)> {
+            let folders = grounds.folders(projects[n], ids().node).into_iter();
+            folders.map(|one| (one.folder, one.workspace)).collect()
+        };
+        let of = |folder: &Folder| {
+            let workspace = WorkspaceId::derived(ids().node, folder.as_str());
+            (folder.clone(), workspace)
+        };
+        let (_, clone, beside) = of_checkout(0);
+        assert!(given(0).is_empty(), "no file of it was read yet");
+        checkouts.below(&clone);
+        checkouts.below(&of_checkout(1).1);
+        assert_eq!(given(0), [of(&clone), of(&beside)]);
+        let elsewhere = of_checkout(7).1;
+        for (leads_to, folders) in [
+            (&clone, vec![of(&clone)]),
+            (&elsewhere, vec![of(&clone), of(&elsewhere)]),
+        ] {
+            let link = Some((beside.clone(), leads_to.clone()));
+            *places.link.lock().expect("no test panicked") = link;
+            assert_eq!(given(0), folders);
+        }
+    }
+
+    /// No session starts in a folder of another node. One that is gone is given as one that does not resolve.
+    #[test]
+    fn a_folder_that_does_not_stand_on_this_node_is_none_to_launch_in() {
+        let home = TestHome::new("folders").expect("a home of the test");
+        let work = home.folder().join("work");
+        std::fs::create_dir_all(&work).expect("the folder of the work");
+        let gone = home.folder().join("gone");
+        let text = format!(
+            "id = \"{}\"\n\n[[workspace]]\npath = {}\n[[workspace]]\npath = {}\n[[workspace]]\nnode = \"birch\"\npath = {}\n",
+            project_id(1),
+            toml_text(&gone),
+            toml_text(&work),
+            toml_text(home.folder())
+        );
+        write(home.folder(), "projects/shop/project.toml", &text);
+        let clock = Arc::new(SimulatedClock::new(start()));
+        let grounds = watching(home.folder(), &clock).grounds(None);
+        let shop = project_id(1).parse().expect("an id");
+        let folders = grounds.folders(shop, ids().node).into_iter();
+        let given: Vec<_> = folders.map(|one| (one.key, one.resolved)).collect();
+        let of = |folder: &std::path::Path| spelled(folder).key().to_owned();
+        assert_eq!(given, [(of(&gone), false), (of(&work), true)]);
     }
 
     /// The first session of a daemon starts in a project below another one of its repository. Nothing above

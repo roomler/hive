@@ -90,6 +90,7 @@ use hive_rules::contract::{Ask, Rule, SaidBy, StartsOn};
 
 use super::item::Estimated;
 use super::launch::{self, Listed};
+use super::runs::Runs;
 use super::spent::Holds;
 use super::worker::Facts;
 use crate::enforce::launch::{Launch, NoLaunch};
@@ -278,6 +279,12 @@ impl Desk {
     /// The state, its lock taken. A step that panicked leaves what it did not reach as it stood.
     fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Has what is held stand in the budgets of the runs that its work counts in by `runs`, before the next work is
+    /// weighed (`super::spent`).
+    pub fn follow(&self, runs: Runs<'_>) {
+        self.state().holds.follow(|run| runs.line(run));
     }
 
     /// Lays the facts of `spawn` ready for the rule (the module doc), and `call` as the harness names it.

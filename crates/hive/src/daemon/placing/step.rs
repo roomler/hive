@@ -612,14 +612,15 @@ impl Unplaced {
         self.line(line, now)
     }
 
-    /// The line that says at `now` that each of `projects`, by its name, holds the work of a worker by a
-    /// limit, though no file names it above the project of the worker any more. `None` where there is none.
-    pub fn of_left(&mut self, projects: &[String], now: Timestamp) -> Option<String> {
+    /// The line that says at `now` that each of `projects`, by its name, holds a piece of `work`, a worker or a
+    /// launch, by a limit, though no file names it above the project of that work any more. `None` where there is
+    /// none.
+    pub fn of_left(&mut self, work: &str, projects: &[String], now: Timestamp) -> Option<String> {
         if projects.is_empty() {
             return None;
         }
         let line = format!(
-            "hive daemon: the limits of {} hold a worker whose project stood below and is named elsewhere now: they hold it until the daemon starts again",
+            "hive daemon: the limits of {} hold a {work} whose project stood below and is named elsewhere now: they hold it until the daemon starts again",
             projects.join(", "),
         );
         self.line(line, now)
@@ -643,6 +644,13 @@ impl Unplaced {
             "hive daemon: nobody knows the model that a worker starts on, so these rules of the file read its call alone: {}",
             names.join(", "),
         );
+        self.line(line, now)
+    }
+
+    /// The line that says at `now` what a launch that goes on is not held to, in the words `unasked` for whoever
+    /// launches.
+    pub fn of_launch(&mut self, unasked: &str, now: Timestamp) -> Option<String> {
+        let line = format!("hive daemon: a session is launched. {unasked}");
         self.line(line, now)
     }
 
