@@ -121,6 +121,20 @@ mod system {
         Ok(format!("gui/{}", uid.trim()))
     }
 
+    /// Whether launchd has the domain of the person's session, in which it starts an agent.
+    pub(in super::super) fn reached() -> io::Result<()> {
+        system("launchctl", ["print", &domain()?])
+            .map(drop)
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "the user has no graphical session, in which launchd starts it: {error}"
+                    ),
+                )
+            })
+    }
+
     /// The file of the agent of an entry in the folder of the user.
     fn agent_file(entry: &Entry) -> io::Result<PathBuf> {
         user_folder()
@@ -171,6 +185,21 @@ mod system {
         Ok((Done::Installed, Vec::new()))
     }
 
+    /// Has launchd start the agent of an entry, which it loads where it is not loaded.
+    pub(in super::super) fn start_alone(entry: &Entry) -> io::Result<()> {
+        let domain = domain()?;
+        if loaded(&domain, entry) {
+            let agent = format!("{domain}/{}", label(entry));
+            return system("launchctl", ["kickstart", &agent]).map(drop);
+        }
+        let file = agent_file(entry)?;
+        system(
+            "launchctl",
+            ["bootstrap".as_ref(), domain.as_ref(), file.as_os_str()],
+        )
+        .map(drop)
+    }
+
     /// Unloads the agent of an entry, which stops its daemon, and removes its file.
     pub(in super::super) fn unregister(entry: &Entry) -> io::Result<Done> {
         let domain = domain()?;
@@ -209,7 +238,7 @@ mod system {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) use system::{installed, register, unregister};
+pub(super) use system::{installed, reached, register, start_alone, unregister};
 
 #[cfg(test)]
 mod tests {

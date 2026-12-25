@@ -13,11 +13,12 @@ use std::thread;
 use std::time::Duration;
 
 use hive::cli::client::Client;
-use hive::daemon::command::NOT_RUNNING;
+use hive::daemon::command::{NOT_RUNNING, START_IN_SESSION};
 use hive::daemon::home::{HOME_VAR, write_api_file};
 use hive::daemon::kept::{KEPT_FILE, read_kept};
 use hive::daemon::lock::HomeLock;
-use hive::daemon::sources::{pause, process};
+use hive::daemon::logs::{LOG_FILE, LOGS};
+use hive::daemon::sources::{Variable, pause, process, variable};
 use hive::daemon::starting::{STARTING_FILE, Step, Word, word, write_word};
 use hive_api::contract::MAJOR;
 use hive_api::contract::door::{API_FILE, ApiFile, Token};
@@ -55,10 +56,40 @@ impl Ran {
 /// did once it ended and each of its pipes reached its end. A run that does not end so within
 /// [`COMMAND_MOST`] fails the test: a daemon that it started and that holds one of its pipes keeps
 /// that pipe from its end.
+///
+/// An agent may run the tests, so a start in the shell of a session is let through.
 pub(crate) fn run(home: &Path, words: &[&str]) -> Ran {
-    let mut child = Command::new(hive())
+    run_below(home, words, "1", None)
+}
+
+/// [`run`] with `let_through` in the variable [`START_IN_SESSION`], and as a command that the harness
+/// of the process `harness` started, where one is named.
+pub(crate) fn run_below(
+    home: &Path,
+    words: &[&str],
+    let_through: &str,
+    harness: Option<u32>,
+) -> Ran {
+    run_in(home, words, let_through, harness, &[])
+}
+
+/// [`run_below`] with the variables `more`.
+fn run_in(
+    home: &Path,
+    words: &[&str],
+    let_through: &str,
+    harness: Option<u32>,
+    more: &[(&str, &std::ffi::OsStr)],
+) -> Ran {
+    let mut command = Command::new(hive());
+    if let Some(harness) = harness {
+        command.env("CLAUDE_PID", harness.to_string());
+    }
+    let mut child = command
         .args(words)
+        .envs(more.iter().copied())
         .env(HOME_VAR, home)
+        .env(START_IN_SESSION, let_through)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -259,6 +290,212 @@ pub(crate) fn answering(home: &Path) -> Option<u16> {
         .ask("GET", "/v1/installation", b"", Duration::from_secs(10))
         .ok()?;
     (answered.status == 200).then(|| read_kept(home).ok().flatten().map(|kept| kept.port))?
+}
+
+/// A process that runs the program `claude`, as the harness of a session does, until the test lets go of
+/// it: the program of the test under that name, as a daemon of a home of its own.
+pub(crate) struct Harness {
+    child: std::process::Child,
+    _home: Home,
+}
+
+impl Harness {
+    /// The id of its process.
+    pub(crate) fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub(crate) fn start() -> Self {
+        let home = Home::new("harness").expect("a home of the test");
+        let file = home
+            .folder()
+            .join(format!("claude{}", std::env::consts::EXE_SUFFIX));
+        std::fs::hard_link(hive(), &file)
+            .or_else(|_| std::fs::copy(hive(), &file).map(drop))
+            .expect("the program of the test under another name");
+        let child = Command::new(&file)
+            .args(["daemon", "--until-stdin-ends"])
+            .env(HOME_VAR, home.folder())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the harness starts");
+        // The system may name the program that started it until it runs its own.
+        assert!(until(|| answering(home.folder()).is_some()), "it serves");
+        Self { child, _home: home }
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        let _ = self.child.wait();
+    }
+}
+
+/// What the environment of the daemon `id` holds of the variable `name`.
+pub(crate) fn variable_of(id: u32, name: &str) -> Variable {
+    variable(process(id).expect("the daemon runs"), name)
+}
+
+/// A stand-in of `systemctl` on the `PATH` and the unit of the home in a folder of configuration of the
+/// test, so that a start by the entry runs without the manager of the user. The real one is asked in
+/// `logon.rs`. In the shell of a session a start and a restart go through the entry, and the daemon stands
+/// below no harness. A restart stops nothing where the manager does not answer, nor where the unit runs
+/// another program, and where the start fails after the stop it says that no daemon runs.
+///
+/// The stand-in starts the daemon in its home, as Hive starts one: under a measurement of the tests a
+/// process with no environment writes its counts into the folder in which it runs.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_start_and_a_restart_in_a_session_go_through_the_unit_of_the_home() {
+    use hive::daemon::install::{Entry, linux};
+
+    let home = Started::new("start-by-unit");
+    let harness = Harness::start();
+    let beside = Home::new("systemctl").expect("a folder of the test");
+    let at = |name: &str| beside.folder().join(name);
+    let entry = Entry::of(hive(), &home.folder).expect("the entry of the home");
+    let unit = linux::file(&entry, &at("config"));
+    std::fs::create_dir_all(unit.parent().expect("a folder")).expect("a folder");
+    std::fs::write(&unit, linux::unit(&entry)).expect("the unit is written");
+    let tool = format!(
+        r#"#!/bin/sh
+case "$*" in
+"--user show-environment") test ! -e '{away}' ;;
+"--user start {name}.service")
+    test ! -e '{masked}' || {{ echo 'the unit is masked' >&2; exit 1; }}
+    cd '{home}' || exit 1
+    env -i HOME='{user}' HIVE_HOME='{home}' setsid '{hive}' daemon --detached </dev/null >/dev/null 2>&1 & ;;
+*) echo "not asked for: $*" >&2; exit 1 ;;
+esac
+"#,
+        away = at("away").display(),
+        masked = at("masked").display(),
+        name = entry.name(),
+        user = beside.folder().display(),
+        home = home.folder.display(),
+        hive = hive().display(),
+    );
+    // A shell writes it: a child of another test would inherit a file that this process holds open.
+    std::fs::create_dir_all(at("bin")).expect("a folder");
+    let mut writes = Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod +x \"$1\"", "sh"])
+        .arg(at("bin").join("systemctl"))
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("a shell runs");
+    std::io::Write::write_all(
+        &mut writes.stdin.take().expect("its input"),
+        tool.as_bytes(),
+    )
+    .expect("it reads");
+    assert!(writes.wait().expect("it ends").success());
+
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::iter::once(at("bin")).chain(std::env::split_paths(&path));
+    let path = std::env::join_paths(path).expect("a path");
+    let config = at("config");
+    let in_a_session = |word: &str| {
+        let more = [
+            ("PATH", path.as_os_str()),
+            ("XDG_CONFIG_HOME", config.as_os_str()),
+        ];
+        run_in(
+            &home.folder,
+            &["daemon", word],
+            "",
+            Some(harness.id()),
+            &more,
+        )
+    };
+    let kept = || {
+        let kept = read_kept(&home.folder).expect("daemon.json reads");
+        kept.expect("a daemon wrote it").process
+    };
+    let started = in_a_session("start");
+    assert_eq!(started.code(), Some(0), "{started:?}");
+    let first = kept();
+    assert_eq!(variable_of(first, "CLAUDE_PID"), Variable::Unset);
+    let again = in_a_session("restart");
+    assert_eq!(again.code(), Some(0), "{again:?}");
+    assert_ne!(kept(), first, "another daemon serves");
+
+    std::fs::write(at("away"), "").expect("the manager answers no more");
+    let second = kept();
+    let refused = in_a_session("restart");
+    assert_eq!(refused.code(), Some(1), "{refused:?}");
+    assert!(
+        refused.errors.contains("no manager of the user"),
+        "{refused:?}"
+    );
+    assert!(
+        refused.errors.contains("The daemon is not stopped"),
+        "{refused:?}"
+    );
+    assert!(answering(&home.folder).is_some(), "the daemon still runs");
+    assert_eq!(kept(), second);
+
+    std::fs::remove_file(at("away")).expect("it answers again");
+    let another = Entry::of(&at("bin").join("systemctl"), &home.folder).expect("another entry");
+    std::fs::write(&unit, linux::unit(&another)).expect("the unit runs another program");
+    let refused = in_a_session("restart");
+    assert_eq!(refused.code(), Some(1), "{refused:?}");
+    assert!(
+        refused
+            .errors
+            .contains("no start at logon for this program"),
+        "{refused:?}"
+    );
+    assert!(answering(&home.folder).is_some(), "the daemon still runs");
+    assert_eq!(kept(), second, "the unit of another program starts none");
+
+    std::fs::write(&unit, linux::unit(&entry)).expect("the unit is that of the home again");
+    std::fs::write(at("masked"), "").expect("the unit is masked");
+    let failed = in_a_session("restart");
+    assert_eq!(failed.code(), Some(1), "{failed:?}");
+    assert!(failed.errors.contains("the unit is masked"), "{failed:?}");
+    assert!(failed.errors.contains("none runs now"), "{failed:?}");
+    assert!(
+        !failed.errors.contains("Once hive daemon install"),
+        "{failed:?}"
+    );
+    assert!(!held(&home.folder), "no daemon runs");
+}
+
+/// In the shell of a session, in a home with no start at logon, a start is refused and starts nothing,
+/// and a restart is refused before it stops anything. Where the variable of the tests lets the start
+/// through, the daemon says so in its log.
+#[test]
+fn a_start_and_a_restart_in_a_session_are_refused_without_a_start_at_logon() {
+    let home = Started::new("start-in-session");
+    let harness = Harness::start();
+    let id = harness.id();
+    let names = format!("the process {id}");
+    let refused = |word: &str| {
+        let ran = run_below(&home.folder, &["daemon", word], "", Some(id));
+        assert_eq!(ran.code(), Some(1), "{word}: {ran:?}");
+        assert!(ran.errors.contains(&names), "{word}: {ran:?}");
+        let way = format!("Type hive daemon {word} in a terminal that no session started");
+        assert!(ran.errors.contains(&way), "{word}: {ran:?}");
+    };
+    refused("start");
+    assert!(!held(&home.folder), "no daemon was started");
+    let started = run_below(&home.folder, &["daemon", "start"], "1", Some(id));
+    assert_eq!(started.code(), Some(0), "{started:?}");
+    let runs = read_kept(&home.folder).expect("daemon.json reads");
+    let daemon = runs.as_ref().expect("it runs").process;
+    for name in ["CLAUDE_PID", START_IN_SESSION] {
+        assert_eq!(variable_of(daemon, name), Variable::Unset, "{name}");
+    }
+    refused("restart");
+    assert!(answering(&home.folder).is_some(), "the daemon still runs");
+    assert_eq!(read_kept(&home.folder).expect("daemon.json reads"), runs);
+    let log = home.folder.join(LOGS).join(LOG_FILE);
+    let log = std::fs::read_to_string(log).expect("the log of the home");
+    assert!(log.contains("started in the shell of a session"), "{log}");
+    assert!(log.contains(&names), "{log}");
 }
 
 #[test]

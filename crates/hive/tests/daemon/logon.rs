@@ -20,13 +20,17 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use hive::daemon::holder::{OfTheSystem, harness_above};
 use hive::daemon::install::{Entry, Installed as Entered, installed};
 use hive::daemon::kept::read_kept;
 use hive::daemon::lock::HomeLock;
-use hive::daemon::sources::pause;
+use hive::daemon::sources::{Variable, pause};
 use hive_api::contract::door::API_FILE;
 
-use super::commands::{COMMAND_MOST, Ran, Started, end_process, held, hive, run, until};
+use super::commands::{
+    COMMAND_MOST, Harness, Ran, Started, end_process, held, hive, run, run_below, until,
+    variable_of,
+};
 
 /// The variable that lets these tests register entries with the system.
 pub(crate) const LOGON_VAR: &str = "HIVE_LOGON_TESTS";
@@ -233,6 +237,30 @@ fn install_starts_the_daemon_and_a_scenario_runs_through_the_command_line() {
         Some(kept),
         "uninstall leaves the files of the home"
     );
+}
+
+/// In the shell of a session `hive daemon start` and `restart` have the system start the daemon by the
+/// entry of the home, so it stands below no harness, and gets no variable of the one that ran the command.
+#[test]
+fn a_start_in_a_session_goes_through_the_entry_of_the_system() {
+    if !allowed() {
+        return;
+    }
+    let home = Installed::new("logon-session");
+    let done = run(home.folder(), &["daemon", "install"]);
+    assert_eq!(done.code(), Some(0), "{done:?}");
+    let stopped = run(home.folder(), &["daemon", "stop"]);
+    assert_eq!(stopped.code(), Some(0), "{stopped:?}");
+    let harness = Harness::start();
+    for word in ["start", "restart"] {
+        let ran = run_below(home.folder(), &["daemon", word], "", Some(harness.id()));
+        assert_eq!(ran.code(), Some(0), "{word}: {ran:?}");
+        let kept = read_kept(home.folder()).expect("daemon.json reads");
+        let daemon = kept.expect("a daemon runs").process;
+        assert_eq!(variable_of(daemon, "CLAUDE_PID"), Variable::Unset, "{word}");
+        let above = harness_above(daemon, &mut OfTheSystem::default());
+        assert_eq!(above, None, "{word}: it stands below no harness");
+    }
 }
 
 #[test]

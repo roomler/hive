@@ -183,7 +183,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use hive_core::id::SessionId;
+use hive_core::id::{RANDOM_BYTES, SessionId};
+use hive_core::time::Timestamp;
 
 use super::harness::{self, Around, Role};
 use super::sources::{self, Process};
@@ -596,6 +597,30 @@ fn placed(holder: Holder, harnesses: &[(SessionId, Held)], tree: &mut dyn Tree) 
         Whose::Unplaced(why, _) => Whose::Unplaced(why, said),
         end => end,
     }
+}
+
+/// The id of the harness below which the process of the id `id` runs, as `tree` says, where one is found:
+/// for a command that has no daemon to ask, and so no session to ask about. It climbs, and reads the
+/// environments, as [`whose`] does, and any process that can be the harness of a session counts. Where
+/// the climb breaks off and no environment names one, none is found.
+pub fn harness_above(id: u32, tree: &mut dyn Tree) -> Option<u32> {
+    // No process has this id, so the climb meets no session and passes every process up to the root.
+    let any = [(
+        SessionId::new(Timestamp::MIN, [0; RANDOM_BYTES]),
+        Held::Unanswered(0),
+    )];
+    let mut passed = Vec::new();
+    let own = Holder { id, end_made: None };
+    climb(own, &any, tree, &mut passed);
+    passed.into_iter().find_map(|process| {
+        if tree.role(process) == Role::Harness {
+            return Some(process.id);
+        }
+        match tree.around(process) {
+            Around::Names(named) if is_a_harness(named, process, &[], tree) => Some(named),
+            _ => None,
+        }
+    })
 }
 
 /// Whether the process of the id `id`, which the environment of `by` names as the harness below which

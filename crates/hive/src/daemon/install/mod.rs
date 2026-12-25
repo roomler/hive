@@ -269,6 +269,46 @@ pub fn uninstall(entry: &Entry) -> io::Result<Done> {
     return Err(no_entry(entry));
 }
 
+/// Whether the home of `entry` has an entry by which the system starts the daemon of its program. The
+/// error says why the system starts none by one that stands, as far as it says so without a start.
+pub fn starts_alone(entry: &Entry) -> io::Result<bool> {
+    #[cfg(windows)]
+    return windows::starts_alone(entry);
+    #[cfg(not(windows))]
+    {
+        let ours =
+            matches!(installed(entry)?, Installed::Yes { program } if program == entry.program);
+        if ours {
+            answers()?;
+        }
+        Ok(ours)
+    }
+}
+
+/// Whether what starts the daemon at logon on this system answers now: the manager of the user on Linux,
+/// and launchd on macOS for the user's graphical session. The error says why it does not. Windows is not
+/// asked: its Task Scheduler always runs.
+pub fn answers() -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    macos::reached()?;
+    #[cfg(target_os = "linux")]
+    linux::managed()?;
+    Ok(())
+}
+
+/// Has the system start the daemon by the entry of its home ([`starts_alone`]), so that it stands
+/// below no process of this command. It does not wait until the daemon answers.
+pub fn start_alone(entry: &Entry) -> io::Result<()> {
+    #[cfg(windows)]
+    return windows::start_alone(entry);
+    #[cfg(target_os = "macos")]
+    return macos::start_alone(entry);
+    #[cfg(target_os = "linux")]
+    return linux::start_alone(entry);
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    return Err(no_entry(entry));
+}
+
 /// What this system has of the entry of a home.
 pub fn installed(entry: &Entry) -> io::Result<Installed> {
     #[cfg(windows)]
