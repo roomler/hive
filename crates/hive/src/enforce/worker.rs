@@ -887,20 +887,29 @@ impl Asks<'_> {
 
     /// The outcome of a worker while the files of the project make its launches wait. A pin may stand in the file that
     /// is to be mended, so the words leave that to the person. A run stays in the project of its start, so where the
-    /// file reads and declares another project, only a new session there is of that one.
+    /// file reads and declares another project, only a new session there is of that one. Where the files disagree, the
+    /// words name each file that is left out with the other one and what the two say otherwise. A session that began
+    /// then is of no project, so agreeing files help a new one alone.
     fn waits_for_files(&self, why: &Why) -> Outcome {
         let said = format!("{why}, so nobody knows which rule holds this work.");
         if self.known.level == Level::Enforce && self.known.only_advised().is_none() {
-            let anew = match why {
-                Why::Unknown { .. } => {
-                    " Where that file reads and declares another project now, a new session there is placed by it."
-                }
-                _ => "",
-            };
-            let text = format!(
-                "Hive starts no worker here yet: {said} Tell the person, who mends it: the same call starts the worker then.{anew}"
+            let mut words = vec![format!("Hive starts no worker here yet: {said}")];
+            let left_out = self.problems().0;
+            words.extend(left_out.iter().map(|one| {
+                format!(
+                    "The project file {} is left out of the tree of the projects: {}.",
+                    one.file, one.message
+                )
+            }));
+            words.push(
+                "Tell the person, who mends it: the same call starts the worker then.".to_owned(),
             );
-            return self.stops(text, Some(Record::NoRoutes));
+            if !left_out.is_empty() {
+                words.push("Where this session began while the files stood so, a new session there is needed.".to_owned());
+            } else if matches!(why, Why::Unknown { .. }) {
+                words.push("Where that file reads and declares another project now, a new session there is placed by it.".to_owned());
+            }
+            return self.stops(words.join(" "), Some(Record::NoRoutes));
         }
         let text = format!("The router would start no worker here yet: {said}");
         self.goes_on(text, Some(Record::NoRoutes), None, None)
