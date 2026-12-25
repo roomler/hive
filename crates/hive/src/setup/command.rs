@@ -26,6 +26,8 @@ use hive_core::place::System;
 
 use crate::cli::out::text::printable;
 use crate::cli::words::{Command, Kind, Run, Streams, Value, Word};
+use crate::daemon::command::{refused_for, start_refused_for};
+use crate::daemon::install;
 use crate::doctor::checks::on_path;
 
 use super::alone::{Alone, Another, alone};
@@ -581,7 +583,15 @@ fn setup(
         }
         Ok(outcome) => {
             let again = found.again(&options);
-            let code = ended(&outcome, &options, &found.layout, &again, output, errors);
+            let code = ended(
+                &outcome,
+                &options,
+                &found.layout,
+                &again,
+                found.in_a_session.is_some(),
+                output,
+                errors,
+            );
             if !outcome.undo && !outcome.done() {
                 let now = serving::serving(&found.layout.home, &found.layout.program());
                 if let Some(start) = steps::start_by_hand(&outcome, &found, &now) {
@@ -820,6 +830,10 @@ fn found(
         &session::owner,
         session::user(),
     );
+    // In the shell of a session the system alone may start the daemon that setup stops. So it is asked
+    // now whether it answers, before anything is stopped: that its socket is there does not say so.
+    let in_a_session = if options.undo { None } else { refused_for() };
+    let logon = logon && (in_a_session.is_none() || install::answers().is_ok());
     let entries = logon_entries(layout.system, logon, options, env, user);
     let noted = record
         .as_ref()
@@ -850,7 +864,12 @@ fn found(
             });
         (serving::serving(&layout.home, &program), first)
     };
+    let start_refused =
+        in_a_session.is_some() && start_refused_for(&program, &layout.home).is_some();
     Ok(Found {
+        in_a_session,
+        start_refused,
+        at_the_desktop: session::at_the_desktop(),
         serving,
         first,
         this_is_installed: installed && binary::same_file(&this, &program),
@@ -927,12 +946,14 @@ fn dry_run(
 /// The end of a run: the outcome as JSON, or, once, the step at which a failed run stopped and why,
 /// that the daemon was not started again where that failed too, and what to run next. A run that
 /// went to its end and left an entry of the start at logon that this user may not change says that
-/// alone, with what is left to do.
+/// alone, with what is left to do. In the shell of a session it does not name `--no-logon`, which is
+/// refused there.
 fn ended(
     outcome: &Outcome,
     options: &Options,
     layout: &Layout,
     again: &Again,
+    in_a_session: bool,
     output: &mut dyn Write,
     errors: &mut dyn Write,
 ) -> ExitCode {
@@ -994,7 +1015,7 @@ fn ended(
     }
     let next = if options.undo {
         format!("{undo} again goes on from there")
-    } else if logon && !options.no_logon {
+    } else if logon && !options.no_logon && !in_a_session {
         format!(
             "{setup} again goes on from there, with --no-logon it goes on without the start at logon, and {undo} takes back what was done"
         )
@@ -1062,7 +1083,7 @@ mod tests {
             None,
         )
         .expect("a full path");
-        let says = |options: &Options, steps: Vec<steps::Ran>| {
+        let says_in = |in_a_session: bool, options: &Options, steps: Vec<steps::Ran>| {
             let outcome = Outcome {
                 setup: steps::FORMAT,
                 undo: options.undo,
@@ -1075,6 +1096,7 @@ mod tests {
                 options,
                 &layout,
                 &Again::of(options),
+                in_a_session,
                 &mut output,
                 &mut errors,
             );
@@ -1082,7 +1104,15 @@ mod tests {
             assert!(output.is_empty(), "the standard output holds no failure");
             String::from_utf8(errors).expect("text")
         };
+        let says = |options: &Options, steps| says_in(false, options, steps);
         let setup = Options::default();
+        // The flag is refused in the shell of a session, so no word there sends the person to it.
+        let failed = vec![ran("logon", State::Failed, "no entry was registered")];
+        let said = says_in(true, &setup, failed);
+        assert!(
+            said.contains("again goes on from there") && !said.contains("--no-logon"),
+            "{said}"
+        );
         let said = says(
             &setup,
             vec![

@@ -88,6 +88,9 @@ pub enum Step {
     StartAgain {
         /// The program in the place of the installed one.
         program: PathBuf,
+        /// Whether the system starts it, by the start at logon that is set up for it: in the shell of a
+        /// session, where `hive daemon start` is refused.
+        by_logon: bool,
     },
     /// Put the binary in place ([`super::binary`]).
     PlaceBinary {
@@ -214,9 +217,9 @@ impl Step {
                     .unwrap_or_default();
                 format!("stop the daemon of the home{runs} with {stop}")
             }
-            Self::StartAgain { program } => format!(
+            Self::StartAgain { program, by_logon } => format!(
                 "start a daemon of the home again: run {} with HIVE_HOME={}",
-                harness::typed(program, "daemon start"),
+                harness::typed(program, &in_a_line(&again_by(*by_logon))),
                 harness::quoted(&layout.home.to_string_lossy())
             ),
             Self::PlaceBinary { source, target } => format!(
@@ -413,6 +416,17 @@ pub struct Found {
     pub wrong: Vec<String>,
     /// For setup, the daemon of the home as setup begins.
     pub serving: Serving,
+    /// For setup in the shell of a session, the process of its harness
+    /// ([`refused_for`](crate::daemon::command::refused_for)). `logon` holds there only where the system
+    /// answers, too.
+    pub in_a_session: Option<u32>,
+    /// Whether `hive daemon start` of the program would be refused in that shell, since the home has no
+    /// start at logon for it, or starts none by it now
+    /// ([`start_refused_for`](crate::daemon::command::start_refused_for)).
+    pub start_refused: bool,
+    /// Whether the entry of the start at logon can start a daemon now
+    /// ([`at_the_desktop`](super::session::at_the_desktop)).
+    pub at_the_desktop: bool,
     /// For setup, another `hive` that a terminal finds before the one of setup.
     pub first: Option<PathBuf>,
     /// For undo of a record that names no entry of the start at logon: the program that the entry of
@@ -445,6 +459,8 @@ pub struct Plan {
     pub steps: Vec<Step>,
     /// The record that the run starts from.
     pub record: Option<Record>,
+    /// Whether it runs in the shell of a session ([`Found::in_a_session`]).
+    pub in_a_session: bool,
 }
 
 /// Why setup or undo is refused before any step.
@@ -460,6 +476,16 @@ pub enum Refused {
         /// The files, by their paths in it.
         strangers: Vec<PathBuf>,
     },
+    /// Setup alone: it would start the daemon in the shell of a session, whose end would end it
+    /// ([`Found::in_a_session`]).
+    InASession {
+        /// The process of the harness of that session.
+        harness: u32,
+        /// Whether this session reaches the start at logon.
+        logon: bool,
+        /// Whether that starts a daemon now ([`Found::at_the_desktop`]).
+        desktop: bool,
+    },
 }
 
 /// Whether setup or undo is refused before any step, in the dry run as in the run.
@@ -472,8 +498,29 @@ pub fn refused(options: &Options, found: &Found) -> Option<Refused> {
             strangers: found.unproven.strangers.clone(),
         })
     } else {
-        None
+        (found.in_a_session)
+            .filter(|_| !options.undo && found.start_refused)
+            .filter(|_| starts_the_daemon(&plan_setup(options, found), found))
+            .map(|harness| Refused::InASession {
+                harness,
+                logon: found.logon,
+                desktop: found.at_the_desktop,
+            })
     }
+}
+
+/// Whether the steps of the setup `plan` start a daemon by `hive daemon start`: not where one serves
+/// the home and goes on, beside which that command starts none. Where the entry of the start at logon
+/// waits for a logon at the desktop, that command brings back the daemon that setup stopped ([`run`]).
+fn starts_the_daemon(plan: &Plan, found: &Found) -> bool {
+    let has = |is: &dyn Fn(&Step) -> bool| plan.steps.iter().any(is);
+    let child = |word: &str| {
+        let asked = words(&["daemon", word]);
+        has(&|step| matches!(step, Step::Child { words: said, .. } if *said == asked))
+    };
+    let none = matches!(found.serving, Serving::Not { .. });
+    let stops = !none && has(&|step| matches!(step, Step::StopDaemon { .. }));
+    child("start") && (none || stops) || child("install") && stops && !found.at_the_desktop
 }
 
 impl std::fmt::Display for Refused {
@@ -492,6 +539,22 @@ impl std::fmt::Display for Refused {
                     format!("{} entries", strangers.len())
                 },
                 made::first_of(strangers)
+            ),
+            Self::InASession {
+                harness,
+                logon,
+                desktop,
+            } => write!(
+                f,
+                "this command comes from a process of a session: it belongs to the process {harness}, which runs the session. The daemon that setup starts would end with that session, and so would every session that Hive launches, so setup changes nothing. {}",
+                match (logon, desktop) {
+                    (true, true) =>
+                        "Leave --no-logon out, so that the system starts the daemon now and at each logon, or type the same command in a terminal that no session started",
+                    (true, false) =>
+                        "The system starts the daemon at the desktop alone, and no session of yours is there now, so type the same command in a terminal that no session started",
+                    (false, _) =>
+                        "Nothing starts the daemon at logon here, so type the same command in a terminal that no session started",
+                }
             ),
         }
     }
@@ -714,6 +777,7 @@ fn plan_setup(options: &Options, found: &Found) -> Plan {
         undo: false,
         steps,
         record: Some(record),
+        in_a_session: found.in_a_session.is_some(),
     }
 }
 
@@ -913,7 +977,7 @@ fn plan_undo(options: &Options, found: &Found) -> Plan {
     if options.remove_home && !holds_hive {
         steps.push(Step::Skip {
             step: "remove_home",
-            says: holds_no_hive(&layout.home),
+            says: is_away(&layout.home).unwrap_or_else(|| holds_no_hive(&layout.home)),
         });
     } else if options.remove_home {
         steps.push(Step::RemoveHome {
@@ -957,6 +1021,7 @@ fn plan_undo(options: &Options, found: &Found) -> Plan {
     }
     Plan {
         undo: true,
+        in_a_session: false,
         steps,
         record: found.record.clone().map(|mut record| {
             for profile in of_others {
@@ -973,6 +1038,27 @@ fn holds_no_hive(home: &Path) -> String {
         "the folder {} holds no Hive, neither its database nor a record of setup, and is kept",
         home.display()
     )
+}
+
+/// What undo says of a home that is not there now since it is a link to what is not there, or lies
+/// below one, as on a disk that is away. `None` where no such link is on the way to it.
+fn is_away(home: &Path) -> Option<String> {
+    let leads_nowhere = |path: &&Path| {
+        std::fs::symlink_metadata(path).is_ok_and(|at| at.is_symlink())
+            && matches!(path.try_exists(), Ok(false))
+    };
+    let link = home.ancestors().find(leads_nowhere)?;
+    let to = std::fs::read_link(link).unwrap_or_default();
+    let named = home.display();
+    let is = if link == home {
+        format!("the home {named} is a link")
+    } else {
+        format!("the home {named} lies below {}, a link", link.display())
+    };
+    Some(format!(
+        "{is} to {}, which is not there now, as on a disk that is away: the home is left as it is",
+        to.display()
+    ))
 }
 
 /// What undo says of the home that it keeps, and how it goes. Where the program that runs undo goes
@@ -993,16 +1079,14 @@ fn home_is_kept(
     goes: bool,
 ) -> Option<String> {
     let home = &found.layout.home;
-    let link = std::fs::symlink_metadata(home).is_ok_and(|home| home.is_symlink());
     if matches!(home.try_exists(), Ok(false)) {
-        return link.then(|| {
-            let to = std::fs::read_link(home).unwrap_or_default();
-            format!(
-                "the home {} is a link to {}, which is not there now, as on a disk that is away: both are left as they are",
-                home.display(),
-                to.display()
-            )
-        });
+        return is_away(home);
+    }
+    // The folders that setup made go with the program, or with the record, where they are empty then.
+    let by_setup =
+        |record: &Record| record.made.contains(home) && made::holds_the_record_alone(home);
+    if ends && found.record.as_ref().is_some_and(by_setup) {
+        return None;
     }
     if found.record.is_none() && !(found.database && made::shows_hive(home)) {
         return Some(holds_no_hive(home));
@@ -1527,9 +1611,13 @@ pub fn last_words(options: &Options, found: &Found) -> Vec<String> {
     says
 }
 
+/// Where a command is typed that is refused in the shell of a session.
+const IN_A_TERMINAL: &str = "in a terminal that no session started";
+
 /// How the person starts the daemon after a setup that failed, where none runs in the home though one
 /// did before or a step was to start one. `now` is the daemon of the home after the run. A run that
-/// stopped at the guard changed nothing, and what ran before starts as it did.
+/// stopped at the guard changed nothing, and what ran before starts as it did. In the shell of a session
+/// that command is refused, and the line says where to type it.
 pub fn start_by_hand(outcome: &Outcome, found: &Found, now: &Serving) -> Option<String> {
     let Serving::Not { before } = now else {
         return None;
@@ -1548,8 +1636,13 @@ pub fn start_by_hand(outcome: &Outcome, found: &Found, now: &Serving) -> Option<
     } else {
         "With HIVE_HOME set to it, this"
     };
+    let at = if found.in_a_session.is_some() {
+        format!(" {IN_A_TERMINAL}")
+    } else {
+        String::new()
+    };
     Some(format!(
-        "no daemon runs in {} now. {with} starts one: {}",
+        "no daemon runs in {} now. {with} starts one{at}: {}",
         found.layout.home.display(),
         harness::typed(&program, "daemon start")
     ))
@@ -1885,7 +1978,9 @@ fn note_looked(
 /// and the command says it once, with what to run next. Where a daemon that ran was stopped and
 /// does not run again by then, [`Step::StartAgain`] follows the step that failed. Where that daemon ran
 /// another program there are two to ask, and the second is asked where the first does not start one:
-/// the other program comes first where no step had tried to start the new daemon.
+/// the other program comes first where no step had tried to start the new daemon. In the shell of a
+/// session `hive daemon start` is refused, so there a setup that sets up the start at logon has the
+/// system start the daemon again by it, which the record names then.
 pub fn run(plan: &Plan, layout: &Layout, doer: &mut dyn Doer, output: &mut dyn Write) -> Outcome {
     let home = &layout.home;
     let mut record = plan.record.clone();
@@ -2028,7 +2123,7 @@ pub fn run(plan: &Plan, layout: &Layout, doer: &mut dyn Doer, output: &mut dyn W
                 .map_or(Ok(()), |record| record::write(home, record)),
         };
         let (state, mut says) = none_to_take_back(step, &done, layout, plan)
-            .unwrap_or_else(|| told(step, &done, layout, plan.undo));
+            .unwrap_or_else(|| told(step, &done, layout, plan));
         if shared.is_some() && record.is_some() && matches!(step, Step::RemoveHome { .. }) {
             says.push_str(BUT_THE_RECORD);
         }
@@ -2059,12 +2154,21 @@ pub fn run(plan: &Plan, layout: &Layout, doer: &mut dyn Doer, output: &mut dyn W
         };
         std::iter::once(first).chain(second)
     });
+    let asked = words(&["daemon", "install"]);
+    let is_asked = |step: &Step| matches!(step, Step::Child { words, .. } if *words == asked);
+    let by_logon = plan.in_a_session && plan.steps.iter().any(is_asked);
     for program in again.into_iter().flatten() {
+        if by_logon && let Some(record) = record.as_mut() {
+            record.logon = Some(LogonDone::Installed);
+            // Where it does not write, undo finds the entry by the name of the home.
+            let _ = record::write(home, record);
+        }
         let step = Step::StartAgain {
             program: program.clone(),
+            by_logon,
         };
         let (state, says) = match doer.step(&step, output, &mut |_| Ok(())) {
-            Ok(done) => told(&step, &done, layout, plan.undo),
+            Ok(done) => told(&step, &done, layout, plan),
             Err(error) => (
                 State::Failed,
                 format!("{}: {error}", step.line(layout, plan.undo)),
@@ -2220,7 +2324,8 @@ fn none_to_take_back(
 }
 
 /// What a step that ended says, and its state.
-fn told(step: &Step, done: &Done, layout: &Layout, undo: bool) -> (State, String) {
+fn told(step: &Step, done: &Done, layout: &Layout, plan: &Plan) -> (State, String) {
+    let undo = plan.undo;
     let done_with = |says: String| (State::Done, says);
     match (step, done) {
         (Step::Guard, Done::NoDatabase) => done_with(format!(
@@ -2244,7 +2349,17 @@ fn told(step: &Step, done: &Done, layout: &Layout, undo: bool) -> (State, String
             "the daemon of the home is stopped through {}, so that its binary can be replaced",
             program.display()
         )),
-        (Step::StartAgain { program }, _) => done_with(format!(
+        (
+            Step::StartAgain {
+                program,
+                by_logon: true,
+            },
+            Done::Nothing,
+        ) => done_with(format!(
+            "a daemon of the home runs again, started by the start at logon, which runs {}",
+            program.display()
+        )),
+        (Step::StartAgain { program, .. }, _) => done_with(format!(
             "a daemon of the home runs again, started through {}",
             program.display()
         )),
@@ -2322,7 +2437,12 @@ fn told(step: &Step, done: &Done, layout: &Layout, undo: bool) -> (State, String
             }
         },
         (Step::Child { program, .. }, Done::AtTheDesktop) => done_with(format!(
-            "the start at logon is registered, and no session of yours is at the desktop now: the daemon starts at your next logon there, and {} starts it now",
+            "the start at logon is registered, and no session of yours is at the desktop now: the daemon starts at your next logon there, and {}{} starts it now",
+            if plan.in_a_session {
+                format!("{IN_A_TERMINAL} ")
+            } else {
+                String::new()
+            },
             Call::of(layout, program).line("daemon start", &[])
         )),
         (Step::Child { words, .. }, Done::Locked(why)) => (
@@ -2458,8 +2578,8 @@ impl Doer for Real {
                 STOP_MOST,
                 false,
             ),
-            Step::StartAgain { program } => {
-                self.child(program, &words(&["daemon", "start"]), output)
+            Step::StartAgain { program, by_logon } => {
+                self.child(program, &again_by(*by_logon), output)
             }
             Step::PlaceBinary { source, target } => {
                 binary::place(source, target, &pause).map(Done::Placed)
@@ -2549,6 +2669,11 @@ impl Doer for Real {
     fn daemon_runs(&self) -> bool {
         self.home.is_dir() && HomeLock::probe(&self.home).unwrap_or(false)
     }
+}
+
+/// The words that start a daemon again ([`Step::StartAgain`]).
+fn again_by(logon: bool) -> Vec<OsString> {
+    words(&["daemon", if logon { "install" } else { "start" }])
 }
 
 /// Whether `words` start the daemon: `daemon start` and `daemon install`.
@@ -3163,7 +3288,7 @@ mod tests {
                 return Err(io::Error::other("the test fails it"));
             }
             if !self.starts_again
-                && matches!(step, Step::StartAgain { program } if self.starts_through.as_ref() != Some(program))
+                && matches!(step, Step::StartAgain { program, .. } if self.starts_through.as_ref() != Some(program))
             {
                 return Err(io::Error::other("it does not start"));
             }
@@ -3212,6 +3337,9 @@ mod tests {
             gone: Vec::new(),
             wrong: Vec::new(),
             serving: Serving::Not { before: false },
+            in_a_session: None,
+            start_refused: false,
+            at_the_desktop: true,
             first: None,
             past: Vec::new(),
             entry: None,
@@ -3238,6 +3366,16 @@ mod tests {
             waits: false,
             reads: true,
             meanwhile: None,
+        }
+    }
+
+    /// A plan of no step, for the words of one.
+    fn none_of(undo: bool) -> Plan {
+        Plan {
+            undo,
+            steps: Vec::new(),
+            record: None,
+            in_a_session: false,
         }
     }
 
@@ -3332,7 +3470,11 @@ mod tests {
                 program: program.clone(),
                 words: harness::words(&folder, true),
             };
-            for step in [Step::StartAgain { program }, child] {
+            let again = Step::StartAgain {
+                program,
+                by_logon: false,
+            };
+            for step in [again, child] {
                 let mut output = Vec::new();
                 tell(&mut output, "hive setup", &step.line(&layout, true));
                 let text = String::from_utf8(output).expect("text");
@@ -3580,16 +3722,19 @@ mod tests {
             dry_run,
             ..Options::default()
         };
-        plan(&undo, found)
-            .steps
-            .into_iter()
-            .find_map(|step| match step {
-                Step::Skip {
-                    step: "remove_home",
-                    says,
-                } => Some(says),
-                _ => None,
-            })
+        said_of_the_home(&undo, found)
+    }
+
+    /// What the plan of `options` says of the home that stays.
+    fn said_of_the_home(options: &Options, found: &Found) -> Option<String> {
+        let steps = plan(options, found).steps;
+        steps.into_iter().find_map(|step| match step {
+            Step::Skip {
+                step: "remove_home",
+                says,
+            } => Some(says),
+            _ => None,
+        })
     }
 
     /// A home that is a link to a folder that is not there now, as on a disk that is away, is said as one,
@@ -3607,7 +3752,30 @@ mod tests {
         let says = says_of(&found, false).expect("the link is said");
         assert!(says.contains("is a link to"), "{says}");
         assert!(says.contains("not there now"), "{says}");
+        assert!(says.ends_with("the home is left as it is"), "{says}");
         assert!(!says.contains("remove"), "{says}");
+
+        // So it is for the undo that would take the home, and for a home that lies below the link.
+        (found.record, found.database) = (None, false);
+        let takes = Options {
+            undo: true,
+            remove_home: true,
+            ..Options::default()
+        };
+        let link = found.layout.home.clone();
+        for (at, is) in [
+            (link.clone(), "is a link to"),
+            (link.join("hive"), "lies below"),
+        ] {
+            found.layout.home = at;
+            let plain = says_of(&found, false).expect("the link is said");
+            let taking = said_of_the_home(&takes, &found).expect("the link is said");
+            for says in [plain, taking] {
+                assert!(says.contains(is), "{says}");
+                assert!(says.contains("not there now"), "{says}");
+                assert!(!says.contains("holds no Hive"), "{says}");
+            }
+        }
     }
 
     /// A record of a profile that does not read is named by its folder, and no name of a status line is
@@ -3634,12 +3802,45 @@ mod tests {
             assert!(!says.contains("remove that folder"), "{says}");
         }
         found.this = installed;
-        found.stale = vec![folder];
+        found.stale = vec![folder.clone()];
         let says = says_of(&found, false).expect("the home is said");
         assert!(
             says.contains("remove that folder"),
             "undo forgets it: {says}"
         );
+
+        // It is named too in a home that nothing proves to be one.
+        found.stale = Vec::new();
+        fs::remove_file(found.layout.home.join("ids.json")).expect("the ids go");
+        let says = says_of(&found, false).expect("the home is said");
+        assert!(says.contains(&folder.display().to_string()), "{says}");
+        assert!(says.contains("Nothing in it proves"), "{says}");
+    }
+
+    /// Of a home that setup made and that holds the record of setup alone nothing is said: it goes with
+    /// the record.
+    #[test]
+    fn a_home_that_goes_with_its_record_is_not_said_to_be_kept() {
+        let home = Home::new("setup-steps-goes").expect("a folder of the test");
+        let mut found = kept_home(&home);
+        let at = found.layout.home.clone();
+        fs::remove_file(at.join("ids.json")).expect("the ids go");
+        let mut record = found.record.clone().expect("a record");
+        record::write(&at, &record).expect("it is written");
+        assert!(says_of(&found, false).is_some(), "setup did not make it");
+        record.made = vec![at.clone()];
+        found.record = Some(record);
+        assert_eq!(says_of(&found, false), None);
+        assert!(says_of(&found, true).is_some(), "a dry run takes nothing");
+        // The record of a profile may be the only copy of a status line of the person.
+        let profile = at.join("setup").join("claude").join("a-profile");
+        fs::create_dir_all(&profile).expect("a folder of a profile");
+        fs::write(profile.join("record.json"), "{}").expect("the record of a profile");
+        assert!(says_of(&found, false).is_some(), "so the home stays");
+        fs::remove_dir_all(at.join("setup").join("claude")).expect("it goes");
+        assert_eq!(says_of(&found, false), None);
+        fs::write(at.join("notes.txt"), "mine").expect("a file of the person");
+        assert!(says_of(&found, false).is_some(), "the home stays");
     }
 
     /// Undo names what the home holds, and only that: the database, the logs and the vault. A folder in
@@ -3724,16 +3925,73 @@ mod tests {
         }
     }
 
+    /// In the shell of a session, setup that would start the daemon there is refused before any step, and
+    /// the words name the harness and the ways that are left. One that starts none there is not: with the
+    /// start at logon, beside a daemon that goes on, and undo.
+    #[test]
+    fn setup_in_a_session_is_refused_where_it_would_start_the_daemon_there() {
+        let home = Home::new("setup-steps-session").expect("a folder of the test");
+        let mut found = found(&home);
+        (found.in_a_session, found.start_refused) = (Some(4242), true);
+        found.serving = Serving::Not { before: false };
+        let options = |no_logon, undo| Options {
+            no_logon,
+            undo,
+            ..Options::default()
+        };
+        let says = |options: &Options, found: &Found| {
+            refused(options, found).map(|refused| refused.to_string())
+        };
+        let said = says(&options(true, false), &found).expect("it is refused");
+        assert!(said.contains("the process 4242"), "{said}");
+        assert!(said.contains("Leave --no-logon out"), "{said}");
+        assert!(
+            said.contains("a terminal that no session started"),
+            "{said}"
+        );
+        assert_eq!(says(&options(false, false), &found), None, "by the entry");
+        assert_eq!(says(&options(true, true), &found), None, "undo");
+        found.logon = false;
+        let said = says(&options(false, false), &found).expect("no entry can be made");
+        assert!(!said.contains("--no-logon"), "{said}");
+        assert!(
+            said.contains("a terminal that no session started"),
+            "{said}"
+        );
+
+        // The daemon of the installed program goes on, and one of another program is stopped first.
+        (found.installed, found.this_is_installed) = (true, true);
+        found.serving = Serving::Ours;
+        assert_eq!(says(&options(true, false), &found), None, "one serves");
+        found.this_is_installed = false;
+        assert!(says(&options(true, false), &found).is_some(), "an update");
+        found.logon = true;
+        assert_eq!(says(&options(false, false), &found), None, "by the system");
+        found.start_refused = false;
+        assert_eq!(says(&options(true, false), &found), None, "its entry");
+        found.start_refused = true;
+
+        // With nobody at the desktop the entry brings no daemon back, and a first setup stops none.
+        found.at_the_desktop = false;
+        let said = says(&options(false, false), &found).expect("none would be left");
+        assert!(!said.contains("--no-logon"), "{said}");
+        assert!(said.contains("at the desktop alone"), "{said}");
+        found.serving = Serving::Not { before: false };
+        assert_eq!(says(&options(false, false), &found), None, "it waits");
+        let said = says(&options(true, false), &found).expect("it is refused");
+        assert!(!said.contains("Leave --no-logon out"), "{said}");
+        found.in_a_session = None;
+        found.serving = Serving::Ours;
+        assert_eq!(says(&options(true, false), &found), None, "a terminal");
+        assert_eq!(says(&options(false, false), &found), None, "a terminal");
+    }
+
     /// What a step says where the home has no record: of a stop alone it says nothing of a start at logon.
     #[test]
     fn an_undo_without_a_record_says_how_things_are_after_each_step() {
         let home = Home::new("setup-steps-none").expect("a folder of the test");
         let found = found(&home);
-        let mut plan = Plan {
-            undo: true,
-            steps: Vec::new(),
-            record: None,
-        };
+        let mut plan = none_of(true);
         let says = |plan: &Plan, word: &str| {
             let step = Step::Child {
                 program: found.this.clone(),
@@ -3888,7 +4146,8 @@ mod tests {
             assert_eq!(
                 doer.steps.last(),
                 Some(&Step::StartAgain {
-                    program: found.layout.program()
+                    program: found.layout.program(),
+                    by_logon: false,
                 }),
                 "{fail}: by the program in place"
             );
@@ -3932,6 +4191,7 @@ mod tests {
             );
             let through = [&found.this, &other].map(|program| Step::StartAgain {
                 program: program.clone(),
+                by_logon: false,
             });
             assert_eq!(doer.steps[doer.steps.len() - 2..], through);
             assert_eq!(start_by_hand(&outcome, &found, &found.serving), None);
@@ -3951,7 +4211,7 @@ mod tests {
                 .expect("a process that is not elevated runs");
             assert_eq!(states(&outcome).last(), Some(&("start_again", State::Done)));
             let asked = doer.steps.iter().filter_map(|step| match step {
-                Step::StartAgain { program } => Some(program),
+                Step::StartAgain { program, .. } => Some(program),
                 _ => None,
             });
             assert_eq!(asked.collect::<Vec<_>>(), [first], "{fail}");
@@ -3969,6 +4229,70 @@ mod tests {
                 .expect("a process that is not elevated runs");
             let says = start_by_hand(&outcome, &found, &now);
             assert_eq!(says.is_some(), told, "{fail}: {now:?}");
+        }
+    }
+
+    /// In the shell of a session a setup that sets up the start at logon starts the daemon again by it,
+    /// through the program in place, and the record names it before, so that undo takes it out. One with
+    /// `--no-logon` has the entry that stands, and asks as in a terminal. What is said names no command
+    /// that is refused there without the place where it is typed.
+    #[test]
+    fn in_a_session_the_daemon_starts_again_by_the_start_at_logon() {
+        for (no_logon, session) in [(false, true), (true, true), (false, false)] {
+            let home = Home::new("setup-steps-again-logon").expect("a folder of the test");
+            let mut found = found(&home);
+            found.installed = true;
+            found.in_a_session = session.then_some(4242);
+            let options = Options {
+                no_logon,
+                ..Options::default()
+            };
+            let mut doer = seen(&found, Some("place_binary"));
+            let mut output = Vec::new();
+            let outcome = carry_out(&options, &found, &mut doer, &mut output)
+                .expect("a process that is not elevated runs");
+            let by_logon = session && !no_logon;
+            let again = Step::StartAgain {
+                program: found.layout.program(),
+                by_logon,
+            };
+            assert_eq!(doer.steps.last(), Some(&again), "{no_logon} {session}");
+            let word = if by_logon { "install" } else { "start" };
+            let line = again.line(&found.layout, false);
+            assert!(line.contains(&format!("daemon {word}")), "{line}");
+            let logon = by_logon.then_some(LogonDone::Installed);
+            let named = |record: &Option<Record>| record.as_ref().and_then(|record| record.logon);
+            assert_eq!(named(doer.records.last().expect("a record")), logon);
+            assert_eq!(named(&outcome.record), logon);
+            let output = String::from_utf8(output).expect("text");
+            assert_eq!(
+                output.contains("started by the start at logon"),
+                by_logon,
+                "{output}"
+            );
+        }
+    }
+
+    /// In the shell of a session, a line that names `hive daemon start` says where it is typed.
+    #[test]
+    fn in_a_session_a_start_by_hand_is_one_in_another_terminal() {
+        let home = Home::new("setup-steps-terminal").expect("a folder of the test");
+        let mut found = found(&home);
+        for session in [false, true] {
+            found.in_a_session = session.then_some(4242);
+            let mut doer = seen(&found, Some("logon"));
+            let outcome = carry_out(&Options::default(), &found, &mut doer, &mut io::sink())
+                .expect("a process that is not elevated runs");
+            let not = Serving::Not { before: true };
+            let by_hand = start_by_hand(&outcome, &found, &not).expect("no daemon runs");
+            let plan = plan(&Options::default(), &found);
+            let install = |step: &&Step| step.name() == "logon";
+            let install = plan.steps.iter().find(install).expect("the step");
+            let (_, waits) = told(install, &Done::AtTheDesktop, &found.layout, &plan);
+            for says in [by_hand, waits] {
+                assert!(says.contains("daemon start"), "{says}");
+                assert_eq!(says.contains(IN_A_TERMINAL), session, "{says}");
+            }
         }
     }
 
@@ -4021,7 +4345,7 @@ mod tests {
                 done: PathDone::Files { files },
                 wrote,
             });
-            let (is, says) = told(&step, &done, &layout, false);
+            let (is, says) = told(&step, &done, &layout, &none_of(false));
             assert_eq!(is, state, "{says}");
             assert!(says.contains(part), "{part}: {says}");
         }
@@ -4037,10 +4361,10 @@ mod tests {
         };
         let kept = vec![home.folder().join(".bashrc"), home.folder().join(".zshenv")];
         let names = format!("in {}, {}", kept[0].display(), kept[1].display());
-        let (is, says) = told(&step, &Done::OffPath(kept), &layout, true);
+        let (is, says) = told(&step, &Done::OffPath(kept), &layout, &none_of(true));
         assert_eq!(is, State::Done);
         assert!(says.contains(&names), "{says}");
-        let (_, says) = told(&step, &Done::OffPath(Vec::new()), &layout, true);
+        let (_, says) = told(&step, &Done::OffPath(Vec::new()), &layout, &none_of(true));
         assert!(!says.contains("the marks"), "{says}");
     }
 
@@ -5020,6 +5344,9 @@ mod tests {
             gone: Vec::new(),
             wrong: Vec::new(),
             serving: Serving::Not { before: false },
+            in_a_session: None,
+            start_refused: false,
+            at_the_desktop: true,
             first: None,
             past: Vec::new(),
             entry: None,

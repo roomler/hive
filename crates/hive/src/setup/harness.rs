@@ -2532,4 +2532,17 @@ mod tests {
             ["setup", "claude", "--undo", "--config-dir", "one"].map(OsString::from)
         );
     }
+
+    /// A file beside the folders of the records is no record.
+    #[test]
+    fn a_file_beside_the_records_is_none_that_undo_leaves() {
+        let home = Home::new("setup-harness-beside").expect("a folder of the test");
+        let records = home.folder().join("setup").join("claude");
+        fs::create_dir_all(records.join("a-profile")).expect("a folder");
+        fs::write(records.join("notes.txt"), "mine").expect("a file of the person");
+        assert_eq!(records_left(home.folder(), &[], &[]), Vec::new());
+        fs::write(records.join("a-profile").join("record.json"), "{").expect("a record");
+        let left = [(records.join("a-profile"), false)];
+        assert_eq!(records_left(home.folder(), &[], &[]), left);
+    }
 }

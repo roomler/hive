@@ -13,6 +13,7 @@ mod look;
 mod made;
 mod plan;
 mod prefix;
+mod session;
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -20,6 +21,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use hive::daemon::command::START_IN_SESSION;
 
 /// Held while a test of this process writes a program or starts one. On Linux a child that
 /// another thread starts in the instant that a program is open for writing keeps that file open
@@ -77,6 +80,8 @@ where
     command
         .args(&words)
         .env("HIVE_HOME", home)
+        // An agent may run the tests, and setup starts a daemon in its shell.
+        .env(START_IN_SESSION, "1")
         .env("CLAUDE_CONFIG_DIR", profile);
     if let Some(user) = home.parent().filter(|_| !logon_tests()) {
         command.env("HOME", user).env("USERPROFILE", user);

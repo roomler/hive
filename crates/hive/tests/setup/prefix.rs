@@ -11,6 +11,7 @@ use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use hive::daemon::command::START_IN_SESSION;
 use hive::daemon::ids;
 use hive::daemon::install::{Entry, Installed as Entered, installed};
 use hive::import::folders as import;
@@ -38,16 +39,16 @@ const SETTINGS: &[u8] = b"{\n  \"model\": \"a model\",\n  \"hooks\": {\n    \"St
 
 /// The folders of one test: the prefix, the profile, and a home for the command line that no step
 /// uses.
-struct Folders {
-    test: Home,
-    prefix: PathBuf,
+pub(crate) struct Folders {
+    pub(crate) test: Home,
+    pub(crate) prefix: PathBuf,
     profile: PathBuf,
-    home: PathBuf,
+    pub(crate) home: PathBuf,
 }
 
 impl Folders {
     /// The folders of a test, with the person's profile in place.
-    fn new(word: &str) -> Self {
+    pub(crate) fn new(word: &str) -> Self {
         let test = Home::new(word).expect("a folder of the test");
         let prefix = test.folder().join("prefix");
         let profile = test.folder().join("profile");
@@ -63,19 +64,19 @@ impl Folders {
     }
 
     /// The installed program.
-    fn program(&self) -> PathBuf {
+    pub(crate) fn program(&self) -> PathBuf {
         self.prefix
             .join("bin")
             .join(if cfg!(windows) { "hive.exe" } else { "hive" })
     }
 
     /// The home under the prefix.
-    fn prefix_home(&self) -> PathBuf {
+    pub(crate) fn prefix_home(&self) -> PathBuf {
         self.prefix.join("home")
     }
 
     /// Runs `hive setup` with `words` after the words of the prefix, from `program`.
-    fn setup(&self, program: &Path, words: &[&str]) -> Output {
+    pub(crate) fn setup(&self, program: &Path, words: &[&str]) -> Output {
         let mut all = vec![
             "setup",
             "--prefix",
@@ -237,12 +238,12 @@ fn a_profile_that_was_set_up_while_setup_ran_is_done() {
 }
 
 /// The binary of this build.
-fn this_build() -> &'static Path {
+pub(crate) fn this_build() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_hive"))
 }
 
 /// The outcome that a run printed, which ended with `code`.
-fn outcome(output: &Output, code: i32) -> Outcome {
+pub(crate) fn outcome(output: &Output, code: i32) -> Outcome {
     assert_eq!(output.status.code(), Some(code), "{}", said(output));
     serde_json::from_slice(&output.stdout)
         .unwrap_or_else(|error| panic!("the outcome is JSON ({error}): {}", said(output)))
@@ -640,6 +641,7 @@ fn setup_ends_with_the_hive_that_a_terminal_finds_first_and_the_new_code_of_a_pa
             .arg(&folders.prefix)
             .args(["--no-logon", "--no-harness"])
             .env("HIVE_HOME", &folders.home)
+            .env(START_IN_SESSION, "1")
             .env("HOME", &user)
             .env("SHELL", "/bin/bash")
             .env("PATH", std::env::join_paths(path).expect("a path"))
@@ -691,6 +693,7 @@ fn with_path(folders: &Folders, prefix: &Path, program: &Path, words: &[&str]) -
         .args(["--no-logon", "--no-harness", "--json"])
         .args(words)
         .env("HIVE_HOME", &folders.home)
+        .env(START_IN_SESSION, "1")
         .env("HOME", folders.test.folder().join("user"))
         .env("SHELL", "/bin/bash")
         .env("PATH", "/usr/bin:/bin")
@@ -861,7 +864,7 @@ fn setup_twice_in_one_shell_writes_the_start_files_once() {
 
 /// An older binary, which runs as this build does and differs from it by a tail of bytes, so a test
 /// tells which of the two is in place.
-fn older_build(folders: &Folders) -> PathBuf {
+pub(crate) fn older_build(folders: &Folders) -> PathBuf {
     let older = folders.test.folder().join("older");
     fs::create_dir_all(&older).expect("a folder of the older binary is made");
     let older = older.join(if cfg!(windows) { "hive.exe" } else { "hive" });
@@ -1019,6 +1022,7 @@ fn one_setup_or_undo_at_a_time_works_on_a_home() {
             .arg("--no-path")
             .args(words)
             .env("HIVE_HOME", &folders.home)
+            .env(START_IN_SESSION, "1")
             .env("CLAUDE_CONFIG_DIR", &folders.profile)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1424,6 +1428,26 @@ fn the_way_to_the_home_is_followed_after_an_undo_with_a_profile_that_is_gone() {
     assert_eq!(gone.status.code(), Some(0), "{command}: {}", said(&gone));
     assert!(said(&gone).contains(mine), "{}", said(&gone));
     assert!(!folders.prefix_home().exists(), "{}", said(&gone));
+}
+
+/// Undo after a first setup that failed as it placed the program takes the home with its record, so it
+/// says of no home that it is kept.
+#[test]
+fn undo_of_a_setup_that_placed_no_program_says_of_no_home_that_it_is_kept() {
+    let folders = Folders::new("setup-prefix-failed");
+    let bin = folders.prefix.join("bin");
+    fs::create_dir_all(&folders.prefix).expect("a folder");
+    fs::write(&bin, "in the way").expect("a file where the folder of the program goes");
+    let words = ["--no-logon", "--no-harness"];
+    let failed = folders.setup(this_build(), &words);
+    assert_eq!(failed.status.code(), Some(1), "{}", said(&failed));
+    assert!(folders.prefix_home().is_dir(), "{}", said(&failed));
+    assert!(said(&failed).contains("place_binary"), "{}", said(&failed));
+    fs::remove_file(&bin).expect("the file goes");
+    let undone = folders.setup(this_build(), &["--no-logon", "--no-harness", "--undo"]);
+    assert_eq!(undone.status.code(), Some(0), "{}", said(&undone));
+    assert!(!folders.prefix_home().exists(), "{}", said(&undone));
+    assert!(!said(&undone).contains("is kept"), "{}", said(&undone));
 }
 
 /// Whether undo says that it took something out. A step that found nothing says "nothing is
