@@ -13,7 +13,7 @@
 
 use std::ops::Range;
 
-use super::pins::{Doubt, Pins};
+use super::pins::{Doubt, Pins, is_plain};
 
 /// What a line is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -133,6 +133,12 @@ impl Text {
     /// Why the whole file is pinned, where a mark in it could not be read safely.
     pub fn doubt(&self) -> Option<Doubt> {
         self.doubt
+    }
+
+    /// Whether it can be told for sure what each of its lines is, as [`super::pins`] reads them, whether
+    /// one is pinned or not.
+    pub fn is_plain(&self) -> bool {
+        is_plain(&self.whole)
     }
 
     /// The words of an item in one line: its lines without their indents and its mark, with one
