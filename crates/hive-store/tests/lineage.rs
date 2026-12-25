@@ -273,10 +273,7 @@ impl Log {
 
     /// The end of the agent of a session.
     fn finished(&mut self, second: u64, ids: Ids) {
-        let data = agent::Finished {
-            outcome: AgentOutcome::Done,
-            worker: None,
-        };
+        let data = agent::Finished::of(AgentOutcome::Done, None);
         let tree = (ids.run, Some(ids.agent), None);
         self.push((Source::Hive, ids.node), second, tree, None, data.into());
     }
