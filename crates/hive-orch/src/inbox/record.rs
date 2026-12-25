@@ -37,9 +37,10 @@
 //! harness reports no end of a worker, its request waits until the session ends.
 //!
 //! What waits is indexed, so that the hook pairs a request and the tick looks for what falls due
-//! over what stands, never over every item ever raised: the items that wait, by their numbers, and
-//! the requests that no item is about and that have not ended. Each index is a
-//! function of the set of events, as the rest of the state is.
+//! over what stands, never over every item ever raised: the items that wait, by their numbers, the
+//! permissions that were answered and whose request has not ended, which the daemon gives to the
+//! sessions that asked ([`super::give`]), and the requests that no item is about and that have not
+//! ended. Each index is a function of the set of events, as the rest of the state is.
 //!
 //! The inbox parts its state by group ([`Parted`]): as a group folds, it forgets the items of the
 //! group that no longer wait and what it holds of the sessions of the group, the requests, the
@@ -93,7 +94,7 @@ use hive_store::log::fold::{Before, Group, Key as GroupKey, Parted};
 use uuid::Uuid;
 
 use super::confirm::given::{Confirmation, Confirmations, Counts};
-use super::item::{Deferral, Entry, Given, Number, Outcome};
+use super::item::{Deferral, Entry, Given, Number, Outcome, State};
 
 /// The kinds the inbox reads.
 pub const READS: &[&str] = &[
@@ -287,6 +288,9 @@ pub struct Inbox {
     order: Vec<(Timestamp, NeedsYouId)>,
     /// The items that wait, in the order of their numbers.
     waits: BTreeSet<(Timestamp, NeedsYouId)>,
+    /// The items about a permission that have an answer in force and whose request has not ended, in
+    /// the order of their numbers.
+    answered: BTreeSet<(Timestamp, NeedsYouId)>,
     /// The requests that no item is about and that have not ended, by time and then by id.
     open: BTreeSet<(Timestamp, EventId)>,
     /// What it holds of each session.
@@ -323,7 +327,7 @@ impl Inbox {
     pub const NAME: &'static str = "inbox";
 
     /// The version of what it computes.
-    pub const VERSION: u32 = 7;
+    pub const VERSION: u32 = 8;
 
     /// An empty inbox.
     pub fn new() -> Self {
@@ -371,6 +375,29 @@ impl Inbox {
     pub fn waiting(&self) -> Vec<Entry> {
         self.waits
             .iter()
+            .filter_map(|(_, item)| self.entry(*item))
+            .collect()
+    }
+
+    /// How many items [`Inbox::answered`] looks at.
+    #[cfg(test)]
+    pub(super) fn answered_held(&self) -> usize {
+        self.answered.len()
+    }
+
+    /// The items about a permission that have an answer in force and whose request waits still, in the
+    /// order of their numbers: the harness has not decided it and it has not ended. A long turn may
+    /// hold many that were decided, and none of those is made an entry.
+    pub fn answered(&self) -> Vec<Entry> {
+        let waits = |item: &NeedsYouId| {
+            let raise = self.items.get(item)?.raises.values().next()?;
+            let NeedsYouKind::Permission { request } = &raise.item.kind else {
+                return None;
+            };
+            (self.outcome(*request) == Outcome::Pending).then_some(())
+        };
+        (self.answered.iter())
+            .filter(|(_, item)| waits(item).is_some())
             .filter_map(|(_, item)| self.entry(*item))
             .collect()
     }
@@ -595,6 +622,9 @@ impl Inbox {
                     if !ended && !self.asked_by.contains_key(&event.id) {
                         self.open.insert(key);
                     }
+                    for item in self.items_about(event.id) {
+                        self.rewait(item);
+                    }
                 }
             }
             Data::PermissionReported(reported) => {
@@ -696,10 +726,11 @@ impl Inbox {
         for one in ended {
             self.open.remove(&one);
         }
+        self.reanswered();
     }
 
-    /// Puts the requests of which `of` that have not ended, and that no item is about, among those that
-    /// stand open.
+    /// Puts the requests of which `of` that have not ended among those that stand open, where no item is
+    /// about them, and the items about them among those that were answered, where an answer stands.
     fn reopen(&mut self, of: impl Fn(&Request) -> bool) {
         let stands = |asked: &&Request| {
             of(asked) && !self.asked_by.contains_key(&asked.event) && self.ended(asked).is_none()
@@ -708,6 +739,12 @@ impl Inbox {
             .map(|asked| (asked.at, asked.event))
             .collect();
         self.open.extend(stand);
+        let about: Vec<_> = (self.requests.values().filter(|asked| of(asked)))
+            .flat_map(|asked| self.items_about(asked.event))
+            .collect();
+        for item in about {
+            self.rewait(item);
+        }
     }
 
     /// Takes in a raise: the earliest raise of an item decides its number.
@@ -756,6 +793,7 @@ impl Inbox {
                 self.order.remove(place);
             }
             self.waits.remove(&(at, item.id));
+            self.answered.remove(&(at, item.id));
         }
         if let Some(at) = after
             && let Err(place) = self.order.binary_search(&(at, item.id))
@@ -913,6 +951,7 @@ impl Inbox {
         }
         if let Some(at) = before {
             self.waits.remove(&(at, item));
+            self.answered.remove(&(at, item));
         }
         // An item whose place stays is not moved: that would shift the rest of the list for each item.
         if before != after {
@@ -930,7 +969,8 @@ impl Inbox {
         self.rewait(item);
     }
 
-    /// Puts an item in the index of what waits, or takes it out, as where it stands says.
+    /// Puts an item in the index of what waits and in that of what was answered, or takes it out, as
+    /// where it stands says.
     fn rewait(&mut self, item: NeedsYouId) {
         let Some(parts) = self.items.get(&item) else {
             return;
@@ -938,10 +978,33 @@ impl Inbox {
         let Some((&(at, _), _)) = parts.raises.first_key_value() else {
             return;
         };
-        if parts.entry().is_some_and(|entry| entry.state().waits()) {
+        let entry = parts.entry();
+        let answered = entry.as_ref().is_some_and(|entry| self.goes_on(entry));
+        if entry.is_some_and(|entry| entry.state().waits()) {
             self.waits.insert((at, item));
         } else {
             self.waits.remove(&(at, item));
+        }
+        if answered {
+            self.answered.insert((at, item));
+        } else {
+            self.answered.remove(&(at, item));
+        }
+    }
+
+    /// Whether an item is a permission with an answer in force, whose request has not ended.
+    fn goes_on(&self, entry: &Entry) -> bool {
+        let NeedsYouKind::Permission { request } = &entry.raised.kind else {
+            return false;
+        };
+        matches!(entry.state(), State::Taken(_) | State::Answered(_))
+            && (self.requests.get(request)).is_some_and(|asked| self.ended(asked).is_none())
+    }
+
+    /// Takes the items out of the index of what was answered whose request ended.
+    fn reanswered(&mut self) {
+        for (_, item) in self.answered.clone() {
+            self.rewait(item);
         }
     }
 
@@ -975,6 +1038,7 @@ impl Inbox {
         }
         if let Some((&(at, _), _)) = parts.raises.first_key_value() {
             self.waits.remove(&(at, item));
+            self.answered.remove(&(at, item));
         }
         for raise in parts.raises.values() {
             if let Some(of) = raise
@@ -1031,6 +1095,7 @@ impl Inbox {
             items: _,
             order: _,
             waits: _,
+            answered: _,
             // Where the session itself went from.
             of_session: _,
             kept: _,
@@ -1063,6 +1128,7 @@ impl Inbox {
         sessions_resumed.remove(&session);
         sessions_ended.remove(&session);
         launched.remove(&session);
+        self.reanswered();
     }
 
     /// The fold of a session of a folded group: forgotten whole where none of its items waits and
@@ -1232,6 +1298,7 @@ impl Parted for Inbox {
             // With each item, in `part_with`.
             order: _,
             waits: _,
+            answered: _,
             // With each session, in `forget_session`.
             open: _,
             of_session: _,

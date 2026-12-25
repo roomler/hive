@@ -1,0 +1,238 @@
+//! What goes into the sessions that asked: the answer to its own request alone, by the call of that
+//! request.
+
+use hive_core::event::permission::PermissionVerdict::{self, Allow, Deny};
+use serde_json::{Value, json};
+
+use super::super::give::{Give, gives};
+use super::ends::{finished, of_worker};
+use super::streamed::{body, by_stream, says, with};
+use super::*;
+
+/// The call of the request of most tests.
+const CALL: &str = "toolu-1";
+
+/// The raise of item 1 for the request `request` at `place`, with `options` options, whose words are
+/// the bodies from 10 on, and with the body 9 as its question.
+fn asks(request: EventId, place: At, options: u8) -> String {
+    let options: Vec<Value> = (0..options)
+        .map(|n| json!({"text": body(10 + n), "then": body(20 + n)}))
+        .collect();
+    text(
+        event_id(2, 1),
+        2,
+        place,
+        Value::Null,
+        "needs_you.raised",
+        json!({"id": item(1), "kind": {"kind": "permission", "request": request},
+            "question": body(9), "options": options, "recommended": null, "deadline": null}),
+    )
+}
+
+/// Session 1, which Hive launched, asks for a permission on its stream, and an item with `options`
+/// options is raised about it.
+fn asked(options: u8) -> Vec<String> {
+    vec![
+        launched(0, 1),
+        by_stream(&requested(1, 1, (1, 1), Some(CALL), "Bash")),
+        asks(request_id(1, 1, 1, Some(CALL)), At::Turn(1, 1), options),
+    ]
+}
+
+/// The verdicts that go into a session after `log`.
+fn verdicts(log: &[String]) -> Vec<PermissionVerdict> {
+    let gives = gives(&inbox_of(log));
+    gives.into_iter().map(|give| give.verdict).collect()
+}
+
+#[test]
+fn an_answer_goes_to_its_own_request_with_what_the_item_showed() {
+    let inbox = inbox_of(&with(&asked(2), &[answered(3, 1, person(), 0)]));
+    let given = Give {
+        item: item(1),
+        record: event_id(3, 101),
+        session: session(1),
+        call: external(CALL),
+        tool: external("Bash"),
+        verdict: Allow,
+        question: body(9),
+        chosen: body(10),
+    };
+    assert_eq!(gives(&inbox), std::slice::from_ref(&given));
+
+    let inbox = inbox_of(&with(&asked(2), &[answered(3, 1, person(), 1)]));
+    let refused = Give {
+        verdict: Deny,
+        chosen: body(11),
+        ..given
+    };
+    assert_eq!(gives(&inbox), [refused]);
+}
+
+/// An item that could not show its call is raised with the refusal alone, which then stands first. No
+/// other number of options is one of Hive's, and words alone choose none: nothing of them is a yes.
+#[test]
+fn only_the_first_of_two_options_lets_a_call_run() {
+    for (options, choice, verdict) in [
+        (2, 0, Some(Allow)),
+        (2, 1, Some(Deny)),
+        (2, 2, None),
+        (1, 0, Some(Deny)),
+        (1, 1, None),
+        (3, 0, None),
+        (3, 2, None),
+    ] {
+        let log = with(&asked(options), &[answered(3, 1, person(), choice)]);
+        let expected: Vec<_> = verdict.into_iter().collect();
+        assert_eq!(verdicts(&log), expected, "{choice} of {options}");
+    }
+    let words = text(
+        event_id(3, 101),
+        3,
+        At::Turn(1, 1),
+        person(),
+        "needs_you.answered",
+        json!({"item": item(1), "choice": null, "text": body(30)}),
+    );
+    assert_eq!(verdicts(&with(&asked(2), &[words])), []);
+}
+
+/// An answer is given for as long as its request waits, and to no other: not once the harness decided
+/// it, not once its turn or its session ended, and not where the item was closed by something else.
+#[test]
+fn an_answer_whose_request_waits_no_longer_goes_nowhere() {
+    let yes = answered(4, 1, person(), 0);
+    let waits = with(&asked(2), std::slice::from_ref(&yes));
+    assert_eq!(verdicts(&waits), [Allow]);
+    assert_eq!(verdicts(&asked(2)), [], "nobody answered it");
+    for (what, after) in [
+        ("decided", decided(5, 1, (1, 1), Some(CALL), "allow")),
+        ("its turn ended", turn_ended(5, (1, 1))),
+        ("its session ended", session_ended(5, 1)),
+    ] {
+        assert_eq!(verdicts(&with(&waits, &[after])), [], "{what}");
+    }
+    for (what, after) in [
+        (
+            "another call",
+            decided(5, 1, (1, 1), Some("toolu-2"), "deny"),
+        ),
+        ("another turn", turn_ended(5, (1, 2))),
+        ("another session", session_ended(5, 2)),
+    ] {
+        assert_eq!(verdicts(&with(&waits, &[after])), [Allow], "{what}");
+    }
+    for closed in [
+        expired(3, 1),
+        withdrawn(3, 1, request_id(1, 1, 1, Some(CALL))),
+    ] {
+        assert_eq!(verdicts(&with(&asked(2), &[closed, yes.clone()])), []);
+    }
+}
+
+/// A worker inside a session goes on after the turn that launched it, and so does what it asks for. Its
+/// answer is given after the end of that turn too, and no longer once the worker or the session ended.
+#[test]
+fn a_worker_that_goes_on_after_its_turn_is_given_its_answer() {
+    let log = [
+        launched(0, 1),
+        of_worker(
+            &by_stream(&requested(1, 1, (1, 1), Some(CALL), "Bash")),
+            1,
+            "w1",
+        ),
+        asks(request_id(1, 1, 1, Some(CALL)), At::Turn(1, 1), 2),
+        turn_ended(3, (1, 1)),
+        answered(4, 1, person(), 0),
+    ];
+    assert_eq!(verdicts(&log), [Allow]);
+    check_order_of_arrival(store, Inbox::new, Clone::clone, &log);
+    let another = with(&log, &[finished(5, 1, "w2")]);
+    assert_eq!(verdicts(&another), [Allow], "another worker ended");
+    for (what, end) in [
+        ("the worker ended", finished(5, 1, "w1")),
+        ("its session ended", session_ended(5, 1)),
+    ] {
+        let ended = with(&log, &[end]);
+        assert_eq!(verdicts(&ended), [], "{what}");
+        check_order_of_arrival(store, Inbox::new, Clone::clone, &ended);
+    }
+}
+
+/// No call is guessed: a request that names none is given nothing, also where one call alone could be
+/// meant. Nor is one given into a session that Hive did not launch, or through an item that sits at
+/// another session than its request.
+#[test]
+fn an_answer_goes_by_the_id_of_its_call_into_a_launched_session_alone() {
+    let bare = request_id(1, 1, 1, None);
+    let yes = answered(3, 1, person(), 0);
+    let log = [
+        launched(0, 1),
+        called(0, 1, (1, 1), Some(CALL), "Bash"),
+        by_stream(&requested(1, 1, (1, 1), None, "Bash")),
+        asks(bare, At::Turn(1, 1), 2),
+        yes.clone(),
+    ];
+    assert_eq!(verdicts(&log), []);
+
+    let by_hand = with(&asked(2)[1..], std::slice::from_ref(&yes));
+    assert_eq!(verdicts(&by_hand), []);
+
+    let request = request_id(1, 1, 1, Some(CALL));
+    let elsewhere = [
+        launched(0, 1),
+        launched(0, 2),
+        by_stream(&requested(1, 1, (1, 1), Some(CALL), "Bash")),
+        asks(request, At::Turn(2, 2), 2),
+        yes,
+    ];
+    assert_eq!(verdicts(&elsewhere), []);
+}
+
+/// The answer in force is the one that goes in: a rule's until the person gives another.
+#[test]
+fn the_answer_in_force_goes_in_and_no_other() {
+    let by_rule = with(&asked(2), &[answered(3, 1, rule(), 0)]);
+    let first = gives(&inbox_of(&by_rule));
+    assert_eq!(first.len(), 1);
+    assert_eq!(
+        (first[0].verdict, first[0].record),
+        (Allow, event_id(3, 101))
+    );
+    let overturned = with(&by_rule, &[answered(4, 1, person(), 1)]);
+    let newest = gives(&inbox_of(&overturned));
+    assert_eq!(newest.len(), 1, "one answer to one request");
+    assert_eq!(
+        (newest[0].verdict, newest[0].record),
+        (Deny, event_id(4, 101))
+    );
+}
+
+/// The index of what was answered depends only on the set of events, also where the request comes after
+/// the item about it, and where the turn ended before the answer came. It holds no item whose request
+/// ended, so that a tick does not walk every answer that was ever given.
+#[test]
+fn what_was_answered_keeps_the_order_of_arrival_rule() {
+    let log = [
+        asked(2),
+        vec![
+            answered(3, 1, rule(), 0),
+            answered(4, 1, person(), 1),
+            says(
+                1,
+                request_id(1, 1, 1, Some(CALL)),
+                (1, 1),
+                Source::LaunchStream,
+                &body(2),
+            ),
+        ],
+    ]
+    .concat();
+    assert_eq!(verdicts(&log), [Deny]);
+    assert_eq!(inbox_of(&log).answered_held(), 1);
+    check_order_of_arrival(store, Inbox::new, Clone::clone, &log);
+    let ended = with(&log, &[turn_ended(5, (1, 1))]);
+    assert_eq!(verdicts(&ended), []);
+    assert_eq!(inbox_of(&ended).answered_held(), 0);
+    check_order_of_arrival(store, Inbox::new, Clone::clone, &ended);
+}

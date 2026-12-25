@@ -9,7 +9,8 @@
 //! rule takes, where [`way::way`] says that its answer reaches whoever asked. [`rank::rank`]
 //! gives the items that wait in the order of what their wait costs, from the facts of
 //! [`facts::StoreFacts`], and [`note::line`] the line that says that cost. [`answer`] checks an
-//! answer or a deferral of the person before the daemon writes it. [`confirm::compare`] holds the
+//! answer or a deferral of the person before the daemon writes it, and [`give::gives`] says which
+//! answers go into the sessions that asked. [`confirm::compare`] holds the
 //! standing rules that the files declare against those that the person confirmed, and says which of
 //! both are in force ([`confirm::in_force`]), each in the places alone that the person confirmed.
 //!
@@ -20,6 +21,7 @@ pub mod answer;
 pub mod confirm;
 pub mod due;
 pub mod facts;
+pub mod give;
 pub mod item;
 pub mod note;
 pub mod rank;

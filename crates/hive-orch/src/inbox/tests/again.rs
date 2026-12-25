@@ -779,20 +779,24 @@ fn an_end_that_comes_again_before_a_request_ends_it_no_more() {
     let of_the_worker = of_worker(&own, 1, "w1");
     let request = request_id(2, 1, 1, Some("call-1"));
     let about = json!({"kind": "permission", "request": request});
-    let item = raised(2, 1, At::Turn(1, 1), about, None);
+    let given = [
+        raised(2, 1, At::Turn(1, 1), about, None),
+        answered(2, 1, person(), 0),
+    ];
     let ends = [
         ("a turn", &own, turn_ended(3, (1, 1))),
         ("a worker", &of_the_worker, finished(3, 1, "w1")),
         ("a session", &own, session_ended(3, 1)),
     ];
+    // With no item about it, with an item, and with an item that was answered.
     let with_and_without =
-        |(case, asked, end)| [None, Some(&item)].map(|of| (case, asked, end, of));
+        |(case, asked, end)| [0, 1, 2].map(|of| (case, asked, end, &given[..of]));
     let ends = ends.iter().map(|(case, asked, end)| (*case, *asked, end));
     for (case, asked, end, of) in ends.flat_map(with_and_without) {
         let mut store = store();
         let mut log = started(0, 1);
         log.push(asked.clone());
-        log.extend(of.cloned());
+        log.extend(of.iter().cloned());
         log.push(end.clone());
         store.append(log).expect("the log is appended");
         let reader = store.reader();
@@ -800,9 +804,9 @@ fn an_end_that_comes_again_before_a_request_ends_it_no_more() {
         kept.catch_up(&reader).expect("the store in memory reads");
         let waits = |kept: &Followers| {
             let inbox = kept.get::<Inbox>().expect("the inbox is followed");
-            inbox.unasked().len()
+            (inbox.unasked().len(), inbox.answered().len())
         };
-        assert_eq!(waits(&kept), 0, "the premise: {case} ended");
+        assert_eq!(waits(&kept), (0, 0), "the premise: {case} ended");
         let mut end: Value = serde_json::from_str(end).expect("JSON");
         end["at"] = json!(at(1));
         store
@@ -814,12 +818,8 @@ fn an_end_that_comes_again_before_a_request_ends_it_no_more() {
         };
         kept.catch_up(&counted).expect("the store in memory reads");
         assert_eq!(counted.gave.get().passes, 0, "{case}: look at {AGAIN}");
-        let unasked = usize::from(of.is_none());
-        assert_eq!(
-            waits(&kept),
-            unasked,
-            "Inbox::reopen: {case}, an item: {of:?}"
-        );
+        let stands = (usize::from(of.is_empty()), usize::from(of.len() == 2));
+        assert_eq!(waits(&kept), stands, "Inbox::reopen: {case}, with {of:?}");
         as_rebuilt(&kept, &[], &store, case);
     }
 }
