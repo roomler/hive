@@ -497,7 +497,7 @@ fn a_launch_waits_at_either_level_where_the_rest_of_its_budget_is_held_for_other
         let no = desk.refused();
         assert_eq!(
             no.words,
-            "Hive launches nothing here yet: the budget of the project's day has nothing left for this session, $60.00 of $100.00 spent, and the rest is held for other work. That money is free again as that work spends it or ends, so you can launch this again in a while, or change the budget."
+            "Hive launches nothing here yet: the budget of the project's day has nothing left for this session, $60.00 of $100.00 spent, and the rest is held for other work. The oldest of what is held was taken less than a minute ago, and none of it counts for longer than 10 minutes. That money is free again as that work spends it or ends, so you can launch this again in a while, or change the budget."
         );
         assert_eq!((no.record, no.since), (None, Some(at())));
     }
@@ -590,7 +590,7 @@ fn money_that_is_held_for_other_work_makes_a_launch_wait_at_enforce_and_nothing_
     let no = Desk::budget(Level::Enforce, 50, 50).refused();
     assert_eq!(
         no.words,
-        "Hive launches nothing here yet: the budget of the project's day holds $50.00 for work that has started and has not spent yet, and leaves too little for it, $50.00 of $100.00 spent. That money is free again as that work spends it or ends, so you can launch this again in a while, or change the budget."
+        "Hive launches nothing here yet: the budget of the project's day holds $50.00 for work that has started and has not spent yet, and leaves too little for it, $50.00 of $100.00 spent. The oldest of what is held was taken less than a minute ago, and none of it counts for longer than 10 minutes. That money is free again as that work spends it or ends, so you can launch this again in a while, or change the budget."
     );
     assert_eq!((no.record, no.since), (None, Some(at())));
     // Eight dollars are left at `advise`: the pin holds the tier, which costs nine.

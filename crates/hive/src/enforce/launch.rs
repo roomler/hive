@@ -66,7 +66,8 @@ use hive_router::rules::ways::Why;
 
 use super::record::{self, Refusal, limits_of};
 use super::worker::{
-    About, Reader, amounts, apart, nowhere, of, stands, unpriced, weighed_tier, why, why_it_waits,
+    About, Reader, amounts, apart, nowhere, of, since_when, stands, unpriced, weighed_tier, why,
+    why_it_waits,
 };
 use crate::rules::file::FILE;
 
@@ -324,6 +325,7 @@ impl Asks<'_> {
     fn about(&self) -> About<'_> {
         About {
             reader: Reader::Person,
+            at: self.known.work.at,
             project: self.known.request.project,
             files: self.known.files,
             limits: self.known.limits,
@@ -572,9 +574,10 @@ impl Asks<'_> {
         NoLaunch {
             since: standing.held.map(|held| held.since),
             ..NoLaunch::saying(format!(
-                "Hive launches nothing here yet: {} has nothing left for this session, {}, and the rest is held for other work.{FREE_AGAIN}",
+                "Hive launches nothing here yet: {} has nothing left for this session, {}, and the rest is held for other work.{}{FREE_AGAIN}",
                 of(&about, standing),
-                amounts(&about, standing)
+                amounts(&about, standing),
+                since_when(standing.held, about.at)
             ))
         }
     }

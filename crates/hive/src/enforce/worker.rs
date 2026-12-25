@@ -107,7 +107,9 @@ use hive_core::id::ProjectId;
 use hive_core::placement::{AccountRef, DialSetting, Tier, TierSource};
 use hive_core::time::Timestamp;
 use hive_registry::problem::{Code, Problem};
-use hive_router::budget::{Budget, Holding, OfAccount, OfRuns, Place, Standing, Unpriced, Work};
+use hive_router::budget::{
+    Budget, HELD_FOR, Held, Holding, OfAccount, OfRuns, Place, Standing, Unpriced, Work,
+};
 use hive_router::contract::{For, NoPlacement, Request, Router, State};
 use hive_router::enforce::accounts::Line;
 use hive_router::enforce::files::{Limited, of_cap, of_list};
@@ -158,6 +160,8 @@ impl Reader {
 #[derive(Clone, Copy)]
 pub(super) struct About<'a> {
     pub(super) reader: Reader,
+    /// The time of the decision.
+    pub(super) at: Timestamp,
     /// The project of the work.
     pub(super) project: ProjectId,
     /// What its files say ([`Known::files`]).
@@ -229,6 +233,7 @@ impl Known<'_> {
     fn about(&self) -> About<'_> {
         About {
             reader: Reader::Coordinator,
+            at: self.at,
             project: self.request.project,
             files: self.files,
             limits: self.limits,
@@ -825,7 +830,7 @@ impl Asks<'_> {
     /// log records none.
     fn stops_for_now(&self, bound: &Bound) -> Outcome {
         let reason = format!(
-            "Hive starts no worker here yet: {} That money is free again as that work spends it or ends, so ask again when a worker has finished and not at once, or the person changes the budget.",
+            "Hive starts no worker here yet: {} That money is free again as that work spends it or ends, so ask again when a worker has finished or that time is over, and not at once, or the person changes the budget.",
             why_it_waits(&self.known.about(), bound)
         );
         Outcome {
@@ -995,14 +1000,37 @@ pub(super) fn nowhere(why: &NoPlacement) -> String {
     }
 }
 
-/// Why the work waits for money that is held for other work.
+/// Why the work waits for money that is held for other work, since when it is held, and how long that may last.
 pub(super) fn why_it_waits(about: &About<'_>, bound: &Bound) -> String {
     let standing = &bound.standing;
     format!(
-        "{} holds {} for work that has started and has not spent yet, and leaves too little for it, {}.",
+        "{} holds {} for work that has started and has not spent yet, and leaves too little for it, {}.{}",
         of(about, standing),
         said(held(standing)),
         amounts(about, standing),
+        since_when(standing.held, about.at),
+    )
+}
+
+/// The sentence that says since when `held` is held at `at`, and how long it counts at the most ([`HELD_FOR`]): the
+/// work that it is held for may never have started, and then nothing else ends it. Nothing where nothing is held.
+pub(super) fn since_when(held: Option<Held>, at: Timestamp) -> String {
+    const MINUTE: u64 = 60_000;
+    let Some(held) = held else {
+        return String::new();
+    };
+    // A clock that was set back since then says no time.
+    let ago = match at
+        .since(held.since)
+        .map_or(0, |away| away.as_millis() / MINUTE)
+    {
+        0 => "less than a minute".to_owned(),
+        1 => "1 minute".to_owned(),
+        minutes => format!("{minutes} minutes"),
+    };
+    format!(
+        " The oldest of what is held was taken {ago} ago, and none of it counts for longer than {} minutes.",
+        HELD_FOR / MINUTE
     )
 }
 
