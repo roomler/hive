@@ -17,6 +17,12 @@
 //! blocks its agent. An answer goes back to the hook that holds a permission, into the session of
 //! any other item that a session raised, a question of it among them, and to Hive for the rest.
 //!
+//! No log says what became of an answer on its way to a session, so an answer of the log says nothing
+//! of it. Started with [`Options::answers`](super::Options::answers), the mock gives six items of
+//! its own beside those of the log, each answered and with one of the values of `went` that keep an
+//! answered item in the list ([`under_way`]). A standing rule answered the one of `rule_over`, and the
+//! person the others. No word of them changes while the mock runs.
+//!
 //! A log names the texts of an item as bodies that no store of the kit holds, so the mock gives words
 //! of its own, made from the kind of the item and the place of each option ([`said`]), and none for
 //! an answer whose log names no words. The question of an account that is used up is longer than the
@@ -39,7 +45,7 @@ use hive_api::contract::inbox::{
     AnswerInForce, AnswerRequest, ConfirmRulesRequest, DeclaredProject, DeclaredRule,
     DeclaredRules, DeferRequest, FallingFolder, InboxItemView, ItemState, ItemWords, OptionSaid,
     RuleDoes, RuleFolder, RuleOther, RuleProject, RuleReach, RuleRepository, Said, SpelledRule,
-    SpelledRules, WayView, Words,
+    SpelledRules, WayView, Went, Words,
 };
 use hive_api::contract::views::ProjectView;
 use hive_core::actor::Actor;
@@ -47,7 +53,7 @@ use hive_core::body::BodyRef;
 use hive_core::decider::Decider;
 use hive_core::event::tool::ToolClass;
 use hive_core::event::{Data, EventId};
-use hive_core::id::is_hidden;
+use hive_core::id::{PersonId, RANDOM_BYTES, is_hidden};
 use hive_core::needs::{NeedsYouId, NeedsYouKind, NeedsYouOption};
 use hive_core::time::{Duration, Timestamp};
 
@@ -173,12 +179,97 @@ pub fn items(
     items
 }
 
+/// The items that the mock makes beside those of a log, `items`: a permission that the person, or a
+/// standing rule where the value speaks of one, allowed, once for each value of `went` that keeps an
+/// answered item in the list. Each is of the
+/// session of the first permission of the log, so a log that holds none has none of these. No log
+/// holds the events that their answers name. Their numbers come after `last`, which is at least that of
+/// the last item of the whole log, so that a raise which is released later moves none of them.
+pub(super) fn under_way(items: &[InboxItemView], last: u32) -> Vec<InboxItemView> {
+    let permission = |view: &&InboxItemView| matches!(view.kind, NeedsYouKind::Permission { .. });
+    let Some(first) = items.iter().find(permission) else {
+        return Vec::new();
+    };
+    let at = first.raised_at;
+    [
+        Went::OnItsWay,
+        Went::NotReached,
+        Went::NeedsWords,
+        Went::AnotherCall,
+        Went::RuleOver,
+        Went::Unknown,
+    ]
+    .into_iter()
+    .zip(1_u8..)
+    .map(|(went, n)| {
+        let drawn = [0xe0 | n; RANDOM_BYTES];
+        let by = if went == Went::RuleOver {
+            Decider::Rule {
+                rule: "tests-of-a-part".parse().expect("the name of a rule"),
+                project: None,
+            }
+        } else {
+            Decider::Person {
+                person: PersonId::new(at, [0xe0; RANDOM_BYTES]),
+            }
+        };
+        let mut answer = AnswerInForce::new(EventId::new(at, drawn), by, at, Some(0));
+        let option = |text: &str, then: &str| OptionSaid {
+            text: Some(Words::of(text)),
+            then: Some(Words::of(then)),
+        };
+        let said = Said {
+            question: Some(Words::of(&asked_of(&went, n))),
+            options: vec![
+                option("allow", "The call runs."),
+                option("deny", "The call does not run, and the session is told so."),
+            ],
+            answer: None,
+        };
+        answer.went = Some(went);
+        InboxItemView {
+            item: NeedsYouId::new(at, drawn),
+            number: last.saturating_add(n.into()),
+            options: first.options.iter().cycle().take(2).cloned().collect(),
+            recommended: None,
+            deadline: None,
+            state: ItemState::Answered,
+            answer: Some(answer),
+            aside_until: None,
+            blocked: u32::from(first.agent.is_some()),
+            way: WayView::Session,
+            rule_takes: None,
+            said: Some(said),
+            ..first.clone()
+        }
+    })
+    .collect()
+}
+
+/// What the item `n` of [`under_way`] asks, of which the answer came as far as `went`.
+fn asked_of(went: &Went, n: u8) -> String {
+    match went {
+        Went::NeedsWords => "A session asks for the permission to use the tool AskUserQuestion, for this call:\n{\"question\":\"Which name shall the crate have?\"}".to_owned(),
+        _ => format!("A session asks for the permission to use the tool Bash, for this call:\n{{\"command\":\"cargo test -p part-{n}\"}}"),
+    }
+}
+
 /// The words of an answer that was given in words.
 const ANSWERED: &str = "The mock's words of the answer.";
 
 /// The words of `view` as `inbox.words` gives them: the texts of [`InboxItemView::said`], each
-/// whole.
+/// whole. An item of [`under_way`] gives no text that is cut, so its words are whole as they are.
 pub(super) fn whole(view: &InboxItemView) -> ItemWords {
+    if view
+        .answer
+        .as_ref()
+        .is_some_and(|answer| answer.went.is_some())
+    {
+        return ItemWords {
+            item: view.item,
+            said: view.said.clone(),
+        };
+    }
     let mut said = said(&view.kind, &view.question, &view.options, Words::whole);
     let answered = view.said.as_ref().and_then(|said| said.answer.as_ref());
     said.answer = answered.map(|_| Words::whole(ANSWERED));
@@ -262,10 +353,10 @@ pub fn order_key(view: &InboxItemView) -> Timestamp {
     view.aside_until.unwrap_or(view.raised_at)
 }
 
-/// The items that `inbox.list` gives, before its narrowing: those that wait, in the order of the
-/// list.
+/// The items that `inbox.list` gives, before its narrowing: those that wait, and those whose answer
+/// is under way ([`InboxItemView::listed`]), in the order of the list.
 pub fn listed(items: Vec<InboxItemView>) -> Vec<InboxItemView> {
-    let mut listed: Vec<InboxItemView> = items.into_iter().filter(waits).collect();
+    let mut listed: Vec<InboxItemView> = items.into_iter().filter(InboxItemView::listed).collect();
     listed.sort_by_key(|view| (order_key(view), view.item));
     listed
 }
@@ -433,7 +524,11 @@ pub(super) fn refused(
             "An item is answered and put aside by the person: the processes of a session do neither.",
         );
     }
-    if !waits(item) {
+    let takes = match command {
+        Command::Answer(_) => item.answerable(),
+        Command::Defer(_) => item.listed(),
+    };
+    if !takes {
         return refuse("The item is closed: it was answered, it expired or it was withdrawn.");
     }
     match command {
@@ -488,8 +583,8 @@ pub(super) fn refused(
 mod tests {
     use hive_api::contract::error::ErrorCode;
     use hive_api::contract::inbox::{
-        AnswerRequest, ConfirmRulesRequest, DeclaredRule, DeclaredRules, FallingFolder,
-        PlacedProject, RuleReach, RulesRefused, WORDS_MOST, WayView, Words,
+        AnswerRequest, ConfirmRulesRequest, DeclaredRule, DeclaredRules, DeferRequest,
+        FallingFolder, PlacedProject, RuleReach, RulesRefused, WORDS_MOST, WayView, Went, Words,
     };
     use hive_core::actor::Actor;
     use hive_core::event::EventId;
@@ -499,7 +594,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        ANSWERED, Command, ItemState, asks, declared, items, not_confirmed, refused, waits, whole,
+        ANSWERED, Command, ItemState, asks, declared, items, listed, not_confirmed, refused,
+        under_way, waits, whole,
     };
     use crate::mock_api::golden::GoldenLog;
     use crate::mock_api::{check, seed};
@@ -843,6 +939,88 @@ mod tests {
                     item.kind
                 );
             }
+        }
+    }
+
+    /// The mock makes one answered item for each value of `went` that keeps one in the list, with
+    /// words that say what the person allowed. Each stands in the list beside the items of the log
+    /// that wait, and can be put aside as they can. Another answer is taken from a client that read the one
+    /// in force, and from no other.
+    #[test]
+    fn an_answer_that_did_not_arrive_keeps_its_item_in_the_list_and_can_be_changed() {
+        let log = GoldenLog::read(&seed::folder()).expect("the seed log reads");
+        let of_the_log = check::seed_items(&log);
+        let last = u32::try_from(log.texts.len()).expect("a small log");
+        let made = under_way(&of_the_log, last);
+        let went: Vec<_> = (made.iter())
+            .map(|item| item.answer.as_ref().and_then(|answer| answer.went.clone()))
+            .collect();
+        assert_eq!(
+            went,
+            [
+                Went::OnItsWay,
+                Went::NotReached,
+                Went::NeedsWords,
+                Went::AnotherCall,
+                Went::RuleOver,
+                Went::Unknown
+            ]
+            .map(Some),
+            "one item for each value that keeps it in the list"
+        );
+        let together: Vec<_> = of_the_log.iter().chain(&made).cloned().collect();
+        assert!(
+            together.is_sorted_by(|one, next| one.number < next.number),
+            "the numbers go on after those of the log"
+        );
+        let first = of_the_log
+            .iter()
+            .position(|item| matches!(item.kind, NeedsYouKind::Permission { .. }))
+            .expect("a permission");
+        assert_eq!(
+            under_way(&of_the_log[..=first], last),
+            made,
+            "a raise that is released later moves none of them"
+        );
+        let ids: std::collections::BTreeSet<_> = together.iter().map(|item| item.item).collect();
+        assert_eq!(ids.len(), together.len(), "each item has an id of its own");
+        let list = listed(together);
+        let waiting = of_the_log.iter().filter(|item| waits(item)).count();
+        assert_eq!(list.len(), waiting + made.len(), "the list holds both");
+        let person = Actor::Person {
+            person: PersonId::new(made[0].raised_at, [1; RANDOM_BYTES]),
+        };
+        for item in &made {
+            assert!(
+                item.state == ItemState::Answered && !waits(item) && list.contains(item),
+                "the item {} is answered and listed",
+                item.number
+            );
+            assert_eq!(item.options.len(), 2, "a yes and a no");
+            assert_eq!(
+                whole(item).said,
+                item.said,
+                "the words of the item {} are whole",
+                item.number
+            );
+            let in_force = item.answer.as_ref().map(|answer| answer.event);
+            let refused = |command: &Command| {
+                refused(item, command, Some(&person), item.raised_at).map(|problem| problem.error)
+            };
+            let denies = |seen| {
+                refused(&Command::Answer(AnswerRequest {
+                    choice: Some(1),
+                    text: None,
+                    seen,
+                }))
+            };
+            let conflicts = Some(ErrorCode::CommandConflict);
+            assert_eq!(denies(in_force), None, "the item {}", item.number);
+            assert_eq!(denies(None), conflicts, "the item {}", item.number);
+            let until = Timestamp::from_unix_millis(item.raised_at.unix_millis() + 60_000)
+                .expect("a time after it");
+            let aside = refused(&Command::Defer(DeferRequest { until }));
+            assert_eq!(aside, None, "the item {} is put aside", item.number);
         }
     }
 

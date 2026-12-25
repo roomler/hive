@@ -921,6 +921,17 @@ fn allow_of(method: &str, target: &str) -> Option<String> {
     Some(methods.join(", "))
 }
 
+/// What is wrong with `items` as those that a server gives in its list of the inbox, or `None`: an
+/// item that neither waits for the person nor has an answer under way to its session is closed
+/// ([`InboxItemView::listed`]).
+fn closed_in_the_list(items: &[InboxItemView]) -> Option<String> {
+    let closed = items.iter().find(|item| !item.listed())?;
+    Some(format!(
+        "the list gives the item {}, which is {:?} with the answer {:?}, where it gives the items that wait, and an answered one only while its answer is on its way, did not arrive, needs words, met another call, came of a rule that is over or is unknown",
+        closed.item, closed.state, closed.answer
+    ))
+}
+
 /// Every needs-you item of the seed log at its last checkpoint, waiting or closed, as the mock
 /// reads them (`serve/inbox.rs`), since the views hold no item.
 pub(super) fn seed_items(seed: &GoldenLog) -> Vec<InboxItemView> {
@@ -1902,14 +1913,20 @@ impl Check {
         }
     }
 
-    /// Walks a list one item at a time, and holds each page to its limit, one item, and the walk to
-    /// the whole list. The walk ends at a page that holds more than its limit.
+    /// [`Check::walked`], of a list whose items nothing more is asked of.
     fn walk<T: DeserializeOwned + PartialEq + fmt::Debug>(&mut self, path: &str) {
+        self.walked::<T>(path);
+    }
+
+    /// Walks a list one item at a time, and holds each page to its limit, one item, and the walk to
+    /// the whole list, and gives the items that it met. The walk ends at a page that holds more than
+    /// its limit.
+    fn walked<T: DeserializeOwned + PartialEq + fmt::Debug>(&mut self, path: &str) -> Vec<T> {
         let place = format!("the pages of {path}");
         let Some((whole, _)) =
             self.get::<hive_api::contract::views::Page<T>>(&place, &format!("{path}?limit=1000"))
         else {
-            return;
+            return Vec::new();
         };
         let mut walked = Vec::new();
         let mut next: Option<String> = None;
@@ -1921,7 +1938,7 @@ impl Check {
             };
             let Some((page, _)) = self.get::<hive_api::contract::views::Page<T>>(&place, &target)
             else {
-                return;
+                return Vec::new();
             };
             if page.items.len() > 1 {
                 self.fail(
@@ -1931,7 +1948,7 @@ impl Check {
                         page.items.len()
                     ),
                 );
-                return;
+                return Vec::new();
             }
             walked.extend(page.items);
             match page.next {
@@ -1943,7 +1960,7 @@ impl Check {
                             token.as_str()
                         ),
                     );
-                    return;
+                    return Vec::new();
                 }
                 Some(token) => next = Some(token.as_str().to_owned()),
                 None => break,
@@ -1959,6 +1976,7 @@ impl Check {
                 ),
             );
         }
+        walked
     }
 
     /// Walks every list that pages, each of a resource that the server serves.
@@ -1988,7 +2006,12 @@ impl Check {
                 "router.sessions" => self.walk::<RouterSessionView>("/v1/router/sessions"),
                 "findings.list" => self.walk::<FindingView>("/v1/findings"),
                 "tasks.list" => self.walk::<TaskView>("/v1/tasks"),
-                _ => self.walk::<InboxItemView>("/v1/inbox"),
+                _ => {
+                    let items = self.walked::<InboxItemView>("/v1/inbox");
+                    if let Some(why) = closed_in_the_list(&items) {
+                        self.fail("the pages of /v1/inbox", why);
+                    }
+                }
             }
         }
     }
@@ -3640,6 +3663,7 @@ mod tests {
     use super::super::serve::tests::{closed, start, start_still};
     use super::super::{MockApi, Options, draw};
     use super::*;
+    use hive_api::contract::inbox::Went;
 
     /// The command that adds the examples that are missing.
     const ADD: &str = "HIVE_GOLDEN=add cargo test -p hive-testkit --lib mock_api::check";
@@ -4380,6 +4404,34 @@ mod tests {
                 wrong,
                 "a server that names its resources {why} is not what the example holds"
             );
+        }
+    }
+
+    /// The list of the inbox gives what waits for the person and an answered item whose answer is
+    /// under way, and no item that is closed.
+    #[test]
+    fn a_closed_item_in_the_list_of_the_inbox_is_a_failure() {
+        let items = seed_items(&seed_log().expect("the seed log reads"));
+        let mut list = super::super::serve::inbox::listed(items.clone());
+        assert_eq!(closed_in_the_list(&list), None, "the list of the seed log");
+        let closed = (items.iter())
+            .find(|item| !item.listed())
+            .expect("the seed log holds an item that the person answered");
+        for (went, keeps) in [
+            (None, false),
+            (Some(Went::Reached), false),
+            (Some(Went::Gone), false),
+            (Some(Went::NotReached), true),
+            (Some(Went::RuleOver), true),
+            (Some(Went::Unknown), true),
+        ] {
+            let mut item = closed.clone();
+            let answer = item.answer.as_mut().expect("its answer");
+            answer.went = went.clone();
+            list.push(item);
+            let why = closed_in_the_list(&list);
+            assert_eq!(why.is_none(), keeps, "{went:?}: {why:?}");
+            list.pop();
         }
     }
 
@@ -5249,6 +5301,8 @@ mod tests {
         /// The `405` of a route, to a `GET` or a `POST` on the path of a route that takes the other
         /// method, has an empty `Allow`.
         EmptyAllow,
+        /// Its list of the inbox gives items that expired, each in the place of one that waits.
+        ClosedItems,
     }
 
     /// The wait of the check against a wrong server: shorter than [`client::CLIENT_WAIT`], so that
@@ -5372,6 +5426,9 @@ mod tests {
                 && answer.starts_with(b"HTTP/1.1 405")
             {
                 answer = empty_allow(&answer);
+            }
+            if matches!(how, Wrong::ClosedItems) && first.starts_with("GET /v1/inbox?") {
+                answer = expired(&answer);
             }
             if matches!(how, Wrong::Holds) && !closes {
                 answer = closing(&answer);
@@ -5646,6 +5703,26 @@ mod tests {
             return answer.to_vec();
         }
         page["next"] = Value::from(after);
+        with_body(head, &page)
+    }
+
+    /// A page of the inbox of the mock on which every item expired.
+    fn expired(answer: &[u8]) -> Vec<u8> {
+        let text = String::from_utf8_lossy(answer);
+        let Some((head, body)) = text.split_once("\r\n\r\n") else {
+            return answer.to_vec();
+        };
+        let Ok(mut page) = serde_json::from_str::<Value>(body) else {
+            return answer.to_vec();
+        };
+        for item in page["items"].as_array_mut().into_iter().flatten() {
+            item["state"] = Value::from("expired");
+        }
+        with_body(head, &page)
+    }
+
+    /// The answer of the head `head` with `page` as its body, whose length the head then says.
+    fn with_body(head: &str, page: &Value) -> Vec<u8> {
         let body = page.to_string();
         let head: Vec<String> = head
             .split("\r\n")
@@ -6163,6 +6240,25 @@ mod tests {
     #[test]
     fn the_check_fails_a_stream_that_gives_every_left_of_its_backlog_after_its_events() {
         fails_rising(Wrong::StreamLeftsLast, "by the backlog of the stream");
+    }
+
+    /// The walk of the lists alone, and not the whole check, so that a machine under load is asked little.
+    #[test]
+    fn the_check_fails_a_list_of_the_inbox_that_gives_a_closed_item() {
+        let api = start(false);
+        let mut check = Check::new(&wrong(&api, Wrong::ClosedItems), api.token().as_str());
+        check.pages();
+        let [failure] = &check.failures[..] else {
+            panic!(
+                "the walk of the lists of a server whose inbox lists closed items has one failure, and no other list has any: {}",
+                last(&check.failures)
+            );
+        };
+        assert!(
+            failure.place == "the pages of /v1/inbox"
+                && failure.what.starts_with("the list gives the item "),
+            "Check::pages in check.rs holds the list to closed_in_the_list, and says: {failure}"
+        );
     }
 
     #[test]
