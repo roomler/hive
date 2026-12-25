@@ -1491,6 +1491,7 @@ pub(crate) mod toy {
         fn new(sanitizer: SanitizerRules, rules: Vec<Arc<dyn Rule>>) -> Result<Self, ListError> {
             let mut ordered = sanitizer.rules().to_vec();
             ordered.extend(rules);
+            ordered.extend(sanitizer.last().cloned());
             let mut names = BTreeSet::new();
             for rule in &ordered {
                 let name = rule.name();

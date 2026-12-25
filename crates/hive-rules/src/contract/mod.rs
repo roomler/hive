@@ -43,6 +43,7 @@ mod tests {
 
     use super::suite::toy::ToyList;
     use super::*;
+    use crate::sanitizer::rules::{CALL, FILES, Guards, Look, PROMPT, RESULT, UNREAD};
 
     /// Denies a call of a tool of the class `execute` whose input names `rm -rf`.
     struct NoRemoveAll(RuleName);
@@ -109,6 +110,31 @@ mod tests {
         );
         ask.can = Can::new(true, false, false, false);
         ask
+    }
+
+    /// Guards that nobody may ask.
+    struct NotAsked;
+
+    impl Guards for NotAsked {
+        fn look(&self, ask: &Ask) -> Look {
+            panic!("asked what the texts of {ask:?} are searched by")
+        }
+    }
+
+    /// A program without a home gets a value without a rule. One that has a home gets the rules of the
+    /// sanitizer in their order and the one that is asked last, and what they ask is not asked before a hook is.
+    #[test]
+    fn the_rules_of_the_sanitizer_are_those_that_have_somebody_to_ask() {
+        let guards: Arc<dyn Guards> = Arc::new(NotAsked);
+        let names = |value: &SanitizerRules| -> Vec<String> {
+            let rules = value.rules().iter().chain(value.last());
+            rules.map(|rule| rule.name().to_string()).collect()
+        };
+        assert_eq!(names(&SanitizerRules::of_this_build()), [""; 0]);
+        assert_eq!(
+            names(&SanitizerRules::asking(&guards)),
+            [PROMPT, CALL, FILES, RESULT, UNREAD]
+        );
     }
 
     /// The toy rule denies a call of a tool of the class `execute` whose input names `rm -rf`,
