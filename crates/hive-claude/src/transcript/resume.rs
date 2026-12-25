@@ -8,8 +8,10 @@
 //! their result, with their tools, which the decision on a result names, and the calls of `Agent`
 //! that wait for theirs, with the time of the call and the type of worker that it asked for, which
 //! the start of the worker that the result names takes. A call of `Agent` is held once, among the
-//! calls of `Agent`, and the decision on its result names the tool `Agent`. It needs no byte of
-//! the file: the follower of the daemon keeps where it read to in the file, and hands whole lines.
+//! calls of `Agent`, and the decision on its result names the tool `Agent`. In the file of a worker
+//! it needs whether the start of the worker is written, and the time of the first line of the worker
+//! that stated one. It needs no byte of the file: the follower of the daemon keeps where it read to
+//! in the file, and hands whole lines.
 //!
 //! The reading of a transcript is one walk over its lines whose whole state is a [`Position`], and
 //! the position is held to its bounds after every line ([`Position::bound`]), in one pass as in
@@ -20,7 +22,9 @@
 //! `w=<mode>`,
 //! `d=<session>=<how>`, `v=<version>`, `p=<prompt>`, `h=1`, `r=<request>=<digest>:..` and
 //! `c=<call>=<tool>:..` and `a=<call>=<milliseconds>[=<type>]:..`, each after a `,` and only
-//! where it holds something. A mode, a session, a version, a prompt, a request, a call, a tool and
+//! where it holds something. In the file of a worker `b=<milliseconds>` and `e=1` come after `t`, the
+//! time of the first line of the worker and its start. A mode, a session, a version, a prompt, a
+//! request, a call, a tool and
 //! a type are written as the harness wrote them, and only where they are 1 to 64 letters, digits,
 //! `-`, `_` and `.`, but that a type may hold a `:` between two such runs, as the type of an
 //! agent of a plugin does, and is written with `=` for each `:`; a value of any other text is not
@@ -60,6 +64,12 @@ pub struct Position {
     /// The time of the first line of the session's own file that stated one, which is the time of
     /// the session's start: written as milliseconds since 1970.
     pub begun: Option<Timestamp>,
+    /// Whether the start of the worker of a worker's own file is written, so that no later line
+    /// writes it again.
+    pub worker_started: bool,
+    /// The time of the first line of a worker that stated one, which is the time of the start that
+    /// its own file writes: written as milliseconds since 1970.
+    pub worker_begun: Option<Timestamp>,
     /// The mode of permissions whose event was written last, or that a line read quietly named.
     pub mode: Option<String>,
     /// A mode that a line which states no time named, whose event waits for the next line that
@@ -139,6 +149,12 @@ impl Position {
         }
         if let Some(begun) = self.begun {
             field("t", &begun.unix_millis().to_string());
+        }
+        if let Some(begun) = self.worker_begun {
+            field("b", &begun.unix_millis().to_string());
+        }
+        if self.worker_started {
+            field("e", "1");
         }
         if let Some(mode) = &self.mode {
             field("m", mode);
@@ -222,6 +238,8 @@ impl Position {
                 "q" => position.quiet_until = value.parse().ok()?,
                 "s" => position.started = flag()?,
                 "t" => position.begun = Some(millis(value)?),
+                "b" => position.worker_begun = Some(millis(value)?),
+                "e" => position.worker_started = flag()?,
                 "m" => position.mode = Some(kept(value)?),
                 "w" => position.waiting = Some(kept(value)?),
                 "d" => {
@@ -259,6 +277,12 @@ impl Position {
     /// a later line changes it no more.
     pub fn set_begun(&mut self, at: Timestamp) {
         self.begun.get_or_insert(at);
+    }
+
+    /// Sets the time of the start of the worker of a worker's own file, from the first line of the
+    /// worker that states one: a later line changes it no more.
+    pub fn set_worker_begun(&mut self, at: Timestamp) {
+        self.worker_begun.get_or_insert(at);
     }
 
     /// The mode that stands: the one that waits, or else the one written last.
@@ -358,8 +382,9 @@ impl Position {
     /// events again under their derived ids, which the store holds once, and a usage of that line
     /// that differs from the first is then not skipped as [`OTHER_USAGE`](super::OTHER_USAGE). A
     /// call let go of costs the decision on its result, skipped as [`NO_TOOL`](super::NO_TOOL), and
-    /// a call of `Agent` let go of costs the start and the end of its worker as well, skipped as
-    /// [`NO_LAUNCH`](super::NO_LAUNCH). That is the limit that remains: with the ids of the lengths
+    /// a call of `Agent` let go of costs the end of its worker as well, and the start at the time of
+    /// the call, skipped as [`NO_LAUNCH`](super::NO_LAUNCH): the worker's own file starts it then, at
+    /// its first line. That is the limit that remains: with the ids of the lengths
     /// that the harness gives, 30 characters for a call and 28 for a request, of a session whose
     /// resume names its start, mode, version and prompt, a resume holds 15 calls of `Agent` in
     /// flight that ask for a type of 15 characters, beside no other call and no request, and lets
@@ -423,6 +448,8 @@ mod tests {
             quiet_until: 40,
             started: true,
             begun: Some(Timestamp::from_unix_millis(1_894_003_200_553).unwrap()),
+            worker_started: true,
+            worker_begun: Some(Timestamp::from_unix_millis(1_894_003_200_600).unwrap()),
             mode: Some("acceptEdits".into()),
             waiting: Some("plan".into()),
             lineage: Some((
@@ -461,7 +488,7 @@ mod tests {
         let resume = full.resume().unwrap();
         assert_eq!(
             resume.as_str(),
-            "v1:l=80,q=40,s=1,t=1894003200553,m=acceptEdits,w=plan,d=00aa0a00-0aa0-0a00-a0a0-a0a0a0aa0a01=forked,v=2.1.332,p=000aa0a0-aaa0-0a00-a0aa-0aa0a00a00a6,h=1,r=req_1=0a1b2c3d:req_2=ffffffff,c=toolu_1=Read:toolu_2=mcp__notes__find,a=toolu_3=1894003201000=general-purpose:toolu_4=1894003202000:toolu_5=1894003203000=review-kit=code-reviewer"
+            "v1:l=80,q=40,s=1,t=1894003200553,b=1894003200600,e=1,m=acceptEdits,w=plan,d=00aa0a00-0aa0-0a00-a0a0-a0a0a0aa0a01=forked,v=2.1.332,p=000aa0a0-aaa0-0a00-a0aa-0aa0a00a00a6,h=1,r=req_1=0a1b2c3d:req_2=ffffffff,c=toolu_1=Read:toolu_2=mcp__notes__find,a=toolu_3=1894003201000=general-purpose:toolu_4=1894003202000:toolu_5=1894003203000=review-kit=code-reviewer"
         );
         assert_eq!(Position::of(&resume), Some(full));
     }
@@ -620,8 +647,9 @@ mod tests {
         fn every_bounded_position_reads_back_from_its_resume(
             lines in any::<u64>(),
             quiet_until in any::<u64>(),
-            flags in any::<(bool, bool)>(),
+            flags in any::<(bool, bool, bool)>(),
             begun in proptest::option::of(0..=4_102_444_800_000_i64),
+            worker_begun in proptest::option::of(0..=4_102_444_800_000_i64),
             values in proptest::collection::vec(proptest::option::of("[A-Za-z0-9_.-]{1,64}"), 5),
             requests in proptest::collection::vec(("[A-Za-z0-9_-]{1,64}", "[0-9a-f]{8}"), 0..12),
             calls in proptest::collection::vec(("[A-Za-z0-9_-]{1,64}", "[A-Za-z0-9_-]{1,64}"), 0..20),
@@ -635,6 +663,8 @@ mod tests {
                 quiet_until,
                 started: flags.0,
                 begun: begun.map(|millis| Timestamp::from_unix_millis(millis).unwrap_or(Timestamp::MIN)),
+                worker_started: flags.2,
+                worker_begun: worker_begun.map(|millis| Timestamp::from_unix_millis(millis).unwrap_or(Timestamp::MIN)),
                 mode: values[0].clone(),
                 waiting: values[3].clone(),
                 lineage: values[4].clone().map(|session| (session, String::from("cleared"))),
