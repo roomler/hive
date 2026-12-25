@@ -19,8 +19,8 @@ use std::time::Duration;
 use hive::daemon::diagnostics::Diagnostics;
 use hive::daemon::hub::NotWritten;
 use hive::daemon::launched::commands::{
-    Asked, Bodies, Commands, LaunchSeams, Placed, Placing, Profiles, Recording, Runs, Workspaces,
-    sessions_in,
+    Asked, Bodies, Commands, LaunchSeams, NotLaunched, Placed, Placing, Profiles, Recording, Runs,
+    ToPlace, WithoutHub, Workspaces, sessions_in,
 };
 use hive::daemon::launched::keeper::{
     ARRIVED, Ask, REACH, Reach, Record, STREAM, TREE, Tell, start_of,
@@ -32,13 +32,12 @@ use hive::daemon::launched::part::{
 use hive::daemon::launched::spawn::{AGAIN_MOST, KeeperSpawn};
 use hive::daemon::live::{Growth, Watch};
 use hive::daemon::parts::{Known, Log, Part, With};
-use hive::daemon::served::{Decided, Flight, Handing, OverStore, PartJob, Write, Writing};
+use hive::daemon::served::{Decided, Deciding, Flight, Handing, OverStore, PartJob, Write};
 use hive::daemon::sources::SystemClock;
 use hive_adapter::{
     Adapter as _, AdapterLevel, Capability, Cx, HarnessVersion, Input, Known as KnownSessions,
     Launch, Observed, OpenCall, Standing as Stands, Tree,
 };
-use hive_api::contract::launch::LaunchBody;
 use hive_api::contract::proof::ProofKey;
 use hive_api::server::Answer;
 use hive_api::server::read::{Projected, Unmade, World};
@@ -52,22 +51,23 @@ use hive_core::account::Limit;
 use hive_core::actor::Actor;
 use hive_core::body::BodyRef;
 use hive_core::clock::{Clock, SeededEntropy, SimulatedClock};
+use hive_core::cost::{Count, Money};
 use hive_core::event::permission::{PermissionVerdict, Requested};
 use hive_core::event::{
-    Data, Event, EventFields, EventId, EventKey, KindName, ReadEvent, Source, run, turn,
+    Data, Event, EventFields, EventId, EventKey, KindName, ReadEvent, Source, budget, run, turn,
 };
 use hive_core::id::{
     AccountFingerprint, AgentId, ExternalId, NodeId, PersonId, ProjectId, RANDOM_BYTES, RunId,
     SessionId, TurnId, WorkspaceId,
 };
-use hive_core::name::RunName;
+use hive_core::name::{RoleName, RunName};
 use hive_core::placement::{AccountRef, Placement, PlacementFields};
 use hive_core::plan::DefinitionVersion;
 use hive_core::spine::{EndCause, RunOutcome, Shape, Trigger, TurnEndCause};
 use hive_core::time::Timestamp;
 use hive_store::contract::{
-    Appended, Claim, Counts, Difference, Entry, MemoryStore, Page, Position, ReadError, Reader,
-    Scope, Store as _, StoreError, StoreId, Stored, Writer, catch_up,
+    Appended, Blobs, Claim, Counts, Difference, Entry, MemoryStore, Page, Position, ReadError,
+    Reader, Scope, Store as _, StoreError, StoreId, Stored, Writer, catch_up,
 };
 use hive_store::ingest::Ingest;
 use hive_testkit::fake::claude::HARNESS;
@@ -122,6 +122,19 @@ impl Stores {
     }
 }
 
+/// Runs `job` on `writer`, whose store `reader` reads, as the hub runs the job of a command. The bodies go into
+/// a store of their own.
+fn decided<T>(
+    writer: &mut dyn Writer,
+    reader: impl Reader,
+    job: impl FnOnce(&mut dyn Deciding) -> T,
+) -> T {
+    let draw = hive_core::clock::Draw::given(at(), [14; RANDOM_BYTES]);
+    let mut bodies = MemoryStore::new(StoreId::new(draw));
+    let mut writing = OverStore::new(writer, reader);
+    job(&mut WithoutHub::new(&mut writing, &mut bodies))
+}
+
 /// The texts of the events that `reader` reads, in their order.
 fn events(reader: &dyn Reader) -> Vec<String> {
     let page = reader
@@ -157,11 +170,11 @@ impl Memory {
 
     /// Runs a job on the store, as the writer of the store runs it, once what the jobs before it
     /// wrote is committed.
-    fn run<T>(&self, job: impl FnOnce(&mut dyn Writing) -> T) -> T {
+    fn run<T>(&self, job: impl FnOnce(&mut dyn Deciding) -> T) -> T {
         let mut stores = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         stores.commit();
         let reader = stores.written.reader();
-        job(&mut OverStore::new(&mut stores.written, reader))
+        decided(&mut stores.written, reader, job)
     }
 
     /// The kinds of the events that the jobs wrote, in their order.
@@ -511,8 +524,9 @@ fn placed_account() -> AccountRef {
 }
 
 impl Placing for Placements {
-    fn place(&self, _: &LaunchBody, _: RunId, _: AgentId) -> io::Result<Placed> {
+    fn place(&self, _: &ToPlace, _: &mut dyn Deciding) -> io::Result<Placed> {
         Ok(Placed {
+            events: Vec::new(),
             parent: self.0,
             step: None,
             placement: Placement::new(PlacementFields::Observed {
@@ -566,7 +580,7 @@ impl Definitions for NoRole {
 struct Texts(Mutex<Vec<String>>);
 
 impl Bodies for Texts {
-    fn keep(&self, text: &str) -> io::Result<BodyRef> {
+    fn keep(&self, _: &mut dyn Blobs, text: &str) -> io::Result<BodyRef> {
         let mut texts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         texts.push(text.to_owned());
         BodyRef::try_from(format!("sha256:{:064x}", texts.len())).map_err(io::Error::other)
@@ -961,10 +975,11 @@ impl Daemon {
             }
         }
         let named = recording.session();
-        memory
-            .run(|writing| recording.record(writing))
-            .expect("the record is written");
-        Ok(named)
+        let decided = memory.run(|writing| recording.record(writing));
+        match decided.expect("the record is written") {
+            Decided::Recorded { .. } => Ok(named),
+            Decided::Refused(answer) => Err(answer),
+        }
     }
 }
 
@@ -1193,7 +1208,7 @@ fn a_launch_is_refused_naming_the_first_seam_that_the_daemon_is_not_given() {
         ("definitions of a run (B11", |seams, every| {
             seams.runs.clone_from(&every.runs);
         }),
-        ("program of the harness (B12", |seams, every| {
+        ("found no program of Claude Code", |seams, every| {
             seams.program.clone_from(&every.program);
         }),
         ("store of bodies (B08", |seams, every| {
@@ -1982,9 +1997,8 @@ fn a_launch_opens_its_run_and_its_agent_in_one_append_with_its_record() {
     let store = StoreId::new(hive_core::clock::Draw::given(at(), [12; RANDOM_BYTES]));
     let mut counting = Counting(MemoryStore::new(store), Vec::new());
     let reader = counting.0.reader();
-    let decided = launch
-        .record(&mut OverStore::new(&mut counting, reader))
-        .expect("a record");
+    let decided =
+        decided(&mut counting, reader, |deciding| launch.record(deciding)).expect("a record");
     assert_eq!(
         counting.1,
         [4],
@@ -2241,14 +2255,18 @@ fn ended_run(run: RunId, outcome: RunOutcome) -> String {
 
 /// A launch into a run whose end stands is refused and writes nothing, whatever the outcome. The end of a
 /// run that Hive opened around a session started by hand is taken back once that session goes on, and a
-/// launch into it is taken then.
+/// launch into it is taken then. The placement is asked of that one alone, so nothing is held for the others.
 #[test]
 fn a_launch_into_a_run_that_ended_is_refused_until_the_run_goes_on() {
     let home = Home::new("launched-part-into-ended").expect("a folder");
     let daemon = Daemon::new(home.folder());
     let mut seams = every_seam(home.folder());
     let parent = AgentId::new(at(), [31; RANDOM_BYTES]);
-    seams.placement = Some(Arc::new(Placements(Some(parent))));
+    let placement = Arc::new(Counted {
+        gives: Placements(Some(parent)),
+        asked: AtomicU8::new(0),
+    });
+    seams.placement = Some(Arc::clone(&placement) as Arc<dyn Placing>);
     let mut launched = part(seams, home.folder(), &Arc::new(Taken::default()));
     daemon.start(&mut launched);
     let into = |run: RunId, project: ProjectId| {
@@ -2311,6 +2329,7 @@ fn a_launch_into_a_run_that_ended_is_refused_until_the_run_goes_on() {
             "{name}"
         );
     }
+    assert_eq!(placement.asked.load(Ordering::SeqCst), 0);
     hook_after(
         &daemon,
         versions,
@@ -2325,6 +2344,7 @@ fn a_launch_into_a_run_that_ended_is_refused_until_the_run_goes_on() {
         "a launch into a run that went on is refused: look at not_joined in crates/hive/src/daemon/launched/commands.rs"
     );
     assert_eq!(wrote, 2, "the start of the agent and the record");
+    assert_eq!(placement.asked.load(Ordering::SeqCst), 1);
 }
 
 /// The run around a session that the person started by hand is open again where that conversation went on under a
@@ -2941,9 +2961,7 @@ fn a_launch_into_a_run_that_the_asker_names_joins_it_and_makes_none() {
     )));
     memory.append(vec![start]).expect("the store takes it");
     let reader = memory.reader();
-    joins
-        .record(&mut OverStore::new(&mut memory, reader))
-        .expect("a record");
+    decided(&mut memory, reader, |deciding| joins.record(deciding)).expect("a record");
     let joined: Vec<serde_json::Value> = events(&memory.reader())[1..]
         .iter()
         .map(|text| serde_json::from_str(text).expect("JSON"))
@@ -2964,9 +2982,8 @@ fn a_launch_into_a_run_that_the_asker_names_joins_it_and_makes_none() {
     assert_eq!(joined[0]["data"]["name"], "worker");
     for (launch, words) in refused {
         let reader = memory.reader();
-        let decided = launch
-            .record(&mut OverStore::new(&mut memory, reader))
-            .expect("a decision");
+        let decided =
+            decided(&mut memory, reader, |deciding| launch.record(deciding)).expect("a decision");
         let Decided::Refused(answer) = decided else {
             panic!("a launch is not refused: {words}");
         };
@@ -3605,6 +3622,293 @@ fn a_seam_that_fails_refuses_the_launch_with_words_that_name_no_folder_of_the_no
     daemon.within("the daemon's log says why the seam failed", || {
         daemon.diagnosed().contains("/projects/orchard")
     });
+}
+
+/// A seam that refuses each launch, in words for the person or by an error that names a folder of the node.
+/// It is every seam that can.
+struct Refuses(bool);
+
+/// The words of [`Refuses`] for the person.
+const WORDS: &str = "The budget of this project for today is spent.";
+
+impl Refuses {
+    fn error(&self) -> io::Error {
+        if self.0 {
+            NotLaunched::because(WORDS).into()
+        } else {
+            io::Error::other("the folder /projects/orchard is missing")
+        }
+    }
+}
+
+impl Placing for Refuses {
+    fn place(&self, _: &ToPlace, _: &mut dyn Deciding) -> io::Result<Placed> {
+        Err(self.error())
+    }
+}
+
+impl Workspaces for Refuses {
+    fn workspace(&self, _: ProjectId, _: &Placement) -> io::Result<PathBuf> {
+        Err(self.error())
+    }
+}
+
+impl Profiles for Refuses {
+    fn profile(&self, _: &Placement) -> io::Result<PathBuf> {
+        Err(self.error())
+    }
+}
+
+impl Runs for Refuses {
+    fn defined(&self, _: ProjectId) -> io::Result<run::Defined> {
+        Err(self.error())
+    }
+}
+
+/// It refuses the account of the placement, and lets a launch pass that is not placed yet.
+impl Logins for Refuses {
+    fn login(&self, _: Option<&AccountRef>) -> io::Result<Login> {
+        Ok(Login::Profile)
+    }
+
+    fn stands(&self, account: Option<&AccountRef>) -> io::Result<()> {
+        account.map_or(Ok(()), |_| Err(self.error()))
+    }
+}
+
+/// It has no login for any session, and says so before a launch is placed. Of an account it refuses none.
+struct NoLogin(Arc<Refuses>);
+
+impl Logins for NoLogin {
+    fn login(&self, _: Option<&AccountRef>) -> io::Result<Login> {
+        Ok(Login::Profile)
+    }
+
+    fn stands(&self, account: Option<&AccountRef>) -> io::Result<()> {
+        account.map_or_else(|| Err(self.0.error()), |_| Ok(()))
+    }
+}
+
+/// It knows the role `picker` and no other.
+impl Definitions for Refuses {
+    fn definition(&self, _: &Launch) -> io::Result<Definition> {
+        Ok(Definition::default())
+    }
+
+    fn stands(&self, role: Option<&RoleName>) -> io::Result<()> {
+        match role {
+            Some(role) if role.as_str() == "picker" => Ok(()),
+            _ => Err(self.error()),
+        }
+    }
+}
+
+impl Bodies for Refuses {
+    fn keep(&self, _: &mut dyn Blobs, _: &str) -> io::Result<BodyRef> {
+        Err(self.error())
+    }
+}
+
+/// Puts a seam that refuses into one place of the seams.
+type RefusesAt = fn(&mut LaunchSeams, Arc<Refuses>);
+
+/// Each seam refuses a launch in words that reach the asker, and with any other error in words that name the
+/// seam alone, while the daemon's log says why. Nothing is recorded of either.
+#[test]
+fn the_words_with_which_a_seam_refuses_a_launch_reach_the_asker_and_no_other_error_does() {
+    let seams: [(&str, RefusesAt); 7] = [
+        ("placement", |seams, refuses| {
+            seams.placement = Some(refuses)
+        }),
+        ("workspace", |seams, refuses| {
+            seams.workspace = Some(refuses)
+        }),
+        ("profile", |seams, refuses| seams.profile = Some(refuses)),
+        ("definitions of a run", |seams, refuses| {
+            seams.runs = Some(refuses)
+        }),
+        ("login", |seams, refuses| seams.logins = Some(refuses)),
+        ("login", |seams, refuses| {
+            seams.logins = Some(Arc::new(NoLogin(refuses)))
+        }),
+        ("definition", |seams, refuses| {
+            seams.definitions = Some(refuses)
+        }),
+    ];
+    for (named, give) in seams {
+        for in_words in [true, false] {
+            let home = Home::new("launched-part-words").expect("a folder");
+            let daemon = Daemon::new(home.folder());
+            let mut seams = every_seam(home.folder());
+            give(&mut seams, Arc::new(Refuses(in_words)));
+            let mut launched = part(seams, home.folder(), &Arc::new(Taken::default()));
+            daemon.start(&mut launched);
+            let body = launch_body("Pick the apples.");
+            let refused = daemon
+                .ask(&launched, "sessions.launch", None, &body)
+                .expect_err("a launch that a seam refuses is refused");
+            let words = String::from_utf8_lossy(&refused.body).into_owned();
+            assert_eq!(refused.status, 422, "{named}: {words}");
+            assert_eq!(words.contains(WORDS), in_words, "{named}: {words}");
+            let only_named = words.contains(&format!("The {named} of the launch failed"));
+            assert_eq!(only_named, !in_words, "{named}: {words}");
+            assert!(!words.contains("/projects/orchard"), "{named}: {words}");
+            daemon.within("the daemon's log says why the seam refused", || {
+                let said = daemon.diagnosed();
+                said.contains(if in_words { WORDS } else { "/projects/orchard" })
+            });
+            assert_eq!(daemon.memory.kinds(), Vec::<String>::new(), "{named}");
+            assert_eq!(launched.held(), [], "{named}");
+        }
+    }
+}
+
+/// The store of the bodies refuses the text of a launch and that of a prompt in words for the asker, and
+/// neither is recorded. A role that has a definition is asked no more of.
+#[test]
+fn a_text_that_is_refused_as_a_body_refuses_its_command_in_words() {
+    let home = Home::new("launched-part-no-body").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, _) = one_session(&home, &kit, turns(2));
+    drop(launched);
+    let mut seams = every_seam(home.folder());
+    seams.bodies = Some(Arc::new(Refuses(true)));
+    seams.definitions = Some(Arc::new(Refuses(true)));
+    let mut launched = part(seams, &kit, &Arc::new(Taken::default()));
+    daemon.start(&mut launched);
+    let before = daemon.memory.kinds();
+    let mut launch = launch_body("Pick the apples.");
+    launch["role"] = serde_json::json!("picker");
+    for (route, session, body) in [
+        ("sessions.launch", None, launch),
+        ("sessions.prompt", Some(session), text(COUNT)),
+    ] {
+        let refused = daemon
+            .ask(&launched, route, session, &body)
+            .expect_err("a command whose text is refused is refused");
+        let words = String::from_utf8_lossy(&refused.body).into_owned();
+        assert!(words.contains(WORDS), "{route}: {words}");
+    }
+    assert_eq!(daemon.memory.kinds(), before);
+}
+
+/// A placement that counts how often it is asked.
+struct Counted {
+    gives: Placements,
+    asked: AtomicU8,
+}
+
+impl Placing for Counted {
+    fn place(&self, asked: &ToPlace, deciding: &mut dyn Deciding) -> io::Result<Placed> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.gives.place(asked, deciding)
+    }
+}
+
+/// A placement that writes an event of its own, and places the launch or refuses it.
+struct Writes {
+    places: bool,
+    asked: Mutex<Vec<ToPlace>>,
+}
+
+impl Placing for Writes {
+    fn place(&self, asked: &ToPlace, deciding: &mut dyn Deciding) -> io::Result<Placed> {
+        let mut read = false;
+        deciding.view(&mut |_| read = true);
+        assert!(read, "the seam reads what the writer holds");
+        (self.asked.lock().expect("no test panicked")).push(asked.clone());
+        // An event that stands in no run, as a budget that is reached does.
+        let of = |seed, project| {
+            let fields = EventFields {
+                id: EventId::new(at(), [seed; RANDOM_BYTES]),
+                at: at(),
+                node: asked.node,
+                source: Source::Hive,
+                run: None,
+                agent: None,
+                session: None,
+                turn: None,
+                actor: None,
+                data: Data::BudgetReached(budget::Reached {
+                    budget: budget::BudgetPlace::Project { project },
+                    day: Some(budget::BudgetDay {
+                        from: at(),
+                        until: Timestamp::from_unix_millis(1_790_000_000_001).expect("a time"),
+                    }),
+                    cap: Money::from_micros(1).expect("an amount"),
+                    unit: budget::BudgetUnit::Money,
+                    spent: Money::from_micros(1).expect("an amount"),
+                    unpriced: Count::ZERO,
+                }),
+            };
+            Event::new(fields).expect("an event")
+        };
+        let events = vec![of(61, asked.body.project), of(62, asked.body.project)];
+        if self.places {
+            let placed = Placements(None).place(asked, deciding)?;
+            Ok(Placed { events, ..placed })
+        } else {
+            Err(NotLaunched::because(WORDS).writing(events).into())
+        }
+    }
+}
+
+/// What the placement decided is in the append of the launch, before its record, and what it says of a refusal
+/// is in the log alone. The seam is told the ids under which the launch is recorded.
+#[test]
+fn the_events_of_the_placement_stand_before_the_record_or_alone_where_it_refuses() {
+    for places in [true, false] {
+        let home = Home::new("launched-part-placed").expect("a folder");
+        let daemon = Daemon::new(home.folder());
+        let writes = Arc::new(Writes {
+            places,
+            asked: Mutex::default(),
+        });
+        let mut seams = every_seam(home.folder());
+        seams.placement = Some(Arc::clone(&writes) as Arc<dyn Placing>);
+        let mut launched = part(seams, home.folder(), &Arc::new(Taken::default()));
+        daemon.start(&mut launched);
+        let body = launch_body("Pick the apples.");
+        let launch = recording(&launched, "sessions.launch", None, &body)
+            .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status));
+        // The part goes first, so that the launch does not begin.
+        drop(launched);
+        let store = StoreId::new(hive_core::clock::Draw::given(at(), [12; RANDOM_BYTES]));
+        let mut counting = Counting(MemoryStore::new(store), Vec::new());
+        let reader = counting.0.reader();
+        let decided =
+            decided(&mut counting, reader, |deciding| launch.record(deciding)).expect("a decision");
+        let texts: Vec<serde_json::Value> = (events(&counting.0.reader()).iter())
+            .map(|text| serde_json::from_str(text).expect("JSON"))
+            .collect();
+        let kinds: Vec<&str> = (texts.iter())
+            .filter_map(|event| event["kind"].as_str())
+            .collect();
+        let of_the_placement = ["budget.reached", "budget.reached"];
+        let asked = writes.asked.lock().expect("no test panicked").clone();
+        let [asked] = &asked[..] else {
+            panic!("the seam was asked {} times", asked.len());
+        };
+        assert!(asked.opens, "the launch opens its run");
+        if !places {
+            let Decided::Refused(answer) = decided else {
+                panic!("a launch that the placement refuses is recorded");
+            };
+            assert!(String::from_utf8_lossy(&answer.body).contains(WORDS));
+            assert_eq!(kinds, of_the_placement);
+            continue;
+        }
+        let mut all = vec!["run.started", "run.defined", "agent.started"];
+        all.extend(of_the_placement);
+        all.push("session.launched");
+        assert_eq!(kinds, all);
+        assert_eq!(counting.1, [6], "it is one append");
+        let record = &texts[5];
+        assert_eq!(record["run"], serde_json::json!(asked.run));
+        assert_eq!(record["agent"], serde_json::json!(asked.agent));
+        assert_eq!(record["session"], serde_json::json!(asked.session));
+    }
 }
 
 /// A port of the loopback address that refuses connections: one that the test bound and closed.
@@ -4890,11 +5194,7 @@ fn a_command_whose_record_is_not_written_is_not_kept() {
         hive_core::clock::Draw::given(at(), [21; RANDOM_BYTES]),
     )));
     let reader = refusing.0.reader();
-    assert!(
-        prompt
-            .record(&mut OverStore::new(&mut refusing, reader))
-            .is_err()
-    );
+    assert!(decided(&mut refusing, reader, |deciding| prompt.record(deciding)).is_err());
     assert_eq!(
         left_pending(&folder),
         0,
