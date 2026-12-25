@@ -166,7 +166,9 @@
 //! written, and removed once the part did them or said that it does not, so that a daemon killed, or
 //! a part stopped, between the record and the act does not lose the command: the part that starts
 //! next takes up each command so kept whose record the log holds, once, in the order in which they
-//! were recorded, and removes one whose record the log does not hold, which does nothing. A prompt
+//! were recorded, and removes one whose record the log does not hold, which does nothing. The thread of
+//! a session gets all of them before it starts, since the later ones say whether a stop stands and
+//! whether a prompt before it is sent. A prompt
 //! still kept in the folder of a session that the part let go is said and removed. A prompt that the
 //! session took before the kill, as its stream says, is not said as not sent. A prompt that
 //! reached its session before the kill is not given to the harness twice: its keeper writes each id
@@ -1622,6 +1624,7 @@ impl Part for Launched {
         for (session, holding) in &held {
             before.extend(pending_in(&holding.folder, *session, with.diagnostics));
         }
+        let before = by_session(before);
         let_go_with(&sessions, with.diagnostics);
         let ender = Ender {
             shared: Arc::clone(&self.shared),
@@ -2463,11 +2466,11 @@ impl Hands {
         }
     }
 
-    /// Gives each command of `before` and each command told to the thread of its session, until the
+    /// Gives the commands of `before` and each command told to the thread of their session, until the
     /// part shuts, and then waits for the threads, each of which ends after the ask under way.
-    fn run(mut self, before: Vec<Act>, told: &Receiver<Word>) {
-        for act in before {
-            self.give(act);
+    fn run(mut self, before: BTreeMap<SessionId, Vec<Act>>, told: &Receiver<Word>) {
+        for (session, acts) in before {
+            self.start(session, acts);
         }
         for word in told {
             match word {
@@ -2481,7 +2484,7 @@ impl Hands {
                     if self.is_that(session, number) {
                         self.gone(session);
                         if self.stop_left(session) {
-                            self.start(session, None);
+                            self.start(session, Vec::new());
                         }
                     }
                 }
@@ -2518,25 +2521,27 @@ impl Hands {
             }
             self.gone(session);
         }
-        self.start(session, Some(act));
+        self.start(session, vec![act]);
     }
 
-    /// Starts the thread of `session`, where none runs, with what an ended thread of it left and with `act`.
-    fn start(&mut self, session: SessionId, act: Option<Act>) {
+    /// Starts the thread of `session`, where none runs, with what an ended thread of it left and with `acts`.
+    /// It has all of them before it starts: a thread that saw a stop and not yet the prompt after it would end
+    /// the session, and one that saw a prompt and not yet the stop after it would send the prompt.
+    fn start(&mut self, session: SessionId, acts: Vec<Act>) {
         let mut all = self.left_in(session);
         self.left.remove(&session);
         let again: BTreeSet<EventId> = all.iter().map(|act| act.record.event).collect();
-        let first: BTreeSet<EventId> = act.iter().map(|act| act.record.event).collect();
-        if let Some(act) = act {
-            // An interrupt is done before the prompts that were left, which are not sent then, and behind the
-            // last stop, so that it does not count as one that the person stopped the session after.
-            let place = if matches!(act.what, What::Interrupt(_)) {
+        let first: BTreeSet<EventId> = acts.iter().map(|act| act.record.event).collect();
+        // An interrupt is done before the prompts that were left, which are not sent then, and behind the
+        // last stop, so that it does not count as one that the person stopped the session after. It comes
+        // alone, since none is kept over a start.
+        let place = match acts.as_slice() {
+            [act] if matches!(act.what, What::Interrupt(_)) => {
                 last_stop(&all).map_or(0, |stop| stop + 1)
-            } else {
-                all.len()
-            };
-            all.insert(place, act);
-        }
+            }
+            _ => all.len(),
+        };
+        all.splice(place..place, acts);
         let left = LeftByFaults {
             again: again.clone(),
             twice: self.twice.get(&session).cloned().unwrap_or_default(),
@@ -2617,6 +2622,15 @@ impl Hands {
     fn left_in(&self, session: SessionId) -> Vec<Act> {
         (self.left.get(&session)).map_or_else(Vec::new, |left| self.worker.kept_of(session, left))
     }
+}
+
+/// The commands of `acts` by their session, those of one in the order in which they stand there.
+fn by_session(acts: Vec<Act>) -> BTreeMap<SessionId, Vec<Act>> {
+    let mut of = BTreeMap::<SessionId, Vec<Act>>::new();
+    for act in acts {
+        of.entry(act.what.session()).or_default().push(act);
+    }
+    of
 }
 
 /// The place of the last stop of `acts`.
@@ -4632,6 +4646,35 @@ mod tests {
         idle(&mut threads, session, 2);
         assert!(threads.is_empty());
         assert!(ended.load(Ordering::SeqCst), "its end is waited for");
+    }
+
+    /// The commands that an earlier daemon kept come to the thread of their session together and in their
+    /// order, so that none is judged without those after it.
+    #[test]
+    fn the_kept_commands_of_a_session_stand_together_in_their_order() {
+        let at = Timestamp::from_unix_millis(1_790_000_000_000).expect("a time");
+        let of = |byte| SessionId::new(at, [byte; hive_core::id::RANDOM_BYTES]);
+        let act = |n, what| Act {
+            record: Recorded {
+                event: EventId::new(at, [n; hive_core::id::RANDOM_BYTES]),
+            },
+            what,
+            pending: None,
+        };
+        let (one, other) = (of(1), of(2));
+        let grouped = by_session(vec![
+            act(3, What::Stop(other)),
+            act(1, What::Stop(one)),
+            act(4, What::Stop(other)),
+            act(2, What::Stop(one)),
+        ]);
+        let events: Vec<_> = (grouped.iter())
+            .map(|(session, acts)| {
+                let events = acts.iter().map(|act| act.record.event.as_bytes()[15]);
+                (*session, events.collect::<Vec<_>>())
+            })
+            .collect();
+        assert_eq!(events, [(one, vec![1, 2]), (other, vec![3, 4])]);
     }
 
     /// The last turn of a session is that of its last event, however many events lie before it.
