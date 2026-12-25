@@ -74,6 +74,7 @@ use crate::vault::{self, By, NotOpened};
 
 pub mod allowed;
 pub mod guards;
+pub mod keeping;
 mod searched;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -236,6 +237,8 @@ pub enum SentIn {
 struct Adds {
     /// What was made of the file.
     of: InForce,
+    /// How many times the file was given and was another than before: 0 where nobody gave it, also none.
+    changes: u64,
     /// By what the texts pass that it allows.
     lifts: Lifts,
     patterns: Arc<Patterns>,
@@ -276,6 +279,7 @@ impl Adds {
         });
         let (paths, commands) = (of.adds.read.clone(), of.adds.execute.clone());
         Self {
+            changes: 0,
             patterns: Arc::new(Patterns::new(patterns).allowing(allowed)),
             denied: Arc::new(Denied::new(paths, commands)),
             lifts,
@@ -650,13 +654,20 @@ impl HomeSanitizer {
 
     fn holds(&self, file: InForce, lifts: Lifts) -> bool {
         let is_held = {
-            let added = lock(&self.0.added);
-            added.of == file && added.lifts == lifts
+            let mut added = lock(&self.0.added);
+            let is_held = added.of == file && added.lifts == lifts;
+            if is_held {
+                // It counts as given from now on, also where the first file that is given adds nothing.
+                added.changes = added.changes.max(1);
+            }
+            is_held
         };
         if !is_held {
             // It is made before the lock is taken, since whoever searches a text takes it.
             let now = Adds::of(file, lifts);
-            *lock(&self.0.added) = now;
+            let mut added = lock(&self.0.added);
+            let changes = added.changes + 1;
+            *added = Adds { changes, ..now };
         }
         !is_held
     }

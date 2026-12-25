@@ -36,6 +36,8 @@ const PARTS: usize = 64;
 /// A form of a secret.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Form {
+    /// As it is written, for whoever hands it to another process.
+    text: String,
     begins: Vec<u8>,
     parts: Vec<Part>,
 }
@@ -138,7 +140,11 @@ impl FromStr for Form {
             }
         }
         let all = |why| FormError { at: 0, why };
-        let form = Self { begins, parts };
+        let form = Self {
+            text: text.to_owned(),
+            begins,
+            parts,
+        };
         if form.begins.len() < BEGINS {
             return Err(all(NoForm::Begins));
         }
@@ -197,6 +203,11 @@ const STEP: usize = 9;
 const PART: usize = 22;
 
 impl Form {
+    /// The form as it is written, which reads as the same one.
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
     /// The signs that it begins with.
     pub(super) fn begins(&self) -> &[u8] {
         &self.begins

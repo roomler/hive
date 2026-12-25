@@ -35,6 +35,7 @@ sha2.workspace = true
 tokio = { workspace = true, features = ["time"] }
 toml.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 hive-core = { path = "../hive-core", features = ["testing"] }
