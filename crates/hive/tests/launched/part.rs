@@ -1264,6 +1264,34 @@ fn a_command_on_a_session_that_the_part_does_not_hold_is_not_found_and_writes_no
     );
 }
 
+/// The command that begins a conversation anew is refused as a prompt, and the person reads why. Nothing of
+/// it is written or sent, and a prompt that only begins like it reaches the session.
+#[test]
+fn a_prompt_that_would_begin_the_conversation_anew_is_refused_and_reaches_nobody() {
+    let home = Home::new("launched-part-anew").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder) = one_session(&home, &kit, turns(2));
+    let asks = |text: &str| {
+        let body = serde_json::json!({ "text": text });
+        daemon.ask(&launched, "sessions.prompt", Some(session), &body)
+    };
+    let anew = "/reset and count again.";
+    let refused = asks(anew).expect_err("the command is refused");
+    let words = String::from_utf8_lossy(&refused.body).into_owned();
+    assert_eq!(refused.status, 422, "{words}");
+    let why = "Hive does not follow a session through /clear yet. Start a new session instead.";
+    assert!(words.contains(why), "{words}");
+    let written = recorded(&daemon, "session.prompted");
+    assert_eq!(written, 0, "a refused prompt wrote an event");
+    let prompt = "/clearing of the orchard: count it.";
+    asks(prompt).unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status));
+    daemon.within("the prompt reaches its session", || {
+        replayed(&folder, prompt)
+    });
+    assert!(!replayed(&folder, anew), "the refused one was sent");
+}
+
 /// Whether the session in `folder` answered an interrupt, as the harness takes one.
 fn answered_interrupt(folder: &Path) -> bool {
     stream_lines(folder).iter().any(|line| {

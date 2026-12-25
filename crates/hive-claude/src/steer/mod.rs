@@ -7,7 +7,7 @@
 //!
 //! | Line | What it is |
 //! |---|---|
-//! | `user`, a message of the role `user` whose content is the text, and `uuid` where Hive gives the prompt an id | a prompt: the brief, or a follow-up |
+//! | `user`, a message of the role `user` whose content is the text, `uuid` where Hive gives the prompt an id, and `client_composed` where the text could be more than words to the harness | a prompt: the brief, or a follow-up |
 //! | `control_request` `interrupt`, under a `request_id` | an interrupt of the turn, which the session answers under the same `request_id` |
 //! | `control_response` `success` with the `behavior` `allow` and the `updatedInput`, under the `request_id` of a `can_use_tool` | a yes to the permission that the session asked for, with the input of the call as the session asked |
 //! | `control_response` `success` with the `behavior` `deny` and a `message`, under that `request_id` | a no to that permission |
@@ -50,16 +50,42 @@ pub const INTERRUPT: &str = "interrupt";
 /// The line of a prompt to the session, without its line feed: the text, and the id that Hive
 /// gave the prompt, where it gave one, which the session reports again for the turn that the
 /// prompt starts.
+///
+/// Where the text begins with a `/` or holds an `@`, the line says `client_composed`, by which the harness
+/// takes it as it is written: the `/` is no command of the harness and the `@` names no file. So no prompt
+/// can take the session to another conversation ([`begins_anew`]), whatever a release calls that command. A
+/// live run on 2.1.354 took it so. The documentation gives the field from 2.1.248 on, before the first
+/// release that Hive steers. One that did not know it would read a command and a mention as in its terminal.
+///
+/// No other prompt says it, since the harness then marks the text in its transcript as one that the person
+/// did not type, as that run showed. By the harness's own description it also leaves out what it gives the
+/// model beside a prompt, as the lists of the skills and the tools: 2.1.354 left nothing out, and another
+/// release may.
 pub fn prompt(text: &str, id: Option<&ExternalId>) -> String {
     let mut line = json!({
         "type": "user",
         "message": { "role": "user", "content": text },
         "parent_tool_use_id": null,
     });
+    if text.trim_start().starts_with('/') || text.contains('@') {
+        line["client_composed"] = json!(true);
+    }
     if let Some(id) = id {
         line["uuid"] = json!(id.reported());
     }
     line.to_string()
+}
+
+/// The names of the command by which a person begins a conversation anew: the same process then goes on
+/// under an id of its own making.
+const BEGINS_ANEW: [&str; 3] = ["clear", "new", "reset"];
+
+/// Whether the harness reads `text`, typed as a prompt, as the command that begins a conversation anew, as
+/// 2.1.354 did in a live run: its first sign is the `/`, a name of the command follows in small letters, and
+/// then the text ends or goes on after white space.
+pub fn begins_anew(text: &str) -> bool {
+    let name = (text.strip_prefix('/')).and_then(|rest| rest.split(char::is_whitespace).next());
+    name.is_some_and(|name| BEGINS_ANEW.contains(&name))
 }
 
 /// The line of a request to interrupt the turn, without its line feed, under this id of the
@@ -220,6 +246,24 @@ mod tests {
         assert_eq!(named["message"], plain["message"]);
     }
 
+    /// The bytes of a prompt say that the text is taken as it is written where it could be a command of the
+    /// harness or name a file. Any other prompt does not say so, and so the harness holds it for the words of
+    /// the person.
+    #[test]
+    fn a_prompt_that_could_be_a_command_or_name_a_file_is_taken_as_it_is_written() {
+        let line = |starts: &str, text: &str| {
+            let ends = r#"","role":"user"},"parent_tool_use_id":null,"type":"user"}"#;
+            [starts, r#""message":{"content":""#, text, ends].concat()
+        };
+        for text in ["/compact", "  /clear", "Look at @baskets.txt"] {
+            let written = line(r#"{"client_composed":true,"#, text);
+            assert_eq!(prompt(text, None), written);
+        }
+        for text in ["Count the baskets.", "Pears and/or apples"] {
+            assert_eq!(prompt(text, None), line("{", text));
+        }
+    }
+
     /// An interrupt is a control request of the subtype `interrupt` under the id given.
     #[test]
     fn an_interrupt_is_a_control_request_under_its_id() {
@@ -257,6 +301,46 @@ mod tests {
         let yes = format!(r#""behavior":"allow","updatedInput":{input}"#);
         assert!(line.contains(&yes), "{line}");
         assert!(!line.contains('\n'));
+    }
+
+    /// The command that begins a conversation anew is known as the harness knows it: by the first word under
+    /// each of its names, with words behind it or none. With anything before it, in capital letters, with a
+    /// sign or letters behind the name and further on in a text it is a prompt like any other.
+    #[test]
+    fn the_command_that_begins_a_conversation_anew_is_known_as_the_harness_knows_it() {
+        for text in [
+            "/clear",
+            "/new",
+            "/reset",
+            "/clear ",
+            "/clear and count the baskets",
+            "/new\tbaskets",
+            "/reset\nCount the baskets.",
+        ] {
+            assert!(begins_anew(text), "{text:?}");
+        }
+        for text in [
+            "",
+            "/",
+            "clear",
+            " /clear",
+            "\n/clear",
+            "/CLEAR",
+            "/New",
+            "/clear.",
+            "/clear:all",
+            "/clearing the orchard",
+            "/news of the harvest",
+            "/ clear",
+            "//clear",
+            "\"/clear\"",
+            "/compact",
+            "What does /clear do?",
+            "Count the baskets.\n/clear",
+            "/home/orchard/clear",
+        ] {
+            assert!(!begins_anew(text), "{text:?}");
+        }
     }
 
     /// The answer to a question allows the call of the question's tool, with the input as asked
