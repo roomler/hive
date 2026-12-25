@@ -13,11 +13,15 @@
 //! by the key of `moved`. The check of a change comes by the key of `changes`, in a subquery, so
 //! that the events stay the outer loop of every plan.
 //!
-//! A read of one kind ([`page_of_kind`]) has no index of its own. It goes through the rows by their
-//! changes and judges each by the column `kind`, which stands before the text of the row, so it
-//! reads and decodes no text of another kind. The append wrote the column from the text. A row
-//! without a kind is read by its text, since a later build may read a kind there that the build
-//! which wrote the row did not, and the text decides for every row that is given.
+//! A read of some kinds ([`page_of_kinds`]) finds the changes of its events in the index of
+//! the kinds: at most one more than the page holds for each kind, and those of a family by
+//! each kind of it that the log holds. It merges them and reads the rows of the page alone, so it
+//! touches no event of another kind, however many the log holds. The append wrote the column `kind`
+//! from the text. A row without a kind is read by its text, since a later build may read a kind
+//! there that the build which wrote the row did not, and the text decides for every row that is
+//! given. A read for a follower of the kinds, after a position, looks beside them for the ids that
+//! came again and have a record of a difference, by the partial index of the events whose id held an
+//! earlier change, and only up to where the page ends ([`CHANGES_AGAIN`]).
 //!
 //! # The checks that a read gives
 //!
@@ -44,6 +48,7 @@
 //! store that made no roll-up looks nothing up.
 
 use core::num::{NonZeroU64, NonZeroUsize};
+use std::collections::BTreeSet;
 
 use hive_core::event::{KindName, ReadEvent};
 use hive_core::id::{ProjectId, RunId, SessionId};
@@ -55,7 +60,8 @@ use uuid::Uuid;
 
 use super::{append, id_of, signed};
 use crate::contract::{
-    Counts, Difference, Earlier, Entry, Page, Position, Scope, Stale, StoreError, StoreId, Stored,
+    Counts, Difference, Earlier, Entry, KindOrFamily, Page, Position, Scope, Stale, StoreError,
+    StoreId, Stored,
 };
 
 /// The counts of the store: those that its row keeps, and the ids whose events differed, one row
@@ -89,8 +95,24 @@ pub const EVENTS_RUN: &str = r#"SELECT e.change, e.first, e.text, (SELECT c."che
 /// The events of a session after a change.
 pub const EVENTS_SESSION: &str = r#"SELECT e.change, e.first, e.text, (SELECT c."check" FROM changes c WHERE c.change = e.change) FROM events e WHERE e.session = ?2 AND e.change > ?1 ORDER BY e.change LIMIT ?3"#;
 
-/// The events of a kind after a change, and those whose row holds no kind.
-pub const EVENTS_KIND: &str = r#"SELECT e.change, e.first, e.text, (SELECT c."check" FROM changes c WHERE c.change = e.change) FROM events e WHERE e.change > ?1 AND (e.kind = ?2 OR e.kind IS NULL) ORDER BY e.change LIMIT ?3"#;
+/// The event of a change.
+pub const EVENT_AT: &str = r#"SELECT e.change, e.first, e.text, (SELECT c."check" FROM changes c WHERE c.change = e.change) FROM events e WHERE e.change = ?1"#;
+
+/// The changes of the events of a kind after a change.
+pub const CHANGES_KIND: &str =
+    "SELECT e.change FROM events e WHERE e.kind = ?1 AND e.change > ?2 ORDER BY e.change LIMIT ?3";
+
+/// The changes of the events whose row holds no kind after a change.
+pub const CHANGES_NO_KIND: &str = "SELECT e.change FROM events e WHERE e.kind IS NULL AND e.change > ?1 ORDER BY e.change LIMIT ?2";
+
+/// The first kind of the log after a text and before another, by which a read goes through the kinds
+/// of a family.
+pub const NEXT_KIND: &str = "SELECT min(e.kind) FROM events e WHERE e.kind > ?1 AND e.kind < ?2";
+
+/// The changes after a change and up to another of the ids that held an event at or before the first
+/// and have a record of a difference. The term `first < change` is the one of the partial index, as
+/// in [`LEFT_RUN`].
+pub const CHANGES_AGAIN: &str = "SELECT e.change FROM events e INDEXED BY events_again WHERE e.first < e.change AND e.change > ?1 AND e.change <= ?2 AND e.first <= ?1 AND EXISTS (SELECT 1 FROM differences d WHERE d.id = e.id) ORDER BY e.change LIMIT ?3";
 
 /// The ids that left a run: an id whose last change comes after the position and states another
 /// run, and which held an event of the run at a change at or before the position. The term
@@ -209,7 +231,7 @@ pub fn page(
 }
 
 /// One page of the events of a kind after a position (`Reader::of_kind`), or why the position is
-/// stale. It looks at `limit` rows that hold the kind or none, and gives those whose text states it.
+/// stale: the page that [`page_of_kinds`] gives, without the events of another kind.
 pub fn page_of_kind(
     connection: &Connection,
     store: StoreId,
@@ -217,26 +239,138 @@ pub fn page_of_kind(
     after: Option<&Position>,
     limit: NonZeroUsize,
 ) -> Result<Result<Page, Stale>, StoreError> {
+    let kinds = [KindOrFamily::Kind(kind.clone())];
+    page_of(connection, store, &kinds, false, after, limit)
+}
+
+/// One page of what a follower of some kinds takes after a position (`Reader::of_kinds`), or why the
+/// position is stale.
+pub fn page_of_kinds(
+    connection: &Connection,
+    store: StoreId,
+    kinds: &[KindOrFamily],
+    after: Option<&Position>,
+    limit: NonZeroUsize,
+) -> Result<Result<Page, Stale>, StoreError> {
+    page_of(connection, store, kinds, true, after, limit)
+}
+
+/// One page of the events of some kinds, and where `follows` says so of the ids that came again under
+/// another (the module doc). It reads `limit` rows that hold one of the kinds or none, or came again,
+/// and one more, which says that more follow, and gives those that their texts make events of the
+/// page.
+fn page_of(
+    connection: &Connection,
+    store: StoreId,
+    kinds: &[KindOrFamily],
+    follows: bool,
+    after: Option<&Position>,
+    limit: NonZeroUsize,
+) -> Result<Result<Page, Stale>, StoreError> {
     let mut begun = match Begun::after(connection, store, after)? {
         Ok(begun) => begun,
         Err(stale) => return Ok(Err(stale)),
     };
-    let start = begun.start;
-    let scope = params![signed(start)?, kind.as_str(), taken(limit)];
-    let events = events(
-        connection,
-        &mut begun.given,
-        EVENTS_KIND,
-        scope,
-        store,
-        start,
-    )?;
+    let (start, take) = (begun.start, taken(limit));
+    let from = signed(start)?;
+    let mut changes = Vec::new();
+    let mut of_kind = connection.prepare(CHANGES_KIND).map_err(StoreError::new)?;
+    for kind in held_kinds(connection, kinds)? {
+        changes.extend(numbers(&mut of_kind, params![kind, from, take])?);
+    }
+    let mut of_none = connection
+        .prepare(CHANGES_NO_KIND)
+        .map_err(StoreError::new)?;
+    changes.extend(numbers(&mut of_none, params![from, take])?);
+    let most = limit.get().saturating_add(1);
+    first_of(&mut changes, most);
+    // An id came again after a position alone, and beyond the page nobody needs to know of it yet.
+    let mut again = Vec::new();
+    if follows && start > 0 {
+        let to = match changes.last() {
+            Some(last) if changes.len() == most => *last,
+            _ => i64::MAX,
+        };
+        let mut came = connection.prepare(CHANGES_AGAIN).map_err(StoreError::new)?;
+        again = numbers(&mut came, params![from, to, take])?;
+        changes.extend(&again);
+        first_of(&mut changes, most);
+    }
+    let mut events = Vec::with_capacity(changes.len());
+    let mut row_at = connection.prepare(EVENT_AT).map_err(StoreError::new)?;
+    for change in changes {
+        let row = row_at
+            .query_row([change], EventRow::of)
+            .map_err(StoreError::new)?;
+        let stored = row.checked(&mut begun.given, start)?.decoded(store)?;
+        events.push((
+            stored.position.change().get(),
+            Entry::Event(Box::new(stored)),
+        ));
+    }
+    #[cfg(test)]
+    tests::note(&row_at);
     let mut page = begun.page(events, Vec::new(), limit)?;
     page.entries.retain(|entry| {
-        let stated = entry.event().and_then(|event| event.stated.kind.as_ref());
-        stated == Some(kind)
+        entry.event().is_some_and(|event| {
+            let stated = event.stated.kind.as_ref();
+            stated.is_some_and(|kind| kinds.iter().any(|named| named.admits(kind)))
+                || signed(event.position.change().get())
+                    .is_ok_and(|change| again.binary_search(&change).is_ok())
+        })
     });
     Ok(Ok(page))
+}
+
+/// The names of the kinds that a read of some kinds looks for, each once: a kind by its name, and a
+/// family by each kind of it that the log holds.
+fn held_kinds(
+    connection: &Connection,
+    kinds: &[KindOrFamily],
+) -> Result<BTreeSet<String>, StoreError> {
+    let mut held = BTreeSet::new();
+    let mut next = connection.prepare(NEXT_KIND).map_err(StoreError::new)?;
+    for named in kinds {
+        match named {
+            KindOrFamily::Kind(kind) => {
+                held.insert(kind.as_str().to_owned());
+            }
+            KindOrFamily::Family(family) => {
+                // The slash is the character after the dot, so every kind of the family stands
+                // between the two and no other does.
+                let (mut from, to) = (format!("{family}."), format!("{family}/"));
+                while let Some(kind) = next
+                    .query_row([&from, &to], |row| row.get::<_, Option<String>>(0))
+                    .map_err(StoreError::new)?
+                {
+                    from.clone_from(&kind);
+                    held.insert(kind);
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    tests::note(&next);
+    Ok(held)
+}
+
+/// The numbers that a statement selects.
+fn numbers(statement: &mut Statement<'_>, params: impl Params) -> Result<Vec<i64>, StoreError> {
+    let numbers = statement
+        .query_map(params, |row| row.get(0))
+        .map_err(StoreError::new)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(StoreError::new)?;
+    #[cfg(test)]
+    tests::note(statement);
+    Ok(numbers)
+}
+
+/// Puts changes in their order, each once, and keeps the first `most`.
+fn first_of(changes: &mut Vec<i64>, most: usize) {
+    changes.sort_unstable();
+    changes.dedup();
+    changes.truncate(most);
 }
 
 /// The rows of the next pages of a read of every event, from one read of the store.
@@ -797,11 +931,14 @@ pub fn merge<T>(events: Vec<(u64, T)>, notices: Vec<(u64, T)>, limit: usize) -> 
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
     use hive_core::time::Timestamp;
     use hive_testkit::runner::home::Home;
 
     use super::*;
+    use crate::contract::{Reader as _, Store as _, Writer as _};
     use crate::sqlite::SqliteStore;
     use crate::sqlite::local::Roots;
 
@@ -848,7 +985,11 @@ mod tests {
             EVENTS_ALL,
             EVENTS_RUN,
             EVENTS_SESSION,
-            EVENTS_KIND,
+            EVENT_AT,
+            CHANGES_KIND,
+            CHANGES_NO_KIND,
+            CHANGES_AGAIN,
+            NEXT_KIND,
             IDS_ALL,
             IDS_RUN,
             IDS_SESSION,
@@ -871,7 +1012,8 @@ mod tests {
         }
         // The reads of a run or a session take their indexes, and the notices take the partial
         // index of the events whose id held an earlier change, once `first < change` is written
-        // out. A read of a kind goes on from the change that it was given. The latest roll-up over a change is found by the key of `latest`, and the roll-ups
+        // out. A read of some kinds takes the changes of each from the index by the kind, from the
+        // change that it was given on, and reads no row for them. The latest roll-up over a change is found by the key of `latest`, and the roll-ups
         // whose spans hold a change by the key of `pruned`, from the change on.
         for (sql, index) in [
             (EVENTS_RUN, "events_of_run"),
@@ -880,7 +1022,20 @@ mod tests {
             (IDS_SESSION, "events_of_session"),
             (LEFT_RUN, "events_again"),
             (LEFT_SESSION, "events_again"),
-            (EVENTS_KIND, "INTEGER PRIMARY KEY (rowid>?)"),
+            (EVENT_AT, "INTEGER PRIMARY KEY (rowid=?)"),
+            (
+                CHANGES_KIND,
+                "COVERING INDEX events_of_kind (kind=? AND rowid>?)",
+            ),
+            (
+                CHANGES_NO_KIND,
+                "COVERING INDEX events_of_kind (kind=? AND rowid>?)",
+            ),
+            (
+                NEXT_KIND,
+                "COVERING INDEX events_of_kind (kind>? AND kind<?)",
+            ),
+            (CHANGES_AGAIN, "events_again (change>? AND change<?)"),
             (REREAD, "INTEGER PRIMARY KEY (rowid>?)"),
             (OVER, "INTEGER PRIMARY KEY (rowid<?)"),
             (HOLDING, "INTEGER PRIMARY KEY (rowid>?)"),
@@ -898,6 +1053,138 @@ mod tests {
                 .all(|step| !scans(step) || step.contains("COVERING INDEX")),
             "{COUNTS}: {plan:?}"
         );
+    }
+
+    std::thread_local! {
+        /// The steps of the machine of SQLite that the reads of some kinds took on this thread.
+        static STEPS: Cell<i64> = const { Cell::new(0) };
+    }
+
+    /// Adds the steps that a statement took since it was asked last, a measure of the rows and of
+    /// the entries of an index that it read, which no clock gives.
+    pub(super) fn note(statement: &Statement<'_>) {
+        let steps = statement.reset_status(rusqlite::StatementStatus::VmStep);
+        STEPS.set(STEPS.get() + i64::from(steps));
+    }
+
+    /// The events of a store after a position that a follower of the kinds takes, in pages of
+    /// `limit`: how many came, how many pages, and the steps of SQLite for them all.
+    fn followed(
+        store: &SqliteStore,
+        kinds: &[KindOrFamily],
+        after: Option<Position>,
+        limit: usize,
+    ) -> (usize, usize, i64) {
+        let reader = store.reader();
+        let limit = NonZeroUsize::new(limit).expect("a page holds an event");
+        let (mut at, mut events, mut pages) = (after, 0, 0);
+        STEPS.set(0);
+        loop {
+            let page = reader
+                .of_kinds(kinds, at.as_ref(), limit)
+                .unwrap_or_else(|error| panic!("the kinds read: {error}"));
+            events += page.entries.len();
+            pages += 1;
+            if !page.more {
+                return (events, pages, STEPS.get());
+            }
+            at = page.until;
+        }
+    }
+
+    /// An event of a kind that no build knows, in a version of it, under an id made from `n`.
+    fn an_event(n: usize, kind: &str, version: u8) -> String {
+        format!(
+            r#"{{"id":"00000000-0000-7000-8000-{n:012x}","kind":"{kind}","version":{version}}}"#
+        )
+    }
+
+    /// A store of 40 events of a family of two kinds, each after `apart` events of three other
+    /// kinds, of which each tenth came again in a later version of its kind.
+    fn few_among_many(home: &Home, apart: usize) -> SqliteStore {
+        let clock = SimulatedClock::new(Timestamp::MIN);
+        let made = draw(&clock, &SeededEntropy::new(7)).expect("a seeded source never fails");
+        let mut store = SqliteStore::open_for_a_test(home.folder(), made)
+            .unwrap_or_else(|error| panic!("the store opens: {error}"))
+            .store;
+        let others = ["zz_a.step", "zz_few_more.step", "zz_z.step"];
+        for few in 0..40 {
+            let first = few * (apart + 1);
+            let kind = |n: usize| others[n % others.len()];
+            let mut batch: Vec<String> = (0..apart)
+                .map(|n| an_event(first + n, kind(n), 1))
+                .collect();
+            batch.push(an_event(
+                first + apart,
+                ["zz_few.one", "zz_few.two"][few % 2],
+                1,
+            ));
+            let again = (0..apart).step_by(10);
+            batch.extend(again.map(|n| an_event(first + n, kind(n), 2)));
+            store.append(batch).expect("the texts are appended");
+        }
+        store
+    }
+
+    /// The few events of a family are read with as many steps of SQLite beside 60 times as many
+    /// others as beside a tenth of those: the index gives their changes, and the page reads their
+    /// rows. So it is for a kind of it, in one page and in many, and for a kind that the log does not
+    /// hold. Without the index, or through one that a condition does not use, the steps grow with
+    /// the log.
+    #[test]
+    fn a_read_of_few_events_reads_no_other_however_many_the_log_holds() {
+        let (home, other) = (Home::new("store-few"), Home::new("store-many"));
+        let (home, other) = (home.expect("a home"), other.expect("a home of the kit"));
+        let (small, large) = (few_among_many(&home, 6), few_among_many(&other, 60));
+        let kind = |name: &str| KindName::try_from(name.to_owned()).expect("a name of a kind");
+        for (kinds, events) in [
+            (KindOrFamily::Family("zz_few".to_owned()), 40),
+            (KindOrFamily::Kind(kind("zz_few.two")), 20),
+            (KindOrFamily::Family("zz_none".to_owned()), 0),
+            (KindOrFamily::Kind(kind("zz_no.kind")), 0),
+        ] {
+            let kinds = [kinds];
+            let few = followed(&small, &kinds, None, 100);
+            assert_eq!((few.0, few.1), (events, 1), "{kinds:?}");
+            assert_eq!(few, followed(&large, &kinds, None, 100), "{kinds:?}");
+            // An event takes some 20 steps in all, and a read of none a few statements that find
+            // nothing.
+            let most = 60 + 40 * i64::try_from(events).expect("a small number");
+            assert!(few.2 < most, "{kinds:?} took {} steps", few.2);
+        }
+        for store in [small, large] {
+            store.close().expect("the store closes");
+        }
+    }
+
+    /// A follower that reads the events of a family in many pages meets each id that came again at
+    /// most once on its way: the pages look for them only up to where they end, so the steps for
+    /// the ids that came again are those of one walk over them, however many pages there are.
+    #[test]
+    fn the_pages_of_a_follower_look_at_what_came_again_once_between_them() {
+        let home = Home::new("store-again").expect("a home of the kit");
+        let store = few_among_many(&home, 60);
+        let again = {
+            let sql = "SELECT count(*) FROM events WHERE first < change";
+            let count = store
+                .connection
+                .query_row(sql, [], |row| row.get::<_, i64>(0));
+            count.expect("the events that came again are counted")
+        };
+        assert_eq!(again, 240, "each tenth of the others came again");
+        let kinds = [KindOrFamily::Family("zz_few".to_owned())];
+        let whole = followed(&store, &kinds, None, 100);
+        let paged = followed(&store, &kinds, None, 2);
+        assert_eq!((whole.0, whole.1, paged.0, paged.1), (40, 1, 40, 20));
+        // A page beside the first costs its own statements, and one that came again a few steps.
+        let most = whole.2 + 100 * 20 + 15 * again;
+        assert!(
+            paged.2 < most,
+            "20 pages took {} steps, and one page {}: at most {most}",
+            paged.2,
+            whole.2
+        );
+        store.close().expect("the store closes");
     }
 
     #[test]

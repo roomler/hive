@@ -29,8 +29,9 @@ use uuid::Uuid;
 
 use super::{FILE, SqliteReader, SqliteStore, backup};
 use crate::contract::{
-    Appended, BlobError, Blobs, Claim, Counts, Difference, Earlier, Entry, MemoryStore, Page,
-    Passed, Position, ReadError, Reader, Scope, Store, StoreError, StoreId, Stored, Writer,
+    Appended, BlobError, Blobs, Claim, Counts, Difference, Earlier, Entry, KindOrFamily,
+    MemoryStore, Page, Passed, Position, ReadError, Reader, Scope, Store, StoreError, StoreId,
+    Stored, Writer,
 };
 
 /// A store on SQLite in a home of the kit. The home is removed once the store and every reader
@@ -142,6 +143,15 @@ impl Reader for OnDiskReader {
         limit: NonZeroUsize,
     ) -> Result<Page, ReadError> {
         self.reader.of_kind(kind, after, limit)
+    }
+
+    fn of_kinds(
+        &self,
+        kinds: &[KindOrFamily],
+        after: Option<&Position>,
+        limit: NonZeroUsize,
+    ) -> Result<Page, ReadError> {
+        self.reader.of_kinds(kinds, after, limit)
     }
 
     fn ids_of(

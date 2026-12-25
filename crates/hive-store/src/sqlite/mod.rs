@@ -126,8 +126,8 @@ use uuid::Uuid;
 
 use crate::blobs::Files;
 use crate::contract::{
-    Appended, BlobError, Blobs, Claim, Counts, Difference, Earlier, Page, Passed, Position,
-    ReadError, Reader, Scope, Store, StoreError, StoreId, Stored, Writer,
+    Appended, BlobError, Blobs, Claim, Counts, Difference, Earlier, KindOrFamily, Page, Passed,
+    Position, ReadError, Reader, Scope, Store, StoreError, StoreId, Stored, Writer,
 };
 pub use ahead::LogAhead;
 pub use checkpoint::Depth;
@@ -1766,6 +1766,22 @@ macro_rules! reader {
                 }
             }
 
+            fn of_kinds(
+                &self,
+                kinds: &[KindOrFamily],
+                after: Option<&Position>,
+                limit: NonZeroUsize,
+            ) -> Result<Page, ReadError> {
+                let store = Reads::id(self);
+                match self.reading(|connection| {
+                    read::page_of_kinds(connection, store, kinds, after, limit)
+                }) {
+                    Ok(Ok(page)) => Ok(page),
+                    Ok(Err(stale)) => Err(ReadError::Stale(stale)),
+                    Err(error) => Err(ReadError::Store(error)),
+                }
+            }
+
             fn ids_of(
                 &self,
                 scope: &Scope,
@@ -2305,6 +2321,68 @@ mod tests {
         let last = read::last(&store.connection).expect("the last change reads");
         store.close().expect("the store closes");
         last
+    }
+
+    /// The names of the indexes of the events that a file holds.
+    fn events_indexes(file: &Path) -> Vec<String> {
+        let connection = connect(file);
+        let mut read = connection
+            .prepare(
+                "SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'events' \
+                 AND name NOT LIKE 'sqlite%' ORDER BY name",
+            )
+            .expect("the schema reads");
+        read.query_map([], |row| row.get(0))
+            .and_then(|rows| rows.collect())
+            .expect("the schema reads")
+    }
+
+    /// A home of the version before the index of the kinds, with events in it, gets the index at its
+    /// next opening, and a read of a kind gives what it gave. An opening that the system stopped
+    /// after the index was built and before the version was set leaves the file without it, as the
+    /// two are one transaction, and the opening after it builds it.
+    #[test]
+    fn a_home_of_the_version_before_gets_the_index_of_the_kinds_also_after_a_stop() {
+        let home = home("store-kind-index");
+        let before = &schema::MIGRATIONS[..7];
+        let mut store = open_with(&home, before)
+            .unwrap_or_else(|error| panic!("the version before opens: {error}"))
+            .store;
+        store.append(ep7(200)).expect("the texts are appended");
+        store.close().expect("the store closes");
+        let held = ["events_again", "events_of_run", "events_of_session"];
+        assert_eq!(events_indexes(&file_of(&home)), held);
+
+        let stopped = Migration {
+            sql: concat!(
+                include_str!("../../migrations/0008-events-of-kind.sql"),
+                "INSERT INTO nowhere VALUES (1);"
+            ),
+            ..schema::MIGRATIONS[7]
+        };
+        let stopped = Box::leak([before, &[stopped]].concat().into_boxed_slice());
+        assert!(open_with(&home, stopped).is_err(), "the opening ends");
+        assert_eq!(events_indexes(&file_of(&home)), held);
+
+        let opened = open(&home, 1);
+        let ran = opened.migrated.as_ref().map(|ran| (ran.from, ran.to));
+        assert_eq!(ran, Some((7, schema::known())));
+        let reader = opened.store.reader();
+        let whole = NonZeroUsize::MAX;
+        let every = reader.read(&Scope::All, None, whole).expect("it reads");
+        let kind = KindName::try_from("turn.started".to_owned()).expect("a name of a kind");
+        let of_kind = reader.of_kind(&kind, None, whole).expect("it reads");
+        let changes = |page: &Page| -> Vec<u64> {
+            let events = page.entries.iter().filter_map(Entry::event);
+            events
+                .filter(|event| event.stated.kind.as_ref() == Some(&kind))
+                .map(|event| event.position.change().get())
+                .collect()
+        };
+        assert!(!changes(&of_kind).is_empty(), "the texts hold the kind");
+        assert_eq!(changes(&of_kind), changes(&every));
+        opened.store.close().expect("the store closes");
+        assert!(events_indexes(&file_of(&home)).contains(&"events_of_kind".to_owned()));
     }
 
     /// Finding 4 of the review: a migration fails, the build before appends more, and the
