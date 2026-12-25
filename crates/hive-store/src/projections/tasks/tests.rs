@@ -592,6 +592,236 @@ fn a_task_taken_back_from_done_is_ticked_anew() {
     assert_eq!(third.reopened_at, Some(time(10)));
 }
 
+/// A tree in which no agent started another.
+fn nobodys(_: AgentId) -> Lead {
+    Lead::Nobody
+}
+
+/// The latest tick on a task that frees two agents: of the person, or the first of a line that no owner
+/// wrote, of a verifier that is none of the two or of a script. It counts for the one who owned the task
+/// when it came, also once the task went to another or the line is gone.
+#[test]
+fn a_tick_from_outside_of_a_pair_is_known_by_its_owner_of_then() {
+    let task = hive_task(1);
+    let line = |number, by| ChecklistItemSpec { by, ..item(number) };
+    let command = title('b');
+    let script = |number| {
+        let command = command.clone();
+        line(number, Checker::Script { command })
+    };
+    let role = "reviewer".parse().expect("a role");
+    let of = |number: u8| {
+        Some(Actor::Agent {
+            agent: agent(number),
+        })
+    };
+    let checklist = vec![item(1), script(2), line(3, Checker::Verifier { role })];
+    let changed = |owner: u8, checklist| task::Updated {
+        task,
+        status: TaskStatus::Doing,
+        owner: Some(agent(owner)),
+        checklist,
+    };
+    let created = task::Created {
+        id: task,
+        title: Some(title('a')),
+        description: None,
+        owner: Some(agent(2)),
+        checklist: checklist.clone(),
+        ticket: None,
+        harness_id: None,
+    };
+    let mut log = Log::default();
+    log.write_by(1, of_run(1), of(1), created.into());
+    let proved = |log: &Log, pair: [u8; 2]| {
+        let tick = log.tasks().proved(run(1), pair.map(agent), nobodys);
+        tick.map(|(at, _)| at)
+    };
+    assert_eq!(proved(&log, [1, 2]), None, "nothing is ticked");
+
+    let mut longer = checklist.clone();
+    longer.push(script(4));
+    log.write_by(2, of_run(1), of(2), changed(2, Some(longer)).into());
+    log.ticked(3, (task, 4), None, passed());
+    assert_eq!(proved(&log, [1, 2]), None, "the owner wrote that script");
+    log.ticked(4, (task, 3), of(1), reviewed());
+    assert_eq!(proved(&log, [1, 2]), None, "the verifier is one of the two");
+    assert_eq!(proved(&log, [2, 3]), Some(time(4)), "and none of these");
+    log.ticked(5, (task, 1), None, passed());
+    assert_eq!(
+        proved(&log, [1, 2]),
+        None,
+        "a script ticks no line of the person"
+    );
+    log.ticked(6, (task, 2), None, passed());
+    assert_eq!(proved(&log, [1, 2]), Some(time(6)));
+
+    // The rules let no owner write another command under the id of a line, and a log that says one did
+    // makes the line the owner's.
+    let mut other = Log {
+        texts: log.texts.clone(),
+        ..log
+    };
+    let mut rewritten = checklist;
+    let command = title('e');
+    rewritten[1].by = Checker::Script { command };
+    other.write_by(7, of_run(1), of(2), changed(2, Some(rewritten)).into());
+    other.ticked(8, (task, 2), None, passed());
+    assert_eq!(proved(&other, [1, 2]), None);
+
+    log.write_by(7, of_run(1), of(1), changed(3, Some(vec![item(1)])).into());
+    assert_eq!(proved(&log, [1, 2]), Some(time(6)), "it was the task of 2");
+    assert_eq!(proved(&log, [1, 3]), None, "and not yet that of 3");
+    log.ticked(8, (task, 1), by_person(), Evidence::Person {});
+    assert_eq!(proved(&log, [1, 3]), Some(time(8)));
+    assert_eq!(proved(&log, [1, 2]), Some(time(6)));
+    assert_eq!(proved(&log, [4, 5]), None);
+    assert_eq!(
+        log.tasks().proved(run(2), [agent(1), agent(3)], nobodys),
+        None
+    );
+}
+
+/// A line frees a pair once, however often it ticks, be it by a script or by a verifier, and never where
+/// one wrote it who owned the task by then. The person frees each time.
+#[test]
+fn a_line_frees_a_pair_once_and_never_one_of_an_owner() {
+    let task = hive_task(1);
+    let of = |number: u8| {
+        Some(Actor::Agent {
+            agent: agent(number),
+        })
+    };
+    let line = |number, by| ChecklistItemSpec { by, ..item(number) };
+    let command = title('b');
+    let role = "reviewer".parse().expect("a role");
+    let checklist = vec![
+        item(1),
+        line(2, Checker::Script { command }),
+        line(3, Checker::Verifier { role }),
+    ];
+    let log = |author: u8| {
+        let created = task::Created {
+            id: task,
+            title: Some(title('a')),
+            description: None,
+            owner: Some(agent(2)),
+            checklist: checklist.clone(),
+            ticket: None,
+            harness_id: None,
+        };
+        let mut log = Log::default();
+        log.write_by(1, of_run(1), of(author), created.into());
+        log
+    };
+    let moved = |log: &mut Log, second, status, owner: u8| {
+        let updated = task::Updated {
+            task,
+            status,
+            owner: Some(agent(owner)),
+            checklist: None,
+        };
+        log.write_by(second, of_run(1), of(1), updated.into());
+    };
+    let proved = |log: &Log| {
+        let tick = log.tasks().proved(run(1), [agent(1), agent(2)], nobodys);
+        tick.map(|(at, _)| at)
+    };
+
+    let mut lead = log(1);
+    lead.ticked(2, (task, 2), None, passed());
+    lead.ticked(3, (task, 3), of(3), reviewed());
+    assert_eq!(proved(&lead), Some(time(3)), "the latest of the two lines");
+    moved(&mut lead, 4, TaskStatus::Done, 2);
+    moved(&mut lead, 5, TaskStatus::Doing, 2);
+    lead.ticked(6, (task, 2), None, passed());
+    lead.ticked(7, (task, 3), of(3), reviewed());
+    lead.ticked(8, (task, 3), of(4), reviewed());
+    assert_eq!(proved(&lead), Some(time(3)), "ticked before, by whomever");
+    for second in [9, 10] {
+        lead.ticked(second, (task, 1), by_person(), Evidence::Person {});
+        assert_eq!(proved(&lead), Some(time(second)));
+    }
+
+    // The worker wrote the lines of its own task, and the lead takes the task to itself before they tick.
+    let mut own = log(2);
+    own.ticked(2, (task, 3), of(3), reviewed());
+    moved(&mut own, 3, TaskStatus::Doing, 1);
+    own.ticked(4, (task, 2), None, passed());
+    assert_eq!(proved(&own), None);
+
+    // One who wrote the lines and owns the task after they ticked changes nothing: a pair that was freed
+    // would be closed again, and nobody be told. A line that ticks from then on is one of an owner.
+    let mut later = log(1);
+    later.ticked(2, (task, 2), None, passed());
+    assert_eq!(proved(&later), Some(time(2)));
+    moved(&mut later, 3, TaskStatus::Doing, 1);
+    assert_eq!(proved(&later), Some(time(2)));
+    later.ticked(4, (task, 3), of(3), reviewed());
+    assert_eq!(proved(&later), Some(time(2)));
+
+    // The first tick of a line uses it up, also where it frees nobody: one under an owner that is none of
+    // the two, and one of a verifier that is.
+    let mut used = log(1);
+    moved(&mut used, 2, TaskStatus::Doing, 4);
+    used.ticked(3, (task, 2), None, passed());
+    moved(&mut used, 4, TaskStatus::Doing, 2);
+    used.ticked(5, (task, 2), None, passed());
+    used.ticked(6, (task, 3), of(1), reviewed());
+    used.ticked(7, (task, 3), of(3), reviewed());
+    assert_eq!(proved(&used), None);
+}
+
+/// A verifier that stands below the owner of the task frees nobody, however far below, and nor does one
+/// where the log does not say who started it or one above it. One that the lead of the owner started
+/// does.
+#[test]
+fn a_verifier_below_the_owner_of_the_task_frees_nobody() {
+    let task = hive_task(1);
+    let role = "reviewer".parse().expect("a role");
+    let line = ChecklistItemSpec {
+        by: Checker::Verifier { role },
+        ..item(1)
+    };
+    let created = task::Created {
+        id: task,
+        title: Some(title('a')),
+        description: None,
+        owner: Some(agent(2)),
+        checklist: vec![line],
+        ticket: None,
+        harness_id: None,
+    };
+    let lead_of = |number: AgentId| {
+        let leads = [(2, 1), (3, 1), (4, 2), (5, 4), (6, 7), (8, 9), (9, 8)];
+        let known = leads.iter().find(|(of, _)| agent(*of) == number);
+        match known {
+            Some((_, lead)) => Lead::Agent(agent(*lead)),
+            None if number == agent(1) => Lead::Nobody,
+            None => Lead::Unknown,
+        }
+    };
+    for (verifier, frees) in [
+        (3, true),
+        (4, false),
+        (5, false),
+        (6, false),
+        (7, false),
+        (8, false),
+    ] {
+        let mut log = Log::default();
+        let of = |number| {
+            Some(Actor::Agent {
+                agent: agent(number),
+            })
+        };
+        log.write_by(1, of_run(1), of(1), created.clone().into());
+        log.ticked(2, (task, 1), of(verifier), reviewed());
+        let proved = log.tasks().proved(run(1), [agent(1), agent(2)], lead_of);
+        assert_eq!(proved.is_some(), frees, "agent {verifier}");
+    }
+}
+
 /// What a decision needs beside the record: every agent that owned the task, also one that gave it
 /// away, and every line that it had with the one who wrote it, also a line that is gone. A change
 /// that names a line again does not make its sender the one who wrote it. One that gives it other

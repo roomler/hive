@@ -123,13 +123,7 @@ impl Held {
     /// The time at which the next event of the task is written: that of the clock, or the next one
     /// after the latest event of the task where the clock is not later.
     fn next(&self, clock: Timestamp) -> Timestamp {
-        if clock > self.written_at {
-            return clock;
-        }
-        let one = Duration::from_millis(1).ok();
-        // No time is later than the last that a timestamp holds.
-        one.and_then(|one| self.written_at.checked_add(one))
-            .unwrap_or(self.written_at)
+        later(clock, self.written_at)
     }
 
     /// What was judged is the work as it stands since the task was last taken back from `done`.
@@ -193,6 +187,17 @@ impl Asker<'_> {
     fn is_person(&self) -> bool {
         matches!(self, Self::Person(_))
     }
+}
+
+/// The time of the clock, or the next one after `latest` where the clock is not later.
+pub(crate) fn later(clock: Timestamp, latest: Timestamp) -> Timestamp {
+    if clock > latest {
+        return clock;
+    }
+    let one = Duration::from_millis(1).ok();
+    // No time is later than the last that a timestamp holds.
+    one.and_then(|one| latest.checked_add(one))
+        .unwrap_or(latest)
 }
 
 /// Whether only the person may tick a line.

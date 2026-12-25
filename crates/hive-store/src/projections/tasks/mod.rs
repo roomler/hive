@@ -258,6 +258,14 @@ impl Facts {
             .collect()
     }
 
+    /// Whether an agent owned the task by a time.
+    fn is_owner_by(&self, agent: AgentId, at: &At) -> bool {
+        let mut made = self.creations.range(..=*at);
+        let mut given = self.changes.range(..=*at);
+        made.any(|(_, made)| made.data.owner == Some(agent))
+            || given.any(|(_, change)| change.owner == Some(agent))
+    }
+
     /// Every agent that owned the task at any time.
     fn owners(&self) -> BTreeSet<AgentId> {
         let made = self.creations.values().filter_map(|made| made.data.owner);
@@ -288,6 +296,58 @@ impl Facts {
         }
         let lines = lines.into_iter();
         lines.map(|(id, (_, actor))| (id, actor.clone())).collect()
+    }
+
+    /// The agent that owned the task when an event of it was written.
+    fn owner_at(&self, at: &At) -> Option<AgentId> {
+        let change = self.changes.range(..=*at).next_back();
+        change.map_or_else(
+            || self.made().and_then(|(_, made)| made.data.owner),
+            |(_, change)| change.owner,
+        )
+    }
+
+    /// Who ticks a line, as the first event that names the line says it.
+    fn checker(&self, line: ChecklistItemId) -> Option<&Checker> {
+        let made = self.creations.values().map(|made| &made.data.checklist);
+        let changed = self.changes.values();
+        let mut lists = made.chain(changed.filter_map(|change| change.checklist.as_ref()));
+        let spec = lists.find_map(|list| list.iter().find(|spec| spec.id == line))?;
+        Some(&spec.by)
+    }
+
+    /// The latest tick on the task that frees two agents ([`Tasks::proved`]).
+    fn proved(&self, pair: [AgentId; 2], lead: &impl Fn(AgentId) -> Lead) -> Option<At> {
+        if self.ticks.is_empty() {
+            return None;
+        }
+        let lines = self.lines();
+        let of_an_owner = |line: &ChecklistItemId, at: &At| match lines.get(line) {
+            Some(Some(Actor::Agent { agent })) => self.is_owner_by(*agent, at),
+            _ => false,
+        };
+        let mut ticked = BTreeSet::new();
+        let ticks = self.ticks.iter().filter(|(at, (line, check))| {
+            let fits = self.checker(*line);
+            if !fits.is_some_and(|by| gives(by, &check.evidence)) {
+                return false;
+            }
+            let first = ticked.insert(*line);
+            let Some(owner) = self.owner_at(at).filter(|owner| pair.contains(owner)) else {
+                return false;
+            };
+            let outside = match (&check.evidence, &check.by) {
+                (Evidence::Person {}, _) => return true,
+                (Evidence::Verifier { .. }, Some(Actor::Agent { agent })) => {
+                    !pair.contains(agent) && !may_stand_below(*agent, owner, lead)
+                }
+                (Evidence::Script { .. }, _) => true,
+                _ => false,
+            };
+            outside && first && !of_an_owner(line, at)
+        });
+        // In the order of the ticks, or the first of a line would not be known.
+        ticks.map(|(at, _)| *at).max()
     }
 
     /// The failures of the scripts, by their lines.
@@ -393,6 +453,32 @@ impl Facts {
     }
 }
 
+/// Who started an agent, as the tree of its run says it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lead {
+    /// This agent did.
+    Agent(AgentId),
+    /// No agent did: it is the first of its run, or a step or a template started it.
+    Nobody,
+    /// The log does not say it.
+    Unknown,
+}
+
+/// Whether an agent stands below another one in the tree, or may, where the tree does not say who
+/// started one on the way up.
+fn may_stand_below(agent: AgentId, above: AgentId, lead: &impl Fn(AgentId) -> Lead) -> bool {
+    let (mut at, mut seen) = (agent, BTreeSet::new());
+    // A tree that goes round in a circle says nothing.
+    while seen.insert(at) {
+        match lead(at) {
+            Lead::Agent(next) if next != above => at = next,
+            Lead::Agent(_) | Lead::Unknown => return true,
+            Lead::Nobody => return false,
+        }
+    }
+    true
+}
+
 /// The projection of tasks, as the module says.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Tasks {
@@ -478,6 +564,26 @@ impl Tasks {
     /// One task, where the projection holds an event of it.
     pub fn task(&self, id: TaskId) -> Option<TaskState> {
         self.tasks.get(&id).and_then(|facts| facts.state(id))
+    }
+
+    /// The latest tick on a task of a run that was, when it was ticked, a task of one of two agents,
+    /// and that frees the two to talk on: one of the person, or the first tick of a line that fits it, by
+    /// a script or by a verifier, where nobody wrote the line who owned the task by then. The verifier is
+    /// none of the two, and it does not stand below the owner of the task, who could have it say what it
+    /// likes; where `lead` does not say who started an agent on the way up, it frees nobody. A line
+    /// that ticks again after its task was taken back from `done` is no first one. The tick is given by
+    /// the time and the id of its event. A tick of before the task was taken back is one as well, as it
+    /// was given then, and so is one of before the task went to somebody else.
+    pub fn proved(
+        &self,
+        run: RunId,
+        pair: [AgentId; 2],
+        lead: impl Fn(AgentId) -> Lead,
+    ) -> Option<(Timestamp, Uuid)> {
+        let tasks = self.of_run.get(&run)?.iter();
+        tasks
+            .filter_map(|id| self.tasks.get(id)?.proved(pair, &lead))
+            .max()
     }
 
     /// One task with what a decision about it needs, where the projection holds an event of it.
