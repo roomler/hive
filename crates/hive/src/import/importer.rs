@@ -276,6 +276,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -353,8 +354,36 @@ pub trait Keep {
     /// and appends the events that the adapter gives and, where `progress` makes one from what the
     /// adapter gave, the body of one event `import.progressed`, in one batch. It calls `progress`
     /// once, after the adapter and before the append. It gives what the adapter gave once the batch
-    /// is kept, and an error where it is not, in which case nothing of it is kept.
+    /// is kept, and an error where it is not, in which case nothing of it is kept. That error is
+    /// [`DaemonStops`] where it takes no part any more since the daemon stops.
     fn take(&mut self, part: Part<'_>, progress: Progressing) -> io::Result<Observed>;
+}
+
+/// Why a keeper takes no part any more while nothing failed: the daemon stops. The tick ends as at any
+/// other error of the keeper, and the next start reads the part again, so the importer says that, and no
+/// failure of the store.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DaemonStops;
+
+impl fmt::Display for DaemonStops {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the daemon stops")
+    }
+}
+
+impl std::error::Error for DaemonStops {}
+
+impl From<DaemonStops> for io::Error {
+    fn from(stops: DaemonStops) -> Self {
+        Self::other(stops)
+    }
+}
+
+impl DaemonStops {
+    /// Whether `error` is this one.
+    pub fn is(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|inner| inner.is::<Self>())
+    }
 }
 
 /// What a tick did.
@@ -1002,8 +1031,13 @@ impl Importer {
             ended_early(&mut ticked, &error);
         }
         if let Some(error) = stopped {
-            let line = format!("the store did not take a part of an import: {error}");
-            self.say(&mut ticked, "keep", line);
+            if DaemonStops::is(&error) {
+                let line = "an import stops with the daemon, and the next start reads on";
+                self.say(&mut ticked, "stops", line.to_owned());
+            } else {
+                let line = format!("the store did not take a part of an import: {error}");
+                self.say(&mut ticked, "keep", line);
+            }
             return ticked;
         }
         self.went_right("keep");
@@ -2281,6 +2315,63 @@ mod tests {
 
     fn no_resume(_: Option<&Resume>) -> Option<Resume> {
         None
+    }
+
+    /// A keeper that takes no part, each time with the error that `why` makes.
+    struct TakesNone(fn() -> io::Error);
+
+    impl Keep for TakesNone {
+        fn stored(&mut self, _: &str) -> io::Result<Vec<Value>> {
+            Ok(Vec::new())
+        }
+
+        fn take(&mut self, _: Part<'_>, _: Progressing) -> io::Result<Observed> {
+            Err(self.0())
+        }
+    }
+
+    /// An import that a stop of the daemon interrupts says that it stops with the daemon, and nothing of
+    /// a failure of the store. A part that the store refuses is said as one, also where its reason has
+    /// the words of the stop. Either way nothing is lost: the next start reads the part.
+    #[test]
+    fn an_import_that_stops_with_the_daemon_says_no_failure_of_the_store() {
+        type Why = fn() -> io::Error;
+        let cases: [(Why, &str); 2] = [
+            (
+                || DaemonStops.into(),
+                "an import stops with the daemon, and the next start reads on",
+            ),
+            (
+                || io::Error::other("the daemon stops"),
+                "the store did not take a part of an import: the daemon stops",
+            ),
+        ];
+        for (why, says) in cases {
+            let home = Home::new("import-importer-stops").unwrap();
+            let projects = home.folder().join("projects");
+            let session = projects
+                .join("p-one")
+                .join("10000000-0000-4000-8000-000000000001.jsonl");
+            std::fs::create_dir_all(session.parent().unwrap()).unwrap();
+            let one = line(&session, "");
+            std::fs::write(&session, &one).unwrap();
+            assert!(folders::add(home.folder(), "claude-code", &projects).unwrap());
+            let start = |keep: &mut dyn Keep| {
+                Importer::start(home.folder(), "claude-code", no_resume, keep).unwrap()
+            };
+            let mut none = TakesNone(why);
+            let mut importer = start(&mut none);
+            let ticked = importer.tick(&mut none);
+            assert_eq!((ticked.parts, ticked.said), (0, vec![says.to_owned()]));
+            assert_eq!(
+                importer.tick(&mut none).said,
+                Vec::<String>::new(),
+                "it is said once"
+            );
+            let mut kept = Lines::default();
+            assert_eq!(start(&mut kept).tick(&mut kept).parts, 1);
+            assert_eq!(kept.0, [one]);
+        }
     }
 
     /// D27. A listed folder that others may write into is refused and said once, and read again
