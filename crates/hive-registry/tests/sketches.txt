@@ -1,6 +1,6 @@
-docs/concepts/account.md #1 toml: not built yet, B31
+docs/concepts/account.md #1 toml: not a definition
 docs/concepts/account.md #2 toml ~/.hive/accounts.toml: loads, accounts
-docs/concepts/account.md #3 toml: not built yet, B31
+docs/concepts/account.md #3 toml ~/.hive/accounts.toml: loads, accounts
 docs/concepts/agent.md #1 markdown .hive/roles/reviewer.md: loads, role
 docs/concepts/cost.md #1 toml ~/.hive/prices.toml: loads, prices
 docs/concepts/interceptor.md #1 toml ~/.hive/rules.toml: loads, rules
