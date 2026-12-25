@@ -606,7 +606,7 @@ fn counts(report: &Report, tree: &Tree) -> Vec<String> {
     }
     for (said, sessions) in &report.waits {
         sentences.push(format!(
-            "Once the router enforces, a launch waits there until this is mended: {said}. Sessions: {}.",
+            "Hive took no decision, since {said}. Once the router enforces, a launch waits while that stands. Sessions: {}.",
             thousands(u128::from(*sessions))
         ));
     }
@@ -1143,7 +1143,7 @@ mod tests {
         assert_eq!(
             counts,
             "Sessions without a decision: 1 undecided, 1 refused by the router, 1 that would wait, 1 of a kind that this build does not know. They count in the measured cost alone. \
-             Once the router enforces, a launch waits there until this is mended: the router file router.toml never loaded. Sessions: 1. \
+             Hive took no decision, since the router file router.toml never loaded. Once the router enforces, a launch waits while that stands. Sessions: 1. \
              Decided sessions without a prediction, since the daemon does not hold their requests one by one: 1. \
              One decision per session, and one per worker hosted in a session, whose requests count in that session at the worker's own decision. Workers decided: 0. \
              Requests: 25. Not priced as they ran: 1. Not priced at the model decided: 2. Left out of the saving: 18. \

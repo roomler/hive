@@ -1015,3 +1015,14 @@ fn the_pins_of_a_project_are_those_of_its_files() {
     assert_eq!(of(LAB), []);
     assert_eq!(of(NEW), []);
 }
+
+/// Whoever keeps the places of the projects names the file that does not read, and no project file.
+#[test]
+fn a_file_of_the_places_that_does_not_read_is_named_as_that() {
+    let file = "/home/check\u{202e}outs.json".to_owned();
+    let why = Why::Forgotten { file: file.clone() };
+    assert_eq!(why.file(), Some(file.as_str()));
+    let says =
+        "Hive cannot read /home/check\\u{202e}outs.json, which keeps where the projects stood";
+    assert_eq!(why.to_string(), says);
+}
