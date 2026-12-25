@@ -122,6 +122,27 @@ test("what became of a command outlives its row, and stands until the person put
   assert.equal(commands.news.value, null);
 });
 
+test("an interrupt from the conversation is the command of a pause, and its words go as soon as no turn runs", async () => {
+  const { commands, sent, stand, daemon, marked, moved } = page(TAKEN);
+  await commands.send(press(), { action: "interrupt", on: SESSION }, { who: WHO, panel: "conversation" });
+  await moved(0);
+  assert.deepEqual(sent, [`sessions.interrupt {"session":"${SESSION}"}`]);
+  assert.equal(commands.news.value!.text, `Interrupt of ${WHO}: The interrupt is recorded, and the daemon now interrupts the turn.`);
+  await marked();
+  assert.deepEqual(stand(), { at: "taken" }, "the turn that it ends may still run");
+  daemon.view = { state: "idle", since: "t1" };
+  await marked();
+  assert.equal(stand(), undefined);
+});
+
+test("a command that the daemon had no room for, or does not serve, began nothing", () => {
+  const no = (status: number, error: string, again = false): Stand => broke("interrupt", new Refused(status, { error, message: "No." } as never, again));
+  assert.deepEqual(no(503, "busy"), { at: "refused", why: "Not interrupted. No." });
+  assert.deepEqual(no(501, "not_built"), { at: "refused", why: "Not interrupted. No." });
+  assert.equal(no(503, "busy", true).at, "unknown", "the first send may have been taken");
+  assert.equal(no(500, "internal").at, "unknown");
+});
+
 test("a stop reads as done once the daemon says that the session ended, and not before", async () => {
   for (const answer of [TAKEN, new Unreached("the daemon did not answer")]) {
     const { send, stand, daemon, marked, moved, asked, listeners } = page(answer);

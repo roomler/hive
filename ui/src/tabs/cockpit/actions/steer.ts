@@ -11,9 +11,10 @@ import { plain } from "../model/page.ts";
 /** An action on a session. */
 export type Action = "stop" | "pause";
 
-/** What a command does: an action on a session, or the answer to an item of the inbox, or putting the item
- * aside. */
-export type Deed = Action | "answer" | "aside";
+/** What a command does: an action on a session, the interrupt that the person asks for in its conversation, the
+ * answer to an item of the inbox, or putting the item aside. An interrupt is the command of a pause, without a
+ * question before it: the person has the turn in sight that it ends, and goes on with the next prompt. */
+export type Deed = Action | "interrupt" | "answer" | "aside";
 
 /** What became of a command. */
 export type Stand =
@@ -121,6 +122,13 @@ const WORDS: Record<Deed, { of: string; sending: string; taken: string; done: st
     done: "paused",
     on: "session",
   },
+  interrupt: {
+    of: "interrupt of",
+    sending: "Sending the interrupt.",
+    taken: "The interrupt is recorded, and the daemon now interrupts the turn.",
+    done: "interrupted",
+    on: "session",
+  },
   answer: { of: "answer to", sending: "Sending the answer.", taken: "The answer is recorded.", done: "answered", on: "item" },
   aside: { of: "putting aside of", sending: "Putting the item aside.", taken: "The item is put aside.", done: "put aside", on: "item" },
 };
@@ -163,14 +171,19 @@ export function saidOf(deed: Deed, stand: Stand): string {
   }
 }
 
-/** What became of a command that brought an error. That nothing was done is said only of a refusal of
- * the first send. A command is sent a second time where the first send brought no answer, and the
- * daemon may have taken that one, whatever it says to the second (`again`). It may have taken one that
- * it answered with a failure of its own, too. */
+/** Whether a refusal says that nothing was done. It says so only to the first send: a command is sent a
+ * second time where the first send brought no answer, and the daemon may have taken that one, whatever it says
+ * to the second (`again`). It may have taken one that it answered with a failure of its own, too, but not one
+ * that it had no room for (`busy`) or that it does not serve (`not_built`): those begin nothing. */
+export function nothingDone(error: Refused): boolean {
+  return !error.again && (error.status < 500 || error.problem?.error === "busy" || error.problem?.error === "not_built");
+}
+
+/** What became of a command that brought an error. */
 export function broke(deed: Deed, error: unknown): Stand {
   const { done, on } = WORDS[deed];
   if (!(error instanceof Refused)) return { at: "unknown", why: `The daemon did not answer, so the ${on} may be ${done} all the same.` };
   const said = error.problem?.message ?? `The daemon answered ${error.status}.`;
-  if (!error.again && error.status < 500) return { at: "refused", why: `Not ${done}. ${said}` };
+  if (nothingDone(error)) return { at: "refused", why: `Not ${done}. ${said}` };
   return { at: "unknown", why: `${said} The ${on} may be ${done} all the same${error.again ? ", since the command was sent before that and brought no answer" : ""}.` };
 }

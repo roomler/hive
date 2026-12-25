@@ -6,7 +6,8 @@
 // command on a session are read from the daemon:
 //
 // - a session that was to stop reads as ended once the daemon says that it ended, and not before;
-// - the words of a pause go once the session runs again.
+// - the words of a pause go once the session runs again. Those of an interrupt, which the person asked for in the
+//   conversation of the session, go as soon as no turn of it runs, since the conversation shows that it waits.
 //
 // So while a command stands as taken or as not known, its session is asked for (`sessions.get`) as the
 // live stream marks something stale (`follow.ts`). A stop whose session did not end yet, and a look that
@@ -32,13 +33,16 @@ export const SEND_MS = 30_000;
 /** For how many minutes after its answer a command is followed so. */
 export const FOLLOW_MINUTES = 10;
 
+/** Where the person asks for a command: a panel of the Cockpit, or the conversation of the session. */
+export type Place = PanelName | "conversation";
+
 /** The last command on a session or on an item. */
 export interface Held {
   action: Deed;
   /** The session or the item, as the question named it. */
   who: string;
-  /** The panel in which the person asked for it, which says what became of it. */
-  panel: PanelName;
+  /** The panel in which the person asked for it, which says what became of it, or the conversation. */
+  panel: Place;
   stand: Stand;
   /** What more is said of it, whatever becomes of it. */
   note?: string;
@@ -48,13 +52,13 @@ export interface Held {
 export interface News {
   /** The session or the item. */
   on: string;
-  panel: PanelName;
+  panel: Place;
   text: string;
 }
 
 /** A command, with the id of the session or of the item that it acts on. */
 export type Order =
-  | { action: "stop" | "pause"; on: string }
+  | { action: "stop" | "pause" | "interrupt"; on: string }
   | { action: "answer"; on: string; body: AnswerRequest }
   | { action: "aside"; on: string; body: DeferRequest };
 
@@ -117,6 +121,7 @@ export class Commands {
       case "stop":
         return api.command(press, "sessions.stop", { session: order.on });
       case "pause":
+      case "interrupt":
         return api.command(press, "sessions.interrupt", { session: order.on });
       case "answer":
         return api.command(press, "inbox.answer", { item: order.on }, order.body);
@@ -135,7 +140,7 @@ export class Commands {
 
   /** A row of `panel` says what became of the command on a session or an item, until the function given
    * back is called. */
-  beside(panel: PanelName, on: string): () => void {
+  beside(panel: Place, on: string): () => void {
     const count = (by: number): void => {
       const rows = new Map(this.#rows.value);
       rows.set(`${panel} ${on}`, (rows.get(`${panel} ${on}`) ?? 0) + by);
@@ -146,7 +151,7 @@ export class Commands {
   }
 
   /** The commands of `panel` that no row of it says any more, by their sessions and items. */
-  alone(panel: PanelName): [string, Held][] {
+  alone(panel: Place): [string, Held][] {
     return [...this.held.value].filter(([on, held]) => held.panel === panel && (this.#rows.value.get(`${panel} ${on}`) ?? 0) === 0);
   }
 
@@ -185,7 +190,8 @@ export class Commands {
       if (view === "gone") this.#stands(session, { ...held, stand: { at: "gone" } });
       else if (view?.state === "ended") this.#stands(session, { ...held, stand: { at: "ended" } });
       else if (held.action === "stop" && over) this.#stands(session, { ...held, stand: { at: "still", why: openOf(FOLLOW_MINUTES, this.#lastSaid(held, since)) } });
-      else if (view !== null && held.action === "pause" && held.stand.at === "taken" && this.#runsAgain(held, view)) this.putAway(session);
+      else if (view !== null && held.action === "interrupt" && view.state === "idle") this.putAway(session);
+      else if (view !== null && held.action !== "stop" && held.stand.at === "taken" && this.#runsAgain(held, view)) this.putAway(session);
       else if (over) this.#over.add(held);
       else if (view === null || held.action === "stop") until = Math.min(until ?? end, end);
     }
@@ -219,7 +225,7 @@ export function wordsOf(held: Held): string {
 
 /** Whether a command acts on a session. */
 function onSession(held: Held): boolean {
-  return held.action === "stop" || held.action === "pause";
+  return held.action === "stop" || held.action === "pause" || held.action === "interrupt";
 }
 
 /** Whether a command is one on an item of the inbox that the daemon took, of which nothing is left to
