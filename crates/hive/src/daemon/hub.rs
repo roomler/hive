@@ -1905,7 +1905,7 @@ where
         let growth = Growth::new(None);
         let room = Room::new(growth.ending(), parts.diagnostics.clone());
         let once = given.home.as_deref().map(|home| {
-            let (once, said) = Once::open(home, started, || once::launched(&reader));
+            let (once, said) = Once::open(home, started, || once::last_act(&reader));
             for line in said.into_iter().chain(once.fills()) {
                 parts.diagnostics.say(line);
             }
@@ -3455,6 +3455,7 @@ where
         let kept_by_this = Arc::clone(&wrote);
         let (viewed, through) = (Arc::clone(&self.viewed), self.through());
         let once = self.once.clone().filter(|_| once::ACTS.contains(&route));
+        let is_stop = route == "sessions.stop";
         let drawn = once.as_ref().map(|_| self.entropy.draw());
         // Whether the file says that the command began, with the event that records it once there is one.
         let began: Arc<Mutex<Option<Option<EventId>>>> = Arc::default();
@@ -3475,7 +3476,10 @@ where
                             Before::New => None,
                             Before::Conflict => Some(Decided::Refused(conflict)),
                             Before::Unsaid => Some(unsaid()),
-                            Before::NotWhole(to) => {
+                            Before::NotWhole(to) if to > at => {
+                                Some(unknown(&format!("{} {to}.", once::NOT_YET)))
+                            }
+                            Before::NotWhole(to) | Before::Lost(to) => {
                                 Some(unknown(&format!("{} {to}.", once::NOT_WHOLE)))
                             }
                             Before::Unread => Some(unknown(once::UNREAD)),
@@ -3510,10 +3514,12 @@ where
                                 id.0,
                                 once::FILE
                             ));
-                            let decided = Decided::Refused(refused(
-                                ErrorCode::CommandRefused,
-                                once::NOT_WRITTEN,
-                            ));
+                            let mut words = once::NOT_WRITTEN.to_owned();
+                            if is_stop {
+                                words = format!("{words} {}", once::STOP_BY_HAND);
+                            }
+                            let decided =
+                                Decided::Refused(refused(ErrorCode::CommandRefused, &words));
                             return Ok(Took::Command { id, decided });
                         }
                         if !refused_at_once {
@@ -3549,8 +3555,13 @@ where
             if let (Some(once), Some(event)) = (ends, lock(&began).take())
                 && let Err(why) = once.ends(id, event)
             {
+                let from = if once.writes_again() {
+                    "The daemon tries again within a minute, and after a restart before that"
+                } else {
+                    "From the next start on"
+                };
                 unended.say(format!(
-                    "hive daemon: the file {} does not take what became of the command {}. The daemon tries again within a minute, and after a restart before that it is not known whether the command was done: {why}",
+                    "hive daemon: the file {} does not take what became of the command {}. {from} it is not known whether the command was done: {why}",
                     once::FILE,
                     id.0
                 ));

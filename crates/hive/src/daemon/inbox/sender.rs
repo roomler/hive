@@ -401,7 +401,7 @@ pub fn start_unheld(command: Commanded, sessions: &[SessionId], learns: Learns) 
     Problem::new(
         ErrorCode::CommandRefused,
         format!(
-            "The daemon does not know which process runs {which}, so the {} may come from there. hive sessions shows {shown} by the last characters of its id. {helps}",
+            "The daemon does not know which process runs {which}, so the {} may come from there. hive sessions shows {shown} by the last characters of its id. {helps} Where you sent it before, look at the sessions first: what it starts may run already.",
             command.name()
         ),
     )
@@ -779,6 +779,7 @@ mod tests {
                     "use it once, and then launch again",
                     "End one that is still named after that",
                     "open nowhere any more",
+                    "look at the sessions first: what it starts may run already",
                     session(1).to_string().as_str(),
                 ],
                 Some("the web UI"),

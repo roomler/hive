@@ -2,13 +2,18 @@
 //! the two lines of a command, are in `listen/tests/once.rs`.
 
 use std::fs;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use hive_api::contract::routes::{Method, ROUTES};
 use hive_core::clock::{Clock as _, Entropy as _, SeededEntropy, SimulatedClock, draw};
+use hive_store::contract::{MemoryStore, Store as _, StoreId};
+use hive_store::log::fold::MemoryFolds;
 use hive_testkit::runner::home::Home;
 
 use super::*;
 use crate::daemon::home::testing::is_owners_alone;
+use crate::daemon::hub::testing::ReadsFail;
 
 /// The time at which the commands of a test come.
 const AT: i64 = 1_893_456_000_000;
@@ -47,7 +52,7 @@ fn brief() -> Sent {
 
 /// The commands of `home` at a start at `millis`, and whether the daemon says something of the file.
 fn opened(home: &Home, millis: i64) -> (Once, bool) {
-    let (once, said) = Once::open(home.folder(), at(millis), || false);
+    let (once, said) = Once::open(home.folder(), at(millis), || Acted::Never);
     (once, said.is_some())
 }
 
@@ -347,6 +352,7 @@ fn an_end_that_the_file_did_not_take_comes_with_the_next_line_or_the_tick() {
         );
         let before = whole(&home, AT).before(first, &brief(), long_after());
         assert_eq!(before, Before::Unsaid, "the file does not have it yet");
+        assert!(once.writes_again());
         once.held().disk.opens = opens;
         if ticks {
             assert_eq!(once.tidies(at(AT)), None);
@@ -393,11 +399,16 @@ fn a_file_that_is_gone_at_a_start_lets_no_command_of_before_run() {
         if empty {
             write_own_file(home.folder(), FILE, b"").expect("an empty file");
         }
-        assert!(Once::open(home.folder(), at(AT), || false).1.is_none());
+        assert!(
+            Once::open(home.folder(), at(AT), || Acted::Never)
+                .1
+                .is_none()
+        );
         assert_eq!(place.exists(), empty, "there was nothing to lose");
         let mut says = true;
         for start in [AT, AT + HOUR] {
-            let (once, said) = Once::open(home.folder(), at(start), || true);
+            // The log does not say when the newest command was.
+            let (once, said) = Once::open(home.folder(), at(start), || Acted::Last(None));
             assert_eq!(said.is_some_and(|said| said.contains(FILE)), says);
             says = false;
             for (made, before) in [(AT - 1, Before::NotWhole(at(AT - 1))), (AT, Before::New)] {
@@ -405,6 +416,118 @@ fn a_file_that_is_gone_at_a_start_lets_no_command_of_before_run() {
             }
         }
     }
+}
+
+/// A log that does not read may hold a session that Hive launched, so a file that is lost beside it is taken for
+/// one that named commands. A log that reads and holds none had none to lose.
+#[test]
+fn a_log_that_does_not_read_is_not_taken_for_one_without_a_launch() {
+    for (fails, acted) in [(0, Acted::Never), (usize::MAX, Acted::Last(None))] {
+        let store = ReadsFail {
+            store: MemoryStore::new(StoreId::from_uuid(uuid::Uuid::nil())),
+            fails: Arc::new(AtomicUsize::new(fails)),
+            appends_fail: Arc::default(),
+            rows: MemoryFolds::default(),
+        };
+        assert_eq!(last_act(&store.reader()), acted, "reads that fail: {fails}");
+    }
+}
+
+/// The end of a command whose beginning is gone says that a line is missing, so neither that command nor one
+/// that was made before the start is taken for a new one.
+#[test]
+fn an_end_without_its_beginning_lets_no_command_of_before_run() {
+    for event in [Some(event(1)), None] {
+        let home = home("once-no-beginning");
+        let once = whole(&home, AT);
+        for n in [1, 2] {
+            began(&once, id(AT, n), AT, n);
+            once.ends(id(AT, n), event).expect("the end is written");
+        }
+        let place = home.folder().join(FILE);
+        let lines = fs::read_to_string(&place).expect("the file");
+        let (_, rest) = lines.split_once('\n').expect("more than a line");
+        write_own_file(home.folder(), FILE, rest.as_bytes()).expect("the first line goes");
+        let start = AT + 1000;
+        let (once, said) = opened(&home, start);
+        assert!(said, "the daemon says that the file is not whole");
+        let before = |made, n| once.before(id(made, n), &brief(), at(start));
+        assert!(matches!(before(AT, 1), Before::NotWhole(_)), "{event:?}");
+        assert!(matches!(before(AT, 3), Before::NotWhole(_)), "{event:?}");
+        assert!(!matches!(before(AT, 2), Before::New), "{event:?}");
+    }
+}
+
+/// Where the clock was set back before a start that finds no file, the id of a command of before may have
+/// been made after that start. Up to the newest command of the log none runs, a new one neither, at that start
+/// and at the next, for a day at most. Where that one is further ahead new commands run, and one that was
+/// made by then is not said to be undone.
+#[test]
+fn a_command_of_a_lost_file_runs_no_second_time_where_the_clock_was_set_back() {
+    let day = 24 * HOUR;
+    for (last, holds) in [
+        (AT - 1, false),
+        (AT + 120_000, true),
+        (AT + day, true),
+        (AT + day + 1, false),
+    ] {
+        let home = home("once-set-back");
+        let mut says = true;
+        for start in [AT, AT + 1000] {
+            let acted = || Acted::Last(Some(at(last)));
+            let (once, said) = Once::open(home.folder(), at(start), acted);
+            let until = said.as_ref().map(|said| said.contains("before 20"));
+            assert_eq!(until, says.then_some(holds), "{last}: {said:?}");
+            says = false;
+            let before = |made, now| once.before(id(made, 1), &brief(), at(now));
+            let to = if holds { last } else { AT - 1 };
+            assert_eq!(before(AT - 1, start), Before::NotWhole(at(to)));
+            if holds {
+                assert_eq!(before(AT + 500, start), Before::NotWhole(at(last)));
+                assert_eq!(before(last, last), Before::NotWhole(at(last)));
+                assert_eq!(before(last + 1, last + 1), Before::New);
+            } else {
+                assert_eq!(before(AT + 500, start), Before::New);
+            }
+            if last > AT + day {
+                assert_eq!(before(last, start), Before::Lost(at(last)));
+                assert_eq!(before(last + 1, start), Before::Ahead);
+            }
+        }
+    }
+}
+
+/// A file that a start could not read, as where another program held it for a moment, is read on the tick, and
+/// what it says counts from then on. One that is gone by then waits for the next start.
+#[test]
+fn a_file_that_did_not_read_at_the_start_is_read_on_the_tick() {
+    let home = home("once-later");
+    let place = home.folder().join(FILE);
+    let [done, new] = [id(AT, 1), id(AT, 2)];
+    let once = whole(&home, AT);
+    began(&once, done, AT, 1);
+    once.ends(done, Some(event(1))).expect("the end is written");
+    let bytes = fs::read(&place).expect("the file");
+    fs::remove_file(&place).expect("the file goes");
+    fs::create_dir(&place).expect("a folder at its place");
+    let (once, said) = opened(&home, AT);
+    assert!(said, "the daemon says that the file does not read");
+    assert_eq!(once.tidies(at(AT)), None, "it does not read yet");
+    fs::remove_dir(&place).expect("the folder goes");
+    assert_eq!(once.tidies(at(AT)), None, "there is no file");
+    assert_eq!(once.before(done, &brief(), long_after()), Before::Unread);
+    assert!(once.begins(new, &brief(), at(AT), random(2)).is_err());
+    write_own_file(home.folder(), FILE, &bytes).expect("the file is back");
+    let said = once.tidies(at(AT)).expect("the log says that it reads");
+    assert!(said.contains("reads now"), "{said}");
+    assert_eq!(once.tidies(at(AT)), None, "it is said once");
+    let took = Before::Took(event(1));
+    assert_eq!(once.before(done, &brief(), long_after()), took);
+    assert_eq!(once.before(new, &brief(), long_after()), Before::New);
+    began(&once, new, AT, 2);
+    let after = whole(&home, AT);
+    assert_eq!(after.before(done, &brief(), long_after()), took);
+    assert_eq!(after.before(new, &brief(), long_after()), Before::Unsaid);
 }
 
 /// A command is dropped once it came more than a day ago and its id was made more than a day ago, never
@@ -544,6 +667,7 @@ fn a_file_that_goes_or_changes_while_the_daemon_runs_takes_nothing_more() {
             assert_eq!(once.before(id, &brief(), long_after()), before);
         }
         assert!(once.ends(first, None).is_err());
+        assert!(!once.writes_again(), "nothing before the next start");
         assert_eq!(place.exists(), !goes, "it is left as it is");
     }
 }

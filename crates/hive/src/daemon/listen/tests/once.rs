@@ -8,16 +8,20 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
 use hive_api::contract::cursor::AnyUuid;
 use hive_api::contract::resource::Resource;
 use hive_api::server::Asking;
+use hive_core::actor::Actor;
 use hive_core::clock::draw;
-use hive_core::event::session::Launched;
+use hive_core::event::session::{Ended, Interrupted, Launched};
 use hive_core::event::{Data, Event, EventFields, EventId, Source};
-use hive_core::id::AgentId;
+use hive_core::id::{AgentId, PersonId};
+use hive_core::spine::EndCause;
 use hive_store::contract::{Appended, StoreError};
 use hive_testkit::mock_api::golden::GoldenLog;
 
 use super::*;
 use crate::daemon::hub::testing::{COMMITS, Cutting, DROPPED, NOT_COMMITTED, hub_with};
-use crate::daemon::once::{FILE, MADE_AHEAD, NOT_WHOLE, NOT_WRITTEN, Once, UNREAD, UNSAID};
+use crate::daemon::once::{
+    Acted, FILE, MADE_AHEAD, NOT_WHOLE, NOT_WRITTEN, NOT_YET, Once, STOP_BY_HAND, UNREAD, UNSAID,
+};
 use crate::daemon::parts::Serve;
 use crate::daemon::served::{Command, Decided, Reply, Sent, Serving};
 
@@ -114,29 +118,41 @@ fn text() -> String {
 
 /// The text of the event that says that Hive launched a session.
 fn launched() -> String {
+    let data = Data::SessionLaunched(Launched {
+        rotation: None,
+        carry: None,
+        continues: None,
+    });
+    of_the_session(AT, Source::Hive, None, data)
+}
+
+/// The text of the event `data` of that session, which `source` gave at `millis`.
+fn of_the_session(millis: i64, source: Source, actor: Option<Actor>, data: Data) -> String {
     let at = Timestamp::from_unix_millis(AT).expect("a time");
+    let gave = Timestamp::from_unix_millis(millis).expect("a time");
     let event = Event::new(EventFields {
-        id: EventId::new(at, [1; RANDOM_BYTES]),
-        at,
+        id: EventId::new(gave, [1; RANDOM_BYTES]),
+        at: gave,
         node: NodeId::new(at, [2; RANDOM_BYTES]),
-        source: Source::Hive,
+        source,
         run: Some(RunId::new(at, [3; RANDOM_BYTES])),
         agent: Some(AgentId::new(at, [4; RANDOM_BYTES])),
         session: Some(SessionId::new(at, [5; RANDOM_BYTES])),
         turn: None,
-        actor: None,
-        data: Data::SessionLaunched(Launched {
-            rotation: None,
-            carry: None,
-            continues: None,
-        }),
+        actor,
+        data,
     });
     serde_json::to_string(&event.expect("an event")).expect("its text")
 }
 
 /// The id of the command `n`.
 fn id(n: u64) -> String {
-    let at = Timestamp::from_unix_millis(AT).expect("a time");
+    made_at(AT, n)
+}
+
+/// The id of the command `n` that a client made at `millis`.
+fn made_at(millis: i64, n: u64) -> String {
+    let at = Timestamp::from_unix_millis(millis).expect("a time");
     let drawn = draw(&SimulatedClock::new(at), &SeededEntropy::new(n)).expect("a draw");
     drawn.uuid().to_string()
 }
@@ -214,10 +230,16 @@ fn a_command_that_acts_is_answered_as_before_after_a_start_again() {
 }
 
 /// Where the file does not take the command, it is refused and nothing is done. Where it did not read at
-/// the start, the refusal does not say that nothing was done before. The log of the daemon says why.
+/// the start, the refusal does not say that nothing was done before. That of a stop says how the session is
+/// ended by hand. The log of the daemon says why.
 #[test]
 fn a_command_that_the_file_does_not_take_does_nothing() {
-    for (at_the_start, code, words) in [(true, 500, UNREAD), (false, 422, NOT_WRITTEN)] {
+    let stop_of = "/v1/sessions/019af463-8f9b-7001-8203-040506070809/stop";
+    for (at_the_start, code, words, path) in [
+        (true, 500, UNREAD, PATHS[0]),
+        (false, 422, NOT_WRITTEN, PATHS[0]),
+        (false, 422, NOT_WRITTEN, stop_of),
+    ] {
         let home = TestHome::new("acts-unwritten").expect("a home of the test");
         let blocks = || fs::create_dir(home.folder().join(FILE)).expect("a folder at its place");
         if at_the_start {
@@ -229,9 +251,10 @@ fn a_command_that_the_file_does_not_take_does_nothing() {
         if !at_the_start {
             blocks();
         }
-        let (status, body) = sent(&started, PATHS[0], &id(1), BODY);
+        let (status, body) = sent(&started, path, &id(1), BODY);
         assert_eq!(status, code, "{body}");
         assert!(body.contains(words), "{body}");
+        assert_eq!(body.contains(STOP_BY_HAND), path == stop_of, "{body}");
         assert_eq!(ran(&count), 0);
         stop(started).expect("the daemon stops");
         let said = queue.taken();
@@ -268,6 +291,58 @@ fn a_command_of_before_a_start_that_finds_no_file_is_not_done_again() {
     let said = queue.taken();
     let of_file = said.lines().filter(|line| line.contains(FILE)).count();
     assert_eq!(of_file, 1, "{said:?}");
+}
+
+/// Where the clock was set back before such a start, a command of before is not done again though its id was
+/// made after that start, and no new one is done, up to the newest event by which Hive recorded one. The answer
+/// says until when. A time that a harness stated counts for nothing.
+#[test]
+fn no_command_runs_after_a_lost_file_until_the_clock_is_past_the_newest_one() {
+    let home = TestHome::new("acts-set-back").expect("a home of the test");
+    let drawn = |n| draw(&SimulatedClock::new(Timestamp::MIN), &SeededEntropy::new(n));
+    let person = drawn(3).expect("a draw").id(PersonId::new);
+    let interrupted = Data::SessionInterrupted(Interrupted {});
+    let ended = Data::SessionEnded(Ended {
+        cause: EndCause::Closed {},
+        harness_id: None,
+    });
+    let by = Some(Actor::Person { person });
+    for (n, text) in [
+        (1, launched()),
+        (
+            2,
+            of_the_session(AT + 60_000, Source::Hive, by, interrupted),
+        ),
+        (3, of_the_session(AT + 3_600_000, Source::Hook, None, ended)),
+    ] {
+        // A daemon of its own for each: the part that a test puts in first answers every command.
+        let before = started_by(&home, Diagnostics::new().0, 10 + n);
+        acts(&before, Does::Records(text));
+        let answer = sent(&before, PATHS[0], &id(n), BODY);
+        assert_eq!(answer.0, 202, "{n}: {}", answer.1);
+        stop(before).expect("the daemon stops");
+    }
+    fs::remove_file(home.folder().join(FILE)).expect("the file goes");
+
+    let back = Timestamp::from_unix_millis(AT - 120_000).expect("a time");
+    let clock = Arc::new(SimulatedClock::new(back));
+    let second = started_at(&home, Diagnostics::new().0, 8, Arc::clone(&clock));
+    let count = acts(&second, Does::Records(text()));
+    let until = Timestamp::from_unix_millis(AT + 60_000).expect("a time");
+    for id in [id(1), made_at(AT - 120_000, 9)] {
+        let (status, body) = sent(&second, PATHS[0], &id, BODY);
+        assert_eq!(status, 500, "{body}");
+        assert!(body.contains(NOT_YET), "{body}");
+        assert!(body.contains(&until.to_string()), "{body}");
+    }
+    assert_eq!(ran(&count), 0);
+    clock.advance(hive_core::time::Duration::from_millis(180_001).expect("a span"));
+    let (status, body) = sent(&second, PATHS[0], &id(1), BODY);
+    assert_eq!(status, 500, "{body}");
+    assert!(body.contains(NOT_WHOLE), "{body}");
+    let new = sent(&second, PATHS[0], &made_at(AT + 60_001, 9), BODY);
+    assert_eq!((new.0, ran(&count)), (202, 1), "{}", new.1);
+    stop(second).expect("the daemon stops");
 }
 
 /// A command that its part refuses at once, as a stop of a session that is gone since, is answered as it
@@ -318,6 +393,8 @@ fn an_end_that_the_file_does_not_take_is_said() {
     let of_file = said.lines().filter(|line| line.contains(FILE)).count();
     assert_eq!(of_file, 1, "{said:?}");
     assert!(said.contains(&id(1)), "{said:?}");
+    let from = "From the next start on it is not known";
+    assert!(said.contains(from) && !said.contains("again"), "{said:?}");
     assert_eq!(sent(&started, PATHS[0], &id(1), BODY), answer);
     assert_eq!(sent(&started, PATHS[0], &id(2), BODY).0, 500);
     assert_eq!(ran(&count), 1);
@@ -368,7 +445,7 @@ fn a_command_that_the_file_may_have_named_is_not_done() {
     let home = TestHome::new("acts-broken").expect("a home of the test");
     let at = Timestamp::from_unix_millis(AT).expect("a time");
     let drawn = |n| draw(&SimulatedClock::new(at), &SeededEntropy::new(n)).expect("a draw");
-    let (once, _) = Once::open(home.folder(), at, || false);
+    let (once, _) = Once::open(home.folder(), at, || Acted::Never);
     let lost = AnyUuid(drawn(2).uuid());
     once.begins(lost, &Sent::of(PATHS[0], BODY), at, [5; RANDOM_BYTES])
         .expect("the file takes it");
