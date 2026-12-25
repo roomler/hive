@@ -319,24 +319,42 @@ pub(crate) mod testing {
 
     /// Takes from this process the right to debug, where it holds it: with that right, which a process
     /// of an administrator may have switched on, Windows opens every process and asks no access list,
-    /// so a test of one that shows no memory ([`shows_no_memory`]) needs a process without it. The
-    /// right is switched off for as long as the process of the test runs, and never on. Where that
-    /// fails, the test fails here, as it would say nothing of the daemon.
+    /// so a test of one that shows no memory ([`shows_no_memory`]) needs a process without it.
+    #[cfg(windows)]
+    pub(crate) fn without_the_right_to_debug() {
+        without_the_right(windows_sys::Win32::Security::SE_DEBUG_NAME);
+    }
+
+    /// Takes from this process the rights to back up and to restore, where it holds them: with the first
+    /// one, which a process of an administrator may have switched on, Windows lists a folder whatever its
+    /// access list denies, and with the second it changes what lies in one. So a test of a folder that lets
+    /// nobody in needs a process without them.
+    #[cfg(windows)]
+    pub(crate) fn without_the_rights_past_a_folder() {
+        use windows_sys::Win32::Security::{SE_BACKUP_NAME, SE_RESTORE_NAME};
+
+        without_the_right(SE_BACKUP_NAME);
+        without_the_right(SE_RESTORE_NAME);
+    }
+
+    /// Takes from this process the right that Windows calls `name`, where it holds it. The right is
+    /// switched off for as long as the process of the test runs, and never on. Where that fails, the test
+    /// fails here, as it would say nothing of the daemon.
     #[cfg(windows)]
     #[allow(
         unsafe_code,
         reason = "the calls of Windows that switch a right of this process off, which the standard library does not give"
     )]
-    pub(crate) fn without_the_right_to_debug() {
+    fn without_the_right(name: windows_sys::core::PCWSTR) {
         use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
         use windows_sys::Win32::Foundation::{ERROR_NOT_ALL_ASSIGNED, ERROR_SUCCESS, HANDLE, LUID};
         use windows_sys::Win32::Security::{
-            AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_DEBUG_NAME,
+            AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
             TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
         };
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-        const KEPT: &str = "this test needs a process without the right to debug, with which Windows refuses it the memory of no process, and the right was not taken away: ";
+        const KEPT: &str = "this test needs a process without a right that passes over access lists, and the right was not taken away: ";
 
         let mut token: HANDLE = std::ptr::null_mut();
         // SAFETY: the handle of this process needs no close, and the place of the token is one of
@@ -347,16 +365,15 @@ pub(crate) mod testing {
         assert_ne!(opened, 0, "{KEPT}{}", io::Error::last_os_error());
         // SAFETY: Windows opened the handle for this call to close, once.
         let token = unsafe { OwnedHandle::from_raw_handle(token) };
-        let mut debug = LUID::default();
+        let mut right = LUID::default();
         // SAFETY: the name is a text of the library that ends in a zero, and the place of the
         // answer is one of its own.
-        let found =
-            unsafe { LookupPrivilegeValueW(std::ptr::null(), SE_DEBUG_NAME, &raw mut debug) };
+        let found = unsafe { LookupPrivilegeValueW(std::ptr::null(), name, &raw mut right) };
         assert_ne!(found, 0, "{KEPT}{}", io::Error::last_os_error());
         let off = TOKEN_PRIVILEGES {
             PrivilegeCount: 1,
             Privileges: [LUID_AND_ATTRIBUTES {
-                Luid: debug,
+                Luid: right,
                 Attributes: 0,
             }],
         };

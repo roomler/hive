@@ -647,7 +647,7 @@ pub(super) fn held(file: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// A file that another program holds open stays as it is and is told as left, however many passes come,
+/// A file that another program holds open stays as it is and is told each time, however many passes come,
 /// and no copy of it is left beside it. The files behind it are searched all the same, and what lies
 /// there too long goes. The first pass after the other program let go of it takes it up.
 #[test]
@@ -662,16 +662,20 @@ fn a_file_that_another_program_holds_is_left_with_no_copy_of_it() {
         HELD.set(Some(name.to_owned()));
         for _ in 0..3 {
             let drained = by(&sanitizer, NOW, |asides| spool.pass(asides));
-            let left = [(
+            let told = [(
                 spool.folder.join(UNREAD).join(name),
                 io::ErrorKind::PermissionDenied,
             )];
-            assert_eq!(drained.left, left);
+            // A torn one goes unsearched, so it is not one that was refused and kept.
+            assert_eq!([&*drained.kept, &*drained.left].concat(), told);
             assert_eq!(spool.names(), [name, "masked-b-free.hook"]);
         }
         HELD.set(None);
         let drained = by(&sanitizer, NOW, |asides| spool.pass(asides));
-        assert!(drained.left.is_empty(), "{drained:?}");
+        assert!(
+            drained.kept.is_empty() && drained.left.is_empty(),
+            "{drained:?}"
+        );
         let aside = spool.aside();
         assert!(aside.iter().all(|(name, _)| name.starts_with(MASKED)));
         assert!(aside.iter().all(|(_, bytes)| !holds(bytes, VALUE)));
