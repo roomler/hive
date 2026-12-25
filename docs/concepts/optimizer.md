@@ -36,7 +36,7 @@ Where a harness reports this breakdown itself, the adapter uses it. Otherwise Hi
 
 | Finding | How it is found | Needs a model? |
 |---|---|---|
-| **stale reference**: a path, command, flag or function that no longer exists | checked against the repository | no |
+| **stale reference**: a path, command or function that the repository held and holds no more | checked against the index and the history of the repository | no |
 | **duplicate**: the same rule in two instruction files that one session loads, or twice in one | text comparison | no |
 | **cache breaker**: a date, a counter or an id in an early layer, behind words that say that it moves | pattern | no |
 | **unused**: a skill never loaded, an MCP server whose tools were never called, a memory entry that never applied | events, of which a loaded skill and what a session was given are [not kinds yet](event.md#what-no-kind-holds-yet) | no |
