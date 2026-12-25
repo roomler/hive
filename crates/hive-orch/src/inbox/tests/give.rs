@@ -7,6 +7,7 @@ use hive_store::log::fold::{Group, Parted as _};
 use serde_json::{Value, json};
 
 use super::super::give::{Give, gives};
+use super::super::record::REWAITED;
 use super::ends::{finished, of_worker};
 use super::streamed::{body, by_stream, says, with};
 use super::*;
@@ -16,10 +17,15 @@ const CALL: &str = "toolu-1";
 
 /// The bodies of Hive's own words for the options of a permission, by the hash of the words.
 const ALLOW: &str = "sha256:410083735735a10e658a19edd1704e606c9dd112e225825b63fafeded766c8b9";
-const DENY: &str = "sha256:3026a0ca485e5831657ba0120fa8dd66b3425427bfb0a2be0db743e2305cc7c5";
+pub(super) const DENY: &str =
+    "sha256:3026a0ca485e5831657ba0120fa8dd66b3425427bfb0a2be0db743e2305cc7c5";
+
+/// The body of the word by which a question of a session takes an answer.
+pub(super) const ANSWER: &str =
+    "sha256:0db52f4076c082518412afd3dd3576e2cb0c63703fd7fed5e23ade60efef31d9";
 
 /// A body by its text.
-fn named(body: &str) -> BodyRef {
+pub(super) fn named(body: &str) -> BodyRef {
     BodyRef::try_from(body.to_owned()).expect("a reference")
 }
 
@@ -37,7 +43,7 @@ fn asks_at(minute: i64, request: EventId, place: At, options: usize) -> String {
 }
 
 /// The same raise with an option for each of `words`, and with the body 9 as its question.
-fn asks_with(minute: i64, request: EventId, place: At, words: &[BodyRef]) -> String {
+pub(super) fn asks_with(minute: i64, request: EventId, place: At, words: &[BodyRef]) -> String {
     let options: Vec<Value> = (words.iter().zip(20..))
         .map(|(words, then)| json!({"text": words, "then": body(then)}))
         .collect();
@@ -295,7 +301,109 @@ fn a_yes_stands_on_the_word_for_it_in_every_raise() {
     assert_eq!(of(&[raise(3, 2), raise(2, 2)], 0), [Allow], "said twice");
     let turned = [named(DENY), named(ALLOW)];
     let turned = asks_with(2, request, At::Turn(1, 1), &turned);
-    assert_eq!(of(&[turned], 0), [], "the other way round");
+    assert_eq!(
+        of(std::slice::from_ref(&turned), 0),
+        [],
+        "the other way round"
+    );
+    assert_eq!(of(&[turned, raise(3, 2)], 0), [], "said by the later alone");
+}
+
+/// The answer to a question goes in where it holds words of the person, and its refusal as any no. An answer
+/// that holds no words says nothing to the question, a standing rule's among them, and where one raise of the
+/// item offered a yes and another the answer, neither was chosen for certain.
+#[test]
+fn the_answer_to_a_question_goes_in_where_it_holds_words() {
+    let request = request_id(1, 1, 1, Some(CALL));
+    let raise = |minute, first: &str| {
+        asks_with(
+            minute,
+            request,
+            At::Turn(1, 1),
+            &[named(first), named(DENY)],
+        )
+    };
+    let says = |by, choice: u32, words: Option<BodyRef>| {
+        let data = json!({"item": item(1), "choice": choice, "text": words});
+        text(
+            event_id(5, 101),
+            5,
+            At::Turn(1, 1),
+            by,
+            "needs_you.answered",
+            data,
+        )
+    };
+    let of = |raises: &[String], answer: String| -> Vec<_> {
+        let log = with(&with(&asked(2)[..2], raises), &[answer]);
+        check_order_of_arrival(store, Inbox::new, Clone::clone, &log);
+        let gives = gives(&inbox_of(&log));
+        gives
+            .into_iter()
+            .map(|give| (give.verdict, give.chosen))
+            .collect()
+    };
+    let (question, permission) = (raise(2, ANSWER), raise(3, ALLOW));
+    let one = std::slice::from_ref(&question);
+    assert_eq!(
+        of(one, says(person(), 0, Some(body(30)))),
+        [(Allow, named(ANSWER))]
+    );
+    assert_eq!(of(one, says(person(), 1, None)), [(Deny, named(DENY))]);
+    assert_eq!(
+        of(one, says(person(), 0, None)),
+        [],
+        "a yes answers nothing"
+    );
+    assert_eq!(
+        of(one, says(rule(), 0, None)),
+        [],
+        "a rule answers no question"
+    );
+    let both = [question, permission.clone()];
+    assert_eq!(of(&both, says(person(), 0, Some(body(30)))), []);
+    // Words that came beside a yes reach nobody, and the yes stands.
+    let yes = of(&[permission], says(person(), 0, Some(body(30))));
+    assert_eq!(yes, [(Allow, named(ALLOW))]);
+}
+
+/// The first raise of an item names its request, so the end of another request, which a later raise names,
+/// takes no answer out, and that of its own does, in whatever order the two raises come.
+#[test]
+fn the_first_raise_of_an_item_names_its_request() {
+    let own = request_id(1, 1, 1, Some(CALL));
+    let other = request_id(1, 1, 1, Some("toolu-2"));
+    let log = [
+        launched(0, 1),
+        by_stream(&requested(1, 1, (1, 1), Some(CALL), "Bash")),
+        by_stream(&requested(1, 1, (1, 2), Some("toolu-2"), "Bash")),
+        asks_at(2, own, At::Turn(1, 1), 2),
+        asks_at(3, other, At::Turn(1, 1), 2),
+        answered(4, 1, person(), 0),
+    ];
+    check_order_of_arrival(store, Inbox::new, Clone::clone, &log);
+    for (what, turn, held) in [("the other's", 2, 1), ("its own", 1, 0)] {
+        let ended = with(&log, &[turn_ended(5, (1, turn))]);
+        assert_eq!(inbox_of(&ended).answered_held(), held, "{what}");
+        check_order_of_arrival(store, Inbox::new, Clone::clone, &ended);
+    }
+}
+
+/// The end of a turn looks at the answers to its own requests alone, however many others wait, since each
+/// end comes by there.
+#[test]
+fn the_end_of_a_turn_looks_at_its_own_requests_alone() {
+    let log = with(&asked(2), &[answered(3, 1, person(), 0)]);
+    let looked = |log: &[String]| {
+        let before = REWAITED.with(std::cell::Cell::get);
+        inbox_of(log);
+        REWAITED.with(std::cell::Cell::get) - before
+    };
+    let without = looked(&log);
+    for (what, turn, more) in [("another turn", 2, 0), ("its own", 1, 1)] {
+        let ended = with(&log, &[turn_ended(5, (1, turn))]);
+        assert_eq!(looked(&ended) - without, more, "{what}");
+    }
 }
 
 /// The index of what was answered depends only on the set of events, also where the request comes after

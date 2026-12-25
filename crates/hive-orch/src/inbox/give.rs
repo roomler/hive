@@ -17,28 +17,29 @@
 //!   nothing where the item cannot show the call ([`PERMISSION_OPTIONS`]). So the last option refuses,
 //!   the first of two allows, and an answer in words alone, or an item with other options, gives
 //!   nothing.
+//! - A question of a session is a permission whose first option takes the words of the person
+//!   ([`is_question`](super::source::is_question)). That option gives the session those words and nothing
+//!   without them, so no standing rule, which writes none, answers a question.
 //! - What was granted is what the item showed. A yes carries the question of the item and the words of
 //!   the option, from which the daemon takes the call that the person read, so that the session is given
 //!   the yes only where it still asks for exactly that call.
-//! - A yes stands on Hive's own word for it. An answer names its option by the place alone, so each raise
-//!   of the item has to hold that word at that place. Where one holds another there, as a raise with the
-//!   refusal alone does, the answer may have chosen that one, and nothing is given.
-
-use std::fmt::Write as _;
+//! - A yes stands on Hive's own word for it, and so does the answer to a question. An answer names its
+//!   option by the place alone, so each raise of the item has to hold that word at that place. Where one
+//!   holds another there, as a raise with the refusal alone does, the answer may have chosen that one, and
+//!   nothing is given.
 
 use hive_core::body::BodyRef;
 use hive_core::event::EventId;
 use hive_core::event::permission::PermissionVerdict;
 use hive_core::id::{ExternalId, SessionId};
 use hive_core::needs::{NeedsYouId, NeedsYouKind};
-use sha2::{Digest as _, Sha256};
 
 use super::item::{Entry, Outcome};
 use super::record::Inbox;
-use super::source::PERMISSION_OPTIONS;
+use super::source::{PERMISSION_OPTIONS, QUESTION_OPTIONS, reads};
 use super::way::{Way, way};
 
-/// An answer to a permission that goes into the session that asked for it.
+/// An answer to a permission, or to a question of a session, that goes into the session that asked.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Give {
     /// The item.
@@ -51,7 +52,8 @@ pub struct Give {
     pub call: ExternalId,
     /// The tool of the call.
     pub tool: ExternalId,
-    /// What the answer says of the call.
+    /// What the answer says of the call. The words of the person to a question let the call run that asks it,
+    /// and stand in the answer that `record` records.
     pub verdict: PermissionVerdict,
     /// The question that the item asked, as a body.
     pub question: BodyRef,
@@ -82,10 +84,14 @@ fn give(inbox: &Inbox, entry: &Entry) -> Option<Give> {
     let place = usize::try_from(given.answer.choice?).ok()?;
     let options = &entry.raised.options;
     let verdict = verdict(place, options.len())?;
-    let mut raises = inbox.raises(entry.raised.id);
-    if verdict == PermissionVerdict::Allow
-        && !raises.all(|raised| (raised.options.get(place)).is_some_and(|said| allows(&said.text)))
-    {
+    let says = |own: &str| {
+        let mut raises = inbox.raises(entry.raised.id);
+        raises.all(|raised| (raised.options.get(place)).is_some_and(|said| reads(&said.text, own)))
+    };
+    let [(allow, _), _] = PERMISSION_OPTIONS;
+    let [(answer, _), _] = QUESTION_OPTIONS;
+    let lets_run = || says(allow) || (says(answer) && given.answer.text.is_some());
+    if verdict == PermissionVerdict::Allow && !lets_run() {
         return None;
     }
     Some(Give {
@@ -98,16 +104,6 @@ fn give(inbox: &Inbox, entry: &Entry) -> Option<Give> {
         question: entry.raised.question.clone(),
         chosen: options.get(place)?.text.clone(),
     })
-}
-
-/// Whether the words of an option are Hive's own for a yes. The store names a body by its hash.
-fn allows(text: &BodyRef) -> bool {
-    let [(allow, _), _] = PERMISSION_OPTIONS;
-    let mut own = String::from("sha256:");
-    for byte in Sha256::digest(allow) {
-        let _ = write!(own, "{byte:02x}");
-    }
-    text.as_str() == own
 }
 
 /// What the option at `place` of `options` says of the call, as the module says.

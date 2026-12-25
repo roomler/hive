@@ -127,6 +127,12 @@ pub const READS: &[&str] = &[
 /// The kind of a raise.
 const RAISED: &str = "needs_you.raised";
 
+#[cfg(test)]
+thread_local! {
+    /// How many items were looked at anew on this thread, for the tests of what an end looks at.
+    pub(super) static REWAITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The place of an event in the order of the inbox: its time, and then its id.
 pub type Key = (Timestamp, EventId);
 
@@ -1011,6 +1017,8 @@ impl Inbox {
     /// Puts an item in the index of what waits and in that of what was answered, or takes it out, as
     /// where it stands says.
     fn rewait(&mut self, item: NeedsYouId) {
+        #[cfg(test)]
+        REWAITED.with(|count| count.set(count.get() + 1));
         self.reexposed(item);
         let Some(parts) = self.items.get(&item) else {
             return;

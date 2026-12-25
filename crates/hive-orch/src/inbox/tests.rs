@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use super::due::{Due, due, next};
 use super::item::{Number, Outcome, State};
 use super::record::Inbox;
-use super::source::{Id, Idle, Question, Waits, done, permissions};
+use super::source::{Id, Idle, Question, Raise, Waits, done, permissions};
 
 mod again;
 mod answer;
@@ -808,6 +808,29 @@ fn hive_raises_an_item_for_each_request_that_waits() {
         (Some(session(1)), Some(turn(1)))
     );
     assert_eq!(raise.options.len(), 2);
+}
+
+/// As a question of the agent, the item of a request has the option that takes the words of the person in
+/// the place of the yes, and is the same item in all else. Hive recommends no answer.
+#[test]
+fn the_item_of_a_request_as_a_question_takes_words_in_the_place_of_the_yes() {
+    let inbox = inbox_of(&[requested(1, 1, (1, 1), Some("call-1"), "Ask")]);
+    let permission = permissions(&inbox).remove(0);
+    let question = permission.clone().as_question();
+    let words = |raise: &Raise| -> Vec<String> {
+        (raise.options.iter().map(|(text, _)| text.clone())).collect()
+    };
+    assert_eq!(words(&permission), ["allow", "deny"]);
+    assert_eq!(words(&question), ["answer", "deny"]);
+    assert_eq!(question.recommended, None);
+    let options = permission.options.clone();
+    assert_eq!(
+        Raise {
+            options,
+            ..question
+        },
+        permission
+    );
 }
 
 struct Idles(Vec<Idle>);
