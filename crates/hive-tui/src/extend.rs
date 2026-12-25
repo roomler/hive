@@ -121,6 +121,13 @@ pub trait Panel: Send {
         false
     }
 
+    /// What is said once the daemon took the call of [`PanelStep::Send`], under the name of the call, or
+    /// `None` for the words that the cockpit has for every call. Where the person left the panel before the answer
+    /// came, the cockpit says its own.
+    fn taken(&self) -> Option<&'static str> {
+        None
+    }
+
     /// What a key does. Esc closes every panel before it reaches this.
     fn on_key(&mut self, key: Key) -> PanelStep;
 
