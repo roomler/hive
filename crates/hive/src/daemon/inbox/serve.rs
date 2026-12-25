@@ -487,11 +487,9 @@ fn view(
             State::Expired { .. } => ItemState::Expired,
             State::Withdrawn { .. } => ItemState::Withdrawn,
         },
-        answer: entry.answer().map(|given| AnswerInForce {
-            event: given.event,
-            by: given.answer.by.clone(),
-            at: given.answer.at,
-            choice: given.answer.choice,
+        answer: entry.answer().map(|given| {
+            let answer = &given.answer;
+            AnswerInForce::new(given.event, answer.by.clone(), answer.at, answer.choice)
         }),
         aside_until: entry
             .deferred
