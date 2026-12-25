@@ -63,6 +63,7 @@ use hive_rules::contract::{
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::value::{RawValue, to_raw_value};
 
+pub mod launch;
 pub mod record;
 pub mod worker;
 

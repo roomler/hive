@@ -187,7 +187,7 @@ fn run_of(standing: &Standing) -> Option<RunId> {
 }
 
 /// The event of a reached budget.
-fn reached(standing: &Standing, zone: &Zone) -> Reached {
+pub(super) fn reached(standing: &Standing, zone: &Zone) -> Reached {
     Reached {
         budget: match standing.budget.place {
             Place::Run(_) => BudgetPlace::Run {},

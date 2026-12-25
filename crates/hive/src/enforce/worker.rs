@@ -103,6 +103,7 @@ use hive_claude::versions::worker::NAMES;
 use hive_core::cost::Money;
 use hive_core::event::budget::BudgetWork;
 use hive_core::event::placement::{Chosen, Decided, Level};
+use hive_core::id::ProjectId;
 use hive_core::placement::{AccountRef, DialSetting, Tier, TierSource};
 use hive_core::time::Timestamp;
 use hive_registry::problem::{Code, Problem};
@@ -132,6 +133,39 @@ const CLOUDED: &str = "its call runs it in the cloud, where nobody can count wha
 /// What the coordinator does in its place.
 const HERE: &str =
     "The same call without the isolation remote asks for a worker here, which each budget counts.";
+
+/// Who reads the words about a budget, and so how they name the person.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Reader {
+    /// The coordinator, whose worker does not start.
+    Coordinator,
+    /// The person, whose launch does not.
+    Person,
+}
+
+impl Reader {
+    /// The person at the start of a sentence and inside one, and what the person does: changes a budget,
+    /// and gives a price.
+    fn person(self) -> [&'static str; 4] {
+        match self {
+            Self::Coordinator => ["The person", "the person", "changes", "gives"],
+            Self::Person => ["You can", "you can", "change", "give"],
+        }
+    }
+}
+
+/// What the words about a budget are made of, for a worker and for a launch (`super::launch`) alike.
+#[derive(Clone, Copy)]
+pub(super) struct About<'a> {
+    pub(super) reader: Reader,
+    /// The project of the work.
+    pub(super) project: ProjectId,
+    /// What its files say ([`Known::files`]).
+    pub(super) files: &'a [Limited],
+    pub(super) limits: &'a Limits<'a>,
+    /// Whose price is taken for a model ([`Known::price_by`]).
+    pub(super) price_by: &'a dyn Fn(&DialSetting) -> Option<DialSetting>,
+}
 
 /// The model and the effort that Hive wrote in the definition of a worker's type.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -189,6 +223,17 @@ pub struct Known<'a> {
 }
 
 impl Known<'_> {
+    /// What the words about its budgets are made of.
+    fn about(&self) -> About<'_> {
+        About {
+            reader: Reader::Coordinator,
+            project: self.request.project,
+            files: self.files,
+            limits: self.limits,
+            price_by: self.price_by,
+        }
+    }
+
     /// Why the placement of the worker is advised at each level and never applied, in words that follow
     /// the advice, or `None` where the call can be the one of its tier.
     fn only_advised(&self) -> Option<&'static str> {
@@ -404,7 +449,7 @@ impl Asks<'_> {
         let standing = self.in_the_cloud()?;
         let text = format!(
             "Hive starts no worker here: {CLOUDED}, and {} holds this work. {HERE}",
-            of(self.known, standing)
+            of(&self.known.about(), standing)
         );
         (self.known.level == Level::Enforce).then(|| self.stops(text, None))
     }
@@ -415,29 +460,12 @@ impl Asks<'_> {
         self.holding.standing.first().filter(|_| self.known.cloud)
     }
 
-    /// The problems of the project files where the limits are not known, each once: of the files that the
-    /// tree of the projects leaves out, since they disagree with another one or name a parent that none
-    /// declares, and of those that do not read.
+    /// The problems of the project files where the limits are not known ([`apart`]).
     fn problems(&self) -> (Vec<&Problem>, Vec<&Problem>) {
-        let problems = match self.known.limits.line {
-            Line::Unread { problems, .. } => problems,
-            Line::Read(_) => &[],
-        };
-        let mut once: Vec<&Problem> = Vec::new();
-        for one in problems {
-            if !once
-                .iter()
-                .any(|known| (&known.file, known.code) == (&one.file, one.code))
-            {
-                once.push(one);
-            }
+        match self.known.limits.line {
+            Line::Unread { problems, .. } => apart(problems),
+            Line::Read(_) => (Vec::new(), Vec::new()),
         }
-        once.into_iter().partition(|one| {
-            matches!(
-                one.code,
-                Code::DuplicateId | Code::DuplicateName | Code::UnknownParent
-            )
-        })
     }
 
     /// Why nobody knows the routes of the project ([`Known::router`]).
@@ -559,7 +587,7 @@ impl Asks<'_> {
             let clouded = self.in_the_cloud().map(|standing| {
                 format!(
                     "But {CLOUDED}, and {} holds this work. {HERE}",
-                    of(self.known, standing)
+                    of(&self.known.about(), standing)
                 )
             });
             for more in [clouded, self.unasked()].into_iter().flatten() {
@@ -570,41 +598,14 @@ impl Asks<'_> {
         outcome
     }
 
-    /// The sentence that says whose price was taken for a model, and why, or `None` where it has its own or
-    /// nobody knows any.
+    /// [`weighed_by`] of a model.
     fn weighed_by(&self, model: &DialSetting) -> Option<String> {
-        let by = (self.known.price_by)(model)?;
-        let (model, by) = (model.as_str(), by.as_str());
-        Some(if NAMES.contains(&model) {
-            format!(
-                " Nobody can say which model {model} gives here, so it is weighed at the price of {by}."
-            )
-        } else {
-            format!(
-                " The model {model} has no price, so it is weighed at the price of {by} until it has one."
-            )
-        })
+        weighed_by(&self.known.about(), model)
     }
 
-    /// The same of the model of the tier that the rules gave, where a budget holds the tier for what it
-    /// costs, or nothing. A budget that is reached holds it whatever it costs.
+    /// [`weighed_tier`] of the tier that the rules gave.
     fn weighed_tier(&self, bound: &Bound) -> String {
-        let Some(model) = self.of_tier.as_ref().filter(|_| !bound.standing.reached()) else {
-            return String::new();
-        };
-        let name = model.as_str();
-        // The router takes a short name for the family, also where the call would give one model of it.
-        let of_name = NAMES.contains(&name).then(|| (self.known.price_by)(model));
-        match of_name {
-            Some(by) => by.map(|by| {
-                format!(
-                    " The tier names its model as {name} alone, so it is weighed at the price of {}.",
-                    by.as_str()
-                )
-            }),
-            None => self.weighed_by(model),
-        }
-        .unwrap_or_default()
+        weighed_tier(&self.known.about(), self.of_tier.as_ref(), bound)
     }
 
     /// The outcome of a worker that the router placed.
@@ -695,7 +696,7 @@ impl Asks<'_> {
             let outcome = self.refuses(bound, Some(tier), left_out);
             return outcome.saying(&weighed);
         }
-        let why = why(self.known, bound, Some(tier)) + &weighed;
+        let why = why(&self.known.about(), bound, Some(tier)) + &weighed;
         let text = format!("The router would start no worker here: {why}");
         self.goes_on(text, None, Some(tier), Some(&why))
     }
@@ -712,7 +713,7 @@ impl Asks<'_> {
             ..self.stops(
                 format!(
                     "Hive starts no worker here: {}",
-                    why(self.known, bound, tier)
+                    why(&self.known.about(), bound, tier)
                 ),
                 refusal.map(|refusal| Record::Refused(Box::new(refusal))),
             )
@@ -762,7 +763,10 @@ impl Asks<'_> {
             (None, Ok(other)) => format!("A {other}."),
             (None, Err(why)) => why,
         };
-        let (of, spent) = (of(self.known, standing), spent(self.known, standing));
+        let (of, spent) = (
+            of(&self.known.about(), standing),
+            spent(&self.known.about(), standing),
+        );
         let text = format!(
             "Hive starts no worker here: {leaves}, so {of} does not let it through, {spent}. {cure}"
         );
@@ -793,8 +797,8 @@ impl Asks<'_> {
         };
         let why = match bound.cure {
             Cure::Price => return Err("The person gives the models a price.".to_owned()),
-            Cure::Wait => why_it_waits(self.known, &bound),
-            Cure::Cap => why(self.known, &bound, None),
+            Cure::Wait => why_it_waits(&self.known.about(), &bound),
+            Cure::Cap => why(&self.known.about(), &bound, None),
         };
         let model = cheapest.and_then(|name| self.of_name(name));
         let weighed = model.and_then(|model| self.weighed_by(&model));
@@ -809,7 +813,7 @@ impl Asks<'_> {
         if self.known.level == Level::Enforce && self.known.only_advised().is_none() {
             return self.stops_for_now(bound).saying(&self.weighed_tier(bound));
         }
-        let why = why_it_waits(self.known, bound) + &self.weighed_tier(bound);
+        let why = why_it_waits(&self.known.about(), bound) + &self.weighed_tier(bound);
         let text = format!("The router would start no worker here yet: {why}");
         self.goes_on(text, None, Some(tier), Some(&why))
     }
@@ -819,7 +823,7 @@ impl Asks<'_> {
     fn stops_for_now(&self, bound: &Bound) -> Outcome {
         let reason = format!(
             "Hive starts no worker here yet: {} That money is free again as that work spends it or ends, so ask again when a worker has finished and not at once, or the person changes the budget.",
-            why_it_waits(self.known, bound)
+            why_it_waits(&self.known.about(), bound)
         );
         Outcome {
             since: bound.standing.held.map(|held| held.since),
@@ -902,6 +906,26 @@ impl Asks<'_> {
     }
 }
 
+/// The problems of project files, each once: of the files that the tree of the projects leaves out, since
+/// they disagree with another one or name a parent that none declares, and of those that do not read.
+pub(super) fn apart(problems: &[Problem]) -> (Vec<&Problem>, Vec<&Problem>) {
+    let mut once: Vec<&Problem> = Vec::new();
+    for one in problems {
+        if !once
+            .iter()
+            .any(|known| (&known.file, known.code) == (&one.file, one.code))
+        {
+            once.push(one);
+        }
+    }
+    once.into_iter().partition(|one| {
+        matches!(
+            one.code,
+            Code::DuplicateId | Code::DuplicateName | Code::UnknownParent
+        )
+    })
+}
+
 /// The record of a decision at a level, with what it was held to.
 fn decided(placed: &Placed, level: Level, zone: &Zone) -> Option<Record> {
     let decided = placed.decision.clone().record(level).ok()?;
@@ -909,8 +933,49 @@ fn decided(placed: &Placed, level: Level, zone: &Zone) -> Option<Record> {
     Some(Record::Decided(Box::new(decided)))
 }
 
-/// Why the router has no tier for a worker, for the coordinator.
-fn nowhere(why: &NoPlacement) -> String {
+/// The sentence that says whose price was taken for a model, and why, or `None` where it has its own or
+/// nobody knows any.
+fn weighed_by(about: &About<'_>, model: &DialSetting) -> Option<String> {
+    let by = (about.price_by)(model)?;
+    let (model, by) = (model.as_str(), by.as_str());
+    Some(if NAMES.contains(&model) {
+        format!(
+            " Nobody can say which model {model} gives here, so it is weighed at the price of {by}."
+        )
+    } else {
+        format!(
+            " The model {model} has no price, so it is weighed at the price of {by} until it has one."
+        )
+    })
+}
+
+/// The same of the model of the tier that the rules gave, where a budget holds the tier for what it
+/// costs, or nothing. A budget that is reached holds it whatever it costs.
+pub(super) fn weighed_tier(
+    about: &About<'_>,
+    of_tier: Option<&DialSetting>,
+    bound: &Bound,
+) -> String {
+    let Some(model) = of_tier.filter(|_| !bound.standing.reached()) else {
+        return String::new();
+    };
+    let name = model.as_str();
+    // The router takes a short name for the family, also where the call would give one model of it.
+    let of_name = NAMES.contains(&name).then(|| (about.price_by)(model));
+    match of_name {
+        Some(by) => by.map(|by| {
+            format!(
+                " The tier names its model as {name} alone, so it is weighed at the price of {}.",
+                by.as_str()
+            )
+        }),
+        None => weighed_by(about, model),
+    }
+    .unwrap_or_default()
+}
+
+/// Why the router places the work nowhere.
+pub(super) fn nowhere(why: &NoPlacement) -> String {
     match why {
         NoPlacement::NoHarness { needs, tier } => {
             let needs = if needs.is_empty() {
@@ -927,19 +992,19 @@ fn nowhere(why: &NoPlacement) -> String {
     }
 }
 
-/// Why a worker waits for money that is held for other work, for the coordinator.
-fn why_it_waits(known: &Known<'_>, bound: &Bound) -> String {
+/// Why the work waits for money that is held for other work.
+pub(super) fn why_it_waits(about: &About<'_>, bound: &Bound) -> String {
     let standing = &bound.standing;
     format!(
         "{} holds {} for work that has started and has not spent yet, and leaves too little for it, {}.",
-        of(known, standing),
+        of(about, standing),
         said(held(standing)),
-        amounts(known, standing),
+        amounts(about, standing),
     )
 }
 
 /// The sentence that names the files of a limit, or nothing where none is known.
-fn stands(what: &str, files: &[&str]) -> String {
+pub(super) fn stands(what: &str, files: &[&str]) -> String {
     if files.is_empty() {
         String::new()
     } else {
@@ -975,7 +1040,7 @@ fn advice(known: &Known<'_>, chosen: &Chosen, lowered: &[Bound]) -> String {
     };
     let lowered = match chosen.reason.downgraded_from {
         Some(from) => {
-            let each = lowered.iter().map(|bound| lowers(known, bound));
+            let each = lowered.iter().map(|bound| lowers(&known.about(), bound));
             let each = each.collect::<Vec<_>>().join(", and ");
             format!(", which gives {}. That is lowered: {each}", tier_name(from))
         }
@@ -989,9 +1054,9 @@ fn advice(known: &Known<'_>, chosen: &Chosen, lowered: &[Bound]) -> String {
 }
 
 /// How a budget lowers a tier.
-fn lowers(known: &Known<'_>, bound: &Bound) -> String {
+fn lowers(about: &About<'_>, bound: &Bound) -> String {
     let standing = &bound.standing;
-    let of = of(known, standing);
+    let of = of(about, standing);
     let why = match bound.cure {
         Cure::Cap => format!("{of} leaves too little for it"),
         Cure::Price => format!("its model has no price, and {of} lets no such model through"),
@@ -1000,7 +1065,7 @@ fn lowers(known: &Known<'_>, bound: &Bound) -> String {
             said(held(standing))
         ),
     };
-    match estimated(known, standing) {
+    match estimated(about, standing) {
         Some(estimated) => format!("{why}, with {estimated} counted in"),
         None => why,
     }
@@ -1013,16 +1078,16 @@ fn held(standing: &Standing) -> Money {
 
 /// The budget that a sentence is about. That of another project than the one of the work, as of one above
 /// it, is named by a file of that project, or by its id where none is loaded.
-fn of(known: &Known<'_>, standing: &Standing) -> String {
+pub(super) fn of(about: &About<'_>, standing: &Standing) -> String {
     let project = match standing.budget.place {
         Place::Run(_) => return "the budget of the run".to_owned(),
         Place::Account(_) => return "the budget of the account's day".to_owned(),
-        Place::Project(project) if project == known.request.project => {
+        Place::Project(project) if project == about.project => {
             return "the budget of the project's day".to_owned();
         }
         Place::Project(project) => project,
     };
-    let mut files = known.files.iter().filter(|one| one.project == project);
+    let mut files = about.files.iter().filter(|one| one.project == project);
     let file = files.find_map(|one| one.files.first());
     let named = file.map_or_else(|| project.to_string(), |one| format!("of {}", one.file));
     format!("the budget of the day of the project {named}")
@@ -1044,19 +1109,19 @@ fn said(money: Money) -> String {
 }
 
 /// What of a budget is spent, and what is held of it for other work where any is.
-fn spent(known: &Known<'_>, standing: &Standing) -> String {
+fn spent(about: &About<'_>, standing: &Standing) -> String {
     let other = match held(standing) {
         Money::ZERO => String::new(),
         money => format!(", and {} held for other work", said(money)),
     };
-    format!("{}{other}", amounts(known, standing))
+    format!("{}{other}", amounts(about, standing))
 }
 
 /// What a budget has spent of its cap: the money that is known, and the estimate of the rest beside it
 /// and named as one.
-fn amounts(known: &Known<'_>, standing: &Standing) -> String {
+pub(super) fn amounts(about: &About<'_>, standing: &Standing) -> String {
     let (spent, cap) = (said(standing.spent.money), said(standing.budget.cap));
-    if let Some(estimated) = estimated(known, standing) {
+    if let Some(estimated) = estimated(about, standing) {
         return format!("{spent} of {cap} spent, and {estimated}");
     }
     let least = if standing.spent.is_whole() {
@@ -1070,10 +1135,10 @@ fn amounts(known: &Known<'_>, standing: &Standing) -> String {
 /// The estimate of what the requests of unknown cost of a budget cost, with the models that have no
 /// price and those whose price was taken, or `None` where nothing is estimated. The count is of all of those
 /// requests, also of the ones whose tokens nobody knows, which weigh nothing.
-fn estimated(known: &Known<'_>, standing: &Standing) -> Option<String> {
+fn estimated(about: &About<'_>, standing: &Standing) -> Option<String> {
     let estimate = standing.spent.estimate;
     (estimate > Money::ZERO).then(|| {
-        let named = unpriced(known, standing).into_iter().map(|one| {
+        let named = unpriced(about, standing).into_iter().map(|one| {
             let model = one.model.as_ref();
             let model = model.map_or("no model named", DialSetting::as_str);
             match &one.by {
@@ -1102,28 +1167,29 @@ fn unknown(standing: &Standing) -> String {
 }
 
 /// The models of the requests of a budget that have no price.
-fn unpriced(known: &Known<'_>, standing: &Standing) -> Vec<Unpriced> {
+pub(super) fn unpriced(about: &About<'_>, standing: &Standing) -> Vec<Unpriced> {
     let (place, day) = (standing.budget.place, standing.day);
-    known.limits.spending.unpriced(place, day)
+    about.limits.spending.unpriced(place, day)
 }
 
-/// Why a budget refuses a worker, for the coordinator. `tier` is the one that the rules gave it, where
+/// Why a budget refuses the work. `tier` is the one that the rules gave it, where
 /// they gave one, and only the model of a tier is refused here for its price.
-fn why(known: &Known<'_>, bound: &Bound, tier: Option<Tier>) -> String {
+pub(super) fn why(about: &About<'_>, bound: &Bound, tier: Option<Tier>) -> String {
     let standing = &bound.standing;
     let of_price = tier.filter(|_| bound.cure == Cure::Price);
     // Where the money that is known leaves something, a price that takes the place of the estimate may
     // let the work through too.
     let spent_by_estimate =
         standing.spent.estimate > Money::ZERO && standing.spent.money < standing.budget.cap;
-    let unpriced = unpriced(known, standing).into_iter();
+    let unpriced = unpriced(about, standing).into_iter();
     let models = unpriced.filter_map(|one| one.model.filter(|_| spent_by_estimate));
     let models: Vec<String> = models.map(|model| model.as_str().to_owned()).collect();
+    let [person, inside, changes, gives] = about.reader.person();
     let cap = if models.is_empty() {
-        "changes the budget".to_owned()
+        format!("{changes} the budget")
     } else {
         format!(
-            "changes the budget, or gives {} a price in the place of the estimate",
+            "{changes} the budget, or {gives} {} a price in the place of the estimate",
             models.join(" and ")
         )
     };
@@ -1134,28 +1200,28 @@ fn why(known: &Known<'_>, bound: &Bound, tier: Option<Tier>) -> String {
         ""
     };
     let cap = format!("{cap}{next_day}");
-    let changes = match of_price {
-        Some(_) => "gives that model a price",
-        None => &cap,
+    let cure = match of_price {
+        Some(_) => format!("{gives} that model a price"),
+        None => cap.clone(),
     };
     let person = match (&bound.pin, tier) {
         (Some(pin), Some(tier)) => format!(
-            "The pin {} holds the tier {}: the person changes the pin or {changes}.",
+            "The pin {} holds the tier {}: {inside} {changes} the pin or {cure}.",
             pin.rule.as_str(),
             tier_name(tier)
         ),
-        _ => format!("The person {changes}."),
+        _ => format!("{person} {cure}."),
     };
-    let (of, spent) = (of(known, standing), spent(known, standing));
+    let (of, spent) = (of(about, standing), spent(about, standing));
     let file = stands(
         "The budget stands in",
-        &of_cap(known.files, &standing.budget),
+        &of_cap(about.files, &standing.budget),
     );
     if let Some(tier) = of_price {
         let tier = tier_name(tier);
         // A price alone lets nothing through a budget that is reached.
         let reached = if standing.reached() {
-            format!(" The budget is reached as well, so the person also {cap}.{file}")
+            format!(" The budget is reached as well, so {inside} also {cap}.{file}")
         } else {
             String::new()
         };
