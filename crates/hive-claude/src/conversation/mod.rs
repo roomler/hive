@@ -82,6 +82,10 @@ pub const PASSED: &[(&str, &str)] = &[
     ),
     ("cost-state", "the cost of the session so far"),
     (
+        "data-flow-incomplete",
+        "what the record of the tools and plugins left out, as codes",
+    ),
+    (
         "data-flow-records",
         "which tools and plugins the session touched",
     ),
@@ -98,6 +102,7 @@ pub const PASSED: &[(&str, &str)] = &[
     ("last-prompt", "the last prompt again"),
     ("mode", "a mode of the harness"),
     ("permission-mode", "the mode of permissions"),
+    ("pr-link", "a pull request that the session names"),
     (
         "queue-operation",
         "a prompt that waits, which has a line of its own once the agent gets it",
