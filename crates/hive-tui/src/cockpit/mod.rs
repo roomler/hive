@@ -560,8 +560,12 @@ impl Cockpit {
         if let Some(at) = self.outcomes.iter().position(pending) {
             self.outcomes.remove(at);
         }
+        let mut taken = TAKEN;
         if self.held.as_ref() == Some(&what) {
             self.held = None;
+            if let Some(Overlay::Panel(panel)) = &self.view.overlay {
+                taken = panel.taken().unwrap_or(TAKEN);
+            }
             let stays = match (answer, &mut self.view.overlay) {
                 (Err(Undone::Conflict(why)), Some(Overlay::Panel(panel))) => {
                     panel.conflicts(why);
@@ -598,7 +602,7 @@ impl Cockpit {
             self.note = None;
         }
         let said = match answer {
-            Ok(()) => TAKEN.to_owned(),
+            Ok(()) => taken.to_owned(),
             Err(Undone::Refused(_, why) | Undone::Conflict(why)) => format!("Refused. {why}"),
             Err(Undone::NotKnown(why)) => format!("{UNKNOWN} {why}"),
             Err(Undone::NotSent(why)) => format!("Not sent: {why}."),
@@ -1200,7 +1204,7 @@ pub fn leaving(more: usize) -> String {
     )
 }
 
-/// What is said of a call that the daemon took.
+/// What is said of a call that the daemon took, where its panel has no words of its own ([`Panel::taken`]).
 pub const TAKEN: &str = "The daemon took it.";
 
 /// The first words where the daemon may have read a call and did not say that it took it: it may have
@@ -1696,6 +1700,10 @@ mod tests {
             self.wants
         }
 
+        fn taken(&self) -> Option<&'static str> {
+            (self.said == "one").then_some("It is paused.")
+        }
+
         fn on_key(&mut self, key: Key) -> PanelStep {
             match key {
                 Key::Enter => PanelStep::Send(pause()),
@@ -1802,6 +1810,31 @@ mod tests {
             let read = at(now + 1);
             let effects = cockpit.on(Input::Key(Key::Enter, read), read);
             assert_eq!(asks(&effects), sends, "{said}");
+        }
+    }
+
+    /// A panel that has words for the end of its call gives them. One that has none, and one that the person left
+    /// before the answer came, gets those of the cockpit.
+    #[test]
+    fn what_a_panel_says_of_a_call_that_the_daemon_took_stands_in_place_of_the_words_of_every_call()
+    {
+        for (read, leaves, said) in [
+            ("one", false, "It is paused."),
+            ("two", false, TAKEN),
+            ("one", true, TAKEN),
+        ] {
+            let mut cockpit = asking();
+            let number = readings(&typed(&mut cockpit, Key::Char('r'), at(0)));
+            cockpit.on(Input::Read(number[0], Ok(read.as_bytes().to_vec())), at(1));
+            cockpit.drawn(at(2), WHOLE);
+            assert!(asks(&typed(&mut cockpit, Key::Enter, at(2_000))));
+            if leaves {
+                typed(&mut cockpit, Key::Esc, at(3_000));
+            }
+            let what = pause().what;
+            answers(&mut cockpit, &what, Ok(()), at(4_000));
+            assert_eq!(open(&cockpit), None);
+            assert_eq!(outcome(&cockpit), Some((what.as_str(), said, false)));
         }
     }
 
