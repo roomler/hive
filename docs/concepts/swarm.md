@@ -62,6 +62,12 @@ They combine. A workflow step can run a swarm ("implement this phase"), and a co
 
 A swarm runs on real nodes. Each [node](node-and-landscape.md) caps concurrent sessions, memory and CPU, and a coordinator cannot spawn past that. A swarm also has a [budget](cost.md). When it runs out, new workers are refused and a [needs-you item](needs-you.md) is raised. Running workers are not killed mid-step.
 
+The bounds count the workers at work, and the coordinator is not one of them. What cannot be told of a worker, its role or how deep it stands, counts against the bound, and the refusal says so. An agent that is refused a worker is told what helps. The coordinator waits until a worker is done. Any other agent goes on with its own work and asks again later, or does the work by itself. One that holds every place together with those above it does the work by itself.
+
+A harness does not tell every end of a worker of its own: an interrupt ends all of them, and no hook says so. The place of such a worker stays held until a turn of its session ends with no worker running on.
+
+A worker that said it is done and whose work is being checked waits, and its reviewer works in its place. So a check needs no free place, and there may be twice as many workers with a session as `concurrent` allows at work. The reviewers do not count toward `limits.workers`. Work that came back with findings three times goes to a person, who may ask for one more check.
+
 ## Reused, and what Hive adds
 
 | Already exists | Hive adds |
@@ -73,7 +79,7 @@ A swarm runs on real nodes. Each [node](node-and-landscape.md) caps concurrent s
 ## Sketch
 
 ```yaml
-# .hive/swarms/feature-delivery.yaml   (syntax not final)
+# .hive/swarms/feature-delivery.yaml
 name: feature-delivery
 coordinator: { role: coordinator }
 workers:
@@ -82,8 +88,31 @@ workers:
   - { role: tester,     max: 1 }
 verify:
   - { role: reviewer, on: developer.done, harness: other-family }
-limits: { depth: 2, concurrent: 5, budget_usd: 40, wall_clock: 8h }
+limits: { depth: 2, concurrent: 5, workers: 40, budget_usd: 40, wall_clock: 8h }
 ```
+
+A project keeps its swarms in `.hive/swarms/`, and the installation in `~/.hive/swarms/`. Of one name the project's is in force. Each key:
+
+| Key | Says |
+|---|---|
+| `description` | one line on what the swarm is for. It may be left out, and so may `name`, which is the name of the file |
+| `max` | how many workers of the role work at once. Every role has it. One above `limits.concurrent` is never reached, and `hive check` warns of it |
+| `hosting` | `in-session` or `own-session`. Where it is left out, a role with a worktree or with a check has a session of its own, and any other is hosted as its role says. Where that says nothing either, it has a session of its own |
+| `isolation` | `worktree` gives each worker of the role a worktree of its own. A worker inside its parent's session shares the folder of the parent, so a file that gives it one is refused |
+| `on` | `<role>.done`: the check begins when a worker of that role says that it is done. The role has a session of its own, since its worker goes on with what the check found |
+| `harness` | the harness that the [router](router.md) is asked for when it places the worker that checks: the name of one, or `other-family`, which is not the harness that wrote the change. It may be left out |
+| `limits.depth` | 1 lets the coordinator alone start workers. 2 where it is left out, and 4 at the most |
+| `limits.concurrent` | the most workers at once, without the coordinator. 3 where it is left out, and 16 at the most |
+| `limits.workers` | the most workers over the whole run, those that ended among them. 40 where it is left out, and 200 at the most |
+| `limits.budget_usd` | has no default. Whoever starts the run names the budget where the file does not. The file has no ceiling for it: the [caps](cost.md) of the project hold beside it |
+| `limits.wall_clock` | how long the run starts new workers, as `90m`. 8 hours where it is left out, and thirty days at the most |
+| `messages` | `waiting`, how many messages may wait for one agent, and `exchanged`, how many may go between two agents before something else has to come of them |
+
+A key with nothing behind it is a key left out.
+
+`hive check` warns of a role that may write, has a session of its own and gets no worktree: its workers change the files in the folder in which the coordinator works. A role without a file counts as one that may write, since nothing says what its workers may change.
+
+An agent that may write in the repository can write a swarm there, over the person's own of the same name. So the start of a run shows which file it takes, from the project or from the home, beside the numbers that the person confirms.
 
 ## Open questions
 

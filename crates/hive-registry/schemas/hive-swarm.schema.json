@@ -1,0 +1,360 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "SwarmFile",
+  "description": "The swarm file as it is written.",
+  "type": "object",
+  "properties": {
+    "coordinator": {
+      "description": "The agent that plans, hands out the work and brings it together.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/CoordinatorEntry"
+        }
+      ]
+    },
+    "description": {
+      "description": "One line on what it is for.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "limits": {
+      "description": "The limits of the whole run.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/LimitsEntry"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": {
+        "budget_usd": null,
+        "concurrent": null,
+        "depth": null,
+        "wall_clock": null,
+        "workers": null
+      }
+    },
+    "messages": {
+      "description": "The bounds of the messages between its agents.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/MessagesEntry"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": {
+        "exchanged": null,
+        "waiting": null
+      }
+    },
+    "name": {
+      "description": "The name of the swarm, which equals the file's stem.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/SwarmName"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "verify": {
+      "description": "Who checks whose work.",
+      "type": [
+        "array",
+        "null"
+      ],
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/VerifyEntry"
+      }
+    },
+    "workers": {
+      "description": "The roles that may take part, each once.",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/WorkerEntry"
+      },
+      "minItems": 1
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "coordinator",
+    "workers"
+  ],
+  "definitions": {
+    "Amount": {
+      "description": "An amount of US dollars as a file writes it: a whole number, a decimal, or a decimal text. The\nproject's limits and the price table read money so. It is read by hand, with one message for\nevery value that is none: \"an amount of US dollars, as 40, 0.3 or \\\"0.30\\\"\".",
+      "anyOf": [
+        {
+          "description": "A whole number of dollars.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        {
+          "description": "A decimal, read by its shortest spelling.",
+          "type": "number",
+          "format": "double"
+        },
+        {
+          "description": "A decimal text, as `\"0.30\"`.",
+          "type": "string"
+        }
+      ]
+    },
+    "CoordinatorEntry": {
+      "description": "The coordinator as it is written.",
+      "type": "object",
+      "properties": {
+        "role": {
+          "description": "Its role.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RoleName"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "role"
+      ]
+    },
+    "HarnessName": {
+      "description": "The name of a harness: an agent program that Hive drives from outside, such as\n`claude-code`.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "HostingWord": {
+      "description": "How a role's worker is hosted, as a file spells it. The spelling of the record of an agent,\n`in_session` or `own_session`, is refused with the word to write.",
+      "oneOf": [
+        {
+          "description": "`in-session`.",
+          "type": "string",
+          "const": "in-session"
+        },
+        {
+          "description": "`own-session`.",
+          "type": "string",
+          "const": "own-session"
+        }
+      ]
+    },
+    "Isolation": {
+      "description": "What keeps the files of a worker apart from those of the others.",
+      "oneOf": [
+        {
+          "description": "A git worktree of its own, on a branch of its own.",
+          "type": "string",
+          "const": "worktree"
+        }
+      ]
+    },
+    "LimitsEntry": {
+      "description": "The limits as they are written.",
+      "type": "object",
+      "properties": {
+        "budget_usd": {
+          "description": "The most that the run may cost, in US dollars. Without it here, whoever starts the run names it.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Amount"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "concurrent": {
+          "description": "The most workers at once. 3 where it is left out.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "maximum": 16,
+          "minimum": 1
+        },
+        "depth": {
+          "description": "How many agents may stand below one another under the coordinator. 2 where it is left out.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "maximum": 4,
+          "minimum": 1
+        },
+        "wall_clock": {
+          "description": "How long the run starts new workers: a whole number above 0 and `s`, `m` or `h`. 8h where it is\nleft out.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9]*[1-9][0-9]*[smh]$"
+        },
+        "workers": {
+          "description": "The most workers over the whole run, those that ended among them. 40 where it is left out.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "maximum": 200,
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "MessagesEntry": {
+      "description": "The bounds of the messages as they are written.",
+      "type": "object",
+      "properties": {
+        "exchanged": {
+          "description": "How many messages may go between two agents before something else has to come of them.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "maximum": 100,
+          "minimum": 1
+        },
+        "waiting": {
+          "description": "How many messages may wait for one agent.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "maximum": 100,
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "RoleName": {
+      "description": "The name of a role: a reusable description of a kind of agent, such as `reviewer`.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "SwarmName": {
+      "description": "The name of a swarm: a team formation that a run can take, such as `feature-delivery`.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "VerifyEntry": {
+      "description": "A check as it is written.",
+      "type": "object",
+      "properties": {
+        "harness": {
+          "description": "The harness that the router is asked for: the name of one, or `other-family` as in a rule of the\nrouter.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HarnessName"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "on": {
+          "description": "When it checks: `<role>.done`, when a worker of that role says that it is done.",
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}\\.done$"
+        },
+        "role": {
+          "description": "The role that checks.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RoleName"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "role",
+        "on"
+      ]
+    },
+    "WorkerEntry": {
+      "description": "A role of the workers as it is written.",
+      "type": "object",
+      "properties": {
+        "hosting": {
+          "description": "How they are hosted. Left out, the role says it, and a session of their own where it does not.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HostingWord"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "isolation": {
+          "description": "`worktree` gives each of them a worktree of its own.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Isolation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max": {
+          "description": "The most workers of the role at once.",
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 16,
+          "minimum": 1
+        },
+        "role": {
+          "description": "The role.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RoleName"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "role",
+        "max"
+      ]
+    }
+  }
+}
