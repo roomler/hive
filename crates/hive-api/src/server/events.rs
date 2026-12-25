@@ -11,10 +11,18 @@
 //!
 //! - A narrowing to one run alone or to one session alone reads that scope of the store, and each
 //!   notice of the store that an id left the scope (`Entry::Left`) is an item of the state `left`.
-//! - Any other narrowing reads every event, and the `left` is the server's own, as the note of B04
-//!   on #14 says: for an event that comes again (`Stored::again`), that the narrowing does not
-//!   admit now, and whose earlier text the narrowing admitted, judged by the record of the
-//!   difference of the id (`Reader::difference`) and by the project tree at the earlier position.
+//! - A narrowing to one run or to one session that narrows by more besides reads that scope too, and
+//!   one to some kinds the events of those kinds with the ids that came again under another
+//!   (`Reader::of_kinds`). So a request for the few events of a kind, or for those of one run, reads
+//!   no other event from the beginning, however many the log holds. After a cursor the store also
+//!   walks the ids that came again since, up to the event that fills its page of [`READ_PAGE`]: to
+//!   the end of the log, and for each request anew, where fewer follow. Any other narrowing reads
+//!   every event.
+//! - Where a narrowing is no run alone and no session alone, the `left` is the server's own, as the
+//!   note of B04 on #14 says, beside the notices of a scope that it reads: for an event that comes
+//!   again (`Stored::again`), that the narrowing does not admit now, and whose earlier text the
+//!   narrowing admitted, judged by the record of the difference of the id (`Reader::difference`) and
+//!   by the project tree at the earlier position.
 //!   Where the store cannot say what the earlier text stated, the server gives the `left`: the safe
 //!   side that the contract allows. The store keeps no record of a difference where the texts of an
 //!   id never differed in their tree or their kind, so the earlier text was judged alike by those,
@@ -36,7 +44,8 @@
 //!
 //! The views judge the events of a page of the store as one judgement, lent for it alone
 //! ([`read_lent`]): a daemon lends them under the lock of its hub, so that a stream reads the log
-//! with no lock held, and takes the lock only for what the views say of the events that it read.
+//! with no lock held, and takes the lock only for what the views say of the events that it read. Only
+//! a narrowing to projects asks the views, so no other one has them lent.
 //!
 //! A read that passes more entries than one read of the store gives ([`READ_PAGE`]) reads the store
 //! again after the last entry that it passed, so the store's flag `again`, and the server's `left`
@@ -51,8 +60,9 @@
 
 use std::num::NonZeroUsize;
 
+use hive_core::event::KindName;
 use hive_store::contract::{
-    Entry, Page, Position, ReadError, Reader, Scope, StoreError, StoreId, Stored,
+    Entry, KindOrFamily, Page, Position, ReadError, Reader, Scope, StoreError, StoreId, Stored,
 };
 
 use super::State;
@@ -61,7 +71,7 @@ use super::read::{Lend, Views};
 use crate::contract::cursor::{AnyUuid, Cursor};
 use crate::contract::error::{ErrorCode, Problem};
 use crate::contract::live::{EventItem, EventPage, Narrowing};
-use crate::contract::query::EventsQuery;
+use crate::contract::query::{EventsQuery, KindFilter};
 use crate::contract::views::One;
 
 /// The most entries that one call reads from the store: a list asks for at most its limit, and a
@@ -127,7 +137,8 @@ pub fn read(
 }
 
 /// Reads as [`read`] does, with the views lent by `lend` for each judgement alone: once for the
-/// events of each page of the store that the read passes, and never while it reads the store.
+/// events of each page of the store that the read passes, where the narrowing names projects, and
+/// never while it reads the store.
 pub fn read_lent(
     reader: &dyn Reader,
     lend: &Lend<'_>,
@@ -137,8 +148,9 @@ pub fn read_lent(
     limit: NonZeroUsize,
 ) -> Result<Read, ReadError> {
     let store = reader.store();
-    if let Some(scope) = scope_of(narrowing) {
-        let page = within(reader.read(&scope, after, limit)?, after, newest);
+    let places = Places::of(narrowing);
+    if let Places::Scope { scope, alone: true } = &places {
+        let page = within(reader.read(scope, after, limit)?, after, newest);
         let items = page
             .entries
             .iter()
@@ -162,48 +174,50 @@ pub fn read_lent(
     let mut from = after.copied();
     loop {
         let page = within(
-            reader.read(&Scope::All, from.as_ref(), page_most)?,
+            places.read(reader, from.as_ref(), page_most)?,
             from.as_ref(),
             newest,
         );
-        // What the views say of the events of the page, judged in one lend, outside the read.
-        let mut admitted = Vec::with_capacity(page.entries.len());
-        lend(&mut |views| {
-            admitted = page
-                .entries
-                .iter()
-                .map(|entry| {
-                    entry
-                        .event()
-                        .is_some_and(|stored| admits(views, narrowing, stored))
-                })
-                .collect();
-        });
+        let judged = |judge: &dyn Fn(&Stored) -> bool| -> Vec<bool> {
+            let events = page.entries.iter().map(Entry::event);
+            events.map(|event| event.is_some_and(judge)).collect()
+        };
+        let mut admitted = Vec::new();
+        if narrowing.projects.is_some() {
+            // What the views say of the events of the page, judged in one lend, outside the read.
+            lend(&mut |views| admitted = judged(&|stored| admits(views, narrowing, stored)));
+        } else {
+            admitted = judged(&|stored| narrowing.admits(&stored.stated, &[], |_| None));
+        }
         let mut entries = page.entries.iter().zip(admitted).peekable();
         while let Some((entry, admitted)) = entries.next() {
-            let Entry::Event(stored) = entry else {
-                continue;
-            };
-            let item = if admitted {
-                Some(item_of(stored, store, after.is_some() && stored.again)?)
-            } else if narrowed
-                && after.is_some()
-                && stored.again
-                && was_admitted(reader, narrowing, stored)?
-            {
-                Some(EventItem::left(
-                    cursor_of(Some(&stored.position), store),
-                    AnyUuid(stored.stated.id),
-                ))
-            } else {
-                None
+            let item = match entry {
+                Entry::Event(stored) if admitted => {
+                    Some(item_of(stored, store, after.is_some() && stored.again)?)
+                }
+                Entry::Event(stored)
+                    if narrowed
+                        && after.is_some()
+                        && stored.again
+                        && was_admitted(reader, narrowing, stored)? =>
+                {
+                    Some(EventItem::left(
+                        cursor_of(Some(&stored.position), store),
+                        AnyUuid(stored.stated.id),
+                    ))
+                }
+                Entry::Left { id, position } if after.is_some() => Some(EventItem::left(
+                    cursor_of(Some(position), store),
+                    AnyUuid(*id),
+                )),
+                Entry::Event(_) | Entry::Left { .. } => None,
             };
             if let Some(item) = item {
                 items.push(item);
                 if items.len() >= limit.get() {
                     return Ok(Read {
                         items,
-                        until: Some(stored.position),
+                        until: Some(entry.position()),
                         more: entries.peek().is_some() || page.more,
                     });
                 }
@@ -248,18 +262,64 @@ fn within(mut page: Page, after: Option<&Position>, newest: Option<&Position>) -
     page
 }
 
-/// The scope of the store that a narrowing to one run alone or to one session alone reads, with
-/// the store's own notices of the ids that left it.
-fn scope_of(narrowing: &Narrowing) -> Option<Scope> {
-    // Without projects, the flag of the installation narrows nothing.
-    if narrowing.projects.is_some() || narrowing.agent.is_some() || narrowing.kind.is_some() {
-        return None;
+/// The events of the store among which those of a narrowing are, the fewest that the store finds
+/// without the others.
+enum Places {
+    /// A run or a session, with the store's own notices of the ids that left it.
+    Scope {
+        /// The run or the session.
+        scope: Scope,
+        /// Whether the narrowing names nothing but it.
+        alone: bool,
+    },
+    /// Some kinds, with the ids that came again under another.
+    Kinds(Vec<KindOrFamily>),
+    /// Every event.
+    Every,
+}
+
+impl Places {
+    /// The places of a narrowing.
+    fn of(narrowing: &Narrowing) -> Self {
+        // Without projects, the flag of the installation narrows nothing.
+        let more =
+            narrowing.projects.is_some() || narrowing.agent.is_some() || narrowing.kind.is_some();
+        match (narrowing.run, narrowing.session, &narrowing.kind) {
+            (Some(run), session, _) => Self::Scope {
+                scope: Scope::Run(run),
+                alone: session.is_none() && !more,
+            },
+            (None, Some(session), _) => Self::Scope {
+                scope: Scope::Session(session),
+                alone: !more,
+            },
+            (None, None, Some(kinds)) => Self::Kinds(kinds.iter().map(kind_or_family).collect()),
+            (None, None, None) => Self::Every,
+        }
     }
-    match (narrowing.run, narrowing.session) {
-        (Some(run), None) => Some(Scope::Run(run)),
-        (None, Some(session)) => Some(Scope::Session(session)),
-        _ => None,
+
+    /// A page of them after a position.
+    fn read(
+        &self,
+        reader: &dyn Reader,
+        after: Option<&Position>,
+        limit: NonZeroUsize,
+    ) -> Result<Page, ReadError> {
+        match self {
+            Self::Scope { scope, .. } => reader.read(scope, after, limit),
+            Self::Kinds(kinds) => reader.of_kinds(kinds, after, limit),
+            Self::Every => reader.read(&Scope::All, after, limit),
+        }
     }
+}
+
+/// The kind or the family that a filter names, as the store takes it.
+fn kind_or_family(filter: &KindFilter) -> KindOrFamily {
+    // A filter with a dot keeps the rule of the name of a kind, and one without is a family.
+    KindName::try_from(filter.as_str().to_owned()).map_or_else(
+        |_| KindOrFamily::Family(filter.as_str().to_owned()),
+        KindOrFamily::Kind,
+    )
 }
 
 /// Whether the narrowing admits a stored event, by what its text states and by the project of its
@@ -550,7 +610,8 @@ mod tests {
     }
 
     /// The narrowings that a test reads by: none, a run alone, a session alone, a kind, projects
-    /// with and without the installation, and a run beside a kind.
+    /// with and without the installation, a run beside a kind, a session beside a family, a run
+    /// beside a session, a kind beside projects, and a kind and a family together.
     fn narrowings(fixed: &Fixed) -> Vec<Narrowing> {
         let projects = |n: &[usize]| -> Option<ProjectSet> {
             Some(ProjectSet(n.iter().map(|n| fixed.project(*n)).collect()))
@@ -587,7 +648,32 @@ mod tests {
             },
             Narrowing {
                 run: Some(run_id(1)),
+                kind: kind.clone(),
+                ..Narrowing::default()
+            },
+            Narrowing {
+                session: Some(session_id(0)),
+                kind: Some(["later".parse().expect("a family")].into_iter().collect()),
+                ..Narrowing::default()
+            },
+            Narrowing {
+                run: Some(run_id(0)),
+                session: Some(session_id(0)),
+                ..Narrowing::default()
+            },
+            Narrowing {
+                projects: projects(&[0]),
+                installation: true,
                 kind,
+                ..Narrowing::default()
+            },
+            Narrowing {
+                kind: Some(
+                    ["later.mark", "other"]
+                        .map(|named| named.parse().expect("a kind and a family"))
+                        .into_iter()
+                        .collect(),
+                ),
                 ..Narrowing::default()
             },
         ]
@@ -696,6 +782,140 @@ mod tests {
                 let mut fresh = BTreeMap::new();
                 follow(&store, &fixed, &narrowing, None, texts.len() + 1, &mut fresh);
                 prop_assert_eq!(&keeps, &fresh, "{:?}", narrowing);
+            }
+        }
+    }
+
+    /// A reader that counts the events that it gives of a read of every event, and gives those of
+    /// some kinds as a store that finds them does.
+    struct Whole {
+        reader: hive_store::contract::MemoryReader,
+        gave: std::cell::Cell<usize>,
+    }
+
+    impl Reader for Whole {
+        fn store(&self) -> StoreId {
+            self.reader.store()
+        }
+
+        fn read(
+            &self,
+            scope: &Scope,
+            after: Option<&Position>,
+            limit: NonZeroUsize,
+        ) -> Result<Page, ReadError> {
+            let page = self.reader.read(scope, after, limit)?;
+            if *scope == Scope::All {
+                self.gave.set(self.gave.get() + page.entries.len());
+            }
+            Ok(page)
+        }
+
+        fn of_kinds(
+            &self,
+            kinds: &[KindOrFamily],
+            after: Option<&Position>,
+            limit: NonZeroUsize,
+        ) -> Result<Page, ReadError> {
+            self.reader.of_kinds(kinds, after, limit)
+        }
+
+        fn get(&self, id: uuid::Uuid) -> Result<Option<Stored>, StoreError> {
+            self.reader.get(id)
+        }
+
+        fn counts(&self) -> Result<hive_store::contract::Counts, StoreError> {
+            self.reader.counts()
+        }
+
+        fn difference(
+            &self,
+            id: uuid::Uuid,
+        ) -> Result<Option<hive_store::contract::Difference>, StoreError> {
+            self.reader.difference(id)
+        }
+
+        fn run_named(
+            &self,
+            project: hive_core::id::ProjectId,
+            name: &hive_core::name::RunName,
+        ) -> Result<Option<hive_core::id::RunId>, StoreError> {
+            self.reader.run_named(project, name)
+        }
+    }
+
+    /// A narrowing that names a run, a session or kinds asks the store for those and never for every
+    /// event, from the beginning and after a cursor, and only one that names projects has the views
+    /// lent. It gives the events that a filter of the whole log gives. A request for the few events of a
+    /// kind read the whole log before, and on a log of two million events no client waited for its
+    /// answer.
+    #[test]
+    fn a_narrowing_that_the_store_can_find_reads_no_other_event_and_lends_no_views() {
+        let fixed = Fixed::new();
+        let texts: Vec<String> = (0..600)
+            .map(|n| {
+                let kind = match n % 200 {
+                    0 => "later.mark",
+                    1 => "other.note",
+                    _ => "later.note",
+                };
+                text(n, 1, Some(n % 3), kind)
+            })
+            .collect();
+        let store = store_of(&texts);
+        let newest = newest_of(&store);
+        let middle = store
+            .reader()
+            .read(&Scope::All, None, limit(300))
+            .expect("a read")
+            .until;
+        for narrowing in narrowings(&fixed) {
+            for (after, held) in [(None, 600), (middle.as_ref(), 300)] {
+                let reader = Whole {
+                    reader: store.reader(),
+                    gave: std::cell::Cell::new(0),
+                };
+                let lends = std::cell::Cell::new(0);
+                let read = read_lent(
+                    &reader,
+                    &|judge| {
+                        lends.set(lends.get() + 1);
+                        judge(&fixed);
+                    },
+                    &narrowing,
+                    after,
+                    newest.as_ref(),
+                    limit(1_000),
+                )
+                .expect("a read");
+                assert!(!read.more, "{narrowing:?}");
+                let whole = store
+                    .reader()
+                    .read(&Scope::All, after, NonZeroUsize::MAX)
+                    .expect("a read of the whole log");
+                let of_it: Vec<_> = whole
+                    .entries
+                    .iter()
+                    .filter_map(Entry::event)
+                    .filter(|stored| admits(&fixed, &narrowing, stored))
+                    .map(|stored| Some(AnyUuid(stored.stated.id)))
+                    .collect();
+                let given: Vec<_> = read.items.iter().map(EventItem::id).collect();
+                assert_eq!(given, of_it, "{narrowing:?}");
+                let found = narrowing.run.is_some()
+                    || narrowing.session.is_some()
+                    || narrowing.kind.is_some();
+                assert_eq!(
+                    reader.gave.get(),
+                    if found { 0 } else { held },
+                    "{narrowing:?}: the events given of a read of every event"
+                );
+                assert_eq!(
+                    lends.get() > 0,
+                    narrowing.projects.is_some(),
+                    "{narrowing:?}: lent {} times",
+                    lends.get()
+                );
             }
         }
     }
@@ -822,6 +1042,88 @@ mod tests {
                 from_start.items.iter().all(|item| !item.again()),
                 "{narrowing:?}: a read from the beginning says no again"
             );
+        }
+    }
+
+    /// A narrowing to a run and a session gives the events of the run that state the session, and not
+    /// those of the run in another one: the store finds the run, and the session is judged after it.
+    #[test]
+    fn a_run_beside_a_session_gives_no_event_of_the_run_in_another_session() {
+        let fixed = Fixed::new();
+        let in_another = text(1, 1, Some(0), "later.mark")
+            .replace(&session_id(0).to_string(), &session_id(1).to_string());
+        assert!(in_another.contains(&session_id(1).to_string()));
+        let store = store_of(&[text(0, 1, Some(0), "later.mark"), in_another]);
+        let newest = newest_of(&store);
+        let ids = |session: u32| -> Vec<Option<AnyUuid>> {
+            let narrowing = Narrowing {
+                run: Some(run_id(0)),
+                session: Some(session_id(session)),
+                ..Narrowing::default()
+            };
+            let reader = store.reader();
+            read(
+                &reader,
+                &fixed,
+                &narrowing,
+                None,
+                newest.as_ref(),
+                limit(10),
+            )
+            .expect("a read")
+            .items
+            .iter()
+            .map(EventItem::id)
+            .collect()
+        };
+        assert_eq!(ids(0), [Some(id_of(0))]);
+        assert_eq!(ids(1), [Some(id_of(1))]);
+    }
+
+    /// A read from the beginning that passes more than one page of the store gives no `left` of an id
+    /// that left the run after the first of them, though the store gives the notice: who reads from the
+    /// beginning never held the id. After a cursor at which the run held it the `left` is given.
+    #[test]
+    fn a_long_read_of_a_run_beside_a_kind_gives_a_left_after_a_cursor_alone() {
+        let fixed = Fixed::new();
+        let many = u32::try_from(READ_PAGE + 10).unwrap_or(u32::MAX);
+        let mut store = store_of(
+            &(0..many)
+                .map(|n| text(n, 1, Some(0), "later.mark"))
+                .collect::<Vec<_>>(),
+        );
+        let first = store
+            .reader()
+            .read(&Scope::All, None, limit(1))
+            .expect("a read")
+            .until;
+        store
+            .append(vec![text(0, 2, Some(1), "later.mark")])
+            .expect("the store takes the text");
+        let newest = newest_of(&store);
+        let narrowing = Narrowing {
+            run: Some(run_id(0)),
+            kind: Some(["later".parse().expect("a family")].into_iter().collect()),
+            ..Narrowing::default()
+        };
+        for (after, left) in [(None, vec![]), (first.as_ref(), vec![id_of(0)])] {
+            let read = read(
+                &store.reader(),
+                &fixed,
+                &narrowing,
+                after,
+                newest.as_ref(),
+                limit(READ_PAGE * 2),
+            )
+            .expect("a read");
+            let lefts: Vec<AnyUuid> = read
+                .items
+                .iter()
+                .filter(|item| matches!(item, EventItem::Left { .. }))
+                .filter_map(EventItem::id)
+                .collect();
+            assert_eq!(lefts, left, "after {after:?}");
+            assert_eq!(read.items.len() - lefts.len(), READ_PAGE + 9);
         }
     }
 
