@@ -326,3 +326,88 @@ fn a_start_keeps_the_parts_of_an_agent_only_with_their_rest() {
 fn part_of_day(day: u64) -> RunId {
     durable::part_of(session(2 * day + 1))
 }
+
+/// How many parts left each agent as they folded, which the record of the group of the agent keeps,
+/// as that of the tree does.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+struct Leaving {
+    sessions: BTreeMap<SessionId, AgentId>,
+    left: BTreeMap<AgentId, usize>,
+}
+
+impl Projection for Leaving {
+    fn name(&self) -> &'static str {
+        "leaving"
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn reads(&self) -> Reads {
+        Reads::All
+    }
+
+    fn apply(&mut self, event: &Stored) {
+        if let (Some(session), Some(agent)) = (event.stated.session, event.stated.agent) {
+            self.sessions.insert(session, agent);
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+impl Parted for Leaving {
+    fn forget(&mut self, group: &Group) {
+        for session in &group.sessions {
+            if let Some(agent) = self.sessions.remove(session)
+                && !group.agents.contains(&agent)
+            {
+                *self.left.entry(agent).or_default() += 1;
+            }
+        }
+        self.left.retain(|agent, _| !group.agents.contains(agent));
+    }
+
+    fn holds(&self, key: &Key) -> bool {
+        matches!(key, Key::Session(session) if self.sessions.contains_key(session))
+    }
+
+    fn record(&self, group: &Group) -> Option<String> {
+        let left = group.agents.iter().find_map(|agent| self.left.get(agent));
+        left.map(usize::to_string)
+    }
+}
+
+/// Where the parts of an agent and their rest fold on one page, each part has left memory before the
+/// record of the rest is made: it counts them all.
+#[test]
+fn the_parts_of_a_page_leave_before_the_record_of_their_rest_is_made() {
+    let mut log = store(86);
+    // The agent of the run 1 has a session a day, and so has a worker of a run of its own.
+    for texts in durable_log(3, 1) {
+        log.append(texts).expect("the store in memory appends");
+    }
+    let mut followers = Followers::new().in_pages(NonZeroUsize::new(10_000).expect("a page"));
+    followers
+        .add_parted(Durable::beside_others())
+        .expect("one name");
+    followers.add_parted(Leaving::default()).expect("one name");
+    let (mark, mut rows) = (mark("build-1"), MemoryFolds::default());
+    let done = followers
+        .rebuild_folded(
+            &log.reader(),
+            &SimulatedClock::new(at(60, 0)),
+            &mut folding(),
+            &mark,
+            &mut rows,
+            durable::answers,
+        )
+        .expect("the rebuild folds");
+    assert_eq!((done.written, done.failed.len()), (10, 0), "{done:?}");
+    let key = record_key("leaving", run(1));
+    let record = rows.row(&mark, RECORDS, &key).expect("reads");
+    assert_eq!(record.and_then(|row| row.data).as_deref(), Some("3"));
+}

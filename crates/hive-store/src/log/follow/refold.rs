@@ -41,10 +41,11 @@
 //!
 //! A group whose answers fail, or whose write the store refuses, stands for the rest of the pass
 //! and blocks no other, as in the fold. Where a read fails, or a removal of rows, every projection
-//! is reset and the position dropped, as for any rebuild. Each group is written or removed in a
-//! unit of its own, so a failure leaves no group half folded, and each group that stands in the
-//! rows holds every event of the log up to the change of its rows: the next rebuild keeps it or
-//! writes it again.
+//! is reset and the position dropped, as for any rebuild. The groups that a page writes go to the
+//! store together, up to a bound, in one unit that keeps them all or none, so a failure leaves no
+//! group half folded, and each group that stands in the rows holds every event of the log up to the
+//! change of its rows: the next rebuild keeps it or writes it again. No group waits for its write
+//! past the page that made it.
 
 use core::num::NonZeroUsize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -56,11 +57,19 @@ use hive_core::time::Timestamp;
 use super::{Followers, PAGE, Unequal, found_by};
 use crate::contract::{Entry, Position, ReadError, Reader, Scope, Store, StoreError, Stored};
 use crate::log::fold::{
-    FoldedAt, FoldedRead, FoldedWrite, Folding, Group, Key, Mark, Narrow, Order, Place, Row,
+    Folded, FoldedAt, FoldedRead, FoldedWrite, Folding, Group, Key, Mark, Narrow, Order, Place, Row,
 };
 use due::Due;
 
 mod due;
+
+/// The most groups that a pass gives the store in one call, which one commit keeps. A page rarely
+/// folds more than a few, but the last page folds all that wait for it, and what a call holds stands
+/// in memory twice.
+const GROUPS_AT_ONCE: usize = 64;
+
+/// The answers from which on a pass gives the store what it made, however few the groups are.
+const ROWS_AT_ONCE: usize = 8_192;
 
 /// What a rebuild that folds as it goes did ([`Followers::rebuild_folded`]).
 #[derive(Debug, Default)]
@@ -107,6 +116,10 @@ struct Pass<'a> {
     parts: BTreeMap<AgentId, BTreeSet<RunId>>,
     /// The agents of the groups that the pass wrote or kept and that did not come back since.
     whole: BTreeSet<AgentId>,
+    /// The groups made and not written yet, which stand until they are.
+    made: Vec<Folded>,
+    /// How many answers those groups hold.
+    rows_made: usize,
     /// How many groups the pass wrote.
     written: usize,
     /// How many groups the pass kept as their rows hold them.
@@ -131,6 +144,8 @@ impl<'a> Pass<'a> {
             folded: BTreeSet::new(),
             parts: BTreeMap::new(),
             whole: BTreeSet::new(),
+            made: Vec::new(),
+            rows_made: 0,
             written: 0,
             kept: 0,
             hold: None,
@@ -465,6 +480,25 @@ impl Followers {
         Ok(back)
     }
 
+    /// Writes the groups that the pass made since it wrote last, in one call of the store and so in one
+    /// commit, and forgets them then: a group stands until the store has its rows. Where the store
+    /// refuses them together, it is asked for each alone, so that a group whose rows it refuses
+    /// stands and blocks no other.
+    fn write_made(&mut self, pass: &mut Pass<'_>) {
+        let made = core::mem::take(&mut pass.made);
+        pass.rows_made = 0;
+        let together = made.len() > 1 && pass.store.fold(&made).is_ok();
+        for folded in &made {
+            if !together && let Err(error) = pass.store.fold(core::slice::from_ref(folded)) {
+                pass.failed.insert(folded.group.run, error);
+                continue;
+            }
+            self.forget_group(&folded.group);
+            pass.written += 1;
+            pass.settled(&folded.group);
+        }
+    }
+
     /// Folds, at the end of the page that reached `at`, each group that the pass looks at
     /// ([`Pass::looks`]), and on the last page each of all, that ended before the hold by the latest
     /// time that the pass has read, or by the hub's clock at the call where that is earlier or the
@@ -472,8 +506,9 @@ impl Followers {
     /// hold it as it stands, written otherwise. The rows of another group that hold a run, an agent
     /// or a session of it go where the log no longer knows their position, as after a store whose
     /// log went back; other rows stand, since two groups may hold one agent, and the fold of their
-    /// own group keeps them or writes them again. A group waits only for its own rows that the log
-    /// knows. A group whose answers fail, or whose write the store refuses, stands for the rest of
+    /// own group keeps them or writes them again. The groups that the page writes go to the store
+    /// together, [`GROUPS_AT_ONCE`] at the most ([`Followers::write_made`]). A group waits only for
+    /// its own rows that the log knows. A group whose answers fail, or whose write the store refuses, stands for the rest of
     /// the pass and blocks no other. A part is kept only with its rest, as the module doc says.
     /// Every parted projection is then given the end of the fold, whether or not a group folded
     /// (`Parted::folded`). Then the rows met that the pass has passed go, of groups that did not
@@ -510,6 +545,7 @@ impl Followers {
         let mut next = VecDeque::from(ended);
         loop {
             let Some(group) = next.pop_front() else {
+                self.write_made(pass);
                 // The parts of a rest that did not fold are the last of the pass.
                 let left = if last { pass.left() } else { Vec::new() };
                 if left.is_empty() {
@@ -567,6 +603,8 @@ impl Followers {
                 .copied()
                 .collect();
             if !kept.is_empty() {
+                // What comes back is read from the rows, which hold every group folded so far.
+                self.write_made(pass);
                 let back = self.parts_back(reader, pass, &kept, until)?;
                 next.push_front(group);
                 for part in back.into_iter().rev() {
@@ -582,15 +620,14 @@ impl Followers {
                 }
             };
             pass.unfold(&stale)?;
-            let run = group.run;
+            // What a part leaves to its rest, it leaves as it is forgotten, so it waits for no other.
+            let apart = self.apart(&group).is_some();
             let folded = self.folded_of(group, *pass.mark, at, rows)?;
-            if let Err(error) = pass.store.fold(core::slice::from_ref(&folded)) {
-                pass.failed.insert(run, error);
-                continue;
+            pass.rows_made += folded.rows.len();
+            pass.made.push(folded);
+            if apart || pass.made.len() >= GROUPS_AT_ONCE || pass.rows_made >= ROWS_AT_ONCE {
+                self.write_made(pass);
             }
-            self.forget_group(&folded.group);
-            pass.written += 1;
-            pass.settled(&folded.group);
         }
         self.end_fold();
         let mut passed = BTreeSet::new();

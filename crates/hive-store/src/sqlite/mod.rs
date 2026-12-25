@@ -686,11 +686,24 @@ impl SqliteStore {
         stored: fn(StoreError) -> E,
         work: impl FnOnce(&Connection, &mut Files) -> Result<T, E>,
     ) -> Result<T, E> {
+        self.unit_as(Durability::Synced, stored, work)
+    }
+
+    /// Runs `work` as [`SqliteStore::unit`] does, and a group of its own commits as durable as
+    /// `durability` asks. A commit that is only written stands after every commit before it in the
+    /// journal, so a loss of power takes it before them. In a job, the group that is open says how
+    /// durable its commit is.
+    fn unit_as<T, E>(
+        &mut self,
+        durability: Durability,
+        stored: fn(StoreError) -> E,
+        work: impl FnOnce(&Connection, &mut Files) -> Result<T, E>,
+    ) -> Result<T, E> {
         if self.group.is_some() {
             self.group_writes().map_err(stored)?;
             return work(&self.connection, &mut self.blobs);
         }
-        self.begin_group(Durability::Synced).map_err(stored)?;
+        self.begin_group(durability).map_err(stored)?;
         let done = match work(&self.connection, &mut self.blobs) {
             Ok(value) => self.commit_group().map(|()| value).map_err(stored),
             Err(error) => {

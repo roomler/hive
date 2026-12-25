@@ -325,6 +325,10 @@ struct Breaking {
     rows: MemoryFolds,
     calls: Cell<usize>,
     fails: usize,
+    /// The group whose rows it always refuses, with every group given beside it.
+    refuses: Option<RunId>,
+    /// How many groups each write gave.
+    gave: Vec<usize>,
 }
 
 impl Breaking {
@@ -382,7 +386,11 @@ impl FoldedRead for Breaking {
 
 impl FoldedWrite for Breaking {
     fn fold(&mut self, folded: &[Folded]) -> Result<(), StoreError> {
+        self.gave.push(folded.len());
         self.call()?;
+        if (folded.iter()).any(|folded| Some(folded.group.run) == self.refuses) {
+            return Err(StoreError::new("the store refuses the rows"));
+        }
         self.rows.fold(folded)
     }
 
@@ -491,27 +499,31 @@ fn a_failure_of_the_store_in_mid_rebuild_loses_nothing_and_leaves_no_group_half_
         answers: &session_answers,
     };
     let (mut fails, mut writes) = (0, 0);
-    loop {
+    let gave = loop {
         let mut breaking = Breaking {
             rows: before_rows.clone(),
             calls: Cell::new(0),
             fails,
+            refuses: None,
+            gave: Vec::new(),
         };
         let (followers, done) = refold(&mut breaking);
         if breaking.calls.get() <= fails {
             done.expect("the rebuild folds");
             assert!(fails > 3, "the rebuild calls the rows");
-            break;
+            break breaking.gave.len();
         }
         match done {
-            // A write that the store refuses: that group stands, and the pass goes on.
+            // A write that the store refuses: that group stands, or each of its groups is written
+            // alone, and the pass goes on.
             Ok(done) => {
-                assert_eq!(done.failed.len(), 1, "call {fails}: {done:?}");
-                let run = done.failed[0].0;
-                assert!(
-                    followers.holds(&Key::Run(run)),
-                    "call {fails}: {run} stands"
-                );
+                assert!(done.failed.len() <= 1, "call {fails}: {done:?}");
+                for (run, _) in &done.failed {
+                    assert!(
+                        followers.holds(&Key::Run(*run)),
+                        "call {fails}: {run} stands"
+                    );
+                }
                 writes += 1;
             }
             Err(_) => {
@@ -544,8 +556,120 @@ fn a_failure_of_the_store_in_mid_rebuild_loses_nothing_and_leaves_no_group_half_
         let differs = rows_differ(&clean, &breaking.rows, &refolding).expect("reads");
         assert_eq!(differs, None, "call {fails}: the rows of a rebuild again");
         fails += 1;
-    }
-    assert_eq!(writes, done.written, "each write refused stands alone");
+    };
+    assert_eq!(writes, gave, "each write that fails once ends no rebuild");
+}
+
+/// The groups that one page folds go to the store in one call, [`GROUPS_AT_ONCE`] at the most. Where
+/// it refuses one of them, each is written alone, and only the one refused stands.
+#[test]
+fn the_groups_of_a_page_are_written_together_and_one_refused_stands_alone() {
+    // Four sessions a day, each a group: four more than one call takes.
+    const DAYS: usize = GROUPS_AT_ONCE / 4 + 1;
+    let mut log = store(83);
+    log.append(days(DAYS as u64))
+        .expect("the store in memory appends");
+    let reader = log.reader();
+    let clock = SimulatedClock::new(at(DAYS as i64 + 2, 0));
+    let mark = mark("build-1");
+    let refold = |page: usize, refuses: Option<RunId>| {
+        let mut rows = Breaking {
+            rows: MemoryFolds::default(),
+            calls: Cell::new(0),
+            fails: usize::MAX,
+            refuses,
+            gave: Vec::new(),
+        };
+        let mut followers = sessions_followers(page);
+        let done = followers
+            .rebuild_folded(
+                &reader,
+                &clock,
+                &mut day_hold(),
+                &mark,
+                &mut rows,
+                session_answers,
+            )
+            .expect("the rebuild folds");
+        (followers, done, rows)
+    };
+    // The whole log is one page, which folds every group.
+    let (_, done, whole) = refold(10_000, None);
+    assert_eq!(whole.gave, [GROUPS_AT_ONCE, 4], "one page: {done:?}");
+    // A page of a day folds the groups of a day.
+    let (_, _, small) = refold(16, None);
+    assert_eq!(small.gave.iter().sum::<usize>(), GROUPS_AT_ONCE + 4);
+    assert!(
+        small.gave.len() >= DAYS - 1,
+        "no group waits past its page: {:?}",
+        small.gave
+    );
+    assert_eq!(
+        whole_groups(&small.rows, &mark),
+        whole_groups(&whole.rows, &mark),
+        "the rows are those of a pass of small pages"
+    );
+    let refused = *whole_groups(&whole.rows, &mark)
+        .keys()
+        .nth(1)
+        .expect("groups");
+    let (followers, done, rows) = refold(10_000, Some(refused));
+    let mut gave = vec![GROUPS_AT_ONCE];
+    gave.extend([1; GROUPS_AT_ONCE]);
+    gave.push(4);
+    assert_eq!(
+        rows.gave, gave,
+        "the call that holds the group, then each alone"
+    );
+    assert_eq!(
+        (done.failed.iter().map(|(run, _)| *run)).collect::<Vec<_>>(),
+        [refused]
+    );
+    assert!(followers.holds(&Key::Run(refused)), "it stands");
+    let mut want = whole_groups(&whole.rows, &mark);
+    want.remove(&refused);
+    assert_eq!(
+        whole_groups(&rows.rows, &mark),
+        want,
+        "every other is written"
+    );
+}
+
+/// Groups with many answers go to the store before they are [`GROUPS_AT_ONCE`]: a call holds no more
+/// than [`ROWS_AT_ONCE`] answers and those of one group more.
+#[test]
+fn groups_of_many_answers_are_written_in_smaller_calls() {
+    const EACH: usize = ROWS_AT_ONCE / 3 + 1;
+    let mut log = store(85);
+    // Four sessions a day, each a group.
+    log.append(days(2)).expect("the store in memory appends");
+    let mark = mark("build-1");
+    let mut rows = Breaking {
+        rows: MemoryFolds::default(),
+        calls: Cell::new(0),
+        fails: usize::MAX,
+        refuses: None,
+        gave: Vec::new(),
+    };
+    let many = |followers: &Followers, group: &Group| {
+        let one = session_answers(followers, group)?.remove(0);
+        let nth = |n: usize| Row {
+            key: format!("{}/{n}", one.key),
+            ..one.clone()
+        };
+        Ok((0..EACH).map(nth).collect())
+    };
+    let done = sessions_followers(10_000)
+        .rebuild_folded(
+            &log.reader(),
+            &SimulatedClock::new(at(4, 0)),
+            &mut day_hold(),
+            &mark,
+            &mut rows,
+            many,
+        )
+        .expect("the rebuild folds");
+    assert_eq!((done.written, rows.gave), (8, vec![3, 3, 2]));
 }
 
 /// T137: a rebuild that folds gives each parted projection the end of a fold once after each page,
