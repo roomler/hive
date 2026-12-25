@@ -570,6 +570,7 @@ B70 = [
   "crates/hive-claude/src/offers/**",
   "crates/hive/src/converse/**",
   "crates/hive/tests/converse/**",
+  "crates/hive-tui/src/converse/**",
   "ui/src/converse/**",
   "ui/tests/converse/**",
 ]

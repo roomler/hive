@@ -71,14 +71,14 @@ Added in the second review: [Planner](docs/concepts/planner.md), [Sanitizer](doc
 | 4 · **Spread** | nodes and landscapes with their view, more harnesses | work runs on the machine that can reach what it needs |
 | 5 · **Know** | knowledge base and its graph, memory, brokered secrets | a new session starts from what earlier ones learned |
 
-Each phase has to be in daily use before the next one is switched on. An earlier attempt at this project grew too large to finish, and that rule is the answer to it. It has one exception: the days of use of phase 3 [may run inside those of phase 2](docs/plan.md#days-of-use-that-overlap). Phases 4 and 5 are [postponed](docs/plan.md#postponed-phases). The [build plan](docs/plan.md) cuts the phases into blocks of work with an estimate each. Building runs one phase ahead of that rule, and no further.
+Each phase has to be in daily use before the next one is switched on. An earlier attempt at this project grew too large to finish, and that rule is the answer to it. It has two exceptions: the days of use of phase 3 [may run inside those of phase 2](docs/plan.md#days-of-use-that-overlap), and two blocks of phase 3, for the conversation with a live session, [wait for no phase](docs/plan.md#two-blocks-that-wait-for-no-phase). Phases 4 and 5 are [postponed](docs/plan.md#postponed-phases). The [build plan](docs/plan.md) cuts the phases into blocks of work with an estimate each. But for those two blocks, building runs one phase ahead of that rule, and no further.
 
 ## What Hive is not
 
 - Not a harness: no agent loop, no tool set, no compaction scheme of its own.
 - Not a model proxy. Nothing sits between a harness and its provider by default.
 - Not a way to share, pool or relay subscription logins. A login stays where its vendor put it.
-- Not a terminal multiplexer, a chat client or a general telemetry dashboard.
+- Not a terminal multiplexer, a chat client with a model of its own or a general telemetry dashboard. The person talks through Hive with the sessions that it launched.
 
 ## Shape
 

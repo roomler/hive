@@ -425,7 +425,11 @@ export default [
       [1, "A flow per action in each of the three surfaces."],
     ],
     out: ["Starting a run (B50).", "The Landscape, Knowledge and Templates tabs."],
-    constraints: ["Every action is an API call with an actor. No surface has a path of its own.", "An action that cannot be undone asks once more."],
+    constraints: [
+      "Every action is an API call with an actor. No surface has a path of its own.",
+      "An action that cannot be undone asks once more.",
+      "The simple conversation with a live session comes before the rest, by a decision of the person of 2026-12-25. In the terminal UI and in the web UI the person launches a session, writes a prompt to it, reads each reply as a whole message, answers what it asks, interrupts it and stops it. The launch and the steering under it are B32's, the reading is B69's, and what the person does in the two surfaces is of this block. The date is in docs/plan.md, section 4. The commands, the keys, `@` and the answers in parts are B70's.",
+    ],
     done: [
       ["script", "Each action of the panels table has a passing flow on the command line, in the terminal UI and in the browser."],
       ["script", "An answer given in one surface shows in the other two within a second."],
