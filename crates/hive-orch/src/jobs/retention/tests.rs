@@ -61,7 +61,7 @@ fn group(g: u16) -> Group {
 fn text(g: u16, n: u16, millis: i64, ended: bool, s: u16) -> String {
     let (data, of) = if ended {
         let cause = TurnEndCause::Finished {};
-        (Data::TurnEnded(turn::Ended { cause }), 5)
+        (Data::TurnEnded(turn::Ended::of(cause)), 5)
     } else {
         (Data::TurnStarted(turn::Started { harness_id: None }), 4)
     };
