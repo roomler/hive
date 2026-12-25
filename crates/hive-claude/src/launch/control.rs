@@ -134,7 +134,7 @@ use super::root::{NoRoot, repository_root, settings_file};
 use super::rules::{self, Hook};
 use super::spawn::{Held, Lines, Spawn};
 use super::stream::Masked;
-use super::stream::{Waiting, Waits, Worker, limits};
+use super::stream::{Task, Waiting, Waits, Worker, limits};
 use super::{Refused, Start, native, plan, stream};
 use crate::carry::{Carried, carried};
 use crate::{render, steer};
@@ -752,6 +752,7 @@ impl ClaudeControl {
             workers: Mutex::default(),
             asks: self.asks(),
             pays: guard.clone(),
+            began: Mutex::default(),
         });
         if login == Login::Key {
             let value = (self.seams.logins.key(launch)).inspect_err(|_| self.reads_no_more(&key));
@@ -1291,6 +1292,8 @@ struct Reader {
     behind: AtomicBool,
     /// The last reading of each window, by its time and the share by which it was ordered.
     limited: Mutex<BTreeMap<LimitWindow, (Timestamp, u32)>>,
+    /// The workers that began in the session, by the harness's id, and that no line said to be stopped.
+    began: Mutex<BTreeSet<String>>,
     /// What the lines read so far said of the workers.
     workers: Mutex<Workers>,
     /// How the id of each request of the control to the session begins ([`ClaudeControl::asks`]).
@@ -1539,6 +1542,20 @@ impl Reader {
         }
     }
 
+    /// Keeps the worker that the line says to begin, and gives the one that it says to be stopped. A session that
+    /// is taken up is read from its beginning, so no worker of it is missed.
+    fn stopped(&self, line: &[u8]) -> Option<ExternalId> {
+        let task = stream::task(line, &self.session)?;
+        let mut workers = self.began.lock().unwrap_or_else(PoisonError::into_inner);
+        match task {
+            Task::Worker(id) => {
+                workers.insert(id.as_str().to_owned());
+                None
+            }
+            Task::Stopped(id) => workers.remove(id.as_str()).then_some(id),
+        }
+    }
+
     /// Keeps `early` beside the request `request` of the call `call`, where it still waits, or nothing.
     fn keep(&self, call: &str, request: &str, early: Option<Arc<Early>>) {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1637,6 +1654,14 @@ impl Lines for Reader {
                     let input =
                         Input::new(&Source::LaunchStream, line).with_stated(stated.as_ref());
                     stream::observe_begun(&self.declaration, input, &self.session, &prompt, cx)
+                })
+                .map(|observed| (observed, None))
+        } else if let Some(worker) = self.stopped(line) {
+            self.observing
+                .read(line, &mut |cx, line| {
+                    let input =
+                        Input::new(&Source::LaunchStream, line).with_stated(stated.as_ref());
+                    stream::observe_stopped(&self.declaration, input, &self.session, &worker, cx)
                 })
                 .map(|observed| (observed, None))
         } else {
@@ -1845,6 +1870,7 @@ impl Control for ClaudeControl {
             workers: Mutex::default(),
             asks: self.asks(),
             pays: None,
+            began: Mutex::default(),
         });
         self.seams
             .spawn

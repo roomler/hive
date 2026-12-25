@@ -20,8 +20,8 @@ use serde_json::{Value, json};
 
 use super::{
     ANOTHER_SESSION, MASKED, Masked, NO_CALL, NO_SESSION, NO_TYPE, NOT_A_LINE, NOT_OPEN, SPENT,
-    UNSEARCHED, Waiting, Waits, Worker, begun, init_version, is_work, limits, observe,
-    observe_allowed, observe_begun, observe_named, spent, waits,
+    Task, UNSEARCHED, Waiting, Waits, Worker, begun, init_version, is_work, limits, observe,
+    observe_allowed, observe_begun, observe_named, spent, task, waits,
 };
 use crate::adapter::{declaration, harness};
 
@@ -769,6 +769,87 @@ fn the_lines_that_the_hooks_say_give_no_event_and_are_named_as_not_read() {
     }
     let nameless = observed(&json!({ "type": " " }), &known);
     assert_eq!(nameless.skipped, [NO_TYPE]);
+}
+
+/// A worker begins by the line of its start alone, and was killed by either of the two lines that say so. Whether
+/// what was stopped was a worker no line of an end says, so alone it gives no event.
+#[test]
+fn a_line_says_that_a_worker_began_or_that_something_was_killed() {
+    let began = Some(Task::Worker(external("a11")));
+    let killed = Some(Task::Stopped(external("a11")));
+    let line = |subtype: &str, own: Value| {
+        let mut line = json!({
+            "type": "system", "subtype": subtype, "task_id": "a11", "session_id": SESSION,
+        });
+        for (key, value) in own.as_object().expect("an object") {
+            line[key.as_str()] = value.clone();
+        }
+        line
+    };
+    let worker = json!({ "task_type": "local_agent" });
+    for (told, says) in [
+        (line("task_started", worker.clone()), began),
+        (
+            line("task_started", json!({ "task_type": "local_bash" })),
+            None,
+        ),
+        (line("task_started", json!({})), None),
+        (line("task_progress", worker), None),
+        (
+            line("task_notification", json!({ "status": "stopped" })),
+            killed.clone(),
+        ),
+        (
+            line("task_notification", json!({ "status": "completed" })),
+            None,
+        ),
+        (
+            line("task_updated", json!({ "patch": { "status": "killed" } })),
+            killed,
+        ),
+        (
+            line(
+                "task_updated",
+                json!({ "patch": { "status": "completed" } }),
+            ),
+            None,
+        ),
+        (line("task_updated", json!({ "patch": {} })), None),
+        (line("task_updated", json!({ "status": "killed" })), None),
+        (
+            line(
+                "task_notification",
+                json!({ "status": "stopped", "task_id": "" }),
+            ),
+            None,
+        ),
+        (
+            line(
+                "task_notification",
+                json!({ "status": "stopped", "task_id": 7 }),
+            ),
+            None,
+        ),
+        (
+            line(
+                "task_notification",
+                json!({ "status": "stopped", "session_id": PROMPT }),
+            ),
+            None,
+        ),
+        (
+            line(
+                "task_notification",
+                json!({ "status": "stopped", "type": "user" }),
+            ),
+            None,
+        ),
+        (json!({ "type": "system" }), None),
+    ] {
+        assert_eq!(task(&bytes(&told), &external(SESSION)), says, "{told}");
+        assert_eq!(observed(&told, &Launched::new()).events, [], "{told}");
+    }
+    assert_eq!(task(b"no line", &external(SESSION)), None);
 }
 
 /// A limit in the stream is the account's that Hive gave the session, where the declaration names
