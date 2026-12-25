@@ -43,8 +43,8 @@ use uuid::Uuid;
 use super::read::{self, Raw};
 use super::{Reads as _, SqliteReader};
 use crate::contract::{
-    Counts, Difference, Earlier, Entry, Page, Position, ReadError, Reader, Scope, StoreError,
-    StoreId, Stored,
+    Counts, Difference, Earlier, Entry, KindOrFamily, Page, Position, ReadError, Reader, Scope,
+    StoreError, StoreId, Stored,
 };
 
 /// The pages of a stretch.
@@ -365,6 +365,15 @@ impl Reader for LogAhead {
         limit: NonZeroUsize,
     ) -> Result<Page, ReadError> {
         self.reader.of_kind(kind, after, limit)
+    }
+
+    fn of_kinds(
+        &self,
+        kinds: &[KindOrFamily],
+        after: Option<&Position>,
+        limit: NonZeroUsize,
+    ) -> Result<Page, ReadError> {
+        self.reader.of_kinds(kinds, after, limit)
     }
 
     fn ids_of(
