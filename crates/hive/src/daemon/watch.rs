@@ -332,6 +332,7 @@
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use hive_claude::sessions::Record;
 use hive_core::id::SessionId;
@@ -401,6 +402,11 @@ pub trait Processes: Send + Sync {
     /// Whether the system shows the daemon the environment of `process`, which runs
     /// (`sources::shown`).
     fn shown(&self, process: Process) -> Shown;
+
+    /// How long ago the system started (`sources::up_for`), or `None` where nobody says.
+    fn up_for(&self) -> Option<Duration> {
+        None
+    }
 }
 
 /// The system's own processes.
@@ -418,6 +424,10 @@ impl Processes for OfTheSystem {
 
     fn shown(&self, process: Process) -> Shown {
         sources::shown(process)
+    }
+
+    fn up_for(&self) -> Option<Duration> {
+        sources::up_for()
     }
 }
 
@@ -522,6 +532,10 @@ impl Looked {
 /// The sessions that the hub watches, each with the harness that it holds for it.
 pub struct Watched {
     processes: Arc<dyn Processes>,
+    /// The earliest start of the system that it was told ([`Watched::system_started`]).
+    system_started: Option<Timestamp>,
+    /// The sessions that a hook named since the system started ([`Watched::hears`]).
+    heard: BTreeSet<SessionId>,
     sessions: BTreeMap<SessionId, Hold>,
     /// The processes under which it ended each session, and those that were gone while the last start of
     /// one named no harness: their records hold the session no more.
@@ -646,6 +660,8 @@ impl Watched {
     pub fn new(processes: Arc<dyn Processes>) -> Self {
         Self {
             processes,
+            system_started: None,
+            heard: BTreeSet::new(),
             sessions: BTreeMap::new(),
             spent: BTreeMap::new(),
             unnamed: BTreeMap::new(),
@@ -889,6 +905,27 @@ impl Watched {
                 }
             }
         }
+    }
+
+    /// Takes that a hook or a status line named each of `sessions` at `fired`. It ran since the system
+    /// started where it came `live`, whatever the clock says by `now`, and where the spool held it, by its
+    /// time. Some hooks write no event by which a session goes on, as the start of one under the id of
+    /// another, so the log alone does not say it.
+    pub fn hears(
+        &mut self,
+        sessions: &[SessionId],
+        (fired, live): (Timestamp, bool),
+        now: Timestamp,
+    ) {
+        let since = |started| fired >= started;
+        if live || self.system_started(now).is_some_and(since) {
+            self.heard.extend(sessions);
+        }
+    }
+
+    /// Whether a hook named `session` since the system started, as far as this daemon heard one.
+    pub fn heard_since_the_start(&self, session: SessionId) -> bool {
+        self.heard.contains(&session)
     }
 
     /// Takes that a hook which names the process `id` reported the end of `session` at `at`, whether that
@@ -1279,6 +1316,7 @@ impl Watched {
         }
         let processes = &*self.processes;
         let mut looked = Looked::default();
+        self.heard.retain(|session| !done(*session));
         self.begun
             .retain(|session, _| self.sessions.contains_key(session));
         let unread_since = self.unread_since();
@@ -1348,11 +1386,40 @@ impl Watched {
     /// since the start no hook and no record of the harness named the process that the file names.
     /// Another process of the user may have written the file, so such a hold may refuse a request
     /// as the session's, and lets none through: whoever asks whether the process of the session is
-    /// known takes it as not known (`watch/kept.rs`, What the file is worth).
+    /// known takes it as not known. A command that starts a session is the one exception
+    /// ([`Watched::runs_by_the_file`]; `watch/kept.rs`, What the file is worth).
     pub fn by_the_file_alone(&self, session: SessionId) -> bool {
         self.sessions
             .get(&session)
             .is_some_and(|hold| hold.by_the_file)
+    }
+
+    /// Whether the file of the home holds `session` under a process that still runs, and nothing
+    /// says that the session went on in another one since. A sender below that process is found by
+    /// the climb and refused as the session's ([`Watched::harnesses`]). So a command that starts a session,
+    /// which may come from any session, does not wait for this one to be named again
+    /// (`inbox/sender.rs`), and what is about this session alone does. The system has to have
+    /// answered of that process since the daemon started: until then nobody asked whether it shows the
+    /// daemon its environment, so a session with more rights would not be told ([`Watched::closed`]).
+    pub fn runs_by_the_file(&self, session: SessionId) -> bool {
+        let hold = self.sessions.get(&session);
+        hold.is_some_and(|hold| hold.by_the_file && !hold.untold && self.runs(hold.held))
+            && !self.may_have_gone_on(session)
+    }
+
+    /// When the system started, where the clock of the daemon stands at `now`, or `None` where it
+    /// does not say. It says how long it ran, which leaves out a pause, as of a virtual machine, and
+    /// that is taken from a clock which may have been set forward since: both make the start later
+    /// than it was. So each call takes the earlier one of what it is told and what the calls before
+    /// it were, and the first one is made as the daemon starts (`watch/kept.rs`, The start).
+    pub fn system_started(&mut self, now: Timestamp) -> Option<Timestamp> {
+        let up_for =
+            (self.processes.up_for()).and_then(|up_for| i64::try_from(up_for.as_millis()).ok());
+        let told = up_for
+            .and_then(|up_for| now.unix_millis().checked_sub(up_for))
+            .and_then(|started| Timestamp::from_unix_millis(started).ok());
+        self.system_started = [self.system_started, told].into_iter().flatten().min();
+        self.system_started
     }
 
     /// Whether it knows a process that runs `session` now, by a hook, by a record of the harness or by

@@ -249,6 +249,15 @@
 //! nothing costs a read the listing of its folders. A page of the web UI, a hook and the other
 //! paths of the daemon's own are no such read.
 //!
+//! A command that starts a session comes after every hook that the spool holds in the same way
+//! (`Hub::comes_after_the_spool`), before the question whose it is. That one looks at the live sessions,
+//! and one whose start waits in the spool is none of them, so what it sends would be taken for the
+//! person's. Such a command is not served with less: where its budget runs out, where a hook
+//! stays for a pass, and where the spool does not read, it is answered `503 busy`, and starts nothing.
+//! Two hooks do not hold it, as they hold no end of a turn, and a session whose start stands in one of them
+//! is none that may have sent it: the hook of a file that the passes marked, as above, and one that its
+//! writer left half written.
+//!
 //! No read of the whole log holds the lock of the hub but in two cases: the catch up of the
 //! projections after a fold that failed, which the next kept job asks for (the module doc of
 //! `hub.rs`, A fold that fails), and the catch up that takes an event that comes again, which
@@ -2159,9 +2168,11 @@ impl Drain {
     /// hooks of that session that another hands now, which the end waits for. A file that the
     /// drain knows to be of another session is not read, and no file is read once `within`, the
     /// deadline of the budget of `end`, has passed, which cuts the handing: the rest waits for a
-    /// pass. A hook for which the queue of the keeper has no room waits for room, and a read that
+    /// pass. A file that the passes marked is passed over, ahead of a command that starts a session
+    /// too. A hook for which the queue of the keeper has no room waits for room, and a read that
     /// the system refuses now is tried again, until `within`. A spool that holds nothing of the
-    /// session from before the hook is `None`. It runs on a thread of the runtime that may block.
+    /// session from before the hook is `None`, and so is one that does not read, but for what comes
+    /// after every hook, which is told that it is cut. It runs on a thread of the runtime that may block.
     fn ahead(&self, end: &End, within: &mut Deadline) -> Option<Ahead> {
         let mut hands = HandsAhead {
             drain: self,
@@ -2195,7 +2206,13 @@ impl Drain {
                 if let Some(line) = drained_line(&self.home, Err(&error)) {
                     self.diagnostics.say(line);
                 }
-                None
+                (end.whose == Whose::Every).then(|| Ahead {
+                    given: Vec::new(),
+                    cut: true,
+                    waits: Vec::new(),
+                    flying: Flying::of(&self.flight),
+                    settle: Box::new(|_| {}),
+                })
             }
         }
     }
@@ -2535,7 +2552,8 @@ type HandAhead = Arc<dyn Fn(&End, &mut Deadline) -> Option<Ahead> + Send + Sync>
 
 /// What the drain hands the hooks of the spool ahead of (the module doc, The serving): a hook of
 /// Claude Code with a stamp at a point that ends a turn or a session, or at a start that takes up a
-/// session again ([`ends`]), or a read of the API ([`End::read`]).
+/// session again ([`ends`]), or a read of the API or a command that starts a session
+/// ([`End::read`]).
 struct End {
     /// Its stamp: the hooks of the spool whose stamps are not later than it come before it.
     stamp: Stamp,
@@ -2552,20 +2570,20 @@ enum Whose {
     /// a hook that ends a turn or a session, or takes one up again, names one.
     Session(Option<String>),
     /// Every hook of the spool, of every harness and every session: those that a read of the API
-    /// comes after.
+    /// and a command that starts a session come after.
     Every,
 }
 
-/// The most that a read of the API waits for the hooks of the spool that the drain hands ahead of
-/// it (the module doc, The serving): half the wait of a command of the command line for a whole
+/// The most that a read of the API, or a command that starts a session, waits for the hooks of the
+/// spool that the drain hands ahead of it (the module doc, The serving): half the wait of a command of the command line for a whole
 /// request (`cli/client`, `WAIT`), so that the read is answered within that wait whatever the spool
 /// holds. Under a disk that other programs kept busy with synced writes, the daemon answered a hook
 /// within half a second, its slowest commit among it (`cli/hook`, `WAITED_ANSWER_WAIT`).
 const READ_BUDGET: Duration = Duration::from_secs(5);
 
 impl End {
-    /// A read of the API, which comes after every hook that the spool holds: its stamp is the
-    /// latest that a stamp can be, and its budget is [`READ_BUDGET`].
+    /// A read of the API or a command that starts a session, which comes after every hook that the
+    /// spool holds: its stamp is the latest that a stamp can be, and its budget is [`READ_BUDGET`].
     fn read() -> Self {
         Self {
             stamp: Stamp {
@@ -2581,7 +2599,7 @@ impl End {
     fn what(&self) -> &'static str {
         match self.whose {
             Whose::Session(_) => "a hook that ends a turn or a session or takes one up again",
-            Whose::Every => "a read of the API",
+            Whose::Every => "a read of the API or a command that starts a session",
         }
     }
 
@@ -3750,43 +3768,49 @@ where
     }
 }
 
-/// Hands every hook that the spool holds to the hub ahead of a read of the API through `before`, on
-/// a thread that may block, and waits for their jobs and for the hooks that another hands now, so
-/// that the views that answer the read hold them (the module doc, The serving). All of it has one
-/// deadline, [`READ_BUDGET`] from the start, past which the read is answered with what the hub
-/// holds. What was not handed by then is left to a pass. The jobs handed go on in a task of their
-/// own, which answers each on the hub and settles the files of the spool as they end, and for which
-/// the read does not wait longer.
-async fn read_after<S>(hub: Arc<Mutex<Hub<S>>>, before: HandAhead)
+/// Hands every hook that the spool holds to the hub ahead of a read of the API, or of a command that
+/// starts a session, through `before`, on a thread that may block, and waits for their jobs and for the
+/// hooks that another hands now, so that the views that answer it hold them (the module doc, The
+/// serving). All of it has one deadline, [`READ_BUDGET`] from the start, past which the read is
+/// answered with what the hub holds. What was not handed by then is left to a pass. The jobs handed
+/// go on in a task of their own, which answers each on the hub and settles the files of the spool as
+/// they end, and for which nobody waits longer. It says whether the hub holds every hook that the
+/// spool held.
+async fn after_every_hook<S>(hub: Arc<Mutex<Hub<S>>>, before: HandAhead) -> bool
 where
     S: Store + Send + 'static,
     S::Reader: Reader + Send + Sync,
 {
     let mut within = Deadline::after(READ_BUDGET);
-    let Ok((Some(ahead), within)) = tokio::task::spawn_blocking(move || {
+    let handed = tokio::task::spawn_blocking(move || {
         let ahead = before(&End::read(), &mut within);
         (ahead, within)
-    })
-    .await
-    else {
-        return;
+    });
+    let (ahead, within) = match handed.await {
+        Ok((Some(ahead), within)) => (ahead, within),
+        // The spool holds nothing.
+        Ok((None, _)) => return true,
+        Err(_) => return false,
     };
+    let cut = ahead.cut;
     let (kept, taken) = oneshot::channel();
     tokio::spawn(async move {
         let mut settling = ahead.kept(&hub).await;
-        // Nobody takes them once the budget of the read ran out.
-        let _ = kept.send(std::mem::take(&mut settling.waits));
+        let left = settling.left();
+        // Nobody takes them once the budget ran out.
+        let _ = kept.send((left, std::mem::take(&mut settling.waits)));
         settling.settled().await;
     });
     let settled = async {
-        if let Ok(waits) = taken.await {
-            all_settled(waits).await;
+        match taken.await {
+            Ok((left, waits)) => all_settled(waits).await && !left,
+            Err(_) => false,
         }
     };
     tokio::select! {
         biased;
-        () = settled => {}
-        () = within => {}
+        settled = settled => settled && !cut,
+        () = within => false,
     }
 }
 
@@ -4343,6 +4367,8 @@ struct Admitted {
     closes: bool,
     /// Whether it is for what only the person does or reads (`Hub::for_the_person`).
     for_the_person: bool,
+    /// Whether it is a command that starts a session (`Hub::comes_after_the_spool`).
+    starts_a_session: bool,
 }
 
 /// The answer to one request without its proof, which [`answer`] adds: the refusal of the door, or
@@ -4449,6 +4475,7 @@ where
                 Ok(Admitted {
                     closes: matches!(reached, Reached::Code { .. }),
                     for_the_person: hub.for_the_person(&reached),
+                    starts_a_session: hub.comes_after_the_spool(&reached),
                 })
             }
             Err(ErrorCode::TokenRefused)
@@ -4472,6 +4499,7 @@ where
     let Admitted {
         closes,
         for_the_person,
+        starts_a_session,
     } = match admitted {
         Some(Ok(admitted)) => admitted,
         Some(Err(code)) => {
@@ -4486,16 +4514,22 @@ where
     pace.begin(Phase::Body);
     let body = read_body(&head.headers, body, most).await;
     let answering = pace.begin(Phase::Answer);
-    // A read of the API comes after every hook that the spool holds, which the drain hands to the
-    // hub ahead of it within the budget of a read (the module doc, The serving). The handing runs
-    // as a task of its own, which the request awaits, as the handing ahead of a hook does.
+    // A read of the API and a command that starts a session come after every hook that the spool holds,
+    // which the drain hands to the hub ahead of them within the budget of a read (the module doc, The
+    // serving). The handing runs as a task of its own, which the request awaits, as the handing ahead
+    // of a hook does.
     if let Some(before) = before
         .as_ref()
-        .filter(|_| reads(own.as_ref(), &owned.method))
+        .filter(|_| starts_a_session || reads(own.as_ref(), &owned.method))
     {
-        let _ = tokio::runtime::Handle::current()
-            .spawn(read_after(Arc::clone(hub), Arc::clone(before)))
-            .await;
+        let handing = tokio::runtime::Handle::current()
+            .spawn(after_every_hook(Arc::clone(hub), Arc::clone(before)));
+        let holds_all = handing.await.unwrap_or(false);
+        if starts_a_session && !holds_all {
+            let says = "The daemon did not take every hook yet that waits in its spool, so it does not know every session that runs, and one of those may have sent this. It started nothing. Ask again in a moment. Where it says so each time, it cannot read the folder spool of Hive's home: the log of the daemon says why.";
+            let problem = Problem::new(ErrorCode::Busy, says);
+            return response(server::problem(&problem, &[]), closes);
+        }
     }
     // What only the person does or reads is never for the processes of a session, which the system is
     // asked of outside the lock of the hub (`inbox/sender.rs`). The door told it by the route.
@@ -9771,6 +9805,182 @@ mod tests {
         stop_serving(stop, &served);
     }
 
+    /// The path of a launch, and those of the other commands that start a session, a rotation and the
+    /// return to a session, once the contract holds them.
+    fn that_start_one() -> Vec<String> {
+        use hive_api::contract::routes::ROUTES;
+
+        let one = "0192f0c1-2d3e-7a4b-8c5d-6e7f80910a1b";
+        ["sessions.launch", "sessions.continue", "agents.rotate"]
+            .into_iter()
+            .filter_map(|id| ROUTES.iter().find(|route| route.id == id))
+            .map(|route| route.path.replace("{session}", one).replace("{agent}", one))
+            .collect()
+    }
+
+    /// Whether `body` refuses a command since the daemon does not know a session that runs.
+    fn is_held_up(body: &str) -> bool {
+        body.contains("does not know which process runs the session")
+    }
+
+    /// A command that starts a session comes after every hook that the spool holds, before the
+    /// question whose it is (the module doc, The serving): a session whose start waits in the spool
+    /// counts as one that may have sent it, over a real port and though no pass of the drain came.
+    /// Without it, that session could launch another in the time before the pass.
+    #[test]
+    fn a_command_that_starts_a_session_comes_after_the_hooks_that_the_spool_holds() {
+        for path in &that_start_one() {
+            let home = TestHome::new("launch-after-spool").expect("a home of the test");
+            let empty = || spool::waiting(home.folder()).is_ok_and(|hooks| hooks.is_empty());
+            // A hook spooled before the start shows when the first pass ran, and no tick follows it.
+            // Its session ended, so it holds up nothing.
+            spooled_at(&home, &stamp_of(1), &session_start("early"));
+            let end = r#"{"hook_event_name":"SessionEnd","session_id":"early","cwd":"/work/shop","reason":"other"}"#;
+            spooled_at(&home, &stamp_of(2), end);
+            let started = started(&home);
+            (started.hub.lock().unwrap_or_else(PoisonError::into_inner)).steers();
+            let (stop, served) = serving_within(
+                started,
+                Bounds {
+                    spool: NEVER,
+                    ..Bounds::DAEMON
+                },
+            );
+            assert!(comes(empty), "the first pass did not drain the spool");
+            let client = Client::find(home.folder())
+                .unwrap_or_else(|why| panic!("the daemon is not found: {why}"));
+            let command = || {
+                let answer = client
+                    .ask("POST", path, b"{}", WAIT)
+                    .unwrap_or_else(|why| panic!("the daemon does not answer: {why}"));
+                (
+                    answer.status,
+                    String::from_utf8_lossy(&answer.body).into_owned(),
+                )
+            };
+            let (status, body) = command();
+            assert!(
+                !is_held_up(&body),
+                "{path}: no session runs: {status} {body}"
+            );
+            spooled_at(&home, &stamp_of(3), &session_start("late"));
+            let (status, body) = command();
+            assert_eq!(status, 422, "{path}: {body}");
+            assert!(is_held_up(&body), "{path}: {body}");
+            assert!(
+                comes(empty),
+                "the file of the hook taken ahead of the command goes once it is settled"
+            );
+            stop_serving(stop, &served);
+        }
+    }
+
+    /// A command that starts a session is answered `503 busy` and goes no further where the hub does not
+    /// hold every hook of the spool: where its budget ran out while a job of one goes on, where the
+    /// handing ended before the last hook, where a hook stays for a pass, and where the spool does
+    /// not read. A read of the API is answered all the same. Once the hub holds them all, the
+    /// command goes on to the question whose it is.
+    #[test]
+    fn a_command_that_starts_a_session_waits_for_no_less_than_every_hook_of_the_spool() {
+        let home = TestHome::new("launch-past-budget").expect("a home of the test");
+        let (held, release, beginning) = HeldFor::of("long");
+        let started = started_reading(&home, Arc::new(held));
+        (started.hub.lock().unwrap_or_else(PoisonError::into_inner)).steers();
+        let drain = drain_of(&home, &started);
+        let runtime = runtime_of_the_test();
+        let ask = |method: &str, path: &str, before: &Before| {
+            let request = axum::extract::Request::builder()
+                .method(method)
+                .uri(path)
+                .header("Host", format!("127.0.0.1:{}", started.port))
+                .header(
+                    "Authorization",
+                    format!("Bearer {}", started.token.as_str()),
+                )
+                .header("Content-Type", "application/json")
+                .body(Body::from(if method == "POST" { "{}" } else { "" }))
+                .expect("a request of the test");
+            ruled_answer(&runtime, &started, before, ruling(), request)
+        };
+        let given = |cut: bool, given: Vec<Answer>| -> Before {
+            let given = Mutex::new(given);
+            Some(Arc::new(move |_: &End, _: &mut Deadline| {
+                let mut given = given.lock().unwrap_or_else(PoisonError::into_inner);
+                Some(Ahead {
+                    given: given.drain(..).map(Served::Whole).collect(),
+                    cut,
+                    waits: Vec::new(),
+                    flying: Flying::default(),
+                    settle: Box::new(|_| {}),
+                })
+            }))
+        };
+        let nothing: Before = Some(Arc::new(|_: &End, _: &mut Deadline| None));
+        let unread = {
+            let home = TestHome::new("launch-no-spool").expect("a home of the test");
+            fs::write(home.folder().join("spool"), "a file and no folder").expect("a file");
+            let drain = Arc::new(Drain {
+                home: home.folder().to_owned(),
+                ..Arc::into_inner(drain_of(&home, &started)).expect("the drain is of nobody else")
+            });
+            (before_of(&drain, &Hand::default()), home)
+        };
+        let busy = || server::refuse(ErrorCode::Busy);
+        let taken = || server::refuse(ErrorCode::BadBody);
+        for path in &that_start_one() {
+            for (case, before, goes_on) in [
+                ("nothing waits", nothing.clone(), true),
+                (
+                    "each was settled",
+                    given(false, vec![taken(), taken()]),
+                    true,
+                ),
+                ("the handing was cut", given(true, vec![taken()]), false),
+                (
+                    "one stays for a pass",
+                    given(false, vec![taken(), busy()]),
+                    false,
+                ),
+                ("the spool does not read", unread.0.clone(), false),
+            ] {
+                let (status, body) = ask("POST", path, &before)
+                    .recv_timeout(WAIT)
+                    .expect("the command is answered");
+                let is_busy = status == StatusCode::SERVICE_UNAVAILABLE;
+                assert_eq!(is_busy, !goes_on, "{path}, {case}: {status} {body}");
+                assert_eq!(
+                    body.contains("did not take every hook")
+                        && body.contains("cannot read the folder spool"),
+                    !goes_on,
+                    "{path}, {case}: {body}"
+                );
+            }
+        }
+        let (status, _) = ask("GET", "/v1/runs", &given(true, vec![busy()]))
+            .recv_timeout(WAIT)
+            .expect("the read is answered");
+        assert_eq!(status, StatusCode::OK, "a read is answered with less");
+        // The budget runs out while the job of a hook goes on.
+        spooled_at(&home, &stamp_at(1), &session_start("long"));
+        let budget = Hand::default();
+        let answers = ask("POST", "/v1/sessions", &before_of(&drain, &budget));
+        beginning
+            .recv_timeout(WAIT)
+            .expect("the job of the hook holds the writer");
+        assert!(comes(|| in_flight(&drain) == 1), "the hook is handed");
+        assert!(answers.try_recv().is_err(), "the command waits for it");
+        budget.pass();
+        let (status, body) = answers.recv_timeout(WAIT).expect("it is answered");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        drop(release);
+        let (status, body) = ask("POST", "/v1/sessions", &before_of(&drain, &Hand::default()))
+            .recv_timeout(WAIT)
+            .expect("the next command is answered");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        drop(runtime);
+        closed(started.running).expect("the store of the test closes");
+    }
+
     /// A read waits for the hooks of the spool at most its budget, and its answer is still within
     /// the wait of a command of the command line for a whole request.
     #[test]
@@ -14696,6 +14906,9 @@ mod tests {
                 Some("a process of a session"),
             ),
             (None, Some(record(another.id())), true, None),
+            // The same once more, where a launch is the first that asks for the records of the
+            // keepers.
+            (None, Some(record(another.id())), true, None),
         ]
         .map(|(process, record, known, says)| {
             let named = process.map(|id| id.to_string());
@@ -14727,7 +14940,7 @@ mod tests {
             let ((taken, _), client) =
                 tokio::join!(listening.accept(), tokio::net::TcpStream::connect(address));
             let client = client.expect("a connection of the test");
-            for (case, hubbed, _home, (session, item), known, says) in cases {
+            for (n, (case, hubbed, _home, (session, item), known, says)) in (0..).zip(cases) {
                 let (token, page) = (hubbed.token.clone(), hubbed.page.clone());
                 let hub = Arc::new(Mutex::new(hubbed.hub));
                 let mut sent = 0_u8;
@@ -14758,6 +14971,11 @@ mod tests {
                         (status, String::from_utf8_lossy(&body).into_owned())
                     }
                 };
+                if n == 5 {
+                    let (status, words) = ask("/v1/sessions", &token, &serde_json::json!({})).await;
+                    assert_eq!(status, PASSED, "a launch alone, {case}: {words}");
+                    continue;
+                }
                 let prompt = serde_json::json!({ "text": "Go on." });
                 let choice = serde_json::json!({ "choice": 0 });
                 let to = |command: &str| format!("/v1/sessions/{session}/{command}");

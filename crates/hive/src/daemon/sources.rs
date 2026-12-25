@@ -37,6 +37,15 @@
 //! gone. A refusal says that the process of the id is not one of this user's: where the system
 //! answered of a process of the id before, the id names another process now (`watch.rs`).
 //!
+//! # The start of the system
+//!
+//! The system says how long ago it started, the time that it slept with it ([`up_for`]). So nothing
+//! that was last heard of before then still runs. Windows counts on where a shutdown kept its
+//! kernel for a faster start, and then says a longer time than the person would: what ended with
+//! that shutdown is not told by it. A virtual machine that was paused does not count the pause, and says a
+//! shorter time than has passed, so the start that this gives lies after the true one. The watch
+//! keeps the earliest that it was told (`watch.rs`, `Watched::system_started`).
+//!
 //! # Its program and its environment
 //!
 //! Of a process of this user the daemon also asks which program it runs ([`program`]) and what one
@@ -275,6 +284,12 @@ pub enum Seen {
     Unanswered,
 }
 
+/// How long ago the system started, or `None` where it does not say (the module doc, The start of
+/// the system).
+pub fn up_for() -> Option<Duration> {
+    system::up_for()
+}
+
 /// What the system says of the process of the id `id` (the module doc, A process).
 pub fn seen(id: u32) -> Seen {
     match system::made(id) {
@@ -489,7 +504,7 @@ enum Made {
 #[cfg(windows)]
 #[allow(
     unsafe_code,
-    reason = "the calls of Windows that open a process by its id and read its times, its end, its program and its environment, which the standard library does not give"
+    reason = "the calls of Windows that open a process by its id and read its times, its end, its program and its environment, and the one that says how long the system runs, which the standard library does not give"
 )]
 mod system {
     use core::ffi::c_void;
@@ -497,6 +512,7 @@ mod system {
     use std::os::windows::ffi::OsStringExt as _;
     use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
     use std::path::PathBuf;
+    use std::time::Duration;
 
     use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
     use windows_sys::Win32::Foundation::{
@@ -504,12 +520,23 @@ mod system {
         STILL_ACTIVE,
     };
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::SystemInformation::GetTickCount64;
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_NAME_NATIVE,
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ, QueryFullProcessImageNameW,
     };
 
     pub(super) use super::in_words as value_in;
+
+    /// The milliseconds that Windows counts since it started, those of its sleep with them.
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "another system may not say it, and each gives the same"
+    )]
+    pub(super) fn up_for() -> Option<Duration> {
+        // SAFETY: the call takes nothing and gives a number.
+        Some(Duration::from_millis(unsafe { GetTickCount64() }))
+    }
     use super::{ENVIRONMENT_MOST, Made, NotRead, Program, wipe};
 
     /// The most words of a path that Windows gives.
@@ -718,6 +745,8 @@ mod system {
     reason = "the calls of the system that read its real-time clock and its clock since it started in nanoseconds, and the length of its tick, which the standard library does not give"
 )]
 mod system {
+    use std::time::Duration;
+
     pub(super) use super::in_bytes as value_in;
     use super::{ENVIRONMENT_MOST, Made, NotRead, Program, refused_or_failed, to_the_end, wipe};
 
@@ -796,6 +825,12 @@ mod system {
         i64::try_from((now - since + made).div_euclid(1_000_000)).ok()
     }
 
+    /// The clock of the system since it started, which counts on while it sleeps.
+    pub(super) fn up_for() -> Option<Duration> {
+        let nanos = nanos(libc::CLOCK_BOOTTIME)?;
+        Some(Duration::from_nanos(u64::try_from(nanos).ok()?))
+    }
+
     /// The clock `clock` of the system in nanoseconds: the time of Unix for the real-time clock,
     /// and the time since the system started for the clock of its start.
     fn nanos(clock: libc::clockid_t) -> Option<i128> {
@@ -813,13 +848,14 @@ mod system {
 #[cfg(target_os = "macos")]
 #[allow(
     unsafe_code,
-    reason = "the calls of the system that read what it knows of a process, its program and its environment, which the standard library does not give"
+    reason = "the calls of the system that read what it knows of a process, its program and its environment, and its clock since it started, which the standard library does not give"
 )]
 mod system {
     use core::ffi::c_int;
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt as _;
     use std::path::PathBuf;
+    use std::time::Duration;
 
     pub(super) use super::in_bytes as value_in;
     use super::{Made, NotRead, Program, refused_or_failed, started_with, wipe};
@@ -869,6 +905,18 @@ mod system {
         });
         wipe(&mut block);
         given
+    }
+
+    /// The clock of the system since it started, which counts on while it sleeps.
+    pub(super) fn up_for() -> Option<Duration> {
+        // SAFETY: zero is a time.
+        let mut time: libc::timespec = unsafe { std::mem::zeroed() };
+        // SAFETY: the time is a place of its own.
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut time) } != 0 {
+            return None;
+        }
+        let (whole, nanos) = (u64::try_from(time.tv_sec), u32::try_from(time.tv_nsec));
+        Some(Duration::new(whole.ok()?, nanos.ok()?))
     }
 
     /// What the system gives for the question `question`, written to `into`: the count of the bytes.
@@ -956,7 +1004,14 @@ mod system {
 /// A system that says nothing of a process here.
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod system {
+    use std::time::Duration;
+
     use super::{Made, NotRead, Program};
+
+    /// Nothing.
+    pub(super) fn up_for() -> Option<Duration> {
+        None
+    }
 
     /// Nothing.
     pub(super) fn made(_id: u32) -> Made {
@@ -1002,6 +1057,68 @@ mod tests {
     /// Whether the second number is the first counted on by one, either way.
     fn counted(first: u128, second: u128) -> bool {
         second == first.wrapping_add(1) || first == second.wrapping_add(1)
+    }
+
+    /// How long ago the system started, from another place than [`up_for`] reads.
+    #[cfg(windows)]
+    #[allow(
+        unsafe_code,
+        reason = "the call of Windows that says how long the system runs, which the standard library does not give"
+    )]
+    fn up_for_by_another() -> Duration {
+        let mut counted = 0;
+        // SAFETY: the number is a place of its own.
+        unsafe {
+            windows_sys::Win32::System::WindowsProgramming::QueryInterruptTime(&raw mut counted);
+        }
+        // It counts in steps of 100 ns.
+        Duration::from_micros(counted / 10)
+    }
+
+    /// How long ago the system started, from another place than [`up_for`] reads.
+    #[cfg(target_os = "linux")]
+    fn up_for_by_another() -> Duration {
+        let said = std::fs::read_to_string("/proc/uptime").expect("the system says it");
+        let seconds = said.split(' ').next().and_then(|said| said.parse().ok());
+        Duration::from_secs_f64(seconds.expect("a number of seconds"))
+    }
+
+    /// How long ago the system started, from another place than [`up_for`] reads.
+    #[cfg(target_os = "macos")]
+    #[allow(
+        unsafe_code,
+        reason = "the call of macOS that says when the system started, which the standard library does not give"
+    )]
+    fn up_for_by_another() -> Duration {
+        // SAFETY: zero is a time.
+        let mut started: libc::timeval = unsafe { std::mem::zeroed() };
+        let mut size = size_of::<libc::timeval>();
+        // SAFETY: the time is a place of its own, as long as its size says, and nothing is set.
+        let asked = unsafe {
+            libc::sysctlbyname(
+                c"kern.boottime".as_ptr(),
+                (&raw mut started).cast(),
+                &raw mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(asked, 0, "the system says it");
+        let started = started.tv_sec * 1000 + i64::from(started.tv_usec) / 1000;
+        let up_for = SystemClock.now().unix_millis() - started;
+        Duration::from_millis(u64::try_from(up_for).expect("it started before now"))
+    }
+
+    /// The watch asks the system itself how long ago it started, and what it says is what the system
+    /// says in another place, within a second for the two reads.
+    #[test]
+    fn the_system_says_how_long_ago_it_started() {
+        use crate::daemon::watch::{OfTheSystem, Processes as _};
+
+        let up_for = OfTheSystem.up_for().expect("the system says it");
+        let other = up_for_by_another();
+        let apart = other.abs_diff(up_for);
+        assert!(apart < Duration::from_secs(1), "{up_for:?} and {other:?}");
     }
 
     /// The variable of a block of Linux or macOS is the one of its whole name, with its value to its
