@@ -26,7 +26,7 @@ use hive::daemon::launched::keeper::{
     ARRIVED, Ask, REACH, Reach, Record, STREAM, TREE, Tell, start_of,
 };
 use hive::daemon::launched::part::{
-    ACT_MOST, Answers, Given, Intake, KEPT, Keeper, LAUNCHING, LIMITS, Launched, Launching,
+    ACT_MOST, Answers, Given, Intake, KEPT, Keeper, LAUNCHING, LIMITS, Launched, Launching, Lets,
     NotHeld, Outcome, PENDING, Pending, SESSIONS,
 };
 use hive::daemon::launched::spawn::{AGAIN_MOST, KeeperSpawn};
@@ -8420,6 +8420,302 @@ fn an_answer_tried_again_waits_for_what_the_session_wrote_since() {
         (became(handed), verdicts(&kit)),
         (Outcome::Gone, Vec::<String>::new())
     );
+}
+
+/// What the daemon lets the part give to a session, as a test says it, and how often the part asked.
+struct Letting {
+    says: Mutex<Option<bool>>,
+    asked: AtomicUsize,
+}
+
+impl Letting {
+    fn new(says: Option<bool>) -> Arc<Self> {
+        Arc::new(Self {
+            says: Mutex::new(says),
+            asked: AtomicUsize::new(0),
+        })
+    }
+
+    fn says(&self, says: Option<bool>) {
+        *self.says.lock().expect("what it says") = says;
+    }
+
+    fn asked(&self) -> Option<bool> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        *self.says.lock().expect("what it says")
+    }
+}
+
+impl Lets for Letting {
+    fn answer(&self, _record: EventId) -> Option<bool> {
+        self.asked()
+    }
+
+    fn command(&self) -> bool {
+        self.asked() == Some(true)
+    }
+}
+
+/// The part over `kit` that asks `lets`, once an earlier daemon let its session go on.
+fn asking_first(
+    home: &Home,
+    kit: &Path,
+    taken: &Arc<Taken>,
+    act_most: u64,
+    lets: &Arc<Letting>,
+) -> Launched {
+    let part = part_into(
+        home.folder(),
+        kit,
+        Arc::clone(taken) as Arc<dyn Intake>,
+        act_most,
+    );
+    part.asks(Arc::clone(lets) as Arc<dyn Lets>);
+    part
+}
+
+/// What the daemon says between two tries of an answer to which the keeper gave nothing, and what the
+/// answer is told as.
+#[test]
+fn an_answer_goes_out_only_where_the_daemon_lets_it_go_at_that_try() {
+    // First what the daemon says at the first try, then what it says after it.
+    for (first, then, told) in [
+        (Some(true), Some(false), Outcome::Withheld),
+        (None, Some(true), Outcome::Reached),
+        (None, Some(false), Outcome::Withheld),
+    ] {
+        let case = format!("{first:?}, then {then:?}");
+        let home = Home::new("launched-part-lets").expect("a folder");
+        let _ends = Ends(home.folder().to_owned());
+        let kit = installed(home.folder());
+        let (daemon, launched, session, folder, _) = asking(
+            &home,
+            &kit,
+            vec![
+                asks("call-1", "Bash"),
+                Step::Await(Awaited::Answer),
+                Step::End { exit: 0 },
+            ],
+        );
+        drop(launched);
+        let taken = Arc::new(Taken::default());
+        let lets = Letting::new(first);
+        let mut again = asking_first(&home, &kit, &taken, 60_000, &lets);
+        daemon.start(&mut again);
+        daemon.within("the stream is read again", || {
+            asked_for(&taken, session, &folder, "call-1")
+        });
+        // A keeper that gives nothing, so that a first try that may go is followed by a second.
+        let own = busy_keeper(&folder);
+        let handed = answer(
+            &daemon,
+            &again.answers(),
+            session,
+            "call-1",
+            PermissionVerdict::Allow,
+        );
+        daemon.within("the answer waits", || {
+            daemon.diagnosed().contains("; it is tried again")
+        });
+        assert_eq!(
+            daemon
+                .diagnosed()
+                .contains("whether the daemon lets it go is not known yet"),
+            first.is_none(),
+            "{case}"
+        );
+        lets.says(then);
+        std::fs::write(folder.join(REACH), own).expect("the keeper answers again");
+        assert_eq!(became(handed), told, "{case}: {}", daemon.said());
+        let given: &[&str] = if told == Outcome::Reached {
+            // The keeper wrote the yes, and the harness takes it a moment later.
+            daemon.within("the yes reaches the session", || verdicts(&kit).len() == 1);
+            &["allow"]
+        } else {
+            &[]
+        };
+        assert_eq!(verdicts(&kit), given, "{case}");
+        assert!(lets.asked.load(Ordering::SeqCst) >= 2, "{case}");
+    }
+}
+
+/// The daemon hands an answer that did not arrive again while its request waits. What the part says of it is
+/// said once for each reason, and anew of another answer.
+#[test]
+fn what_is_said_of_an_answer_that_is_handed_again_is_said_once() {
+    let home = Home::new("launched-part-said-once").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder, _) = asking(
+        &home,
+        &kit,
+        vec![
+            asks("call-1", "Bash"),
+            Step::Await(Awaited::Answer),
+            Step::End { exit: 0 },
+        ],
+    );
+    drop(launched);
+    let taken = Arc::new(Taken::default());
+    let lets = Letting::new(Some(false));
+    let mut again = asking_first(&home, &kit, &taken, 1_500, &lets);
+    daemon.start(&mut again);
+    daemon.within("the stream is read again", || {
+        asked_for(&taken, session, &folder, "call-1")
+    });
+    let [first, second] = [a_record(&daemon), a_record(&daemon)];
+    let hand = |record| {
+        let allow = PermissionVerdict::Allow;
+        let handed = answer_of(record, &again.answers(), session, "call-1", allow);
+        assert_eq!(became(handed), Outcome::Withheld, "{}", daemon.said());
+    };
+    let said = |words: &str| daemon.diagnosed().matches(words).count();
+    let withheld = "the daemon does not let it go now";
+    for record in [first, first] {
+        hand(record);
+    }
+    // Whether it may go is not known, up to the bound of the tries.
+    lets.says(None);
+    for record in [first, first, second] {
+        hand(record);
+    }
+    lets.says(Some(false));
+    hand(second);
+    daemon.within("the last line", || said(withheld) == 2);
+    for words in ["is not known yet; it is tried again", "and is given up"] {
+        assert_eq!(said(words), 2, "{words}: {}", daemon.said());
+    }
+}
+
+/// An answer of which the daemon cannot tell whether it may go is held within the bound of the tries, and
+/// told as withheld after it, as where the part stops first. One that went out before is told as not known.
+#[test]
+fn an_answer_that_the_daemon_never_let_go_is_told_as_withheld() {
+    for (act_most, is_out, told) in [
+        (1_500, false, Outcome::Withheld),
+        (60_000, false, Outcome::Withheld),
+        (60_000, true, Outcome::Unknown),
+    ] {
+        let case = format!("within {act_most} ms, out before: {is_out}");
+        let home = Home::new("launched-part-withheld").expect("a folder");
+        let _ends = Ends(home.folder().to_owned());
+        let kit = installed(home.folder());
+        let (daemon, launched, session, folder, _) = asking(
+            &home,
+            &kit,
+            vec![
+                asks("call-1", "Bash"),
+                Step::Await(Awaited::Answer),
+                Step::Await(Awaited::FollowUp),
+                Step::End { exit: 0 },
+            ],
+        );
+        drop(launched);
+        let taken = Arc::new(Taken::default());
+        let lets = Letting::new(is_out.then_some(true));
+        let mut again = asking_first(&home, &kit, &taken, act_most, &lets);
+        daemon.start(&mut again);
+        daemon.within("the stream is read again", || {
+            asked_for(&taken, session, &folder, "call-1")
+        });
+        let lost = is_out.then(|| lossy_keeper(&folder, Loses::Tell).0);
+        let handed = answer(
+            &daemon,
+            &again.answers(),
+            session,
+            "call-1",
+            PermissionVerdict::Allow,
+        );
+        daemon.within("the answer waits", || {
+            daemon.diagnosed().contains("; it is tried again")
+        });
+        if is_out {
+            lets.says(Some(false));
+        } else if act_most == 60_000 {
+            again.stop();
+        }
+        assert_eq!(became(handed), told, "{case}: {}", daemon.said());
+        if is_out {
+            daemon.within("the yes reaches the session", || verdicts(&kit).len() == 1);
+        }
+        assert_eq!(verdicts(&kit).len(), usize::from(is_out), "{case}");
+        if let Some(own) = lost {
+            std::fs::write(folder.join(REACH), own).expect("the keeper answers again");
+        }
+    }
+}
+
+/// A prompt that waits for its keeper, and one that an earlier daemon kept, is given up once the daemon
+/// lets no prompt go: the session never takes it, and a stop ends the session all the same.
+#[test]
+fn a_prompt_goes_out_only_where_the_daemon_lets_it_go_at_that_try() {
+    for is_kept in [true, false] {
+        let home = Home::new("launched-part-lets-prompt").expect("a folder");
+        let _ends = Ends(home.folder().to_owned());
+        let kit = installed(home.folder());
+        let (daemon, launched, session, folder) = one_session(&home, &kit, turns(3));
+        left_kept(
+            &daemon,
+            launched,
+            &[("sessions.prompt", session, text(COUNT))],
+        );
+        let own = busy_keeper(&folder);
+        let taken = Arc::new(Taken::default());
+        let lets = Letting::new(Some(!is_kept));
+        let mut again = asking_first(&home, &kit, &taken, 60_000, &lets);
+        daemon.start(&mut again);
+        if !is_kept {
+            daemon.within("the prompt waits for the keeper", || {
+                daemon.diagnosed().contains("; it is tried again")
+            });
+            lets.says(Some(false));
+        }
+        std::fs::write(folder.join(REACH), own).expect("the keeper answers again");
+        daemon.within("the prompt is kept no more", || left_pending(&folder) == 0);
+        daemon.within("the prompt is said as not sent", || {
+            daemon
+                .diagnosed()
+                .contains("the daemon lets no prompt into a session now")
+        });
+        daemon
+            .ask(
+                &again,
+                "sessions.stop",
+                Some(session),
+                &serde_json::json!({}),
+            )
+            .unwrap_or_else(|answer| panic!("the stop is refused: {}", answer.status));
+        daemon.within("the stop ends the session", || {
+            again.held().is_empty() && !folder.join(REACH).exists()
+        });
+        assert_eq!(replays(&folder, COUNT), 0, "kept: {is_kept}");
+    }
+}
+
+/// A stop that an earlier daemon kept ends its session where the person prompted the session after it and
+/// the daemon lets no prompt go.
+#[test]
+fn a_prompt_that_may_not_go_does_not_go_before_a_stop() {
+    let home = Home::new("launched-part-lets-stop").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder) = one_session(&home, &kit, turns(3));
+    left_kept(
+        &daemon,
+        launched,
+        &[
+            ("sessions.stop", session, serde_json::json!({})),
+            ("sessions.prompt", session, text(COUNT)),
+        ],
+    );
+    let taken = Arc::new(Taken::default());
+    let lets = Letting::new(Some(false));
+    let mut again = asking_first(&home, &kit, &taken, 60_000, &lets);
+    daemon.start(&mut again);
+    daemon.within("the stop ends the session", || {
+        again.held().is_empty() && !folder.join(REACH).exists()
+    });
+    assert_eq!(replays(&folder, COUNT), 0, "{}", daemon.diagnosed());
 }
 
 /// What the session wrote while an answer waited is waited for too: a turn that ended in that time

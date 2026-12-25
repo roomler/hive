@@ -120,6 +120,14 @@
 //! on. The log says the same of a request that closed before anybody was told of it, for which nothing
 //! waits any more.
 //!
+//! An answer and a prompt may wait for minutes in the line of their session, and a prompt over a restart of
+//! the daemon too. Meanwhile the person may take back that Hive steers its sessions, or give another answer.
+//! So before each try of either, the first after a restart too, the part asks the daemon whether it may go
+//! still ([`Lets`]). What may not go is not sent: a prompt is given up and said, and an answer is told as
+//! [`Outcome::Withheld`]. Where the daemon cannot tell of an answer, nothing goes out either, and it is
+//! tried again within the bound. A stop and an interrupt are asked of nobody, since they only take away, and
+//! a prompt that may not go does not go before a stop that waits.
+//!
 //! An answer is not kept for the next start of the part, unlike a prompt: who handed it is told
 //! that it was not given, holds its event, and may hand it again.
 //!
@@ -162,7 +170,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SendError, Sender, TryRecvError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{JoinHandle, ThreadId};
 
 use serde::{Deserialize, Serialize};
@@ -443,6 +451,17 @@ pub struct Given {
     pub seams: LaunchSeams,
 }
 
+/// What the daemon lets the part give to a session now. The part asks it on the thread of the session,
+/// before each try and with no lock held, so it may wait for the writer of the store.
+pub trait Lets: Send + Sync {
+    /// Whether the answer that the event `record` records may go into its session now. `None` where the
+    /// daemon cannot tell.
+    fn answer(&self, record: EventId) -> Option<bool>;
+
+    /// Whether a command that gives something to a session may go now, as a prompt.
+    fn command(&self) -> bool;
+}
+
 /// The part `launched`.
 pub struct Launched {
     shared: Arc<Shared>,
@@ -469,6 +488,9 @@ pub(super) struct Shared {
     /// The requests that closed before the control told anybody of them, by their sessions, each with
     /// whether it named its call, until the listener looked into the log for them ([`Listener`]).
     unasked: Mutex<BTreeMap<SessionId, Vec<(String, bool)>>>,
+    /// Who says what may go into a session still ([`Launched::asks`]). Where nobody was named, everything
+    /// may.
+    lets: OnceLock<Arc<dyn Lets>>,
 }
 
 impl Shared {
@@ -480,6 +502,16 @@ impl Shared {
             IdScope::Everywhere => None,
         };
         SessionId::derived(&declaration.harness, scope, harness_id)
+    }
+
+    /// What the daemon says to [`Lets::answer`], and yes where nobody was named who says it.
+    fn lets_answer(&self, record: EventId) -> Option<bool> {
+        (self.lets.get()).map_or(Some(true), |lets| lets.answer(record))
+    }
+
+    /// What the daemon says to [`Lets::command`], and yes where nobody was named who says it.
+    fn lets_command(&self) -> bool {
+        self.lets.get().is_none_or(|lets| lets.command())
     }
 }
 
@@ -650,6 +682,9 @@ pub enum Outcome {
     /// The session was not given it, and the call may wait still: the log does not hold its event,
     /// the session was stopped first, its keeper took no ask, or the part stopped.
     NotReached,
+    /// The session was not given it, since the daemon did not let it go when the part last asked, or could
+    /// not tell whether it may ([`Lets::answer`]). The call may wait still.
+    Withheld,
     /// The session may have it and may not: it went out to the keeper, and nothing told what came of
     /// it before the call closed, the session ended, the part stopped or the bound of the tries
     /// passed. The person looks at the session.
@@ -669,10 +704,21 @@ pub(super) struct Answer {
     told: Mutex<Option<Told>>,
     /// Whether a try went out to the keeper that then did not say what came of it.
     out: AtomicBool,
+    /// Whether the daemon did not let it go when the part last asked ([`Lets::answer`]).
+    is_withheld: AtomicBool,
     diagnostics: Diagnostics,
 }
 
 impl Answer {
+    /// What an answer is told as whose tries are over with nothing given.
+    fn left(&self) -> Outcome {
+        if self.is_withheld.load(Ordering::SeqCst) {
+            Outcome::Withheld
+        } else {
+            Outcome::NotReached
+        }
+    }
+
     /// Whether a try of it may have reached the session, though nothing says so.
     fn may_have_reached(&self) -> bool {
         self.out.load(Ordering::SeqCst)
@@ -694,11 +740,11 @@ impl Answer {
     }
 
     /// Tells what became of the answer, where nothing was told of it yet, and whether it was told
-    /// now. One that may have reached the session is never told as gone, as refused for what was shown or
-    /// as not reached.
+    /// now. One that may have reached the session is never told as gone, as refused for what was shown, as
+    /// withheld or as not reached.
     fn tell(&self, answered: Outcome) -> bool {
         let answered = match answered {
-            Outcome::Gone | Outcome::ShownAnother | Outcome::NotReached
+            Outcome::Gone | Outcome::ShownAnother | Outcome::NotReached | Outcome::Withheld
                 if self.may_have_reached() =>
             {
                 Outcome::Unknown
@@ -724,7 +770,7 @@ impl Drop for Answer {
     /// An answer that the part lets go without a word, as one that still waited when the part
     /// stopped, was not given, or may have been.
     fn drop(&mut self) {
-        if self.tell(Outcome::NotReached) {
+        if self.tell(self.left()) {
             self.diagnostics.say(self.words("the part stopped"));
         }
     }
@@ -801,6 +847,7 @@ impl Answers {
                     judged,
                     told: Mutex::new(Some(Box::new(told))),
                     out: AtomicBool::new(false),
+                    is_withheld: AtomicBool::new(false),
                     diagnostics: part.diagnostics.clone(),
                 },
             ),
@@ -826,8 +873,15 @@ impl Launched {
                 places: Mutex::default(),
                 unread: Mutex::default(),
                 readings: Mutex::default(),
+                lets: OnceLock::new(),
             }),
         }
+    }
+
+    /// Has the part ask `lets` before each try of an answer and of a prompt. It is named before the part
+    /// starts, since a start sends the prompts that an earlier daemon kept, and the first that is named stays.
+    pub fn asks(&self, lets: Arc<dyn Lets>) {
+        let _ = self.shared.lets.set(lets);
     }
 
     /// The commands of the sessions, which answer over what the part holds.
@@ -1482,6 +1536,7 @@ impl Part for Launched {
             diagnostics: with.diagnostics.clone(),
             open: Arc::clone(&open),
             answered: Mutex::default(),
+            said_of: Mutex::default(),
         });
         let (awake, pauses) = mpsc::channel();
         let (unheard, told) = mpsc::channel();
@@ -2352,6 +2407,9 @@ struct Worker {
     /// The calls that were given an answer, as the part learnt since it started, with their
     /// sessions, and the event that records each.
     answered: Mutex<BTreeMap<(SessionId, String), EventId>>,
+    /// What was said of an answer that has not arrived, by its session and the event that records it
+    /// ([`Worker::is_new`]).
+    said_of: Mutex<BTreeMap<(SessionId, EventId), BTreeSet<String>>>,
 }
 
 /// The commands of a session that its thread has not done, in the order in which they were
@@ -2518,8 +2576,8 @@ impl Worker {
         if let Some((stop, later)) = queue.prompted_since() {
             match queue.acts.get(later).map(|act| self.kept(act.record.event)) {
                 // The later will of the person: the prompt goes first, and takes the kept stop away
-                // before it is sent.
-                Some(Some(true)) => {
+                // before it is sent. Where the daemon lets no prompt go, the stop is done.
+                Some(Some(true)) if self.shared.lets_command() => {
                     let before = queue.acts.drain(..=stop).collect::<Vec<_>>();
                     let ends = before
                         .into_iter()
@@ -2542,7 +2600,7 @@ impl Worker {
                     );
                     return queue.again.after(counted.now(), AGAIN_LONGEST);
                 }
-                Some(Some(false)) | None => {}
+                Some(Some(_)) | None => {}
             }
         }
         let stop = queue
@@ -2604,6 +2662,13 @@ impl Worker {
         }
         let began = counted.now();
         let tried = match &act.what {
+            // Asked first, so that a prompt that may not go takes no stop away.
+            What::Prompt(_, _, prompt, _) if !self.shared.lets_command() => {
+                Tried::GivenUp(format!(
+                    "launched: the prompt {prompt} of the session {session} is not sent{}: the daemon lets no prompt into a session now",
+                    if queue.since.is_some() { " again" } else { "" }
+                ))
+            }
             What::Prompt(_, text, prompt, person) => {
                 match self.stops_given_up(session, &act, *person) {
                     Ok(false) => Tried::GivenUp(format!(
@@ -2639,6 +2704,10 @@ impl Worker {
         let now = counted.now();
         match tried {
             Tried::Done => {
+                if matches!(act.what, What::Answer(..)) {
+                    let mut said_of = self.said_of.lock().unwrap_or_else(PoisonError::into_inner);
+                    said_of.remove(&(session, act.record.event));
+                }
                 self.unkept(&act);
                 if stop.is_some() {
                     // Each other stop of the session asked for what is done.
@@ -2653,7 +2722,7 @@ impl Worker {
                 queue.next(now);
             }
             Tried::GivenUp(words) => {
-                if !sent_before(&act) {
+                if !sent_before(&act) && self.is_new(session, &act, &words) {
                     self.diagnostics.say(words);
                 }
                 self.unkept(&act);
@@ -2668,8 +2737,12 @@ impl Worker {
                 let since = *queue.since.get_or_insert(began);
                 let tried = now.saturating_sub(since);
                 if tried < self.shared.given.keeper.act_most {
+                    let words = format!("{words}; it is tried again");
+                    let is_new = self.is_new(session, &act, &words);
                     queue.acts.push_front(act);
-                    self.say_once(queue, format!("{words}; it is tried again"));
+                    if is_new {
+                        self.say_once(queue, words);
+                    }
                     self.interrupt_ahead(session, queue);
                     return queue.again.after(counted.now(), AGAIN_LONGEST);
                 }
@@ -2682,13 +2755,15 @@ impl Worker {
                         queue.acts.clear();
                     }
                 } else {
-                    if !sent_before(&act) {
+                    // How long it was tried differs each time, and is no reason of its own.
+                    let reason = format!("{words}; it is given up");
+                    if !sent_before(&act) && self.is_new(session, &act, &reason) {
                         self.diagnostics.say(format!(
                             "{words}; it was tried for {tried} s, and is given up, though a try whose line is still on its way may yet reach the session"
                         ));
                     }
                     if let What::Answer(_, answer) = &act.what {
-                        answer.tell(Outcome::NotReached);
+                        answer.tell(answer.left());
                     }
                     self.unkept(&act);
                 }
@@ -2742,7 +2817,10 @@ impl Worker {
             What::Prompt(_, _, prompt, _) => format!("the prompt {prompt}"),
             What::Interrupt(_) => "the interrupt".into(),
             What::Answer(_, answer) => {
-                self.diagnostics.say(answer.words(why));
+                let words = answer.words(why);
+                if self.is_new(session, act, &words) {
+                    self.diagnostics.say(words);
+                }
                 answer.tell(Outcome::NotReached);
                 return self.unkept(act);
             }
@@ -2885,6 +2963,18 @@ impl Worker {
             self.diagnostics.say(words.clone());
             queue.said = Some(words);
         }
+    }
+
+    /// Whether `words` were not said yet of the act `act` of the session `session`, where that is an answer: the
+    /// daemon hands an answer that did not arrive again, about once a minute, for as long as its request
+    /// waits. What is said of any other act is new.
+    fn is_new(&self, session: SessionId, act: &Act, words: &str) -> bool {
+        if !matches!(act.what, What::Answer(..)) {
+            return true;
+        }
+        let mut said_of = self.said_of.lock().unwrap_or_else(PoisonError::into_inner);
+        let said = said_of.entry((session, act.record.event)).or_default();
+        said.insert(words.to_owned())
     }
 
     /// Removes the file in which `act` was kept, where it was.
@@ -3164,6 +3254,17 @@ impl Worker {
                 "launched: the answer to the call {call} of the session {session} is not sent: the session was given the answer {by} before"
             ))
         };
+        // The last question before the line goes out, so that what the person changed while the answer waited
+        // for its keeper or for the stream holds.
+        let lets = self.shared.lets_answer(record);
+        answer
+            .is_withheld
+            .store(lets != Some(true), Ordering::SeqCst);
+        match lets {
+            Some(true) => {}
+            Some(false) => return ended(Outcome::Withheld, "the daemon does not let it go now"),
+            None => return again("whether the daemon lets it go is not known yet"),
+        }
         let reach = Reach::new(holding.kept.reach.clone());
         let error = match self.control.answer_permission(
             &reach,
@@ -3355,6 +3456,10 @@ impl Worker {
             running.held.remove(&session);
         }
         self.answered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(answered, _), _| *answered != session);
+        self.said_of
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|(answered, _), _| *answered != session);
@@ -3989,6 +4094,7 @@ mod tests {
                         let _ = told.send(outcome);
                     }))),
                     out: AtomicBool::new(out),
+                    is_withheld: AtomicBool::new(false),
                     diagnostics: Diagnostics::new().0,
                 };
                 assert!(answer.tell(refused));
