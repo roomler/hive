@@ -5,9 +5,10 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 
-import { computed, createSSRApp, ref, type Component } from "vue";
+import { computed, createSSRApp, h, ref, type Component } from "vue";
 import { renderToString } from "vue/server-renderer";
 
+import type { TalkGiven, TalkPart } from "../../src/transcript/parts.ts";
 import { HandClock } from "../kit/clock.ts";
 import { Renderer } from "../kit/render.ts";
 import { lines, page } from "./items.ts";
@@ -26,8 +27,9 @@ after(async () => {
 });
 
 /** The view of a conversation of two lines, drawn once `stream` answered the request of its stream. `rest` answers
- * what is asked beside the conversation, and gives nothing where no answer comes. */
-async function drawn(stream: () => Response, rest: (path: string) => object | null = () => null, agent: string | null = null): Promise<string> {
+ * what is asked beside the conversation, and gives nothing where no answer comes. `parts` are what other blocks draw
+ * in it, none unless a test gives some. */
+async function drawn(stream: () => Response, rest: (path: string) => object | null = () => null, agent: string | null = null, parts: TalkPart[] = [], items: () => Response = () => new Response(JSON.stringify(page(lines(1, 2), { newer: "2.a" })))): Promise<string> {
   const { default: view } = await renderer.module<{ default: Component }>("/src/transcript/Conversation.vue");
   const { SHELL } = await renderer.module<typeof import("../../src/shell/context.ts")>("/src/shell/context.ts");
   const { Api } = await renderer.module<typeof import("../../src/api/client.ts")>("/src/api/client.ts");
@@ -36,13 +38,13 @@ async function drawn(stream: () => Response, rest: (path: string) => object | nu
   const never = new Promise<never>(() => {});
   const api = new Api(async (target) => {
     if (target.startsWith("/v1/transcripts/s1/live")) return stream();
-    if (target.startsWith("/v1/transcripts/s1")) return new Response(JSON.stringify(page(lines(1, 2), { newer: "2.a" })));
+    if (target.startsWith("/v1/transcripts/s1")) return items();
     const answer = rest(target.split("?")[0]!);
     const holds = target.startsWith("/v1/titles") ? { items: answer } : { item: answer };
     return answer === null ? never : new Response(JSON.stringify({ at: "2030-01-04T22:17:00.000Z", cursor: "c.1", ...holds }));
   }, { token: () => "t" });
   const shell = { api, live: new LiveHub(clock, () => never), clock, installation: ref({ zone: "UTC", serves: ["titles"] }), projects: ref([]), chosen: ref(null), within: computed(() => []), goWithin: () => {} };
-  const app = createSSRApp(view, { whose: { session: "s1", agent } }).provide(SHELL, shell as never);
+  const app = createSSRApp(view, { whose: { session: "s1", agent }, parts }).provide(SHELL, shell as never);
   // Vue waits for this before it draws a component, and the answers come meanwhile.
   app.mixin({
     async serverPrefetch() {
@@ -137,4 +139,44 @@ test("a name in the head is text, and what hides in it is seen", async () => {
   assert.ok(html.includes("shop&lt;b&gt;\\u{202e}x") && html.includes("ex\\u{200b}port") && html.includes("m\\u{202e}"), top(html));
   assert.ok(html.includes("session 2 of <bdi>le\\u{202e}ad</bdi>"), about(html));
   assert.ok(!html.includes("\u{202e}") && !html.includes("\u{200b}") && !html.includes("<b>"));
+});
+
+/** A part that writes down what it is given. */
+const part = (name: string, place: TalkPart["place"], told: TalkGiven[] = []): TalkPart => ({
+  name,
+  place,
+  component: { props: ["whose", "known", "behind", "talk"], render(this: TalkGiven) {
+    told.push({ whose: this.whose, known: this.known, behind: this.behind, talk: this.talk });
+    return h("i", { class: name.replace("/", "-") });
+  } } as Component,
+});
+
+test("a part of another block stands after the last line or at the end of the foot, and is told whose conversation it is, what is known and what is held", async () => {
+  const told: TalkGiven[] = [];
+  const html = await drawn(LIVE, run("shop", "export", { kind: "chosen", model: null }), null, [part("talk/field", "foot", told), part("talk/said", "after")]);
+  const at = (mark: string): number => html.indexOf(mark);
+  assert.ok(at('data-item="2.0"') < at('class="talk-said"') && at('class="talk-said"') < at("<footer") && at("<footer") < at('class="talk-field"') && at('class="talk-field"') < at("</footer>"), html.slice(at("<footer")));
+  const [given] = told;
+  assert.deepEqual(given!.whose, { session: "s1", agent: null });
+  assert.equal(given!.known?.session.session.id, "s1");
+  assert.equal(given!.behind, false);
+  assert.equal(given!.talk.held.end - given!.talk.held.first, 2);
+  assert.ok(!(await drawn(LIVE)).includes('class="does"'), "a conversation with no part has no room for one");
+});
+
+test("a session that has said nothing yet has its parts, and one that the server does not know has none", async () => {
+  const parts = [part("talk/field", "foot"), part("talk/said", "after")];
+  const refuse = (status: number, error: string) => () => new Response(JSON.stringify({ error, message: "No." }), { status });
+  assert.ok((await drawn(LIVE, () => null, null, parts, () => new Response(JSON.stringify(page([], { newer: "0.a" }))))).includes('class="talk-field"'));
+  const none = await drawn(LIVE, () => null, null, parts, refuse(404, "not_found"));
+  assert.ok(!none.includes('class="talk-field"') && !none.includes('class="talk-said"'), none);
+});
+
+test("a part is named after its folder, each by a name of its own, and no folder is no part", async () => {
+  const { collectParts } = await renderer.module<typeof import("../../src/transcript/parts.ts")>("/src/transcript/parts.ts");
+  assert.deepEqual(collectParts({}), []);
+  const found = collectParts({ "../b/talk/part.ts": { parts: [part("talk/z", "foot")] }, "../a/talk/part.ts": { parts: [part("talk/b", "foot"), part("talk/a", "after")] } });
+  assert.deepEqual(found.map((one) => one.name), ["talk/b", "talk/a", "talk/z"]);
+  for (const name of ["talk", "talk/", "other/field"]) assert.throws(() => collectParts({ "../a/talk/part.ts": { parts: [part(name, "foot")] } }), /is named/);
+  assert.throws(() => collectParts({ "../a/talk/part.ts": { parts: [part("talk/a", "foot"), part("talk/a", "after")] } }), /two parts/);
 });

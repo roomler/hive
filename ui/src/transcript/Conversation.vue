@@ -9,7 +9,11 @@ What is not shown is said where it is missing: the records of the harness's own 
 lines before the first, a line that the harness is still writing, a file that was cut or replaced, and that
 there is no conversation to read. The foot stays in sight. It says what runs in the session now, from the
 log of events (`./now/`), whether new lines come by themselves, and how many came below the window. For a
-reader of the screen only the last is said as it changes, and the rest is there to be read. -->
+reader of the screen only the last is said as it changes, and the rest is there to be read.
+
+What the person does here is drawn by the parts of another block (`./parts.ts`), after the last line and at the
+end of the foot. They stand also where there is no conversation to read, as that of a session which has not said
+anything yet, and not where the server knows no such session. -->
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from "vue";
 
@@ -22,6 +26,7 @@ import List from "./list/List.vue";
 import { many } from "./model/row.ts";
 import { followSession } from "./now/follow.ts";
 import { nowOf, stateOf } from "./now/say.ts";
+import { TALK_PARTS, type TalkGiven, type TalkPart } from "./parts.ts";
 import { namesOf, type Whose } from "./place.ts";
 import { Conversation, type Dropped, PAGE_MS, type StreamState } from "./read/follow.ts";
 import { transcriptFrames } from "./read/frames.ts";
@@ -30,7 +35,8 @@ import { CONNECTIONS, Sight } from "./read/sight.ts";
 /** How many items a page asks for. */
 const PAGE = 50;
 
-const props = defineProps<{ whose: Whose }>();
+/** `parts`: what is drawn beside the conversation, which a test gives for itself. */
+const props = withDefaults(defineProps<{ whose: Whose; parts?: TalkPart[] }>(), { parts: () => TALK_PARTS });
 const shell = useShell();
 const views = useViews();
 
@@ -155,6 +161,10 @@ const missing = computed(() => {
   return { words: "Hive holds no such session, or no such worker in it.", fault: true };
 });
 
+const given = computed<TalkGiven>(() => ({ whose: props.whose, known: known.value, behind: session.behind.value, talk }));
+const after = computed(() => (missing.value === null ? props.parts.filter((part) => part.place === "after") : []));
+const inFoot = computed(() => (missing.value === null ? props.parts.filter((part) => part.place === "foot") : []));
+
 const list = ref<InstanceType<typeof List> | null>(null);
 const below = ref(0);
 const empty = computed(() => {
@@ -210,6 +220,7 @@ const start = computed(() => {
     <p v-else-if="empty && talk.older.value === 'none'" class="nothing">Nothing was said yet.</p>
     <p v-if="talk.unfinished.value > 0" class="writing">The harness is writing a line: {{ many(talk.unfinished.value, "byte") }} so far. It is shown once it is whole.</p>
   </template>
+  <component :is="part.component" v-for="part in after" :key="part.name" v-bind="given" />
   <footer class="foot">
     <p v-if="now !== null" class="now">
       <span>{{ now.words }}<template v-if="now.when !== ''">{{ " " }}{{ now.when }}</template></span>
@@ -224,6 +235,7 @@ const start = computed(() => {
       <span role="status">{{ below > 0 ? `${many(below, "new item")} below.` : "" }}</span>
       <button type="button" @click="list?.toEnd()">Go to the end</button>
     </p>
+    <div v-if="inFoot.length > 0" class="does"><component :is="part.component" v-for="part in inFoot" :key="part.name" v-bind="given" /></div>
   </footer>
 </template>
 
@@ -291,5 +303,7 @@ const start = computed(() => {
 /* The foot stays in sight, over the last lines. */
 .conversation .foot { position: sticky; bottom: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 1.5em; padding: 0.25em 0; background: var(--surface); border-top: 1px solid var(--line); }
 .conversation .foot .text { display: inline-block; vertical-align: bottom; max-width: 24em; max-height: 1.6em; white-space: nowrap; text-overflow: ellipsis; margin: 0; padding-left: 0.4em; }
+/* What the person does here has the whole width, under what the foot says. */
+.conversation .foot .does { flex: 1 0 100%; min-width: 0; }
 .conversation .foot .below { display: flex; align-items: baseline; gap: 0.75em; margin-left: auto; }
 </style>
