@@ -46,6 +46,22 @@
 //! where no row holds the body. The files of a group whose commit failed are left to the sweep of
 //! the next opening, which alone knows whether the commit is on the disk
 //! (`Files::leave_to_the_sweep`).
+//!
+//! # The home
+//!
+//! macOS and Linux let a home be deleted under its store, or moved away and replaced. Windows lets neither be
+//! done to a folder that holds an open store, but on each system a link above the home can be led elsewhere, on
+//! Windows a junction. The database and its journal are open and stay those of the store, and the bodies are
+//! files that the store finds by their path. So the store asks which folder its home is before it opens the
+//! database (`folder_at`), and looks whether the folder at the path is still that one (`Files::stands`). Where
+//! it is not, nothing is written, made or removed there:
+//!
+//! - **A put** looks before it writes, and once more right before its move. Its job has an error. What it wrote
+//!   beside the place went with the home, so the sweep is owed.
+//! - **A removal** is done all the same, since its mark in the database says so. Its file waits, as one that the
+//!   system does not let go, and goes once the home is at its path again, or by the sweep of the next opening.
+//! - **The opening** after an unclean stop looks before it says of a body that its file is lost, since that takes
+//!   the row of the body, and before each file that it sweeps. Each mark stays then, and the sweep is owed.
 
 #[cfg(any(test, feature = "suite"))]
 pub mod clean;
@@ -76,6 +92,8 @@ const PART: &str = ".part";
 #[derive(Clone, Debug)]
 pub(crate) struct Files {
     root: PathBuf,
+    /// The folder of the home as the store opened it, and `None` where it is not looked at ([`folder_at`]).
+    home: Option<Folder>,
     /// The bodies that wait for the end of the transaction that put or removed them, and those
     /// whose file the system did not let go when they were removed (`sqlite/bodies.rs`). A body
     /// is added at the end, so those of a group come after those that waited when it began.
@@ -101,6 +119,25 @@ pub(crate) struct Files {
     /// test holds the sync of a body.
     #[cfg(test)]
     bodies_synced: u64,
+}
+
+/// Which folder a path names, as the system says: its device and its number on macOS and Linux, and its path
+/// with every link followed on Windows, where the folder of an open store keeps that path.
+#[cfg(unix)]
+pub(crate) type Folder = (u64, u64);
+#[cfg(not(unix))]
+pub(crate) type Folder = PathBuf;
+
+/// The folder that a path names now. `None` where there is none, or the system does not say.
+pub(crate) fn folder_at(path: &Path) -> Option<Folder> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let found = std::fs::metadata(path).ok()?;
+        Some((found.dev(), found.ino()))
+    }
+    #[cfg(not(unix))]
+    std::fs::canonicalize(path).ok()
 }
 
 /// Whether the store holds the body of a reference, with its sync ([`Files::put`]).
@@ -134,9 +171,11 @@ impl Put {
 
 impl Files {
     /// The bodies under a folder, `<home>/blobs`, whose puts pause between two tries of a move
-    /// with `pause`, and sync what they write where `synced` says so.
-    pub(crate) fn new(root: PathBuf, pause: Pause, synced: bool) -> Self {
+    /// with `pause`, and sync what they write where `synced` says so. `home` is what [`folder_at`] gave of
+    /// the home before its database was opened.
+    pub(crate) fn new(root: PathBuf, home: Option<Folder>, pause: Pause, synced: bool) -> Self {
         Self {
+            home,
             root,
             pending: Vec::new(),
             parts: Vec::new(),
@@ -160,6 +199,18 @@ impl Files {
     /// The folder.
     pub(crate) fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// An error where the home at the path is not the one that the store opened (the module doc, The home).
+    fn stands(&self) -> std::io::Result<()> {
+        let home = self.root.parent().unwrap_or(&self.root);
+        if self.home.is_none() || self.home == folder_at(home) {
+            return Ok(());
+        }
+        Err(std::io::Error::other(format!(
+            "the home {} is not there any more, or another is at its path",
+            home.display()
+        )))
     }
 
     /// The bodies whose sync is owed, for the syncer of the store.
@@ -201,6 +252,7 @@ impl Files {
             bytes: size,
             folders,
         };
+        self.stands().map_err(stored)?;
         // A sync that failed before this put is the store's to say. One that fails beside it is this put's as
         // well ([`Files::done`]).
         let failed = self.unsynced.failed();
@@ -246,7 +298,10 @@ impl Files {
                 .map_err(stored)?;
             self.bodies_synced += u64::from(self.synced && !later);
         }
-        let moved = written.and_then(|()| moving::moved(&beside, &path, onto, &self.pause));
+        let wrote = written.is_ok();
+        let moved = written
+            .and_then(|()| self.stands())
+            .and_then(|()| moving::moved(&beside, &path, onto, &self.pause));
         match moved {
             Ok(Moved::Moved) => {}
             Ok(Moved::There) => {
@@ -268,6 +323,8 @@ impl Files {
                 if beside.exists() && std::fs::remove_file(&beside).is_err() {
                     self.parts.push(beside);
                 }
+                // Where the home went, what this put left went with it.
+                self.owed |= wrote && self.stands().is_err();
                 return Err(stored(error));
             }
         }
@@ -345,8 +402,15 @@ impl Files {
     /// Holds a body whose sync was owed at a stop to its hash, and syncs it where it holds. One whose file does
     /// not read, or cannot be opened for its sync, owes its sync from now on, as that of a put does. An error
     /// where a sync fails, or one failed before: no further body is synced then, since one that passes says
-    /// nothing.
+    /// nothing. An error as well where the home went, since what was read may be another's then.
     pub(crate) fn held(&self, body: &BodyRef) -> Result<Held, BlobError> {
+        let held = self.held_at_the_path(body)?;
+        self.stands().map_err(stored)?;
+        Ok(held)
+    }
+
+    /// [`Files::held`] of whatever home is at the path.
+    fn held_at_the_path(&self, body: &BodyRef) -> Result<Held, BlobError> {
         let Some(digest) = digest_of(body) else {
             return Ok(Held::Lost);
         };
@@ -401,11 +465,13 @@ impl Files {
     }
 
     /// Removes the file of a body, and gives whether there was one. It writes nothing. A file whose sync is
-    /// owed is closed first, so that its name is free once it is removed.
+    /// owed is closed first, so that its name is free once it is removed. An error where the home went, and the
+    /// file waits.
     pub(crate) fn remove(&self, body: &BodyRef) -> Result<bool, BlobError> {
         let Some(digest) = digest_of(body) else {
             return Ok(false);
         };
+        self.stands().map_err(stored)?;
         self.unsynced.lets_go(body);
         match std::fs::remove_file(self.path_of(digest)) {
             Ok(()) => Ok(true),
@@ -431,11 +497,13 @@ impl Files {
     /// not: it lists nothing through it, removes nothing through it and removes no link, and owes
     /// nothing for it. The folder of the bodies itself may stand behind a link, as a home on
     /// another drive does. A folder of the scheme that cannot be listed is an error, which its
-    /// caller owes.
+    /// caller owes, and so is a home that went. Where it goes while the sweep runs, the sweep ends and is
+    /// owed.
     pub(crate) fn sweep(
         &mut self,
         mut keep: impl FnMut(&BodyRef) -> Result<bool, BlobError>,
     ) -> Result<u64, BlobError> {
+        self.stands().map_err(stored)?;
         let scheme = self.root.join(SCHEME);
         // The kind of the name itself, which a link does not change: a link is no folder.
         if std::fs::symlink_metadata(&scheme).is_ok_and(|found| found.file_type().is_symlink()) {
@@ -483,34 +551,36 @@ impl Files {
                     }
                 }
                 let name = file.file_name().to_string_lossy().into_owned();
-                if name.ends_with(PART) {
-                    match std::fs::remove_file(file.path()) {
-                        Ok(()) => removed += 1,
-                        Err(_) => self.parts.push(file.path()),
-                    }
-                    continue;
-                }
-                // A name that makes no reference of this store is no body of it, and stays.
-                let Some(body) = digits
-                    .as_ref()
-                    .and_then(|digits| BodyRef::try_from(format!("{SCHEME}:{digits}{name}")).ok())
-                else {
-                    continue;
-                };
-                if digest_of(&body).is_none_or(|digest| self.path_of(digest) != file.path()) {
-                    continue;
-                }
-                match keep(&body) {
-                    Ok(false) => {}
-                    Ok(true) => continue,
-                    Err(_) => {
-                        self.owed = true;
+                // The body whose file it is, and none for what a put left beside a place.
+                let mut of = None;
+                if !name.ends_with(PART) {
+                    // A name that makes no reference of this store is no body of it, and stays.
+                    let Some(body) = digits.as_ref().and_then(|digits| {
+                        BodyRef::try_from(format!("{SCHEME}:{digits}{name}")).ok()
+                    }) else {
+                        continue;
+                    };
+                    if digest_of(&body).is_none_or(|digest| self.path_of(digest) != file.path()) {
                         continue;
                     }
+                    match keep(&body) {
+                        Ok(false) => {}
+                        Ok(true) => continue,
+                        Err(_) => {
+                            self.owed = true;
+                            continue;
+                        }
+                    }
+                    of = Some(body);
                 }
-                match std::fs::remove_file(file.path()) {
-                    Ok(()) => removed += 1,
-                    Err(_) => self.pending.push(body),
+                if self.stands().is_err() {
+                    self.owed = true;
+                    return Ok(removed);
+                }
+                match (std::fs::remove_file(file.path()), of) {
+                    (Ok(()), _) => removed += 1,
+                    (Err(_), Some(body)) => self.pending.push(body),
+                    (Err(_), None) => self.parts.push(file.path()),
                 }
             }
         }
@@ -518,8 +588,11 @@ impl Files {
     }
 
     /// Removes the parts of puts that wait, and keeps on the list each that the system still does
-    /// not let go.
+    /// not let go, and all of them where the home went.
     pub(crate) fn remove_parts(&mut self) {
+        if self.parts.is_empty() || self.stands().is_err() {
+            return;
+        }
         self.parts.retain(|part| match std::fs::remove_file(part) {
             Ok(()) => false,
             Err(error) => error.kind() != std::io::ErrorKind::NotFound,
@@ -621,7 +694,7 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{FOLDER, Files, PART, SCHEME, clean};
+    use super::{FOLDER, Files, PART, SCHEME, clean, folder_at};
     use crate::contract::BlobError;
     use crate::sqlite::moving::Pause;
     use hive_core::body::BodyRef;
@@ -802,7 +875,12 @@ mod tests {
     #[test]
     fn a_body_put_twice_is_one_file_read_back_as_it_passed() {
         let home = hive_testkit::runner::home::Home::new("blob-files").unwrap();
-        let mut files = Files::new(home.folder().join(FOLDER), Pause::none(), true);
+        let mut files = Files::new(
+            home.folder().join(FOLDER),
+            folder_at(home.folder()),
+            Pause::none(),
+            true,
+        );
         let once = put(&mut files, b"a body", false);
         let twice = put(&mut files, b"a body", true);
         assert_eq!(put(&mut files, b"a body", false), once);
@@ -836,7 +914,12 @@ mod tests {
     #[test]
     fn the_sweep_removes_what_a_put_left_beside_and_nothing_else() {
         let home = hive_testkit::runner::home::Home::new("blob-sweep").unwrap();
-        let mut files = Files::new(home.folder().join(FOLDER), Pause::none(), true);
+        let mut files = Files::new(
+            home.folder().join(FOLDER),
+            folder_at(home.folder()),
+            Pause::none(),
+            true,
+        );
         assert_eq!(
             files.sweep(|_| Ok(true)).unwrap(),
             0,
@@ -860,11 +943,65 @@ mod tests {
         );
     }
 
+    /// A home that goes while the sweep runs, and another at its path: the sweep ends before it removes a file
+    /// there, neither one that names a body nor what a put left beside a place, and is owed.
+    #[cfg(unix)]
+    #[test]
+    fn a_sweep_ends_where_another_home_takes_the_path() {
+        let [home, away, new] = ["blob-went", "blob-went-away", "blob-went-by"]
+            .map(|name| hive_testkit::runner::home::Home::new(name).unwrap());
+        let of = |home: &Path| {
+            let mut files = Files::new(home.join(FOLDER), folder_at(home), Pause::none(), true);
+            let bodies = [b"one body".as_slice(), b"another body"];
+            let [one, _] = bodies.map(|body| put(&mut files, body, false));
+            let digest = one.as_str().strip_prefix("sha256:").unwrap();
+            let place = home.join(FOLDER).join(SCHEME).join(&digest[..2]);
+            std::fs::write(place.join(format!("{digest}.1-0{PART}")), b"half").unwrap();
+            files
+        };
+        let mut files = of(home.folder());
+        of(new.folder());
+        let mut went = false;
+        let swept = files.sweep(|_| {
+            if !went {
+                went = true;
+                std::fs::rename(home.folder(), away.folder()).unwrap();
+                std::fs::rename(new.folder(), home.folder()).unwrap();
+            }
+            Ok(false)
+        });
+        // What was swept before the first body was asked of went from the home that the store opened.
+        assert!(swept.unwrap() <= 1);
+        let mut names = Vec::new();
+        files_under(&home.folder().join(FOLDER), &mut names);
+        assert_eq!(names.len(), 3, "each file of the other home: {names:?}");
+        assert!(!files.nothing_waits(), "the sweep is owed");
+    }
+
+    /// Two folders may have one number, each on a device of its own, as the root of one drive and that of another
+    /// do. A test makes no second device, so the store is told that its home was on another.
+    #[cfg(unix)]
+    #[test]
+    fn a_home_with_the_number_of_another_on_another_device_is_another() {
+        let home = hive_testkit::runner::home::Home::new("blob-device").unwrap();
+        let (device, number) = folder_at(home.folder()).unwrap();
+        let other = Some((device.wrapping_add(1), number));
+        let mut files = Files::new(home.folder().join(FOLDER), other, Pause::none(), true);
+        let put = files.put(&clean::passed(b"a body"), &|_| Ok(false));
+        assert!(matches!(put, Err(BlobError::Store(_))), "{put:?}");
+        assert!(!home.folder().join(FOLDER).exists(), "nothing is made");
+    }
+
     /// A removed file is gone, and a second removal finds none.
     #[test]
     fn a_removed_file_is_gone() {
         let home = hive_testkit::runner::home::Home::new("blob-remove").unwrap();
-        let mut files = Files::new(home.folder().join(FOLDER), Pause::none(), true);
+        let mut files = Files::new(
+            home.folder().join(FOLDER),
+            folder_at(home.folder()),
+            Pause::none(),
+            true,
+        );
         let body = put(&mut files, b"a body", false);
         assert!(files.remove(&body).unwrap());
         assert!(matches!(files.get(&body), Err(BlobError::Unknown)));
