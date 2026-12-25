@@ -836,7 +836,7 @@
         "type": "object"
       },
       "AgentViewPage": {
-        "description": "A page of a list. Serialised as\n`{\"cursor\":\"...\",\"at\":\"...\",\"narrowed\":null,\"items\":[...],\"next\":null}`.",
+        "description": "A page of a list that can leave out what belongs to an empty run, which the lists of the runs,\nthe agents and the sessions are. It says how many it left out.",
         "properties": {
           "at": {
             "$ref": "#/components/schemas/Timestamp",
@@ -852,6 +852,17 @@
               "$ref": "#/components/schemas/AgentView"
             },
             "type": "array"
+          },
+          "left_out": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Count"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How many items the page passed over because they belong to an empty run, where the request\nsaid `empty=false`: those that the rest of the request keeps, from the place where the page\nstarts to the place where the next one does, or to the end of the list on the last page. So\nthe pages of a walk add up to all that the list leaves out. Without `empty=false` it is\n`null`, and an answer leaves it out then."
           },
           "narrowed": {
             "description": "The projects that the page covers, every subtree expanded, or `null` where the request named\nnone and the page covers them all.",
@@ -8351,7 +8362,7 @@
         "type": "object"
       },
       "RunViewPage": {
-        "description": "A page of a list. Serialised as\n`{\"cursor\":\"...\",\"at\":\"...\",\"narrowed\":null,\"items\":[...],\"next\":null}`.",
+        "description": "A page of a list that can leave out what belongs to an empty run, which the lists of the runs,\nthe agents and the sessions are. It says how many it left out.",
         "properties": {
           "at": {
             "$ref": "#/components/schemas/Timestamp",
@@ -8367,6 +8378,17 @@
               "$ref": "#/components/schemas/RunView"
             },
             "type": "array"
+          },
+          "left_out": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Count"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How many items the page passed over because they belong to an empty run, where the request\nsaid `empty=false`: those that the rest of the request keeps, from the place where the page\nstarts to the place where the next one does, or to the end of the list on the last page. So\nthe pages of a walk add up to all that the list leaves out. Without `empty=false` it is\n`null`, and an answer leaves it out then."
           },
           "narrowed": {
             "description": "The projects that the page covers, every subtree expanded, or `null` where the request named\nnone and the page covers them all.",
@@ -9189,7 +9211,7 @@
         "type": "object"
       },
       "SessionViewPage": {
-        "description": "A page of a list. Serialised as\n`{\"cursor\":\"...\",\"at\":\"...\",\"narrowed\":null,\"items\":[...],\"next\":null}`.",
+        "description": "A page of a list that can leave out what belongs to an empty run, which the lists of the runs,\nthe agents and the sessions are. It says how many it left out.",
         "properties": {
           "at": {
             "$ref": "#/components/schemas/Timestamp",
@@ -9205,6 +9227,17 @@
               "$ref": "#/components/schemas/SessionView"
             },
             "type": "array"
+          },
+          "left_out": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Count"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How many items the page passed over because they belong to an empty run, where the request\nsaid `empty=false`: those that the rest of the request keeps, from the place where the page\nstarts to the place where the next one does, or to the end of the list on the last page. So\nthe pages of a walk add up to all that the list leaves out. Without `empty=false` it is\n`null`, and an answer leaves it out then."
           },
           "narrowed": {
             "description": "The projects that the page covers, every subtree expanded, or `null` where the request named\nnone and the page covers them all.",
@@ -10990,7 +11023,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.32.0"
+    "version": "1.33.0"
   },
   "openapi": "3.1.1",
   "paths": {
@@ -11537,6 +11570,17 @@
             "required": false,
             "schema": {
               "$ref": "#/components/schemas/AgentName"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only what belongs to a run in which nothing was asked, as the list of the runs says it, with true, or to every other run, with false: the page then says in left_out how many it passed over.",
+            "explode": false,
+            "in": "query",
+            "name": "empty",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             },
             "style": "form"
           },
@@ -19018,6 +19062,17 @@
             "style": "form"
           },
           {
+            "description": "Only the runs in which nothing was asked, with true, or every other run, with false: the page then says in left_out how many it passed over. An empty run is one that Hive opened around a session started by hand, of one agent, whose every session ended without a turn, a request, a tool call or a task.",
+            "explode": false,
+            "in": "query",
+            "name": "empty",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            },
+            "style": "form"
+          },
+          {
             "description": "The most items of the page, written as a plain whole number.",
             "explode": false,
             "in": "query",
@@ -21975,6 +22030,17 @@
             "explode": false,
             "in": "query",
             "name": "needs_you",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only what belongs to a run in which nothing was asked, as the list of the runs says it, with true, or to every other run, with false: the page then says in left_out how many it passed over.",
+            "explode": false,
+            "in": "query",
+            "name": "empty",
             "required": false,
             "schema": {
               "type": "boolean"

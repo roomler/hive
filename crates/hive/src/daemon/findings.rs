@@ -25,7 +25,7 @@ use hive_analyse::findings::rated::Rating;
 use hive_analyse::findings::view::{self, Row};
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::findings::FindingView;
-use hive_api::server::rows::RUNS;
+use hive_api::server::rows::{EMPTY_RUNS, RUNS};
 use hive_core::event::{Data, Event, ReadEvent};
 use hive_core::id::{ProjectId, RunId};
 use hive_store::contract::{Projection, Reads, StoreError, Stored};
@@ -165,12 +165,12 @@ fn folded_project(
     run: RunId,
 ) -> Result<Option<ProjectId>, StoreError> {
     let text = run.to_string();
-    if let Some(row) = rows.row(&mark, RUNS, &text)? {
-        return Ok(row.project);
-    }
-    for at in rows.found(&Key::Run(run))? {
-        if let Some(row) = rows.row(&at.mark, RUNS, &text)? {
-            return Ok(row.project);
+    let found = rows.found(&Key::Run(run))?;
+    for mark in core::iter::once(mark).chain(found.into_iter().map(|at| at.mark)) {
+        for family in [RUNS, EMPTY_RUNS] {
+            if let Some(row) = rows.row(&mark, family, &text)? {
+                return Ok(row.project);
+            }
         }
     }
     Ok(None)
@@ -225,9 +225,15 @@ fn item(row: Row) -> FindingView {
 
 #[cfg(test)]
 mod tests {
+    use core::num::NonZeroU64;
+
     use hive_analyse::findings::rated::{LEAST_RATED, Verdict};
     use hive_core::event::EventId;
+    use hive_store::contract::position::Position;
     use hive_store::contract::{MemoryStore, Store, StoreId, Writer, catch_up, rebuild};
+    use hive_store::log::fold::{
+        Folded, FoldedWrite as _, Group, MemoryFolds, Place, Row as FoldedRow,
+    };
 
     use super::*;
 
@@ -289,6 +295,35 @@ mod tests {
             .into_iter()
             .map(|item| (item.event, item.detector.as_str().to_owned(), item.shown))
             .collect()
+    }
+
+    /// The project of a run that folded is that of its row, which an empty run has in a family of
+    /// its own.
+    #[test]
+    fn the_project_of_a_folded_run_is_read_from_the_row_of_an_empty_run_too() {
+        let mark = Mark::of("build", "prices", "UTC", &[("tree", 1)], &[0; 32]);
+        let at = Position::new(StoreId::from_uuid(id(0x600)), NonZeroU64::MIN, 0);
+        let mut folds = MemoryFolds::default();
+        for (n, family) in [(1, RUNS), (2, EMPTY_RUNS)] {
+            let run: RunId = id(0x200 + n);
+            let place = Place {
+                at: None,
+                id: id(0x200 + n),
+            };
+            let mut row = FoldedRow::new(family, run.to_string(), place);
+            row.project = Some(id(0x700 + n));
+            let folded = Folded {
+                group: Group::of(run),
+                mark,
+                at,
+                rows: vec![row],
+            };
+            folds.fold(&[folded]).expect("the rows are written");
+        }
+        for (n, project) in [(1, Some(id(0x701))), (2, Some(id(0x702))), (3, None)] {
+            let read = folded_project(&folds, mark, id(0x200 + n)).expect("the rows read");
+            assert_eq!(read, project, "the run {n}");
+        }
     }
 
     /// The list holds the findings of detectors in the runs whose project is known, newest first

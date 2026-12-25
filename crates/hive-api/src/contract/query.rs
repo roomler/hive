@@ -521,6 +521,32 @@ const NEEDS_YOU: Param = Param {
     default: Default::None,
     about: "Only the sessions that need the person, with true, or that do not, with false.",
 };
+/// The first revision of the contract whose lists of runs, agents and sessions take `empty`. A
+/// server of an earlier one refuses the parameter as one that it does not know, so a client that
+/// may meet such a server, as a program that was brought up to date before its daemon started
+/// again, reads the revision of the installation first and leaves the parameter out there.
+pub const EMPTY_FROM: u32 = 33;
+
+// The contract holds the parameter that it says it holds.
+const _: () = assert!(
+    EMPTY_FROM <= super::REVISION,
+    "empty came with a revision that is not yet"
+);
+
+const EMPTY_RUNS: Param = Param {
+    name: "empty",
+    value: schema::<bool>,
+    list: false,
+    default: Default::None,
+    about: "Only the runs in which nothing was asked, with true, or every other run, with false: the page then says in left_out how many it passed over. An empty run is one that Hive opened around a session started by hand, of one agent, whose every session ended without a turn, a request, a tool call or a task.",
+};
+const EMPTY: Param = Param {
+    name: "empty",
+    value: schema::<bool>,
+    list: false,
+    default: Default::None,
+    about: "Only what belongs to a run in which nothing was asked, as the list of the runs says it, with true, or to every other run, with false: the page then says in left_out how many it passed over.",
+};
 const LIMIT: Param = Param {
     name: "limit",
     value: limit_schema,
@@ -602,6 +628,11 @@ pub struct RunsQuery {
     pub ended_since: Option<Timestamp>,
     /// Runs that hold this name. One run of a project at most holds a name.
     pub name: Option<RunName>,
+    /// Runs in which nothing was asked (`true`), or every other run (`false`). An empty run is
+    /// one that Hive opened around a session started by hand, of one agent, whose every session
+    /// ended without a turn, a request, a tool call or a task. A run that Hive launched, that a
+    /// person stopped or that has a session which has not ended is never empty.
+    pub empty: Option<bool>,
     /// The page.
     pub paging: Paging,
 }
@@ -615,6 +646,9 @@ pub struct AgentsQuery {
     pub run: Option<RunId>,
     /// Agents of this name, one in each run at most.
     pub name: Option<AgentName>,
+    /// The agents of the empty runs (`true`), or of every other run (`false`), as
+    /// [`RunsQuery::empty`] says.
+    pub empty: Option<bool>,
     /// The page.
     pub paging: Paging,
 }
@@ -635,6 +669,9 @@ pub struct SessionsQuery {
     /// The sessions that need the person (`true`), or that do not (`false`), as
     /// [`crate::contract::views::SessionView::needs_you`] says.
     pub needs_you: Option<bool>,
+    /// The sessions of the empty runs (`true`), or of every other run (`false`), as
+    /// [`RunsQuery::empty`] says.
+    pub empty: Option<bool>,
     /// The page.
     pub paging: Paging,
 }
@@ -1072,7 +1109,15 @@ impl FromPairs for ProjectsQuery {
 }
 
 impl FromPairs for RunsQuery {
-    const PARAMS: &'static [Param] = &[PROJECT, ENDED, ENDED_SINCE, RUN_NAME, LIMIT, NEXT];
+    const PARAMS: &'static [Param] = &[
+        PROJECT,
+        ENDED,
+        ENDED_SINCE,
+        RUN_NAME,
+        EMPTY_RUNS,
+        LIMIT,
+        NEXT,
+    ];
 
     /// Reads every value first, and then refuses `ended_since` beside `ended=false`, which asks
     /// for runs that have not ended where `ended_since` gives only runs that have.
@@ -1087,6 +1132,7 @@ impl FromPairs for RunsQuery {
                 "time: write it in UTC as 2026-12-06T09:00:00.000Z, with three digits of the second's fraction",
             )?,
             name: read.one(&RUN_NAME, "name of a run")?,
+            empty: read.flag(&EMPTY_RUNS)?,
             paging: read.paging()?,
         };
         if query.ended == Some(false) && query.ended_since.is_some() {
@@ -1100,7 +1146,7 @@ impl FromPairs for RunsQuery {
 }
 
 impl FromPairs for AgentsQuery {
-    const PARAMS: &'static [Param] = &[PROJECT, RUN, AGENT_NAME, LIMIT, NEXT];
+    const PARAMS: &'static [Param] = &[PROJECT, RUN, AGENT_NAME, EMPTY, LIMIT, NEXT];
 
     fn from_pairs(pairs: &Pairs<'_>) -> Result<Self, BadParameter> {
         check_names(pairs, Self::PARAMS)?;
@@ -1109,13 +1155,16 @@ impl FromPairs for AgentsQuery {
             project: read.projects(&PROJECT)?,
             run: read.one(&RUN, "id of a run")?,
             name: read.one(&AGENT_NAME, "name of an agent")?,
+            empty: read.flag(&EMPTY)?,
             paging: read.paging()?,
         })
     }
 }
 
 impl FromPairs for SessionsQuery {
-    const PARAMS: &'static [Param] = &[PROJECT, RUN, AGENT, NODE, STATE, NEEDS_YOU, LIMIT, NEXT];
+    const PARAMS: &'static [Param] = &[
+        PROJECT, RUN, AGENT, NODE, STATE, NEEDS_YOU, EMPTY, LIMIT, NEXT,
+    ];
 
     fn from_pairs(pairs: &Pairs<'_>) -> Result<Self, BadParameter> {
         check_names(pairs, Self::PARAMS)?;
@@ -1136,6 +1185,7 @@ impl FromPairs for SessionsQuery {
             node: read.one(&NODE, "id of a node")?,
             state: state.map(|states| states.into_iter().collect()),
             needs_you: read.flag(&NEEDS_YOU)?,
+            empty: read.flag(&EMPTY)?,
             paging: read.paging()?,
         })
     }
@@ -1634,6 +1684,33 @@ mod tests {
                 read::<RunsQuery>(&format!("ended={bad}")).is_err(),
                 "{bad:?}"
             );
+        }
+    }
+
+    /// The three lists that leave out what belongs to an empty run take the same flag, and a
+    /// request that does not name it asks for the whole list, as before the flag was.
+    #[test]
+    fn the_three_lists_take_empty_and_are_whole_without_it() {
+        for (query, want) in [
+            ("", None),
+            ("empty=true", Some(true)),
+            ("empty=false", Some(false)),
+        ] {
+            let runs = read::<RunsQuery>(query).expect("a query of the runs");
+            let agents = read::<AgentsQuery>(query).expect("a query of the agents");
+            let sessions = read::<SessionsQuery>(query).expect("a query of the sessions");
+            assert_eq!(
+                (runs.empty, agents.empty, sessions.empty),
+                (want, want, want),
+                "{query:?}"
+            );
+        }
+        for refused in [
+            read::<RunsQuery>("empty=1").expect_err("no flag"),
+            read::<AgentsQuery>("empty=1").expect_err("no flag"),
+            read::<SessionsQuery>("empty=1").expect_err("no flag"),
+        ] {
+            assert_eq!(refused.parameter, "empty", "{refused}");
         }
     }
 

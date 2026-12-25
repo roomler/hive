@@ -37,6 +37,12 @@
 //! place until it holds one more than it gives, and never the whole family, so that the memory of a
 //! request does not grow with the folded sessions.
 //!
+//! **An empty run** (`RunsQuery::empty`) has its rows of the run, its agent and its sessions in
+//! families of their own ([`EMPTY_RUNS`], [`EMPTY_AGENTS`], [`EMPTY_SESSIONS`]), so that a list that
+//! leaves them out reads none of them, however many stand between two runs that it shows, and
+//! counts them by the index alone: such a row holds no data, and its answer is read from the tree
+//! of its run, which is a row of the same group.
+//!
 //! The lists of the accounts and of the nodes read no session row: they read what the folded
 //! groups name of the world ([`Named`]), which the hub keeps, so that neither their time nor the
 //! memory of a request grows with the folded sessions.
@@ -49,6 +55,7 @@ use hive_core::cost::Count;
 use hive_core::id::{AgentId, NodeId, ProjectId, RunId, SessionId};
 use hive_core::name::HarnessName;
 use hive_core::placement::{AccountRef, DialSetting, Placement, PlacementFields};
+use hive_core::spine::{Run, Session};
 use hive_core::time::Timestamp;
 use hive_store::contract::{Projection, ReadError, Scope, StoreError, Stored};
 use hive_store::log::fold::{self, FoldedRead, Group, Key, Mark, Narrow, Parted, Row};
@@ -56,18 +63,18 @@ use hive_store::projections::cost::Cost;
 use hive_store::projections::cost::lines::listed;
 use hive_store::projections::limits::Limits;
 use hive_store::projections::time::Time;
-use hive_store::projections::tree::Tree;
 use hive_store::projections::tree::activity::Activity;
 use hive_store::projections::tree::decisions::Decisions;
+use hive_store::projections::tree::{AgentNode, Tree};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use super::lists::{
-    Order, Place, agent_place, placement_place, router_place, run_place, session_place,
+    Order, Place, agent_place, placement_place, router_place, run_place, session_place, up_to,
 };
-use super::read::{Keep, Projected, Rows};
+use super::read::{Keep, Projected, Rows, Sifted};
 use super::views::{self, Reading, Seen};
 use crate::contract::cost::CostLine;
 use crate::contract::error::{ErrorCode, Problem};
@@ -89,6 +96,14 @@ pub const AGENTS: &str = "agent";
 pub const USES: &str = "uses";
 /// The family of a session of the list of the sessions ([`SessionRow`]), keyed by its id.
 pub const SESSIONS: &str = "session";
+/// The family of an empty run of the list of the runs, in place of [`RUNS`]: a row without data,
+/// whose answer is in the tree of the run ([`TREES`]).
+pub const EMPTY_RUNS: &str = "empty_run";
+/// The family of the agent of an empty run, in place of [`AGENTS`], without data as [`EMPTY_RUNS`].
+pub const EMPTY_AGENTS: &str = "empty_agent";
+/// The family of a session of an empty run, in place of [`SESSIONS`], without data as
+/// [`EMPTY_RUNS`].
+pub const EMPTY_SESSIONS: &str = "empty_session";
 /// The family of a placement of the list of the placements, keyed by the id of its event.
 pub const PLACEMENTS: &str = "placement";
 /// The family of a line of cost, keyed by its session and its number among the lines of that
@@ -101,10 +116,14 @@ pub const ROUTER: &str = "router";
 
 /// The format of the rows that this build writes and reads, which the mark of the rows holds, so
 /// that rows of another format are never read as these.
-pub const FORMAT: u32 = 3;
+pub const FORMAT: u32 = 4;
 
 /// How many rows a scan reads at a time.
 const SCAN: usize = 1000;
+
+/// The most rows that a count of the empty runs reads at a time ([`left_out`]), which hold no data.
+/// Its reads grow to it from [`SCAN`], so that a count of many takes few reads.
+const COUNTED: usize = 64 * SCAN;
 
 /// A session as its row holds it: its view, the accounts that its placements name, which the list
 /// of the accounts reads, and what the window of its context is read from, which the read finishes
@@ -141,6 +160,22 @@ pub struct TreeRow {
     pub windows: BTreeMap<SessionId, Window>,
 }
 
+impl TreeRow {
+    /// A session of the tree as the row of a session holds it, or `None` where the tree holds none
+    /// of this id. It names the account of the placement that the session ran with, the one
+    /// placement of a session of an empty run: only a resume, after which a run is not empty, or a
+    /// launch sets another.
+    fn session(&self, session: SessionId) -> Option<SessionRow> {
+        let view = (self.tree.sessions.iter()).find(|view| view.session.id == session)?;
+        let named = views::account_of(&view.session.placement);
+        Some(SessionRow {
+            view: view.clone(),
+            named: named.cloned().into_iter().collect(),
+            window: self.windows.get(&session).cloned(),
+        })
+    }
+}
+
 /// What the folded groups name of the world, which the lists of the accounts and of the nodes
 /// read in place of the rows: the accounts that the placements of their sessions name, and the
 /// node, the harness and the project of each of their sessions. The hub keeps it beside the rows,
@@ -157,22 +192,33 @@ pub struct Named {
 impl Named {
     /// Adds what the session rows among `rows` name, as the fold writes the rows of a group.
     pub fn add(&mut self, rows: &[Row]) -> Result<(), StoreError> {
-        for row in rows.iter().filter(|row| row.family == SESSIONS) {
-            let data = row.data.as_deref().unwrap_or_default();
-            let held: SessionRow = serde_json::from_str(data).map_err(StoreError::new)?;
-            for account in held.named {
-                let text = serde_json::to_string(&account).map_err(StoreError::new)?;
-                self.accounts.insert(text, account);
+        for row in rows {
+            if row.family == SESSIONS {
+                self.name(read(row)?)?;
+            } else if row.family == EMPTY_SESSIONS {
+                let run = row.run.map(|run| run.to_string());
+                let tree = (rows.iter())
+                    .find(|tree| tree.family == TREES && Some(&tree.key) == run.as_ref());
+                self.name(empty_session(row, tree)?)?;
             }
-            let placement = &held.view.session.placement;
-            let harness = placement.harness().clone();
-            let key = (
-                placement.node(),
-                harness.as_str().to_owned(),
-                held.view.project,
-            );
-            self.seen.insert(key, harness);
         }
+        Ok(())
+    }
+
+    /// Adds what a session names.
+    fn name(&mut self, held: SessionRow) -> Result<(), StoreError> {
+        for account in held.named {
+            let text = serde_json::to_string(&account).map_err(StoreError::new)?;
+            self.accounts.insert(text, account);
+        }
+        let placement = &held.view.session.placement;
+        let harness = placement.harness().clone();
+        let key = (
+            placement.node(),
+            harness.as_str().to_owned(),
+            held.view.project,
+        );
+        self.seen.insert(key, harness);
         Ok(())
     }
 
@@ -180,23 +226,48 @@ impl Named {
     pub fn seed(folds: &dyn FoldedRead, mark: &Mark) -> Result<Self, StoreError> {
         let mut named = Self::default();
         let size = NonZeroUsize::new(SCAN).unwrap_or(NonZeroUsize::MIN);
-        let mut from = None;
-        loop {
-            let rows = folds.page(
-                mark,
-                SESSIONS,
-                fold::Order::OldestFirst,
-                from,
-                &Narrow::default(),
-                size,
-            )?;
-            named.add(&rows)?;
-            match rows.last() {
-                Some(last) if rows.len() == size.get() => from = Some(last.place),
-                _ => return Ok(named),
+        for family in [SESSIONS, EMPTY_SESSIONS] {
+            let mut from = None;
+            loop {
+                let order = fold::Order::OldestFirst;
+                let rows = folds.page(mark, family, order, from, &Narrow::default(), size)?;
+                if family == SESSIONS {
+                    named.add(&rows)?;
+                } else {
+                    for row in &rows {
+                        let tree = tree_of(folds, mark, row)?;
+                        named.name(empty_session(row, tree.as_ref())?)?;
+                    }
+                }
+                match rows.last() {
+                    Some(last) if rows.len() == size.get() => from = Some(last.place),
+                    _ => break,
+                }
             }
         }
+        Ok(named)
     }
+}
+
+/// What a row holds.
+fn read<T: DeserializeOwned>(row: &Row) -> Result<T, StoreError> {
+    serde_json::from_str(row.data.as_deref().unwrap_or_default()).map_err(StoreError::new)
+}
+
+/// The row of the tree of the run that a row names.
+fn tree_of(folds: &dyn FoldedRead, mark: &Mark, row: &Row) -> Result<Option<Row>, StoreError> {
+    match row.run {
+        Some(run) => folds.row(mark, TREES, &run.to_string()),
+        None => Ok(None),
+    }
+}
+
+/// The session of a row of an empty run, from the row of the tree of its run.
+fn empty_session(row: &Row, tree: Option<&Row>) -> Result<SessionRow, StoreError> {
+    let tree: Option<TreeRow> = tree.map(read).transpose()?;
+    (tree.zip(row.session))
+        .and_then(|(tree, session)| tree.session(session))
+        .ok_or_else(|| StoreError::new(format!("no tree holds the session {}", row.key)))
 }
 
 /// The rows of a group as the fold writes them, from the projections that hold it whole: the view
@@ -260,6 +331,8 @@ impl<'s, 'a> Making<'s, 'a> {
     pub fn rows(&self, group: &Group) -> Result<Vec<Row>, StoreError> {
         let (state, reading) = (self.state, &self.reading);
         let mut rows = Vec::new();
+        // The empty runs of the group, whose trees are rows of it.
+        let mut empty: BTreeSet<RunId> = BTreeSet::new();
         for run in &group.runs {
             let Some(record) = state.tree.run(*run) else {
                 continue;
@@ -280,12 +353,19 @@ impl<'s, 'a> Making<'s, 'a> {
                 .collect();
             rows.push(with_data(row, &TreeRow { tree, windows })?);
             if record.id == *run {
-                let mut row = row_of(RUNS, run_place(&view), run.as_bytes());
+                if views::empty_run(state, record) {
+                    empty.insert(*run);
+                }
+                let family = sifted(&empty, *run, RUNS, EMPTY_RUNS);
+                let mut row = row_of(family, run_place(&view), run.as_bytes());
                 row.project = Some(record.project);
                 row.run = Some(record.id);
                 row.name = Some(record.name.as_str().to_owned());
                 row.ended = record.end.as_ref().map(|end| end.at);
-                rows.push(with_data(row, &view)?);
+                rows.push(match family {
+                    RUNS => with_data(row, &view)?,
+                    _ => row,
+                });
             }
         }
         for agent in &group.agents {
@@ -293,12 +373,16 @@ impl<'s, 'a> Making<'s, 'a> {
                 continue;
             };
             let view = views::agent_view(state, reading, run, node);
-            let mut row = row_of(AGENTS, agent_place(&view), agent.as_bytes());
+            let family = sifted(&empty, run.id, AGENTS, EMPTY_AGENTS);
+            let mut row = row_of(family, agent_place(&view), agent.as_bytes());
             row.project = Some(view.project);
             row.run = Some(view.agent.run);
             row.agent = Some(*agent);
             row.name = Some(view.agent.name.as_str().to_owned());
-            rows.push(with_data(row, &view)?);
+            rows.push(match family {
+                AGENTS => with_data(row, &view)?,
+                _ => row,
+            });
             if let Some(uses) = reading.uses(state, *agent) {
                 let row = keyed(USES, agent.to_string(), None, agent.as_bytes());
                 rows.push(with_data(row, &uses)?);
@@ -315,13 +399,18 @@ impl<'s, 'a> Making<'s, 'a> {
                 .iter()
                 .filter_map(|(_, placement)| views::account_of(placement).cloned())
                 .collect();
-            let mut row = row_of(SESSIONS, session_place(&view), session.as_bytes());
+            let family = sifted(&empty, run.id, SESSIONS, EMPTY_SESSIONS);
+            let mut row = row_of(family, session_place(&view), session.as_bytes());
             row.project = Some(view.project);
             row.run = Some(view.run);
             row.agent = Some(record.agent);
             row.session = Some(*session);
             row.node = Some(record.placement.node());
             row.ended = record.end.as_ref().map(|end| end.at);
+            if family == EMPTY_SESSIONS {
+                rows.push(row);
+                continue;
+            }
             let window = window_of(state, *session);
             rows.push(with_data(
                 row,
@@ -476,9 +565,30 @@ fn session_in_place(state: &Projected<'_>, view: &mut SessionView) {
     }
 }
 
+/// The family of what belongs to a run: `other` where the run is among the empty ones.
+fn sifted(
+    empty: &BTreeSet<RunId>,
+    run: RunId,
+    family: &'static str,
+    other: &'static str,
+) -> &'static str {
+    match empty.contains(&run) {
+        true => other,
+        false => family,
+    }
+}
+
 /// A row of a family, keyed by the text of an id, at the place of a list.
 fn row_of(family: &str, place: Place, id: &[u8; 16]) -> Row {
     keyed(family, Uuid::from_bytes(*id).to_string(), place.at, id)
+}
+
+/// The place of a row in the order of its list.
+fn place_of(row: &Row) -> Place {
+    Place {
+        at: row.place.at,
+        id: row.place.id,
+    }
 }
 
 /// A row of a family under a key, at a time and an id.
@@ -518,33 +628,48 @@ fn answer<T: DeserializeOwned>(row: &Row) -> Result<T, Problem> {
 
 impl Rows<'_> {
     /// Hands each row of a family that `narrow` holds after the place `after` in `order` to
-    /// `take` with its answer, read `size` rows at a time, until the family ends or `take` says
-    /// to stop, so that no more than one read is held at once.
-    fn each<T: DeserializeOwned>(
+    /// `take`, read `size` rows at a time, until the family ends or `take` says to stop, so that
+    /// no more than one read is held at once.
+    fn each(
         &self,
         family: &str,
         order: Order,
         after: Option<Place>,
         narrow: &Narrow,
         size: usize,
-        mut take: impl FnMut(&Row, T) -> bool,
+        take: impl FnMut(&Row) -> Result<bool, Problem>,
+    ) -> Result<(), Problem> {
+        let sizes = core::iter::repeat(size.clamp(1, SCAN));
+        self.each_by(family, order, after, narrow, sizes, take)
+    }
+
+    /// [`Rows::each`] with the size of each read by itself, one after the other.
+    fn each_by(
+        &self,
+        family: &str,
+        order: Order,
+        after: Option<Place>,
+        narrow: &Narrow,
+        mut sizes: impl Iterator<Item = usize>,
+        mut take: impl FnMut(&Row) -> Result<bool, Problem>,
     ) -> Result<(), Problem> {
         let order = match order {
             Order::NewestFirst => fold::Order::NewestFirst,
             Order::OldestFirst => fold::Order::OldestFirst,
         };
-        let size = NonZeroUsize::new(size.clamp(1, SCAN)).unwrap_or(NonZeroUsize::MIN);
         let mut from = after.map(|place| fold::Place {
             at: place.at,
             id: place.id,
         });
         loop {
+            let size = sizes.next().and_then(NonZeroUsize::new);
+            let size = size.unwrap_or(NonZeroUsize::MIN);
             let rows = self
                 .folds
                 .page(&self.mark, family, order, from, narrow, size)
                 .map_err(failed)?;
             for row in &rows {
-                if !take(row, answer(row)?) {
+                if !take(row)? {
                     return Ok(());
                 }
             }
@@ -570,17 +695,90 @@ impl Rows<'_> {
         if most == 0 {
             return Ok(kept);
         }
-        self.each(family, order, after, narrow, most, |row, answer: T| {
+        self.each(family, order, after, narrow, most, |row| {
+            let answer: T = answer(row)?;
             if keep(row, &answer) {
-                let place = Place {
-                    at: row.place.at,
-                    id: row.place.id,
-                };
-                kept.push((place, answer));
+                kept.push((place_of(row), answer));
             }
-            kept.len() < most
+            Ok(kept.len() < most)
         })?;
         Ok(kept)
+    }
+
+    /// The answers of a list that sifts, after the place `after` in `order`, at most `most`: those
+    /// of the family `families.0`, of the rows of empty runs `families.1`, or of both in the one
+    /// order, as `empty` wants them. A row that `keep` does not keep is left out, and `pick` finds
+    /// the answer of an empty row in the tree of its run. Both families are asked for before one that
+    /// fails ends the list, and so is the tree of each row, so that a daemon that reads what an
+    /// answer asked for before it answers reads them at once and not one after the other.
+    #[expect(clippy::too_many_arguments, reason = "the parts of one read of a list")]
+    fn sifted<T: DeserializeOwned>(
+        &self,
+        families: (&str, &str),
+        empty: Option<bool>,
+        order: Order,
+        after: Option<Place>,
+        narrow: &Narrow,
+        most: usize,
+        keep: impl Fn(&Row) -> bool,
+        pick: impl Fn(TreeRow, &Row) -> Option<T>,
+    ) -> Result<Vec<(Place, T)>, Problem> {
+        let plain = match empty {
+            Some(true) => Ok(Vec::new()),
+            _ => self.page(families.0, order, after, narrow, most, |row, _| keep(row)),
+        };
+        if empty == Some(false) || most == 0 {
+            return plain;
+        }
+        let mut empties = Vec::new();
+        let read = self.each(families.1, order, after, narrow, most, |row| {
+            if keep(row) {
+                empties.push(row.clone());
+            }
+            Ok(empties.len() < most)
+        });
+        let mut kept = plain?;
+        read?;
+        let picked: Vec<_> = (empties.iter())
+            .map(|row| Ok((place_of(row), self.picked(row, &pick)?)))
+            .collect();
+        for one in picked {
+            kept.push(one?);
+        }
+        kept.sort_by_key(|(place, _)| place.key());
+        if order == Order::NewestFirst {
+            kept.reverse();
+        }
+        kept.truncate(most);
+        Ok(kept)
+    }
+
+    /// The answer of a row of an empty run, which `pick` finds in the tree of the run.
+    fn picked<T>(
+        &self,
+        row: &Row,
+        pick: impl Fn(TreeRow, &Row) -> Option<T>,
+    ) -> Result<T, Problem> {
+        let tree = tree_of(self.folds, &self.mark, row).map_err(failed)?;
+        let tree = tree.map(|tree| answer(&tree)).transpose()?;
+        tree.and_then(|tree| pick(tree, row))
+            .ok_or_else(|| failed(format!("no tree holds the answer of the row {}", row.key)))
+    }
+
+    /// The answer of the row of a key in a list that sifts ([`Rows::sifted`]).
+    fn one_sifted<T: DeserializeOwned>(
+        &self,
+        families: (&str, &str),
+        key: &str,
+        pick: impl Fn(TreeRow, &Row) -> Option<T>,
+    ) -> Result<Option<T>, Problem> {
+        if let Some(answer) = self.one(families.0, key)? {
+            return Ok(Some(answer));
+        }
+        let row = (self.folds)
+            .row(&self.mark, families.1, key)
+            .map_err(failed)?;
+        row.map(|row| self.picked(&row, pick)).transpose()
     }
 
     /// The answer of the row of a key in a family.
@@ -747,6 +945,112 @@ fn no_folded_session(state: &Projected<'_>, keep: &Keep) -> bool {
         || keep.run.is_some_and(|run| whole_in_memory(state, run))
 }
 
+/// The run of a tree.
+fn run_in(row: TreeRow, _: &Row) -> Option<RunView> {
+    Some(row.tree.run)
+}
+
+/// The agent of a tree that a row names.
+fn agent_in(row: TreeRow, of: &Row) -> Option<AgentView> {
+    (row.tree.agents.into_iter()).find(|view| Some(view.agent.id) == of.agent)
+}
+
+/// The session of a tree that a row names.
+fn session_in(row: TreeRow, of: &Row) -> Option<SessionRow> {
+    row.session(of.session?)
+}
+
+/// What the columns of the rows of a list that sifts are held to for `keep`, or `None` where no
+/// folded row can pass its filters.
+fn narrowed(state: &Projected<'_>, list: Sifted, keep: &Keep) -> Option<Narrow> {
+    let of_projects = Narrow {
+        projects: keep.projects.clone(),
+        ..Narrow::default()
+    };
+    match list {
+        // A group folds once its run has ended: no row holds a run that has not.
+        Sifted::Runs => (keep.ended != Some(false)).then(|| Narrow {
+            name: keep.name.clone(),
+            ended: keep.ended,
+            ended_since: keep.ended_since,
+            ..of_projects
+        }),
+        Sifted::Agents => {
+            let whole = keep.run.is_some_and(|run| held(state, &Key::Run(run)));
+            (!whole).then(|| Narrow {
+                run: keep.run,
+                name: keep.name.clone(),
+                ..of_projects
+            })
+        }
+        Sifted::Sessions => (!no_folded_session(state, keep)).then_some(Narrow {
+            run: keep.run,
+            agent: keep.agent,
+            node: keep.node,
+            ..of_projects
+        }),
+    }
+}
+
+/// Whether memory holds what a row of a list that sifts is of: the row is then left out.
+fn in_memory(state: &Projected<'_>, list: Sifted, row: &Row) -> bool {
+    let key = match list {
+        Sifted::Runs => row.run.map(Key::Run),
+        Sifted::Agents => row.agent.map(Key::Agent),
+        Sifted::Sessions => row.session.map(Key::Session),
+    };
+    key.is_some_and(|key| held(state, &key))
+}
+
+/// How many items of a list belong to an empty run and pass the other filters of `keep`, between
+/// two places ([`super::read::Views::left_out`]): of the rows it reads the index alone, since a
+/// row of an empty run holds no data.
+pub(crate) fn left_out(
+    state: &Projected<'_>,
+    list: Sifted,
+    keep: &Keep,
+    after: Option<Place>,
+    until: Option<Place>,
+) -> Result<u64, Problem> {
+    let keep = Keep {
+        empty: Some(true),
+        ..keep.clone()
+    };
+    let (order, most) = (list.order(), usize::MAX);
+    let (places, family): (Vec<Place>, _) = match list {
+        Sifted::Runs => {
+            let runs = views::run_records(state, &keep, after, most).into_iter();
+            let place = |run: &Run| Place::of(Some(run.started_at), run.id.as_bytes());
+            (runs.map(place).collect(), EMPTY_RUNS)
+        }
+        Sifted::Agents => {
+            let agents = views::agent_records(state, &keep, after, most).into_iter();
+            let place = |(_, node): (_, &AgentNode)| {
+                let id = node.agent.id;
+                Place::of(state.tree.started_at(id), id.as_bytes())
+            };
+            (agents.map(place).collect(), EMPTY_AGENTS)
+        }
+        Sifted::Sessions => {
+            let sessions = views::session_records(state, &keep, after, most).into_iter();
+            let place = |(_, session): (_, &Session)| {
+                Place::of(Some(session.started_at), session.id.as_bytes())
+            };
+            (sessions.map(place).collect(), EMPTY_SESSIONS)
+        }
+    };
+    let mut left_out = up_to(places, order, until);
+    if let Some((rows, narrow)) = state.rows.zip(narrowed(state, list, &keep)) {
+        let sizes = core::iter::successors(Some(SCAN), |size| Some((size * 4).min(COUNTED)));
+        rows.each_by(family, order, after, &narrow, sizes, |row| {
+            let within = until.is_none_or(|until| !order.after(place_of(row), until));
+            left_out += u64::from(within && !in_memory(state, list, row));
+            Ok(within)
+        })?;
+    }
+    Ok(left_out)
+}
+
 /// The view of a run of a row, with the path of its project as the tree of the answer says it.
 fn finished(state: &Projected<'_>, mut view: RunView) -> RunView {
     view.project_path = views::project_path(state.projects, view.run.project);
@@ -764,27 +1068,18 @@ pub(crate) fn runs(
         .into_iter()
         .map(|run| (Place::of(Some(run.started_at), run.id.as_bytes()), run))
         .collect();
-    let rows = match state.rows {
+    let rows = match state.rows.zip(narrowed(state, Sifted::Runs, keep)) {
         None => Vec::new(),
-        // A group folds once its run has ended: no row holds a run that has not.
-        Some(_) if keep.ended == Some(false) => Vec::new(),
-        Some(rows) => {
-            let narrow = Narrow {
-                projects: keep.projects.clone(),
-                name: keep.name.clone(),
-                ended: keep.ended,
-                ended_since: keep.ended_since,
-                ..Narrow::default()
-            };
-            rows.page(
-                RUNS,
-                Order::NewestFirst,
-                after,
-                &narrow,
-                most.saturating_add(1),
-                |row, _: &RunView| row.run.is_none_or(|run| !held(state, &Key::Run(run))),
-            )?
-        }
+        Some((rows, narrow)) => rows.sifted(
+            (RUNS, EMPTY_RUNS),
+            keep.empty,
+            Order::NewestFirst,
+            after,
+            &narrow,
+            most.saturating_add(1),
+            |row| !in_memory(state, Sifted::Runs, row),
+            run_in,
+        )?,
     };
     let mut reading = None;
     let (items, more) = merged(memory, rows, Order::NewestFirst, most);
@@ -807,7 +1102,7 @@ pub(crate) fn run(state: &Projected<'_>, run: RunId) -> Result<Option<RunView>, 
     let key = Key::Run(run);
     match state.rows {
         Some(rows) if !held(state, &key) => {
-            if let Some(view) = rows.one::<RunView>(RUNS, &run.to_string())? {
+            if let Some(view) = rows.one_sifted((RUNS, EMPTY_RUNS), &run.to_string(), run_in)? {
                 return Ok(Some(finished(state, view)));
             }
             Ok(rows
@@ -865,28 +1160,18 @@ pub(crate) fn agents(
             (Place::of(started, node.agent.id.as_bytes()), (run, node))
         })
         .collect();
-    let rows = match state.rows {
-        Some(_) if keep.run.is_some_and(|run| held(state, &Key::Run(run))) => Vec::new(),
+    let rows = match state.rows.zip(narrowed(state, Sifted::Agents, keep)) {
         None => Vec::new(),
-        Some(rows) => {
-            let narrow = Narrow {
-                projects: keep.projects.clone(),
-                run: keep.run,
-                name: keep.name.clone(),
-                ..Narrow::default()
-            };
-            rows.page(
-                AGENTS,
-                Order::OldestFirst,
-                after,
-                &narrow,
-                most.saturating_add(1),
-                |row, _: &AgentView| {
-                    row.agent
-                        .is_none_or(|agent| !held(state, &Key::Agent(agent)))
-                },
-            )?
-        }
+        Some((rows, narrow)) => rows.sifted(
+            (AGENTS, EMPTY_AGENTS),
+            keep.empty,
+            Order::OldestFirst,
+            after,
+            &narrow,
+            most.saturating_add(1),
+            |row| !in_memory(state, Sifted::Agents, row),
+            agent_in,
+        )?,
     };
     let mut reading = None;
     let (items, more) = merged(memory, rows, Order::OldestFirst, most);
@@ -908,7 +1193,8 @@ pub(crate) fn agent(state: &Projected<'_>, agent: AgentId) -> Result<Option<Agen
     let key = Key::Agent(agent);
     match state.rows {
         Some(rows) if !held(state, &key) => {
-            if let Some(view) = rows.one::<AgentView>(AGENTS, &agent.to_string())? {
+            let families = (AGENTS, EMPTY_AGENTS);
+            if let Some(view) = rows.one_sifted(families, &agent.to_string(), agent_in)? {
                 return Ok(Some(view));
             }
             Ok(rows
@@ -926,6 +1212,11 @@ pub(crate) fn uses(state: &Projected<'_>, agent: AgentId) -> Result<Option<Uses>
         Some(rows) if !held(state, &key) => {
             if rows.one::<AgentView>(AGENTS, &agent.to_string())?.is_some() {
                 return rows.one::<Uses>(USES, &agent.to_string());
+            }
+            // The agent of an empty run called no tool, so nothing is read of the log for it.
+            let empty = rows.folds.row(&rows.mark, EMPTY_AGENTS, &agent.to_string());
+            if empty.map_err(failed)?.is_some() {
+                return Ok(None);
             }
             Ok(rows
                 .made_again(state, &key)?
@@ -949,30 +1240,20 @@ pub(crate) fn sessions(
             (place, (run, session))
         })
         .collect();
-    let rows = match state.rows {
-        Some(_) if no_folded_session(state, keep) => Vec::new(),
+    // Every filter of a session is one of a column, or of its state, which is `ended` in every row
+    // and needs nothing of the person ([`no_folded_session`]).
+    let rows = match state.rows.zip(narrowed(state, Sifted::Sessions, keep)) {
         None => Vec::new(),
-        Some(rows) => {
-            let narrow = Narrow {
-                projects: keep.projects.clone(),
-                run: keep.run,
-                agent: keep.agent,
-                node: keep.node,
-                ..Narrow::default()
-            };
-            rows.page(
-                SESSIONS,
-                Order::NewestFirst,
-                after,
-                &narrow,
-                most.saturating_add(1),
-                |row, held_row: &SessionRow| {
-                    row.session
-                        .is_none_or(|session| !held(state, &Key::Session(session)))
-                        && keep.session(&held_row.view)
-                },
-            )?
-        }
+        Some((rows, narrow)) => rows.sifted(
+            (SESSIONS, EMPTY_SESSIONS),
+            keep.empty,
+            Order::NewestFirst,
+            after,
+            &narrow,
+            most.saturating_add(1),
+            |row| !in_memory(state, Sifted::Sessions, row),
+            session_in,
+        )?,
     };
     let (items, more) = merged(memory, rows, Order::NewestFirst, most);
     let items = items
@@ -993,7 +1274,8 @@ pub(crate) fn session(
     let key = Key::Session(session);
     match state.rows {
         Some(rows) if !held(state, &key) => {
-            if let Some(row) = rows.one::<SessionRow>(SESSIONS, &session.to_string())? {
+            let families = (SESSIONS, EMPTY_SESSIONS);
+            if let Some(row) = rows.one_sifted(families, &session.to_string(), session_in)? {
                 return Ok(Some(session_finished(state, row)));
             }
             Ok(rows
@@ -1142,12 +1424,13 @@ fn folded_lines(
         after,
         &Narrow::default(),
         SCAN,
-        |row, line: CostLine| {
+        |row| {
+            let line: CostLine = answer(row)?;
             let past = until.is_some_and(|until| row.place.at.is_none_or(|at| at > until));
             if !past {
                 lines.extend(folded_line(state, row, line));
             }
-            !past
+            Ok(!past)
         },
     )?;
     Ok(lines)
@@ -1169,9 +1452,9 @@ fn folded_lines_of(state: &Projected<'_>, narrow: &Narrow) -> Result<Vec<CostLin
     let mut lines = Vec::new();
     if let Some(rows) = state.rows {
         let order = Order::OldestFirst;
-        rows.each(COSTS, order, None, narrow, SCAN, |row, line: CostLine| {
-            lines.extend(folded_line(state, row, line));
-            true
+        rows.each(COSTS, order, None, narrow, SCAN, |row| {
+            lines.extend(folded_line(state, row, answer(row)?));
+            Ok(true)
         })?;
     }
     Ok(lines)
@@ -1256,3 +1539,6 @@ pub(crate) fn cost_lines(
     lines.extend(folded_lines(state, from, to)?);
     Ok(lines)
 }
+
+#[cfg(test)]
+mod tests;

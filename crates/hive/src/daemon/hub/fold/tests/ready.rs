@@ -513,8 +513,12 @@ fn a_session_that_folds_between_the_read_and_the_call_is_in_the_answer() {
         let empty = target == "/v1/accounts";
         assert_eq!(names_in(&want).is_empty(), empty, "{target}: {want}");
         assert_eq!(items(&got), items(&want), "{target}");
+        // Nothing was asked in the second session, so once it folded its lists read the tree of its
+        // run after its row: one round more, however many such runs they show.
+        let trees = ["/v1/sessions", "/v1/runs", "/v1/agents"].contains(&target);
         assert_eq!(
-            rounds, 2,
+            rounds,
+            2 + usize::from(trees),
             "{target}: the rows are read again after the fold"
         );
     }

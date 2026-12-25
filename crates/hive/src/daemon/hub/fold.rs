@@ -130,7 +130,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use hive_api::server::read::World;
-use hive_api::server::rows::{FORMAT, Making, Named, SESSIONS, of_group};
+use hive_api::server::rows::{EMPTY_SESSIONS, FORMAT, Making, Named, SESSIONS, of_group};
 use hive_core::clock::Clock;
 use hive_core::event::Event;
 use hive_core::id::{AgentId, NodeId, RunId, SessionId};
@@ -2011,6 +2011,10 @@ impl<S> Back<S> {
         view: Viewing<S>,
         keys: &[Key],
     ) -> Result<(), StoreError> {
+        let mut found = BTreeSet::new();
+        for key in keys {
+            found.extend(self.joined.found(key)?.into_iter().map(|at| at.group));
+        }
         let rows = self.joined.as_ref();
         let mut before = Before::new();
         let mut projections = before.read_for(
@@ -2026,12 +2030,17 @@ impl<S> Back<S> {
         // projection that keeps parts applies there what a record that it took back
         // holds only until they come back.
         projections.end_back();
-        if !back.is_empty() {
-            if let Some(moved) = projections.get::<Moved>() {
-                moved.came_back();
-            }
-            Counted::of((self.rows_of)(writer), &mut self.counts.keys()).unfold(&back)?;
-            self.joined.let_go(&back);
+        if !back.is_empty()
+            && let Some(moved) = projections.get::<Moved>()
+        {
+            moved.came_back();
+        }
+        // A group whose rows a job before did not remove stands in memory already: its rows go now.
+        found.extend(back);
+        if !found.is_empty() {
+            let gone: Vec<RunId> = found.into_iter().collect();
+            Counted::of((self.rows_of)(writer), &mut self.counts.keys()).unfold(&gone)?;
+            self.joined.let_go(&gone);
         }
         self.joined.taken_again();
         let taken = Viewed::taken(&projections);
@@ -2057,17 +2066,20 @@ fn sessions_of(
         run: Some(run),
         ..Narrow::default()
     };
-    let mut after = None;
-    loop {
-        let page = rows.page(mark, SESSIONS, Order::OldestFirst, after, &narrow, PARTS)?;
-        page.iter()
-            .filter_map(|row| row.session)
-            .for_each(&mut *each);
-        match page.last() {
-            Some(last) if page.len() == PARTS.get() => after = Some(last.place),
-            _ => return Ok(()),
+    for family in [SESSIONS, EMPTY_SESSIONS] {
+        let mut after = None;
+        loop {
+            let page = rows.page(mark, family, Order::OldestFirst, after, &narrow, PARTS)?;
+            page.iter()
+                .filter_map(|row| row.session)
+                .for_each(&mut *each);
+            match page.last() {
+                Some(last) if page.len() == PARTS.get() => after = Some(last.place),
+                _ => break,
+            }
         }
     }
+    Ok(())
 }
 
 /// Brings back the parts of each group of `back` that the projections took back, so that no

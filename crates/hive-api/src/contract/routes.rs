@@ -65,8 +65,8 @@ use super::secrets::{RotatedBody, ScopeBody, SecretOne, SecretPage, StoreBody, U
 use super::tasks::TaskPage;
 use super::transcripts::{TRANSCRIPT_FRAMES, TitlePage, TranscriptPage};
 use super::views::{
-    AccountPage, ActorView, AgentPage, AgentView, Installation, NodePage, One, PlacementPage,
-    ProjectPage, RunPage, RunTree, RunView, SessionPage, SessionView, Uses,
+    AccountPage, ActorView, AgentView, Installation, NodePage, One, PlacementPage, ProjectPage,
+    RunTree, RunView, SessionView, SiftedAgents, SiftedRuns, SiftedSessions, Uses,
 };
 
 /// The method of a route.
@@ -360,7 +360,7 @@ pub const ROUTES: &[Route] = &[
         path_params: &[],
         query: Query::of::<RunsQuery>(),
         request: None,
-        answer: Answer::Json(schema::<RunPage>),
+        answer: Answer::Json(schema::<SiftedRuns>),
         errors: LIST,
         summary: "Runs, newest first.",
     },
@@ -399,7 +399,7 @@ pub const ROUTES: &[Route] = &[
         path_params: &[],
         query: Query::of::<AgentsQuery>(),
         request: None,
-        answer: Answer::Json(schema::<AgentPage>),
+        answer: Answer::Json(schema::<SiftedAgents>),
         errors: LIST,
         summary: "Agents, by their starts.",
     },
@@ -438,7 +438,7 @@ pub const ROUTES: &[Route] = &[
         path_params: &[],
         query: Query::of::<SessionsQuery>(),
         request: None,
-        answer: Answer::Json(schema::<SessionPage>),
+        answer: Answer::Json(schema::<SiftedSessions>),
         errors: LIST,
         summary: "Sessions, newest first.",
     },

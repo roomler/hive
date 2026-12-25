@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use hive_api::contract::door::{Door, Token};
 use hive_api::server::InstallationFacts;
 use hive_api::server::read::World;
-use hive_api::server::rows::{AGENTS, COSTS, Named, PLACEMENTS, RUNS, SESSIONS, TREES, USES};
+use hive_api::server::rows::{
+    AGENTS, COSTS, EMPTY_SESSIONS, Named, PLACEMENTS, RUNS, SESSIONS, TREES, USES,
+};
 use hive_claude::adapter::ClaudeCode;
 use hive_core::actor::Actor;
 use hive_core::clock::{Clock as _, SeededEntropy, SimulatedClock, draw};
@@ -353,6 +355,7 @@ fn values_of(hub: &mut Hub<SqliteStore>) -> BTreeMap<&'static str, Vec<String>> 
         ("after", cursors),
         ("ended", yes_no.clone()),
         ("needs_you", yes_no.clone()),
+        ("empty", yes_no.clone()),
         ("installation", yes_no),
         ("limit", vec!["1".to_owned(), "1000".to_owned()]),
     ])
@@ -3757,8 +3760,8 @@ fn a_late_hook_after_an_unfold_that_did_not_happen_writes_no_second_start(unfold
         "{unfold:?}: the writer's tree holds the group again"
     );
     drop(writer);
-    // The rows that stayed go with the next fold of the group, or at the next start, which
-    // writes again what no longer holds; until then each key of them still reads the store.
+    // The rows that stayed go with the job of the late hook, which finds them. A key of a row that
+    // the store holds still reads the store.
     let fold = hub.fold.as_ref().expect("the hub folds");
     assert!(
         (sessions.iter()).all(|session| {
@@ -4902,3 +4905,110 @@ mod before;
 mod given;
 mod ready;
 mod soak;
+
+/// The sessions of a run that folded are read from its rows, those of an empty run from the family
+/// of their own among them, a page of either at a time.
+#[test]
+fn the_sessions_of_a_folded_run_are_read_from_the_rows_of_empty_ones_too() {
+    let id = |n: u32| -> String { format!("019af463-8f9b-7001-8203-0405060708{n:02x}") };
+    let run: RunId = id(1).parse().expect("an id");
+    let mark = Mark::of("build", "prices", "UTC", &[("tree", 1)], &[0; 32]);
+    let store = StoreId::from_uuid(id(2).parse().expect("an id"));
+    let row = |n: u32, family: &str| {
+        let place = Place {
+            at: None,
+            id: id(n).parse().expect("an id"),
+        };
+        let mut row = Row::new(family, id(n), place);
+        row.run = Some(run);
+        row.session = Some(id(n).parse().expect("an id"));
+        row
+    };
+    let folded = Folded {
+        group: Group::of(run),
+        mark,
+        at: Position::new(store, NonZeroU64::MIN, 0),
+        rows: vec![row(3, SESSIONS), row(4, EMPTY_SESSIONS), row(5, SESSIONS)],
+    };
+    let mut rows = MemoryFolds::default();
+    rows.fold(&[folded]).expect("the rows are written");
+    let mut read = BTreeSet::new();
+    (super::sessions_of(&rows, &mark, run, &mut |session: SessionId| {
+        read.insert(session.to_string());
+    }))
+    .expect("the rows read");
+    assert_eq!(read, BTreeSet::from([id(3), id(4), id(5)]));
+}
+
+/// Where the job that should remove the rows of a group failed, and a later hook gives the writer's
+/// tree the group again, the job of that hook removes them. So a run in which something was asked
+/// after its rows were written as those of an empty one stands once in the lists, and is counted
+/// by none, also while its new rows wait for the writer.
+#[test]
+fn a_run_whose_rows_were_not_removed_stands_once_when_it_folds_again() {
+    let hooks = before::of_the_step(1);
+    let (first, _) = hooks[0];
+    let mut bench = Bench::new("fold-stale", first.at);
+    let store = bench.store.as_ref().expect("the bench holds its store");
+    let read = Box::new(store.reader());
+    let mut hub = bench.hub_by(unfolds_not, read);
+    for (stamp, input) in &hooks {
+        post(&bench, &mut hub, stamp, input);
+    }
+    let listed = |hub: &mut Hub<SqliteStore>| -> Vec<(usize, Value)> {
+        ["", "?empty=true", "?empty=false"]
+            .iter()
+            .map(|query| {
+                let (_, page) = asked(hub, "GET", &format!("/v1/runs{query}"), &[], b"");
+                let items = page["items"].as_array().map_or(0, Vec::len);
+                (items, page["left_out"].clone())
+            })
+            .collect()
+    };
+    for days in [1, 2] {
+        bench.clock.set(after(bench.clock.now(), days * DAY_MS));
+        tick(&mut hub);
+    }
+    assert_eq!(folded(&hub), 1, "the run folded");
+    let none = || Value::Null;
+    assert_eq!(
+        listed(&mut hub),
+        [(1, none()), (1, none()), (0, Value::from(1))],
+        "nothing was asked in it"
+    );
+    let start = (texts(&hub).into_iter())
+        .find(|text| text.contains("\"kind\":\"session.started\""))
+        .expect("the start of the session");
+    let mut turn: Value = serde_json::from_str(&start).expect("an event");
+    turn["id"] = Value::from("01b90000-0000-7000-8ffe-000000000002");
+    turn["kind"] = Value::from("turn.started");
+    turn["version"] = Value::from(1);
+    turn["turn"] = Value::from("01b90000-0000-8000-8ffd-000000000002");
+    turn["data"] = serde_json::json!({"harness_id": "late"});
+    UNFOLDS_NOT.set(usize::MAX);
+    let waiting = hub
+        .write(appends(turn.to_string()))
+        .expect("the job of the part is taken");
+    let written = hub.written(waiting.kept_now());
+    UNFOLDS_NOT.set(0);
+    written.expect("the part's write is kept");
+    late_hook(&bench, &mut hub, &hooks, 5);
+    bench.clock.set(after(bench.clock.now(), DAY_MS));
+    if let Some(waiting) = hub.close_runs() {
+        let kept = waiting.kept_now();
+        hub.closed(kept);
+    }
+    bench.clock.set(after(bench.clock.now(), 2 * DAY_MS));
+    FOLDS_NOT.set(true);
+    tick(&mut hub);
+    FOLDS_NOT.set(false);
+    assert_eq!(
+        sessions_of(tree_of(&hub.projections())).len(),
+        0,
+        "the run folded again, and its rows wait for the writer"
+    );
+    let once = [(1, none()), (0, none()), (1, Value::from(0))];
+    assert_eq!(listed(&mut hub), once, "while its rows wait");
+    tick(&mut hub);
+    assert_eq!(listed(&mut hub), once, "once they are written");
+}

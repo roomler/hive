@@ -122,6 +122,18 @@ pub fn within(set: Option<&BTreeSet<ProjectId>>, project: ProjectId) -> bool {
     set.is_none_or(|set| set.contains(&project))
 }
 
+/// How many of `places` do not come after `until` in `order`, or all where none is named.
+pub(crate) fn up_to(
+    places: impl IntoIterator<Item = Place>,
+    order: Order,
+    until: Option<Place>,
+) -> u64 {
+    let within = places
+        .into_iter()
+        .filter(|place| until.is_none_or(|until| !order.after(*place, until)));
+    u64::try_from(within.count()).unwrap_or(u64::MAX)
+}
+
 /// One page of a list in `order`: the items after the place that the token of `paging` names, at
 /// most its limit, and the token of the place of the last one where more follow. The items come in
 /// `order` already.

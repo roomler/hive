@@ -6441,18 +6441,21 @@ mod tests {
         }
     }
 
-    /// The rows of the folded groups on a disk that is busy: each read waits until the test lets it go.
+    /// The rows of the folded groups on a disk that is busy: every read says that it began, and waits
+    /// until the test drops its end of `held`, which lets all reads of a page go at once. A read has no
+    /// wait of its own that could run out: a page whose reads the test does not let go is never answered.
     struct BusyRows {
         rows: Arc<dyn hive_store::log::fold::FoldedRead + Send + Sync>,
-        began: Mutex<mpsc::Sender<()>>,
-        go: Mutex<mpsc::Receiver<()>>,
+        held: Arc<Mutex<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     }
 
     impl BusyRows {
-        /// The rows, once the test let this read go.
+        /// The rows, once the test let the reads of this page go.
         fn read(&self) -> &dyn hive_store::log::fold::FoldedRead {
-            let _ = (self.began.lock().unwrap_or_else(PoisonError::into_inner)).send(());
-            let _ = (self.go.lock().unwrap_or_else(PoisonError::into_inner)).recv_timeout(WAIT);
+            let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = held.0.send(());
+            // Nothing is ever sent here: the wait ends when the test drops its end.
+            let _ = held.1.recv();
             self.rows.as_ref()
         }
     }
@@ -6509,8 +6512,12 @@ mod tests {
     #[test]
     fn rows_that_wait_for_the_disk_hold_no_other_request() {
         let on = OverHttp::started("rows-wait");
-        let (began, beginning) = mpsc::channel();
-        let (go, going) = mpsc::channel();
+        // The ends of the daemon, and those of the test: that a read began, and what lets them go.
+        let page_held = || {
+            let ((began, beginning), (go, going)) = (mpsc::channel(), mpsc::channel::<()>());
+            ((began, going), beginning, go)
+        };
+        let held = Arc::new(Mutex::new(page_held().0));
         {
             let mut hub = on.hub.lock().unwrap_or_else(PoisonError::into_inner);
             hub.grow(texts_of_cache())
@@ -6520,11 +6527,12 @@ mod tests {
                 .expect("the daemon reads the rows before its calls");
             hub.read_rows_before_on(Arc::new(BusyRows {
                 rows,
-                began: Mutex::new(began),
-                go: Mutex::new(going),
+                held: Arc::clone(&held),
             }));
         }
         for path in ["/v1/cost", "/v1/accounts", "/v1/sessions"] {
+            let (ends, beginning, go) = page_held();
+            *held.lock().unwrap_or_else(PoisonError::into_inner) = ends;
             let page = asking_with(on.port, &on.token, ("GET", path, ""), "");
             (beginning.recv_timeout(WAIT))
                 .unwrap_or_else(|why| panic!("{path} reads its rows before the call: {why}"));
@@ -6546,7 +6554,7 @@ mod tests {
                 "{path} is answered while its rows wait"
             );
             page.set_nonblocking(false).expect("the socket takes it");
-            go.send(()).expect("the rows wait");
+            drop(go);
             let rest = rest_of(&page);
             let rest = rest.unwrap_or_else(|why| panic!("{path} is answered: {why}"));
             assert!(rest.starts_with(b"HTTP/1.1 200"), "{path}: {rest:?}");

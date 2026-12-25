@@ -158,6 +158,10 @@ _Avoid_: mail, notification
 One execution toward one goal, from its trigger to its outcome. It owns its agents and is the unit the cockpit draws.
 _Avoid_: job, session, mission, task
 
+**Empty run**:
+A run that Hive opened around a session started by hand and in which nothing was asked: every session of it ended without a turn, a request, a tool call or a task. A list leaves it out where it is asked to, and says how many it left out.
+_Avoid_: idle run, blank run; quiet run, which is one whose sessions all ended, whatever they did
+
 **Goal**:
 What a run must achieve, stated with its definition of done.
 
