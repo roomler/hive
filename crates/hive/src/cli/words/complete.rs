@@ -624,6 +624,51 @@ mod tests {
         }
     }
 
+    /// A command whose words the engine reads, with a command under it.
+    static UNDER_PARSED: [Command; 1] = [Command {
+        words: &[word("--until-done", Value::Flag, false, false)],
+        subcommands: &[Command {
+            words: &[word("<job>", Value::Text("job"), false, true)],
+            ..command(
+                "inner",
+                Kind::Local,
+                "A command under one whose words are read.",
+                Run::Passed(passed),
+            )
+        }],
+        ..command(
+            "outer",
+            Kind::Look,
+            "Its words are read, and it has a command under it.",
+            Run::Parsed(parsed),
+        )
+    }];
+
+    #[test]
+    fn a_command_whose_words_are_read_has_the_commands_under_it() {
+        let table: &'static [Command] = &UNDER_PARSED;
+        for shell in Shell::ALL {
+            let wrongs = wrongs(table, &script(table, shell), shell);
+            assert!(wrongs.is_empty(), "{}", wrongs.join("\n"));
+        }
+        // By itself it needs none of them, and its own words are read.
+        match crate::cli::words::engine::read(table, &["outer", "--until-done"]) {
+            Ok(crate::cli::words::Asked::Run(command, parsed)) => {
+                assert_eq!(command.name, "outer");
+                assert!(parsed.values.contains_key("--until-done"), "{parsed:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        match crate::cli::words::engine::read(table, &["outer", "inner", "one"]) {
+            Ok(crate::cli::words::Asked::Passed(command, rest)) => {
+                assert_eq!((command.name, rest), ("inner", vec!["one".to_owned()]));
+            }
+            other => panic!("{other:?}"),
+        }
+        let behind = crate::cli::words::engine::read(table, &["outer", "--until-done", "inner"]);
+        assert!(behind.is_err(), "{behind:?}");
+    }
+
     #[test]
     fn a_word_that_names_a_command_under_one_that_reads_its_own_words_leads_to_it() {
         let table: &'static [Command] = &UNDER_PASSED;
