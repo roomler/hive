@@ -1257,9 +1257,11 @@ mod tests {
         let named = |name: &str| home.folder().join(name);
         let (before, after) = (named("claude.exe"), named("claude.exe.old.17"));
         let own = std::env::current_exe().expect("this program");
-        std::fs::hard_link(&own, &before)
-            .or_else(|_| std::fs::copy(&own, &before).map(|_| ()))
-            .expect("this program under another name");
+        // macOS may name any process of a file with two names by either of them, so there it is a copy.
+        let linked = !cfg!(target_os = "macos") && std::fs::hard_link(&own, &before).is_ok();
+        if !linked {
+            std::fs::copy(&own, &before).expect("this program under another name");
+        }
         let mut child = child_of(&before, []);
         let process = process(child.id()).expect("the child runs");
         let name = || program(process).expect("the system says its program").name;

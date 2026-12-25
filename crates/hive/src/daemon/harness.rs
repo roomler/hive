@@ -189,7 +189,7 @@ pub(crate) mod testing {
 
     /// This test executable, running as the program `claude` until the test lets go of it, so that
     /// the daemon takes it for a harness as it takes any (`harness.rs`). Its file is a second name of
-    /// the executable in a folder of its own, which goes with it.
+    /// the executable, or a copy of it, in a folder of its own, which goes with it.
     pub(crate) struct Claude {
         child: Child,
         _folder: Home,
@@ -234,10 +234,12 @@ pub(crate) mod testing {
             let file = folder
                 .folder()
                 .join(format!("claude{}", std::env::consts::EXE_SUFFIX));
-            // A link where the system makes one, since the executable is large.
-            std::fs::hard_link(&own, &file)
-                .or_else(|_| std::fs::copy(&own, &file).map(|_| ()))
-                .expect("the program of the test under another name");
+            // A link where the system makes one, since the executable is large. macOS may name any
+            // process of a file with two names by either of them, so there it is a copy.
+            let linked = !cfg!(target_os = "macos") && std::fs::hard_link(&own, &file).is_ok();
+            if !linked {
+                std::fs::copy(&own, &file).expect("the program of the test under another name");
+            }
             let mut command = command(&file);
             command.env(ASKED, what).envs(given.iter().copied());
             if what != "runs" {
