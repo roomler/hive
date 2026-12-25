@@ -26,21 +26,32 @@ const ENDS: [Option<EndCause>; 7] = [
 
 const WORDS: [Word; 3] = [Word::Handoff, Word::Latest, Word::Pack];
 
-/// Every standing of a session, with a context on each side of the bound and at both ends.
+/// A context on each side of the bound and at both ends, and one that nobody knows.
+const CONTEXTS: [Option<u64>; 5] = [Some(0), Some(LARGE - 1), Some(LARGE), Some(u64::MAX), None];
+
+/// Whether a context is large, as the page says it.
+fn large(standing: &Standing) -> bool {
+    [Some(LARGE), Some(u64::MAX), None].contains(&standing.context)
+}
+
+/// Every standing of a session.
 fn standings() -> Vec<Standing> {
     let mut all = Vec::new();
     for end in ENDS {
         for turn_left in [false, true] {
             for warm in [false, true] {
-                for context in [0, LARGE - 1, LARGE, u64::MAX] {
+                for context in CONTEXTS {
                     for handoff in [Kept::None, Kept::Behind, Kept::Current] {
-                        all.push(Standing {
-                            end,
-                            turn_left,
-                            warm,
-                            context,
-                            handoff,
-                        });
+                        for refused in [false, true] {
+                            all.push(Standing {
+                                end,
+                                turn_left,
+                                warm,
+                                context,
+                                handoff,
+                                refused,
+                            });
+                        }
                     }
                 }
             }
@@ -101,7 +112,7 @@ impl Page {
     }
 
     /// Where the chart leads a session.
-    fn way(&self, alive: bool, warm: bool, large: bool) -> Way {
+    fn way(&self, alive: bool, warm: bool, moves: bool, large: bool) -> Way {
         let yes = |yes| if yes { "yes" } else { "no" };
         let mut at = "S".to_owned();
         loop {
@@ -110,6 +121,7 @@ impl Page {
                 "A rotation cause fired" => None,
                 "Session still alive?" => Some(yes(alive)),
                 "Cache warm?" => Some(yes(warm)),
+                "Another account, tier or place?" => Some(yes(moves)),
                 "Context large?" => Some(if large { "large" } else { "small" }),
                 "Build a pack from the transcript" => return Way::Pack,
                 "Ask the agent for a handoff" => return Way::Ask,
@@ -132,13 +144,19 @@ fn every_combination_goes_the_way_of_the_chart_of_the_page() {
     let mut seen = 0;
     for cause in CAUSES {
         for standing in standings() {
-            if standing.handoff == Kept::Current {
+            if standing.handoff == Kept::Current || standing.refused {
                 continue;
             }
             let way = page.way(
                 standing.end.is_none() && standing.turn_left,
                 standing.warm,
-                standing.context >= LARGE,
+                [
+                    RotationCause::Account,
+                    RotationCause::Tier,
+                    RotationCause::Place,
+                ]
+                .contains(&cause),
+                large(&standing),
             );
             assert_eq!(
                 rotate(cause, &standing, LARGE).way,
@@ -150,7 +168,7 @@ fn every_combination_goes_the_way_of_the_chart_of_the_page() {
     }
     assert_eq!(
         seen,
-        6 * 7 * 2 * 2 * 4 * 2,
+        6 * 7 * 2 * 2 * 5 * 2,
         "the combinations of the inputs"
     );
 }
@@ -170,11 +188,64 @@ fn the_rows_of_the_chart() {
     ];
     for ((alive, warm, large), way) in rows {
         assert_eq!(
-            chart(alive, warm, large),
+            chart(alive, warm, false, large),
             way,
             "alive {alive}, warm {warm}, large {large}"
         );
+        let moved = if way == Way::Resume { Way::Pack } else { way };
+        assert_eq!(
+            chart(alive, warm, true, large),
+            moved,
+            "alive {alive}, warm {warm}, large {large}, and it moves"
+        );
     }
+}
+
+/// A resume in place keeps the account, the model and the place, so it is no answer to a cause that
+/// changes one of them, whatever the session costs.
+#[test]
+fn no_cause_that_moves_the_work_leaves_it_where_it_is() {
+    for standing in standings() {
+        for cause in CAUSES {
+            let stays = rotate(cause, &standing, LARGE).way == Way::Resume;
+            let moves = [
+                RotationCause::Account,
+                RotationCause::Tier,
+                RotationCause::Place,
+            ]
+            .contains(&cause);
+            assert!(!(stays && moves), "{cause:?} {standing:?}");
+        }
+    }
+}
+
+/// An agent that wrote no handoff when it was asked is asked again by the person's word alone.
+#[test]
+fn an_agent_that_wrote_no_handoff_is_not_asked_again() {
+    let mut packed = 0;
+    for standing in standings() {
+        let before = Standing {
+            refused: false,
+            ..standing
+        };
+        for cause in CAUSES {
+            let way = rotate(cause, &before, LARGE).way;
+            let expected = match way {
+                Way::Ask if standing.refused => Way::Pack,
+                way => way,
+            };
+            assert_eq!(
+                rotate(cause, &standing, LARGE).way,
+                expected,
+                "{cause:?} {standing:?}"
+            );
+            packed += usize::from(expected != way);
+        }
+        assert_eq!(come_back(&standing, LARGE), come_back(&before, LARGE));
+        let word = |standing| by_hand(Some(Word::Handoff), Asked::default(), standing, LARGE);
+        assert_eq!(word(&standing), word(&before), "{standing:?}");
+    }
+    assert!(packed > 0);
 }
 
 /// A handoff that is current changes no resume, and takes the place of the turn that would ask for
@@ -218,14 +289,14 @@ fn a_rotation_names_what_fired_and_a_loss_before_all() {
 }
 
 /// The decision of the person of 2026-12-06: a session that was closed or stopped is resumed where
-/// that is cheap, and packed before it goes on where its context is large and its cache cold. One that made
-/// no request has nothing to resume.
+/// that is cheap, and packed before it goes on where its context is large and its cache cold. A warm cache
+/// saves nothing where its account has no turn left. One that made no request has nothing to resume.
 #[test]
 fn a_return_to_a_session_never_writes_a_large_context_again() {
     for standing in standings() {
         let decision = come_back(&standing, LARGE);
-        let dear = !standing.warm && standing.context >= LARGE;
-        let nothing = standing.context == 0;
+        let dear = large(&standing) && !(standing.warm && standing.turn_left);
+        let nothing = standing.context == Some(0);
         if standing.end.is_none() || !(dear || nothing) {
             let resumed = Decision {
                 way: Way::Resume,
@@ -260,13 +331,14 @@ fn a_return_elsewhere_finds_no_warm_cache() {
         end: Some(EndCause::Closed {}),
         turn_left: true,
         warm: true,
-        context: LARGE,
+        context: Some(LARGE),
         handoff: Kept::None,
+        refused: false,
     };
     assert_eq!(come_back(&closed, LARGE).way, Way::Resume);
     assert_eq!(come_back(&closed.moved(), LARGE).way, Way::Pack);
     let small = Standing {
-        context: LARGE - 1,
+        context: Some(LARGE - 1),
         ..closed
     };
     assert_eq!(come_back(&small.moved(), LARGE).way, Way::Resume);
@@ -314,8 +386,9 @@ fn a_rotation_by_hand_names_what_the_person_changes() {
         end: None,
         turn_left: true,
         warm: true,
-        context: LARGE,
+        context: Some(LARGE),
         handoff: Kept::None,
+        refused: false,
     };
     let cold = Standing {
         warm: false,
@@ -362,5 +435,16 @@ fn a_refusal_names_what_to_do() {
         (Refused::NoHandoff, "start from a pack"),
     ] {
         assert!(refused.to_string().contains(words), "{refused}");
+    }
+}
+
+#[test]
+fn the_next_request_is_dear_where_a_large_context_is_cold() {
+    for standing in standings() {
+        assert_eq!(
+            standing.is_dear(LARGE),
+            large(&standing) && !standing.warm,
+            "{standing:?}"
+        );
     }
 }
